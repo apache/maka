@@ -53,6 +53,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -251,7 +252,7 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const panelColor = () => (props.floating ? C.floating : C.card);
+  const panelColor = () => (props.floating ? C.floating : C.sheet);
   const sectionTitleStyle = sectionHeaderTextStyle;
   const divider = () => (
     <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
@@ -412,7 +413,7 @@ export function SessionInspector(props: {
               borderColor: C.line,
               boxShadow: floatingElevation(),
             }
-          : {}),
+          : sheetStyle(12)),
         overflow: 'hidden',
       }}
     >

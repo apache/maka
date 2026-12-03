@@ -55,6 +55,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -964,8 +965,7 @@ export function PullRequestTab(props: {
                             <View
                               style={{
                                 padding: 12,
-                                borderRadius: radius(12),
-                                backgroundColor: C.card,
+                                ...sheetStyle(12),
                                 gap: 8,
                               }}
                             >
@@ -998,8 +998,7 @@ export function PullRequestTab(props: {
                             }}
                             style={{
                               padding: 12,
-                              borderRadius: radius(12),
-                              backgroundColor: C.card,
+                              ...sheetStyle(12),
                               alignItems: 'stretch',
                               gap: 8,
                             }}
@@ -1050,8 +1049,7 @@ export function PullRequestTab(props: {
                     <View
                       style={{
                         padding: 12,
-                        borderRadius: radius(12),
-                        backgroundColor: C.card,
+                        ...sheetStyle(12),
                         gap: 8,
                       }}
                     >

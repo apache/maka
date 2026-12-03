@@ -60,6 +60,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -754,10 +755,7 @@ export function ReviewBatchBar(props: {
     <If when={notes().length > 0}>
       <View
         style={{
-          borderRadius: radius(8),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.card,
+          ...sheetStyle(8),
           padding: 8,
           gap: 8,
           flexShrink: 0,
@@ -948,10 +946,7 @@ export function SymbolLocationsDrawer(props: {
       style={{
         height: platform.idiom === 'terminal' ? 10 : 196,
         minHeight: platform.idiom === 'terminal' ? 6 : 120,
-        borderRadius: radius(8),
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        backgroundColor: C.card,
+        ...sheetStyle(8),
         padding: 8,
         gap: 6,
         flexShrink: 0,

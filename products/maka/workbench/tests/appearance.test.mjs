@@ -258,6 +258,26 @@ test('changed main colors derive optional colors for that appearance only', () =
   assert.equal(look.lookShadow(terminal, true), '0px 0px 8px 0px #7ce38b40');
 });
 
+test("a soft line sits between a look's content and its line", () => {
+  const pale = look.readThemeBlock({
+    base: 'default',
+    cssVars: {
+      light: { background: '#ffffff', border: '#c0c0c0' },
+      dark: { background: '#101010' },
+    },
+  }).look;
+  for (const colors of [pale.cssVars.light, pale.cssVars.dark]) {
+    const tokens = look.lookTokens(colors);
+    const content = colors.background ?? tokens.background;
+    const soft = look.contrast(tokens.lineSoft, content);
+    assert.ok(soft > 1, `${tokens.lineSoft} shows on ${content}`);
+    assert.ok(
+      soft < look.contrast(tokens.line, content),
+      `${tokens.lineSoft} is quieter than ${tokens.line}`,
+    );
+  }
+});
+
 test('theme blocks reject missing or malformed cssVars and malformed appearance sections', () => {
   for (const value of [
     { base: 'default', foo: 1 },

@@ -55,6 +55,7 @@ import {
   radius,
   raisedShadow,
   readingTextStyle,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -613,11 +614,16 @@ export function RoomMessageRow(props: {
                       maxWidth: '78%',
                       paddingHorizontal: 15,
                       paddingVertical: 10,
-                      borderRadius: radius(18),
+                      ...(platform.idiom === 'terminal'
+                        ? { borderRadius: radius(18), ...raisedShadow() }
+                        : sheetStyle(18)),
                       borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
-                      backgroundColor: isDeleted() ? C.surface : C.card,
+                      backgroundColor: isDeleted()
+                        ? C.surface
+                        : platform.idiom === 'terminal'
+                          ? C.card
+                          : C.sheet,
                       gap: 6,
-                      ...raisedShadow(),
                     }}
                   >
                     {replyQuoteBlock()}

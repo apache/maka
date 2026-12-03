@@ -59,6 +59,7 @@ import {
   textTooltip,
   fontSizes,
   fontWeights,
+  COMPOSER_TRAY_INSET,
 } from './ui';
 
 export interface RegionFeedbackAction {
@@ -882,41 +883,36 @@ export function InlineCallout(props: {
 }
 
 /**
- * Mode B: Unified top-docked shelf sitting flush on the composer's straight top edge.
+ * What the composer docks above its field: on the desktop, the band of its tray
+ * (`composerTrayStyle`) between the tray's line and the field.
  * Shared by Conversations (ComposerDetails) and Rooms (RoomComposer).
  */
 export function ComposerShelf(props: {
+  /** Unused: the desktop shelf is the composer tray's band, the terminal's a card of its own. */
   inset?: number;
   accessibilityLabel?: string;
   style?: ViewStyle;
   children: JSX.Element;
 }) {
-  const inset = () => props.inset ?? 24;
   return (
     <View
       accessibilityLabel={props.accessibilityLabel}
       style={{
         minHeight: 0,
         flexShrink: 1,
-        backgroundColor: C.card,
         overflow: 'hidden',
         ...(platform.idiom === 'terminal'
           ? {
+              backgroundColor: C.card,
               marginBottom: 16,
               borderWidth: lineWidth(),
               borderColor: C.line,
               borderRadius: radius(12),
             }
           : {
-              // A docked lip on the composer card rather than a second card stacked above it.
-              marginHorizontal: inset(),
-              borderTopWidth: 1,
-              borderLeftWidth: 1,
-              borderRightWidth: 1,
-              borderBottomWidth: 0,
-              borderColor: C.line,
-              borderTopLeftRadius: radius(12),
-              borderTopRightRadius: radius(12),
+              // The band of the composer's tray above its field (`composerTrayStyle`): no fill or
+              // line of its own.
+              marginBottom: COMPOSER_TRAY_INSET,
             }),
         ...props.style,
       }}
@@ -959,7 +955,7 @@ export function ComposerShelfRow(props: {
         paddingHorizontal: 12,
         paddingVertical: 7,
         flexShrink: 0,
-        ...(props.divided ? { borderBottomWidth: 1, borderBottomColor: C.line } : {}),
+        ...(props.divided ? { borderBottomWidth: 1, borderBottomColor: C.lineSoft } : {}),
       }}
     >
       <View style={{ flexShrink: 0 }}>

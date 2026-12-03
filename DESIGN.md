@@ -30,10 +30,11 @@ The [NSH design guide](third-party/nsh/website/docs/design-guides.md) sets the f
 
 ## Surfaces and borders
 
-- Establish depth with surface fills (`background`, `surface`, `raised`) first, a hairline border second, and shadow last.
-- Use at most one separator per boundary—either a fill step, a border line, or a shadow, never two on the same edge.
-- In both light and dark themes, the sidebar sits one step below the main panel, while cards resting on the panel (composer, user bubbles, tool cards, code blocks) sit one step above (`card`, and `cardRaised` for interactive fills inside a card). Components inside the panel consume semantic region tokens from `ui.tsx` rather than raw palette steps.
-- Resting surfaces stay flat. Shadows are reserved for floating overlays (menus, popovers, modal dialogs): `floatingElevation()` (`0 12px 32px -6px`) for what floats and `dialogElevation()` (`0 24px 56px -12px`) for modal dialogs—large, soft and pulled in at the edges so they read as lift rather than outline.
+- Lines, not fills, set containers apart. On the content panel a container (a user message, a tool card, a summary, a settings group, the composer's field) is a sheet: the panel's own fill, a `lineSoft` hairline and a slight lift (`sheetStyle()`). Fills mark state and small inline things: a hovered, pressed or selected row, inline code, a code block, a track, a badge (`card`, `cardRaised`).
+- Two weights of line: `line` frames (the content panel's edge, fields, menus, the composer's field), `lineSoft` sets apart what rests on the panel and divides rows within it. A sheet never sits inside another sheet; inside one, divide with a `lineSoft` rule.
+- In both light and dark themes, the sidebar sits one step below the main panel, and the panel is framed by a `line`. Components inside the panel consume semantic region tokens (`panel`, `sheet`, `card`, `cardRaised`) from `ui.tsx` rather than raw palette steps.
+- The composer has two rings (`composerTrayStyle`, `composerFieldStyle`): a tray in the sidebar's fill with a `lineSoft` line holds what docks above the field (conversation details, warnings) and frames the field, a sheet with the full `line`, `4 pt` inside it with concentric corners.
+- Resting surfaces lift at most by `sheetElevation()` (`0 1px 2px -1px`, light only; in dark the line alone separates). Larger shadows are reserved for floating overlays (menus, popovers, modal dialogs): `floatingElevation()` (`0 12px 32px -6px`) for what floats and `dialogElevation()` (`0 24px 56px -12px`) for modal dialogs—large, soft and pulled in at the edges so they read as lift rather than outline.
 - Avoid decorative gradients, glowing borders, neon accents, glassmorphism, sparkles, or ornamental "thinking" animations. The one exception is the new-conversation mark (`HeroMark`), whose strokes fade to transparent toward the greeting below it: single-color, `muted`, never glowing.
 
 ## Color
@@ -71,7 +72,7 @@ The [NSH design guide](third-party/nsh/website/docs/design-guides.md) sets the f
 - **Spacing scale**: `2, 4, 8, 12, 16, 24, 32`. Tighter spacing binds related parts: parts inside a control sit closer than sibling controls, and sibling controls closer than distinct groups.
 - **Corner radii**: `4` inline, `8` controls, `12` panels and popovers, `16`/`24` large cards and composer surfaces, `full` for circular buttons and pills. Nested corners stay concentric (`inner_radius = outer_radius - inset`).
 - **Control heights**: `24`, `28`, or `32` (default `32`). Containers own their padding; parents own the gap between children—never patch alignment drift with ad-hoc local margins.
-- **Shared axes**: Sibling elements snap to shared edges and centerlines; a 1 px misalignment between intended shared edges is a bug. In the composer (`radius 24`, `inset 8`, `32 pt` round buttons), the `+` icon aligns with the first character of the input, the send button sits equidistant from the right and bottom edges, toolbar items share one centerline, and the composer card aligns flush with both edges of the reading column. Icon buttons and disclosure rows extend `8 pt` outside the reading column so their glyphs land directly on the text edge.
+- **Shared axes**: Sibling elements snap to shared edges and centerlines; a 1 px misalignment between intended shared edges is a bug. In the composer (`radius 24`, `inset 8`, `32 pt` round buttons), the `+` icon aligns with the first character of the input, the send button sits equidistant from the right and bottom edges, toolbar items share one centerline, and the composer's tray aligns flush with both edges of the reading column, its field 4 pt inside. Icon buttons and disclosure rows extend `8 pt` outside the reading column so their glyphs land directly on the text edge.
 
 ## Interactive states
 
@@ -81,7 +82,7 @@ The [NSH design guide](third-party/nsh/website/docs/design-guides.md) sets the f
 
 ## Window shell
 
-The desktop shell forms an inverted L: the sidebar and top strip share the `chrome` base fill, framing a rounded `panel` (`radius 12`, `inset 8` on top, right, and bottom). The sidebar and main panel separate by fill step alone; side-by-side split panes inside the panel separate with a `1 px` `line`.
+The desktop shell forms an inverted L: the sidebar and top strip share the `chrome` base fill, framing a rounded `panel` (`radius 12`, `inset 8` on top, right, and bottom) drawn with a `1 px` `line` frame; side-by-side split panes inside the panel separate with a `1 px` `line`.
 
 Window chrome occupies a single `32 pt` top row: window controls and the sidebar toggle sit above the sidebar (moving into the panel header when the sidebar collapses), while each pane header aligns on the same vertical center—showing title, workspace badge, and a trailing segmented view switcher without repeating the title elsewhere.
 
@@ -110,7 +111,7 @@ Menus, selects, context menus, popovers, and modal dialogs are the only surfaces
 All settings screens compose primitives from [`SettingsPage.tsx`](products/maka/workbench/app/SettingsPage.tsx) without custom per-page layouts:
 
 - Settings occupies the window's inverted-L shell as a peer workspace surface alongside Conversations and Rooms (keeping them mounted so drafts and streaming turns survive). The left rail leads with `Back to app` followed by category destinations (folding above the panel on narrow viewports); the panel header shows the category title (with Back navigation when nested) and at most one primary page action, without a modal close button. `Escape` steps back through nested subpages and unsaved-draft prompts before returning to the app.
-- Grouped rows sit on `card` over `panel` with aligned left text edges: label on the left, control on the right, and helper copy only when the label alone would be ambiguous.
+- Grouped rows sit on a sheet over `panel` with aligned left text edges: label on the left, control on the right, and helper copy only when the label alone would be ambiguous.
 - Switches and discrete pickers apply immediately; text inputs (names, keys, URLs, prompts) and coupled multi-field forms (server/model/proxy configs) commit via a sticky footer `Save` bar that appears once dirty. Navigating away with unsaved edits prompts for confirmation.
 - Pages load on mount and window focus without manual Refresh buttons; failed loads surface an inline `Retry` action and error reason. Healthy rows stay quiet; actionable issues highlight in `warning`.
 

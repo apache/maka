@@ -59,6 +59,7 @@ import {
   controlStyle,
   inputBorderRadius,
   inputTextStyle,
+  sheetStyle,
   shortcut,
 } from './ui';
 import { ChoiceIndicator } from './ChoiceIndicator';
@@ -751,10 +752,7 @@ export function InteractionComposer({
         style={{
           minHeight: 0,
           flexShrink: 1,
-          backgroundColor: C.card,
-          borderRadius: radius(16),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
+          ...sheetStyle(16),
         }}
       >
         <View

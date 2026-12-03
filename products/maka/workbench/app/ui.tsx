@@ -113,6 +113,9 @@ const DARK = {
   warning: '#e7b86b',
   danger: '#f48a8a',
   line: '#2b3037',
+  /** The quieter line around what rests on the content panel: a message, a tool's card, the
+   * composer's field. `line` stays for frames (the panel's edge, fields, menus). */
+  lineSoft: '#252a30',
   /** A fill one step above `raised`: a control pressed or hovered there. Never a look's lines. */
   pressed: '#2b3037',
   /** The sidebar's fill. */
@@ -143,6 +146,7 @@ const LIGHT: typeof DARK = {
   warning: '#9a5b00',
   danger: '#c43c3c',
   line: '#e1e5eb',
+  lineSoft: '#e9ecf0',
   pressed: '#dde2e8',
   sidebar: '#f6f8fa',
   success: '#1f7a3a',
@@ -209,15 +213,18 @@ export const { radius, lineWidth, letterSpacing, raisedShadow, floatingShadow } 
   appearance.look(),
 );
 type Tone = keyof typeof DARK;
-// The desktop window's regions, by fill: the sidebar (`chrome`) sits one step
-// below the content `panel` in both appearances, and what rests on the panel
-// (`card`, then `cardRaised`) steps up from it. What floats (`floating`, its
-// rows' hover `floatingRaised`) sits one step above the panel. The dark panel is `surface`, so
-// there each step is one token higher; terminals keep the light steps.
+// The desktop window's regions. The sidebar (`chrome`) sits one step below the content `panel`
+// in both appearances, and the panel is framed by a `line`. On the panel, fills mark state: a
+// hovered or selected row, inline code, a pressed control (`card`, then `cardRaised`). What rests
+// on the panel as a container (a message, a tool's card, the composer's field) is a `sheet`: the
+// panel's own fill, set apart by `lineSoft` and a slight lift (`sheetStyle()`), not by a fill.
+// What floats (`floating`, its rows' hover `floatingRaised`) sits one step above the panel. The
+// dark panel is `surface`, so there each step is one token higher; terminals keep the light steps.
 const REGIONS = {
   chrome: ['sidebar', 'sidebar'],
   panel: ['background', 'surface'],
   card: ['surface', 'raised'],
+  sheet: ['background', 'surface'],
   cardRaised: ['raised', 'pressed'],
   floating: ['background', 'raised'],
   floatingRaised: ['raised', 'pressed'],
@@ -452,6 +459,45 @@ export const actionFocusStyle = () =>
 export const floatingElevation = () => floatingShadow(`0 12px 32px -6px ${C.shadow}`);
 /** A modal dialog's shadow: the floating one, farther. */
 export const dialogElevation = () => floatingShadow(`0 24px 56px -12px ${C.shadow}`);
+/** The lift under a sheet: a look's own raised shadow, else a short, soft one in a light window
+ * and none in a dark one, where the line alone sets a sheet apart. */
+export const sheetElevation = () => {
+  const shadow = raisedShadow();
+  if ('boxShadow' in shadow) return shadow;
+  return platform.idiom === 'terminal' || isDark()
+    ? {}
+    : { boxShadow: `0 1px 2px -1px ${C.shadow}` };
+};
+/** A container resting on the content panel: a message, a tool's card, a summary. The panel's own
+ * fill, a `lineSoft` line and a slight lift; fills are kept for state. */
+export const sheetStyle = (corner = 12) => ({
+  backgroundColor: C.sheet,
+  borderWidth: lineWidth(),
+  borderColor: C.lineSoft,
+  borderRadius: radius(corner),
+  ...sheetElevation(),
+});
+/** The composer's two rings. The tray, a sidebar-colored band with a soft line, holds what the
+ * conversation docks above the field (its details, a warning) and frames the field, which is a
+ * sheet with the full `line`. `corner` is the field's radius; the tray's is concentric with it.
+ * Terminals draw their own composer. */
+export const COMPOSER_TRAY_INSET = 4;
+export const composerTrayStyle = (corner: number) =>
+  platform.idiom === 'terminal'
+    ? {}
+    : {
+        backgroundColor: C.chrome,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        borderRadius: radius(corner) + COMPOSER_TRAY_INSET,
+        padding: COMPOSER_TRAY_INSET - lineWidth(),
+        ...sheetElevation(),
+      };
+export const composerFieldStyle = () => ({
+  backgroundColor: C.sheet,
+  borderWidth: lineWidth(),
+  borderColor: C.line,
+});
 /** The surface every menu, select, context menu and popover shares. Its inset
  * keeps its rows' radius (8) concentric with its own (12). */
 export const floatingStyle = () => ({

@@ -63,6 +63,7 @@ import {
   secondaryTextStyle,
   textTooltip,
   raisedShadow,
+  sheetStyle,
   fontSizes,
   menuDetailTextStyle,
 } from './ui';
@@ -963,10 +964,20 @@ export function MessageRow({
                         width: userPresentation().kind === 'markdown' ? '78%' : undefined,
                         paddingHorizontal: 16,
                         paddingVertical: compactChat ? 10 : 16,
-                        borderRadius: compactChat ? radius(17) : radius(20),
-                        backgroundColor: highlighted?.() ? C.cardRaised : beside ? C.panel : C.card,
                         gap: 8,
-                        ...raisedShadow(),
+                        ...(platform.idiom === 'terminal'
+                          ? {
+                              borderRadius: compactChat ? radius(17) : radius(20),
+                              ...raisedShadow(),
+                            }
+                          : sheetStyle(compactChat ? 17 : 20)),
+                        backgroundColor: highlighted?.()
+                          ? C.cardRaised
+                          : beside
+                            ? C.panel
+                            : platform.idiom === 'terminal'
+                              ? C.card
+                              : C.sheet,
                       }}
                     >
                       <MessageQuotes quotes={() => row().quotes ?? []} />

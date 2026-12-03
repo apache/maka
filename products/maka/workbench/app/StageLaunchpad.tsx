@@ -40,6 +40,7 @@ import {
   quietActiveStyle,
   quietFocusStyle,
   radius,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -340,8 +341,7 @@ export function StageLaunchpad(props: {
           >
             <View
               style={{
-                borderRadius: radius(12),
-                backgroundColor: C.card,
+                ...sheetStyle(12),
                 padding: 4,
                 gap: 2,
               }}
@@ -526,8 +526,7 @@ export function StageLaunchpad(props: {
                     flexGrow: 1,
                     height: 76,
                     padding: 12,
-                    borderRadius: radius(12),
-                    backgroundColor: C.card,
+                    ...sheetStyle(12),
                     justifyContent: 'space-between',
                     alignItems: 'flex-start',
                   }}
@@ -570,8 +569,7 @@ export function StageLaunchpad(props: {
                       flexGrow: 1,
                       minHeight: 76,
                       padding: 12,
-                      borderRadius: radius(12),
-                      backgroundColor: C.card,
+                      ...sheetStyle(12),
                       justifyContent: 'space-between',
                       alignItems: 'flex-start',
                       gap: 8,
@@ -616,8 +614,7 @@ export function StageLaunchpad(props: {
                         flexGrow: 1,
                         minHeight: 76,
                         padding: 12,
-                        borderRadius: radius(12),
-                        backgroundColor: C.card,
+                        ...sheetStyle(12),
                         justifyContent: 'space-between',
                         alignItems: 'flex-start',
                         gap: 8,

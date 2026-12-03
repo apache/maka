@@ -29,7 +29,7 @@ import {
   type JSX,
 } from 'nsh';
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
-import { C, radius } from './ui';
+import { C, lineWidth, radius } from './ui';
 import { tr } from './locale';
 import { cardTopInset, dialogTop, PANEL_INSET, windowDrag } from './chrome';
 import { WindowDialog } from './ModalDialog';
@@ -265,6 +265,10 @@ export function Workbench(props: {
                 borderRadius: radius(12),
                 overflow: 'hidden',
                 backgroundColor: C.panel,
+                // The panel is framed by a line as well as set apart by fill: the sidebar and
+                // the panel are close in light, and the line keeps the panel's edge crisp.
+                borderWidth: lineWidth(),
+                borderColor: C.line,
               }}
             >
               <ResizablePanelGroup

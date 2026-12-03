@@ -63,7 +63,9 @@ import {
   controlDisabledStyle,
   floatingStyle,
   isDark,
+  lineWidth,
   quietFocusStyle,
+  sheetStyle,
 } from './ui';
 import { Icon } from './Icon';
 import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from './browsing';
@@ -832,14 +834,16 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           disabled={props.switching()}
           onPress={inputAction(props.newConversation, props.selected())}
           style={{
-            backgroundColor: platform.idiom === 'terminal' ? C.raised : 'transparent',
+            // On the desktop a sheet on the sidebar; its padding gives back the line's width so
+            // its icon stays on the rows' lane.
+            ...(platform.idiom === 'terminal'
+              ? { backgroundColor: C.raised, borderRadius: radius(8), paddingHorizontal: 8 }
+              : { ...sheetStyle(8), paddingHorizontal: 8 - lineWidth() }),
             height: navigationRowHeight(),
             flexDirection: 'row',
             gap: 8,
-            paddingHorizontal: 8,
             paddingVertical: 8,
             alignItems: 'center',
-            borderRadius: radius(8),
           }}
           hoverStyle={{ backgroundColor: C.raised }}
           focusStyle={{ backgroundColor: C.pressed }}

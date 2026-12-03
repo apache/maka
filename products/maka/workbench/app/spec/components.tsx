@@ -58,6 +58,7 @@ import {
   quietHoverStyle,
   radius,
   secondaryTextStyle,
+  sheetStyle,
   tooltipStyle,
   tooltipTextStyle,
   fontSizes,
@@ -82,6 +83,11 @@ import {
 import { compareTableCells } from './sort.ts';
 
 const terminal = platform.idiom === 'terminal';
+/** A container in a spec: a sheet on the desktop, a lined card in a terminal. */
+const specSheet = (corner: number) =>
+  terminal
+    ? { backgroundColor: C.card, borderWidth: lineWidth(), borderColor: C.line, borderRadius: 0 }
+    : sheetStyle(corner);
 
 const ActiveTabCtx = context<(() => string) | null>(null);
 
@@ -180,10 +186,7 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
         minWidth: 0,
         padding: pad(),
         gap: 12,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(12),
+        ...specSheet(12),
       }}
     >
       <If when={title() || description() || ctx.hasSlot('header')}>
@@ -304,14 +307,7 @@ function renderBox(ctx: SpecElementRenderContext): JSX.Element {
             | 'space-between'
             | 'space-around') ?? 'flex-start',
         flexGrow: typeof p().grow === 'number' ? (p().grow as number) : undefined,
-        ...(p().bordered
-          ? {
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: terminal ? 0 : radius(8),
-              backgroundColor: C.card,
-            }
-          : {}),
+        ...(p().bordered ? specSheet(8) : {}),
       }}
     >
       {ctx.children()}
@@ -615,7 +611,7 @@ function renderAlert(ctx: SpecElementRenderContext): JSX.Element {
         width: '100%',
         padding: terminal ? 8 : 12,
         gap: 4,
-        backgroundColor: C.card,
+        backgroundColor: terminal ? C.card : C.sheet,
         borderWidth: lineWidth(),
         borderColor: accentColor(),
         borderRadius: terminal ? 0 : radius(10),
@@ -692,10 +688,7 @@ function renderMetric(ctx: SpecElementRenderContext): JSX.Element {
       style={{
         padding: terminal ? 8 : 12,
         gap: 6,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
         minWidth: 0,
       }}
     >
@@ -845,11 +838,8 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
       <View
         style={{
           width: '100%',
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: terminal ? 0 : radius(10),
+          ...specSheet(10),
           overflow: 'hidden',
-          backgroundColor: C.card,
         }}
       >
         <View
@@ -1351,10 +1341,7 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
     <View
       style={{
         width: '100%',
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
-        backgroundColor: C.card,
+        ...specSheet(10),
         overflow: 'hidden',
       }}
     >
@@ -1425,10 +1412,7 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
     <View
       style={{
         width: '100%',
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
-        backgroundColor: C.card,
+        ...specSheet(10),
       }}
     >
       <Button
@@ -1591,10 +1575,7 @@ function renderCarousel(ctx: SpecElementRenderContext): JSX.Element {
         width: '100%',
         padding: 12,
         gap: 10,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
       }}
     >
       <If when={items().length > 0} else={ctx.children()}>
@@ -1673,10 +1654,7 @@ function renderImage(ctx: SpecElementRenderContext): JSX.Element {
         <View
           style={{
             padding: 12,
-            borderRadius: terminal ? 0 : radius(8),
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            backgroundColor: C.card,
+            ...specSheet(8),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
@@ -1790,10 +1768,7 @@ function renderEmptyState(ctx: SpecElementRenderContext): JSX.Element {
         gap: 8,
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
       }}
     >
       <Text style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
@@ -2782,10 +2757,7 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
         width: '100%',
         padding: 12,
         gap: 10,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
         flexDirection: 'row',
         flexWrap: 'wrap',
         alignItems: 'center',

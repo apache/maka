@@ -327,7 +327,7 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               paddingHorizontal: 16,
               paddingVertical: 12,
               borderRadius: radius(20),
-              backgroundColor: C.card,
+              backgroundColor: C.sheet,
               borderWidth: lineWidth(),
               borderColor: C.accent,
             }}

@@ -502,6 +502,7 @@ export type LookTokens = {
   raised: string;
   sidebar: string;
   line: string;
+  lineSoft: string;
   pressed: string;
   text: string;
   secondary: string;
@@ -542,6 +543,7 @@ function deriveTokens(colors: LookColors): LookTokens {
     ...tones,
     sidebar: colors.card ?? below,
     line: colors.border ?? pressed,
+    lineSoft: mix(content, colors.border ?? pressed, 0.6),
     pressed,
     text,
     secondary: mix(text, muted, 0.5),

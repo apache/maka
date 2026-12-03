@@ -75,7 +75,8 @@ import {
   inputTextStyle,
   lineWidth,
   radius,
-  raisedShadow,
+  composerFieldStyle,
+  composerTrayStyle,
   fontSizes,
   fontWeights,
 } from './ui';
@@ -1044,7 +1045,7 @@ export function RoomComposer(props: {
         </Overlay>
       </If>
 
-      <View style={{ flexShrink: 0 }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(20) }}>
         <If when={hasFailure() || hasAttachmentWarning() || hasWaiting()}>
           <ComposerShelf inset={20}>
             <If when={hasFailure()}>
@@ -1099,11 +1100,10 @@ export function RoomComposer(props: {
         <View
           ref={(node) => composerCard.set(node)}
           style={{
-            backgroundColor: C.card,
+            ...composerFieldStyle(),
             borderRadius: radius(20),
             padding: 16,
             gap: 12,
-            ...raisedShadow(),
           }}
         >
           <If when={replyTo() !== null}>

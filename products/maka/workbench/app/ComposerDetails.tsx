@@ -361,7 +361,7 @@ export function ComposerDetails(props: {
             maxHeight: selected() === 'goal' ? windowSize().height / 2 : height(),
             ...(platform.idiom === 'terminal'
               ? { borderTopWidth: 1, borderTopColor: C.line }
-              : { borderBottomWidth: 1, borderBottomColor: C.line }),
+              : { borderBottomWidth: 1, borderBottomColor: C.lineSoft }),
           }}
         >
           {panels[key()].content()}

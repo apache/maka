@@ -53,6 +53,7 @@ import {
   quietHoverStyle,
   radius,
   raisedShadow,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -285,10 +286,8 @@ export function SettingsSection(props: {
       {props.description}
       <View
         style={{
-          backgroundColor: terminal ? undefined : C.card,
-          borderRadius: terminal ? 0 : radius(12),
+          ...(terminal ? { borderRadius: 0, ...raisedShadow() } : sheetStyle(12)),
           overflow: 'hidden',
-          ...raisedShadow(),
         }}
       >
         {/* Every row draws the line above it; the first row's line falls outside the clip. */}

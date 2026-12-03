@@ -19,6 +19,8 @@
 
 import {
   actionFocusStyle,
+  composerFieldStyle,
+  composerTrayStyle,
   displayTextStyle,
   fontSizes,
   fontWeights,
@@ -726,7 +728,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         </View>
       </If>
       {props.request}
-      <View style={{ flexShrink: 0 }}>
+      <View style={{ flexShrink: 0, ...composerTrayStyle(24) }}>
         <If when={props.session() === null && shelfStatuses().length > 0}>
           <ComposerShelf inset={24}>
             <Each of={shelfStatuses()} key="index">
@@ -770,15 +772,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           accessibilityLabel={tr('Conversation composer')}
           style={{
             flexShrink: 0,
-            backgroundColor: platform.idiom === 'terminal' ? C.raised : C.card,
+            ...(platform.idiom === 'terminal'
+              ? { backgroundColor: C.raised, borderWidth: lineWidth(), borderColor: C.line }
+              : composerFieldStyle()),
             borderRadius: cardRadius(),
-            borderWidth: lineWidth(),
-            ...raisedShadow(),
-            borderColor: fileDragging()
-              ? C.accent
-              : platform.idiom === 'terminal'
-                ? C.line
-                : C.card,
+            ...(fileDragging() ? { borderColor: C.accent } : {}),
             ...(platform.idiom === 'terminal'
               ? {
                   paddingHorizontal: 16,
