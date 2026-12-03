@@ -24,7 +24,12 @@
   },
   "resolve": {
     "alias": {
-      "maka/host": "./src/webHost.tsx"
+      "maka/host": "./src/webHost.tsx",
+      "./assets/maka.png": "./assets/maka.png",
+      "../../../../products/maka/workbench/app/assets/maka.png": "./assets/maka.png",
+      "./assets/tray-bold.svg": "./assets/tray-bold.svg",
+      "./assets/tray-line.svg": "./assets/tray-line.svg",
+      "./assets/tray-tile.svg": "./assets/tray-tile.svg"
     }
   },
   "web": {

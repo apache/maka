@@ -54,7 +54,12 @@ import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
 import { rememberInput, historyAtSelection } from './quick-input-history';
-import { GlobalShortcut, Window, currentWindow } from 'nsh/desktop';
+import {
+  GlobalShortcut,
+  Window,
+  currentWindow,
+  isAvailable as desktopAvailable,
+} from 'nsh/desktop';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
@@ -403,10 +408,12 @@ export function Launcher(props: {
   leave(): void;
 }) {
   // A window that does not activate leaves the keyboard with the app in use until focused.
-  const popup = currentWindow();
-  effect(() => {
-    if (props.visible()) popup.focus();
-  });
+  const popup = desktopAvailable ? currentWindow() : null;
+  if (popup) {
+    effect(() => {
+      if (props.visible()) popup.focus();
+    });
+  }
   const commandHeld = signal(false);
   if (platform.os === 'macos') {
     let awaitingInitial = true;
@@ -937,7 +944,7 @@ export function Launcher(props: {
             onLayout={() => {
               if (!returningFromSettings) return;
               returningFromSettings = false;
-              popup.focus();
+              popup?.focus();
               refocus();
             }}
             submitBehavior="submit"
@@ -1388,11 +1395,7 @@ export function QuickLauncher(
       if (request === loadingLibrary) libraryStatus.set(String(reason));
     }
   };
-  const createSession = async (
-    sessionId: string,
-    quickQuestion: boolean,
-    role?: RoleSummary,
-  ) => {
+  const createSession = async (sessionId: string, quickQuestion: boolean, role?: RoleSummary) => {
     const source = await quickHost.query('agent', 'observe', { sessionId });
     const workspace =
       role?.workspace === 'worktree' && source.session.workspace.path

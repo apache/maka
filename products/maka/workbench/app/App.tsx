@@ -63,7 +63,7 @@ import {
   type ConversationSessionHandle,
   type ConversationPreviewHandle,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { currentWindow } from 'nsh/desktop';
+import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
 import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
@@ -192,8 +192,8 @@ function App(
   );
   const selected = computed(() => (selection().kind === 'agent' ? selection().sessionId : null));
   const rootId = computed(() => selection().rootId);
-  const isLocal = () => rootId() === localRootId;
-  const showComputers = signal(saved?.showComputers ?? !isLocal());
+  const isLocal = () => platform.os !== 'web' && rootId() === localRootId;
+  const showComputers = signal(saved?.showComputers ?? (!isLocal() || platform.os === 'web'));
   const computersDialog = signal(false);
   const serverSearch = signal(false);
   const roots = signal<RootInfo[]>([]);
@@ -372,6 +372,21 @@ function App(
     if (live.size !== loads.size) writeLoads.set(live);
     const previous = roots();
     if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
+    if (found.length > 0 && !found.some((root) => root.kind === 'local')) {
+      if (!untracked(showComputers)) showComputers.set(true);
+      const current = untracked(selection);
+      if (current.rootId === localRootId) {
+        const requested = (
+          nativeHost as { preferredRootId?: () => string | null }
+        ).preferredRootId?.();
+        const preferred =
+          (requested ? found.find((root) => root.rootId === requested) : undefined) ??
+          found.find((root) => root.connected) ??
+          found[0]!;
+        setSelection({ rootId: preferred.rootId, sessionId: null, kind: 'agent' });
+        chooseTarget(preferred.rootId);
+      }
+    }
     for (const root of found) {
       if (root.connected) void loadRootWrites(root, navigation);
     }
@@ -434,6 +449,24 @@ function App(
         directoryRefresh = undefined;
       }));
   };
+  const onSelectRoot = (
+    nativeHost as {
+      onSelectRoot?: (listener: (rootId: string) => void) => () => void;
+    }
+  ).onSelectRoot;
+  if (onSelectRoot) {
+    cleanup(
+      onSelectRoot((targetRoot) => {
+        if (!alive || !targetRoot) return;
+        chooseTarget(targetRoot);
+        const generation = ++navigationGeneration;
+        void switchSelection(
+          { rootId: targetRoot, sessionId: null, kind: 'agent' },
+          () => alive && !blocked() && navigationGeneration === generation,
+        );
+      }),
+    );
+  }
   const checkConnections = () => void discover().catch(reportRoots);
   const hasRemote = () => roots().some((root) => root.kind === 'remote');
   const hasReconnectingRemote = computed(() =>
@@ -466,23 +499,25 @@ function App(
     checkConnections,
   );
   checkConnections();
-  const mainWindow = currentWindow();
-  let wasFocused = Boolean(mainWindow.state()?.focused);
-  effect(() => {
-    const focused = Boolean(mainWindow.state()?.focused);
-    if (focused && !wasFocused) {
-      if (hasRemote()) {
-        void Promise.resolve()
-          .then(notifyNetworkChange)
-          .catch(reportRoots)
-          .then(refreshRoots)
-          .catch(reportRoots);
-      } else if (showComputers()) {
-        checkConnections();
+  const mainWindow = desktopAvailable ? currentWindow() : null;
+  if (mainWindow) {
+    let wasFocused = Boolean(mainWindow.state()?.focused);
+    effect(() => {
+      const focused = Boolean(mainWindow.state()?.focused);
+      if (focused && !wasFocused) {
+        if (hasRemote()) {
+          void Promise.resolve()
+            .then(notifyNetworkChange)
+            .catch(reportRoots)
+            .then(refreshRoots)
+            .catch(reportRoots);
+        } else if (showComputers()) {
+          checkConnections();
+        }
       }
-    }
-    wasFocused = focused;
-  });
+      wasFocused = focused;
+    });
+  }
   const plugins = createWorkbenchPlugins(viewRuntime, {
     sessionId: selected,
     showPanel() {
@@ -1018,7 +1053,7 @@ function App(
   };
   const showSession = async (id: string) => {
     if (!(await openSession(id))) return false;
-    mainWindow.focus();
+    mainWindow?.focus();
     return true;
   };
   const connectionDetails = signal(false);
@@ -1298,7 +1333,7 @@ function App(
         void closeLauncher().then((closed) => {
           if (!closed) return;
           shell.openSettings(model, page);
-          mainWindow.focus();
+          mainWindow?.focus();
         });
       },
       dismissRoute: () => false,
@@ -1395,6 +1430,8 @@ function App(
       retryCreation={retryCreation}
       configureServer={() => {
         computersDialog.set(false);
+        const webHost = nativeHost as { openServerConsole?: () => boolean };
+        if (webHost.openServerConsole?.()) return;
         shell.openSettings(undefined, 'remote-access');
       }}
       searchServer={() => {
@@ -1501,7 +1538,7 @@ function App(
           quick={props.quick}
           openSystemPermissions={() => {
             shell.openSettings(undefined, 'system-permissions');
-            mainWindow.focus();
+            mainWindow?.focus();
           }}
           currentSession={() => (isLocal() ? selected() : null)}
           showQuestion={async (id) => {

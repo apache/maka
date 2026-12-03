@@ -38,7 +38,7 @@ import type { JSX, ViewRef } from 'nsh';
 import { Button } from 'nsh/base';
 import { platform, windowSize } from 'nsh';
 import { keymap } from 'nsh';
-import { currentWindow } from 'nsh/desktop';
+import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
   DraftAttachments,
   StagedAttachments,
@@ -114,7 +114,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
   });
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
   const dictationError = createText();
-  if (platform.os === 'macos' && platform.idiom !== 'terminal') {
+  if (desktopAvailable && platform.os === 'macos' && platform.idiom !== 'terminal') {
     void dictationPreferences.initialize();
     cleanup(
       currentWindow().on('focusChange', ({ focused }) => {

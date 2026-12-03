@@ -47,11 +47,27 @@ export function creationTarget(roots: readonly RootInfo[], selectedRootId: strin
 export type CatalogSession = Pick<
   AgentSession,
   'id' | 'kind' | 'title' | 'updatedAt' | 'pinned' | 'activity' | 'workspace'
->;
+> &
+  Partial<
+    Pick<
+      AgentSession,
+      | 'revision'
+      | 'labels'
+      | 'archived'
+      | 'hasActiveChildren'
+      | 'hasUnread'
+      | 'appliedRole'
+      | 'backend'
+    >
+  >;
 export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {
   reference: { id: string };
 };
-export type ScopedCatalogRow = { ref: ScopedSessionRef; session: CatalogSession };
+export type ScopedCatalogRow = {
+  ref: ScopedSessionRef;
+  session: CatalogSession;
+  mirrored?: boolean;
+};
 export type CatalogSource = {
   rootId: string;
   sessions: readonly CatalogSession[];

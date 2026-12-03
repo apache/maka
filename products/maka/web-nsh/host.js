@@ -125,9 +125,13 @@ export async function createHost(player) {
         }
         case 'copyText': {
           const text = String(args?.text ?? '');
-          if (navigator.clipboard?.writeText) {
-            await navigator.clipboard.writeText(text);
-            return true;
+          try {
+            if (navigator.clipboard?.writeText) {
+              await navigator.clipboard.writeText(text);
+              return true;
+            }
+          } catch {
+            return false;
           }
           return false;
         }
@@ -140,6 +144,16 @@ export async function createHost(player) {
         case 'hashSet': {
           const next = String(args?.hash ?? '');
           if (location.hash !== next) location.hash = next;
+          return true;
+        }
+        case 'hashReplace': {
+          const next = String(args?.hash ?? '');
+          const cleanUrl = location.pathname + location.search + next;
+          if (typeof history?.replaceState === 'function') {
+            history.replaceState(null, '', cleanUrl);
+          } else if (location.hash !== next) {
+            location.hash = next;
+          }
           return true;
         }
         case 'createBlobUrl': {

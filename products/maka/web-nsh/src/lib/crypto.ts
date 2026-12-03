@@ -55,17 +55,27 @@ export async function createDeviceEnrollmentProof(inviteToken: string): Promise<
   peerId: string;
   proof: string;
 }> {
-  if (globalThis.crypto?.subtle) {
+  const subtle = (
+    globalThis.crypto as
+      | {
+          subtle?: {
+            generateKey(
+              alg: string,
+              extractable: boolean,
+              usages: string[],
+            ): Promise<{ publicKey: unknown; privateKey: unknown }>;
+            exportKey(format: string, key: unknown): Promise<ArrayBuffer>;
+            sign(alg: string, key: unknown, data: Uint8Array): Promise<ArrayBuffer>;
+          };
+        }
+      | undefined
+  )?.subtle;
+  if (subtle) {
     try {
-      const keyPair = (await crypto.subtle.generateKey('Ed25519', true, [
-        'sign',
-        'verify',
-      ])) as CryptoKeyPair;
-      const rawPublic = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
+      const keyPair = await subtle.generateKey('Ed25519', true, ['sign', 'verify']);
+      const rawPublic = new Uint8Array(await subtle.exportKey('raw', keyPair.publicKey));
       const payload = enrollmentSigningPayload(inviteToken);
-      const signature = new Uint8Array(
-        await crypto.subtle.sign('Ed25519', keyPair.privateKey, payload),
-      );
+      const signature = new Uint8Array(await subtle.sign('Ed25519', keyPair.privateKey, payload));
       return {
         peerId: bytesToHex(rawPublic),
         proof: bytesToHex(signature),

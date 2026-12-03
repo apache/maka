@@ -321,3 +321,7 @@ export function TerminalGrid(props: { text?: string; style?: StyleProp<ViewStyle
     </Scroll>
   );
 }
+
+export function LiveImage(props: { source?: string | null; style?: StyleProp<ViewStyle> }) {
+  return <View style={[{ flex: 1, minHeight: 0 }, props.style]} />;
+}
