@@ -21,6 +21,7 @@ import {
   actionFocusStyle,
   composerFieldStyle,
   composerTrayStyle,
+  COMPOSER_TRAY_INSET,
   displayTextStyle,
   fontSizes,
   fontWeights,
@@ -618,7 +619,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           style={{
             flexShrink: 0,
             gap: compact() ? 8 : noConnections() ? 12 : 16,
-            paddingBottom: noConnections() ? (compact() ? 16 : 24) : 12,
+            // The tray's band counts toward the space under the hero, so the field sits where
+            // it would without one.
+            paddingBottom:
+              (noConnections() ? (compact() ? 16 : 24) : 12) -
+              (platform.idiom === 'terminal' ? 0 : COMPOSER_TRAY_INSET),
             ...(platform.idiom === 'terminal'
               ? {}
               : {
