@@ -721,6 +721,18 @@ function BuiltinServerSection({ owner }: Props) {
                     />
                   </View>
                 </If>
+                <If when={invite()!.role !== 'host' && invite()!.localApiUrl}>
+                  <SettingsRow
+                    label={tr('This computer’s browser')}
+                    description={tr('Opens the local loopback Web Console bound directly to this server.')}
+                    trailing={
+                      <SettingsButton
+                        label={tr('Open in this browser')}
+                        onPress={owner.openBuiltinInviteInBrowser}
+                      />
+                    }
+                  />
+                </If>
                 <SettingsRow
                   label={tr('Invitation link')}
                   detail={
@@ -1265,6 +1277,7 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
                         owner.requestServerRevoke({
                           kind: 'host',
                           scope,
+                          instanceId: dir()!.instanceId,
                           rootId: item().rootId,
                           displayName: item().displayName,
                         })
@@ -1299,6 +1312,7 @@ function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) 
                           owner.requestServerRevoke({
                             kind: 'device',
                             scope,
+                            instanceId: dir()!.instanceId,
                             peerId: item().peerId,
                             displayName: item().displayName,
                           })

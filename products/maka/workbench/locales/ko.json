@@ -3445,5 +3445,8 @@
   "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "이 컴퓨터는 호스트로 등록되어 있지만 데스크톱 앱은 아직 클라이언트로 연결되지 않았습니다. 아래에 기기 초대 링크를 붙여넣어 연결하세요.",
   "Invalid server membership": "잘못된 서버 멤버십",
   "Attach Desktop client (invitation link)": "데스크톱 클라이언트 연결(초대 링크)",
-  "Connect Desktop client": "데스크톱 클라이언트 연결"
+  "Connect Desktop client": "데스크톱 클라이언트 연결",
+  "This computer’s browser": "이 컴퓨터의 브라우저",
+  "Opens the local loopback Web Console bound directly to this server.": "이 서버에 직접 바인딩된 로컬 루프백 웹 콘솔을 엽니다.",
+  "Open in this browser": "이 브라우저에서 열기"
 }

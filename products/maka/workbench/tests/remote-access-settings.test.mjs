@@ -439,6 +439,11 @@ test('openBuiltinWebUrl prefers loopback localWebUrl and in-place invites genera
   await owner.createBuiltinInvite('device');
   assert.equal(owner.builtinInvite()?.role, 'device');
   assert.equal(owner.builtinInvite()?.cliCommand, null);
+  owner.openBuiltinInviteInBrowser();
+  assert.deepEqual(opened, [
+    'http://127.0.0.1:54321/#storage',
+    'http://127.0.0.1:54321/#invite=join_tok',
+  ]);
 });
 
 test('unified join detects invite role hint, joins atomically, and leave resets mode', async (t) => {
@@ -503,6 +508,7 @@ test('mode switcher discards uncommitted builtin draft, triggers leave on Off, a
       throw new Error('Built-in Maka Server is not attached');
     }
     return {
+      instanceId: 'ext-inst-a',
       directoryRevision: 3,
       hosts: [],
       devices: [{ peerId: 'self-peer', displayName: 'My Mac', role: 'control', joinedAtMs: 1 }],
@@ -548,4 +554,33 @@ test('mode switcher discards uncommitted builtin draft, triggers leave on Off, a
   assert.equal(owner.directoryFor('external')?.directoryRevision, 3);
   assert.ok(scopesRequested.includes('builtin'));
   assert.ok(scopesRequested.includes('external'));
+
+  // 4. While Built-in Server B is running AND external client-only membership A exists:
+  //    clicking Off must draft stopping Built-in Server B (NOT trigger external Leave!),
+  //    and clicking Discard must restore selectedMode back to builtin!
+  owner.setMode('off');
+  assert.equal(owner.confirmingLeave(), false);
+  assert.equal(owner.builtinDirty(), true);
+  assert.equal(owner.builtinDraft()?.enabled, false);
+  owner.discard();
+  assert.equal(owner.builtinDirty(), false);
+  assert.equal(owner.mode(), 'builtin');
+
+  // 5. Pending revoke confirmation is invalidated if the target server instance changes.
+  owner.requestServerRevoke({
+    kind: 'device',
+    scope: 'external',
+    instanceId: 'ext-inst-a',
+    peerId: 'other-peer',
+    displayName: 'Old Phone',
+  });
+  assert.ok(owner.serverRevokeTarget());
+  globalThis.remoteFixture.serverDirectory = async (scope) => ({
+    instanceId: scope === 'external' ? 'ext-inst-b' : 'inst-b',
+    directoryRevision: 4,
+    hosts: [],
+    devices: [],
+  });
+  await owner.refresh();
+  assert.equal(owner.serverRevokeTarget(), null);
 });

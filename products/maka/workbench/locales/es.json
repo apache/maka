@@ -3445,5 +3445,8 @@
   "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "Este equipo está registrado como host, pero esta app de escritorio aún no está conectada como cliente. Pega un enlace de invitación de dispositivo abajo para conectar.",
   "Invalid server membership": "Membresía de servidor no válida",
   "Attach Desktop client (invitation link)": "Conectar cliente de escritorio (enlace de invitación)",
-  "Connect Desktop client": "Conectar cliente de escritorio"
+  "Connect Desktop client": "Conectar cliente de escritorio",
+  "This computer’s browser": "Navegador de este equipo",
+  "Opens the local loopback Web Console bound directly to this server.": "Abre la consola web local en loopback vinculada directamente a este servidor.",
+  "Open in this browser": "Abrir en este navegador"
 }

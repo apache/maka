@@ -3445,5 +3445,8 @@
   "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "这台电脑已作为 Host 入网，但当前桌面客户端尚未挂载。在下方粘贴设备邀请链接即可连接。",
   "Invalid server membership": "服务器成员配置无效",
   "Attach Desktop client (invitation link)": "挂载桌面客户端（邀请链接）",
-  "Connect Desktop client": "连接桌面客户端"
+  "Connect Desktop client": "连接桌面客户端",
+  "This computer’s browser": "本机浏览器",
+  "Opens the local loopback Web Console bound directly to this server.": "直接打开绑定到当前服务器的本地回环 Web 控制台。",
+  "Open in this browser": "在本机浏览器打开"
 }

@@ -3758,15 +3758,9 @@ body";
             .expect("LAN HTTPS built-in server must expose loopback local_web_url");
         assert!(local_web.starts_with("http://127.0.0.1:"));
         // Verify loopback HTTP listener serves /api/v1/health cleanly with zero TLS errors
-        // AND publishes the canonical HTTPS server_url so the local Web UI can verify same-instance invites.
+        // and Built-in Server publishes a unique instance_id.
         let local_client = MakaServerClient::new(&local_web, TlsTrust::System).unwrap();
-        let local_health = local_client.health().await.unwrap();
-        assert!(local_health.ok);
-        assert_eq!(
-            local_health.server_url.as_deref(),
-            builtin.server_url.as_deref(),
-            "loopback /api/v1/health must publish the canonical server_url for same-instance invite verification"
-        );
+        assert!(local_client.health().await.unwrap().ok);
         assert!(
             builtin.instance_id.is_some(),
             "running Built-in Server must publish an instance_id"

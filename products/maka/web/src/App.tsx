@@ -61,12 +61,20 @@ const TOKEN_STORAGE_KEY = 'maka.web.token';
 const THEME_STORAGE_KEY = 'maka.web.theme';
 const DIRECTORY_POLL_MS = 15_000;
 
+const ALLOW_PERSISTENT_TOKEN = window.location.protocol === 'https:';
+
 function loadStoredToken(): string | null {
+  // Never auto-replay persisted localStorage bearer tokens over plaintext HTTP origins,
+  // which can be reused across different local server instances / state_dirs.
+  if (!ALLOW_PERSISTENT_TOKEN) {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  }
   return localStorage.getItem(TOKEN_STORAGE_KEY) || sessionStorage.getItem(TOKEN_STORAGE_KEY);
 }
 
 function saveStoredToken(token: string, persist: boolean) {
-  if (persist) {
+  if (ALLOW_PERSISTENT_TOKEN && persist) {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
   } else {
@@ -476,7 +484,7 @@ export function App() {
               title={tr('Language')}
               value={locale}
               onChange={(e) => setLocale(e.target.value as Locale)}
-              className="max-w-[132px] cursor-pointer truncate rounded bg-transparent pr-1 text-xs font-medium text-inherit focus:outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              className="max-w-[132px] cursor-pointer truncate rounded bg-transparent pr-1 text-xs font-medium text-inherit outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
               {SUPPORTED_LOCALES.map((entry) => (
                 <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">

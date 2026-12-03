@@ -105,8 +105,10 @@ pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String>
         } else {
             return Err("built-in Maka Server is running without an API URL".into());
         };
-    if owner.fleet.is_builtin_connected(&instance_id, &connect_url) {
-        return Ok(());
+    match owner.fleet.builtin_attach_state(&instance_id, &connect_url) {
+        maka_app_client::BuiltinAttachState::Attached => return Ok(()),
+        maka_app_client::BuiltinAttachState::Rejected(reason) => return Err(reason),
+        maka_app_client::BuiltinAttachState::Detached => {}
     }
     let invite = match owner
         .client()

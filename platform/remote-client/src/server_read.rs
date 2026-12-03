@@ -59,6 +59,13 @@ impl ServerReadError {
     pub fn is_unauthorized(&self) -> bool {
         matches!(self, Self::Status(StatusCode::UNAUTHORIZED))
     }
+
+    pub fn is_auth_rejected(&self) -> bool {
+        matches!(
+            self,
+            Self::Status(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+        )
+    }
 }
 
 #[derive(Debug, Default)]

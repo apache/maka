@@ -74,8 +74,6 @@ pub struct Health {
     pub ok: bool,
     pub directory_revision: u64,
     pub relay_urls: Vec<RelayEndpoint>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub server_url: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]

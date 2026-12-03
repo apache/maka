@@ -98,8 +98,41 @@ pub struct FleetServerStatus {
     pub device_peer_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuiltinAttachState {
+    Detached,
+    Attached,
+    Rejected(String),
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScopedDirectorySnapshot {
+    pub instance_id: String,
+    #[serde(flatten)]
+    pub snapshot: ServerDirectorySnapshot,
+}
+
 #[derive(Clone)]
 struct EphemeralAttachment {
+    instance_id: String,
+    connection: ServerConnection,
+}
+
+#[derive(Clone)]
+enum EphemeralState {
+    Detached,
+    Attached(EphemeralAttachment),
+    /// This Desktop's identity was rejected/revoked (HTTP 401/403) by this specific built-in
+    /// server instance. Stops repeated invite minting until a new server instance starts.
+    Rejected {
+        instance_id: String,
+        reason: String,
+    },
+}
+
+#[derive(Clone)]
+struct ExternalAttachment {
     instance_id: String,
     connection: ServerConnection,
 }
@@ -109,10 +142,10 @@ pub struct FleetClient {
     local: Client,
     remotes: Arc<StdMutex<BTreeMap<RootId, Registration>>>,
     mutations: OnceCell<RemoteMutations>,
-    server: OnceCell<StdMutex<Option<ServerConnection>>>,
-    /// In-memory connection to this Desktop's own running Built-in Maka Server, keyed by instance_id.
+    server: OnceCell<StdMutex<Option<ExternalAttachment>>>,
+    /// In-memory connection state for this Desktop's own running Built-in Maka Server.
     /// Never overwrites persisted external `server.json` and drops cleanly when Built-in Server stops.
-    ephemeral_server: StdMutex<Option<EphemeralAttachment>>,
+    ephemeral_server: StdMutex<EphemeralState>,
     server_update: Mutex<()>,
     revoked: StdMutex<HashSet<RootId>>,
     shutdown: CancellationToken,
@@ -306,7 +339,7 @@ impl FleetClient {
             remotes: Default::default(),
             mutations: OnceCell::new(),
             server: OnceCell::new(),
-            ephemeral_server: StdMutex::new(None),
+            ephemeral_server: StdMutex::new(EphemeralState::Detached),
             server_update: Mutex::new(()),
             revoked: StdMutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
@@ -348,14 +381,17 @@ impl FleetClient {
         self.local.0.journal.path().with_extension("server.json")
     }
 
-    async fn server(&self) -> Result<&StdMutex<Option<ServerConnection>>> {
+    async fn server(&self) -> Result<&StdMutex<Option<ExternalAttachment>>> {
         self.server
             .get_or_try_init(|| async {
-                Ok(StdMutex::new(
-                    ServerConnection::load(&self.server_path())
-                        .await
-                        .map_err(error)?,
-                ))
+                let loaded = ServerConnection::load(&self.server_path())
+                    .await
+                    .map_err(error)?
+                    .map(|connection| ExternalAttachment {
+                        instance_id: Uuid::new_v4().to_string(),
+                        connection,
+                    });
+                Ok(StdMutex::new(loaded))
             })
             .await
     }
@@ -368,8 +404,16 @@ impl FleetClient {
     }
 
     async fn active_server(&self) -> Result<Option<(ServerConnection, Option<String>)>> {
-        if let Some(ephemeral) = self.ephemeral_server.lock().unwrap().clone() {
-            return Ok(Some((ephemeral.connection, Some(ephemeral.instance_id))));
+        match self.ephemeral_server.lock().unwrap().clone() {
+            EphemeralState::Attached(ephemeral) => {
+                return Ok(Some((ephemeral.connection, Some(ephemeral.instance_id))));
+            }
+            EphemeralState::Rejected { .. } => {
+                // Built-in server is running but rejected this Desktop: do not silently fall back
+                // to a persisted external server while built-in mode is active.
+                return Ok(None);
+            }
+            EphemeralState::Detached => {}
         }
         Ok(self
             .server()
@@ -377,47 +421,78 @@ impl FleetClient {
             .lock()
             .unwrap()
             .clone()
-            .map(|server| (server, None)))
+            .map(|ext| (ext.connection, None)))
     }
 
     async fn server_for_scope(
         &self,
         scope: ServerScope,
-    ) -> Result<(ServerConnection, Option<String>)> {
+    ) -> Result<(ServerConnection, String, bool)> {
         match scope {
-            ServerScope::Builtin => {
-                let ephemeral = self
-                    .ephemeral_server
-                    .lock()
-                    .unwrap()
-                    .clone()
-                    .ok_or("Built-in Maka Server is not attached to this Desktop")?;
-                Ok((ephemeral.connection, Some(ephemeral.instance_id)))
-            }
+            ServerScope::Builtin => match self.ephemeral_server.lock().unwrap().clone() {
+                EphemeralState::Attached(ephemeral) => {
+                    Ok((ephemeral.connection, ephemeral.instance_id, true))
+                }
+                EphemeralState::Rejected { reason, .. } => Err(reason),
+                EphemeralState::Detached => {
+                    Err("Built-in Maka Server is not attached to this Desktop".into())
+                }
+            },
             ServerScope::External => {
-                let server = self
+                let ext = self
                     .server()
                     .await?
                     .lock()
                     .unwrap()
                     .clone()
                     .ok_or("Not connected to an external Maka Server")?;
-                Ok((server, None))
+                Ok((ext.connection, ext.instance_id, false))
             }
         }
     }
 
-    fn invalidate_ephemeral_if_unauthorized(
+    async fn server_for_instance(
         &self,
-        instance_id: Option<&str>,
-        err: &ServerReadError,
-    ) {
-        if let Some(id) = instance_id
-            && err.is_unauthorized()
-        {
-            let mut guard = self.ephemeral_server.lock().unwrap();
-            if guard.as_ref().is_some_and(|a| a.instance_id == id) {
-                *guard = None;
+        scope: ServerScope,
+        expected_instance_id: &str,
+    ) -> Result<(ServerConnection, String, bool)> {
+        let (conn, actual_id, is_builtin) = self.server_for_scope(scope).await?;
+        if actual_id != expected_instance_id {
+            return Err(
+                "The selected Maka Server changed before confirmation; refresh and try again."
+                    .into(),
+            );
+        }
+        Ok((conn, actual_id, is_builtin))
+    }
+
+    fn reject_ephemeral_if_auth_failed(&self, instance_id: &str, err: &ServerReadError) {
+        if err.is_auth_rejected() {
+            let reason = format!(
+                "This Desktop client is no longer authorized on the built-in Maka Server ({err})"
+            );
+            let transitioned = {
+                let mut guard = self.ephemeral_server.lock().unwrap();
+                match &*guard {
+                    EphemeralState::Attached(a) if a.instance_id == instance_id => {
+                        *guard = EphemeralState::Rejected {
+                            instance_id: instance_id.to_owned(),
+                            reason,
+                        };
+                        true
+                    }
+                    EphemeralState::Detached => {
+                        *guard = EphemeralState::Rejected {
+                            instance_id: instance_id.to_owned(),
+                            reason,
+                        };
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if transitioned {
+                self.clear_server_managed_remotes();
             }
         }
     }
@@ -466,7 +541,10 @@ impl FleetClient {
             .await
             .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(server);
+        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
+            instance_id: Uuid::new_v4().to_string(),
+            connection: server,
+        });
         Ok(())
     }
 
@@ -488,20 +566,28 @@ impl FleetClient {
         .await
         .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.server().await?.lock().unwrap() = Some(server);
+        *self.server().await?.lock().unwrap() = Some(ExternalAttachment {
+            instance_id: Uuid::new_v4().to_string(),
+            connection: server,
+        });
         Ok(())
     }
 
-    pub fn is_builtin_connected(&self, instance_id: &str, target_url: &str) -> bool {
+    pub fn builtin_attach_state(&self, instance_id: &str, target_url: &str) -> BuiltinAttachState {
         let target = target_url.trim_end_matches('/');
-        self.ephemeral_server
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|existing| {
-                existing.instance_id == instance_id
-                    && existing.connection.server_url().trim_end_matches('/') == target
-            })
+        match &*self.ephemeral_server.lock().unwrap() {
+            EphemeralState::Attached(existing)
+                if existing.instance_id == instance_id
+                    && existing.connection.server_url().trim_end_matches('/') == target =>
+            {
+                BuiltinAttachState::Attached
+            }
+            EphemeralState::Rejected {
+                instance_id: rejected_id,
+                reason,
+            } if rejected_id == instance_id => BuiltinAttachState::Rejected(reason.clone()),
+            _ => BuiltinAttachState::Detached,
+        }
     }
 
     pub async fn connect_builtin_server(
@@ -510,15 +596,21 @@ impl FleetClient {
         input: ServerEnrollment,
     ) -> Result<()> {
         let _update = self.server_update.lock().await;
-        if self.is_builtin_connected(&instance_id, &input.server_url) {
-            return Ok(());
+        match self.builtin_attach_state(&instance_id, &input.server_url) {
+            BuiltinAttachState::Attached => return Ok(()),
+            BuiltinAttachState::Rejected(reason) => return Err(reason),
+            BuiltinAttachState::Detached => {}
         }
         let identity = self.device_identity().await?;
-        let server = ServerConnection::enroll_ephemeral(&identity, input)
-            .await
-            .map_err(error)?;
+        let server = match ServerConnection::enroll_ephemeral(&identity, input).await {
+            Ok(server) => server,
+            Err(err) => {
+                self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+                return Err(error(err));
+            }
+        };
         self.clear_server_managed_remotes();
-        *self.ephemeral_server.lock().unwrap() = Some(EphemeralAttachment {
+        *self.ephemeral_server.lock().unwrap() = EphemeralState::Attached(EphemeralAttachment {
             instance_id,
             connection: server,
         });
@@ -527,7 +619,13 @@ impl FleetClient {
 
     pub async fn disconnect_builtin_server(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
-        let had = self.ephemeral_server.lock().unwrap().take().is_some();
+        let had = !matches!(
+            std::mem::replace(
+                &mut *self.ephemeral_server.lock().unwrap(),
+                EphemeralState::Detached,
+            ),
+            EphemeralState::Detached
+        );
         if had {
             self.clear_server_managed_remotes();
         }
@@ -540,7 +638,10 @@ impl FleetClient {
             .await
             .map_err(error)?;
         *self.server().await?.lock().unwrap() = None;
-        if self.ephemeral_server.lock().unwrap().is_none() {
+        if matches!(
+            *self.ephemeral_server.lock().unwrap(),
+            EphemeralState::Detached
+        ) {
             self.clear_server_managed_remotes();
         }
         Ok(())
@@ -553,13 +654,11 @@ impl FleetClient {
             .lock()
             .unwrap()
             .as_ref()
-            .map(|server| server.server_url().to_owned());
-        let builtin_instance_id = self
-            .ephemeral_server
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map(|ephemeral| ephemeral.instance_id.clone());
+            .map(|ext| ext.connection.server_url().to_owned());
+        let builtin_instance_id = match &*self.ephemeral_server.lock().unwrap() {
+            EphemeralState::Attached(ephemeral) => Some(ephemeral.instance_id.clone()),
+            EphemeralState::Detached | EphemeralState::Rejected { .. } => None,
+        };
         let identity = self.device_identity().await?;
         Ok(FleetServerStatus {
             server_url: external_url,
@@ -569,34 +668,54 @@ impl FleetClient {
         })
     }
 
-    pub async fn server_directory(&self, scope: ServerScope) -> Result<ServerDirectorySnapshot> {
-        let (server, instance_id) = self.server_for_scope(scope).await?;
-        server.snapshot().await.map_err(|err| {
-            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+    pub async fn server_directory(&self, scope: ServerScope) -> Result<ScopedDirectorySnapshot> {
+        let (server, instance_id, is_builtin) = self.server_for_scope(scope).await?;
+        let snapshot = server.snapshot().await.map_err(|err| {
+            if is_builtin {
+                self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+            }
             error(err)
+        })?;
+        Ok(ScopedDirectorySnapshot {
+            instance_id,
+            snapshot,
         })
     }
 
     pub async fn revoke_server_host(
         &self,
         scope: ServerScope,
+        expected_instance_id: &str,
         root_id: &str,
         purge_mirror: bool,
     ) -> Result<bool> {
-        let (server, instance_id) = self.server_for_scope(scope).await?;
+        let (server, instance_id, is_builtin) = self
+            .server_for_instance(scope, expected_instance_id)
+            .await?;
         server
             .revoke_host(root_id, purge_mirror)
             .await
             .map_err(|err| {
-                self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+                if is_builtin {
+                    self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+                }
                 error(err)
             })
     }
 
-    pub async fn revoke_server_device(&self, scope: ServerScope, peer_id: &str) -> Result<bool> {
-        let (server, instance_id) = self.server_for_scope(scope).await?;
+    pub async fn revoke_server_device(
+        &self,
+        scope: ServerScope,
+        expected_instance_id: &str,
+        peer_id: &str,
+    ) -> Result<bool> {
+        let (server, instance_id, is_builtin) = self
+            .server_for_instance(scope, expected_instance_id)
+            .await?;
         server.revoke_device(peer_id).await.map_err(|err| {
-            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+            if is_builtin {
+                self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+            }
             error(err)
         })
     }
@@ -607,7 +726,9 @@ impl FleetClient {
             .await?
             .ok_or("Maka Server is not configured")?;
         server.mirror(request).await.map_err(|err| {
-            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+            if let Some(id) = instance_id.as_deref() {
+                self.reject_ephemeral_if_auth_failed(id, &err);
+            }
             error(err)
         })
     }
@@ -618,7 +739,9 @@ impl FleetClient {
             return Ok(());
         };
         let directory = Arc::new(server.directory().await.map_err(|err| {
-            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+            if let Some(id) = instance_id.as_deref() {
+                self.reject_ephemeral_if_auth_failed(id, &err);
+            }
             error(err)
         })?);
         self.revoked

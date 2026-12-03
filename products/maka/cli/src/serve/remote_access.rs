@@ -706,6 +706,26 @@ pub(super) async fn supervise(
                     )
                     .await;
                 }
+                // Clear Server-owned shared-config adoption BEFORE deleting maka-server.json so
+                // membership removal is the final commit point: a failure or crash between the
+                // two operations leaves maka-server.json intact for retry and cannot strand stale
+                // shared skills after restart.
+                if let Err(error) = config_sync::clear_adopted(host.root_owner()).await {
+                    if let Some(existing) = existing_membership {
+                        routing = ActiveRouting::Managed(start_sync(
+                            product,
+                            socket,
+                            &ingress,
+                            &stop,
+                            existing,
+                            router.clone(),
+                        ));
+                    }
+                    let _ = reply.send(Err(format!(
+                        "Failed to clear adopted shared server config before leaving: {error}"
+                    )));
+                    continue;
+                }
                 if let Err(error) = Membership::remove(host.root_owner().clone()).await {
                     if let Some(existing) = existing_membership {
                         routing = ActiveRouting::Managed(start_sync(
@@ -718,19 +738,6 @@ pub(super) async fn supervise(
                         ));
                     }
                     let _ = reply.send(Err(error.to_string()));
-                    continue;
-                }
-                if let Err(error) = config_sync::clear_adopted(host.root_owner()).await {
-                    let msg = format!(
-                        "Removed server membership, but failed to clear adopted shared config: {error}"
-                    );
-                    host.set_builtin_server_status(BuiltinServerStatus {
-                        config: active_builtin_config.clone(),
-                        state: BuiltinServerState::Error,
-                        error: Some(msg.clone()),
-                        ..Default::default()
-                    });
-                    let _ = reply.send(Err(msg));
                     continue;
                 }
                 let (next_routing, clear_err) =

@@ -616,8 +616,8 @@ impl ApplicationHost {
     pub async fn fleet_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
         let owner = roots::fleet_owner(&this)?;
         drop(this);
+        // Pure read-only status query: never mints invites or mutates server state during polling.
         execute(owner.clone(), async move {
-            let _ = remote_access::sync_builtin_fleet(&owner).await;
             serde_json::to_value(owner.fleet.server_status().await?)
                 .map_err(|error| error.to_string())
         })
@@ -635,20 +635,7 @@ impl ApplicationHost {
             if scope == maka_app_client::ServerScope::Builtin {
                 remote_access::sync_builtin_fleet(&owner).await?;
             }
-            let snapshot = match owner.fleet.server_directory(scope).await {
-                Ok(snapshot) => snapshot,
-                Err(first_err) if scope == maka_app_client::ServerScope::Builtin => {
-                    // If our ephemeral token was invalidated (e.g. revoked externally),
-                    // re-attach once and retry reading the built-in directory.
-                    remote_access::sync_builtin_fleet(&owner).await?;
-                    owner
-                        .fleet
-                        .server_directory(scope)
-                        .await
-                        .map_err(|_| first_err)?
-                }
-                Err(error) => return Err(error),
-            };
+            let snapshot = owner.fleet.server_directory(scope).await?;
             serde_json::to_value(snapshot).map_err(|error| error.to_string())
         })
         .await
@@ -657,6 +644,7 @@ impl ApplicationHost {
     pub async fn revoke_server_host(
         this: Instance<Self>,
         scope: String,
+        expected_instance_id: String,
         root_id: String,
         purge_mirror: bool,
     ) -> Result<bool, String> {
@@ -664,12 +652,11 @@ impl ApplicationHost {
         let owner = roots::fleet_owner(&this)?;
         drop(this);
         execute(owner.clone(), async move {
-            if scope == maka_app_client::ServerScope::Builtin {
-                remote_access::sync_builtin_fleet(&owner).await?;
-            }
+            // Never auto-rebind to a different server instance during confirmation; enforce the
+            // exact instance_id the user confirmed against.
             let revoked = owner
                 .fleet
-                .revoke_server_host(scope, &root_id, purge_mirror)
+                .revoke_server_host(scope, &expected_instance_id, &root_id, purge_mirror)
                 .await?;
             let _ = owner.fleet.refresh_directory().await;
             Ok(revoked)
@@ -680,16 +667,19 @@ impl ApplicationHost {
     pub async fn revoke_server_device(
         this: Instance<Self>,
         scope: String,
+        expected_instance_id: String,
         peer_id: String,
     ) -> Result<bool, String> {
         let scope = remote_access::parse_server_scope(&scope)?;
         let owner = roots::fleet_owner(&this)?;
         drop(this);
         execute(owner.clone(), async move {
-            if scope == maka_app_client::ServerScope::Builtin {
-                remote_access::sync_builtin_fleet(&owner).await?;
-            }
-            let revoked = owner.fleet.revoke_server_device(scope, &peer_id).await?;
+            // Never auto-rebind to a different server instance during confirmation; enforce the
+            // exact instance_id the user confirmed against.
+            let revoked = owner
+                .fleet
+                .revoke_server_device(scope, &expected_instance_id, &peer_id)
+                .await?;
             let _ = owner.fleet.refresh_directory().await;
             Ok(revoked)
         })

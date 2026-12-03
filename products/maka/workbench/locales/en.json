@@ -3445,5 +3445,8 @@
   "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.",
   "Invalid server membership": "Invalid server membership",
   "Attach Desktop client (invitation link)": "Attach Desktop client (invitation link)",
-  "Connect Desktop client": "Connect Desktop client"
+  "Connect Desktop client": "Connect Desktop client",
+  "This computer’s browser": "This computer’s browser",
+  "Opens the local loopback Web Console bound directly to this server.": "Opens the local loopback Web Console bound directly to this server.",
+  "Open in this browser": "Open in this browser"
 }

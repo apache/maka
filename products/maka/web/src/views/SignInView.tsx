@@ -25,17 +25,36 @@ import { ApiError, joinDeviceWithInvite, MakaServerApi, type WhoAmI } from '../l
 import { createDeviceEnrollmentProof } from '../lib/crypto';
 import { type Locale, SUPPORTED_LOCALES } from '../lib/i18n';
 
+function consumeHashInviteToken(): string {
+  const hash = window.location.hash;
+  if (!hash.startsWith('#invite=')) return '';
+  const raw = hash.slice('#invite='.length);
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch {
+    return '';
+  }
+}
+
 export function SignInView(props: {
   locale: Locale;
   onChangeLocale: (locale: Locale) => void;
   tr: (key: string, params?: Record<string, string | number>) => string;
   onAuthenticated: (token: string, whoami: WhoAmI, persist: boolean) => void;
 }) {
-  const [tab, setTab] = useState<'token' | 'invite'>('token');
+  const allowPersist = window.location.protocol === 'https:';
+  const initialInviteRef = useRef<string | null>(null);
+  if (initialInviteRef.current === null) {
+    initialInviteRef.current = consumeHashInviteToken();
+  }
+  const [tab, setTab] = useState<'token' | 'invite'>(() =>
+    initialInviteRef.current ? 'invite' : 'token',
+  );
   const [token, setToken] = useState('');
-  const [inviteInput, setInviteInput] = useState('');
+  const [inviteInput, setInviteInput] = useState(() => initialInviteRef.current ?? '');
   const [deviceName, setDeviceName] = useState(() => defaultDeviceName());
-  const [persist, setPersist] = useState(true);
+  const [persist, setPersist] = useState(allowPersist);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [mismatchOrigin, setMismatchOrigin] = useState<string | null>(null);
@@ -81,37 +100,15 @@ export function SignInView(props: {
         const targetUrl = new URL(parsed.serverUrl);
         const targetOrigin = targetUrl.origin;
         if (targetOrigin !== window.location.origin) {
-          // When opened over the built-in server's loopback HTTP listener, verify via
-          // same-origin /api/v1/health whether this listener belongs to the exact same
-          // server instance that issued the HTTPS invite before accepting it locally.
-          let sameInstanceLoopback = false;
-          const host = window.location.hostname;
-          if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') {
-            try {
-              const healthRes = await fetch('/api/v1/health', { cache: 'no-store' });
-              if (healthRes.ok) {
-                const health = (await healthRes.json()) as { serverUrl?: string };
-                if (health.serverUrl && new URL(health.serverUrl).origin === targetOrigin) {
-                  sameInstanceLoopback = true;
-                }
-              }
-            } catch {
-              sameInstanceLoopback = false;
-            }
-          }
-          if (!sameInstanceLoopback) {
-            setMismatchOrigin(
-              targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:'
-                ? targetOrigin
-                : null,
-            );
-            setError(
-              props.tr('This invite belongs to {origin}. Open that server to join.', {
-                origin: targetOrigin,
-              }),
-            );
-            return;
-          }
+          setMismatchOrigin(
+            targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:' ? targetOrigin : null,
+          );
+          setError(
+            props.tr('This invite belongs to {origin}. Open that server to join.', {
+              origin: targetOrigin,
+            }),
+          );
+          return;
         }
         inviteToken = parsed.inviteToken;
       }
@@ -168,7 +165,7 @@ export function SignInView(props: {
               title={props.tr('Language')}
               value={props.locale}
               onChange={(e) => props.onChangeLocale(e.target.value as Locale)}
-              className="max-w-[116px] cursor-pointer truncate rounded bg-transparent text-xs font-medium text-inherit focus:outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
+              className="max-w-[116px] cursor-pointer truncate rounded bg-transparent text-xs font-medium text-inherit outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
               {SUPPORTED_LOCALES.map((entry) => (
                 <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">
@@ -218,15 +215,17 @@ export function SignInView(props: {
                 />
               </label>
 
-              <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
-                <input
-                  type="checkbox"
-                  checked={persist}
-                  onChange={(e) => setPersist(e.target.checked)}
-                  className="h-4 w-4 rounded accent-accent"
-                />
-                <span>{props.tr('Stay signed in')}</span>
-              </label>
+              {allowPersist && (
+                <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
+                  <input
+                    type="checkbox"
+                    checked={persist}
+                    onChange={(e) => setPersist(e.target.checked)}
+                    className="h-4 w-4 rounded accent-accent"
+                  />
+                  <span>{props.tr('Stay signed in')}</span>
+                </label>
+              )}
 
               {error && (
                 <div
@@ -278,15 +277,17 @@ export function SignInView(props: {
                 />
               </label>
 
-              <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
-                <input
-                  type="checkbox"
-                  checked={persist}
-                  onChange={(e) => setPersist(e.target.checked)}
-                  className="h-4 w-4 rounded accent-accent"
-                />
-                <span>{props.tr('Stay signed in')}</span>
-              </label>
+              {allowPersist && (
+                <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
+                  <input
+                    type="checkbox"
+                    checked={persist}
+                    onChange={(e) => setPersist(e.target.checked)}
+                    className="h-4 w-4 rounded accent-accent"
+                  />
+                  <span>{props.tr('Stay signed in')}</span>
+                </label>
+              )}
 
               {error && (
                 <div

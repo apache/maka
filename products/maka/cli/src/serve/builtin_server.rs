@@ -181,21 +181,6 @@ impl BuiltinRunning {
     }
 }
 
-async fn pick_loopback_http_port(config: &BuiltinServerConfig) -> u16 {
-    let preferred = config.api_port.checked_add(1000).unwrap_or(0);
-    if preferred >= 1024
-        && preferred != config.api_port
-        && preferred != config.relay_port
-        && config.quic_port != Some(preferred)
-        && tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, preferred))
-            .await
-            .is_ok()
-    {
-        return preferred;
-    }
-    0
-}
-
 fn shell_quote(value: &str) -> String {
     if value
         .bytes()
@@ -523,14 +508,11 @@ pub(super) async fn start(
             config
                 .quic_port
                 .map(|port| SocketAddr::from((bind_ip, port))),
-            // Also bind a loopback-only HTTP listener (preferring a deterministic port to keep
-            // local Web Console localStorage stable across restarts, falling back to ephemeral :0)
-            // so local Desktop Web UI clicks and local FleetClient attachment work with zero
-            // browser cert warnings while external URLs, invitations, and relays stay HTTPS.
-            Some(SocketAddr::from((
-                Ipv4Addr::LOCALHOST,
-                pick_loopback_http_port(&config).await,
-            ))),
+            // Also bind an ephemeral loopback-only HTTP listener (:0 isolates each instance
+            // into a fresh browser origin) so local Desktop Web UI clicks and local FleetClient
+            // attachment work with zero browser cert warnings while external URLs, invitations,
+            // and relays stay HTTPS.
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             Some(SocketAddr::from((bind_ip, config.api_port))),
             Some(tls),
             staged,

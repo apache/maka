@@ -121,6 +121,7 @@ type BuiltinServerDraft = {
 export type BuiltinServerInviteRole = 'host' | 'device' | 'any';
 export type ActiveBuiltinInvite = {
   serverUrl: string;
+  localApiUrl?: string | null;
   token: string;
   certSha256: string | null;
   role: BuiltinServerInviteRole;
@@ -154,13 +155,14 @@ export type ServerDeviceEntry = {
   hostRootId?: string | null;
 };
 export type ServerDirectorySnapshot = {
+  instanceId: string;
   directoryRevision: number;
   hosts: ServerHostEntry[];
   devices: ServerDeviceEntry[];
 };
 export type ServerRevokeTarget =
-  | { kind: 'host'; scope: ServerScope; rootId: string; displayName: string }
-  | { kind: 'device'; scope: ServerScope; peerId: string; displayName: string };
+  | { kind: 'host'; scope: ServerScope; instanceId: string; rootId: string; displayName: string }
+  | { kind: 'device'; scope: ServerScope; instanceId: string; peerId: string; displayName: string };
 export type RemoteAccessMode = 'off' | 'builtin' | 'join';
 
 function parseCsvList(raw: string): string[] {
@@ -336,6 +338,7 @@ export function createRemoteAccessSettings() {
   const discardAll = () => {
     if (dirty() && status()) reset(status()!.config);
     if (builtinDirty() && builtinStatus()) resetBuiltin(builtinStatus()!.config);
+    selectedMode.set(null);
     actionError.set('');
     builtinError.set('');
   };
@@ -370,10 +373,20 @@ export function createRemoteAccessSettings() {
       if (run !== generation) return;
       targetDir.set(snapshot);
       targetErr.set('');
+      const pending = serverRevokeTarget();
+      if (pending && pending.scope === scope && pending.instanceId !== snapshot.instanceId) {
+        serverRevokeTarget.set(null);
+        serverRevokeError.set('');
+      }
     } catch (error) {
       if (run !== generation) return;
       targetDir.set(null);
       targetErr.set(String(error));
+      const pending = serverRevokeTarget();
+      if (pending && pending.scope === scope) {
+        serverRevokeTarget.set(null);
+        serverRevokeError.set('');
+      }
     }
   };
 
@@ -627,9 +640,11 @@ export function createRemoteAccessSettings() {
       joinError.set('');
       const bDraft = builtinDraft();
       const bLive = builtinStatus();
-      if (next === 'off' && hasExternalConnection()) {
+      if (next === 'off' && bLive?.state !== 'running' && hasExternalConnection()) {
         // Never leave the user on an "Off" screen while still joined to an external server;
         // route directly into the explicit Leave Server confirmation flow.
+        // When the Built-in Server IS running, clicking Off stops the Built-in Server first
+        // without touching any persisted external server.json membership.
         selectedMode.set('join');
         confirmingLeave.set(true);
         return;
@@ -657,6 +672,15 @@ export function createRemoteAccessSettings() {
     dismissBuiltinInvite() {
       builtinInvite.set(null);
       builtinInviteError.set('');
+    },
+    openBuiltinInviteInBrowser() {
+      const active = builtinInvite();
+      const baseUrl = active?.localApiUrl;
+      if (!active || !baseUrl) return;
+      const target = baseUrl.replace(/\/+$/, '') + '/#invite=' + encodeURIComponent(active.token);
+      void openUrl(target).catch((error) => {
+        builtinInviteError.set(String(error));
+      });
     },
     async createBuiltinInvite(role: 'host' | 'device') {
       if (builtinInviteBusy() || typeof host.builtinServerInvite !== 'function') return;
@@ -773,7 +797,7 @@ export function createRemoteAccessSettings() {
         await host.leaveMakaServer();
         if (run !== generation) return;
         confirmingLeave.set(false);
-        selectedMode.set('off');
+        selectedMode.set(null);
         externalDirectory.set(null);
         externalDirectoryError.set('');
         await load(generation, true);
@@ -802,9 +826,9 @@ export function createRemoteAccessSettings() {
       serverRevokeError.set('');
       try {
         if (target.kind === 'host') {
-          await host.revokeServerHost(target.scope, target.rootId, false);
+          await host.revokeServerHost(target.scope, target.instanceId, target.rootId, false);
         } else {
-          await host.revokeServerDevice(target.scope, target.peerId);
+          await host.revokeServerDevice(target.scope, target.instanceId, target.peerId);
         }
         if (run !== generation) return;
         serverRevokeTarget.set(null);

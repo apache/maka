@@ -1301,7 +1301,7 @@ function LiveSessionPane(props: {
                   );
                   if (match) setSelectedBackend(match.selection);
                 }}
-                className="h-8 max-w-[220px] truncate rounded-[8px] bg-transparent px-2 text-[13px] text-secondary transition-colors hover:bg-pressed hover:text-ink focus:outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 md:max-w-[260px]"
+                className="h-8 max-w-[220px] truncate rounded-[8px] bg-transparent px-2 text-[13px] text-secondary transition-colors hover:bg-pressed hover:text-ink outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2 md:max-w-[260px]"
               >
                 {props.models.map((choice) => {
                   const key = backendKey(choice.selection);
