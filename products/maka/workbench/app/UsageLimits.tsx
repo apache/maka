@@ -30,7 +30,7 @@ import {
   HOUR_SECONDS,
   MINUTE_SECONDS,
   remainingShare,
-  USAGE_BAR_MAX_WIDTH,
+  TABLE_GRID_COLUMNS,
   usageSeverity,
   WEEK_SECONDS,
   type UsageLayoutMode,
@@ -229,8 +229,10 @@ function UsageLimitsSkeleton() {
       delay={0}
       label={tr('Loading usage limits…')}
       style={{
+        width: '100%',
+        minWidth: 0,
         display: 'grid',
-        gridTemplateColumns: `84px minmax(48px, ${USAGE_BAR_MAX_WIDTH}px) 32px 54px`,
+        gridTemplateColumns: TABLE_GRID_COLUMNS,
         columnGap: 12,
         rowGap: 8,
         alignItems: 'center',
@@ -244,8 +246,8 @@ function UsageLimitsSkeleton() {
             <SkeletonBlock width={i === 0 ? 84 : 56} height={11} radius={3} />
           </View>
           <SkeletonBlock width="100%" height={4} radius={2} />
-          <SkeletonBlock width={32} height={11} radius={3} />
-          <SkeletonBlock width={54} height={11} radius={3} />
+          <SkeletonBlock width={32} height={11} radius={3} style={{ justifySelf: 'end' }} />
+          <SkeletonBlock width={54} height={11} radius={3} style={{ justifySelf: 'end' }} />
         </>
       ))}
     </SkeletonGroup>
@@ -412,53 +414,32 @@ export function UsageLimitsList(props: {
                   </Text>
                 </If>
                 <If when={summary() !== null}>
-                  <If
-                    when={mode() === 'table'}
-                    else={
-                      <View
-                        style={{
-                          gridColumn: '1 / -1',
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: columnGap(),
-                          minWidth: 0,
-                        }}
-                      >
-                        <Text style={[{ ...secondaryCaption(), flexShrink: 1 }, truncate]}>
-                          {summaryLabel()}
-                        </Text>
-                        <Text
-                          style={[
-                            {
-                              ...numericRight,
-                              color: summaryColor(),
-                              flexShrink: 0,
-                            },
-                            singleLine,
-                          ]}
-                        >
-                          {summaryValue()}
-                        </Text>
-                      </View>
-                    }
+                  <View
+                    style={{
+                      gridColumn: '1 / -1',
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                      gap: columnGap(),
+                      minWidth: 0,
+                    }}
                   >
-                    <Text style={[{ gridColumn: '1 / 3', ...secondaryCaption() }, truncate]}>
+                    <Text style={[{ ...secondaryCaption(), flexShrink: 1, minWidth: 0 }, truncate]}>
                       {summaryLabel()}
                     </Text>
                     <Text
                       style={[
                         {
-                          gridColumn: '3 / -1',
                           ...numericRight,
                           color: summaryColor(),
+                          flexShrink: 0,
                         },
                         singleLine,
                       ]}
                     >
                       {summaryValue()}
                     </Text>
-                  </If>
+                  </View>
                 </If>
                 <If when={metric() !== null}>
                   <Text
@@ -523,7 +504,7 @@ export function UsageLimitsList(props: {
                         tooltip={textTooltip(() =>
                           resetAt() !== null ? formatResetTooltip(resetAt()!) : undefined,
                         )}
-                        style={[{ ...numericRight, color: C.muted }, singleLine]}
+                        style={[{ ...numericRight, color: C.muted }, truncate]}
                       >
                         {resetAt() !== null ? formatResetText(resetAt()!) : ''}
                       </Text>

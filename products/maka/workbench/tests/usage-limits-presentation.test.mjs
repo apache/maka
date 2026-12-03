@@ -24,6 +24,7 @@ import {
   formatRelativeReset,
   formatUsageBalance,
   remainingShare,
+  TABLE_GRID_COLUMNS,
   usageSeverity,
   WEEK_SECONDS,
 } from '../app/usageLimitsPresentation.ts';
@@ -61,8 +62,9 @@ test('describeUsageLayout deduplicates groups and collapses redundant singletons
     'table',
     periodLabel,
   );
+  assert.equal(TABLE_GRID_COLUMNS, '140px minmax(48px, 180px) 44px 72px');
   for (const table of [layout, single, balanceOnly]) {
-    assert.equal(table.gridTemplateColumns, '140px 180px 44px 64px');
+    assert.equal(table.gridTemplateColumns, TABLE_GRID_COLUMNS);
     assert.equal(table.hasResetColumn, true);
     assert.equal(table.disabledSpan, 3);
   }

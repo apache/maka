@@ -29,7 +29,7 @@ export const HOUR_SECONDS = 3_600;
 export const DAY_SECONDS = 86_400;
 export const WEEK_SECONDS = 7 * DAY_SECONDS;
 export const USAGE_BAR_MAX_WIDTH = 180;
-const TABLE_GRID_COLUMNS = `140px ${USAGE_BAR_MAX_WIDTH}px 44px 64px`;
+export const TABLE_GRID_COLUMNS = `140px minmax(48px, ${USAGE_BAR_MAX_WIDTH}px) 44px 72px`;
 
 const defaultBalanceFormat = (v: number) => String(Math.round(v * 100) / 100);
 
