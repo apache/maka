@@ -1704,6 +1704,7 @@ function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) 
     <View
       style={{
         flex: 1,
+        flexDirection: 'column',
         minHeight: 0,
         display: props.visible() ? 'flex' : 'none',
         opacity,

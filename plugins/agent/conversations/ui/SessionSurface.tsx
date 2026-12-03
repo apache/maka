@@ -310,17 +310,6 @@ export type ConversationWindow = {
   ): boolean;
 };
 
-export function conversationStageStyle(compact: boolean, automationsOpen: boolean) {
-  return compact
-    ? ({ flexShrink: 1, minHeight: 0 } as const)
-    : ({
-        flex: 1,
-        flexDirection: 'column',
-        minHeight: 0,
-        display: automationsOpen ? 'none' : 'flex',
-      } as const);
-}
-
 // A pane opened beside the main one shares its catalog read and leaves the
 // window title, notifications, menu and app-wide shortcuts to the main pane.
 let nextConversationToastOwner = 1;
@@ -3473,7 +3462,18 @@ export function createConversationUi(
                 }}
               />
             </If>
-            <View style={conversationStageStyle(Boolean(input.compact), automationsOpen())}>
+            <View
+              style={
+                input.compact
+                  ? { flexShrink: 1, minHeight: 0 }
+                  : {
+                      flex: 1,
+                      flexDirection: 'column',
+                      minHeight: 0,
+                      display: automationsOpen() ? 'none' : 'flex',
+                    }
+              }
+            >
               <If when={selected() === null && input.compact === undefined}>
                 <View>
                   <Header
