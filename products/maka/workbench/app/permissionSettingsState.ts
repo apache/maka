@@ -17,11 +17,17 @@
  * under the License.
  */
 
-import { signal } from 'nsh';
+import { signal, type NotificationPermission } from 'nsh';
 import type { Output } from './host';
 import { tr, type MessageKey } from './locale';
 
-export type Grant = 'microphone' | 'screen_recording' | 'accessibility' | 'disk' | 'files';
+export type Grant =
+  | 'notifications'
+  | 'microphone'
+  | 'screen_recording'
+  | 'accessibility'
+  | 'disk'
+  | 'files';
 type Microphone = 'granted' | 'denied' | 'notDetermined' | 'restricted' | 'unknown';
 export type DesktopStatus =
   | { supported: false }
@@ -49,11 +55,19 @@ interface Client {
   performPermissionSetting(subject: Subject, action: Action, grant: Grant): Promise<void>;
 }
 export const names: Record<Grant, MessageKey> = {
+  notifications: 'permissionSettings.notifications',
   microphone: 'Microphone',
   accessibility: 'Accessibility',
   screen_recording: 'Screen & System Audio Recording',
   files: 'Files and folders',
   disk: 'Full disk access',
+};
+
+const notificationStatuses: Record<NotificationPermission, MessageKey> = {
+  default: 'Not requested',
+  granted: 'Allowed',
+  denied: 'Denied',
+  unavailable: 'Unavailable',
 };
 export function statusLabel(state: Microphone | boolean | undefined) {
   switch (state) {
@@ -210,6 +224,7 @@ export function createPermissionSettings(client: Client) {
   }
   async function act(subject: Subject, action: Action, grant: Grant) {
     if (!active || busy() || (subject === 'host' && !host()?.local)) return;
+    if (grant === 'notifications' && (subject !== 'desktop' || action !== 'open')) return;
     const d = desktop();
     if (subject === 'desktop' && !d?.supported) return;
     if (
@@ -259,9 +274,11 @@ export function createPermissionSettings(client: Client) {
       if (token === generation)
         actionError.set(
           action === 'open'
-            ? tr('Open System Settings → Privacy & Security → {permission}.', {
-                permission: tr(names[grant]),
-              })
+            ? grant === 'notifications'
+              ? tr('Open System Settings → Notifications.')
+              : tr('Open System Settings → Privacy & Security → {permission}.', {
+                  permission: tr(names[grant]),
+                })
             : action === 'restart'
               ? tr('permissionGuide.restartFailed')
               : String(e),
@@ -308,5 +325,59 @@ export function createPermissionSettings(client: Client) {
     },
     back: () => false,
     navigation: () => 'system-permissions',
+  };
+}
+
+interface NotificationClient {
+  permission(): Promise<NotificationPermission>;
+  requestPermission(): Promise<NotificationPermission>;
+}
+
+export function createNotificationPermissionRow(
+  owner: ReturnType<typeof createPermissionSettings>,
+  notifications: NotificationClient,
+) {
+  const status = signal<NotificationPermission | null>(null);
+  const busy = signal(false);
+  const error = signal('');
+  async function update(request = false) {
+    if (busy() || (request && (owner.busy() || status() !== 'default'))) return;
+    busy.set(true);
+    error.set('');
+    try {
+      status.set(await (request ? notifications.requestPermission() : notifications.permission()));
+    } catch (reason) {
+      status.set(null);
+      error.set(String(reason));
+    } finally {
+      busy.set(false);
+    }
+  }
+  const requestable = () => status() === 'default';
+  const blocked = () => status() === 'denied';
+  const canOpenSettings = () => !!owner.desktop()?.supported;
+  const disabled = () => busy() || owner.busy();
+  return {
+    status,
+    busy,
+    error,
+    update,
+    requestable,
+    blocked,
+    canOpenSettings,
+    disabled,
+    descriptionKey: (): MessageKey =>
+      blocked()
+        ? 'permissionSettings.notificationsDenied'
+        : 'permissionSettings.notificationsPurpose',
+    statusKey: (): MessageKey => {
+      const current = status();
+      return current ? notificationStatuses[current] : busy() ? 'Loading…' : 'Unknown';
+    },
+    settingsTone: (): 'primary' | 'quiet' => (blocked() ? 'primary' : 'quiet'),
+    openSettings: () => {
+      if (busy()) return Promise.resolve();
+      return owner.act('desktop', 'open', 'notifications');
+    },
   };
 }

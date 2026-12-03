@@ -141,6 +141,9 @@ pub(super) fn desktop() -> Result<Value, String> {
 }
 
 pub(super) fn panel_url(grant: &str) -> Result<String, String> {
+    if grant == "notifications" {
+        return Ok("x-apple.systempreferences:com.apple.Notifications-Settings.extension".into());
+    }
     let pane = match grant {
         "microphone" => "Privacy_Microphone",
         "accessibility" => "Privacy_Accessibility",
@@ -322,11 +325,56 @@ mod tests {
         assert!(!local_subject("b", "b", "a", true));
         assert!(!local_subject("a", "b", "a", true));
     }
+    #[test]
+    fn panel_url_maps_allowlisted_grants() {
+        assert_eq!(
+            panel_url("notifications").unwrap(),
+            "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
+        );
+        assert_eq!(
+            panel_url("microphone").unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+        );
+        assert_eq!(
+            panel_url("accessibility").unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+        );
+        assert_eq!(
+            panel_url("screen_recording").unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        );
+        assert_eq!(
+            panel_url("files").unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
+        );
+        assert_eq!(
+            panel_url("disk").unwrap(),
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
+        );
+        assert!(panel_url("camera").is_err());
+        assert!(panel_url("notifications?id=com.example.app").is_err());
+    }
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn desktop_action_rejects_request_for_notifications() {
+        assert_eq!(
+            desktop_action("request", "notifications").await,
+            Err("Unknown desktop grant".into())
+        );
+    }
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn unsupported_desktop() {
         assert_eq!(desktop().unwrap(), json!({"supported":false}));
         assert!(desktop_grant("accessibility").is_err());
         assert!(desktop_app().1.is_none());
+    }
+    #[cfg(not(target_os = "macos"))]
+    #[tokio::test]
+    async fn unsupported_desktop_action_rejects_notifications_open() {
+        assert_eq!(
+            desktop_action("open", "notifications").await,
+            Err("Requires macOS".into())
+        );
     }
 }
