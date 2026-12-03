@@ -22,10 +22,11 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 
 let sequence = 0;
-async function setup(t, saved = null) {
+async function setup(t, saved = null, platform = {}) {
   let storage = saved;
   const events = [];
   const fixture = {
+    platform,
     async getItem() {
       return storage;
     },
@@ -43,7 +44,7 @@ async function setup(t, saved = null) {
   globalThis.__iconFixture = fixture;
   const modules = {
     'maka/host': 'export const host = globalThis.__iconFixture;',
-    nsh: 'export const platform = {}; export const Storage = globalThis.__iconFixture; export function signal(value) {const read=()=>value; read.set=n=>{value=n;}; return read;}',
+    nsh: 'export const platform = globalThis.__iconFixture.platform; export const Storage = globalThis.__iconFixture; export function signal(value) {const read=()=>value; read.set=n=>{value=n;}; return read;}',
   };
   const id = ++sequence;
   const hooks = registerHooks({
@@ -55,17 +56,31 @@ async function setup(t, saved = null) {
       };
     },
   });
-  const restart = async () => {
+  const load = async () => {
     delete globalThis[Symbol.for('maka.appIcons')];
-    return (await import(new URL('../app/appIcons.ts?test=' + ++sequence, import.meta.url)))
-      .appIcons;
+    return import(new URL('../app/appIcons.ts?test=' + ++sequence, import.meta.url));
   };
   t.after(() => {
     hooks.deregister();
     delete globalThis.__iconFixture;
     delete globalThis[Symbol.for('maka.appIcons')];
   });
-  return { icons: await restart(), restart, events, fixture };
+  const { appIcons: icons, supportsAppIcon } = await load();
+  return { icons, supportsAppIcon, restart: async () => (await load()).appIcons, events, fixture };
+}
+
+for (const [os, desktop, idiom, supported] of [
+  ['windows', true, 'desktop', true],
+  ['macos', true, 'desktop', true],
+  ['linux', true, 'desktop', false],
+  ['windows', true, 'terminal', false],
+  ['macos', true, 'terminal', false],
+  ['windows', false, 'desktop', false],
+]) {
+  test(`app icon availability: ${os}, desktop=${desktop}, ${idiom}`, async (t) => {
+    const { supportsAppIcon } = await setup(t, null, { os, desktop, idiom });
+    assert.equal(supportsAppIcon, supported);
+  });
 }
 
 test('one icon survives restart and mode changes, split restores each slot independently', async (t) => {

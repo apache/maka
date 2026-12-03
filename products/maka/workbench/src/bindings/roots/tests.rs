@@ -418,3 +418,20 @@ async fn remote_permission_request_reaches_the_desktop_with_no_local_application
     remote.close().await;
     local.close().await;
 }
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[tokio::test]
+async fn app_icon_change_reports_unsupported_platform_without_a_data_directory() {
+    let local = Running::start("Local").await;
+    let bindings = Bindings::new(local.client.clone(), Handle::current());
+    let host = Instance::new(ApplicationHost {
+        owner: bindings.owner.clone(),
+        client: ApplicationClient::Root,
+        initial_session: None,
+    });
+    let error = crate::bindings::app_icons::apply(host, None, "sky".into())
+        .await
+        .unwrap_err();
+    assert_eq!(error, "App icon changes require macOS or Windows");
+    local.close().await;
+}

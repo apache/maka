@@ -28,12 +28,12 @@ use std::{
 };
 use uuid::Uuid;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 const BUILT_INS: &[(&str, &[u8], &[u8])] = &[];
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 const BUILT_INS: &[(&str, &[u8], &[u8])] = include!(concat!(env!("OUT_DIR"), "/app-icons.rs"));
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "macos", windows, test))]
 const FALLBACK_ID: &str = "sky";
 
 #[derive(Clone, JsObject)]
@@ -149,6 +149,15 @@ fn preview(id: String, png: &[u8]) -> Preview {
     }
 }
 
+fn thumbnail(path: &Path) -> Result<Vec<u8>, Error> {
+    let image = decode(&read_capped(path)?)?;
+    let mut png = Cursor::new(Vec::new());
+    image
+        .thumbnail(96, 96)
+        .write_to(&mut png, ImageFormat::Png)?;
+    Ok(png.into_inner())
+}
+
 pub fn list(dir: &Path) -> Result<Vec<Preview>, Error> {
     let mut icons: Vec<_> = BUILT_INS
         .iter()
@@ -173,18 +182,14 @@ pub fn list(dir: &Path) -> Result<Vec<Preview>, Error> {
     }
     paths.sort_unstable();
     for (id, path) in paths {
-        let image = match read_capped(&path).and_then(|bytes| decode(&bytes)) {
-            Ok(image) => image,
+        let png = match thumbnail(&path) {
+            Ok(png) => png,
             Err(error) => {
                 eprintln!("maka-workbench: skipping app icon {id}: {error}");
                 continue;
             }
         };
-        let mut png = Cursor::new(Vec::new());
-        image
-            .thumbnail(96, 96)
-            .write_to(&mut png, ImageFormat::Png)?;
-        icons.push(preview(id, png.get_ref()));
+        icons.push(preview(id, &png));
     }
     Ok(icons)
 }
@@ -269,10 +274,32 @@ pub async fn apply(
         .await
         .map_err(|error| error.to_string())?
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // Sky is the geometric mark embedded in the Windows executable.
+        let png = if id.starts_with("custom:") {
+            let thumb = run(this, data_dir, move |dir| {
+                thumbnail(&custom_path(&dir, &id)?)
+            })
+            .await?;
+            Some(std::borrow::Cow::Owned(thumb))
+        } else {
+            BUILT_INS
+                .iter()
+                .find(|(name, _, _)| *name == id && *name != FALLBACK_ID)
+                .map(|(_, art, _)| std::borrow::Cow::Borrowed(*art))
+        };
+        run_on_main_thread(move || {
+            nsh_platform_windows::set_application_icon(png.as_deref())
+                .map_err(|err| err.to_string())
+        })
+        .await
+        .map_err(|err| err.to_string())?
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         let _ = (this, data_dir, id);
-        Err("App icon changes require macOS".into())
+        Err("App icon changes require macOS or Windows".into())
     }
 }
 
@@ -412,14 +439,15 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "macos")]
-    fn ships_the_official_dock_catalog_with_thumbnails() -> Result<(), Error> {
+    #[cfg(any(target_os = "macos", windows))]
+    fn ships_the_official_app_icon_catalog_with_thumbnails() -> Result<(), Error> {
         let tmp = tempfile::tempdir()?;
         let icons = list(&tmp.path().join("empty"))?;
         assert_eq!(icons.len(), 40);
         assert_eq!(icons[0].id, "default");
         for (_, art, thumb) in BUILT_INS {
-            assert_eq!(image::load_from_memory(art)?.dimensions(), (1024, 1024));
+            let native = if cfg!(windows) { 96 } else { 1024 };
+            assert_eq!(image::load_from_memory(art)?.dimensions(), (native, native));
             assert_eq!(image::load_from_memory(thumb)?.dimensions(), (96, 96));
         }
         let sky = BUILT_INS

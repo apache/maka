@@ -769,11 +769,17 @@ pub(crate) fn has_own_icon() -> bool {
     unsafe { LoadIconW(Some(instance()), PCWSTR(1 as _)) }.is_ok()
 }
 
+/// Register a top-level window after installing its startup icon, so a later reset can restore it.
+pub(crate) fn set_icon(hwnd: HWND, path: Option<&std::path::Path>) {
+    set_startup_icon(hwnd, path);
+    crate::window_icons::opened(hwnd);
+}
+
 /// Gives the top-level `hwnd` the app's icon from the `.ico` file `path`
 /// (the large one at `SM_CXICON`, the small one at `SM_CXSMICON`, at its
 /// DPI) when the executable has none of its own. The icons are loaded once
 /// per file and size and kept for the process: the windows share them.
-pub(crate) fn set_icon(hwnd: HWND, path: Option<&std::path::Path>) {
+fn set_startup_icon(hwnd: HWND, path: Option<&std::path::Path>) {
     thread_local! {
         static LOADED: RefCell<Vec<(std::path::PathBuf, i32, HICON)>> =
             const { RefCell::new(Vec::new()) };
@@ -1192,6 +1198,7 @@ unsafe extern "system" fn window_proc(
         return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
     };
     if msg == WM_NCDESTROY {
+        crate::window_icons::closed(hwnd);
         // SAFETY: frees the box stored at `WM_NCCREATE`, once.
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
