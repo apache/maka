@@ -33,7 +33,8 @@ test('tocLayoutMode picks docked on wide margins, compact only when left gutter 
 });
 
 test('a left turn rail reserves its hit area before docking the chapter list', () => {
-  const mode = (listWidth) => tocLayoutMode({ listWidth, railInset: 44, leftRailInset: 44, terminal: false });
+  const mode = (listWidth) =>
+    tocLayoutMode({ listWidth, railInset: 44, leftRailInset: 44, terminal: false });
   assert.deepEqual(mode(1400), { kind: 'docked', width: 220, left: 56 });
   assert.equal(mode(1200).kind, 'compact');
 });

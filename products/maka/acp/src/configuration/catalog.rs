@@ -117,6 +117,7 @@ mod tests {
         ModelsPage::Ready {
             revision,
             choices: vec![ModelChoice {
+                provider_id: None,
                 tools: None,
                 limits: None,
                 selection: ModelSelection {

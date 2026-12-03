@@ -3861,13 +3861,17 @@ fn auto_focus(surface: &Rc<Surface>, input: &Rc<InputState>) {
                 .cx
                 .get()
                 .is_some_and(|(_, view, _)| view.ns().window().is_some() && !view.can_reach());
-            let editor = input.editor.borrow().clone();
-            let mounted = editor.responder().window().is_some();
-            if !blocked && !mounted && frames < 120 {
+            let window = input.editor.borrow().responder().window();
+            if !blocked
+                && (window
+                    .as_ref()
+                    .is_some_and(|window| crate::window::awaiting_first_frame(surface, window))
+                    || (window.is_none() && frames < 120))
+            {
                 return true;
             }
             input.focus_pending.set(false);
-            if !blocked && mounted {
+            if !blocked && window.is_some() {
                 input.focus_editor(Some(surface), false);
             }
         }
@@ -3903,10 +3907,12 @@ pub(crate) fn end_batch(surface: &Rc<Surface>) {
             .cx
             .get()
             .is_some_and(|(_, view, _)| view.ns().window().is_some() && !view.can_reach());
-        let editor = input.editor.borrow().clone();
+        let window = input.editor.borrow().responder().window();
         if blocked {
             input.focus_pending.set(false);
-        } else if editor.responder().window().is_some() {
+        } else if window
+            .is_some_and(|window| !crate::window::awaiting_first_frame(surface, &window))
+        {
             input.focus_pending.set(false);
             input.focus_editor(Some(surface), false);
         } else {

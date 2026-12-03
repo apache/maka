@@ -379,8 +379,10 @@ async fn retrying_create_room_after_a_lost_receipt_opens_the_original_room() {
         let workspace = remote._dir.path().canonicalize().unwrap().join("workspace");
         let workspace = format!("text: {}", workspace.display());
         let open_create = |app: &mut Headless| {
-            app.wait_for("label:New Chat").unwrap();
-            app.press("label:New Chat").unwrap();
+            // The header and empty-list button both open this form.
+            let new_chat = "label:New Chat >> nth=0";
+            app.wait_for(new_chat).unwrap();
+            app.press(new_chat).unwrap();
             app.wait_for(&workspace).unwrap();
             app.press("label:Room").unwrap();
             app.wait_for_gone("text:Loading…", Duration::from_secs(3))
