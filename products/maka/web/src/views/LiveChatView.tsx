@@ -926,7 +926,6 @@ function LiveSessionPane(props: {
           return;
         }
 
-        hasLoadedRef.current = true;
         setObservation(obs);
         throughRef.current = obs.through;
 
@@ -956,6 +955,7 @@ function LiveSessionPane(props: {
           );
           if (
             !mountedRef.current ||
+            epoch !== snapshotEpochRef.current ||
             seq !== snapshotSeqRef.current ||
             roomWindowRef.current.windowEpoch !== capturedWindowEpoch
           ) {
@@ -974,18 +974,24 @@ function LiveSessionPane(props: {
             roomStaleAnchorsRef.current.clear();
           }
           setRoomPageParticipants(hist.page.participants ?? []);
+          setEntries([]);
+          setBeforeCursor(null);
+          hasLoadedRef.current = true;
+          setLoading(false);
           try {
             const state = await client.agentQuery('roomState', {
               sessionId: props.sessionId,
             });
-            if (mountedRef.current && seq === snapshotSeqRef.current) {
+            if (
+              mountedRef.current &&
+              epoch === snapshotEpochRef.current &&
+              seq === snapshotSeqRef.current
+            ) {
               setRoomMembers(state.members ?? []);
             }
           } catch {
             // Fall back to page participants if roomState is momentarily unavailable.
           }
-          setEntries([]);
-          setBeforeCursor(null);
 
           // Mark all raw prefix anchors (1:1 with Host's 48-row DB pages, including slid-off items
           // and prior tombstones) with a monotonic dirty generation, then lazily reconcile only the
@@ -1032,6 +1038,8 @@ function LiveSessionPane(props: {
           if (!snapshotPendingRef.current && previewAcc.current.snapshot().awaitingHistoryHandoff) {
             setPreview(previewAcc.current.clearHandoff());
           }
+          hasLoadedRef.current = true;
+          setLoading(false);
         }
         setError('');
       } catch (cause) {
@@ -1042,7 +1050,7 @@ function LiveSessionPane(props: {
         }
         setError(cause instanceof Error ? cause.message : String(cause));
       } finally {
-        if (showSpinner && mountedRef.current && epoch === snapshotEpochRef.current) {
+        if (mountedRef.current && epoch === snapshotEpochRef.current) {
           setLoading(false);
         }
       }
