@@ -210,6 +210,10 @@ impl ApiProvider {
             .map_err(|error| error.to_string())?;
         if self.facts.base_url.is_empty()
             && matches!(
+                self.facts.model_discovery,
+                facts::discovery::ModelDiscovery::Protocol { .. }
+            )
+            && matches!(
                 self.facts.runtime_adapter,
                 facts::adapter::RuntimeAdapter::OpenaiChat {}
                     | facts::adapter::RuntimeAdapter::OpenaiResponses { .. }

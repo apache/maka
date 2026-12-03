@@ -878,6 +878,7 @@ fn custom_openai_endpoints_advertise_a_versioned_example_base() {
         ),
         ("new-api", Some("https://api.example.com/v1")),
         ("sub2api", Some("https://api.example.com/v1")),
+        ("cloudflare-workers-ai", None),
         ("anthropic-compatible", None),
         ("openai", None),
         ("ollama", None),

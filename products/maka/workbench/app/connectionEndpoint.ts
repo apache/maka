@@ -45,10 +45,10 @@ const apiPath = (value: string) => {
 
 /**
  * The example to show when a bare host root is entered where the provider's
- * example carries an API path. The entered value is never rewritten: some
+ * example is a `/v1` base. The entered value is never rewritten: some
  * services do serve their API at the root.
  */
 export function bareRootExample(descriptor: EndpointDescriptor, value: string): string | undefined {
   const example = endpointExample(descriptor);
-  return example && apiPath(example) && apiPath(value) === '' ? example : undefined;
+  return example && apiPath(example) === '/v1' && apiPath(value) === '' ? example : undefined;
 }

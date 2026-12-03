@@ -57,4 +57,10 @@ test('only a bare host root gets the versioned example hint', () => {
   ])
     assert.equal(bareRootExample(custom, value), undefined, value);
   assert.equal(bareRootExample(plain, 'https://relay.example'), undefined);
+  for (const other of ['https://api.example.com/ai/v1', 'https://api.example.com/v2']) {
+    const schema = { properties: { baseUrl: { type: 'string', examples: [other] } } };
+    const descriptor = { ...custom, configurationSchema: schema };
+    assert.equal(baseUrlPlaceholder(descriptor), other);
+    assert.equal(bareRootExample(descriptor, 'https://relay.example'), undefined, other);
+  }
 });
