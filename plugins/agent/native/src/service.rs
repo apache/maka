@@ -427,6 +427,14 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "testScheduleScript" => json_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                encode(
+                    owner
+                        .test_schedule_script(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "saveFile" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
                 encode(owner.save_file(decode(input)?, &context).await?)
@@ -961,16 +969,42 @@ impl Handler for Agent {
                     }
                 }
             }),
-            "schedules" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.schedules(decode(input)?).await?)
+            "schedules" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.schedules(decode(input)?, context.scope()).await?)
             }),
             "watchSchedules" => json_rpc(&mut args, |owner, input, context| async move {
                 let mut changes = owner.schedule_changes();
                 let query: ScheduleRead = decode(input)?;
+                if matches!(
+                    query,
+                    ScheduleRead::PreviewDiscovery { .. } | ScheduleRead::PreviewSchedule { .. }
+                ) {
+                    return Err("scheduler_watch_unsupported".into());
+                }
+                let mut last_count: Option<(u32, u32, bool)> = None;
                 loop {
                     changes.borrow_and_update();
-                    let value = encode(owner.schedules(query.clone()).await?)?;
-                    context.emit(value).await?;
+                    let payload = owner.schedules(query.clone(), context.scope()).await?;
+                    let should_emit = match &payload {
+                        Schedules::SessionCount {
+                            active,
+                            paused,
+                            has_error,
+                            ..
+                        } => {
+                            let observed = (*active, *paused, *has_error);
+                            if last_count == Some(observed) {
+                                false
+                            } else {
+                                last_count = Some(observed);
+                                true
+                            }
+                        }
+                        _ => true,
+                    };
+                    if should_emit {
+                        context.emit(encode(payload)?).await?;
+                    }
                     tokio::select! {
                         biased;
                         _ = context.scope().cancellation.cancelled() => return Err("scheduler_observation_cancelled".into()),

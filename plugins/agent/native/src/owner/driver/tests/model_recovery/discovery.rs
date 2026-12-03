@@ -1890,6 +1890,184 @@ async fn discovery_desktop_lists_only_its_plans_and_tracks_the_original_worker()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schedules_read_grant_cannot_run_test_schedule_script_and_mutation_enforces_sandbox_floor()
+{
+    let server = MockAiBuilder::new().interactive(2).start().await.unwrap();
+    let mut f = Fixture::new(&server).await;
+    let client = f.rig.client.as_ref().unwrap();
+
+    // A consumer granted only agent.schedules can read schedules & session counts...
+    let listed = call(
+        client,
+        "schedules_readonly",
+        "schedules",
+        json!({"kind": "list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["kind"], "page");
+    let count = call(
+        client,
+        "schedules_readonly",
+        "schedules",
+        json!({"kind": "session_count", "sessionId": f.bot}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count["kind"], "session_count");
+    assert_eq!(count["active"], 0);
+
+    // ...but MUST NOT be able to invoke testScheduleScript.
+    let denied = call(
+        client,
+        "schedules_readonly",
+        "testScheduleScript",
+        json!({
+            "sessionId": f.bot,
+            "source": "console.log(true);",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("Application method is not granted"),
+        "unexpected error: {denied}"
+    );
+
+    // Authorized caller with testScheduleScript grant reaches execution (returns structured result, never denied by auth).
+    let ran = call(
+        client,
+        "agent",
+        "testScheduleScript",
+        json!({
+            "sessionId": f.bot,
+            "source": "console.log(true);",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ran.get("ok").and_then(Value::as_bool).is_some(), "{ran}");
+
+    // Caller sandbox_floor is intersected with target/saved sandbox ceiling, and agent identity is rejected.
+    let owner = f.owner();
+    let workspace_path = f.rig.directory.path().join("workspace");
+    let issuer = maka_capabilities::call::Issuer::default();
+    let agent_scope = issuer
+        .issue(
+            maka_capabilities::call::Identity::Agent {
+                execution: maka_agent_facts::durable::ExecutionIdentity {
+                    session_id: f.bot.clone(),
+                    turn_id: "turn".into(),
+                    run_id: maka_agent_facts::durable::RunId::new(),
+                },
+                operation_id: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+    let agent_err = owner
+        .test_schedule_script(
+            maka_agent_api::contract::ScheduleScriptTest {
+                session_id: f.bot.clone(),
+                source: "console.log(true);".into(),
+                task_id: None,
+            },
+            &agent_scope,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(agent_err, "scheduler_use_tool");
+
+    // Verify caller sandbox_floor narrowing takes effect when capturing the script sandbox.
+    let mut restricted_scope = issuer
+        .issue(
+            maka_capabilities::call::Identity::Native,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+    let canonical_ws = std::fs::canonicalize(&workspace_path).unwrap();
+    let denied_file = canonical_ws.join("discovery.txt");
+    restricted_scope
+        .restrict_sandbox(&maka_sandbox::Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy {
+                default: maka_sandbox::filesystem::Access::Write,
+                rules: vec![maka_sandbox::filesystem::Rule::exact(
+                    denied_file.clone(),
+                    maka_sandbox::filesystem::Access::Deny,
+                )],
+                deny_globs: vec![],
+            },
+            network: maka_sandbox::Network::Denied,
+        })
+        .unwrap();
+    let bot_session = owner.session(&f.bot).await.unwrap();
+    let captured = owner
+        .capture_sandbox(&bot_session.configuration, restricted_scope.sandbox_floor())
+        .await
+        .unwrap();
+    match captured {
+        maka_sandbox::Sandbox::Managed { filesystem, .. } => {
+            let compiled = filesystem.compile().unwrap();
+            assert_eq!(
+                compiled.access(&denied_file),
+                maka_sandbox::filesystem::Access::Deny
+            );
+        }
+        other => panic!("expected managed sandbox after floor intersection, got {other:?}"),
+    }
+
+    // Archived target session is rejected.
+    let created = call(
+        client,
+        "agent",
+        "create",
+        json!({
+            "workspace": {"kind": "directory", "path": workspace_path},
+            "title": "To archive",
+            "labels": []
+        }),
+    )
+    .await
+    .unwrap();
+    let sid = created["session"]["id"].as_str().unwrap().to_string();
+    let rev = created["session"]["revision"].as_u64().unwrap();
+    call(
+        client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": sid,
+            "expectedRevision": rev,
+            "action": "archive"
+        }),
+    )
+    .await
+    .unwrap();
+    let archived_err = call(
+        client,
+        "agent",
+        "testScheduleScript",
+        json!({
+            "sessionId": sid,
+            "source": "console.log(true);",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        archived_err
+            .to_string()
+            .contains("scheduler_authorization_changed"),
+        "unexpected archived error: {archived_err}"
+    );
+
+    drop(owner);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discovery_code_mode_completion_needs_a_tool_result_inside_exec() {
     let mut server = MockAiBuilder::new().interactive(16).start().await.unwrap();
     let mut f = Fixture::configured(&server, &[], true, false).await;

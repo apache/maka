@@ -122,6 +122,31 @@ impl Schedule {
         self.next_due(after, zone, None)
     }
 
+    /// Compute up to `count` upcoming fire timestamps strictly after `after`
+    /// using the named IANA timezone, validating both schedule and timezone.
+    pub fn preview_next(
+        &self,
+        after: i64,
+        timezone: &str,
+        count: usize,
+    ) -> Result<Vec<i64>, Error> {
+        self.validate()?;
+        let zone = TimeZone::get(timezone)?;
+        let mut out = Vec::with_capacity(count);
+        let mut cursor = after;
+        for _ in 0..count {
+            let Some(next) = self.next_after(cursor, &zone)? else {
+                break;
+            };
+            out.push(next);
+            cursor = next;
+            if matches!(self, Self::Once { .. }) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn next_due(
         &self,
         after: i64,
@@ -408,6 +433,62 @@ mod tests {
                 .next_after(1000, &ny)
                 .unwrap(),
             None
+        );
+    }
+
+    #[test]
+    fn preview_next_computes_multiple_occurrences_and_rejects_invalid_inputs() {
+        let cron = Schedule::Cron {
+            expression: "0 9 * * 1-5".into(),
+            start_at: ms("2026-01-01T00:00:00Z"),
+        };
+        let next = cron
+            .preview_next(ms("2026-09-18T08:00:00Z"), "UTC", 3)
+            .unwrap();
+        assert_eq!(
+            next,
+            vec![
+                ms("2026-09-18T09:00:00Z"),
+                ms("2026-09-21T09:00:00Z"),
+                ms("2026-09-22T09:00:00Z"),
+            ]
+        );
+
+        let monthly = Schedule::Calendar {
+            recurrence: Recurrence::Monthly,
+            anchor_at: ms("2024-01-31T09:00:00Z"),
+        };
+        let clamped = monthly
+            .preview_next(ms("2026-02-01T00:00:00Z"), "UTC", 3)
+            .unwrap();
+        assert_eq!(
+            clamped,
+            vec![
+                ms("2026-02-28T09:00:00Z"),
+                ms("2026-03-31T09:00:00Z"),
+                ms("2026-04-30T09:00:00Z"),
+            ]
+        );
+
+        let once = Schedule::Once {
+            run_at: ms("2026-09-19T09:00:00Z"),
+        };
+        assert_eq!(
+            once.preview_next(ms("2026-09-18T09:00:00Z"), "UTC", 3)
+                .unwrap(),
+            vec![ms("2026-09-19T09:00:00Z")]
+        );
+        assert!(
+            cron.preview_next(ms("2026-09-18T08:00:00Z"), "Invalid/Zone", 3)
+                .is_err()
+        );
+        assert!(
+            Schedule::Cron {
+                expression: "not a cron".into(),
+                start_at: 0,
+            }
+            .preview_next(0, "UTC", 3)
+            .is_err()
         );
     }
 }

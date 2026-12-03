@@ -71,7 +71,7 @@ import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
-import { Automations } from './Automations';
+
 import {
   desktopSidebarGroups,
   groupWorkspace,
@@ -139,6 +139,10 @@ export type WorkspaceBrowserProps = {
   projectActionBusy?(): boolean;
   /** Open the persistent Bot; absent when the Bot mode is not offered. */
   openBot?(expectedSessionId: string | null): void;
+  /** Whether the Automations workspace is currently shown in the main pane. */
+  automationsActive?(): boolean;
+  /** Open the Automations workspace in the main pane. */
+  openAutomations?(): void;
   /** The Bot Session, listed only through its own entry. */
   botSession?(): string | null | undefined;
   /** The conversations the Bot created; the running and waiting ones show under its entry. */
@@ -301,8 +305,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     color: selected && platform.idiom !== 'terminal' ? C.text : navText(),
     fontWeight: selected && platform.idiom !== 'terminal' ? fontWeights.medium : undefined,
   });
+  const automationsSelected = () => Boolean(props.automationsActive?.());
   const botSelected = () =>
-    props.botSession?.() != null && props.selected() === props.botSession?.();
+    !automationsSelected() &&
+    props.botSession?.() != null &&
+    props.selected() === props.botSession?.();
   // Desktop rows hold one line; the terminal's also name the workspace.
   const rowHeight = () => (compact() ? 32 : platform.idiom === 'terminal' ? 48 : 36);
   const navigationRowHeight = () => (platform.idiom === 'terminal' && !compact() ? 40 : 32);
@@ -330,7 +337,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const shownBotWorkers = () => activeBotWorkers().slice(0, botWorkerCap);
   const moreBotWorkers = () => Math.max(0, activeBotWorkers().length - botWorkerCap);
   const choosingWorkspace = signal(false);
-  const automationsOpen = signal(false);
+
   const moreFeaturesOpen = signal(false);
   const projectMenusOpen = signal(0);
   const addingProject = () => Boolean(props.addingProject?.());
@@ -485,6 +492,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   // Highlight the open conversation only when it actually has a rendered row;
   // otherwise highlight its visible root without inserting a row.
   const highlightedId = computed(() => {
+    if (automationsSelected()) return null;
     const id = props.selected();
     if (!id) return null;
     const rendered = renderedSessionIds();
@@ -590,7 +598,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     navigationTarget?.focus();
   };
   const escape = () => {
-    if (actions() || automationsOpen() || moreFeaturesOpen()) return;
+    if (actions() || moreFeaturesOpen()) return;
     if (choosingWorkspace()) {
       choosingWorkspace.set(false);
       navigationTarget?.focus();
@@ -690,7 +698,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       botSelected() ||
       activeBotWorkers().length > 0);
   const showAutomationsNav = () =>
-    platform.idiom === 'terminal' || sidebarPreferences.isPinned('automations');
+    props.openAutomations !== undefined &&
+    (platform.idiom === 'terminal' ||
+      sidebarPreferences.isPinned('automations') ||
+      automationsSelected());
   const showRoomsNav = () =>
     props.openRooms !== undefined &&
     (platform.idiom === 'terminal' || sidebarPreferences.isPinned('rooms'));
@@ -720,16 +731,20 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           },
         ]
       : []),
-    {
-      id: 'automations' as const,
-      icon: 'activity' as const,
-      label: tr('Automations'),
-      disabled: props.connectionLost(),
-      open: () => {
-        setMoreFeaturesOpen(false);
-        automationsOpen.set(true);
-      },
-    },
+    ...(props.openAutomations !== undefined
+      ? [
+          {
+            id: 'automations' as const,
+            icon: 'activity' as const,
+            label: tr('Automations'),
+            disabled: props.connectionLost(),
+            open: () => {
+              setMoreFeaturesOpen(false);
+              props.openAutomations?.();
+            },
+          },
+        ]
+      : []),
     ...(props.openRooms !== undefined
       ? [
           {
@@ -946,7 +961,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     title: worker().title || tr('Untitled conversation'),
                   })}
                   disabled={props.switching()}
-                  selected={props.selected() === worker().id}
+                  selected={!automationsSelected() && props.selected() === worker().id}
                   onPress={inputAction(select, { id: worker().id, origin: props.selected() })}
                   style={{
                     flex: 1,
@@ -955,7 +970,10 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     gap: 8,
                     paddingHorizontal: 8,
                     borderRadius: radius(8),
-                    backgroundColor: props.selected() === worker().id ? C.raised : 'transparent',
+                    backgroundColor:
+                      !automationsSelected() && props.selected() === worker().id
+                        ? C.raised
+                        : 'transparent',
                   }}
                   hoverStyle={{ backgroundColor: C.raised }}
                   focusStyle={{ backgroundColor: C.raised }}
@@ -1010,23 +1028,29 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         <If when={showAutomationsNav()}>
           <Button
             accessibilityLabel={tr('Automations')}
+            selected={automationsSelected()}
             disabled={props.connectionLost()}
-            onPress={() => automationsOpen.set(true)}
+            onPress={() => props.openAutomations?.()}
             style={{
-              ...controlStyle(),
+              backgroundColor: automationsSelected()
+                ? platform.idiom === 'terminal'
+                  ? C.line
+                  : C.raised
+                : 'transparent',
+              height: navigationRowHeight(),
               flexDirection: 'row',
-              alignItems: 'center',
               gap: 8,
               paddingHorizontal: 8,
-              height: navigationRowHeight(),
+              paddingVertical: 8,
+              alignItems: 'center',
               borderRadius: radius(8),
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: C.raised }}
+            focusStyle={{ backgroundColor: C.pressed }}
             disabledStyle={controlDisabledStyle}
           >
             <Icon name="activity" color={navIcon()} />
-            <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
+            <Text style={{ ...selectedNavText(automationsSelected()), flex: 1 }}>
               {tr('Automations')}
             </Text>
           </Button>
@@ -1968,7 +1992,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                               borderRadius: radius(8),
                               backgroundColor:
                                 platform.idiom === 'terminal'
-                                  ? props.selected() === key()
+                                  ? highlightedId() === key()
                                     ? C.line
                                     : C.surface
                                   : 'transparent',
@@ -2239,16 +2263,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </If>
         <SidebarUpdateButton holdSidebarHover={props.holdSidebarHover} />
       </View>
-      <If when={automationsOpen()}>
-        <Automations
-          selected={props.selected}
-          close={() => automationsOpen.set(false)}
-          openConversation={(id) => {
-            automationsOpen.set(false);
-            void select({ id, origin: props.selected() });
-          }}
-        />
-      </If>
+
       <Each of={actions() ? [actions()!] : []} key={(target) => target}>
         {(item) => {
           const target = item();

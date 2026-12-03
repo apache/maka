@@ -2528,6 +2528,16 @@ export type AgentScheduleRead =
       taskId?: string | null;
     }
   | {
+      kind: 'preview_schedule';
+      schedule: Schedule;
+      timezone: string;
+      count?: number | null;
+    }
+  | {
+      kind: 'session_count';
+      sessionId: string;
+    }
+  | {
       kind: 'discovery';
       sessionId: string;
       cursor?: string | null;
@@ -2537,6 +2547,7 @@ export type AgentScheduleRead =
       kind: 'list';
       cursor?: string | null;
       expectedRevision?: number | null;
+      sessionId?: string | null;
     }
   | {
       kind: 'get';
@@ -2593,44 +2604,6 @@ export type DiscoveryToolGroup =
   | 'desktop'
   | 'plugin_management'
   | 'other';
-export type AgentSchedules =
-  | {
-      kind: 'discovery_tools';
-      /**
-       * All names available in this profile, including the required return tool.
-       */
-      names: string[];
-      /**
-       * Selectable names classified by their current binding.
-       */
-      groups: {
-        [k: string]: DiscoveryToolGroup | undefined;
-      };
-      /**
-       * Previously approved names for this plan and profile, if any.
-       */
-      approvedNames?: string[] | null;
-    }
-  | {
-      kind: 'page';
-      revision: number;
-      tasks: AgentScheduledSummary[];
-      nextCursor?: string | null;
-    }
-  | {
-      kind: 'task';
-      detail?: AgentScheduledDetail | null;
-    }
-  | {
-      kind: 'changed';
-      revision: number;
-    };
-export type Status = 'active' | 'paused' | 'completed' | 'expired';
-export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
-export type Intent = {
-  kind: 'text';
-  body: string;
-};
 export type Schedule =
   | {
       kind: 'script';
@@ -2660,6 +2633,83 @@ export type Schedule =
     };
 export type IntervalCadence = 'fixed' | 'after_completion';
 export type Recurrence = 'daily' | 'weekly' | 'monthly';
+export type AgentSchedules =
+  | {
+      kind: 'discovery_tools';
+      /**
+       * All names available in this profile, including the required return tool.
+       */
+      names: string[];
+      /**
+       * Selectable names classified by their current binding.
+       */
+      groups: {
+        [k: string]: DiscoveryToolGroup | undefined;
+      };
+      /**
+       * Previously approved names for this plan and profile, if any.
+       */
+      approvedNames?: string[] | null;
+    }
+  | {
+      kind: 'schedule_preview';
+      nextFires: number[];
+    }
+  | {
+      kind: 'session_count';
+      revision: number;
+      active: number;
+      paused: number;
+      hasError: boolean;
+    }
+  | {
+      kind: 'page';
+      revision: number;
+      tasks: AgentScheduledSummary[];
+      nextCursor?: string | null;
+      counts?: AgentScheduleCounts | null;
+    }
+  | {
+      kind: 'task';
+      detail?: AgentScheduledDetail | null;
+    }
+  | {
+      kind: 'changed';
+      revision: number;
+    };
+/**
+ * Compact schedule projection for list summaries (omits script source bodies).
+ */
+export type AgentScheduleSummary =
+  | {
+      kind: 'once';
+      runAt: number;
+    }
+  | {
+      kind: 'interval';
+      everySeconds: number;
+      cadence: IntervalCadence;
+    }
+  | {
+      kind: 'calendar';
+      recurrence: Recurrence;
+      anchorAt: number;
+    }
+  | {
+      kind: 'cron';
+      expression: string;
+    }
+  | {
+      kind: 'script';
+      everySeconds: number;
+    };
+export type Status = 'active' | 'paused' | 'completed' | 'expired';
+export type Outcome = 'ok' | 'failed' | 'blocked';
+export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
+export type Intent = {
+  kind: 'text';
+  body: string;
+};
 export type Creator =
   | {
       kind: 'user';
@@ -2671,7 +2721,6 @@ export type Creator =
   | {
       kind: 'system';
     };
-export type Outcome = 'ok' | 'failed' | 'blocked';
 export type Misfire = 'skip' | 'latest';
 export type AgentScheduleChange =
   | {
@@ -2717,11 +2766,20 @@ export type AgentScheduleChange =
       kind: 'delete';
       taskId: string;
       revision: number;
+    }
+  | {
+      kind: 'clear_finished';
+      sessionId?: string | null;
     };
 export type AgentScheduleResult =
   | {
       kind: 'committed';
       taskId: string;
+      revision: number;
+    }
+  | {
+      kind: 'cleared';
+      count: number;
       revision: number;
     }
   | {
@@ -7741,6 +7799,11 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  sessionTitle?: string | null;
+  workspacePath: string;
+  schedule: AgentScheduleSummary;
+  timezone: string;
+  startsNewSession: boolean;
   script: boolean;
   approved: boolean;
   status: Status;
@@ -7749,8 +7812,20 @@ export interface AgentScheduledSummary {
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
+  lastFireAt?: number | null;
+  lastOutcome?: Outcome | null;
+  fireCount: number;
+  createdAt: number;
+  updatedAt: number;
   pendingFire?: string | null;
   lastError?: string | null;
+}
+export interface AgentScheduleCounts {
+  active: number;
+  paused: number;
+  finished: number;
+  clearableFinished: number;
+  total: number;
 }
 export interface AgentScheduledDetail {
   investigation?: AgentScheduledInvestigation | null;

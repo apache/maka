@@ -2494,6 +2494,10 @@ pub fn contract() -> Contract {
                     method::<ScheduleChange, ScheduleResult>(MethodMode::Mutation),
                 ),
                 (
+                    "testScheduleScript".into(),
+                    method::<ScheduleScriptTest, ScheduleScriptTestResult>(MethodMode::Mutation),
+                ),
+                (
                     "list".into(),
                     method::<List, SessionPage>(MethodMode::Query),
                 ),

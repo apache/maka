@@ -82,6 +82,7 @@ const CONTROL_METHODS: &[&str] = &[
     "openBot",
     "changeGoal",
     "schedule",
+    "testScheduleScript",
     "project",
     "githubSubmitReview",
     "githubReplyComment",
@@ -1224,6 +1225,7 @@ impl Client {
                 !matches!(
                     operation.method.as_str(),
                     "predictNextMessage"
+                        | "testScheduleScript"
                         | "githubSubmitReview"
                         | "githubReplyComment"
                         | "githubCommentPullRequest"

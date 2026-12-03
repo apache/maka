@@ -744,6 +744,7 @@ impl Rig {
                 "sessionStop",
                 "sessionManage",
                 "schedule",
+                "testScheduleScript",
                 "schedules",
                 "metadata",
                 "changeSession",
@@ -816,6 +817,17 @@ impl Rig {
                 .extend([DELIVER.into(), READ.into()]);
         }
         if model_test {
+            endpoints.insert(
+                "schedules_readonly".into(),
+                HostEndpoint {
+                    consumer: InstanceId(vec![gateway_key]),
+                    import: "agent".into(),
+                    grant: Grant {
+                        methods: ["schedules".into()].into(),
+                        recovery: false,
+                    },
+                },
+            );
             endpoints.insert(
                 "checkpoint_receipts".into(),
                 HostEndpoint {
