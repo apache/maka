@@ -90,7 +90,7 @@ import {
 const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> = {
   general: 'settings',
   connections: 'cpu',
-  subagents: 'children',
+  roles: 'bot',
   skills: 'book',
   mcp: 'link',
   'web-search': 'search',

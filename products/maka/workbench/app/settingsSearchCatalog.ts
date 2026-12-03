@@ -32,6 +32,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['updates', 'Updates', '软件更新'],
     ['composer', 'Composer', '输入栏'],
     ['usage-limits', 'Usage limits', '使用额度'],
+    ['role-picker', 'Role selector', '角色选择器 agent role'],
     ['context-usage', 'Context usage', '上下文占用'],
     ['appearance-language', 'Appearance & language', '外观 语言'],
     ['appearance', 'Appearance', '外观 亮色 深色'],
@@ -53,7 +54,7 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['connections', 'Connections', '模型连接 providers'],
     ['external-agents', 'External agents', '外部 Agent 外部代理 ACP'],
   ],
-  subagents: [['refresh', 'Refresh', '刷新']],
+  roles: [],
   skills: [['skills', 'Skills', '技能']],
   mcp: [
     ['mcp-servers', 'MCP servers', 'MCP 服务器'],

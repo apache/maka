@@ -80,6 +80,7 @@ test('layout normalization, cross-bundle state/context sharing, and live edits o
     'workspace',
     'usage',
     'context',
+    'role',
   ]);
   assert.equal(root.ToolbarCompactProvider, settings.ToolbarCompactProvider);
   root.ToolbarCompactProvider({ value: () => true });
@@ -88,25 +89,29 @@ test('layout normalization, cross-bundle state/context sharing, and live edits o
   root.initializeComposerToolbar();
   settings.initializeComposerToolbar();
   settings.composerToolbar.setUsageLimits(true);
+  settings.composerToolbar.setRolePicker(false);
   settings.composerToolbar.moveWidget('context', 0);
 
   read.resolve(
     JSON.stringify({
-      layout: ['workspace', 'spacer', 'permissions', 'model', 'usage', 'context'],
+      layout: ['workspace', 'spacer', 'permissions', 'model', 'usage', 'context', 'role'],
       contextUsage: 'high',
       usageLimits: false,
+      rolePicker: true,
     }),
   );
   await setImmediate();
   await root.composerToolbar.whenIdle();
 
   assert.equal(root.composerToolbar.usageLimits(), true);
+  assert.equal(root.composerToolbar.rolePicker(), false);
   assert.equal(root.composerToolbar.contextUsage(), 'high');
   assert.equal(root.composerToolbar.layout()[0], 'context');
   assert.deepEqual(saved.at(-1), {
     layout: root.composerToolbar.layout(),
     contextUsage: 'high',
     usageLimits: true,
+    rolePicker: false,
   });
 });
 

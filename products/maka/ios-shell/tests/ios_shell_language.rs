@@ -264,7 +264,7 @@ async fn changing_language_updates_tabs_settings_inbox_recovery_and_pairing() {
     for title in [
         "General",
         "Models & Connections",
-        "Subagents",
+        "Roles",
         "Plugins",
         "MCP",
         "Skills",
@@ -352,11 +352,14 @@ async fn chinese_settings_localize_connection_and_dynamic_model_controls() {
             }),
             "models" => json!({"kind":"ready","revision":1,"next":null,"choices":[model]}),
             "resolveModel" => json!({"kind":"ready","choice":model}),
-            "presets" => json!([{
-                "id":"future-preset","revision":1,"name":"Fixture Preset","description":"",
-                "model":{"connectionId":"fixture","modelId":"fixture-model"},
-                "thinkingLevel":"future_level","enabled":true,"availability":{"kind":"available"}
-            }]),
+            "projects" => json!({"kind":"projects","next":null,"projects":[]}),
+            "roles" => json!({"revision":1,"roles":[{
+                "slug":"future-role","location":"user:maka","scope":"user","path":"/home/.maka/agents/future-role.md",
+                "name":"Fixture Role","description":"","enabled":true,
+                "backend":{"kind":"model","connection":"fixture","modelId":"fixture-model","thinkingLevel":"future_level"},
+                "backendDisplay":{"label":"Fixture Model","sourceName":null,"thinkingLevel":"future_level","backend":{"kind":"model","connectionId":"fixture","modelId":"fixture-model","thinkingLevel":"future_level"}},
+                "permissions":"inherit","workspace":"same","skills":[],"availability":{"kind":"available"},"overridden":false
+            }],"writableLocations":["user:maka"]}),
             "externalAgents" => json!({
                 "runtimes":[{"id":"fixture-agent","name":"Fixture Agent","enabled":false}],
                 "state":{"kind":"disabled"}
@@ -406,7 +409,7 @@ async fn chinese_settings_localize_connection_and_dynamic_model_controls() {
 
     app.press("label:设置").unwrap();
     app.wait_for("text:已连接").unwrap();
-    app.press("label:子 Agent").unwrap();
+    app.press("label:角色").unwrap();
     app.wait_for("text:Fixture Model · future_level").unwrap();
     app.press("label:设置").unwrap();
     app.press("label:模型与连接").unwrap();

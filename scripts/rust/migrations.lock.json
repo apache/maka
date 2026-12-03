@@ -293,6 +293,10 @@
       "plugins/agent/state/migrations/0074_cross_root_room_upgrade.sql": {
         "version": 74,
         "sha384": "c2be5c8054f8092440bff49a33021904dbd6af6342fcac17717f1b52fbd025bcd378ce1f4b23660c4e93a0f422003105"
+      },
+      "plugins/agent/state/migrations/0075_agent_roles.sql": {
+        "version": 75,
+        "sha384": "1ff53a294290b48cf791e1205c2b085f415022fe27aca9e16063cf9ea36bcb9d9dbe58d383b2412788211dd5fe9cbabd"
       }
     },
     "checkpoint-repository": {

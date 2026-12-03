@@ -317,6 +317,16 @@ impl Statement for Capture {
             cut: self.1.cut.clone(),
         })?;
         manifest.continuation = continuation;
+        manifest.applied_role = c
+            .query_row(
+                "SELECT json_extract(configuration, '$.appliedRole') FROM session_control WHERE id=?1",
+                params![self.0.session],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten()
+            .map(|raw| serde_json::from_str(&raw))
+            .transpose()?;
         let blob = ContentBlob::json(&manifest)?;
         let manifest_id = blob.store(c)?;
         c.execute(
@@ -462,6 +472,7 @@ impl<'a> Builder<'a> {
             id: self.id,
             origin,
             continuation: None,
+            applied_role: None,
             inventory: self.previous,
             objects: objects
                 .checked_add(1)

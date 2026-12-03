@@ -1034,8 +1034,8 @@ impl Owner {
                                         )
                                     ),
                                 };
-                                if let Some(preset) = &m.preset_name {
-                                    s.push_str(&format!(" [preset: {preset}]"));
+                                if let Some(role) = &m.role_name {
+                                    s.push_str(&format!(" [role: {role}]"));
                                 }
                                 let act = enum_snake(&m.activity);
                                 if act != "idle" {
@@ -1295,13 +1295,14 @@ impl Owner {
         if let Some(fork_source) = input.fork_from {
             if input.kind.is_some()
                 || input.workspace.is_some()
-                || input.preset_id.is_some()
+                || input.role.is_some()
+                || input.role_location.is_some()
                 || input.backend.is_some()
                 || input.tools.is_some()
                 || input.automatic_title.is_some()
             {
                 return Err(
-                    "forkFrom clones the source conversation's workspace, backend, and tool configuration; omit workspace, kind, presetId, backend, tools, and automaticTitle when forking".into(),
+                    "forkFrom clones the source conversation's workspace, backend, and tool configuration; omit workspace, kind, role, roleLocation, backend, tools, and automaticTitle when forking".into(),
                 );
             }
             let expected_revision = match fork_source.expected_revision {
@@ -1335,7 +1336,33 @@ impl Owner {
         }
 
         let kind = input.kind.unwrap_or(SessionKind::Agent);
-        let workspace_target = input.workspace.unwrap_or(SessionWorkspaceTarget::Same);
+        let workspace_target = match input.workspace {
+            Some(explicit) => explicit,
+            None => {
+                let mut target = SessionWorkspaceTarget::Same;
+                if matches!(kind, SessionKind::Agent)
+                    && let Some(slug) = &input.role
+                {
+                    let caller_id = scope.identity.agent().map(|e| e.session_id.clone());
+                    if let Ok(Some(detail)) = self
+                        .role(
+                            maka_agent_api::role::RoleRead {
+                                slug: slug.clone(),
+                                location: input.role_location,
+                                session_id: caller_id,
+                                workspace: None,
+                            },
+                            scope,
+                        )
+                        .await
+                        && detail.summary.workspace == maka_agent_api::role::RoleWorkspace::Worktree
+                    {
+                        target = SessionWorkspaceTarget::Worktree { path: None };
+                    }
+                }
+                target
+            }
+        };
         let automatic_title = input.automatic_title.unwrap_or(false);
 
         let workspace = match workspace_target {
@@ -1383,29 +1410,13 @@ impl Owner {
             }
         };
 
-        let backend = match input.backend {
-            Some(explicit) => Some(explicit),
-            None if matches!(kind, SessionKind::Agent) && input.preset_id.is_none() => {
-                if let Some(caller) = scope.identity.agent()
-                    && !self.bot.is(&caller.session_id)
-                {
-                    self.return_route(caller)
-                        .await
-                        .ok()
-                        .map(|route| route.backend.preference())
-                } else {
-                    None
-                }
-            }
-            None => None,
-        };
-
         self.create_for_session_tool(
             Create {
                 incognito: false,
                 kind,
-                preset_id: input.preset_id,
-                backend,
+                role: input.role,
+                role_location: input.role_location,
+                backend: input.backend,
                 automatic_title,
                 tools: input.tools,
                 title: input.title,

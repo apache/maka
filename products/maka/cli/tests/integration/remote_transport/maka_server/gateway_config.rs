@@ -966,7 +966,7 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         });
         let before = call(&local, "skills", "list", search_skills()).await;
         assert_eq!(before["entries"], json!([]));
-        assert_eq!(call(&local, "agent", "presets", json!({})).await, json!([]));
+        assert_eq!(call(&local, "agent", "roles", json!({})).await["roles"], json!([]));
         let bundle = json!({
             "settings":{
                 "displayName":"Shared Operator", "language":"ja",
@@ -1055,25 +1055,27 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         let preferences = call(&local, "settings", "assistantPreferences", json!({})).await;
         assert_settings(&preferences, "Shared Operator");
 
-        let presets = call(&local, "agent", "presets", json!({})).await;
-        let [preset] = presets.as_array().unwrap().as_slice() else {
-            panic!("expected the shared preset in the live Agent catalog");
+        let roles = call(&local, "agent", "roles", json!({})).await;
+        let [role] = roles["roles"].as_array().unwrap().as_slice() else {
+            panic!("expected the shared role in the live Agent catalog");
         };
-        assert_eq!(preset["name"], "Shared Review");
-        let get_preset = || json!({"id": preset["id"]});
-        let detail = call(&local, "agent", "preset", get_preset()).await;
-        assert_eq!(detail["preset"]["name"], "Shared Review");
-        assert_eq!(detail["preset"]["description"], "Review a change");
-        assert_eq!(detail["preset"]["instruction"], "Check observable behavior.");
-        assert_eq!(detail["preset"]["enabled"], false);
-        assert_eq!(detail["preset"]["model"]["modelId"], "gpt-4.1");
+        assert_eq!(role["name"], "Shared Review");
+        let get_role = || json!({"slug": role["slug"], "location": role["location"]});
+        let detail = call(&local, "agent", "role", get_role()).await;
+        assert_eq!(detail["summary"]["name"], "Shared Review");
+        assert_eq!(detail["summary"]["description"], "Review a change");
+        assert_eq!(detail["instruction"], "Check observable behavior.");
+        assert_eq!(detail["summary"]["enabled"], false);
+        assert_eq!(detail["summary"]["backend"]["modelId"], "gpt-4.1");
 
-        let connection_id = detail["preset"]["model"]["connectionId"].as_str().unwrap();
+        let connection_slug = detail["summary"]["backend"]["connection"].as_str().unwrap();
+        assert_eq!(connection_slug, "portable-api");
         let catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         let row = catalog["connections"].as_array().unwrap().iter()
-            .find(|row| row["basis"]["connectionId"] == connection_id)
+            .find(|row| row["slug"] == connection_slug)
             .expect("shared connection listed in the live catalog");
-        assert_eq!(row["slug"], "portable-api");
+        let connection_id = row["basis"]["connectionId"].as_str().unwrap();
+        assert_eq!(detail["summary"]["backendDisplay"]["backend"]["connectionId"], connection_id);
         let connection = call(
             &local, "settings", "connection",
             json!({"connectionId":connection_id,"includeEditingFacts":true}),
@@ -1115,8 +1117,8 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         assert_eq!(stale["adopted"], adopted["adopted"]);
         assert_eq!(call(&local, "settings", "assistantPreferences", json!({})).await, preferences);
         assert_eq!(call(&local, "settings", "connections", json!({"kind":"start"})).await, catalog);
-        assert_eq!(call(&local, "agent", "presets", json!({})).await, presets);
-        assert_eq!(call(&local, "agent", "preset", get_preset()).await, detail);
+        assert_eq!(call(&local, "agent", "roles", json!({})).await["roles"], roles["roles"]);
+        assert_eq!(call(&local, "agent", "role", get_role()).await, detail);
         assert_eq!(call(&local, "skills", "read", load_skill()).await, loaded);
         assert_eq!(
             stale["lastFailure"]["reason"],
@@ -1127,16 +1129,17 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         assert_eq!(publish_config(&server, 2, &invalid).await, 3);
         let recovered = wait_for_adoption(&adopted_path, |state| state["adopted"]["revision"] == 3).await;
         assert_eq!(recovered.get("lastFailure"), None);
-        assert_eq!(call(&local, "agent", "preset", get_preset()).await["preset"]["instruction"], "Review the recovered revision.");
+        assert_eq!(call(&local, "agent", "role", get_role()).await["instruction"], "Review the recovered revision.");
         let catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         let new_connection = catalog["connections"].as_array().unwrap().iter()
             .find(|row| row["slug"] == "new-api").expect("recovered connection in the live catalog");
         assert_eq!(new_connection["name"], "New API");
-        let presets = call(&local, "agent", "presets", json!({})).await;
-        let new_preset = presets.as_array().unwrap().iter()
-            .find(|preset| preset["name"] == "New Review").expect("recovered preset in the live catalog");
-        assert_eq!(new_preset["model"]["connectionId"], new_connection["basis"]["connectionId"]);
-        assert_eq!(new_preset["model"]["modelId"], "gpt-4.1");
+        let roles = call(&local, "agent", "roles", json!({})).await;
+        let new_role = roles["roles"].as_array().unwrap().iter()
+            .find(|role| role["name"] == "New Review").expect("recovered role in the live catalog");
+        assert_eq!(new_role["backend"]["connection"], "new-api");
+        assert_eq!(new_role["backendDisplay"]["backend"]["connectionId"], new_connection["basis"]["connectionId"]);
+        assert_eq!(new_role["backend"]["modelId"], "gpt-4.1");
 
         // Inject the competing local save at the connection commit, after sync has
         // read the policy revision and before it attempts the policy CAS.
@@ -1179,11 +1182,11 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         assert_settings(&call(&local, "settings", "assistantPreferences", json!({})).await, "Local Operator");
         let failed_catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         assert_eq!(failed_catalog["connections"], catalog["connections"]);
-        let failed_presets = call(&local, "agent", "presets", json!({})).await;
-        assert_eq!(failed_presets.as_array().unwrap().len(), 2);
-        let restored = call(&local, "agent", "preset", get_preset()).await;
-        assert_eq!(restored["preset"]["instruction"], "Review the recovered revision.");
-        assert_eq!(restored["preset"]["model"], detail["preset"]["model"]);
+        let failed_roles = call(&local, "agent", "roles", json!({})).await;
+        assert_eq!(failed_roles["roles"].as_array().unwrap().len(), 2);
+        let restored = call(&local, "agent", "role", get_role()).await;
+        assert_eq!(restored["instruction"], "Review the recovered revision.");
+        assert_eq!(restored["summary"]["backend"], detail["summary"]["backend"]);
 
         let retried = wait_for_adoption(&adopted_path, |state| state["adopted"]["revision"] == 4).await;
         assert_eq!(retried.get("lastFailure"), None);
@@ -1193,13 +1196,14 @@ async fn shared_config_adopts_on_joined_host_and_survives_server_shutdown() {
         let retried_catalog = call(&local, "settings", "connections", json!({"kind":"start"})).await;
         let racing_connection = retried_catalog["connections"].as_array().unwrap().iter()
             .find(|row| row["slug"] == "racing-api").expect("retried connection in the live catalog");
-        let retried_presets = call(&local, "agent", "presets", json!({})).await;
-        let racing_preset = retried_presets.as_array().unwrap().iter()
-            .find(|preset| preset["name"] == "Racing Review").expect("retried preset in the live catalog");
-        assert_eq!(racing_preset["model"]["connectionId"], racing_connection["basis"]["connectionId"]);
-        let updated = call(&local, "agent", "preset", get_preset()).await;
-        assert_eq!(updated["preset"]["instruction"], "Review the retried revision.");
-        assert_eq!(updated["preset"]["model"], racing_preset["model"]);
+        let retried_roles = call(&local, "agent", "roles", json!({})).await;
+        let racing_role = retried_roles["roles"].as_array().unwrap().iter()
+            .find(|role| role["name"] == "Racing Review").expect("retried role in the live catalog");
+        assert_eq!(racing_role["backend"]["connection"], "racing-api");
+        assert_eq!(racing_role["backendDisplay"]["backend"]["connectionId"], racing_connection["basis"]["connectionId"]);
+        let updated = call(&local, "agent", "role", get_role()).await;
+        assert_eq!(updated["instruction"], "Review the retried revision.");
+        assert_eq!(updated["summary"]["backend"], racing_role["backend"]);
 
         stop(server.child).await;
         assert!(server.control.health().await.is_err());

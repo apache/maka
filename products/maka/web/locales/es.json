@@ -182,7 +182,6 @@
   "Permission request": "Solicitud de permiso",
   "Permission requests are disabled.": "Las solicitudes de permiso están desactivadas.",
   "Permissions have changed.": "Los permisos han cambiado.",
-  "Presets": "Preajustes",
   "Publish": "Publicar",
   "Publish as rev {rev}": "Publicar como rev. {rev}",
   "Publishing…": "Publicando…",
@@ -266,5 +265,10 @@
   "Working": "Trabajando",
   "Working…": "Trabajando…",
   "Workspace": "Espacio de trabajo",
-  "You": "Tú"
+  "You": "Tú",
+  "None": "Ninguno",
+  "Read-only": "Solo lectura",
+  "Roles": "Roles",
+  "Workspace write": "Escritura en el espacio de trabajo",
+  "Worktree": "Worktree"
 }

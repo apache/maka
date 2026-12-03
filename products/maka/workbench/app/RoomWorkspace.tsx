@@ -1822,6 +1822,7 @@ export function RoomTimeline(props: {
 
       <RoomComposer
         sessionId={props.sessionId}
+        workspacePath={props.workspacePath}
         members={members}
         waitingMembers={waitingMembers}
         streamError={error}

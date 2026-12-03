@@ -51,7 +51,9 @@ pub struct SessionSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset_name: Option<String>,
+    pub role_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_slug: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backend: Option<BackendPreference>,
     pub permissions: WorkspacePermissions,
@@ -80,7 +82,8 @@ impl From<Session> for SessionSummary {
             workspace_path: session.workspace.path,
             worktree_directory,
             parent_session_id: session.parent_session_id,
-            preset_name: session.applied_preset.map(|preset| preset.name),
+            role_name: session.applied_role.as_ref().map(|role| role.name.clone()),
+            role_slug: session.applied_role.map(|role| role.slug.0),
             backend: session.backend,
             permissions: session.permissions,
             labels: session.labels,
@@ -447,8 +450,10 @@ pub struct SessionCreateInput {
     pub labels: Vec<String>,
     #[serde(default)]
     pub workspace: Option<SessionWorkspaceTarget>,
-    #[serde(default)]
-    pub preset_id: Option<crate::preset::PresetId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::role::RoleSlug>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_location: Option<crate::role::RoleLocation>,
     #[serde(default)]
     pub backend: Option<BackendPreference>,
     #[serde(default)]

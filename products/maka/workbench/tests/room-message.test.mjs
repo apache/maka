@@ -24,8 +24,11 @@ import {
   buildRoomMentionChoices,
   createSerialQueue,
   extractInlineMentionIds,
+  extractInlineRoleMentions,
   formatInlineMention,
+  formatInlineRoleMention,
   formatRoomPreviewText,
+  replaceInlineRoleMention,
   isGroupContinuation,
   roomMentionAt,
   roomMemberId,
@@ -88,13 +91,14 @@ test('buildRoomMentionChoices includes other active rooms separately from member
     archived,
     activity: 'idle',
     workspace: { path: '/tmp/' + id },
-    appliedPreset: null,
+    appliedRole: null,
   });
   const members = [
     {
       sessionId: 'ma_m1',
       title: 'Alice',
-      presetName: 'Frontend',
+      roleName: 'Frontend',
+      roleSlug: 'frontend',
       workspacePath: '/tmp/w',
       activity: 'idle',
       unavailable: false,
@@ -103,7 +107,8 @@ test('buildRoomMentionChoices includes other active rooms separately from member
     {
       sessionId: 'ma_m2',
       title: 'Bob',
-      presetName: null,
+      roleName: null,
+      roleSlug: null,
       workspacePath: '/tmp/w',
       activity: 'working',
       unavailable: false,
@@ -520,3 +525,90 @@ test('a Room mention keeps the remote Agent distinct from a local session with t
   assert.equal(stripInlineMention(token + 'Review this', roomMemberId(member)), 'Review this');
   assert.equal(roomRootLabel([{ rootId, name: rootId }], rootId), 'aaaaaaaaaaaa…');
 });
+
+test('room role mentions suggest unspawned available roles and replace role links after spawning', () => {
+  const members = [
+    {
+      sessionId: 'ma_m1',
+      title: 'Frontend',
+      roleName: 'Frontend',
+      roleSlug: 'frontend',
+      workspacePath: '/tmp/w',
+      activity: 'idle',
+      unavailable: false,
+      archived: false,
+    },
+  ];
+  const roles = [
+    {
+      slug: 'frontend',
+      location: 'project:maka',
+      scope: 'project',
+      path: '/tmp/w/.maka/agents/frontend.md',
+      name: 'Frontend',
+      description: 'UI engineer',
+      enabled: true,
+      permissions: 'workspace_write',
+      workspace: 'same',
+      skills: [],
+      availability: { kind: 'available' },
+      overridden: false,
+    },
+    {
+      slug: 'reviewer',
+      location: 'project:maka',
+      scope: 'project',
+      path: '/tmp/w/.maka/agents/reviewer.md',
+      name: 'Code Reviewer',
+      description: 'Audits diffs',
+      enabled: true,
+      backendDisplay: { label: 'Claude Opus', sourceName: 'Anthropic' },
+      permissions: 'read_only',
+      workspace: 'worktree',
+      skills: [],
+      availability: { kind: 'available' },
+      overridden: false,
+    },
+    {
+      slug: 'disabled-role',
+      location: 'user:maka',
+      scope: 'user',
+      path: '/home/.maka/agents/disabled-role.md',
+      name: 'Disabled',
+      description: '',
+      enabled: false,
+      permissions: 'inherit',
+      workspace: 'same',
+      skills: [],
+      availability: { kind: 'disabled' },
+      overridden: false,
+    },
+  ];
+
+  const rows = buildRoomMentionChoices({
+    roomId: 'ma_room',
+    members,
+    sessions: [],
+    roles,
+    alreadyMentioned: new Set(),
+    query: '',
+    allLabel: 'All room members',
+    allKeywords: ['all'],
+  });
+
+  assert.deepEqual(
+    rows.map((r) => [r.kind, r.id]),
+    [
+      ['agent', 'ma_m1'],
+      ['role', 'role:reviewer'],
+    ],
+  );
+
+  const draft = 'Please check this ' + formatInlineRoleMention('reviewer', 'Code Reviewer') + 'thanks!';
+  assert.deepEqual(extractInlineRoleMentions(draft), ['reviewer']);
+  const materialized = replaceInlineRoleMention(draft, 'reviewer', 'ma_spawned_1', 'Code Reviewer');
+  assert.equal(materialized, 'Please check this [@Code Reviewer](maka://session/ma_spawned_1) thanks!');
+  assert.deepEqual(extractInlineRoleMentions(materialized), []);
+  assert.deepEqual(extractInlineMentionIds(materialized), ['ma_spawned_1']);
+});
+

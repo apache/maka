@@ -1194,8 +1194,8 @@ fn format_member_tag(
             None => format!("{} ({})", member.title, member.session_id),
         },
     };
-    if let Some(preset) = &member.preset_name {
-        out.push_str(&format!(" [preset: {preset}]"));
+    if let Some(role) = &member.role_name {
+        out.push_str(&format!(" [role: {role}]"));
     }
     if member.root_id.as_deref() == target_root && member.session_id == target_id {
         out.push_str(" (you)");

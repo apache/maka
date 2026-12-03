@@ -53,7 +53,7 @@ const { createMcpSettings } = await import(new URL('mcpSettingsState.ts', appRoo
 const { createPluginSettings } = await import(new URL('pluginSettingsState.ts', appRoot));
 const { createNetworkSettings } = await import(new URL('networkSettingsState.ts', appRoot));
 const { createWebSearchSettings } = await import(new URL('webSearchSettingsState.ts', appRoot));
-const { createPresetSettings } = await import(new URL('presetSettingsState.ts', appRoot));
+const { createRoleSettings } = await import(new URL('roleSettingsState.ts', appRoot));
 hooks.deregister();
 
 const settled = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -432,38 +432,65 @@ test('web search discard reads the current saved revision after another client u
   assert.equal(owner.dirty(), false);
 });
 
-test('opening and cancelling subagent delete confirmation clears stale and failed errors', async () => {
-  const { owner, operations, fail } = await presets();
+test('opening and cancelling role delete confirmation clears stale and failed errors', async () => {
+  const { owner, operations, fail } = await roles();
   operations.error.set('Previous save failed.');
   owner.confirmDelete(owner.editor().original);
   assert.equal(operations.error(), '');
-  fail({ kind: 'conflict' });
+  fail({ kind: 'conflict', actualDigest: 'digest-2' });
   await owner.remove();
-  assert.match(operations.error(), /changed elsewhere/);
+  assert.match(operations.error(), /changed on disk/);
   assert.ok(owner.deleting());
   owner.cancelDelete();
   assert.equal(owner.deleting(), null);
   assert.equal(operations.error(), '');
 });
 
-async function presets() {
+async function roles() {
   let saved = {
-    id: 'role',
-    revision: 1,
-    name: 'Reviewer',
-    description: 'Review code',
+    summary: {
+      slug: 'reviewer',
+      location: 'user:maka',
+      scope: 'user',
+      path: '/home/.maka/agents/reviewer.md',
+      name: 'Reviewer',
+      description: 'Review code',
+      enabled: true,
+      backend: {
+        kind: 'model',
+        connection: 'one',
+        modelId: 'model',
+        thinkingLevel: 'high',
+      },
+      backendDisplay: {
+        label: 'Model',
+        sourceName: 'One',
+        thinkingLevel: 'high',
+        backend: {
+          kind: 'model',
+          connectionId: 'one',
+          modelId: 'model',
+          thinkingLevel: 'high',
+        },
+      },
+      permissions: 'read_only',
+      workspace: 'same',
+      skills: ['deep-code-review'],
+      availability: { kind: 'available' },
+      overridden: false,
+    },
     instruction: 'Original',
-    model: { connectionId: 'one', modelId: 'model' },
-    thinkingLevel: 'high',
-    enabled: true,
+    digest: 'digest-1',
   };
+  let revision = 1;
   const writes = [];
   let outcome = null;
   const host = {
     async query(_, method) {
-      if (method === 'presets') return [{ ...saved, availability: { kind: 'available' } }];
-      if (method === 'preset')
-        return { preset: structuredClone(saved), availability: { kind: 'available' } };
+      if (method === 'roles') {
+        return { revision, roles: [structuredClone(saved.summary)], writableLocations: ['user:maka'] };
+      }
+      if (method === 'role') return structuredClone(saved);
       if (method === 'model') return { kind: 'unavailable', message: 'Disconnected' };
       if (method === 'models')
         return { kind: 'ready', revision: 'catalog', next: null, choices: [] };
@@ -471,16 +498,31 @@ async function presets() {
     },
     async settingsMutation(endpoint, method, input) {
       writes.push({ endpoint, method, input });
-      const result =
-        outcome ??
-        (input.expectedRevision && input.expectedRevision !== saved.revision
-          ? { kind: 'conflict', actual: saved.revision }
-          : method === 'deletePreset'
-            ? { kind: 'deleted', id: saved.id }
-            : {
-                kind: 'saved',
-                preset: (saved = { ...saved, ...input, revision: saved.revision + 1 }),
-              });
+      let result = outcome;
+      if (!result) {
+        if (input.expectedDigest && input.expectedDigest !== saved.digest) {
+          result = { kind: 'conflict', actualDigest: saved.digest };
+        } else if (method === 'deleteRole') {
+          result = { kind: 'deleted', slug: saved.summary.slug, location: saved.summary.location };
+        } else {
+          revision += 1;
+          saved = {
+            summary: {
+              ...saved.summary,
+              name: input.name,
+              description: input.description,
+              enabled: input.enabled,
+              backend: input.backend ?? null,
+              permissions: input.permissions,
+              workspace: input.workspaceMode,
+              skills: input.skills ?? [],
+            },
+            instruction: input.instruction,
+            digest: 'digest-' + revision,
+          };
+          result = { kind: 'saved', role: structuredClone(saved) };
+        }
+      }
       return {
         reply: {
           receipt: {
@@ -492,15 +534,20 @@ async function presets() {
     },
   };
   const operations = operationsFor(host);
-  const owner = createPresetSettings(host, operations);
-  await owner.open('role');
+  const owner = createRoleSettings(host, operations);
+  await owner.open({ slug: 'reviewer', location: 'user:maka' });
   return {
     owner,
     operations,
     writes,
     host,
     remote: (patch) => {
-      saved = { ...saved, ...patch, revision: saved.revision + 1 };
+      revision += 1;
+      saved = {
+        ...saved,
+        summary: { ...saved.summary, ...patch },
+        digest: 'digest-' + revision,
+      };
     },
     fail: (value) => {
       outcome = value;
@@ -508,77 +555,79 @@ async function presets() {
   };
 }
 
-test('preset editor preserves long Markdown, empty instruction and sends only edited fields', async () => {
-  const { owner, writes } = await presets();
+test('role editor preserves long Markdown and empty instructions', async () => {
+  const { owner, writes } = await roles();
   const instruction = '# Role\n\n' + 'Keep full instructions.\n'.repeat(5000);
   owner.change('instruction', instruction);
   await owner.save();
-  assert.deepEqual(writes[0].input, { id: 'role', expectedRevision: 1, instruction });
-  await owner.open('role');
+  assert.equal(writes[0].method, 'saveRole');
+  assert.equal(writes[0].input.expectedDigest, 'digest-1');
+  assert.equal(writes[0].input.instruction, instruction);
+  await owner.open({ slug: 'reviewer', location: 'user:maka' });
   owner.change('instruction', '');
   await owner.save();
-  assert.deepEqual(writes[1].input, { id: 'role', expectedRevision: 2, instruction: '' });
+  assert.equal(writes[1].input.expectedDigest, 'digest-2');
+  assert.equal(writes[1].input.instruction, '');
 });
 
-test('concurrent conversation updates preserve settings draft and original revision until explicit discard', async () => {
-  const { owner, operations, remote, writes } = await presets();
+test('concurrent external file edits preserve role draft until explicit reload or discard', async () => {
+  const { owner, operations, remote, writes } = await roles();
   owner.change('description', 'Local draft');
-  remote({ name: 'Renamed in conversation' });
-  owner.refresh();
+  remote({ name: 'Renamed externally' });
   await owner.save();
-  assert.match(operations.error(), /changed elsewhere/);
+  assert.match(operations.error(), /changed on disk/);
   assert.equal(owner.editor().values.description, 'Local draft');
-  assert.equal(owner.editor().original.revision, 1);
+  assert.equal(owner.editor().original.digest, 'digest-1');
+  assert.equal(owner.editor().conflictDigest, 'digest-2');
   assert.equal(writes.length, 1);
-  owner.back();
-  assert.equal(owner.discarding.asking(), true);
-  owner.discarding.discard();
-  await settled();
-  await owner.open('role');
-  assert.equal(owner.editor().values.name, 'Renamed in conversation');
+  await owner.reloadCurrent();
+  assert.equal(owner.editor().values.name, 'Renamed externally');
+  assert.equal(owner.editor().conflictDigest, null);
 });
 
-test('unavailable model can be disabled without resubmitting its model; choosing a model clears effort', async () => {
-  const { owner, writes } = await presets();
+test('role with offline backend can be disabled and switching models resets thinking level', async () => {
+  const { owner, writes } = await roles();
   owner.change('enabled', false);
   await owner.save();
-  assert.deepEqual(writes[0].input, { id: 'role', expectedRevision: 1, enabled: false });
-  await owner.open('role');
-  owner.choose({
+  assert.equal(writes[0].input.enabled, false);
+  await owner.open({ slug: 'reviewer', location: 'user:maka' });
+  owner.chooseModel({
     selection: { kind: 'model', connectionId: 'two', modelId: 'new' },
     thinkingLevels: [],
     sourceName: 'Two',
     label: 'New',
   });
   await owner.save();
-  assert.deepEqual(writes[1].input, {
-    id: 'role',
-    expectedRevision: 2,
-    model: { connectionId: 'two', modelId: 'new' },
-    thinkingLevel: { kind: 'default' },
+  assert.deepEqual(writes[1].input.backend, {
+    kind: 'model',
+    connection: 'two',
+    modelId: 'new',
   });
 });
 
-test('preset draft survives UI reload and rejected original receipt recovery', async () => {
-  const { owner, operations, host, writes } = await presets();
+test('role draft survives UI reload and conflict recovery preserves unsaved changes', async () => {
+  const { owner, operations, host, writes } = await roles();
   owner.change('instruction', 'Unsaved');
-  const restored = createPresetSettings(host, operations, owner.snapshot());
-  await assert.rejects(restored.recovered({ kind: 'conflict', actual: 2 }), /changed elsewhere/);
+  const restored = createRoleSettings(host, operations, undefined, owner.snapshot());
+  await assert.rejects(
+    restored.recovered({ kind: 'conflict', actualDigest: 'digest-2' }),
+    /changed on disk/,
+  );
   assert.equal(restored.editor().values.instruction, 'Unsaved');
   restored.back();
   assert.equal(restored.discarding.asking(), true);
   assert.equal(writes.length, 0);
-  await restored.recovered({ kind: 'saved', preset: {} });
+  await restored.recovered({ kind: 'saved', role: { summary: { slug: 'reviewer' }, instruction: '', digest: 'digest-3' } });
   assert.equal(restored.editor(), null);
 });
 
-test('pending preset mutation blocks repeat save and recovery dispatches its original receipt', async () => {
-  const { owner, operations, writes } = await presets();
+test('pending role mutation blocks repeat save and recovery dispatches its original receipt', async () => {
+  const { owner, operations, writes } = await roles();
   owner.change('name', 'Draft');
   operations.pending.set([{ id: 'pending' }]);
   await owner.save();
   assert.equal(writes.length, 0);
-  const operation = { id: 'original', endpoint: 'agent', method: 'createPreset' };
+  const operation = { id: 'original', endpoint: 'agent', method: 'saveRole' };
   const recovered = [];
   const recovery = createSettingsOperations({
     pendingSettings: async () => [operation],
@@ -589,7 +638,7 @@ test('pending preset mutation blocks repeat save and recovery dispatches its ori
           kind: 'recorded',
           outcome: {
             kind: 'returned',
-            result: { kind: 'success', value: { kind: 'conflict', actual: 2 } },
+            result: { kind: 'success', value: { kind: 'conflict', actualDigest: 'digest-2' } },
           },
         },
       };
@@ -601,53 +650,14 @@ test('pending preset mutation blocks repeat save and recovery dispatches its ori
   });
   assert.deepEqual(recovered, ['original']);
   assert.equal(owner.editor().values.name, 'Draft');
-  assert.match(recovery.error(), /changed elsewhere/);
+  assert.match(recovery.error(), /changed on disk/);
 });
 
-test('restored preset model details survive text edits and ignore obsolete reads', async () => {
-  const { owner, operations, host } = await presets();
-  const pending = [];
-  const query = host.query;
-  host.query = (_, method, input) =>
-    method === 'model' ? new Promise((resolve) => pending.push(resolve)) : query(_, method, input);
-  const restored = createPresetSettings(host, operations, owner.snapshot());
-  const choice = {
-    selection: { kind: 'model', connectionId: 'one', modelId: 'model' },
-    thinkingLevels: ['high', 'low'],
-    sourceName: 'One',
-    label: 'Model',
-  };
-  restored.activate();
-  restored.change('instruction', 'Edited while loading');
-  pending.shift()({ kind: 'ready', choice });
-  await settled();
-  assert.deepEqual(restored.selectedModel(), choice);
-  assert.equal(restored.editor().values.thinkingLevel, 'high');
-  restored.activate();
-  restored.deactivate();
-  restored.activate();
-  const obsolete = pending.shift();
-  pending.shift()({ kind: 'ready', choice });
-  await settled();
-  obsolete({ kind: 'unavailable' });
-  await settled();
-  assert.deepEqual(restored.selectedModel(), choice);
-  restored.activate();
-  const replacement = {
-    ...choice,
-    selection: { ...choice.selection, modelId: 'other' },
-  };
-  restored.choose(replacement);
-  pending.shift()({ kind: 'ready', choice });
-  await settled();
-  assert.deepEqual(restored.selectedModel(), replacement);
-});
-
-test('cancel and discard restore the preset list after UI reload', async () => {
+test('cancel and discard restore the role list after UI reload', async () => {
   for (const action of ['cancel', 'discard']) {
-    const { owner, operations, host } = await presets();
+    const { owner, operations, host } = await roles();
     owner.change('instruction', 'Restored draft');
-    const restored = createPresetSettings(host, operations, owner.snapshot());
+    const restored = createRoleSettings(host, operations, undefined, owner.snapshot());
     restored.activate();
     await settled();
     if (action === 'cancel') restored.cancel();
@@ -657,31 +667,12 @@ test('cancel and discard restore the preset list after UI reload', async () => {
     }
     await settled();
     assert.equal(restored.editor(), null);
-    assert.equal(restored.rows()?.[0].id, 'role');
+    assert.equal(restored.rows()?.[0].slug, 'reviewer');
   }
 });
 
-test('refresh models updates selected capabilities without replacing the draft', async () => {
-  const { owner, host } = await presets();
-  const choice = {
-    selection: { kind: 'model', connectionId: 'one', modelId: 'model' },
-    thinkingLevels: ['low'],
-    sourceName: 'One',
-    label: 'Model',
-  };
-  const query = host.query;
-  host.query = async (_, method, input) =>
-    method === 'model' ? { kind: 'ready', choice } : query(_, method, input);
-  owner.change('instruction', 'Keep draft');
-  owner.refreshModels();
-  await settled();
-  assert.deepEqual(owner.selectedModel(), choice);
-  assert.equal(owner.editor().values.instruction, 'Keep draft');
-  assert.equal(owner.editor().values.thinkingLevel, 'high');
-});
-
-test('obsolete model failures do not overwrite current settings errors', async () => {
-  const { owner, host, operations } = await presets();
+test('obsolete model search failures do not overwrite current settings errors', async () => {
+  const { owner, host, operations } = await roles();
   const pending = [];
   const query = host.query;
   host.query = (_, method, input) =>
@@ -695,11 +686,7 @@ test('obsolete model failures do not overwrite current settings errors', async (
   pending[0].reject(new Error('obsolete'));
   await settled();
   assert.equal(operations.error(), '');
-  owner.refreshModels();
   owner.deactivate();
-  for (const request of pending.slice(2)) request.reject(new Error('inactive'));
-  await settled();
-  assert.equal(operations.error(), '');
   owner.searchModels('current');
   pending.at(-1).reject(new Error('current failure'));
   await settled();

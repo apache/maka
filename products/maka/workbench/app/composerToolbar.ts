@@ -19,7 +19,13 @@
 
 import { context, platform, signal, Storage } from 'nsh';
 
-export type ComposerToolbarWidget = 'permissions' | 'workspace' | 'usage' | 'context' | 'model';
+export type ComposerToolbarWidget =
+  | 'permissions'
+  | 'workspace'
+  | 'usage'
+  | 'context'
+  | 'role'
+  | 'model';
 export type ComposerToolbarSlot = ComposerToolbarWidget | 'spacer';
 export type ContextUsageDisplay = 'always' | 'high' | 'off';
 
@@ -29,6 +35,7 @@ export const DEFAULT_COMPOSER_TOOLBAR_LAYOUT: readonly ComposerToolbarSlot[] = [
   'spacer',
   'usage',
   'context',
+  'role',
   'model',
 ];
 
@@ -230,13 +237,14 @@ export function createToolbarDragController(callbacks: {
 }
 
 const STORAGE_KEY = 'composer-toolbar';
-type Field = 'layout' | 'contextUsage' | 'usageLimits';
+type Field = 'layout' | 'contextUsage' | 'usageLimits' | 'rolePicker';
 
 function createComposerToolbarOwner() {
   const supported = platform.idiom !== 'terminal';
   const layout = signal<ComposerToolbarSlot[]>([...DEFAULT_COMPOSER_TOOLBAR_LAYOUT]);
   const contextUsage = signal<ContextUsageDisplay>('always');
   const usageLimits = signal(true);
+  const rolePicker = signal(true);
 
   const dirty = new Set<Field>();
   let loading: Promise<void> | null = null;
@@ -256,6 +264,7 @@ function createComposerToolbarOwner() {
             layout: layout(),
             contextUsage: contextUsage(),
             usageLimits: usageLimits(),
+            rolePicker: rolePicker(),
           });
           try {
             await Storage.setItem(STORAGE_KEY, payload);
@@ -280,6 +289,7 @@ function createComposerToolbarOwner() {
     layout: () => layout(),
     contextUsage: () => contextUsage(),
     usageLimits: () => usageLimits(),
+    rolePicker: () => rolePicker(),
     setLayout,
     moveWidget(widget: ComposerToolbarWidget, targetIndex: number) {
       setLayout(moveComposerToolbarSlot(layout(), widget, targetIndex));
@@ -299,6 +309,11 @@ function createComposerToolbarOwner() {
     setUsageLimits(enabled: boolean) {
       dirty.add('usageLimits');
       usageLimits.set(enabled);
+      persist();
+    },
+    setRolePicker(enabled: boolean) {
+      dirty.add('rolePicker');
+      rolePicker.set(enabled);
       persist();
     },
     whenIdle: () => saving ?? Promise.resolve(),
@@ -322,6 +337,9 @@ function createComposerToolbarOwner() {
           }
           if (!dirty.has('usageLimits') && typeof parsed.usageLimits === 'boolean') {
             usageLimits.set(parsed.usageLimits);
+          }
+          if (!dirty.has('rolePicker') && typeof parsed.rolePicker === 'boolean') {
+            rolePicker.set(parsed.rolePicker);
           }
         })
         .catch(() => undefined)

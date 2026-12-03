@@ -50,9 +50,9 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Models'),
         },
-        subagents: {
+        roles: {
           kind: 'settings',
-          title: localizedTitle('Subagents'),
+          title: localizedTitle('Roles'),
         },
         skills: {
           kind: 'settings',

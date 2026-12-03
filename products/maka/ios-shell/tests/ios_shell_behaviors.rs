@@ -147,7 +147,7 @@ async fn test_host(with_agent: bool) -> (tempfile::TempDir, Arc<Host>, Arc<RootS
         );
         imports["agent"] = json!({"contract":contract,"cardinality":{"kind":"one"}});
         endpoints["agent"] = json!({"consumer":[consumer],"import":"agent","grant":{
-            "methods":["create","list","catalog","projects","directories","models","presets","observe","history","watch","send",
+            "methods":["create","list","catalog","projects","directories","models","roles","role","saveRole","deleteRole","observe","history","watch","send",
                 "attachmentImage","uploadAttachment","markRead","pendingInteractions","queue","fork"],
             "recovery":true,
         }});
@@ -11581,7 +11581,7 @@ async fn settings_credentials_use_secret_slot_and_provider_progress_stays_live()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn host_settings_edit_presets_plugins_mcp_and_skills() {
+async fn host_settings_edit_roles_plugins_mcp_and_skills() {
     let channel = HostChannel::new();
     channel.handle("ios.bootstrap", |call| {
         let connection = json!({
@@ -11604,8 +11604,15 @@ async fn host_settings_edit_presets_plugins_mcp_and_skills() {
         call.resolve(json!({"cancelled":true}))
     });
     let model = json!({"connectionId":"fixture","modelId":"test-model"});
-    let preset = json!({"id":"preset-id","revision":8,"name":"Build reviewer","description":"Reviews changes",
-        "instruction":"Check changes.","model":{"connectionId":"fixture","modelId":"test-model","serviceTier":"fast"},"thinkingLevel":null,"enabled":true,"availability":{"kind":"available"}});
+    let role_summary = json!({
+        "slug":"build-reviewer","location":"user:maka","scope":"user","path":"/home/.maka/agents/build-reviewer.md",
+        "name":"Build reviewer","description":"Reviews changes","enabled":true,
+        "backend":{"kind":"model","connection":"fixture","modelId":"test-model","serviceTier":"fast","thinkingLevel":null},
+        "backendDisplay":{"label":"Fixture model","sourceName":"Personal","thinkingLevel":null,"backend":{"kind":"model","connectionId":"fixture","modelId":"test-model","serviceTier":"fast"}},
+        "permissions":"inherit","workspace":"same","skills":[],"availability":{"kind":"available"},"overridden":false
+    });
+    let role_detail =
+        json!({"summary":role_summary,"instruction":"Check changes.","digest":"digest-8"});
     let source = json!({"deployment":"deploy","stateDomain":"domain","revision":9});
     let package = json!({"id":"demo.plugin","revision":"rev"});
     let plugin = json!({"instance":["key"],"package":package,"path":["demo"],"disabled":false,
@@ -11632,14 +11639,22 @@ async fn host_settings_edit_presets_plugins_mcp_and_skills() {
             ("agent", "projects") => json!({"kind":"projects","next":null,"projects":[
                 {"reference":{"id":"project"},"name":"Fixture workspace","path":"/work","archived":false,"available":true}
             ]}),
-            ("agent", "presets") => {
-                let mut other = preset.clone();
-                other["id"] = json!("work-preset");
+            ("agent", "roles") => {
+                let mut other = role_summary.clone();
+                other["slug"] = json!("work-reviewer");
                 other["name"] = json!("Work reviewer");
-                other["model"]["connectionId"] = json!("work");
-                json!([preset, other])
+                other["backend"]["connection"] = json!("work");
+                other["backendDisplay"]["sourceName"] = json!("Work");
+                other["backendDisplay"]["backend"]["connectionId"] = json!("work");
+                json!({"revision":8,"roles":[role_summary, other],"writableLocations":["user:maka","user:agents"]})
             }
-            ("agent", "preset") => json!({"preset":preset,"availability":{"kind":"available"}}),
+            ("agent", "role") => role_detail.clone(),
+            ("agent", "models") => json!({"kind":"ready","revision":"m9","next":null,"choices":[
+                {"selection":{"kind":"model","connectionId":"fixture","modelId":"test-model","serviceTier":"fast"},"label":"Fixture model","sourceName":"Personal","thinkingLevels":["low","high"]},
+                {"selection":{"kind":"model","connectionId":"work","modelId":"test-model"},"label":"Fixture model","sourceName":"Work","thinkingLevels":[]},
+                {"selection":{"kind":"model","connectionId":"work","modelId":"unique"},"label":"Unique model","sourceName":"Work","thinkingLevels":[]},
+                {"selection":{"kind":"model","connectionId":"solo","modelId":"solo"},"label":"Solo model","sourceName":"Solo","thinkingLevels":[]}
+            ]}),
             ("settings", "models") => json!({"kind":"ready","revision":9,"next":null,"choices":[
                 {"selection":model,"label":"Fixture model","connectionName":"Personal","thinkingLevels":["low","high"]},
                 {"selection":{"connectionId":"work","modelId":"test-model"},"label":"Fixture model","connectionName":"Work","thinkingLevels":[]},
@@ -11702,8 +11717,9 @@ async fn host_settings_edit_presets_plugins_mcp_and_skills() {
         let value = match data["method"].as_str().unwrap() {
             "manageMcpServer" if data["input"]["name"] == "future-server" =>
                 json!({"kind":"future_mcp_result"}),
-            "createPreset" | "updatePreset" | "manageMcpServer" => json!({"kind":"saved"}),
-            "deletePreset" => json!({"kind":"deleted"}),
+            "saveRole" => json!({"kind":"saved","role":{"summary":{"slug":"new-reviewer","location":"user:maka","scope":"user","path":"/home/.maka/agents/new-reviewer.md","name":"New reviewer","description":"","enabled":true,"permissions":"inherit","workspace":"same","skills":[],"availability":{"kind":"available"},"overridden":false},"instruction":"","digest":"digest-9"}}),
+            "manageMcpServer" => json!({"kind":"saved"}),
+            "deleteRole" => json!({"kind":"deleted","slug":"build-reviewer","location":"user:maka"}),
             "setEnabled" => json!({"status":"rejected","reason":"invalid_source"}),
             "editComposition" => json!({"status":"committed","value":source}),
             "installUrl" if data["input"]["url"] == "https://example.com/invalid.maka-plugin" =>
@@ -11772,11 +11788,11 @@ async fn host_settings_edit_presets_plugins_mcp_and_skills() {
     });
     app.wait_for("label:Settings").unwrap();
     app.press("label:Settings").unwrap();
-    app.press("label:Subagents").unwrap();
+    app.press("label:Roles").unwrap();
     app.wait_for("label:Build reviewer").unwrap();
     app.wait_for("text:/Fixture model · Personal/").unwrap();
     app.wait_for("text:/Fixture model · Work/").unwrap();
-    app.press("label:Add subagent").unwrap();
+    app.press("label:New role").unwrap();
     app.wait_for("label:Name").unwrap();
     app.press("label:Model").unwrap();
     assert_eq!(
@@ -11786,6 +11802,7 @@ async fn host_settings_edit_presets_plugins_mcp_and_skills() {
             .map(|entry| entry.label)
             .collect::<Vec<_>>(),
         [
+            "Follow default",
             "Fixture model · Personal",
             "Fixture model · Work",
             "Unique model · Work",
@@ -11796,9 +11813,10 @@ async fn host_settings_edit_presets_plugins_mcp_and_skills() {
     app.type_text("label:Name", "New reviewer").unwrap();
     app.press("label:Save").unwrap();
     let write = writes.try_recv().unwrap();
-    assert_eq!(write["method"], "createPreset");
-    assert_eq!(write["input"]["model"]["modelId"], "test-model");
-    assert_eq!(write["input"]["model"]["connectionId"], "work");
+    assert_eq!(write["method"], "saveRole");
+    assert_eq!(write["input"]["slug"], "new-reviewer");
+    assert_eq!(write["input"]["backend"]["modelId"], "test-model");
+    assert_eq!(write["input"]["backend"]["connection"], "work");
     app.press("label:Build reviewer").unwrap();
     app.wait_for("label:Instructions").unwrap();
     app.press("label:Model").unwrap();
@@ -11823,14 +11841,14 @@ async fn host_settings_edit_presets_plugins_mcp_and_skills() {
         .unwrap();
     app.press("label:Save").unwrap();
     let write = writes.try_recv().unwrap();
-    assert_eq!(write["method"], "updatePreset");
-    assert_eq!(write["input"]["expectedRevision"], 8);
-    assert_eq!(write["input"]["model"]["serviceTier"], "fast");
+    assert_eq!(write["method"], "saveRole");
+    assert_eq!(write["input"]["expectedDigest"], "digest-8");
+    assert_eq!(write["input"]["backend"]["serviceTier"], "fast");
     app.press("label:Build reviewer").unwrap();
     app.wait_for("label:Delete").unwrap();
     app.press("label:Delete").unwrap();
     let write = writes.try_recv().unwrap();
-    assert_eq!(write["method"], "deletePreset");
+    assert_eq!(write["method"], "deleteRole");
     app.press("label:Settings").unwrap();
 
     app.press("label:Plugins").unwrap();
@@ -12998,7 +13016,7 @@ async fn default_model_is_sent_on_create_and_recovers_unbound_conversations() {
             ("agent", "projects") => json!({"kind":"projects","next":null,"projects":[]}),
             ("agent", "directories") => json!({"kind":"roots","roots":[{"name":"Work","path":"/work"}]}),
             ("agent", "botOutbox") => json!({"isBot":false}),
-            ("agent", "presets") => json!([]),
+            ("agent", "roles") => json!({"revision":1,"roles":[],"writableLocations":["user:maka"]}),
             ("agent", "models") => json!({"kind":"ready","choices":[
                 {"label":"Other Kimi model","selection":{"kind":"model","connectionId":"other","modelId":"other-model"}},
                 {"label":"Standalone model","selection":{"kind":"model","connectionId":"solo","modelId":"standalone"}}
@@ -13843,8 +13861,8 @@ async fn model_settings_reload_after_reconnect_and_refresh_the_host_default_summ
     let (pending_tx, mut pending) = mpsc::unbounded_channel();
     let hold = Arc::new(AtomicBool::new(false));
     let hold_read = hold.clone();
-    let hold_presets = Arc::new(AtomicBool::new(false));
-    let pending_presets = hold_presets.clone();
+    let hold_roles = Arc::new(AtomicBool::new(false));
+    let pending_roles = hold_roles.clone();
     let default_work = Arc::new(AtomicBool::new(false));
     let read_default = default_work.clone();
     channel.handle("ios.hostQuery", move |mut call| {
@@ -13870,14 +13888,18 @@ async fn model_settings_reload_after_reconnect_and_refresh_the_host_default_summ
                 {"label":"Shared model","selection":target("personal"),"thinkingLevels":[]},
                 {"label":"Shared model","selection":target("work"),"thinkingLevels":[]}
             ]}),
-            (Some("agent"), Some("presets")) => {
-                let preset = |name| json!([{"id":"preset","name":name,"description":"","instruction":"",
-                    "enabled":true,"availability":{"kind":"available"},"model":target("work")}]);
-                if pending_presets.swap(false, Ordering::SeqCst) {
-                    pending_tx.send((call, preset("Old generation preset"))).unwrap();
+            (Some("agent"), Some("projects")) => json!({"kind":"projects","next":null,"projects":[]}),
+            (Some("agent"), Some("roles")) => {
+                let roles = |name| json!({"revision":1,"roles":[{
+                    "slug":"role","location":"user:maka","scope":"user","path":"/home/.maka/agents/role.md",
+                    "name":name,"description":"","enabled":true,"permissions":"inherit","workspace":"same",
+                    "skills":[],"availability":{"kind":"available"},"overridden":false
+                }],"writableLocations":["user:maka"]});
+                if pending_roles.swap(false, Ordering::SeqCst) {
+                    pending_tx.send((call, roles("Old generation role"))).unwrap();
                     return;
                 }
-                preset("New generation preset")
+                roles("New generation role")
             }
             (_, Some("externalAgents")) => json!({"runtimes":[],"state":{"kind":"disabled"}}),
             (_, Some("list")) => json!({"sessions":[]}),
@@ -13938,13 +13960,13 @@ async fn model_settings_reload_after_reconnect_and_refresh_the_host_default_summ
         .unwrap();
 
     app.press("label:Computer: Models Host").unwrap();
-    hold_presets.store(true, Ordering::SeqCst);
-    app.press("label:Subagents").unwrap();
+    hold_roles.store(true, Ordering::SeqCst);
+    app.press("label:Roles").unwrap();
     let (old, stale) = pending.try_recv().unwrap();
     app.send_host_event("ios.hostState", host_state(3)).unwrap();
     old.resolve(json!({"value":stale}));
-    app.wait_for("label:New generation preset").unwrap();
-    assert!(!app.shows("Old generation preset"));
+    app.wait_for("label:New generation role").unwrap();
+    assert!(!app.shows("Old generation role"));
 }
 
 const GOAL_ID: &str = "00000000-0000-4000-8000-000000000007";

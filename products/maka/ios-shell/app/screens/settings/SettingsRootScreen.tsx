@@ -76,7 +76,7 @@ function appearanceLabel(pref: AppearancePreference): string {
 const DOMAIN_ORDER = [
   { domain: 'general', badgeToken: 'offline' },
   { domain: 'models', badgeToken: 'primary' },
-  { domain: 'subagents', badgeToken: 'indigo' },
+  { domain: 'roles', badgeToken: 'indigo' },
   { domain: 'plugins', badgeToken: 'purple' },
   { domain: 'mcp', badgeToken: 'teal' },
   { domain: 'skills', badgeToken: 'success' },

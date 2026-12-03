@@ -1776,26 +1776,28 @@ async fn produce_capsule(
         assert_eq!(remote_delivery["kind"], "remote_pending", "{room_post}");
         let room_pre_remote_op = remote_delivery["opId"].as_str().unwrap().to_owned();
 
-        // 5. Subagent Preset.
-        let preset = call(
+        // 5. File-driven Agent Role.
+        let role = call(
             &client,
             "agent",
-            "createPreset",
+            "saveRole",
             json!({
+                "slug": "upgrade-reviewer",
+                "location": "user:maka",
                 "name": PRESET_NAME,
                 "description": "Review upgrade compatibility capsules",
                 "instruction": "Inspect persisted schema upgrades carefully.",
-                "model": {
-                    "connectionId": connection_id,
+                "backend": {
+                    "kind": "model",
+                    "connection": connection_id,
                     "modelId": "gpt-4.1"
-                },
-                "thinkingLevel": null
+                }
             }),
             Attachments::new(),
         )
         .await;
-        assert_eq!(preset["kind"], "saved", "{preset}");
-        let preset_id = preset["preset"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(role["kind"], "saved", "{role}");
+        let preset_id = role["role"]["summary"]["slug"].as_str().unwrap().to_owned();
 
         // 6. Personal Memory assertion + Recall index warmup.
         let memory_body = format!("Compat persisted memory assertion {nonce}");
@@ -2580,12 +2582,12 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(updated["current"]["tokenBudget"], 200_000, "{updated}");
         }
 
-        // Presets sweep.
-        let presets = call(&client, "agent", "presets", json!({}), Attachments::new()).await;
-        let presets_json = serde_json::to_string(&presets).unwrap();
+        // Roles sweep (covers both new file-driven roles and legacy SQLite presets auto-migrated on boot).
+        let roles = call(&client, "agent", "roles", json!({}), Attachments::new()).await;
+        let roles_json = serde_json::to_string(&roles).unwrap();
         assert!(
-            presets_json.contains(&manifest.preset_id) && presets_json.contains(PRESET_NAME),
-            "preset missing after upgrade: {presets}"
+            roles_json.contains(PRESET_NAME),
+            "role missing after upgrade: {roles}"
         );
 
         // Persisted operation receipt sweep (application_operations).

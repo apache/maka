@@ -186,9 +186,8 @@ export function createSettingsOperations(host: Host) {
                 original.endpoint === 'agent' &&
                 [
                   'updateGlobalInstructions',
-                  'createPreset',
-                  'updatePreset',
-                  'deletePreset',
+                  'saveRole',
+                  'deleteRole',
                 ].includes(original.method)
               ) {
                 // Editors preserve their drafts when an original receipt reports a conflict.

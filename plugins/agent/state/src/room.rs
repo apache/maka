@@ -1472,7 +1472,8 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
                 .filter(|t| !t.trim().is_empty())
                 .unwrap_or_else(|| id.clone()),
             session_id: id,
-            preset_name: None,
+            role_name: None,
+            role_slug: None,
             workspace_path: String::new(),
             activity: RoomParticipantActivity::Idle,
             pending_interactions: 0,
@@ -1497,7 +1498,8 @@ fn resolve_participants(
     let mut stmt = c.prepare_cached(
         "SELECT
             COALESCE(json_extract(s.configuration, '$.title'), s.id) AS title,
-            json_extract(s.configuration, '$.appliedPreset.name') AS preset_name,
+            json_extract(s.configuration, '$.appliedRole.name') AS role_name,
+            json_extract(s.configuration, '$.appliedRole.slug') AS role_slug,
             COALESCE(json_extract(b.workspace_json, '$.path'), '') AS workspace_path,
             s.archived,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1) AS working,
@@ -1519,15 +1521,25 @@ fn resolve_participants(
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
                     r.get::<_, bool>(4)?,
                     r.get::<_, bool>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })
             .optional()?;
-        if let Some((title, preset_name, workspace_path, archived, working, blocked, pending)) = row
+        if let Some((
+            title,
+            role_name,
+            role_slug,
+            workspace_path,
+            archived,
+            working,
+            blocked,
+            pending,
+        )) = row
         {
             let pending_interactions = u32::try_from(pending.max(0)).unwrap_or(u32::MAX);
             let activity = if blocked || pending_interactions > 0 {
@@ -1542,7 +1554,8 @@ fn resolve_participants(
                 root_name: None,
                 session_id: id.clone(),
                 title,
-                preset_name,
+                role_name,
+                role_slug,
                 workspace_path,
                 activity,
                 pending_interactions,
@@ -1556,7 +1569,8 @@ fn resolve_participants(
                 root_name: None,
                 session_id: id.clone(),
                 title: short_session_label(id),
-                preset_name: None,
+                role_name: None,
+                role_slug: None,
                 workspace_path: String::new(),
                 activity: RoomParticipantActivity::Idle,
                 pending_interactions: 0,
