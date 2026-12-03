@@ -1342,7 +1342,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </Button>
       </If>
       <If when={platform.idiom !== 'terminal'}>
-        <View style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: -sidebarPadding }} />
+        <View
+          style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: -sidebarPadding }}
+        />
       </If>
       <If
         when={

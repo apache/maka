@@ -1479,7 +1479,7 @@ function App(
                 paddingVertical: 6,
                 backgroundColor: C.raised,
                 borderBottomWidth: 1,
-                borderBottomColor: C.border,
+                borderBottomColor: C.lineSoft,
               }}
             >
               <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
@@ -1539,7 +1539,7 @@ function App(
                 paddingVertical: 6,
                 backgroundColor: C.raised,
                 borderBottomWidth: 1,
-                borderBottomColor: C.border,
+                borderBottomColor: C.lineSoft,
               }}
             >
               <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
