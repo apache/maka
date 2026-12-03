@@ -211,6 +211,7 @@
   "No turn is running. This message remains queued.": "目前沒有正在執行的輪次，訊息仍在隊列中。",
   "No usage limits reported": "供應商未傳回用量限制",
   "Only the user can change permissions": "只有用戶可以變更權限",
+  "Open System Settings → Notifications.": "請開啟系統設定 → 通知。",
   "Open System Settings → Privacy & Security → {permission}.": "請開啟系統設定 → 私隱與保安 → {permission}。",
   "Open a location, then choose a project folder.": "開啟一個位置，然後選擇項目檔案夾。",
   "Open a location, then choose a workspace folder.": "開啟一個位置，然後選擇工作區檔案夾。",
