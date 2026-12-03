@@ -603,30 +603,39 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       }}
     >
       <If when={hero()}>
-        <View style={{ flexShrink: 0, gap: compact() ? 8 : 16, paddingBottom: 12 }}>
-          {/* The completion menu opens over the greeting: it steps aside rather than show cut. */}
+        {/* The completion menu opens over the hero: it steps aside rather than show cut. */}
+        <View
+          testID="composer-hero"
+          style={{
+            flexShrink: 0,
+            gap: compact() ? 8 : noConnections() ? 12 : 16,
+            paddingBottom: noConnections() ? (compact() ? 16 : 24) : 12,
+            ...(platform.idiom === 'terminal'
+              ? {}
+              : {
+                  opacity: completion.opened() === null ? 1 : 0,
+                  pointerEvents: completion.opened() === null ? 'auto' : 'none',
+                  transitionProperty: 'opacity',
+                  transitionDuration: 120,
+                }),
+          }}
+        >
           <View
             style={{
               flexDirection: platform.idiom === 'terminal' ? 'row' : 'column',
-              flexWrap: 'wrap',
+              flexWrap: platform.idiom === 'terminal' ? 'wrap' : 'nowrap',
               alignItems: 'center',
               justifyContent: 'center',
               gap: platform.idiom === 'terminal' ? 12 : compact() ? 12 : 20,
-              paddingVertical: compact() ? 8 : 16,
-              ...(platform.idiom === 'terminal'
-                ? {}
-                : {
-                    opacity: completion.opened() === null ? 1 : 0,
-                    transitionProperty: 'opacity',
-                    transitionDuration: 120,
-                  }),
+              paddingTop: compact() ? 8 : 16,
+              paddingBottom: noConnections() ? 0 : compact() ? 8 : 16,
             }}
           >
             <If when={windowSize().height >= 336}>
               {platform.idiom === 'terminal' ? (
                 <Image src={logo} style={[{ width: 32, height: 32 }, { objectFit: 'contain' }]} />
               ) : (
-                <HeroMark size={compact() ? 36 : 56} />
+                <HeroMark testID="composer-hero-mark" size={compact() ? 36 : 56} />
               )}
             </If>
             <Text
@@ -675,35 +684,44 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
             </View>
           </If>
           <If when={noConnections()}>
-            <Button
-              accessibilityLabel={tr('Add a model connection')}
-              onPress={props.settings}
-              style={{
-                ...controlStyle(),
-                alignSelf: 'center',
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 8,
-                backgroundColor: C.action,
-              }}
-              hoverStyle={{ backgroundColor: C.actionHover }}
-              focusStyle={actionFocusStyle()}
-            >
+            <View style={{ alignItems: 'center', gap: compact() ? 8 : 12 }}>
               <Text
                 style={{
-                  color: C.onAction,
+                  color: C.muted,
                   fontSize: fontSizes.secondary,
-                  fontWeight: fontWeights.medium,
+                  textAlign: 'center',
+                  maxWidth: 420,
                 }}
               >
-                {tr('Add a model connection')}
+                {tr(
+                  'Conversations need a model. Add a connection with your API key or account first.',
+                )}
               </Text>
-            </Button>
-            <Text style={{ color: C.muted, fontSize: fontSizes.secondary, textAlign: 'center' }}>
-              {tr(
-                'Conversations need a model. Add a connection with your API key or account first.',
-              )}
-            </Text>
+              <Button
+                accessibilityLabel={tr('Add a model connection')}
+                onPress={props.settings}
+                style={{
+                  ...controlStyle(),
+                  alignSelf: 'center',
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 8,
+                  backgroundColor: C.action,
+                }}
+                hoverStyle={{ backgroundColor: C.actionHover }}
+                focusStyle={actionFocusStyle()}
+              >
+                <Text
+                  style={{
+                    color: C.onAction,
+                    fontSize: fontSizes.secondary,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {tr('Add a model connection')}
+                </Text>
+              </Button>
+            </View>
           </If>
         </View>
       </If>
