@@ -120,8 +120,10 @@ type BuiltinServerDraft = {
 };
 export type BuiltinServerInviteRole = 'host' | 'device' | 'any';
 export type ActiveBuiltinInvite = {
+  instanceId?: string;
   serverUrl: string;
   localApiUrl?: string | null;
+  localWebUrl?: string | null;
   token: string;
   certSha256: string | null;
   role: BuiltinServerInviteRole;
@@ -377,6 +379,13 @@ export function createRemoteAccessSettings() {
       if (pending && pending.scope === scope && pending.instanceId !== snapshot.instanceId) {
         serverRevokeTarget.set(null);
         serverRevokeError.set('');
+      }
+      if (scope === 'builtin' && !fleetServer()?.builtinAttached && typeof host.fleetServerStatus === 'function') {
+        void host.fleetServerStatus().then((nextFleet) => {
+          if (run === generation && nextFleet) {
+            fleetServer.set(nextFleet as FleetServerStatus);
+          }
+        }).catch(() => {});
       }
     } catch (error) {
       if (run !== generation) return;
@@ -675,7 +684,7 @@ export function createRemoteAccessSettings() {
     },
     openBuiltinInviteInBrowser() {
       const active = builtinInvite();
-      const baseUrl = active?.localApiUrl;
+      const baseUrl = active?.localWebUrl;
       if (!active || !baseUrl) return;
       const target = baseUrl.replace(/\/+$/, '') + '/#invite=' + encodeURIComponent(active.token);
       void openUrl(target).catch((error) => {

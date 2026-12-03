@@ -115,6 +115,10 @@ pub struct BuiltinServerInviteRequest {
     pub max_uses: u32,
     #[serde(default)]
     pub control: bool,
+    /// Optional server instance fence: if set, the Host refuses to mint an invite when
+    /// the running Built-in Server has switched to a different instance_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance_id: Option<String>,
 }
 
 fn default_invite_ttl_secs() -> u64 {
@@ -128,8 +132,13 @@ fn default_invite_max_uses() -> u32 {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinServerInvite {
+    pub instance_id: String,
     pub server_url: String,
     pub local_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_web_url: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     pub token: String,
     pub cert_sha256: Option<String>,
     pub role: BuiltinServerInviteRole,

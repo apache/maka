@@ -141,6 +141,8 @@ pub struct ServerReady {
     pub admin_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_url: Option<String>,
+    /// Random per-bind runtime identifier for this server instance.
+    pub instance_id: String,
 }
 
 #[derive(Clone)]
@@ -367,6 +369,7 @@ impl MakaServer {
                 return Err(error);
             }
         };
+        let instance_id = uuid::Uuid::new_v4().to_string();
         let ready = ServerReady {
             api_http_addr,
             api_https_addr,
@@ -378,6 +381,7 @@ impl MakaServer {
             relay_urls: relay_urls.clone(),
             admin_token,
             web_url: options.web_ui.map(|_| server_url.clone()),
+            instance_id: instance_id.clone(),
         };
         let mut tasks = JoinSet::new();
         let notifications = webhook.map(|webhook| {
@@ -460,6 +464,7 @@ impl MakaServer {
             notifications,
             web,
             public: Arc::new(api::Public {
+                instance_id,
                 server_url,
                 cert_sha256: pin.filter(|_| api_https_addr.is_some()).cloned(),
                 relay_urls,

@@ -54,7 +54,9 @@ pub(super) struct BuiltinServerHandle {
     server_cancel: CancellationToken,
     server_task: JoinHandle<Result<(), HostError>>,
     inviter: MakaServerInviter,
+    instance_id: String,
     local_api_url: Option<String>,
+    local_web_url: Option<String>,
     allow_insecure_http: bool,
 }
 
@@ -64,7 +66,9 @@ impl BuiltinServerHandle {
             server_cancel: self.server_cancel,
             server_task: self.server_task,
             inviter: self.inviter,
+            instance_id: self.instance_id,
             local_api_url: self.local_api_url,
+            local_web_url: self.local_web_url,
             allow_insecure_http: self.allow_insecure_http,
             sync,
         }
@@ -79,7 +83,9 @@ pub(super) struct BuiltinRunning {
     server_cancel: CancellationToken,
     server_task: JoinHandle<Result<(), HostError>>,
     inviter: MakaServerInviter,
+    instance_id: String,
     local_api_url: Option<String>,
+    local_web_url: Option<String>,
     allow_insecure_http: bool,
     sync: Option<super::Running>,
 }
@@ -95,6 +101,13 @@ impl BuiltinRunning {
         &self,
         request: BuiltinServerInviteRequest,
     ) -> Result<BuiltinServerInvite, HostError> {
+        if let Some(expected) = request.expected_instance_id.as_deref()
+            && expected != self.instance_id
+        {
+            return Err(
+                "built-in Maka Server instance changed before the invitation was minted".into(),
+            );
+        }
         let role = match request.role {
             BuiltinServerInviteRole::Host => InviteRole::Host,
             BuiltinServerInviteRole::Device => InviteRole::Device,
@@ -149,8 +162,11 @@ impl BuiltinRunning {
             BuiltinServerInviteRole::Device => None,
         };
         Ok(BuiltinServerInvite {
+            instance_id: self.instance_id.clone(),
             server_url: invite.server_url,
             local_api_url: self.local_api_url.clone(),
+            local_web_url: self.local_web_url.clone(),
+            allow_insecure_http: self.allow_insecure_http,
             token: invite.token,
             cert_sha256: invite.cert_sha256,
             role: request.role,
@@ -671,19 +687,20 @@ pub(super) async fn start(
         .then(|| local_loopback_api_url.clone())
         .flatten();
     let has_relay_auth_token = config.relay_auth_token.is_some();
+    let instance_id = ready.instance_id.clone();
     let status = BuiltinServerStatus {
         config,
         has_relay_auth_token,
         state: BuiltinServerState::Running,
         web_url: ready.web_url.clone(),
-        local_web_url,
+        local_web_url: local_web_url.clone(),
         local_api_url: local_loopback_api_url.clone(),
         server_url: Some(ready.server_url.clone()),
         cert_sha256: ready.cert_sha256.clone(),
         admin_token: Some(admin_token),
         error: None,
         blocked_reason: None,
-        instance_id: Some(uuid::Uuid::new_v4().to_string()),
+        instance_id: Some(instance_id.clone()),
     };
 
     let inviter = server.inviter();
@@ -707,7 +724,9 @@ pub(super) async fn start(
             server_cancel,
             server_task,
             inviter,
+            instance_id,
             local_api_url: local_loopback_api_url,
+            local_web_url,
             allow_insecure_http,
         },
         staged_tls,

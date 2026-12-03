@@ -25,34 +25,18 @@ import { ApiError, joinDeviceWithInvite, MakaServerApi, type WhoAmI } from '../l
 import { createDeviceEnrollmentProof } from '../lib/crypto';
 import { type Locale, SUPPORTED_LOCALES } from '../lib/i18n';
 
-function consumeHashInviteToken(): string {
-  const hash = window.location.hash;
-  if (!hash.startsWith('#invite=')) return '';
-  const raw = hash.slice('#invite='.length);
-  window.history.replaceState(null, '', window.location.pathname + window.location.search);
-  try {
-    return decodeURIComponent(raw).trim();
-  } catch {
-    return '';
-  }
-}
-
 export function SignInView(props: {
   locale: Locale;
   onChangeLocale: (locale: Locale) => void;
   tr: (key: string, params?: Record<string, string | number>) => string;
+  initialInviteToken?: string;
   onAuthenticated: (token: string, whoami: WhoAmI, persist: boolean) => void;
 }) {
   const allowPersist = window.location.protocol === 'https:';
-  const initialInviteRef = useRef<string | null>(null);
-  if (initialInviteRef.current === null) {
-    initialInviteRef.current = consumeHashInviteToken();
-  }
-  const [tab, setTab] = useState<'token' | 'invite'>(() =>
-    initialInviteRef.current ? 'invite' : 'token',
-  );
+  const initialInvite = props.initialInviteToken?.trim() ?? '';
+  const [tab, setTab] = useState<'token' | 'invite'>(() => (initialInvite ? 'invite' : 'token'));
   const [token, setToken] = useState('');
-  const [inviteInput, setInviteInput] = useState(() => initialInviteRef.current ?? '');
+  const [inviteInput, setInviteInput] = useState(() => initialInvite);
   const [deviceName, setDeviceName] = useState(() => defaultDeviceName());
   const [persist, setPersist] = useState(allowPersist);
   const [busy, setBusy] = useState(false);

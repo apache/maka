@@ -1037,6 +1037,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
                 ttl_secs: 60,
                 max_uses: 1,
                 control: false,
+                expected_instance_id: None,
             },
         ),
         Request::PreparePeerPairing(options(None, None)),

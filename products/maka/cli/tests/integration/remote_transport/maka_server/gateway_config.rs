@@ -3758,12 +3758,37 @@ body";
             .expect("LAN HTTPS built-in server must expose loopback local_web_url");
         assert!(local_web.starts_with("http://127.0.0.1:"));
         // Verify loopback HTTP listener serves /api/v1/health cleanly with zero TLS errors
-        // and Built-in Server publishes a unique instance_id.
+        // and publishes the exact same runtime instance_id as BuiltinServerStatus.
         let local_client = MakaServerClient::new(&local_web, TlsTrust::System).unwrap();
-        assert!(local_client.health().await.unwrap().ok);
+        let local_health = local_client.health().await.unwrap();
+        assert!(local_health.ok);
+        let builtin_instance_id = builtin
+            .instance_id
+            .clone()
+            .expect("running Built-in Server must publish an instance_id");
+        assert_eq!(
+            local_health.instance_id.as_deref(),
+            Some(builtin_instance_id.as_str()),
+            "loopback /api/v1/health must publish the exact runtime instance_id"
+        );
+
+        // Passing a mismatched expected_instance_id must be rejected before minting an invite.
         assert!(
-            builtin.instance_id.is_some(),
-            "running Built-in Server must publish an instance_id"
+            Client::builtin_server_invite(
+                socket,
+                epoch,
+                BuiltinServerInviteRequest {
+                    role: BuiltinServerInviteRole::Device,
+                    label: Some("Wrong Instance".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                    expected_instance_id: Some("wrong-instance-id".into()),
+                },
+            )
+            .await
+            .is_err(),
+            "mismatched expected_instance_id must refuse to mint an invite"
         );
 
         let inv_host = Client::builtin_server_invite(
@@ -3775,6 +3800,7 @@ body";
                 ttl_secs: 3600,
                 max_uses: 1,
                 control: true,
+                expected_instance_id: None,
             },
         )
         .await
@@ -3820,12 +3846,15 @@ body";
                 ttl_secs: 3600,
                 max_uses: 1,
                 control: false,
+                expected_instance_id: None,
             },
         )
         .await
         .unwrap();
         assert!(inv_dev.invite_uri.contains("role=device"));
         assert!(inv_dev.cli_command.is_none());
+        assert_eq!(inv_dev.instance_id, builtin_instance_id);
+        assert_eq!(inv_dev.local_web_url.as_deref(), builtin.local_web_url.as_deref());
         // Ephemeral-like device join over loopback local_api_url must succeed cleanly.
         let phone = DeviceIdentity::generate().unwrap();
         let phone_joined = local_client

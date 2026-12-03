@@ -721,7 +721,7 @@ function BuiltinServerSection({ owner }: Props) {
                     />
                   </View>
                 </If>
-                <If when={invite()!.role !== 'host' && invite()!.localApiUrl}>
+                <If when={invite()!.role !== 'host' && invite()!.localWebUrl}>
                   <SettingsRow
                     label={tr('This computer’s browser')}
                     description={tr('Opens the local loopback Web Console bound directly to this server.')}

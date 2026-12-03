@@ -408,8 +408,10 @@ test('openBuiltinWebUrl prefers loopback localWebUrl and in-place invites genera
   globalThis.remoteFixture.builtinServerInvite = async (req) => {
     inviteRequests.push(req);
     return {
+      instanceId: 'inst-lan',
       serverUrl: 'https://192.168.1.20:3341/',
       localApiUrl: 'http://127.0.0.1:54321/',
+      localWebUrl: 'http://127.0.0.1:54321/',
       token: 'join_tok',
       certSha256: 'a'.repeat(64),
       role: req.role,

@@ -39,7 +39,10 @@ use std::{
     collections::{BTreeMap, HashSet},
     future::Future,
     path::PathBuf,
-    sync::{Arc, Mutex as StdMutex},
+    sync::{
+        Arc, Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::{Mutex, OnceCell};
@@ -122,6 +125,10 @@ struct EphemeralAttachment {
 #[derive(Clone)]
 enum EphemeralState {
     Detached,
+    /// Transitioning to a specific built-in server instance; prior instance state has been evicted.
+    Connecting {
+        instance_id: String,
+    },
     Attached(EphemeralAttachment),
     /// This Desktop's identity was rejected/revoked (HTTP 401/403) by this specific built-in
     /// server instance. Stops repeated invite minting until a new server instance starts.
@@ -146,6 +153,7 @@ pub struct FleetClient {
     /// In-memory connection state for this Desktop's own running Built-in Maka Server.
     /// Never overwrites persisted external `server.json` and drops cleanly when Built-in Server stops.
     ephemeral_server: StdMutex<EphemeralState>,
+    server_epoch: AtomicU64,
     server_update: Mutex<()>,
     revoked: StdMutex<HashSet<RootId>>,
     shutdown: CancellationToken,
@@ -340,6 +348,7 @@ impl FleetClient {
             mutations: OnceCell::new(),
             server: OnceCell::new(),
             ephemeral_server: StdMutex::new(EphemeralState::Detached),
+            server_epoch: AtomicU64::new(0),
             server_update: Mutex::new(()),
             revoked: StdMutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
@@ -408,8 +417,8 @@ impl FleetClient {
             EphemeralState::Attached(ephemeral) => {
                 return Ok(Some((ephemeral.connection, Some(ephemeral.instance_id))));
             }
-            EphemeralState::Rejected { .. } => {
-                // Built-in server is running but rejected this Desktop: do not silently fall back
+            EphemeralState::Connecting { .. } | EphemeralState::Rejected { .. } => {
+                // Built-in server is actively attaching or rejected this Desktop: do not fall back
                 // to a persisted external server while built-in mode is active.
                 return Ok(None);
             }
@@ -434,7 +443,7 @@ impl FleetClient {
                     Ok((ephemeral.connection, ephemeral.instance_id, true))
                 }
                 EphemeralState::Rejected { reason, .. } => Err(reason),
-                EphemeralState::Detached => {
+                EphemeralState::Detached | EphemeralState::Connecting { .. } => {
                     Err("Built-in Maka Server is not attached to this Desktop".into())
                 }
             },
@@ -481,13 +490,6 @@ impl FleetClient {
                         };
                         true
                     }
-                    EphemeralState::Detached => {
-                        *guard = EphemeralState::Rejected {
-                            instance_id: instance_id.to_owned(),
-                            reason,
-                        };
-                        true
-                    }
                     _ => false,
                 }
             };
@@ -498,6 +500,9 @@ impl FleetClient {
     }
 
     fn clear_server_managed_remotes(&self) {
+        // Bump epoch before clearing so any in-flight server-managed dial from an older
+        // directory snapshot is discarded instead of resurrecting a stale/unmanaged entry.
+        self.server_epoch.fetch_add(1, Ordering::AcqRel);
         self.remotes.lock().unwrap().retain(|_, root| {
             if root.server_peer.is_some() {
                 if let Some(connection) = root.connection.take() {
@@ -601,19 +606,43 @@ impl FleetClient {
             BuiltinAttachState::Rejected(reason) => return Err(reason),
             BuiltinAttachState::Detached => {}
         }
+        // Evict any prior instance slot before enrolling the new instance so a 401/403 from
+        // the new instance is always recorded and late responses from the old instance cannot overwrite it.
+        *self.ephemeral_server.lock().unwrap() = EphemeralState::Connecting {
+            instance_id: instance_id.clone(),
+        };
+        self.clear_server_managed_remotes();
         let identity = self.device_identity().await?;
         let server = match ServerConnection::enroll_ephemeral(&identity, input).await {
             Ok(server) => server,
             Err(err) => {
-                self.reject_ephemeral_if_auth_failed(&instance_id, &err);
+                let mut guard = self.ephemeral_server.lock().unwrap();
+                if matches!(&*guard, EphemeralState::Connecting { instance_id: cur } if cur == &instance_id)
+                {
+                    if err.is_auth_rejected() {
+                        *guard = EphemeralState::Rejected {
+                            instance_id,
+                            reason: format!(
+                                "This Desktop client is not authorized on the built-in Maka Server ({err})"
+                            ),
+                        };
+                    } else {
+                        *guard = EphemeralState::Detached;
+                    }
+                }
+                drop(guard);
+                self.clear_server_managed_remotes();
                 return Err(error(err));
             }
         };
-        self.clear_server_managed_remotes();
-        *self.ephemeral_server.lock().unwrap() = EphemeralState::Attached(EphemeralAttachment {
-            instance_id,
-            connection: server,
-        });
+        let mut guard = self.ephemeral_server.lock().unwrap();
+        if matches!(&*guard, EphemeralState::Connecting { instance_id: cur } if cur == &instance_id)
+        {
+            *guard = EphemeralState::Attached(EphemeralAttachment {
+                instance_id,
+                connection: server,
+            });
+        }
         Ok(())
     }
 
@@ -657,7 +686,9 @@ impl FleetClient {
             .map(|ext| ext.connection.server_url().to_owned());
         let builtin_instance_id = match &*self.ephemeral_server.lock().unwrap() {
             EphemeralState::Attached(ephemeral) => Some(ephemeral.instance_id.clone()),
-            EphemeralState::Detached | EphemeralState::Rejected { .. } => None,
+            EphemeralState::Detached
+            | EphemeralState::Connecting { .. }
+            | EphemeralState::Rejected { .. } => None,
         };
         let identity = self.device_identity().await?;
         Ok(FleetServerStatus {
@@ -749,6 +780,7 @@ impl FleetClient {
             .unwrap()
             .clone_from(&directory.revoked.iter().cloned().collect());
         let local = &self.local.source().state_domain;
+        let expected_epoch = self.server_epoch.load(Ordering::Acquire);
         let to_dial = {
             let mut roots = self.remotes.lock().unwrap();
             if self.shutdown.is_cancelled() {
@@ -804,9 +836,10 @@ impl FleetClient {
         for (id, host) in to_dial {
             let directory = directory.clone();
             let identity = identity.clone();
+            let expected_peer = host.peer_id.clone();
             dials.spawn(async move {
                 let result = directory.connect(&identity, &host).await;
-                (id, host.display_name, result)
+                (id, expected_peer, host.display_name, result)
             });
         }
         while let Some(result) = self
@@ -815,17 +848,26 @@ impl FleetClient {
             .await
             .flatten()
         {
-            let (id, name, result) = result.map_err(error)?;
+            let (id, expected_peer, name, result) = result.map_err(error)?;
             match result {
                 Ok(connection) => {
-                    self.register_remote(id, Some(name), connection)?;
+                    self.register_server_remote(
+                        expected_epoch,
+                        id,
+                        &expected_peer,
+                        Some(name),
+                        connection,
+                    )?;
                 }
                 Err(error) => {
-                    let mut roots = self.remotes.lock().unwrap();
-                    if let Some(root) = roots.get_mut(&id)
-                        && root.connection.is_none()
-                    {
-                        root.online = false;
+                    if self.server_epoch.load(Ordering::Acquire) == expected_epoch {
+                        let mut roots = self.remotes.lock().unwrap();
+                        if let Some(root) = roots.get_mut(&id)
+                            && root.server_peer.as_ref() == Some(&expected_peer)
+                            && root.connection.is_none()
+                        {
+                            root.online = false;
+                        }
                     }
                     eprintln!("Connect to Maka Server Root {id}: {error}");
                 }
@@ -869,14 +911,45 @@ impl FleetClient {
         self.register_remote(input.root_id, input.name, connection)
     }
 
+    /// Install a server-managed dial only if the server attachment epoch and peer registration
+    /// are still current; stale dials after rejection/disconnect are discarded rather than
+    /// resurrected as unmanaged manual entries.
+    fn register_server_remote(
+        &self,
+        expected_epoch: u64,
+        root_id: RootId,
+        expected_peer: &ServerPeerId,
+        name: Option<String>,
+        connection: RemoteHostConnection,
+    ) -> Result<()> {
+        self.install_remote(
+            root_id,
+            name,
+            connection,
+            Some((expected_epoch, expected_peer)),
+        )
+        .map(|_| ())
+    }
+
     /// Install an authenticated session. Existing scopes retain the admission
     /// they acquired even when this Root reconnects.
     pub fn register_remote(
         &self,
         root_id: RootId,
         name: Option<String>,
-        mut connection: RemoteHostConnection,
+        connection: RemoteHostConnection,
     ) -> Result<RootInfo> {
+        self.install_remote(root_id, name, connection, None)?
+            .ok_or_else(|| "remote registration was discarded".into())
+    }
+
+    fn install_remote(
+        &self,
+        root_id: RootId,
+        name: Option<String>,
+        mut connection: RemoteHostConnection,
+        server_fence: Option<(u64, &ServerPeerId)>,
+    ) -> Result<Option<RootInfo>> {
         if connection.root_id() != root_id.as_str() {
             return Err(error(RemoteClientError::RootIdMismatch {
                 expected: root_id.to_string(),
@@ -892,6 +965,14 @@ impl FleetClient {
             stop: stop.clone(),
         });
         let mut remotes = self.remotes.lock().unwrap();
+        if let Some((expected_epoch, expected_peer)) = server_fence
+            && (self.server_epoch.load(Ordering::Acquire) != expected_epoch
+                || !remotes
+                    .get(&root_id)
+                    .is_some_and(|old| old.server_peer.as_ref() == Some(expected_peer)))
+        {
+            return Ok(None);
+        }
         self.require_remote(&root_id)?;
         let registration = Registration {
             server_peer: remotes
@@ -951,7 +1032,7 @@ impl FleetClient {
                 eprintln!("Remote Root {root_id} session ended: {error}");
             }
         });
-        Ok(info)
+        Ok(Some(info))
     }
 
     pub fn root(&self, root_id: &RootId) -> Result<RootScope<'_>> {

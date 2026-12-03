@@ -93,23 +93,22 @@ pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String>
         .instance_id
         .clone()
         .ok_or("built-in Maka Server status is missing an instance identifier")?;
-    let (connect_url, cert_sha256, allow_insecure_http) =
-        if let Some(local_api) = status.local_api_url.clone() {
-            (local_api, None, status.config.allow_insecure_http)
-        } else if let Some(server_url) = status.server_url.clone() {
-            (
-                server_url,
-                status.cert_sha256.clone(),
-                status.config.allow_insecure_http,
-            )
-        } else {
-            return Err("built-in Maka Server is running without an API URL".into());
-        };
-    match owner.fleet.builtin_attach_state(&instance_id, &connect_url) {
+    let status_connect_url = status
+        .local_api_url
+        .as_deref()
+        .or(status.server_url.as_deref())
+        .ok_or("built-in Maka Server is running without an API URL")?;
+    match owner
+        .fleet
+        .builtin_attach_state(&instance_id, status_connect_url)
+    {
         maka_app_client::BuiltinAttachState::Attached => return Ok(()),
         maka_app_client::BuiltinAttachState::Rejected(reason) => return Err(reason),
         maka_app_client::BuiltinAttachState::Detached => {}
     }
+    // Fence the invite request to expected_instance_id and take ALL enrollment parameters
+    // (instance_id, URL, pin, allow_insecure_http, token) atomically from that single response
+    // so an instance switch between status and invite can never cross-wire credentials.
     let invite = match owner
         .client()
         .local_owner_control(Request::BuiltinServerInvite(BuiltinServerInviteRequest {
@@ -118,6 +117,7 @@ pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String>
             ttl_secs: 60,
             max_uses: 1,
             control: true,
+            expected_instance_id: Some(instance_id),
         }))
         .await
         .map_err(|error| error.to_string())?
@@ -125,16 +125,21 @@ pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String>
         Response::BuiltinServerInvited(value) => value?,
         _ => return Err("unexpected built-in server invite response".into()),
     };
+    let (connect_url, cert_sha256) = if let Some(local_api) = invite.local_api_url {
+        (local_api, None)
+    } else {
+        (invite.server_url, invite.cert_sha256)
+    };
     owner
         .fleet
         .connect_builtin_server(
-            instance_id,
+            invite.instance_id,
             ServerEnrollment {
                 server_url: connect_url,
                 invite_token: invite.token,
                 cert_sha256,
                 device_name: default_host_name(),
-                allow_insecure_http,
+                allow_insecure_http: invite.allow_insecure_http,
             },
         )
         .await

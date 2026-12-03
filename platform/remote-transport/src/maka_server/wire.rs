@@ -74,6 +74,10 @@ pub struct Health {
     pub ok: bool,
     pub directory_revision: u64,
     pub relay_urls: Vec<RelayEndpoint>,
+    /// Random per-bind runtime identifier so HTTP clients can verify the listener is
+    /// still the same server instance before sending any Authorization header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
