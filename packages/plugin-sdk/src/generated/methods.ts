@@ -5155,6 +5155,22 @@ export interface ServiceMethods {
         requestable: boolean;
       };
     };
+    testScheduleScript: {
+      mode: 'mutation';
+      input: {
+        sessionId: string;
+        source: string;
+        taskId?: string | null;
+      };
+      output: {
+        ok: boolean;
+        triggered?: boolean | null;
+        stdout: string;
+        stderr: string;
+        error?: string | null;
+        durationMs: number;
+      };
+    };
     toolImage: {
       mode: 'query';
       input: Runtime.AgentToolImageRead;

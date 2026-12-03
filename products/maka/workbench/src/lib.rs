@@ -4918,6 +4918,8 @@ mod tests {
 }
 
 #[cfg(test)]
+mod automations_tests;
+#[cfg(test)]
 mod composer_hero_tests;
 
 #[cfg(test)]
