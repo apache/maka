@@ -19,10 +19,29 @@
 
 use super::*;
 
+/// Read-only summary of another enrolled Root reachable through the active router.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerRootSummary {
+    pub root_id: String,
+    pub name: String,
+    pub online: bool,
+}
+
 /// An explicit Root route captured by a trusted embedding. The implementation
 /// owns connection selection and authentication and must verify the target Root.
 pub trait RootRouter: Send + Sync {
     fn ingress_grant(&self) -> Option<RootIngressGrant> {
+        None
+    }
+
+    /// Snapshot of other enrolled Roots known to the directory router.
+    fn peers(&self) -> Vec<PeerRootSummary> {
+        Vec::new()
+    }
+
+    /// Broadcast channel firing a target `root_id` whenever it transitions to online.
+    fn subscribe_online(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
         None
     }
 
@@ -34,6 +53,7 @@ pub trait RootRouter: Send + Sync {
         endpoint: &'a str,
         method: &'a str,
         input: Value,
+        attachments: Attachments,
         mutation: Option<uuid::Uuid>,
     ) -> BoxFuture<'a, std::result::Result<Value, RootCallError>>;
 }

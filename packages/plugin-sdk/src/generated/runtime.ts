@@ -9186,6 +9186,7 @@ export interface AgentRoomReaction {
 }
 export interface AgentRoomMember {
   rootId?: string | null;
+  rootName?: string | null;
   sessionId: string;
   title: string;
   presetName?: string | null;

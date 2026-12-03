@@ -131,6 +131,8 @@ impl RoomStore {
             root,
             session,
             added_at,
+            member_title: None,
+            root_name: None,
         }
     }
 
@@ -450,6 +452,20 @@ pub struct RemoteMemberStatement {
     root: String,
     session: String,
     added_at: Option<UnixMillis>,
+    member_title: Option<String>,
+    root_name: Option<String>,
+}
+
+impl RemoteMemberStatement {
+    pub fn with_metadata(
+        mut self,
+        member_title: Option<String>,
+        root_name: Option<String>,
+    ) -> Self {
+        self.member_title = member_title.filter(|v| !v.trim().is_empty());
+        self.root_name = root_name.filter(|v| !v.trim().is_empty());
+        self
+    }
 }
 
 impl Statement for RemoteMemberStatement {
@@ -461,9 +477,13 @@ impl Statement for RemoteMemberStatement {
         ensure_room_writable(db, &owner, &self.room)?;
         let changed = match self.added_at {
             Some(at) => db.execute(
-                "INSERT OR IGNORE INTO agent_room_remote_members(owner, session, member_root, member_session, added_at)
-                 VALUES(?,?,?,?,?)",
-                params![owner, self.room, self.root, self.session, at.0],
+                "INSERT INTO agent_room_remote_members(owner, session, member_root, member_session, added_at, member_title, root_name)
+                 VALUES(?,?,?,?,?,?,?)
+                 ON CONFLICT(owner, session, member_root, member_session) DO UPDATE SET
+                   member_title = COALESCE(excluded.member_title, agent_room_remote_members.member_title),
+                   root_name = COALESCE(excluded.root_name, agent_room_remote_members.root_name)
+                 WHERE excluded.member_title IS NOT NULL OR excluded.root_name IS NOT NULL",
+                params![owner, self.room, self.root, self.session, at.0, self.member_title, self.root_name],
             )?,
             None => db.execute(
                 "DELETE FROM agent_room_remote_members WHERE owner=? AND session=? AND member_root=? AND member_session=?",
@@ -1436,15 +1456,21 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
     }
     let mut members = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
     let mut statement = c.prepare_cached(
-        "SELECT member_root, member_session, added_at FROM agent_room_remote_members
+        "SELECT member_root, member_session, added_at, member_title, root_name FROM agent_room_remote_members
          WHERE owner=? AND session=? ORDER BY added_at, member_root, member_session",
     )?;
     let mut rows = statement.query(params![owner, session])?;
     while let Some(row) = rows.next()? {
+        let root_id: String = row.get(0)?;
         let id: String = row.get(1)?;
+        let title: Option<String> = row.get(3)?;
+        let root_name: Option<String> = row.get(4)?;
         members.push(RoomMember {
-            root_id: Some(row.get(0)?),
-            title: id.clone(),
+            root_id: Some(root_id),
+            root_name: root_name.filter(|n| !n.trim().is_empty()),
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| id.clone()),
             session_id: id,
             preset_name: None,
             workspace_path: String::new(),
@@ -1513,6 +1539,7 @@ fn resolve_participants(
             };
             result.push(RoomMember {
                 root_id: None,
+                root_name: None,
                 session_id: id.clone(),
                 title,
                 preset_name,
@@ -1526,6 +1553,7 @@ fn resolve_participants(
         } else {
             result.push(RoomMember {
                 root_id: None,
+                root_name: None,
                 session_id: id.clone(),
                 title: short_session_label(id),
                 preset_name: None,
@@ -1621,13 +1649,27 @@ fn enrich_messages(
          WHERE q.session=?1 AND q.message=?2",
     )?;
 
+    let mut remote_reply_stmt = c.prepare_cached(
+        "SELECT message FROM agent_room_messages
+         WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
+           AND (reply_to=?4 OR reply_to IS NULL)
+           AND json_extract(body_json, '$.author.kind')='remote'
+           AND json_extract(body_json, '$.author.rootId')=?5
+           AND json_extract(body_json, '$.author.sessionId')=?6
+         ORDER BY (reply_to=?4) DESC, sequence ASC
+         LIMIT 1",
+    )?;
     let mut remote_receipt = c.prepare_cached(
-        "SELECT COALESCE(
-             json_extract(receipt_json, '$.error'),
-             CASE json_extract(receipt_json, '$.kind')
-               WHEN 'rejected' THEN json_extract(receipt_json, '$.reason')
-               WHEN 'not_your_worker' THEN 'agent_not_your_worker'
-             END)
+        "SELECT next_attempt,
+                receipt_json IS NOT NULL,
+                COALESCE(
+                    json_extract(receipt_json, '$.error'),
+                    CASE json_extract(receipt_json, '$.kind')
+                      WHEN 'rejected' THEN json_extract(receipt_json, '$.reason')
+                      WHEN 'not_your_worker' THEN 'agent_not_your_worker'
+                    END),
+                remote_status,
+                last_error
          FROM agent_cross_root_outbox WHERE owner=? AND op_id=? AND room=?",
     )?;
     for msg in messages.iter_mut() {
@@ -1662,14 +1704,81 @@ fn enrich_messages(
                     session_id,
                     op_id,
                 } => {
-                    let rejection: Option<Option<String>> = remote_receipt
-                        .query_row(params![owner, op_id.to_string(), session], |row| row.get(0))
-                        .optional()?;
-                    if let Some(Some(reason)) = rejection {
-                        states.push(RoomDeliveryState::Rejected {
-                            session_id: format!("maka://root/{root_id}/session/{session_id}"),
-                            reason,
+                    let qualified = format!("maka://root/{root_id}/session/{session_id}");
+                    let delivery_id = op_id.to_string();
+                    if let Some(reply_id) = remote_reply_stmt
+                        .query_row(
+                            params![owner, session, seq, msg.id, root_id, session_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        states.push(RoomDeliveryState::Replied {
+                            session_id: qualified,
+                            message_id: delivery_id,
+                            reply_message_id: reply_id,
                         });
+                        continue;
+                    }
+                    struct RemoteOutboxRow {
+                        next_attempt: Option<i64>,
+                        has_receipt: bool,
+                        rejection: Option<String>,
+                        remote_status: Option<String>,
+                        last_error: Option<String>,
+                    }
+                    let outbox: Option<RemoteOutboxRow> = remote_receipt
+                        .query_row(params![owner, &delivery_id, session], |row| {
+                            Ok(RemoteOutboxRow {
+                                next_attempt: row.get(0)?,
+                                has_receipt: row.get(1)?,
+                                rejection: row.get(2)?,
+                                remote_status: row.get(3)?,
+                                last_error: row.get(4)?,
+                            })
+                        })
+                        .optional()?;
+                    if let Some(RemoteOutboxRow {
+                        next_attempt,
+                        has_receipt,
+                        rejection,
+                        remote_status,
+                        last_error,
+                    }) = outbox
+                    {
+                        if let Some(reason) = rejection {
+                            states.push(RoomDeliveryState::Rejected {
+                                session_id: qualified,
+                                reason,
+                            });
+                        } else {
+                            match remote_status.as_deref() {
+                                Some("failed") => states.push(RoomDeliveryState::Failed {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                    reason: last_error,
+                                }),
+                                Some("cancelled") => states.push(RoomDeliveryState::Stopped {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                }),
+                                Some("completed") => states.push(RoomDeliveryState::Silent {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                }),
+                                _ if has_receipt => states.push(RoomDeliveryState::Working {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                }),
+                                _ if next_attempt.is_some() => {
+                                    states.push(RoomDeliveryState::Queued {
+                                        session_id: qualified,
+                                        message_id: delivery_id,
+                                    })
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 RoomDelivery::Rejected { session_id, reason } => {

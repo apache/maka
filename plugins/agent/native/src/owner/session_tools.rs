@@ -333,8 +333,24 @@ impl Owner {
 
     pub async fn session_list_tool(
         self: &Arc<Self>,
+        mut input: SessionListInput,
+        scope: &Scope,
+    ) -> Result<SessionListOutput, String> {
+        if let Some(target) = input.root_id.take() {
+            cross_root::validate_id(&target)?;
+            if target != self.data_source.state_domain {
+                return self.list_remote_sessions(input, target).await;
+            }
+        }
+        self.session_list_local(input, scope, false, true).await
+    }
+
+    pub(super) async fn session_list_local(
+        self: &Arc<Self>,
         input: SessionListInput,
         scope: &Scope,
+        exclude_incognito: bool,
+        include_peers: bool,
     ) -> Result<SessionListOutput, String> {
         let limit = input.limit.unwrap_or(25).clamp(1, 100);
         let (list_scope, only_archived, include_archived) = match input.scope {
@@ -406,6 +422,9 @@ impl Owner {
                     continue;
                 }
                 progressed = true;
+                if exclude_incognito && session.incognito {
+                    continue;
+                }
                 if let Some(expected_activity) = &input.activity
                     && !matches!(
                         (&session.activity, expected_activity),
@@ -459,9 +478,28 @@ impl Owner {
             }
         }
 
+        let peers = if include_peers {
+            self.root_router
+                .as_ref()
+                .map(|router| {
+                    router
+                        .peers()
+                        .into_iter()
+                        .map(|peer| RemotePeerSummary {
+                            root_id: peer.root_id,
+                            name: peer.name,
+                            online: peer.online,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         Ok(SessionListOutput {
             sessions: matched,
             next_cursor,
+            peers,
         })
     }
 
@@ -937,6 +975,8 @@ impl Owner {
         self: &Arc<Self>,
         session_id: &str,
         through: Option<u64>,
+        before: Option<&str>,
+        qualify_root: Option<&str>,
         scope: &Scope,
     ) -> Result<(String, Option<u64>), String> {
         let observed = service::history_observation_for_tool(
@@ -952,12 +992,14 @@ impl Owner {
         let pinned_through = through.unwrap_or(observed.through);
         let summary = SessionSummary::from(observed.session);
         let mut out = String::new();
+        let session_uri =
+            qualify_resource_uri(&format!("maka://session/{}", summary.id), qualify_root);
 
         match summary.kind {
             SessionKind::Room => {
                 out.push_str(&format!(
-                    "# Room: {} (maka://session/{})\nWorkspace: {}\n",
-                    summary.title, summary.id, summary.workspace_path
+                    "# Room: {} ({session_uri})\nWorkspace: {}\n",
+                    summary.title, summary.workspace_path
                 ));
                 let rooms = self.rooms()?;
                 if let Ok(state) = rooms.state(session_id).await {
@@ -970,7 +1012,27 @@ impl Owner {
                             .iter()
                             .filter(|m| !m.unavailable)
                             .map(|m| {
-                                let mut s = format!("{} ({})", m.title, m.session_id);
+                                let mut s = match &m.root_id {
+                                    Some(root_id) => {
+                                        let label = m
+                                            .root_name
+                                            .as_deref()
+                                            .map(|n| format!("{n} · {}", m.title))
+                                            .unwrap_or_else(|| m.title.clone());
+                                        format!(
+                                            "{label} (maka://root/{root_id}/session/{})",
+                                            m.session_id
+                                        )
+                                    }
+                                    None => format!(
+                                        "{} ({})",
+                                        m.title,
+                                        qualify_resource_uri(
+                                            &format!("maka://session/{}", m.session_id),
+                                            qualify_root
+                                        )
+                                    ),
+                                };
                                 if let Some(preset) = &m.preset_name {
                                     s.push_str(&format!(" [preset: {preset}]"));
                                 }
@@ -998,13 +1060,14 @@ impl Owner {
                 }
                 out.push('\n');
 
+                let position = match before {
+                    Some(message_id) => RoomPosition::Before {
+                        message_id: message_id.to_owned(),
+                    },
+                    None => RoomPosition::Tail,
+                };
                 let page = rooms
-                    .page(
-                        session_id.to_owned(),
-                        Some(pinned_through),
-                        RoomPosition::Tail,
-                        48,
-                    )
+                    .page(session_id.to_owned(), Some(pinned_through), position, 48)
                     .await
                     .map_err(|e| humanize_agent_error(e.to_string()))?;
                 let names = participant_name_map(&page.participants);
@@ -1019,7 +1082,7 @@ impl Owner {
                 const TARGET_PAGE_BUDGET: usize = 6_200;
                 let mut first_included_idx = entries.len();
                 for (idx, post) in entries.iter().enumerate().rev() {
-                    let block = format_room_post_markdown(post, &names);
+                    let block = format_room_post_markdown(post, &names, qualify_root);
                     if !rendered_blocks.is_empty() && budget_used + block.len() > TARGET_PAGE_BUDGET
                     {
                         break;
@@ -1035,19 +1098,35 @@ impl Owner {
                 } else {
                     page.before
                 };
-                if let Some(mid) = older_cursor_mid
-                    && let Some(cur) = encode_cursor(&OpaqueSessionCursor::RoomBefore {
+                if let Some(mid) = older_cursor_mid {
+                    if let Some(root) = qualify_root {
+                        let more_uri = ResourceAddress::Session {
+                            session_id: session_id.to_owned(),
+                            through: Some(pinned_through),
+                            before: Some(mid),
+                        }
+                        .format_qualified(root)
+                        .unwrap_or_else(|_| {
+                            format!(
+                                "maka://root/{root}/session/{session_id}?through={pinned_through}"
+                            )
+                        });
+                        let more_call = serde_json::json!({ "path": more_uri });
+                        out.push_str(&format!(
+                            "> Earlier Room messages omitted; call Read({more_call}) for older posts.\n\n"
+                        ));
+                    } else if let Some(cur) = encode_cursor(&OpaqueSessionCursor::RoomBefore {
                         through: pinned_through,
                         message_id: mid,
-                    })
-                {
-                    let more_call = serde_json::json!({
-                        "sessionId": session_id,
-                        "cursor": cur,
-                    });
-                    out.push_str(&format!(
-                        "> Earlier Room messages omitted; call SessionRead({more_call}) for older posts.\n\n"
-                    ));
+                    }) {
+                        let more_call = serde_json::json!({
+                            "sessionId": session_id,
+                            "cursor": cur,
+                        });
+                        out.push_str(&format!(
+                            "> Earlier Room messages omitted; call SessionRead({more_call}) for older posts.\n\n"
+                        ));
+                    }
                 }
                 if rendered_blocks.is_empty() {
                     out.push_str("(No messages in this Room yet.)\n");
@@ -1059,8 +1138,8 @@ impl Owner {
             }
             SessionKind::Agent => {
                 out.push_str(&format!(
-                    "# Conversation: {} (maka://session/{})\nWorkspace: {}\n\n",
-                    summary.title, summary.id, summary.workspace_path
+                    "# Conversation: {} ({session_uri})\nWorkspace: {}\n\n",
+                    summary.title, summary.workspace_path
                 ));
                 let mut all_entries: Vec<AgentTranscriptEntry> = Vec::new();
                 let mut pos = wire::Position::Tail;
@@ -1103,21 +1182,25 @@ impl Owner {
                     };
                     pos = wire::Position::Before { cursor };
                 }
-                if let Some(cursor) = older_wire_cursor
-                    && let Some(cur) = encode_cursor(&OpaqueSessionCursor::AgentBefore {
+                if let Some(cursor) = older_wire_cursor {
+                    if qualify_root.is_some() {
+                        out.push_str(
+                            "> Earlier turns omitted on this remote Conversation (showing the most recent pages).\n\n",
+                        );
+                    } else if let Some(cur) = encode_cursor(&OpaqueSessionCursor::AgentBefore {
                         through: effective_through,
                         cursor,
                         raw: false,
                         include_thinking: false,
-                    })
-                {
-                    let more_call = serde_json::json!({
-                        "sessionId": session_id,
-                        "cursor": cur,
-                    });
-                    out.push_str(&format!(
-                        "> Earlier turns omitted; call SessionRead({more_call}) for older turns.\n\n"
-                    ));
+                    }) {
+                        let more_call = serde_json::json!({
+                            "sessionId": session_id,
+                            "cursor": cur,
+                        });
+                        out.push_str(&format!(
+                            "> Earlier turns omitted; call SessionRead({more_call}) for older turns.\n\n"
+                        ));
+                    }
                 }
                 if all_entries.is_empty() {
                     out.push_str("(No messages in this Conversation yet.)\n");
@@ -1164,8 +1247,9 @@ impl Owner {
                                     .map(|status| format!(" · {status}"))
                                     .unwrap_or_default();
                                 if let Some(path) = &entry.result_path {
+                                    let qualified_path = qualify_resource_uri(path, qualify_root);
                                     out.push_str(&format!(
-                                        "- [Tool {name}{status}]: {} (output: {path})\n",
+                                        "- [Tool {name}{status}]: {} (output: {qualified_path})\n",
                                         entry.text
                                     ));
                                 } else {
@@ -1809,9 +1893,20 @@ fn format_utc_millis(ms: u64) -> String {
     format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
 }
 
+pub(super) fn qualify_resource_uri(uri: &str, qualify_root: Option<&str>) -> String {
+    match qualify_root {
+        Some(root) => match uri.strip_prefix("maka://session/") {
+            Some(rest) => format!("maka://root/{root}/session/{rest}"),
+            None => uri.to_owned(),
+        },
+        None => uri.to_owned(),
+    }
+}
+
 fn format_room_post_markdown(
     post: &RoomPostEntry,
     names: &std::collections::HashMap<String, String>,
+    qualify_root: Option<&str>,
 ) -> String {
     let mut out = String::new();
     let author = match &post.author {
@@ -1867,8 +1962,9 @@ fn format_room_post_markdown(
         out.push_str("Attachments:\n");
         for att in &post.attachments {
             if let Some(uri) = &att.resource_path {
+                let qualified_uri = qualify_resource_uri(uri, qualify_root);
                 out.push_str(&format!(
-                    "- {} ({}, {} B) -> Read({{\"path\":\"{uri}\"}})\n",
+                    "- {} ({}, {} B) -> Read({{\"path\":\"{qualified_uri}\"}})\n",
                     att.name, att.mime_type, att.bytes
                 ));
             } else {

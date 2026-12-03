@@ -89,6 +89,12 @@ pub struct Outgoing {
 }
 
 impl Outgoing {
+    fn target_root(&self) -> Option<&str> {
+        self.request
+            .pointer("/operation/targetRoot")
+            .and_then(Value::as_str)
+    }
+
     pub fn insert(
         &self,
         db: &Connection,
@@ -96,11 +102,12 @@ impl Outgoing {
         room: Option<&str>,
     ) -> Result<(), StoreError> {
         db.execute(
-            "INSERT INTO agent_cross_root_outbox(owner, op_id, room, request_json) VALUES(?,?,?,?)",
+            "INSERT INTO agent_cross_root_outbox(owner, op_id, room, target_root, request_json) VALUES(?,?,?,?,?)",
             params![
                 serde_json::to_string(owner)?,
                 self.op_id.to_string(),
                 room,
+                self.target_root(),
                 serde_json::to_string(&self.request)?
             ],
         )?;
@@ -123,9 +130,9 @@ impl Statement for RecordDirectDispatch {
         let id = self.outgoing.op_id.to_string();
         let request = serde_json::to_string(&self.outgoing.request)?;
         let changed = db.execute(
-            "INSERT INTO agent_cross_root_outbox(owner, op_id, request_json, next_attempt)
-             VALUES(?,?,?,NULL) ON CONFLICT(owner, op_id) DO NOTHING",
-            params![owner, id, request],
+            "INSERT INTO agent_cross_root_outbox(owner, op_id, target_root, request_json, next_attempt)
+             VALUES(?,?,?,?,NULL) ON CONFLICT(owner, op_id) DO NOTHING",
+            params![owner, id, self.outgoing.target_root(), request],
         )? != 0;
         if !changed {
             let original: String = db.query_row(
@@ -187,27 +194,85 @@ impl OriginalDirectDispatch {
     }
 }
 
-pub struct NextOutgoing(pub RunOwner);
+pub struct PendingOutboxEntry {
+    pub op_id: String,
+    pub target_root: String,
+    pub room: Option<String>,
+    pub next_attempt: i64,
+    pub attempts: u32,
+    pub request: Value,
+}
 
-impl Query for NextOutgoing {
-    type Output = Option<(String, i64, Value)>;
+pub struct OutboxBatch {
+    pub ready: Vec<PendingOutboxEntry>,
+    pub next_wake_at: Option<i64>,
+}
+
+/// Fetches at most one due outgoing operation per distinct `target_root` so an offline
+/// peer never head-of-line blocks deliveries to online peers, plus the earliest future
+/// retry timestamp across all roots.
+pub struct NextOutgoingPerRoot {
+    pub owner: RunOwner,
+    pub now: i64,
+}
+
+impl Query for NextOutgoingPerRoot {
+    type Output = OutboxBatch;
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
-        let row: Option<(String, i64, String)> = db
+        let owner = serde_json::to_string(&self.owner)?;
+        let mut ready_stmt = db.prepare_cached(
+            "SELECT op_id, COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'), ''),
+                    room, next_attempt, attempts, request_json
+             FROM (
+                 SELECT op_id, target_root, room, next_attempt, attempts, request_json,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'), '')
+                            ORDER BY next_attempt ASC, op_id ASC
+                        ) AS rn
+                 FROM agent_cross_root_outbox
+                 WHERE owner=?1 AND next_attempt IS NOT NULL AND next_attempt <= ?2
+             )
+             WHERE rn = 1
+             ORDER BY next_attempt ASC, op_id ASC
+             LIMIT 16",
+        )?;
+        let mut ready = Vec::new();
+        let mut rows = ready_stmt.query(params![owner, self.now])?;
+        while let Some(row) = rows.next()? {
+            let op_id: String = row.get(0)?;
+            let target_root: String = row.get(1)?;
+            let room: Option<String> = row.get(2)?;
+            let next_attempt: i64 = row.get(3)?;
+            let attempts = u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(u32::MAX);
+            let raw: String = row.get(5)?;
+            ready.push(PendingOutboxEntry {
+                op_id,
+                target_root,
+                room,
+                next_attempt,
+                attempts,
+                request: serde_json::from_str(&raw)?,
+            });
+        }
+        let next_wake_at: Option<i64> = db
             .query_row(
-                "SELECT op_id, next_attempt, request_json FROM agent_cross_root_outbox
-             WHERE owner=? AND next_attempt IS NOT NULL ORDER BY next_attempt, op_id LIMIT 1",
-                [serde_json::to_string(&self.0)?],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                "SELECT MIN(next_attempt) FROM agent_cross_root_outbox
+                 WHERE owner=?1 AND next_attempt IS NOT NULL AND next_attempt > ?2",
+                params![owner, self.now],
+                |row| row.get(0),
             )
-            .optional()?;
-        row.map(|(id, at, request)| Ok((id, at, serde_json::from_str(&request)?)))
-            .transpose()
+            .optional()?
+            .flatten();
+        Ok(OutboxBatch {
+            ready,
+            next_wake_at,
+        })
     }
 }
 
 pub enum Dispatch {
-    RetryAt(i64),
+    RetryAt { next_attempt: i64, error: String },
     Settled(Value),
 }
 
@@ -224,15 +289,21 @@ impl Statement for SetDispatch {
     fn execute(&self, db: &Connection) -> Result<Prepared<()>, StoreError> {
         let owner = serde_json::to_string(&self.owner)?;
         let changed = match &self.result {
-            Dispatch::RetryAt(at) => db.execute(
-                "UPDATE agent_cross_root_outbox SET next_attempt=? WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL",
-                params![at, owner, self.op_id],
+            Dispatch::RetryAt {
+                next_attempt,
+                error,
+            } => db.execute(
+                "UPDATE agent_cross_root_outbox
+                 SET next_attempt=?, attempts=attempts+1, last_error=?
+                 WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL",
+                params![next_attempt, error, owner, self.op_id],
             )?,
             Dispatch::Settled(receipt) => {
                 let room: Option<Option<String>> = db
                     .query_row(
-                        "UPDATE agent_cross_root_outbox SET next_attempt=NULL, receipt_json=?
-                     WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL RETURNING room",
+                        "UPDATE agent_cross_root_outbox
+                         SET next_attempt=NULL, last_error=NULL, receipt_json=?
+                         WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL RETURNING room",
                         params![serde_json::to_string(receipt)?, owner, self.op_id],
                         |row| row.get(0),
                     )
@@ -262,6 +333,141 @@ impl Statement for SetDispatch {
 
     fn isolated_rejection(_: &StoreError) -> bool {
         false
+    }
+}
+
+/// Resets backed-off outbox items targeting a peer that just transitioned online so
+/// queued wakes and completions deliver immediately instead of waiting for backoff expiry.
+pub struct WakeRootOutbox {
+    pub owner: RunOwner,
+    pub target_root: String,
+    pub now: i64,
+}
+
+impl Statement for WakeRootOutbox {
+    type Value = usize;
+    type Output = usize;
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<usize>, StoreError> {
+        let owner = serde_json::to_string(&self.owner)?;
+        let changed = db.execute(
+            "UPDATE agent_cross_root_outbox
+             SET next_attempt=?1, attempts=0
+             WHERE owner=?2
+               AND COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'))=?3
+               AND next_attempt IS NOT NULL
+               AND next_attempt > ?1",
+            params![self.now, owner, self.target_root],
+        )?;
+        Ok(Prepared {
+            value: changed,
+            changed: changed != 0,
+            notification: if changed != 0 {
+                Notification::METADATA
+            } else {
+                Notification::NONE
+            },
+        })
+    }
+
+    fn committed(value: usize) -> usize {
+        value
+    }
+
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+/// Settles a remote Room wake completion directly on `agent_cross_root_outbox` so the
+/// Room UI updates its `deliveryStates` pills without posting noisy robot receipt text.
+pub struct SettleRoomRemoteCompletion {
+    pub inbox: Inbox,
+    pub owner: RunOwner,
+    pub original_op_id: Uuid,
+    pub session_id: String,
+    pub source_message_id: String,
+    pub worker_session_id: String,
+    pub status: &'static str,
+    pub error: Option<String>,
+}
+
+impl Statement for SettleRoomRemoteCompletion {
+    type Value = Value;
+    type Output = Value;
+
+    fn execute(&self, db: &Connection) -> Result<Prepared<Value>, StoreError> {
+        if let Some(receipt) = self.inbox.read(db)? {
+            return Ok(Prepared {
+                value: receipt,
+                changed: false,
+                notification: Notification::NONE,
+            });
+        }
+        let owner = serde_json::to_string(&self.owner)?;
+        let matched: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM agent_cross_root_outbox WHERE owner=?1 AND op_id=?2 AND room=?3
+              AND json_extract(request_json, '$.operation.targetRoot')=?4
+              AND json_extract(request_json, '$.operation.action.kind')='wake'
+              AND json_extract(request_json, '$.operation.action.sourceRoomId')=?3
+              AND json_extract(request_json, '$.operation.action.sourceMessageId')=?5
+              AND json_extract(request_json, '$.operation.action.targetSessionId')=?6)",
+            params![
+                owner,
+                self.original_op_id.to_string(),
+                self.session_id,
+                self.inbox.source_root,
+                self.source_message_id,
+                self.worker_session_id,
+            ],
+            |row| row.get(0),
+        )?;
+        if !matched {
+            return Err(crate::store::invalid(
+                "cross_root_completion_without_original_delivery",
+            ));
+        }
+        let last_error = if self.status == "failed" {
+            self.error.as_deref()
+        } else {
+            None
+        };
+        db.execute(
+            "UPDATE agent_cross_root_outbox
+             SET remote_status=?1, last_error=?2
+             WHERE owner=?3 AND op_id=?4 AND room=?5",
+            params![
+                self.status,
+                last_error,
+                owner,
+                self.original_op_id.to_string(),
+                self.session_id,
+            ],
+        )?;
+        db.execute(
+            "UPDATE agent_rooms SET revision=revision+1 WHERE owner=? AND session=?",
+            params![owner, self.session_id],
+        )?;
+        let receipt = serde_json::json!({
+            "kind": "room_completion_settled",
+            "sessionId": self.session_id,
+            "messageId": self.source_message_id,
+            "status": self.status,
+        });
+        self.inbox.record(db, &receipt, None)?;
+        Ok(Prepared {
+            value: receipt,
+            changed: true,
+            notification: Notification::METADATA.with_sessions([self.session_id.clone()]),
+        })
+    }
+
+    fn committed(value: Value) -> Value {
+        value
+    }
+
+    fn isolated_rejection(error: &StoreError) -> bool {
+        Inbox::is_conflict(error) || OriginalDirectDispatch::is_missing(error)
     }
 }
 

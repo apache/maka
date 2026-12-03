@@ -19,8 +19,9 @@
 
 use super::cross_root::{RoomRelay, outgoing, related_id, session_target};
 use super::send::{PreparedAgentSend, PreparedSend};
+use super::session_tools::qualify_resource_uri;
 use super::*;
-use maka_agent_api::contract::cross_root::{Action, MAX_HOPS, Operation};
+use maka_agent_api::contract::cross_root::{Action, CrossRootAttachment, MAX_HOPS, Operation};
 use maka_agent_facts::{
     artifact::ArtifactSource,
     attachment::{AttachmentKind, AttachmentRef, StorageRef},
@@ -147,8 +148,33 @@ impl Owner {
             RoomManageAction::AddRemoteMember {
                 root_id,
                 session_id,
+                member_title,
+                root_name,
+            } => {
+                if root_id == self.data_source.state_domain {
+                    return Err("Remote Room member must have a different home Root".into());
+                }
+                let address = ResourceAddress::Session {
+                    session_id: session_id.clone(),
+                    through: None,
+                    before: None,
+                }
+                .format_qualified(&root_id)?;
+                let resolved_root_name = root_name.or_else(|| self.peer_root_name(&root_id));
+                let statement = room
+                    .remote_member_statement(input.session_id, root_id, session_id, Some(at))
+                    .with_metadata(member_title, resolved_root_name);
+                let change = writer
+                    .prepare_result(move |_| {
+                        Ok(MapStmt(statement, move |changed: bool| {
+                            let members = changed.then(|| address.clone()).into_iter().collect();
+                            map(RoomManageResult::MembersAdded { added: members })
+                        }))
+                    })
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Computed { change })
             }
-            | RoomManageAction::RemoveRemoteMember {
+            RoomManageAction::RemoveRemoteMember {
                 root_id,
                 session_id,
             } => {
@@ -158,6 +184,7 @@ impl Owner {
                 let address = ResourceAddress::Session {
                     session_id: session_id.clone(),
                     through: None,
+                    before: None,
                 }
                 .format_qualified(&root_id)?;
                 let statement = room.remote_member_statement(
@@ -580,8 +607,9 @@ impl Owner {
             )
             .await?;
         let mut published_evidence = Vec::new();
+        let mut remote_attachments = Vec::new();
         if let Some(attachments) = &attachment_refs {
-            for (attachment, source) in attachments.iter().zip(&sources) {
+            for (index, (attachment, source)) in attachments.iter().zip(&sources).enumerate() {
                 let StorageRef::SessionFile {
                     session_id,
                     relative_path,
@@ -594,11 +622,20 @@ impl Owner {
                     attachment_id: relative_path.clone(),
                 }
                 .format_qualified(local_root)?;
+                let digest = source.record().payload.digest.clone();
                 published_evidence.push(PublishedEvidence {
                     uri,
                     name: attachment.name.clone(),
-                    digest: source.record().payload.digest.clone(),
+                    digest: digest.clone(),
                     bytes: attachment.bytes,
+                });
+                remote_attachments.push(CrossRootAttachment {
+                    key: format!("att_{index}"),
+                    source_artifact_id: relative_path.clone(),
+                    name: attachment.name.clone(),
+                    mime_type: attachment.mime_type.clone(),
+                    bytes: attachment.bytes,
+                    digest,
                 });
             }
         }
@@ -632,8 +669,8 @@ impl Owner {
         };
         let hop_limit_exceeded = hop_count.is_some_and(|h| h > MAX_ROOM_AGENT_HOPS);
 
-        // Fetch compact Room context once so every mentioned Agent wakes up already oriented.
-        let context_snapshot = if !input.mentions.is_empty() {
+        // Fetch compact Room context once so every mentioned Agent (local or remote) wakes up already oriented.
+        let context_snapshot = if !input.mentions.is_empty() || !remote.is_empty() {
             let mut extra = input.mentions.clone();
             if let Some(exec) = caller_agent {
                 extra.push(exec.session_id.clone());
@@ -775,9 +812,11 @@ impl Owner {
                         &room_title,
                         &room_workspace,
                         snap,
+                        None,
                         target,
                         &input.mentions,
                         &names,
+                        None,
                     );
                     if !envelope.is_empty() {
                         forwarded.text = format!("{envelope}\n\n{}", forwarded.text);
@@ -903,12 +942,30 @@ impl Owner {
             },
             author => author.clone(),
         };
-        for (root, target) in remote {
-            let address = ResourceAddress::Session {
-                session_id: target.clone(),
-                through: None,
-            }
-            .format_qualified(&root)?;
+        let mut all_mentions_for_remote = input.mentions.clone();
+        let qualified_remotes: Vec<(String, String, String)> = remote
+            .into_iter()
+            .map(|(root, target)| {
+                let address = ResourceAddress::Session {
+                    session_id: target.clone(),
+                    through: None,
+                    before: None,
+                }
+                .format_qualified(&root)?;
+                all_mentions_for_remote.push(address.clone());
+                Ok((root, target, address))
+            })
+            .collect::<Result<_, String>>()?;
+        let reply_quote_prefix =
+            base_forwarded
+                .quotes
+                .as_ref()
+                .and_then(|q| q.first())
+                .map(|quote| {
+                    let header = quote.label.as_deref().unwrap_or("Reply");
+                    format!("> [{header}] {}\n\n", truncate_inline(&quote.text, 400))
+                });
+        for (root, target, address) in qualified_remotes {
             input.mentions.push(address.clone());
             let self_mention = matches!(&author, RoomAuthor::Remote { root_id, session_id }
                 if *root_id == root && *session_id == target);
@@ -928,6 +985,23 @@ impl Owner {
                 operation.operation,
                 &["room", &input.session_id, &root, &target],
             );
+            let context_envelope = context_snapshot.as_ref().map(|snap| {
+                build_room_context_envelope(
+                    &input.session_id,
+                    &room_title,
+                    &room_workspace,
+                    snap,
+                    Some(&root),
+                    &target,
+                    &all_mentions_for_remote,
+                    &names,
+                    Some(local_root),
+                )
+            });
+            let wake_message = match &reply_quote_prefix {
+                Some(prefix) => format!("{prefix}{}", input.message),
+                None => input.message.clone(),
+            };
             let request = outgoing(Operation {
                 op_id,
                 source_root: local_root.clone(),
@@ -938,16 +1012,21 @@ impl Owner {
                     source_message_id: message_id.clone(),
                     target_session_id: target.clone(),
                     author: remote_author.clone(),
-                    message: input.message.clone(),
+                    message: wake_message,
                     evidence: published_evidence.clone(),
+                    context_envelope,
+                    delivery: Some(effective_delivery),
+                    attachments: remote_attachments.clone(),
                 },
             })?;
-            let member = room.remote_member_statement(
-                input.session_id.clone(),
-                root.clone(),
-                target.clone(),
-                Some(UnixMillis(at.try_into().map_err(|_| "invalid clock")?)),
-            );
+            let member = room
+                .remote_member_statement(
+                    input.session_id.clone(),
+                    root.clone(),
+                    target.clone(),
+                    Some(UnixMillis(at.try_into().map_err(|_| "invalid clock")?)),
+                )
+                .with_metadata(None, self.peer_root_name(&root));
             outgoing_requests.push((request, member));
             deliveries.push(RoomDelivery::RemotePending {
                 root_id: root,
@@ -986,16 +1065,28 @@ impl Owner {
 }
 
 pub(crate) fn format_room_attachment_ref(room_id: &str, att: &AttachmentRef) -> String {
+    format_room_attachment_ref_qualified(room_id, att, None)
+}
+
+fn format_room_attachment_ref_qualified(
+    room_id: &str,
+    att: &AttachmentRef,
+    qualify_root: Option<&str>,
+) -> String {
     let path = match &att.storage_ref {
         StorageRef::SessionFile {
             session_id,
             relative_path,
-        } => ResourceAddress::SessionAttachment {
-            session_id: session_id.clone(),
-            attachment_id: relative_path.clone(),
+        } => {
+            let addr = ResourceAddress::SessionAttachment {
+                session_id: session_id.clone(),
+                attachment_id: relative_path.clone(),
+            };
+            match qualify_root {
+                Some(root) => addr.format_qualified(root).ok(),
+                None => addr.canonical_path().ok(),
+            }
         }
-        .canonical_path()
-        .ok(),
         _ => None,
     };
     match path {
@@ -1010,12 +1101,36 @@ pub(crate) fn format_room_attachment_ref(room_id: &str, att: &AttachmentRef) -> 
     }
 }
 
-fn format_member_tag(member: &RoomMember, target_id: &str) -> String {
-    let mut out = format!("{} ({})", member.title, member.session_id);
+fn format_member_tag(
+    member: &RoomMember,
+    target_root: Option<&str>,
+    target_id: &str,
+    qualify_root: Option<&str>,
+) -> String {
+    let mut out = match &member.root_id {
+        Some(root_id) => {
+            let label = member
+                .root_name
+                .as_deref()
+                .map(|n| format!("{n} · {}", member.title))
+                .unwrap_or_else(|| member.title.clone());
+            format!(
+                "{label} (maka://root/{root_id}/session/{})",
+                member.session_id
+            )
+        }
+        None => match qualify_root {
+            Some(root) => format!(
+                "{} (maka://root/{root}/session/{})",
+                member.title, member.session_id
+            ),
+            None => format!("{} ({})", member.title, member.session_id),
+        },
+    };
     if let Some(preset) = &member.preset_name {
         out.push_str(&format!(" [preset: {preset}]"));
     }
-    if member.session_id == target_id {
+    if member.root_id.as_deref() == target_root && member.session_id == target_id {
         out.push_str(" (you)");
     } else if member.unavailable {
         out.push_str(" (removed)");
@@ -1025,6 +1140,7 @@ fn format_member_tag(member: &RoomMember, target_id: &str) -> String {
 
 fn format_author_label(
     author: &RoomAuthor,
+    target_root: Option<&str>,
     target_id: &str,
     names: &HashMap<&str, &RoomMember>,
 ) -> String {
@@ -1033,10 +1149,28 @@ fn format_author_label(
         RoomAuthor::Remote {
             root_id,
             session_id,
-        } => format!("{root_id}/{session_id}"),
+        } => {
+            if target_root == Some(root_id.as_str()) && session_id == target_id {
+                names
+                    .get(session_id.as_str())
+                    .filter(|m| m.root_id.as_deref() == Some(root_id.as_str()))
+                    .map(|m| format!("{} (you)", m.title))
+                    .unwrap_or_else(|| format!("{root_id}/{session_id} (you)"))
+            } else if let Some(m) = names
+                .get(session_id.as_str())
+                .filter(|m| m.root_id.as_deref() == Some(root_id.as_str()))
+            {
+                match &m.root_name {
+                    Some(name) => format!("{name} · {} ({session_id})", m.title),
+                    None => format!("{} ({root_id}/{session_id})", m.title),
+                }
+            } else {
+                format!("{root_id}/{session_id}")
+            }
+        }
         RoomAuthor::Session { execution } => match names.get(execution.session_id.as_str()) {
             Some(m) => {
-                if execution.session_id == target_id {
+                if target_root.is_none() && execution.session_id == target_id {
                     format!("{} (you)", m.title)
                 } else {
                     format!("{} ({})", m.title, execution.session_id)
@@ -1058,17 +1192,21 @@ fn truncate_inline(text: &str, max_chars: usize) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_room_context_envelope(
     room_id: &str,
     room_title: &str,
     room_workspace: &str,
     snap: &RoomContextSnapshot,
+    target_root: Option<&str>,
     target_id: &str,
     mentions: &[String],
     names: &HashMap<&str, &RoomMember>,
+    qualify_root: Option<&str>,
 ) -> String {
     let mut out = String::from("<room_context>\n");
-    out.push_str(&format!("Room: {room_title} (maka://session/{room_id})\n"));
+    let room_uri = qualify_resource_uri(&format!("maka://session/{room_id}"), qualify_root);
+    out.push_str(&format!("Room: {room_title} ({room_uri})\n"));
     if !room_workspace.is_empty() {
         out.push_str(&format!("Workspace: {room_workspace}\n"));
     }
@@ -1076,12 +1214,16 @@ fn build_room_context_envelope(
         out.push_str(&format!("Topic: {}\n", snap.topic));
     }
 
+    let self_mention_key = match target_root {
+        Some(root) => format!("maka://root/{root}/session/{target_id}"),
+        None => target_id.to_owned(),
+    };
     // Co-mentions: tell the recipient who else was addressed in this exact post to avoid duplicate work.
     let co_mentions: Vec<String> = mentions
         .iter()
-        .filter(|id| id.as_str() != target_id)
+        .filter(|id| id.as_str() != self_mention_key && id.as_str() != target_id)
         .map(|id| match names.get(id.as_str()) {
-            Some(m) => format_member_tag(m, target_id),
+            Some(m) => format_member_tag(m, target_root, target_id, qualify_root),
             None => id.clone(),
         })
         .collect();
@@ -1098,7 +1240,7 @@ fn build_room_context_envelope(
         .iter()
         .filter(|m| !m.unavailable)
         .take(16)
-        .map(|m| format_member_tag(m, target_id))
+        .map(|m| format_member_tag(m, target_root, target_id, qualify_root))
         .collect();
     if !roster.is_empty() {
         out.push_str(&format!("Participants: {}\n", roster.join(", ")));
@@ -1107,7 +1249,7 @@ fn build_room_context_envelope(
     if !snap.pinned.is_empty() {
         out.push_str("Pinned notes:\n");
         for pin in snap.pinned.iter().take(5) {
-            let author = format_author_label(&pin.author, target_id, names);
+            let author = format_author_label(&pin.author, target_root, target_id, names);
             out.push_str(&format!(
                 "- [{} · {}] {}\n",
                 pin.id,
@@ -1120,13 +1262,37 @@ fn build_room_context_envelope(
     if !snap.recent.is_empty() {
         out.push_str("Recent messages before this mention:\n");
         for post in &snap.recent {
-            format_compact_post(&mut out, room_id, post, target_id, names);
+            format_compact_post(
+                &mut out,
+                room_id,
+                post,
+                target_root,
+                target_id,
+                names,
+                qualify_root,
+            );
         }
         if snap.has_earlier {
-            out.push_str(&format!(
-                "(Earlier messages exist; call Read({{\"path\":\"maka://session/{room_id}\"}}) or SessionRead to inspect older history.)\n"
-            ));
+            if qualify_root.is_some() {
+                out.push_str(&format!(
+                    "(Earlier messages exist; call Read({{\"path\":\"{room_uri}\"}}) to inspect older history.)\n"
+                ));
+            } else {
+                out.push_str(&format!(
+                    "(Earlier messages exist; call Read({{\"path\":\"{room_uri}\"}}) or SessionRead to inspect older history.)\n"
+                ));
+            }
         }
+    }
+    if qualify_root.is_some() {
+        let reply_hint = serde_json::json!({
+            "rootId": qualify_root,
+            "sessionId": room_id,
+            "message": "...",
+        });
+        out.push_str(&format!(
+            "To reply to this Room, call SessionSend({reply_hint}).\n"
+        ));
     }
     out.push_str("</room_context>");
     out
@@ -1136,10 +1302,12 @@ fn format_compact_post(
     out: &mut String,
     room_id: &str,
     post: &RoomMessage,
+    target_root: Option<&str>,
     target_id: &str,
     names: &HashMap<&str, &RoomMember>,
+    qualify_root: Option<&str>,
 ) {
-    let author = format_author_label(&post.author, target_id, names);
+    let author = format_author_label(&post.author, target_root, target_id, names);
     out.push_str(&format!(
         "- [#{} · {} · {}]",
         post.sequence, post.id, author
@@ -1171,7 +1339,7 @@ fn format_compact_post(
     {
         let att_str = atts
             .iter()
-            .map(|a| format_room_attachment_ref(room_id, a))
+            .map(|a| format_room_attachment_ref_qualified(room_id, a, qualify_root))
             .collect::<Vec<_>>()
             .join("; ");
         out.push_str(&format!(" [Attachments: {att_str}]"));

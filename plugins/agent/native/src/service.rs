@@ -270,6 +270,22 @@ impl Handler for Agent {
                     .map(HandlerValue::Json)
                 })
             }
+            maka_agent_api::contract::cross_root::LIST => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    encode(
+                        owner
+                            .list_root_sessions(
+                                decode(input)?,
+                                context.scope(),
+                                context.caller().and_then(
+                                    maka_host_runtime::application::Caller::authenticated_root,
+                                ),
+                            )
+                            .await?,
+                    )
+                    .map(HandlerValue::Json)
+                })
+            }
             maka_agent_api::contract::cross_root::DELIVER => {
                 handler_rpc(&mut args, |owner, input, context| async move {
                     let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -281,6 +297,7 @@ impl Handler for Agent {
                             context.caller().and_then(
                                 maka_host_runtime::application::Caller::authenticated_root,
                             ),
+                            context.attachments(),
                         )
                         .await?
                         .complete(&context)

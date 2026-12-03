@@ -213,7 +213,11 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
             };
             matches!(
                 address.into_parts().1,
-                ResourceAddress::Session { through: None, .. }
+                ResourceAddress::Session {
+                    through: None,
+                    before: None,
+                    ..
+                }
             )
         };
         if crate::interaction::entity_id(candidate).is_ok()

@@ -264,7 +264,13 @@ async fn external_return_keeps_the_name_of_its_original_call() -> TestResult<()>
     let reader = model_reader(driver)?;
     let (before, _) = driver
         .owner
-        .render_session_markdown(&session, Some(cut.through_sequence), reader.scope())
+        .render_session_markdown(
+            &session,
+            Some(cut.through_sequence),
+            None,
+            None,
+            reader.scope(),
+        )
         .await?;
     assert!(
         before.contains("[Tool calendar_lookup · error]"),
@@ -347,7 +353,13 @@ async fn external_return_keeps_the_name_of_its_original_call() -> TestResult<()>
     );
     let (markdown, _) = driver
         .owner
-        .render_session_markdown(&session, Some(cut.through_sequence), reader.scope())
+        .render_session_markdown(
+            &session,
+            Some(cut.through_sequence),
+            None,
+            None,
+            reader.scope(),
+        )
         .await?;
     assert!(
         markdown.contains("[Tool calendar_lookup · error]"),

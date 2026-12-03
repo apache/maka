@@ -97,6 +97,7 @@ pub enum ResourceAddress {
     Session {
         session_id: String,
         through: Option<u64>,
+        before: Option<String>,
     },
     SessionToolResult {
         session_id: String,
@@ -155,6 +156,7 @@ impl ResourceAddress {
             return Ok(Some(Self::Session {
                 session_id: id.into(),
                 through: None,
+                before: None,
             }));
         }
         for (short, full, attachment) in [
@@ -222,26 +224,45 @@ impl ResourceAddress {
         }
 
         entity_id(path)?;
-        let through = match query {
-            Some(query) => {
-                let Some(raw) = query.strip_prefix(SESSION_THROUGH_QUERY_PREFIX) else {
-                    return Err("Invalid Session resource query; only ?through=<u64> is supported");
-                };
-                let invalid = "Invalid Session resource through watermark";
-                if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
-                    return Err(invalid);
-                }
-                let through = raw.parse().map_err(|_| invalid)?;
-                if !qualified && through > MAX_SAFE_THROUGH {
-                    return Err(invalid);
-                }
-                Some(through)
+        let mut through = None;
+        let mut before = None;
+        if let Some(query) = query {
+            if query.is_empty() {
+                return Err(
+                    "Invalid Session resource query; supported parameters are through=<u64> and before=<message_id>",
+                );
             }
-            None => None,
-        };
+            for pair in query.split('&') {
+                if let Some(raw) = pair.strip_prefix(SESSION_THROUGH_QUERY_PREFIX) {
+                    if through.is_some() {
+                        return Err("Duplicate Session resource through watermark");
+                    }
+                    let invalid = "Invalid Session resource through watermark";
+                    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(invalid);
+                    }
+                    let parsed = raw.parse().map_err(|_| invalid)?;
+                    if !qualified && parsed > MAX_SAFE_THROUGH {
+                        return Err(invalid);
+                    }
+                    through = Some(parsed);
+                } else if let Some(raw) = pair.strip_prefix("before=") {
+                    if before.is_some() {
+                        return Err("Duplicate Session resource before cursor");
+                    }
+                    entity_id(raw).map_err(|_| "Invalid Session resource before cursor")?;
+                    before = Some(raw.to_owned());
+                } else {
+                    return Err(
+                        "Invalid Session resource query; supported parameters are through=<u64> and before=<message_id>",
+                    );
+                }
+            }
+        }
         Ok(Self::Session {
             session_id: path.into(),
             through,
+            before,
         })
     }
 
@@ -321,13 +342,25 @@ impl ResourceAddress {
             Self::Session {
                 session_id,
                 through,
+                before,
             } => {
                 entity_id(session_id)?;
-                match through {
-                    Some(t) if *t <= max_through => Ok(format!("{prefix}{session_id}?through={t}")),
-                    Some(_) => Err("Invalid Session resource through watermark"),
-                    None => Ok(format!("{prefix}{session_id}")),
+                if let Some(b) = before {
+                    entity_id(b).map_err(|_| "Invalid Session resource before cursor")?;
                 }
+                let mut uri = format!("{prefix}{session_id}");
+                let mut sep = '?';
+                if let Some(t) = through {
+                    if *t > max_through {
+                        return Err("Invalid Session resource through watermark");
+                    }
+                    uri.push_str(&format!("{sep}through={t}"));
+                    sep = '&';
+                }
+                if let Some(b) = before {
+                    uri.push_str(&format!("{sep}before={b}"));
+                }
+                Ok(uri)
             }
             Self::SessionToolResult {
                 session_id,
@@ -467,6 +500,7 @@ mod tests {
             Some(ResourceAddress::Session {
                 session_id: "ma_123".into(),
                 through: None,
+                before: None,
             })
         );
         assert_eq!(
@@ -474,12 +508,36 @@ mod tests {
             Some(ResourceAddress::Session {
                 session_id: "ma_123".into(),
                 through: Some(42),
+                before: None,
             })
+        );
+        assert_eq!(
+            ResourceAddress::parse("maka://root/r1/session/ma_123?through=42&before=msg_9")
+                .unwrap(),
+            Some(ResourceAddress::RootSession(QualifiedResourceAddress {
+                root_id: "r1".into(),
+                resource: Box::new(ResourceAddress::Session {
+                    session_id: "ma_123".into(),
+                    through: Some(42),
+                    before: Some("msg_9".into()),
+                }),
+            }))
         );
         assert_eq!(
             ResourceAddress::Session {
                 session_id: "ma_123".into(),
                 through: Some(42),
+                before: Some("msg_9".into()),
+            }
+            .format_qualified("r1")
+            .unwrap(),
+            "maka://root/r1/session/ma_123?through=42&before=msg_9"
+        );
+        assert_eq!(
+            ResourceAddress::Session {
+                session_id: "ma_123".into(),
+                through: Some(42),
+                before: None,
             }
             .canonical_path()
             .unwrap(),
@@ -490,6 +548,7 @@ mod tests {
             Some(ResourceAddress::Session {
                 session_id: "ma_123".into(),
                 through: None,
+                before: None,
             })
         );
         assert_eq!(

@@ -589,6 +589,7 @@ export function App() {
               <LiveChatView
                 api={api}
                 host={activeHost}
+                hosts={directory.hosts}
                 initialSessionId={route.session?.sessionId ?? null}
                 onSelectSession={(sessionId, kind = 'agent') =>
                   setRoute({

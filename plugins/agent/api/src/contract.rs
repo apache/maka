@@ -2033,6 +2033,10 @@ pub enum RoomManageAction {
     AddRemoteMember {
         root_id: String,
         session_id: String,
+        #[serde(default)]
+        member_title: Option<String>,
+        #[serde(default)]
+        root_name: Option<String>,
     },
     RemoveRemoteMember {
         root_id: String,
@@ -2925,8 +2929,20 @@ pub fn contract() -> Contract {
                     method::<maka_agent_facts::read::ReadInput, cross_root::ReadOutput>(MethodMode::Query),
                 ),
                 (
+                    cross_root::LIST.into(),
+                    method::<SessionListInput, SessionListOutput>(MethodMode::Query),
+                ),
+                (
                     cross_root::DELIVER.into(),
-                    method::<cross_root::DeliveryRequest, serde_json::Value>(MethodMode::Mutation),
+                    Method {
+                        resources: BTreeMap::from([(
+                            "attachments".into(),
+                            maka_plugin_core::contract::binary_resource_type().optional(),
+                        )]),
+                        ..method::<cross_root::DeliveryRequest, serde_json::Value>(
+                            MethodMode::Mutation,
+                        )
+                    },
                 ),
                 (
                     "sessionManage".into(),

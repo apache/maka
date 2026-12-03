@@ -191,32 +191,55 @@ fn read(
     cancellation: &CancellationToken,
     stop: &CancellationToken,
 ) -> Result<Vec<u8>, String> {
+    read_verified_bytes(
+        resource,
+        &input.name,
+        input.bytes,
+        &input.digest,
+        cancellation,
+        stop,
+    )
+}
+
+pub(super) fn read_verified_bytes(
+    resource: &dyn ReadResource,
+    name: &str,
+    expected_bytes: usize,
+    expected_digest: &str,
+    cancellation: &CancellationToken,
+    stop: &CancellationToken,
+) -> Result<Vec<u8>, String> {
     if resource.resource_type() != maka_plugin_core::contract::binary_resource_type()
         || resource.encoding() != ResourceEncoding::Bytes
-        || resource.bytes() != input.bytes
-        || input.name.is_empty()
-        || input.name.chars().any(char::is_control)
+        || resource.bytes() != expected_bytes
+        || name.is_empty()
+        || name.chars().any(char::is_control)
     {
         return Err("agent_attachment_invalid".into());
     }
-    let mut bytes = Vec::with_capacity(input.bytes);
-    for offset in (0..input.bytes).step_by(64 * 1024) {
+    let mut bytes = Vec::with_capacity(expected_bytes);
+    for offset in (0..expected_bytes).step_by(64 * 1024) {
         if cancellation.is_cancelled() || stop.is_cancelled() {
             return Err("agent_attachment_cancelled".into());
         }
-        let end = (offset + 64 * 1024).min(input.bytes);
+        let end = (offset + 64 * 1024).min(expected_bytes);
         let chunk = resource.read(offset..end)?;
         if chunk.len() != end - offset {
             return Err("agent_attachment_invalid".into());
         }
         bytes.extend_from_slice(&chunk);
     }
-    if content_digest(&bytes) != input.digest {
+    if content_digest(&bytes) != expected_digest {
         return Err("agent_attachment_digest_mismatch".into());
     }
     Ok(bytes)
 }
+
 fn mime(name: &str, bytes: &[u8]) -> &'static str {
+    sniff_mime(name, bytes)
+}
+
+pub(super) fn sniff_mime(name: &str, bytes: &[u8]) -> &'static str {
     if let Some(mime) = sniff_binary_mime(bytes) {
         return mime;
     }

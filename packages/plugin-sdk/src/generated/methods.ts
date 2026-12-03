@@ -419,6 +419,7 @@ export type AgentDeliverRootOperationInput_Action =
       kind: 'send';
       input: AgentDeliverRootOperationInput_AgentSessionSendInput;
       caller?: AgentDeliverRootOperationInput_ExecutionIdentity | null;
+      attachments?: AgentDeliverRootOperationInput_CrossRootAttachment[];
     }
   | {
       kind: 'wake';
@@ -428,6 +429,9 @@ export type AgentDeliverRootOperationInput_Action =
       author: AgentDeliverRootOperationInput_AgentRoomAuthor;
       message: string;
       evidence: AgentDeliverRootOperationInput_AgentPublishedRoomEvidence[];
+      contextEnvelope?: string | null;
+      delivery?: AgentDeliverRootOperationInput_AgentSendDelivery | null;
+      attachments?: AgentDeliverRootOperationInput_CrossRootAttachment[];
     }
   | {
       kind: 'complete';
@@ -436,6 +440,7 @@ export type AgentDeliverRootOperationInput_Action =
       workerSessionId: string;
       messageId: string;
       status: AgentDeliverRootOperationInput_CompletionStatus;
+      error?: string | null;
     };
 export type AgentDeliverRootOperationInput_AgentSessionKind = 'agent' | 'room';
 export type AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget =
@@ -790,6 +795,48 @@ export type AgentHostPermissionsOutput_HostPermissionState =
   | 'missing'
   | 'effective'
   | 'pendingHost';
+export type AgentListRootSessionsInput_AgentSessionKind = 'agent' | 'room';
+export type AgentListRootSessionsInput_AgentSessionToolScope = ('all' | 'archived') | 'children';
+export type AgentListRootSessionsInput_AgentSessionActivity = 'idle' | 'working' | 'waiting';
+export type AgentListRootSessionsOutput_AgentSessionKind = 'agent' | 'room';
+export type AgentListRootSessionsOutput_AgentSessionActivity = 'idle' | 'working' | 'waiting';
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentListRootSessionsOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentListRootSessionsOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentListRootSessionsOutput_AgentExecutorSelection;
+    };
+export type AgentListRootSessionsOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentListRootSessionsOutput_ExecutorEffort = string;
+/**
+ * Session sandbox policy. Full access disables isolation and permits Computer Use
+ * without additional application, browser or audio consent.
+ */
+export type AgentListRootSessionsOutput_AgentWorkspaceAccess =
+  | 'read_only'
+  | 'workspace_write'
+  | 'danger_full_access';
 export type AgentLoadHistoryCheckpointOutput_AgentCheckpointLoadState =
   | {
       kind: 'preparing';
@@ -1563,6 +1610,8 @@ export type AgentRoomManageInput_AgentRoomManageAction =
       kind: 'add_remote_member';
       rootId: string;
       sessionId: string;
+      memberTitle?: string | null;
+      rootName?: string | null;
     }
   | {
       kind: 'remove_remote_member';
@@ -4111,6 +4160,37 @@ export interface ServiceMethods {
       input: Runtime.AgentFileListRead;
       output: Runtime.AgentFilePage;
     };
+    listRootSessions: {
+      mode: 'query';
+      input: {
+        /**
+         * Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.
+         */
+        rootId?: string | null;
+        kind?: AgentListRootSessionsInput_AgentSessionKind | null;
+        scope?: AgentListRootSessionsInput_AgentSessionToolScope & string;
+        /**
+         * Optional parent Session ID when scope is "children"; defaults to your own Session.
+         */
+        parentSessionId?: string | null;
+        /**
+         * Case-insensitive substring matched against title or workspace path.
+         */
+        query?: string | null;
+        workspacePath?: string | null;
+        activity?: AgentListRootSessionsInput_AgentSessionActivity | null;
+        limit?: number | null;
+        cursor?: string | null;
+      };
+      output: {
+        sessions: AgentListRootSessionsOutput_AgentSessionSummary[];
+        nextCursor?: string | null;
+        /**
+         * Other computers enrolled on the same Maka Server (returned on local listings).
+         */
+        peers?: AgentListRootSessionsOutput_AgentRemotePeerSummary[];
+      };
+    };
     loadHistoryCheckpoint: {
       mode: 'mutation';
       input: {
@@ -4887,6 +4967,10 @@ export interface ServiceMethods {
     sessionList: {
       mode: 'query';
       input: {
+        /**
+         * Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.
+         */
+        rootId?: string | null;
         kind?: AgentSessionListInput_AgentSessionKind | null;
         scope?: AgentSessionListInput_AgentSessionToolScope & string;
         /**
@@ -4905,6 +4989,10 @@ export interface ServiceMethods {
       output: {
         sessions: AgentSessionListOutput_AgentSessionSummary[];
         nextCursor?: string | null;
+        /**
+         * Other computers enrolled on the same Maka Server (returned on local listings).
+         */
+        peers?: AgentSessionListOutput_AgentRemotePeerSummary[];
       };
     };
     sessionManage: {
@@ -6624,6 +6712,25 @@ export interface AgentDeliverRootOperationInput_ExecutionIdentity {
   turnId: string;
   runId: AgentDeliverRootOperationInput_RunId;
 }
+/**
+ * Metadata manifest for a binary attachment streamed alongside a cross-Root
+ * Send or Wake call. Only this manifest (never raw bytes) is persisted in the
+ * outbox and hashed into `request_digest`.
+ */
+export interface AgentDeliverRootOperationInput_CrossRootAttachment {
+  /**
+   * Attachment stream key in the Host transport `Attachments` map.
+   */
+  key: string;
+  /**
+   * Source Session artifact ID on the originating Root (used when streaming on dispatch).
+   */
+  sourceArtifactId: string;
+  name: string;
+  mimeType: string;
+  bytes: number;
+  digest: string;
+}
 export interface AgentDeliverRootOperationInput_AgentPublishedRoomEvidence {
   uri: string;
   name: string;
@@ -6996,6 +7103,44 @@ export interface AgentHistoryRequestsOutput_ModelUsage {
 export interface AgentHostPermissionsOutput_HostGrantState {
   grant: AgentHostPermissionsOutput_SystemPermissionGrant;
   state: AgentHostPermissionsOutput_HostPermissionState;
+}
+export interface AgentListRootSessionsOutput_AgentSessionSummary {
+  id: string;
+  kind: AgentListRootSessionsOutput_AgentSessionKind;
+  title: string;
+  activity: AgentListRootSessionsOutput_AgentSessionActivity;
+  workspacePath: string;
+  worktreeDirectory?: string | null;
+  parentSessionId?: string | null;
+  presetName?: string | null;
+  backend?: AgentListRootSessionsOutput_AgentBackendPreference | null;
+  permissions: AgentListRootSessionsOutput_AgentWorkspacePermissions;
+  labels?: string[];
+  pinned: boolean;
+  archived: boolean;
+  revision: number;
+  updatedAt: number;
+}
+export interface AgentListRootSessionsOutput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentListRootSessionsOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentListRootSessionsOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentListRootSessionsOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentListRootSessionsOutput_AgentWorkspacePermissions {
+  access: AgentListRootSessionsOutput_AgentWorkspaceAccess;
+  requestPermissions: boolean;
+}
+export interface AgentListRootSessionsOutput_AgentRemotePeerSummary {
+  rootId: string;
+  name: string;
+  online: boolean;
 }
 export interface AgentLoadHistoryCheckpointOutput_AgentHistoryCheckpointHead {
   revision: string;
@@ -7622,6 +7767,11 @@ export interface AgentSessionListOutput_AgentWorkspacePermissions {
   access: AgentSessionListOutput_AgentWorkspaceAccess;
   requestPermissions: boolean;
 }
+export interface AgentSessionListOutput_AgentRemotePeerSummary {
+  rootId: string;
+  name: string;
+  online: boolean;
+}
 /**
  * Selected model and optional service tier, resolved from the connection at admission.
  */
@@ -7921,6 +8071,7 @@ export interface AgentSessionReadOutput_AgentRoomOverview {
 }
 export interface AgentSessionReadOutput_AgentRoomMember {
   rootId?: string | null;
+  rootName?: string | null;
   sessionId: string;
   title: string;
   presetName?: string | null;

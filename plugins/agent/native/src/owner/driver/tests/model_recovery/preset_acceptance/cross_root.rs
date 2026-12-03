@@ -30,13 +30,27 @@ const EVIDENCE: &[u8] = b"Cross-Root evidence survives the source Host shutdown.
 const TOOL_MARKER: &str = "Remote tool result from B";
 const ROOM_MARKER: &str = "Please review the cross-Root evidence.";
 
-#[derive(Default)]
 struct Routes {
     peers: StdMutex<BTreeMap<String, HostClient>>,
+    online_tx: tokio::sync::broadcast::Sender<String>,
     lost_ack: StdMutex<Option<(Value, Value)>>,
     accepted: tokio::sync::Notify,
     direct_send_ack: StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
     session_completion: tokio::sync::Notify,
+}
+
+impl Default for Routes {
+    fn default() -> Self {
+        let (online_tx, _) = tokio::sync::broadcast::channel(32);
+        Self {
+            peers: StdMutex::default(),
+            online_tx,
+            lost_ack: StdMutex::default(),
+            accepted: tokio::sync::Notify::new(),
+            direct_send_ack: StdMutex::default(),
+            session_completion: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 impl Routes {
@@ -70,6 +84,7 @@ impl Routes {
                 .insert(root.clone(), client)
                 .is_none()
         );
+        let _ = self.online_tx.send(root.clone());
         Ok(root)
     }
 
@@ -87,6 +102,7 @@ impl Routes {
         endpoint: &str,
         method: &str,
         input: Value,
+        attachments: Attachments,
     ) -> Result<Value, RootCallError> {
         let wire = self
             .peers
@@ -94,7 +110,7 @@ impl Routes {
             .unwrap()
             .get(root)
             .ok_or_else(|| RootCallError::Unavailable(root.into()))?
-            .call(endpoint, method.into(), input, Attachments::new());
+            .call(endpoint, method.into(), input, attachments);
         let mut wire = wire.await.map_err(RootCallError::Unavailable)?;
         wire.start().await.map_err(RootCallError::Unavailable)?;
         let reply = wire.receive().await.map_err(RootCallError::Unavailable)?;
@@ -135,18 +151,38 @@ impl Routes {
 }
 
 impl RootRouter for Routes {
+    fn peers(&self) -> Vec<maka_host_runtime::application::PeerRootSummary> {
+        self.peers
+            .lock()
+            .unwrap()
+            .keys()
+            .map(|root_id| maka_host_runtime::application::PeerRootSummary {
+                root_id: root_id.clone(),
+                name: format!("Peer {root_id}"),
+                online: true,
+            })
+            .collect()
+    }
+
+    fn subscribe_online(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        Some(self.online_tx.subscribe())
+    }
+
     fn call<'a>(
         &'a self,
         root: &'a str,
         endpoint: &'a str,
         method: &'a str,
         input: Value,
+        attachments: Attachments,
         _mutation: Option<Uuid>,
     ) -> BoxFuture<'a, Result<Value, RootCallError>> {
         Box::pin(async move {
             let action = input.pointer("/operation/action");
             let kind = action.and_then(|action| action["kind"].as_str());
-            let value = self.transmit(root, endpoint, method, input.clone()).await?;
+            let value = self
+                .transmit(root, endpoint, method, input.clone(), attachments)
+                .await?;
             if kind == Some("send") {
                 let hold = self.direct_send_ack.lock().unwrap().take();
                 if let Some(hold) = hold {
@@ -301,11 +337,15 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
         let evidence_uri = evidence["uri"].as_str().ok_or("published evidence has no URI")?.to_owned();
 
         let owner_a = a.captured.lock().unwrap().clone().unwrap();
-        let pending = a.store.as_ref().unwrap().data_writer()?
-            .query(maka_agent_state::cross_root::NextOutgoing(owner_a.run_owner())).await?
+        let batch = a.store.as_ref().unwrap().data_writer()?
+            .query(maka_agent_state::cross_root::NextOutgoingPerRoot {
+                owner: owner_a.run_owner(),
+                now: i64::MAX,
+            }).await?;
+        let pending = batch.ready.into_iter().next()
             .ok_or("Room post has no persisted outbox request")?;
-        assert_eq!(pending.0, posted["deliveries"][0]["opId"].as_str().unwrap());
-        assert_eq!(pending.2.pointer("/operation/action/sourceMessageId"), Some(&posted["messageId"]));
+        assert_eq!(pending.op_id, posted["deliveries"][0]["opId"].as_str().unwrap());
+        assert_eq!(pending.request.pointer("/operation/action/sourceMessageId"), Some(&posted["messageId"]));
         drop(owner_a);
         routes.disconnect(&root_a).await?;
         let stopped = a.finish().await;
@@ -332,11 +372,14 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
         routes.accepted.notified().await;
         concurrent_turn.reply_text("Independent task complete.");
         let (delivery, receipt) = routes.lost_ack.lock().unwrap().clone().unwrap();
-        assert_eq!(delivery, pending.2);
+        assert_eq!(delivery, pending.request);
         assert_eq!(receipt["kind"], "queued", "{receipt}");
         assert!(receipt["revision"].as_u64().unwrap() > concurrent["revision"].as_u64().unwrap());
         for _ in 0..2 {
-            assert_eq!(routes.transmit(&root_b, ENDPOINT, DELIVER, delivery.clone()).await?, receipt);
+            assert_eq!(
+                routes.transmit(&root_b, ENDPOINT, DELIVER, delivery.clone(), Attachments::new()).await?,
+                receipt
+            );
         }
         let mut conflict: DeliveryRequest = serde_json::from_value(delivery)?;
         let maka_agent_api::contract::cross_root::Action::Wake { message, .. } = &mut conflict.operation.action else {
@@ -344,12 +387,16 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
         };
         message.push_str(" different request");
         conflict.request_digest = content_digest(&serde_json::to_vec(&conflict.operation)?);
-        let rejected = routes.transmit(&root_b, ENDPOINT, DELIVER, serde_json::to_value(conflict)?).await.unwrap_err();
+        let rejected = routes.transmit(&root_b, ENDPOINT, DELIVER, serde_json::to_value(conflict)?, Attachments::new()).await.unwrap_err();
         assert!(rejected.to_string().contains("cross_root_operation_digest_conflict"), "{rejected}");
 
         let (prompt, reply) = model_b.next().await?;
-        assert!(prompt.to_string().contains(ROOM_MARKER), "{prompt}");
-        assert!(prompt.to_string().contains(&evidence_uri), "{prompt}");
+        let prompt_str = prompt.to_string();
+        assert!(prompt_str.contains(ROOM_MARKER), "{prompt}");
+        assert!(prompt_str.contains("<room_context>"), "{prompt}");
+        assert!(prompt_str.contains(&format!("maka://root/{root_a}/session/{room}")), "{prompt}");
+        assert!(prompt_str.contains("evidence.txt"), "{prompt}");
+        let _ = &evidence_uri;
         reply.send_plan(tool_response("Read", json!({"path":"result.txt"})));
         let (tool, reply) = model_b.next().await?;
         assert!(tool.to_string().contains(TOOL_MARKER), "{tool}");
@@ -365,11 +412,15 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
 
         loop {
             let history = room_history(client_a).await?;
-            if history["page"]["items"].as_array().unwrap().iter().any(|post| {
-                post["replyTo"] == posted["messageId"]
-                    && post["author"]["rootId"] == root_b
-                    && post["content"]["text"].as_str().is_some_and(|text| text.contains("completed message"))
-            }) {
+            let items = history["page"]["items"].as_array().unwrap();
+            let post = items.iter().find(|post| post["id"] == posted["messageId"]).unwrap();
+            if post["deliveryStates"].as_array().is_some_and(|states| states.iter().any(|state|
+                state["kind"] == "silent" && state["sessionId"] == worker_uri
+            )) {
+                assert!(
+                    !items.iter().any(|p| p["content"]["text"].as_str().is_some_and(|t| t.contains("completed message"))),
+                    "Room completion must settle into deliveryStates without posting robot receipt text: {items:?}"
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -399,7 +450,7 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
         for suffix in ["", "/attachments/missing-attachment", "/tool-results/missing-event"] {
             let denied = routes.transmit(&root_b, ENDPOINT, maka_agent_api::contract::cross_root::READ, json!({
                 "path":format!("maka://root/{root_b}/session/{private_id}{suffix}"),
-            })).await.unwrap_err();
+            }), Attachments::new()).await.unwrap_err();
             assert!(denied.to_string().contains("Private Sessions cannot be read across Roots"), "{denied}");
         }
 
@@ -414,12 +465,13 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
                 original_op_id, destination: CompletionDestination::Session { session_id: caller.clone() },
                 worker_session_id: worker.clone(), message_id: receipt["messageId"].as_str().unwrap().to_owned(),
                 status: CompletionStatus::Completed,
+                error: None,
             },
         };
         let request_digest = content_digest(&serde_json::to_vec(&operation)?);
         let denied = routes.transmit(&root_a, ENDPOINT, DELIVER, serde_json::to_value(DeliveryRequest {
             operation, request_digest,
-        })?).await.unwrap_err();
+        })?, Attachments::new()).await.unwrap_err();
         assert!(denied.to_string().contains("cross_root_completion_without_original_delivery"), "{denied}");
 
         let (release_ack, hold_ack) = tokio::sync::oneshot::channel();
@@ -453,12 +505,12 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
         let operation = Operation {
             op_id: Uuid::new_v4(), source_root: root_a.clone(), target_root: root_b.clone(),
             hop_count: maka_agent_api::contract::cross_root::MAX_HOPS,
-            action: Action::Send { input, caller: None },
+            action: Action::Send { input, caller: None, attachments: Vec::new() },
         };
         let request_digest = content_digest(&serde_json::to_vec(&operation)?);
         let sent = routes.transmit(&root_b, ENDPOINT, DELIVER, serde_json::to_value(DeliveryRequest {
             operation, request_digest,
-        })?).await?;
+        })?, Attachments::new()).await?;
         assert_eq!(sent["kind"], "queued");
         model_b.next().await?.1.send_plan(tool_response("SessionSend", json!({
             "sessionId":local_worker, "message":"Local relay carrying the cross-Root hop",
@@ -494,6 +546,341 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
         read_round(client_a, &mut model_a, &caller, evidence_uri, std::str::from_utf8(EVIDENCE)?.trim_end()).await?;
         Ok::<_, Box<dyn Error + Send + Sync>>(())
     })).catch_unwind().await;
+
+    for rig in [&mut a, &mut b] {
+        if rig.serving.is_none() {
+            continue;
+        }
+        let cleanup = rig.finish().await;
+        assert!(cleanup.is_empty(), "{cleanup:?}");
+    }
+    model_a.server.shutdown().await;
+    model_b.server.shutdown().await;
+    match outcome {
+        Ok(result) => result?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cross_root_attachments_list_read_pagination_and_per_root_outbox() -> TestResult<()> {
+    let (mut a, mut b) = tokio::task::spawn_blocking(|| {
+        Ok::<_, Box<dyn Error + Send + Sync>>((Rig::new()?, Rig::new()?))
+    })
+    .await??;
+    let paths = [a.directory.path().to_owned(), b.directory.path().to_owned()];
+    let model_a = Provider::start().await?;
+    let mut model_b = Provider::start().await?;
+    let routes = Arc::new(Routes::default());
+    a.root_router = Some(routes.clone());
+    b.root_router = Some(routes.clone());
+
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(120), async {
+        let tools_cfg = |config: &mut Value| {
+            config["tools"] = json!([{
+                "name":"Read", "description":"Read a file or Session resource",
+                "target":{"kind":"import","name":"files"}, "method":"read", "result":"image",
+                "confirmation":"preapproved",
+            }, {
+                "name":"SessionSend", "description":"Send a message to an Agent or Room",
+                "target":{"kind":"export", "name":"agent"}, "method":"sessionSend", "result":"json",
+                "confirmation":"preapproved",
+            }]);
+        };
+        let boot_a = bootstrap_with(&paths[0], model_a.server.base_url(), tools_cfg).await?;
+        let boot_b = bootstrap_with(&paths[1], model_b.server.base_url(), tools_cfg).await?;
+        attach(&mut a, &boot_a).await?;
+        attach(&mut b, &boot_b).await?;
+        let root_a = routes.connect(&a).await?;
+        let root_b = routes.connect(&b).await?;
+        let client_a = a.client.as_ref().unwrap();
+        let client_b = b.client.as_ref().unwrap();
+
+        let mut selection_b = model(client_b, &model_b.server.base_url(), false).await?;
+        selection_b["kind"] = json!("model");
+        let room = call(
+            client_a,
+            "agent",
+            "create",
+            json!({
+                "kind": "room",
+                "title": "Cross-Root Upgrade Room",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": paths[0].join("workspace") }
+            }),
+        )
+        .await?;
+        let room = room["session"]["id"].as_str().unwrap().to_owned();
+        let worker_b = create(client_b, &paths[1], &selection_b, None).await?;
+        let worker_b_id = worker_b["id"].as_str().unwrap().to_owned();
+        let worker_b_uri = format!("maka://root/{root_b}/session/{worker_b_id}");
+
+        // 1. AddRemoteMember persists memberTitle & rootName onto roomState.
+        let added = call(
+            client_a,
+            "agent",
+            "roomManage",
+            json!({
+                "sessionId": room,
+                "action": {
+                    "kind": "add_remote_member",
+                    "rootId": root_b,
+                    "sessionId": worker_b_id,
+                    "memberTitle": "GPU Worker",
+                    "rootName": "Linux Workstation"
+                }
+            }),
+        )
+        .await?;
+        assert_eq!(added["added"], json!([worker_b_uri]));
+        let state = call(
+            client_a,
+            "agent",
+            "roomState",
+            json!({ "sessionId": room }),
+        )
+        .await?;
+        assert!(
+            state["members"].as_array().unwrap().iter().any(|m| {
+                m["rootId"] == root_b
+                    && m["sessionId"] == worker_b_id
+                    && m["title"] == "GPU Worker"
+                    && m["rootName"] == "Linux Workstation"
+            }),
+            "remote member metadata missing: {state}"
+        );
+
+        // 2. cross_root::LIST discovery + incognito privacy filter + local peers list.
+        let private_b = call(
+            client_b,
+            "agent",
+            "create",
+            json!({
+                "kind": "agent",
+                "title": "Secret Private Agent",
+                "labels": [],
+                "incognito": true,
+                "workspace": { "kind": "directory", "path": paths[1].join("workspace") },
+                "backend": selection_b
+            }),
+        )
+        .await?;
+        let private_b_id = private_b["session"]["id"].as_str().unwrap().to_owned();
+        let local_list = call(client_a, "agent", "sessionList", json!({ "limit": 20 })).await?;
+        assert!(
+            local_list["peers"]
+                .as_array()
+                .is_some_and(|peers| peers.iter().any(|p| p["rootId"] == root_b && p["online"] == true)),
+            "local sessionList must include online peers: {local_list}"
+        );
+        let remote_list = call(
+            client_a,
+            "agent",
+            "sessionList",
+            json!({ "rootId": root_b, "limit": 50 }),
+        )
+        .await?;
+        let remote_sessions = remote_list["sessions"].as_array().unwrap();
+        assert!(
+            remote_sessions.iter().any(|s| s["id"] == worker_b_id),
+            "remote sessionList missing public worker: {remote_list}"
+        );
+        assert!(
+            !remote_sessions.iter().any(|s| s["id"] == private_b_id),
+            "remote sessionList leaked incognito session: {remote_list}"
+        );
+
+        // 3. Per-root outbox concurrency: offline Root C never stalls online Root B.
+        let offline_root_c = "c".repeat(64);
+        let offline_uri = format!("maka://root/{offline_root_c}/session/offline_worker");
+        let posted = call(
+            client_a,
+            "agent",
+            "send",
+            json!({
+                "sessionId": room,
+                "message": format!("Coordinate [@Offline]({offline_uri}) and [@GPU]({worker_b_uri})"),
+            }),
+        )
+        .await?;
+        assert_eq!(posted["kind"], "posted", "{posted}");
+
+        // Worker B receives its wake immediately despite offline_root_c failing in the outbox.
+        let (prompt, reply) = model_b.next().await?;
+        assert!(prompt.to_string().contains("<room_context>"), "{prompt}");
+        assert!(prompt.to_string().contains("Linux Workstation · GPU Worker"), "{prompt}");
+
+        // 4. Bidirectional streaming attachment (Action::Send from Worker B -> Room A) + SHA-256 dedup.
+        const REPORT: &[u8] = b"Remote GPU benchmark: 99.9% pass\n";
+        struct ReportResource;
+        impl maka_capabilities::call::ReadResource for ReportResource {
+            fn resource_type(&self) -> maka_plugin_core::contract::ResourceType {
+                maka_plugin_core::contract::binary_resource_type()
+            }
+            fn bytes(&self) -> usize {
+                REPORT.len()
+            }
+            fn metadata(&self) -> Value {
+                json!({ "name": "report.txt", "bytes": REPORT.len(), "digest": content_digest(REPORT) })
+            }
+            fn read(&self, range: Range<usize>) -> Result<Vec<u8>, String> {
+                REPORT
+                    .get(range)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| "invalid range".into())
+            }
+        }
+        let uploaded_b = call_with_attachments(
+            client_b,
+            "agent",
+            "uploadAttachment",
+            json!({
+                "sessionId": worker_b_id,
+                "name": "report.txt",
+                "bytes": REPORT.len(),
+                "digest": content_digest(REPORT),
+            }),
+            Attachments::from([("file".into(), Arc::new(ReportResource) as Arc<dyn maka_capabilities::call::ReadResource>)]),
+        )
+        .await?;
+        assert_eq!(uploaded_b["kind"], "uploaded", "{uploaded_b}");
+        let att_b_id = uploaded_b["attachment"]["id"].as_str().unwrap().to_owned();
+
+        // Worker B sends report.txt back to Room A twice (testing streaming + SHA-256 dedup).
+        reply.send_plan(tool_response(
+            "SessionSend",
+            json!({
+                "rootId": root_a,
+                "sessionId": room,
+                "message": "Benchmark report attached.",
+                "attachments": [att_b_id],
+                "onComplete": "none",
+            }),
+        ));
+        let (tool1, reply1) = model_b.next().await?;
+        assert!(tool1.to_string().contains("posted"), "first cross-root attachment send failed: {tool1}");
+        reply1.send_plan(tool_response(
+            "SessionSend",
+            json!({
+                "rootId": root_a,
+                "sessionId": room,
+                "message": "Benchmark report re-attached (dedup check).",
+                "attachments": [att_b_id],
+                "onComplete": "none",
+            }),
+        ));
+        let (tool2, reply2) = model_b.next().await?;
+        assert!(tool2.to_string().contains("posted"), "dedup cross-root attachment send failed: {tool2}");
+        reply2.reply_text("Both reports posted.");
+
+        // Verify Room A received both posts with matching deduped attachment ID & digest.
+        let history_a = call(
+            client_a,
+            "agent",
+            "history",
+            json!({ "sessionId": room, "position": { "kind": "tail" } }),
+        )
+        .await?;
+        let items_a = history_a["page"]["items"].as_array().unwrap();
+        let p1 = items_a.iter().find(|p| p["content"]["text"] == "Benchmark report attached.").unwrap();
+        let p2 = items_a.iter().find(|p| p["content"]["text"] == "Benchmark report re-attached (dedup check).").unwrap();
+        assert_eq!(p1["publishedEvidence"][0]["digest"], content_digest(REPORT));
+        assert_eq!(p2["publishedEvidence"][0]["digest"], content_digest(REPORT));
+        assert_eq!(
+            p1["content"]["attachments"][0]["storageRef"]["relativePath"],
+            p2["content"]["attachments"][0]["storageRef"]["relativePath"],
+            "repeated cross-root attachment should deduplicate to the same local artifact ID"
+        );
+        // Verify offline_root_c is still queued while worker_b settled cleanly.
+        let orig = items_a.iter().find(|p| p["id"] == posted["messageId"]).unwrap();
+        let states = orig["deliveryStates"].as_array().unwrap();
+        assert!(
+            states.iter().any(|s| s["sessionId"] == offline_uri && s["kind"] == "queued"),
+            "offline root should remain queued: {states:?}"
+        );
+
+        // 5. cross_root::READ root-qualified URIs + ?before= pagination.
+        let padding = "x".repeat(600);
+        for i in 0..14 {
+            call(
+                client_a,
+                "agent",
+                "send",
+                json!({
+                    "sessionId": room,
+                    "message": format!("ROOM_PAGE_ITEM_{i:02} {padding}"),
+                }),
+            )
+            .await?;
+        }
+        let read_tail = routes
+            .transmit(
+                &root_a,
+                ENDPOINT,
+                maka_agent_api::contract::cross_root::READ,
+                json!({ "path": format!("maka://root/{root_a}/session/{room}") }),
+                Attachments::new(),
+            )
+            .await?;
+        let tail_md = read_tail["value"]["content"].as_str().unwrap();
+        assert!(
+            tail_md.contains(&format!("maka://root/{root_a}/session/{room}")),
+            "Room header must be root-qualified: {tail_md}"
+        );
+        assert!(
+            !tail_md.contains("call SessionRead("),
+            "cross-root Room read must not emit local-only SessionRead hint: {tail_md}"
+        );
+        let hint_prefix = "call Read({\"path\":\"";
+        let start = tail_md.find(hint_prefix).ok_or("missing cross-root pagination Read hint")? + hint_prefix.len();
+        let end = start + tail_md[start..].find("\"}").unwrap();
+        let before_uri = &tail_md[start..end];
+        assert!(before_uri.contains("?through=") && before_uri.contains("&before="), "{before_uri}");
+        let read_older = routes
+            .transmit(
+                &root_a,
+                ENDPOINT,
+                maka_agent_api::contract::cross_root::READ,
+                json!({ "path": before_uri }),
+                Attachments::new(),
+            )
+            .await?;
+        let older_md = read_older["value"]["content"].as_str().unwrap();
+        assert!(
+            older_md.contains("ROOM_PAGE_ITEM_00") || older_md.contains("Benchmark report attached."),
+            "following cross-root ?before= hint must return earlier Room posts: {older_md}"
+        );
+
+        // 6. Online wakeup (WakeRootOutbox): disconnect B, queue a wake (triggers backoff), reconnect B -> immediate delivery.
+        routes.disconnect(&root_b).await?;
+        call(
+            client_a,
+            "agent",
+            "send",
+            json!({
+                "sessionId": room,
+                "message": format!("WAKE_AFTER_RECONNECT [@GPU]({worker_b_uri})"),
+            }),
+        )
+        .await?;
+        // Wait briefly so outbox attempts delivery and backs off (>= 2s).
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let start_reconnect = tokio::time::Instant::now();
+        assert_eq!(routes.connect(&b).await?, root_b);
+        let (woke_prompt, woke_reply) = tokio::time::timeout(Duration::from_secs(5), model_b.next())
+            .await
+            .map_err(|_| "online wakeup did not deliver backed-off wake promptly")??;
+        assert!(woke_prompt.to_string().contains("WAKE_AFTER_RECONNECT"), "{woke_prompt}");
+        assert!(
+            start_reconnect.elapsed() < Duration::from_secs(2),
+            "WakeRootOutbox should wake backed-off entry immediately instead of waiting for backoff timer"
+        );
+        woke_reply.reply_text("Back online!");
+
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
 
     for rig in [&mut a, &mut b] {
         if rig.serving.is_none() {
