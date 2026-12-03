@@ -1334,9 +1334,40 @@ async fn sync_directory(
                 delay = (delay * 2).min(BACKOFF_LIMIT);
             }
         }
-        tokio::select! {
-            () = stop.cancelled() => break,
-            () = tokio::time::sleep(delay) => {}
+        let mut remaining = delay;
+        let mut resumed = false;
+        while !remaining.is_zero() {
+            let step = remaining.min(maka_remote_transport::SLEEP_WATCH_TICK);
+            let before_wall = std::time::SystemTime::now();
+            let before_mono = std::time::Instant::now();
+            tokio::select! {
+                () = stop.cancelled() => break,
+                () = tokio::time::sleep(step) => {}
+            }
+            if stop.is_cancelled() {
+                break;
+            }
+            if maka_remote_transport::sleep_resume_detected(
+                before_wall,
+                std::time::SystemTime::now(),
+                before_mono,
+                std::time::Instant::now(),
+                step,
+            ) {
+                resumed = true;
+                break;
+            }
+            remaining = remaining.saturating_sub(step);
+        }
+        if stop.is_cancelled() {
+            break;
+        }
+        if resumed {
+            log::info!(
+                "Host resumed from sleep; refreshing PeerEndpoint routes and directory heartbeat"
+            );
+            router.network_change().await;
+            delay = HEARTBEAT;
         }
     }
     router.clear_hosts();

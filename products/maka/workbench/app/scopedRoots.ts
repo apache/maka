@@ -25,8 +25,19 @@ export type ScopedSessionRef = Readonly<{
   sessionId: string;
   kind: AgentSession['kind'];
 }>;
-export type RootInfo = Omit<NativeRootInfo, 'kind'> & {
+export type RootConnectionState =
+  | 'local'
+  | 'direct'
+  | 'relay'
+  | 'connecting'
+  | 'reconnecting'
+  | 'offline';
+
+export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state'> & {
   kind: 'local' | 'remote';
+  state?: RootConnectionState;
+  rttMs?: number | null;
+  lastError?: string | null;
 };
 export function creationTarget(roots: readonly RootInfo[], selectedRootId: string | undefined) {
   return selectedRootId === undefined

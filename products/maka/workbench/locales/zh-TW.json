@@ -3555,5 +3555,7 @@
   "Will default to: {title}": "留空將命名為：{title}",
   "{count} finished": "{count} 條已結束",
   "{count} runs": "共 {count} 次",
-  "Delete all finished automations?": "確定永久刪除所有已結束的自動化？"
+  "Delete all finished automations?": "確定永久刪除所有已結束的自動化？",
+  "Direct": "直連",
+  "Reconnecting…": "正在重新連線…"
 }

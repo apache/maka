@@ -3555,5 +3555,7 @@
   "Will default to: {title}": "기본 이름: {title}",
   "{count} finished": "{count}개 종료됨",
   "{count} runs": "{count}회 실행",
-  "Delete all finished automations?": "종료된 자동화를 모두 삭제할까요?"
+  "Delete all finished automations?": "종료된 자동화를 모두 삭제할까요?",
+  "Direct": "직접 연결",
+  "Reconnecting…": "다시 연결 중…"
 }

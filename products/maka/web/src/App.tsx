@@ -587,6 +587,7 @@ export function App() {
             activeHost.revokedAtMs === null &&
             !(activeHost.rootId in offlineRoots) ? (
               <LiveChatView
+                key={activeHost.rootId}
                 api={api}
                 host={activeHost}
                 hosts={directory.hosts}

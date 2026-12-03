@@ -368,13 +368,27 @@ export function RootSidebar(props: {
                   root().endpoints.includes('agent');
                 const roomsVisible = () =>
                   platform.idiom === 'terminal' || hovered() || focusedWithin();
+                const reconnecting = () => !root().connected && root().state === 'reconnecting';
                 const connecting = () => !root().connected && root().connecting;
+                const pathLabel = () => {
+                  const r = root();
+                  if (!r.connected || r.kind !== 'remote' || r.rttMs == null) return null;
+                  const mode = r.state === 'relay' ? tr('Relay') : tr('Direct');
+                  return `${mode} · ${r.rttMs} ms`;
+                };
                 const status = () =>
                   root().connected
-                    ? tr('Connected')
-                    : connecting()
-                      ? tr('Connecting…')
-                      : tr('Offline');
+                    ? (pathLabel() ?? tr('Connected'))
+                    : reconnecting()
+                      ? tr('Reconnecting…')
+                      : connecting()
+                        ? tr('Connecting…')
+                        : tr('Offline');
+                const statusDescription = () => {
+                  const r = root();
+                  if (r.connected) return status();
+                  return r.lastError ? `${status()} · ${r.lastError}` : undefined;
+                };
                 return (
                   <View
                     onMouseEnter={() => hovered.set(true)}
@@ -394,7 +408,7 @@ export function RootSidebar(props: {
                       accessibilityLabel={
                         root().connected ? root().name : `${root().name} · ${status()}`
                       }
-                      accessibilityDescription={root().connected ? status() : undefined}
+                      accessibilityDescription={statusDescription()}
                       onPress={() => {
                         if (!root().connected && root().mirrored && !connecting())
                           props.offline(root());
@@ -450,19 +464,28 @@ export function RootSidebar(props: {
                       >
                         {root().name}
                       </Text>
-                      <If when={!root().connected}>
+                      <If when={!root().connected || pathLabel() !== null}>
                         <Text
                           style={[
                             {
                               fontSize: fontSizes.small,
                               lineHeight: 16,
-                              color: !connecting() && root().mirrored ? C.warning : C.muted,
+                              color:
+                                !root().connected && !connecting() && root().mirrored
+                                  ? C.warning
+                                  : C.muted,
                               flexShrink: 0,
                             },
                             { numberOfLines: 1 },
                           ]}
                         >
-                          {connecting() ? tr('Connecting…') : tr('Offline')}
+                          {root().connected
+                            ? pathLabel()
+                            : reconnecting()
+                              ? tr('Reconnecting…')
+                              : connecting()
+                                ? tr('Connecting…')
+                                : tr('Offline')}
                         </Text>
                       </If>
                     </Button>

@@ -43,7 +43,7 @@ mod uploads;
 
 pub use mutation::OriginalMutation;
 pub use permission_window::{PermissionGuide, SystemPermissionWindow};
-pub use roots::{ConnectRoot, RootInfo, RootKind, RootSubscription};
+pub use roots::{ConnectRoot, RootConnectionState, RootInfo, RootKind, RootSubscription};
 
 use maka_app_client::{
     Client, FleetClient, MirrorRequest, RootId, RootMutation, ServerEnrollment, Subscription,
@@ -275,6 +275,85 @@ impl Bindings {
 
     /// Native objects own subscriptions; the launcher owns calls and durable recovery.
     pub fn registry(&self, initial_session: Option<String>) -> Registry {
+        // Start one fleet resilience watcher per top-level desktop owner (guarded by take_reconnect_rx).
+        if self.owner.desktop_owner.is_none()
+            && let Some(mut reconnect_rx) = self.owner.fleet.take_reconnect_rx()
+        {
+            let weak_owner = Arc::downgrade(&self.owner);
+            let fleet_stop = self.owner.fleet.shutdown_token();
+            let owner_stop = self.owner.stopping.child_token();
+            let _ = self.owner.spawn(async move {
+                let mut tick = tokio::time::interval(maka_app_client::SLEEP_WATCH_TICK);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut last_wall = std::time::SystemTime::now();
+                let mut last_mono = std::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = owner_stop.cancelled() => break,
+                        () = fleet_stop.cancelled() => break,
+                        signal = reconnect_rx.recv() => match signal {
+                            Some(()) => {
+                                let Some(owner) = weak_owner.upgrade() else {
+                                    break;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    () = owner_stop.cancelled() => break,
+                                    () = fleet_stop.cancelled() => break,
+                                    () = async {
+                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
+                                        let _ = owner.fleet.refresh_directory().await;
+                                        if owner.fleet.has_reconnecting_roots() {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                            if owner.fleet.has_reconnecting_roots() {
+                                                let _ = owner.fleet.refresh_directory().await;
+                                            }
+                                        }
+                                    } => {}
+                                }
+                                last_wall = std::time::SystemTime::now();
+                                last_mono = std::time::Instant::now();
+                                tick.reset();
+                            }
+                            None => break,
+                        },
+                        _ = tick.tick() => {
+                            let now_wall = std::time::SystemTime::now();
+                            let now_mono = std::time::Instant::now();
+                            let resumed = maka_app_client::sleep_resume_detected(
+                                last_wall,
+                                now_wall,
+                                last_mono,
+                                now_mono,
+                                maka_app_client::SLEEP_WATCH_TICK,
+                            );
+                            last_wall = now_wall;
+                            last_mono = now_mono;
+                            if resumed {
+                                let Some(owner) = weak_owner.upgrade() else {
+                                    break;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    () = owner_stop.cancelled() => break,
+                                    () = fleet_stop.cancelled() => break,
+                                    () = async {
+                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
+                                        let _ = owner.fleet.notify_network_change().await;
+                                    } => {}
+                                }
+                                // Re-baseline clocks after I/O so slow HTTP/directory calls are never
+                                // misclassified as another sleep-resume cycle on the next tick.
+                                last_wall = std::time::SystemTime::now();
+                                last_mono = std::time::Instant::now();
+                                tick.reset();
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let owner = self.owner.clone();
         registry(move || {
             Instance::new(ApplicationHost {
@@ -609,6 +688,16 @@ impl ApplicationHost {
         execute(owner.clone(), async move {
             let _ = remote_access::sync_builtin_fleet(&owner).await;
             owner.fleet.refresh_directory().await
+        })
+        .await
+    }
+
+    pub async fn notify_network_change(this: Instance<Self>) -> Result<(), String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            let _ = remote_access::sync_builtin_fleet(&owner).await;
+            owner.fleet.notify_network_change().await
         })
         .await
     }
