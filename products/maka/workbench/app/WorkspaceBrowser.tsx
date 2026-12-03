@@ -1326,6 +1326,9 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           list = node;
         }}
         each={rowIds()}
+        // The scrollbar floats over the list's trailing edge; reach into the
+        // sidebar padding so it runs there, clear of the rows' times and buttons.
+        contentStyle={platform.idiom === 'terminal' ? undefined : { paddingRight: 12 }}
         estimatedItemSize={rowHeight()}
         empty={() => (
           <View
@@ -1379,7 +1382,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             </Button>
           </If>
         )}
-        style={{ flex: 1, minHeight: 32 }}
+        style={{ flex: 1, minHeight: 32, marginRight: platform.idiom === 'terminal' ? 0 : -12 }}
         accessibilityLabel={choosingWorkspace() ? tr('Workspace scopes') : tr('Conversations')}
       >
         {(id) => (
