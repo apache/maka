@@ -58,11 +58,8 @@ type Route =
   | { kind: 'storage' };
 
 const TOKEN_STORAGE_KEY = 'maka.web.token';
-const INSTANCE_STORAGE_KEY = 'maka.web.instanceId';
 const THEME_STORAGE_KEY = 'maka.web.theme';
 const DIRECTORY_POLL_MS = 15_000;
-
-const ALLOW_PERSISTENT_TOKEN = window.location.protocol === 'https:';
 
 function consumeHashInviteToken(): string {
   const hash = window.location.hash;
@@ -76,42 +73,23 @@ function consumeHashInviteToken(): string {
   }
 }
 
-function loadStoredSession(): { token: string; instanceId: string | null } | null {
-  // Never auto-replay persisted localStorage bearer tokens over plaintext HTTP origins,
-  // and require a bound server instanceId on HTTP so switching state_dir on the same port
-  // can never replay credentials to a different instance.
-  if (!ALLOW_PERSISTENT_TOKEN) {
-    localStorage.removeItem(TOKEN_STORAGE_KEY);
-    const tok = sessionStorage.getItem(TOKEN_STORAGE_KEY);
-    const inst = sessionStorage.getItem(INSTANCE_STORAGE_KEY);
-    if (!tok || !inst) {
-      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-      sessionStorage.removeItem(INSTANCE_STORAGE_KEY);
-      return null;
-    }
-    return { token: tok, instanceId: inst };
-  }
-  const tok = localStorage.getItem(TOKEN_STORAGE_KEY) || sessionStorage.getItem(TOKEN_STORAGE_KEY);
-  return tok ? { token: tok, instanceId: null } : null;
+function loadStoredToken(): string | null {
+  return localStorage.getItem(TOKEN_STORAGE_KEY) || sessionStorage.getItem(TOKEN_STORAGE_KEY);
 }
 
-function saveStoredSession(token: string, instanceId: string | null, persist: boolean) {
-  if (ALLOW_PERSISTENT_TOKEN && persist) {
+function saveStoredToken(token: string, persist: boolean) {
+  if (persist) {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
     sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-    sessionStorage.removeItem(INSTANCE_STORAGE_KEY);
   } else {
     sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
-    if (instanceId) sessionStorage.setItem(INSTANCE_STORAGE_KEY, instanceId);
-    else sessionStorage.removeItem(INSTANCE_STORAGE_KEY);
     localStorage.removeItem(TOKEN_STORAGE_KEY);
   }
 }
 
-function clearStoredSession() {
+function clearStoredToken() {
   localStorage.removeItem(TOKEN_STORAGE_KEY);
   sessionStorage.removeItem(TOKEN_STORAGE_KEY);
-  sessionStorage.removeItem(INSTANCE_STORAGE_KEY);
 }
 
 function loadTheme(): ThemePreference {
@@ -126,21 +104,12 @@ export function App() {
   if (initialInviteRef.current === null) {
     initialInviteRef.current = consumeHashInviteToken();
   }
-  const initialSessionRef = useRef<{ token: string; instanceId: string | null } | null | undefined>(
-    undefined,
-  );
-  if (initialSessionRef.current === undefined) {
-    initialSessionRef.current = loadStoredSession();
-  }
   const [locale, setLocale] = useState<Locale>(() => detectLocale());
   const [theme, setTheme] = useState<ThemePreference>(() => loadTheme());
-  const [token, setToken] = useState<string | null>(() => initialSessionRef.current?.token ?? null);
-  const [boundInstanceId, setBoundInstanceId] = useState<string | null>(
-    () => initialSessionRef.current?.instanceId ?? null,
-  );
+  const [token, setToken] = useState<string | null>(() => loadStoredToken());
   const [whoami, setWhoami] = useState<WhoAmI | null>(null);
   const [directory, setDirectory] = useState<DirectorySnapshot | null>(null);
-  const [booting, setBooting] = useState<boolean>(() => Boolean(initialSessionRef.current));
+  const [booting, setBooting] = useState<boolean>(() => Boolean(loadStoredToken()));
   const [bootError, setBootError] = useState('');
   const [bootNonce, setBootNonce] = useState(0);
   const knownHostNamesRef = useRef<Map<string, string>>(new Map());
@@ -185,26 +154,19 @@ export function App() {
     });
   }, []);
 
+  const api = useMemo(() => (token ? new MakaServerApi(token) : null), [token]);
+
   const signOut = useCallback(() => {
-    clearStoredSession();
+    clearStoredToken();
     setDrafts({});
     setSendStates({});
     setToken(null);
-    setBoundInstanceId(null);
     setWhoami(null);
     setDirectory(null);
     setOfflineRoots({});
     setBootError('');
     setBooting(false);
   }, []);
-
-  const api = useMemo(
-    () =>
-      token
-        ? new MakaServerApi(token, ALLOW_PERSISTENT_TOKEN ? null : boundInstanceId, signOut)
-        : null,
-    [token, boundInstanceId, signOut],
-  );
 
   const refreshDirectory = useCallback(async () => {
     if (!api) return;
@@ -354,9 +316,7 @@ export function App() {
         tr={tr}
         initialInviteToken={initialInviteRef.current ?? ''}
         onAuthenticated={(newToken, me, persist) => {
-          const nextInstanceId = me.instanceId ?? null;
-          saveStoredSession(newToken, nextInstanceId, persist);
-          setBoundInstanceId(nextInstanceId);
+          saveStoredToken(newToken, persist);
           setWhoami(me);
           setToken(newToken);
         }}

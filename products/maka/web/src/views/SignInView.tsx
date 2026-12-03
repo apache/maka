@@ -32,13 +32,12 @@ export function SignInView(props: {
   initialInviteToken?: string;
   onAuthenticated: (token: string, whoami: WhoAmI, persist: boolean) => void;
 }) {
-  const allowPersist = window.location.protocol === 'https:';
   const initialInvite = props.initialInviteToken?.trim() ?? '';
   const [tab, setTab] = useState<'token' | 'invite'>(() => (initialInvite ? 'invite' : 'token'));
   const [token, setToken] = useState('');
   const [inviteInput, setInviteInput] = useState(() => initialInvite);
   const [deviceName, setDeviceName] = useState(() => defaultDeviceName());
-  const [persist, setPersist] = useState(allowPersist);
+  const [persist, setPersist] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [mismatchOrigin, setMismatchOrigin] = useState<string | null>(null);
@@ -199,17 +198,15 @@ export function SignInView(props: {
                 />
               </label>
 
-              {allowPersist && (
-                <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
-                  <input
-                    type="checkbox"
-                    checked={persist}
-                    onChange={(e) => setPersist(e.target.checked)}
-                    className="h-4 w-4 rounded accent-accent"
-                  />
-                  <span>{props.tr('Stay signed in')}</span>
-                </label>
-              )}
+              <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
+                <input
+                  type="checkbox"
+                  checked={persist}
+                  onChange={(e) => setPersist(e.target.checked)}
+                  className="h-4 w-4 rounded accent-accent"
+                />
+                <span>{props.tr('Stay signed in')}</span>
+              </label>
 
               {error && (
                 <div
@@ -261,17 +258,15 @@ export function SignInView(props: {
                 />
               </label>
 
-              {allowPersist && (
-                <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
-                  <input
-                    type="checkbox"
-                    checked={persist}
-                    onChange={(e) => setPersist(e.target.checked)}
-                    className="h-4 w-4 rounded accent-accent"
-                  />
-                  <span>{props.tr('Stay signed in')}</span>
-                </label>
-              )}
+              <label className="flex cursor-pointer items-center gap-2 text-[13px] text-secondary">
+                <input
+                  type="checkbox"
+                  checked={persist}
+                  onChange={(e) => setPersist(e.target.checked)}
+                  className="h-4 w-4 rounded accent-accent"
+                />
+                <span>{props.tr('Stay signed in')}</span>
+              </label>
 
               {error && (
                 <div

@@ -121,8 +121,6 @@ pub struct WhoAmI {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cert_sha256: Option<String>,
     pub web_gateway: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub instance_id: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug)]

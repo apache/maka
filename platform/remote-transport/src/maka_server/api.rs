@@ -52,7 +52,6 @@ pub(super) struct Api {
 }
 
 pub(super) struct Public {
-    pub(super) instance_id: String,
     pub(super) server_url: String,
     pub(super) cert_sha256: Option<String>,
     pub(super) relay_urls: Vec<RelayEndpoint>,
@@ -161,7 +160,6 @@ async fn whoami(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json<Wh
         server_url: api.public.server_url.clone(),
         cert_sha256: api.public.cert_sha256.clone(),
         web_gateway: api.web.is_some(),
-        instance_id: Some(api.public.instance_id.clone()),
     }))
 }
 
@@ -182,7 +180,6 @@ async fn health(State(api): State<Api>) -> ApiResult<Json<Health>> {
         ok: true,
         directory_revision,
         relay_urls: api.public.relay_urls.clone(),
-        instance_id: Some(api.public.instance_id.clone()),
     }))
 }
 

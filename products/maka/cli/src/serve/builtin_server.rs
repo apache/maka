@@ -687,7 +687,7 @@ pub(super) async fn start(
         .then(|| local_loopback_api_url.clone())
         .flatten();
     let has_relay_auth_token = config.relay_auth_token.is_some();
-    let instance_id = ready.instance_id.clone();
+    let instance_id = uuid::Uuid::new_v4().to_string();
     let status = BuiltinServerStatus {
         config,
         has_relay_auth_token,

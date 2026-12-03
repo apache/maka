@@ -27,7 +27,6 @@ export interface WhoAmI {
   serverUrl: string;
   certSha256?: string;
   webGateway: boolean;
-  instanceId?: string;
 }
 
 export interface ServerHostEntry {
@@ -180,37 +179,12 @@ export class ApiError extends Error {
 
 export class MakaServerApi {
   readonly token: string;
-  private readonly expectedInstanceId: string | null;
-  private readonly onInstanceMismatch?: () => void;
 
-  constructor(
-    token: string,
-    expectedInstanceId?: string | null,
-    onInstanceMismatch?: () => void,
-  ) {
+  constructor(token: string) {
     this.token = token;
-    this.expectedInstanceId = expectedInstanceId ?? null;
-    this.onInstanceMismatch = onInstanceMismatch;
-  }
-
-  private async verifyInstanceBeforeAuth(): Promise<void> {
-    if (!this.expectedInstanceId) return;
-    const healthRes = await fetch('/api/v1/health', { cache: 'no-store' });
-    if (!healthRes.ok) {
-      throw new Error(`HTTP ${healthRes.status}`);
-    }
-    const health = (await healthRes.json()) as { instanceId?: string };
-    if (health.instanceId !== this.expectedInstanceId) {
-      this.onInstanceMismatch?.();
-      throw new ApiError(401, 'Server instance changed; signed out to protect credentials.');
-    }
   }
 
   private async request<T>(path: string, init: RequestInit = {}): Promise<T> {
-    // Over plaintext HTTP origins (e.g. LocalOnly built-in server), verify the listener is
-    // still the exact same server instance via unauthenticated /api/v1/health before sending
-    // any Authorization header so switching state_dir on the same port never leaks bearers.
-    await this.verifyInstanceBeforeAuth();
     const headers = new Headers(init.headers);
     headers.set('authorization', `Bearer ${this.token}`);
     if (init.body && !headers.has('content-type')) {
@@ -392,7 +366,6 @@ export class MakaServerApi {
           path = `/api/v1/mirror/sessions/${encodeURIComponent(req.rootId)}/${encodeURIComponent(req.sessionId)}${params.size ? `?${params.toString()}` : ''}`;
           break;
       }
-      await this.verifyInstanceBeforeAuth();
       const res = await fetch(path, {
         headers: { authorization: `Bearer ${this.token}` },
       });
