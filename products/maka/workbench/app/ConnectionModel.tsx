@@ -44,7 +44,14 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import { C, captionTextStyle, controlDisabledStyle, quietFocusStyle, radius } from './ui';
+import {
+  C,
+  captionTextStyle,
+  controlDisabledStyle,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+} from './ui';
 
 const tools = [
   { key: 'codeMode', label: 'Code Mode' },
@@ -253,9 +260,9 @@ export function ConnectionModel(props: { settings: ModelSettingsOwner }) {
                     paddingHorizontal: platform.idiom === 'terminal' ? 0 : 8,
                     borderRadius: radius(8),
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   focusStyle={quietFocusStyle()}
-                  activeStyle={{ backgroundColor: C.pressed }}
+                  activeStyle={{ backgroundColor: stateLayer('press') }}
                   disabledStyle={controlDisabledStyle}
                 >
                   <ChoiceIndicator

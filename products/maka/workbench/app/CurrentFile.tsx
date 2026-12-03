@@ -89,12 +89,14 @@ import {
   controlHoverStyle,
   controlStyle,
   floatingStyle,
+  layered,
   menuRowHoverStyle,
   menuRowStyle,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
   fontSizes,
 } from './ui';
@@ -1039,7 +1041,7 @@ function SourceEditorView(props: {
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
-              backgroundColor: caseSensitive() ? C.cardRaised : 'transparent',
+              backgroundColor: caseSensitive() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
@@ -1057,7 +1059,7 @@ function SourceEditorView(props: {
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
-              backgroundColor: wholeWord() ? C.cardRaised : 'transparent',
+              backgroundColor: wholeWord() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
@@ -1374,7 +1376,7 @@ function SourceEditorView(props: {
                 alignItems: 'center',
                 gap: 6,
                 borderTopWidth: 1,
-                borderTopColor: C.line,
+                borderTopColor: C.lineSoft,
                 paddingTop: 6,
               }}
             >
@@ -1394,8 +1396,11 @@ function SourceEditorView(props: {
                   paddingHorizontal: 8,
                   backgroundColor: C.cardRaised,
                 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                focusStyle={{
+                  backgroundColor: layered(C.cardRaised, 'hover'),
+                  borderColor: C.accent,
+                }}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Definition')}</Text>
               </Button>
@@ -1412,8 +1417,11 @@ function SourceEditorView(props: {
                   paddingHorizontal: 8,
                   backgroundColor: C.cardRaised,
                 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                focusStyle={{
+                  backgroundColor: layered(C.cardRaised, 'hover'),
+                  borderColor: C.accent,
+                }}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('References')}</Text>
               </Button>
@@ -1438,7 +1446,7 @@ function RetryCurrentFile(props: { model: CurrentFileModel }) {
         gap: 8,
         backgroundColor: C.card,
       }}
-      hoverStyle={{ backgroundColor: C.cardRaised }}
+      hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
       focusStyle={cardFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >

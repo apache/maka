@@ -35,9 +35,9 @@ import { Button } from 'nsh/base';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
   C,
-  controlFocusStyle,
   controlHoverStyle,
   floatingShadow,
+  quietFocusStyle,
   radius,
   fontSizes,
 } from '../../../../products/maka/workbench/app/ui';
@@ -296,7 +296,7 @@ export function ComputerStage(props: {
                           transitionTimingFunction: 'ease-out',
                         }}
                         hoverStyle={{ opacity: 0.95 }}
-                        focusStyle={controlFocusStyle()}
+                        focusStyle={quietFocusStyle()}
                       >
                         <View
                           style={{
@@ -372,7 +372,7 @@ export function ComputerStage(props: {
                 onPress={stage.retry}
                 style={iconButton()}
                 hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="refresh" size={14} color={C.secondary} />
               </Button>
@@ -397,7 +397,7 @@ export function ComputerStage(props: {
                 onPress={inputAction(stage.togglePin, null)}
                 style={iconButton()}
                 hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="pin" size={14} color={stage.pinned() ? C.accentText : C.secondary} />
               </Button>
@@ -407,7 +407,7 @@ export function ComputerStage(props: {
                   onPress={inputAction(stage.follow, null)}
                   style={iconButton()}
                   hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  focusStyle={quietFocusStyle()}
                 >
                   <Icon name="play" size={14} color={C.secondary} />
                 </Button>
@@ -420,7 +420,7 @@ export function ComputerStage(props: {
               onPress={inputAction(() => stage.hidden.set(!stage.hidden()), null)}
               style={iconButton()}
               hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name={stage.hidden() ? 'expand' : 'close'} size={14} color={C.secondary} />
             </Button>

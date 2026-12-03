@@ -41,7 +41,7 @@ import { createGoalContent, goalStatusLabel } from './GoalDialog';
 import { LoadingIndicator } from './Loading';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { C, captionTextStyle, controlStyle, textTooltip } from './ui';
+import { C, captionTextStyle, controlStyle, quietFocusStyle, stateLayer, textTooltip } from './ui';
 
 // The composer card's corner radius on the desktop. The strip sits on the
 // card's straight top edge, inside its rounded corners.
@@ -230,8 +230,8 @@ export function ComposerDetails(props: {
         flexShrink: 0,
         backgroundColor: 'transparent',
       }}
-      hoverStyle={{ backgroundColor: C.cardRaised }}
-      focusStyle={{ backgroundColor: C.pressed }}
+      hoverStyle={{ backgroundColor: stateLayer('hover') }}
+      focusStyle={quietFocusStyle()}
     >
       <Icon name="close" color={C.muted} />
     </Button>
@@ -296,7 +296,7 @@ export function ComposerDetails(props: {
           alignItems: 'center',
           gap: single() && hasDismiss() ? 4 : 0,
           borderRadius: controlStyle().borderRadius,
-          backgroundColor: !single() && selected() === key ? C.cardRaised : 'transparent',
+          backgroundColor: !single() && selected() === key ? stateLayer('selected') : 'transparent',
         }}
       >
         <Button
@@ -312,8 +312,8 @@ export function ComposerDetails(props: {
             alignItems: 'center',
             backgroundColor: 'transparent',
           }}
-          hoverStyle={{ backgroundColor: C.cardRaised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
         >
           {panels[key].mark()}
           {key === 'todo' ? (

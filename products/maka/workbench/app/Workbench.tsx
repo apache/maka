@@ -265,10 +265,10 @@ export function Workbench(props: {
                 borderRadius: radius(12),
                 overflow: 'hidden',
                 backgroundColor: C.panel,
-                // The panel is framed by a line as well as set apart by fill: the sidebar and
-                // the panel are close in light, and the line keeps the panel's edge crisp.
+                // A hairline of ink keeps the panel's edge crisp where its fill is close to the
+                // sidebar's.
                 borderWidth: lineWidth(),
-                borderColor: C.line,
+                borderColor: C.lineSoft,
               }}
             >
               <ResizablePanelGroup

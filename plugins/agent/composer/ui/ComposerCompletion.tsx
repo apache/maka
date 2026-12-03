@@ -52,6 +52,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
@@ -1133,7 +1134,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   style={{
                     ...menuRowStyle(),
                     height: ROW,
-                    backgroundColor: state.index() === index() ? C.floatingRaised : undefined,
+                    backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
                   }}
                   hoverStyle={menuRowHoverStyle()}
                   focusStyle={menuRowHoverStyle()}

@@ -28,6 +28,7 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
   lineWidth,
   sheetStyle,
   fontWeights,
@@ -120,8 +121,8 @@ export function ProjectMcp(props: { owner: Owner }) {
                 borderColor: C.line,
                 backgroundColor: C.raised,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+              focusStyle={{ backgroundColor: layered(C.raised, 'hover'), borderColor: C.accent }}
               disabledStyle={controlDisabledStyle}
             >
               <Text

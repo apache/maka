@@ -24,10 +24,11 @@ import { Icon } from './Icon';
 import {
   bodyTextStyle,
   C,
-  controlFocusStyle,
   controlHoverStyle,
   lineWidth,
+  quietFocusStyle,
   radius,
+  stateLayer,
   fontSizes,
   fontWeights,
 } from './ui';
@@ -93,9 +94,9 @@ export function QuickRow(props: {
       selected={props.selected}
       onPress={props.onPress}
       style={[quickRowStyle, { height: QUICK_ROW_HEIGHT, paddingVertical: 0 }]}
-      selectedStyle={{ backgroundColor: C.raised }}
+      selectedStyle={{ backgroundColor: stateLayer('selected') }}
       hoverStyle={controlHoverStyle()}
-      focusStyle={controlFocusStyle()}
+      focusStyle={quietFocusStyle()}
     >
       <If
         when={props.image !== undefined}
@@ -214,7 +215,7 @@ export function QuickFooter(props: {
         paddingLeft: 16,
         paddingRight: props.menuOpen ? 0 : 16,
         borderTopWidth: 1,
-        borderTopColor: C.line,
+        borderTopColor: C.lineSoft,
       }}
     >
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>

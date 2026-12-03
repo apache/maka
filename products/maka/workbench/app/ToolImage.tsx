@@ -28,7 +28,7 @@ import type { HistoryTool, HistoryOrder } from '../../../../packages/plugin-sdk/
 import { ImageThumbnail } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
 import { tr } from './locale';
-import { C, captionTextStyle, textTooltip } from './ui';
+import { C, captionTextStyle, PILL, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
 import { activityTitle } from './toolActivityPresentation';
 import type { ImagePreview } from './ImageThumbnail';
 export type { ImagePreview } from './ImageThumbnail';
@@ -234,9 +234,14 @@ export function ToolImageStrip(props: {
           accessibilityLabel={tr('Show all {count} images', { count: String(count()) })}
           tooltip={textTooltip(() => tr('Show all {count} images', { count: String(count()) }))}
           onPress={() => void open()}
-          style={{ height: 24, paddingHorizontal: 4, justifyContent: 'center', borderRadius: 4 }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          style={{
+            height: 24,
+            paddingHorizontal: 4,
+            justifyContent: 'center',
+            borderRadius: radius(PILL),
+          }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.muted }}>{`+${hidden()}`}</Text>
         </Button>

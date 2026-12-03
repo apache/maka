@@ -239,7 +239,8 @@ test('changed main colors derive optional colors for that appearance only', () =
   assert.equal(look.hardToRead(pale), false);
   assert.ok(look.contrast(light.muted, '#d8e6f3') >= 4.5);
   assert.equal(light.sidebar, light.surface);
-  assert.equal(light.line, light.pressed);
+  assert.equal(light.line, `${light.text}17`);
+  assert.equal(light.lineSoft, `${light.text}0f`);
   assert.equal(dark.muted, '#8e97a2');
 
   const terminal = look.readThemeBlock({
@@ -258,24 +259,15 @@ test('changed main colors derive optional colors for that appearance only', () =
   assert.equal(look.lookShadow(terminal, true), '0px 0px 8px 0px #7ce38b40');
 });
 
-test("a soft line sits between a look's content and its line", () => {
-  const pale = look.readThemeBlock({
+test('a picked border keeps a solid soft line between the content and the border', () => {
+  const lined = look.readThemeBlock({
     base: 'default',
-    cssVars: {
-      light: { background: '#ffffff', border: '#c0c0c0' },
-      dark: { background: '#101010' },
-    },
+    cssVars: { light: { background: '#ffffff', border: '#c0c0c0' } },
   }).look;
-  for (const colors of [pale.cssVars.light, pale.cssVars.dark]) {
-    const tokens = look.lookTokens(colors);
-    const content = colors.background ?? tokens.background;
-    const soft = look.contrast(tokens.lineSoft, content);
-    assert.ok(soft > 1, `${tokens.lineSoft} shows on ${content}`);
-    assert.ok(
-      soft < look.contrast(tokens.line, content),
-      `${tokens.lineSoft} is quieter than ${tokens.line}`,
-    );
-  }
+  const tokens = look.lookTokens(lined.cssVars.light);
+  assert.equal(tokens.line, '#c0c0c0');
+  const soft = look.contrast(tokens.lineSoft, '#ffffff');
+  assert.ok(soft > 1 && soft < look.contrast('#c0c0c0', '#ffffff'));
 });
 
 test('theme blocks reject missing or malformed cssVars and malformed appearance sections', () => {

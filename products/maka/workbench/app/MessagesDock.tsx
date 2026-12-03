@@ -35,7 +35,14 @@ import type {
   ComposerSession,
 } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { PendingMessage } from './PendingMessage';
-import { C, bodyTextStyle, captionTextStyle, controlStyle } from './ui';
+import {
+  C,
+  bodyTextStyle,
+  captionTextStyle,
+  controlStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+} from './ui';
 import { Icon } from './Icon';
 
 type RowAction = {
@@ -326,8 +333,8 @@ export function createMessagesDock(
               tooltip={textTooltip(() => tr('Dismiss error'))}
               onPress={inputAction(clearError, null)}
               style={actionStyle()}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
-              focusStyle={{ backgroundColor: C.pressed }}
+              hoverStyle={quietHoverStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name="close" color={C.muted} />
             </Button>
@@ -405,8 +412,8 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('edit'))}
                         style={actionStyle()}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.pressed }}
+                        hoverStyle={quietHoverStyle()}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="edit" color={C.muted} />
                       </Button>
@@ -418,8 +425,8 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('retract'))}
                         style={actionStyle()}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.pressed }}
+                        hoverStyle={quietHoverStyle()}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="close" color={C.muted} />
                       </Button>
@@ -431,8 +438,8 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('promote'))}
                         style={actionStyle()}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        focusStyle={{ backgroundColor: C.pressed }}
+                        hoverStyle={quietHoverStyle()}
+                        focusStyle={quietFocusStyle()}
                       >
                         <Icon name="send" color={C.muted} />
                       </Button>
@@ -539,8 +546,8 @@ export function createMessagesDock(
                       }
                       onPress={inputAction(save, null)}
                       style={controlStyle()}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      focusStyle={{ backgroundColor: C.pressed }}
+                      hoverStyle={quietHoverStyle()}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
                     </Button>

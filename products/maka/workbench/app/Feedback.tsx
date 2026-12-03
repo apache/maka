@@ -47,15 +47,16 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
   controlStyle,
   floatingStyle,
+  layered,
   lineWidth,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -113,7 +114,7 @@ function CompactFeedbackButton(props: {
       style={{
         height: 24,
         paddingHorizontal: 8,
-        borderRadius: radius(6),
+        borderRadius: radius(PILL),
         justifyContent: 'center',
         alignItems: 'center',
         flexShrink: 0,
@@ -373,11 +374,11 @@ export function Toaster(props: {
                 style={{
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  borderRadius: radius(PILL),
                   justifyContent: 'center',
                   alignItems: 'center',
                 }}
-                selectedStyle={{ backgroundColor: C.floatingRaised }}
+                selectedStyle={{ backgroundColor: stateLayer('selected') }}
                 hoverStyle={quietHoverStyle()}
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
@@ -405,7 +406,7 @@ export function Toaster(props: {
                 style={{
                   height: 24,
                   paddingHorizontal: 8,
-                  borderRadius: radius(6),
+                  borderRadius: radius(PILL),
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
@@ -699,7 +700,7 @@ export function RegionEmptyError(props: {
             borderRadius: compact() ? radius(10) : radius(12),
             backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
             borderWidth: lineWidth(),
-            borderColor: C.line,
+            borderColor: C.lineSoft,
             alignItems: 'center',
             justifyContent: 'center',
           }}
@@ -747,15 +748,17 @@ export function RegionEmptyError(props: {
                 ...controlStyle(),
                 height: compact() ? 28 : 32,
                 paddingHorizontal: 12,
-                borderRadius: radius(8),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
                 alignItems: 'center',
                 borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                 borderColor: C.line,
                 backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{
+                backgroundColor: layered(props.surface === 'chrome' ? C.raised : C.card, 'hover'),
+              }}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.secondary }}>
@@ -772,15 +775,17 @@ export function RegionEmptyError(props: {
                 ...controlStyle(),
                 height: compact() ? 28 : 32,
                 paddingHorizontal: 12,
-                borderRadius: radius(8),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
                 alignItems: 'center',
                 borderWidth: platform.idiom === 'terminal' ? 0 : lineWidth(),
                 borderColor: C.line,
                 backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{
+                backgroundColor: layered(props.surface === 'chrome' ? C.raised : C.card, 'hover'),
+              }}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text
@@ -841,7 +846,7 @@ export function InlineCallout(props: {
           : {
               backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               borderWidth: lineWidth(),
-              borderColor: C.line,
+              borderColor: C.lineSoft,
             }),
         ...props.style,
       }}

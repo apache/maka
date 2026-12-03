@@ -42,18 +42,24 @@ import {
   controlDisabledStyle,
   controlStyle,
   floatingStyle,
+  focusRingColor,
   inputBorderRadius,
   inputTextStyle,
+  ink,
   isDark,
+  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  raisedControlStyle,
   raisedShadow,
   sheetStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -113,9 +119,8 @@ const belowRowStyle = {
 const labelStyle = { fontSize: fontSizes.body, lineHeight: terminal ? 16 : 20 };
 const textGap = terminal ? 0 : 2;
 export const cardRaisedHoverStyle = () =>
-  !terminal && isDark() ? { opacity: 0.82 } : { backgroundColor: C.pressed };
-export const cardRaisedActiveStyle = () =>
-  !terminal && isDark() ? { opacity: 0.72 } : { backgroundColor: C.pressed };
+  terminal ? { backgroundColor: C.pressed } : { backgroundColor: layered(C.cardRaised, 'hover') };
+export const cardRaisedActiveStyle = () => ({ backgroundColor: layered(C.cardRaised, 'press') });
 
 function SettingsFooter(props: { render: () => JSX.Element | undefined; constrained?: boolean }) {
   const content = props.render();
@@ -123,7 +128,7 @@ function SettingsFooter(props: { render: () => JSX.Element | undefined; constrai
     <View
       style={{
         borderTopWidth: 1,
-        borderTopColor: C.line,
+        borderTopColor: C.lineSoft,
       }}
     >
       <View
@@ -319,7 +324,7 @@ export function RowLine() {
             left: inset,
             right: 0,
             height: 1,
-            backgroundColor: C.line,
+            backgroundColor: C.lineSoft,
           },
           { pointerEvents: 'none' },
         ]}
@@ -447,8 +452,8 @@ function renderSettingsRow(
           : onPress?.()
       }
       style={hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }}
-      hoverStyle={{ backgroundColor: C.cardRaised }}
-      activeStyle={{ backgroundColor: C.pressed }}
+      hoverStyle={{ backgroundColor: stateLayer('hover') }}
+      activeStyle={{ backgroundColor: stateLayer('press') }}
       focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
@@ -520,7 +525,7 @@ export function SettingsSwitchControl(props: {
           : {
               outlineStyle: 'solid' as const,
               outlineWidth: 2,
-              outlineColor: C.accent,
+              outlineColor: focusRingColor(),
               outlineOffset: 2,
             }
       }
@@ -632,7 +637,7 @@ export function SettingsSelect(props: {
               minHeight: terminal ? 16 : 28,
               paddingLeft: terminal ? 0 : 10,
               paddingRight: terminal ? 0 : 6,
-              borderRadius: radius(8),
+              borderRadius: terminal ? radius(8) : radius(PILL),
               backgroundColor: terminal ? undefined : C.cardRaised,
               flexDirection: 'row',
               alignItems: 'center',
@@ -672,7 +677,7 @@ export function SettingsSelect(props: {
             <Icon name="down" color={C.muted} size={14} />
           </View>
         }
-        itemClass={`rounded-lg focus:bg-[${C.floatingRaised}]`}
+        itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
         renderItem={(item) => (
           <View style={menuRowStyle()}>
             {props.choicePreview?.(item.value)}
@@ -726,7 +731,17 @@ export function SettingsSegmented(props: {
       label={props.label}
       description={props.description}
       trailing={
-        <View style={{ flexDirection: 'row', gap: 4, flexShrink: 1 }}>
+        <View
+          style={{
+            flexDirection: 'row',
+            gap: terminal ? 4 : 2,
+            flexShrink: 1,
+            // A well the selected choice sits in, a white key lifted from it.
+            ...(terminal
+              ? {}
+              : { padding: 2, borderRadius: radius(PILL), backgroundColor: ink(0.055) }),
+          }}
+        >
           <Each of={props.choices} key={(choice) => choice.value}>
             {(choice) => (
               <SettingsButton
@@ -1060,8 +1075,8 @@ export function SettingsInput(props: {
                       flexShrink: 0,
                     }
               }
-              hoverStyle={terminal ? { backgroundColor: C.raised } : quietHoverStyle()}
-              activeStyle={terminal ? { backgroundColor: C.pressed } : quietActiveStyle()}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -1217,6 +1232,7 @@ export function SettingsButton(props: {
   const primaryFill = () => primary() && !(terminal && props.disabled);
   const terminalDisabled = () => terminal && Boolean(props.disabled);
   const quiet = () => props.tone === 'quiet';
+  const segment = () => !terminal && Boolean(props.selected) && !primary() && !quiet();
   return (
     <Button
       ref={(node) => {
@@ -1240,20 +1256,26 @@ export function SettingsButton(props: {
         flexShrink: 0,
         backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
         ...(primaryFill() ? raisedShadow() : {}),
+        // A segment's selected choice: the white key of a segmented control.
+        ...(segment() ? raisedControlStyle() : {}),
       }}
       hoverStyle={
         primary()
           ? { backgroundColor: C.actionHover }
-          : quiet()
-            ? { backgroundColor: C.cardRaised }
-            : cardRaisedHoverStyle()
+          : segment()
+            ? undefined
+            : quiet()
+              ? { backgroundColor: stateLayer('hover') }
+              : cardRaisedHoverStyle()
       }
       activeStyle={
         primary()
           ? { backgroundColor: C.actionHover }
-          : quiet()
-            ? { backgroundColor: C.pressed }
-            : cardRaisedActiveStyle()
+          : segment()
+            ? undefined
+            : quiet()
+              ? { backgroundColor: stateLayer('press') }
+              : cardRaisedActiveStyle()
       }
       focusStyle={
         primary()

@@ -34,6 +34,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   menuRowHoverStyle,
+  PILL,
   quietFocusStyle,
   radius,
 } from './ui';
@@ -78,7 +79,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                 minHeight: platform.idiom === 'terminal' ? 16 : 28,
                 paddingLeft: platform.idiom === 'terminal' ? 0 : 10,
                 paddingRight: platform.idiom === 'terminal' ? 0 : 6,
-                borderRadius: radius(8),
+                borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
                 backgroundColor: platform.idiom === 'terminal' ? undefined : C.cardRaised,
                 flexDirection: 'row',
                 gap: 6,

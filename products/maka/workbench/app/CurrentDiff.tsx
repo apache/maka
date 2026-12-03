@@ -71,13 +71,16 @@ import {
   captionTextStyle,
   codeTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
   controlStyle,
+  ink,
+  layered,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  raisedControlStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -631,14 +634,14 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               minHeight: 26,
               height: 26,
               paddingHorizontal: 8,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
               backgroundColor: isViewed() ? C.added : C.card,
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: layered(isViewed() ? C.added : C.card, 'hover') }}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="check" size={12} color={isViewed() ? C.success : C.muted} />
             <Text
@@ -667,9 +670,9 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
             role="tablist"
             style={{
               flexDirection: 'row',
-              backgroundColor: C.card,
+              backgroundColor: ink(0.055),
               padding: 2,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               gap: 2,
             }}
           >
@@ -680,9 +683,10 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               style={{
                 height: 24,
                 paddingHorizontal: 8,
-                borderRadius: radius(4),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
-                backgroundColor: layout() === 'split' ? C.cardRaised : 'transparent',
+                backgroundColor: 'transparent',
+                ...(layout() === 'split' ? raisedControlStyle() : {}),
               }}
               hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
@@ -703,9 +707,10 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               style={{
                 height: 24,
                 paddingHorizontal: 8,
-                borderRadius: radius(4),
+                borderRadius: radius(PILL),
                 justifyContent: 'center',
-                backgroundColor: layout() === 'unified' ? C.cardRaised : 'transparent',
+                backgroundColor: 'transparent',
+                ...(layout() === 'unified' ? raisedControlStyle() : {}),
               }}
               hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
@@ -774,7 +779,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 minHeight: 28,
                 paddingHorizontal: 6,
                 alignItems: 'center',
-                backgroundColor: expandedAll() ? C.cardRaised : 'transparent',
+                backgroundColor: expandedAll() ? stateLayer('selected') : 'transparent',
               }}
               hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
@@ -794,7 +799,7 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               minHeight: 28,
               paddingHorizontal: 6,
               alignItems: 'center',
-              backgroundColor: softWrap() ? C.cardRaised : 'transparent',
+              backgroundColor: softWrap() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}

@@ -33,7 +33,11 @@ import { Icon } from '../../../products/maka/workbench/app/Icon';
 import {
   actionFocusStyle,
   C,
+  layered,
+  PILL,
   quietFocusStyle,
+  radius,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -110,7 +114,7 @@ const plate = () =>
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: C.line,
+    borderColor: C.lineSoft,
     backgroundColor: C.floating,
   }) as const;
 const hint = () => ({ fontSize: fontSizes.small, lineHeight: 18, color: C.muted });
@@ -123,10 +127,12 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
       style={{
         paddingVertical: 5,
         paddingHorizontal: 12,
-        borderRadius: 6,
+        borderRadius: radius(PILL),
         backgroundColor: props.primary ? C.action : C.floatingRaised,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.line }}
+      hoverStyle={{
+        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'hover'),
+      }}
       focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
       <Text
@@ -162,9 +168,9 @@ function ToolButton(props: {
         borderRadius: 6,
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: props.selected ? C.floatingRaised : 'transparent',
+        backgroundColor: props.selected ? stateLayer('selected') : 'transparent',
       }}
-      hoverStyle={{ backgroundColor: C.floatingRaised }}
+      hoverStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <Icon
         name={props.icon}
@@ -182,7 +188,7 @@ function Divider() {
         width: 1,
         height: 18,
         marginHorizontal: 3,
-        backgroundColor: C.line,
+        backgroundColor: C.lineSoft,
       }}
     />
   );
@@ -279,7 +285,7 @@ function Toolbar(props: {
                     borderRadius: 4,
                     alignItems: 'center',
                     justifyContent: 'center',
-                    backgroundColor: size() === name ? C.floatingRaised : 'transparent',
+                    backgroundColor: size() === name ? stateLayer('selected') : 'transparent',
                   }}
                 >
                   <View
@@ -527,7 +533,7 @@ function Overlay(props: {
               paddingHorizontal: 18,
               borderRadius: 10,
               borderWidth: 1,
-              borderColor: C.line,
+              borderColor: C.lineSoft,
               backgroundColor: C.floating,
             }}
           >

@@ -88,8 +88,10 @@ import {
   defaultColors,
   floatingStyle,
   lineWidth,
+  PILL,
   radius,
   secondaryTextStyle,
+  stateLayer,
 } from './ui';
 
 export const lookLabel = (id: LookId) =>
@@ -254,7 +256,7 @@ export function ThemeEditor() {
             paddingTop: 12,
             paddingBottom: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
           }}
         >
           <View style={settingsColumnStyle()}>
@@ -578,11 +580,11 @@ function ColorWell(props: {
               gap: 8,
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
           >
             <Text style={{ ...captionTextStyle, ...codeTextStyle, color: C.secondary }}>
               {props.value}

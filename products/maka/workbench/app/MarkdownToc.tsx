@@ -39,7 +39,9 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
+  quietFocusStyle,
   radius,
+  stateLayer,
   tooltipStyle,
   tooltipTextStyle,
   fontWeights,
@@ -226,10 +228,8 @@ function TurnHeadingList(props: TurnHeadingListProps) {
                 gap: 6,
                 justifyContent: 'flex-start',
               }}
-              hoverStyle={{ backgroundColor: props.floating ? C.floatingRaised : C.card }}
-              focusVisibleStyle={{
-                backgroundColor: props.floating ? C.floatingRaised : C.cardRaised,
-              }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
+              focusVisibleStyle={quietFocusStyle()}
             >
               <If when={platform.idiom !== 'terminal'}>
                 <View
@@ -421,8 +421,8 @@ function CompactTocRail(props: {
               justifyContent: 'center',
               gap: 6,
             }}
-            hoverStyle={{ backgroundColor: C.card }}
-            focusVisibleStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
+            focusVisibleStyle={quietFocusStyle()}
           >
             <Each of={visibleMarks()} key={(item) => item.id}>
               {(item) => {

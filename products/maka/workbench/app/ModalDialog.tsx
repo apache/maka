@@ -124,11 +124,15 @@ export function ModalDialog(props: {
 
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
 export const dialogCardStyle = () => ({
-  backgroundColor: C.surface,
+  ...(platform.idiom === 'terminal'
+    ? { backgroundColor: C.surface, borderColor: C.line, borderRadius: radius(12) }
+    : {
+        backgroundColor: C.floating,
+        borderColor: C.lineSoft,
+        borderRadius: radius(24),
+        boxShadow: dialogElevation(),
+      }),
   borderWidth: lineWidth(),
-  borderColor: C.line,
-  borderRadius: radius(12),
-  ...(platform.idiom === 'terminal' ? {} : { boxShadow: dialogElevation() }),
 });
 
 /** The decision and its object as the title; `detail` adds only what changes it. */

@@ -30,8 +30,9 @@ import { tr } from './locale';
 import {
   C,
   captionTextStyle,
-  controlFocusStyle,
   controlStyle,
+  quietFocusStyle,
+  quietHoverStyle,
   readingTextStyle,
   textTooltip,
 } from './ui';
@@ -99,8 +100,8 @@ export function PendingMessage(props: {
             accessibilityLabel={tr('Edit message in composer')}
             onPress={inputAction(session.editSend, props.message.id)}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={quietHoverStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit in composer')}</Text>
           </Button>
@@ -111,8 +112,8 @@ export function PendingMessage(props: {
             onPress={inputAction(session.retrySend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={quietHoverStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
           </Button>
@@ -123,8 +124,8 @@ export function PendingMessage(props: {
             onPress={inputAction(session.checkSend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={quietHoverStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Check status')}</Text>
           </Button>
@@ -141,8 +142,8 @@ export function PendingMessage(props: {
               justifyContent: 'center',
               borderRadius: 16,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={quietHoverStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.muted} />
           </Button>

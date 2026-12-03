@@ -80,6 +80,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   quietFocusStyle,
+  stateLayer,
 } from './ui';
 
 const avatarChoices = [
@@ -461,7 +462,7 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
                   accessibilityLabel={tr('Change avatar')}
                   disabled={owner.disabled()}
                   style={{ padding: 4, borderRadius: 24 }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   focusStyle={quietFocusStyle()}
                 >
                   <ProfileAvatar name={name()} avatar={avatar()} size={40} />

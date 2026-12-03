@@ -25,7 +25,7 @@ import { useHost, type Host } from './host';
 import { ImageViewer } from './ImageViewer';
 import { createText, errorText, UiError } from './text';
 import { tr } from './locale';
-import { C, captionTextStyle, controlFocusStyle } from './ui';
+import { C, captionTextStyle, quietFocusStyle } from './ui';
 
 type Reading = { stream: Awaited<ReturnType<Host['readFile']>> | null };
 const close = async (reading: Reading | null) => {
@@ -178,7 +178,7 @@ export function MarkdownImageView(props: {
           disabled={!error() && !dimensions()}
           onPress={inputAction(activate, { sessionId, target })}
           style={{ padding: 0, alignItems: 'flex-start', backgroundColor: 'transparent' }}
-          focusStyle={controlFocusStyle()}
+          focusStyle={quietFocusStyle()}
         >
           {content()}
         </Button>

@@ -31,7 +31,9 @@ import {
   codeTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
+  quietFocusStyle,
+  radius,
+  selectedRowStyle,
   textTooltip,
 } from './ui';
 
@@ -74,9 +76,9 @@ export function PersonalTerminals(props: {
                       gap: 6,
                       alignItems: 'center',
                     }}
-                    selectedStyle={{ backgroundColor: C.cardRaised }}
+                    selectedStyle={selectedRowStyle()}
                     hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
+                    focusStyle={quietFocusStyle()}
                   >
                     <Icon name="terminal" size={14} color={C.muted} />
                     <Text style={{ ...captionTextStyle, color: C.text }}>
@@ -188,7 +190,7 @@ export function AgentTerminals(props: {
                         gap: 6,
                       }}
                       hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.muted} />
                       <Text style={{ ...captionTextStyle, color: C.text }}>
@@ -224,13 +226,14 @@ function AgentTerminalRow(props: { entry: ResourceUpdate; open(entry: ResourceUp
       tooltip={textTooltip(title)}
       style={{
         ...controlStyle(),
+        borderRadius: radius(8),
         minHeight: 48,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
       }}
       hoverStyle={controlHoverStyle()}
-      focusStyle={controlFocusStyle()}
+      focusStyle={quietFocusStyle()}
     >
       <Icon name="terminal" size={16} color={C.muted} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>

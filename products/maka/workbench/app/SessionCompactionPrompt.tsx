@@ -34,8 +34,9 @@ import {
   captionTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
+  quietFocusStyle,
   controlDisabledStyle,
+  stateLayer,
 } from './ui';
 
 type PromptChoice = { kind: 'inherited' } | { kind: 'custom'; text: string };
@@ -186,9 +187,9 @@ export function SessionCompactionPrompt(props: {
               accessibilityLabel={tr('Use global compaction prompt')}
               onPress={inputAction(inherit, null)}
               style={controlStyle()}
-              selectedStyle={{ backgroundColor: C.raised }}
+              selectedStyle={{ backgroundColor: stateLayer('selected') }}
               hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>

@@ -56,6 +56,7 @@ import {
   raisedShadow,
   readingTextStyle,
   sheetStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -156,7 +157,7 @@ export function RoomMessageRow(props: {
           borderRadius: radius(4),
           alignSelf: 'stretch',
         }}
-        hoverStyle={{ backgroundColor: C.surface }}
+        hoverStyle={{ backgroundColor: stateLayer('hover') }}
       >
         <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
           {formatRoomPreviewText(props.repliedMessage()?.content.text ?? '') ||
@@ -294,7 +295,7 @@ export function RoomMessageRow(props: {
             paddingHorizontal: 6,
             paddingVertical: 4,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             marginBottom: 4,
           }}
         >
@@ -313,8 +314,8 @@ export function RoomMessageRow(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
-                focusStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                focusStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ fontSize: fontSizes.title }}>{emoji()}</Text>
               </MenuItem>
@@ -616,7 +617,7 @@ export function RoomMessageRow(props: {
                       paddingVertical: 10,
                       ...(platform.idiom === 'terminal'
                         ? { borderRadius: radius(18), ...raisedShadow() }
-                        : sheetStyle(18)),
+                        : sheetStyle(18, true)),
                       borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
                       backgroundColor: isDeleted()
                         ? C.surface

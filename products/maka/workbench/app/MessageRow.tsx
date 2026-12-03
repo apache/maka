@@ -55,6 +55,7 @@ import {
   Disclosure,
   disclosureContentInset,
   disclosureTitleStyle,
+  layered,
   floatingStyle,
   IconButton,
   menuRowHoverStyle,
@@ -970,9 +971,9 @@ export function MessageRow({
                               borderRadius: compactChat ? radius(17) : radius(20),
                               ...raisedShadow(),
                             }
-                          : sheetStyle(compactChat ? 17 : 20)),
+                          : sheetStyle(compactChat ? 17 : 20, true)),
                         backgroundColor: highlighted?.()
-                          ? C.cardRaised
+                          ? layered(C.sheet, 'selected')
                           : beside
                             ? C.panel
                             : platform.idiom === 'terminal'

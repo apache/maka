@@ -92,10 +92,14 @@ import {
   durations,
   bodyTextStyle,
   C,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  ink,
+  PILL,
+  quietActiveStyle,
+  quietFocusStyle,
   radius,
+  raisedControlStyle,
   fontSizes,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
@@ -1145,9 +1149,9 @@ function App(
       accessibilityLabel={tr('Workspace mode')}
       style={{
         flexDirection: 'row',
-        backgroundColor: C.background,
+        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
         padding: 3,
-        borderRadius: radius(10),
+        borderRadius: radius(PILL),
       }}
     >
       <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
@@ -1162,11 +1166,13 @@ function App(
               height: 30,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: radius(8),
-              backgroundColor: workspaceMode() === mode() ? C.card : 'transparent',
+              ...(workspaceMode() === mode()
+                ? raisedControlStyle()
+                : { backgroundColor: 'transparent' }),
+              borderRadius: radius(PILL),
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={workspaceMode() === mode() ? {} : controlHoverStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Text
               style={{
@@ -1634,8 +1640,8 @@ function App(
             onPress={() => connectionDetails.set(!connectionDetails())}
             style={controlStyle()}
             hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
-            activeStyle={{ backgroundColor: C.pressed }}
+            focusStyle={quietFocusStyle()}
+            activeStyle={quietActiveStyle()}
           >
             <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Details')}</Text>
           </Button>
@@ -1644,8 +1650,8 @@ function App(
             onPress={runtime.retryUpdates}
             style={controlStyle()}
             hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
-            activeStyle={{ backgroundColor: C.pressed }}
+            focusStyle={quietFocusStyle()}
+            activeStyle={quietActiveStyle()}
           >
             <Text style={{ ...bodyTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
           </Button>

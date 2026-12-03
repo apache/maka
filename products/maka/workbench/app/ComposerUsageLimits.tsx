@@ -30,6 +30,8 @@ import {
   composerToolbarControlStyle,
   floatingStyle,
   menuDetailTextStyle,
+  quietFocusStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -127,9 +129,9 @@ function ComposerUsagePopover(props: {
             gap: 4,
             flexShrink: 0,
           }}
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
-          activeStyle={{ backgroundColor: C.surface }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <If when={balanceSummary() !== null}>
             <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>

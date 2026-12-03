@@ -62,6 +62,7 @@ import {
   controlFocusStyle,
   controlDisabledStyle,
   defaultColors,
+  stateLayer,
 } from './ui';
 
 type Color = { named: number } | { indexed: number } | { rgb: number[] };
@@ -399,7 +400,7 @@ export function Terminal(props: { model: TerminalModel }) {
             )}
             selected={model.control() === 'held'}
             style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-            selectedStyle={{ backgroundColor: C.raised }}
+            selectedStyle={{ backgroundColor: stateLayer('selected') }}
             hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}

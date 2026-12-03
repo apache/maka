@@ -45,9 +45,9 @@ import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
   bodyTextStyle,
   C,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  quietFocusStyle,
 } from '../../../../products/maka/workbench/app/ui';
 import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
 import { createReviewStore } from '../../../../products/maka/workbench/app/reviewState';
@@ -95,7 +95,7 @@ function DiffPanel(props: UiViewProps) {
           onPress={() => props.context.openPanel('changes')}
           style={controlStyle()}
           hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          focusStyle={quietFocusStyle()}
         >
           <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Changes')}</Text>
         </Button>

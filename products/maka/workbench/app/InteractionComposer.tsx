@@ -59,6 +59,7 @@ import {
   controlStyle,
   inputBorderRadius,
   inputTextStyle,
+  layered,
   sheetStyle,
   shortcut,
 } from './ui';
@@ -116,11 +117,13 @@ export function InteractionAction(props: {
         gap: 8,
         backgroundColor: primaryFill()
           ? C.action
-          : props.selected || (props.primary && props.disabled)
-            ? C.cardRaised
+          : props.selected
+            ? layered(C.card, 'selected')
             : C.card,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.cardRaised }}
+      hoverStyle={{
+        backgroundColor: props.primary ? C.actionHover : layered(C.card, 'hover'),
+      }}
       focusStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
@@ -763,7 +766,7 @@ export function InteractionComposer({
             paddingHorizontal: 16,
             paddingVertical: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             flexShrink: 0,
           }}
         >
@@ -979,10 +982,10 @@ export function InteractionComposer({
                                 gap: 12,
                                 backgroundColor:
                                   answers()[index()]?.value === option().label
-                                    ? C.cardRaised
+                                    ? layered(C.card, 'selected')
                                     : C.card,
                               }}
-                              hoverStyle={{ backgroundColor: C.cardRaised }}
+                              hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
                               focusStyle={cardFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
@@ -1166,7 +1169,7 @@ export function InteractionComposer({
             gap: 8,
             padding: 12,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             flexShrink: 0,
           }}
         >
