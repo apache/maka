@@ -38,9 +38,8 @@ fn main() {
     }
     let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").expect("build output"));
     let crate_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
-        Ok(os @ ("macos" | "windows")) => embed_app_icons(&crate_dir, &output, os),
-        _ => {}
+    if let Ok(os @ ("macos" | "windows")) = std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        embed_app_icons(&crate_dir, &output, os);
     }
     let repo = crate_dir
         .parent()

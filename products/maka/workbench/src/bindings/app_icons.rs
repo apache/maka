@@ -154,6 +154,7 @@ fn thumbnail(path: &Path) -> Result<Vec<u8>, Error> {
     let mut png = Cursor::new(Vec::new());
     image
         .thumbnail(96, 96)
+        .to_rgba8()
         .write_to(&mut png, ImageFormat::Png)?;
     Ok(png.into_inner())
 }
@@ -201,43 +202,90 @@ pub fn remove(dir: &Path, id: &str) -> Result<(), Error> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn fallback_png<'a>(
-    built_ins: &[(&str, &'a [u8], &'a [u8])],
-) -> Result<std::borrow::Cow<'a, [u8]>, Error> {
-    built_ins
-        .iter()
-        .find(|(name, _, _)| *name == FALLBACK_ID)
-        .map(|(_, png, _)| std::borrow::Cow::Borrowed(*png))
-        .ok_or_else(|| format!("Missing built-in app icon {FALLBACK_ID}").into())
+#[cfg(any(target_os = "macos", windows, test))]
+#[derive(Clone, Copy)]
+enum Target {
+    #[cfg(any(target_os = "macos", test))]
+    Macos,
+    #[cfg(any(windows, test))]
+    Windows,
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn resolve_dock_png<'a>(
+#[cfg(target_os = "macos")]
+const TARGET: Target = Target::Macos;
+#[cfg(windows)]
+const TARGET: Target = Target::Windows;
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn fallback_png<'a>(
+    target: Target,
+    built_ins: &[(&str, &'a [u8], &'a [u8])],
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>, Error> {
+    match target {
+        // Sky is the geometric mark embedded in the Windows executable.
+        #[cfg(any(windows, test))]
+        Target::Windows => Ok(None),
+        #[cfg(any(target_os = "macos", test))]
+        Target::Macos => built_ins
+            .iter()
+            .find(|(name, _, _)| *name == FALLBACK_ID)
+            .map(|(_, png, _)| Some(std::borrow::Cow::Borrowed(*png)))
+            .ok_or_else(|| format!("Missing built-in app icon {FALLBACK_ID}").into()),
+    }
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn resolve_built_in<'a>(
+    target: Target,
+    built_ins: &[(&str, &'a [u8], &'a [u8])],
+    id: &str,
+) -> Option<Option<std::borrow::Cow<'a, [u8]>>> {
+    let (_, png, _) = built_ins.iter().find(|(name, _, _)| *name == id)?;
+    Some(match target {
+        #[cfg(any(windows, test))]
+        Target::Windows if id == FALLBACK_ID => None,
+        #[cfg(any(windows, test))]
+        Target::Windows => Some(std::borrow::Cow::Borrowed(*png)),
+        #[cfg(any(target_os = "macos", test))]
+        Target::Macos => Some(std::borrow::Cow::Borrowed(*png)),
+    })
+}
+
+#[cfg(any(target_os = "macos", windows, test))]
+fn resolve_applied_png<'a>(
+    target: Target,
     built_ins: &[(&str, &'a [u8], &'a [u8])],
     dir: &Path,
     id: &str,
-) -> Result<std::borrow::Cow<'a, [u8]>, Error> {
-    if let Some((_, png, _)) = built_ins.iter().find(|(name, _, _)| *name == id) {
-        return Ok(std::borrow::Cow::Borrowed(*png));
+) -> Result<Option<std::borrow::Cow<'a, [u8]>>, Error> {
+    if let Some(built_in) = resolve_built_in(target, built_ins, id) {
+        return Ok(built_in);
     }
     match custom_path(dir, id) {
-        Ok(path) => match read_capped(&path).and_then(|bytes| {
-            decode(&bytes)?;
-            Ok(bytes)
-        }) {
-            Ok(bytes) => Ok(std::borrow::Cow::Owned(bytes)),
-            Err(error) => {
-                eprintln!(
-                    "maka-workbench: falling back to {FALLBACK_ID} for app icon {id}: {error}"
-                );
-                fallback_png(built_ins)
+        Ok(path) => {
+            let loaded = match target {
+                #[cfg(any(target_os = "macos", test))]
+                Target::Macos => read_capped(&path).and_then(|bytes| {
+                    decode(&bytes)?;
+                    Ok(bytes)
+                }),
+                #[cfg(any(windows, test))]
+                Target::Windows => thumbnail(&path),
+            };
+            match loaded {
+                Ok(bytes) => Ok(Some(std::borrow::Cow::Owned(bytes))),
+                Err(error) => {
+                    eprintln!(
+                        "maka-workbench: falling back to {FALLBACK_ID} for app icon {id}: {error}"
+                    );
+                    fallback_png(target, built_ins)
+                }
             }
-        },
+        }
         Err(error) if id.starts_with("custom:") => Err(error),
         Err(_) => {
             eprintln!("maka-workbench: falling back to {FALLBACK_ID} for unknown app icon {id}");
-            fallback_png(built_ins)
+            fallback_png(target, built_ins)
         }
     }
 }
@@ -247,54 +295,46 @@ pub async fn apply(
     data_dir: Option<PathBuf>,
     id: String,
 ) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     {
-        use objc2::{AnyThread, MainThreadMarker};
-        use objc2_app_kit::{NSApplication, NSImage};
-        use objc2_foundation::NSData;
-        use std::borrow::Cow;
-
-        let png = match BUILT_INS.iter().find(|(name, _, _)| *name == id) {
-            Some((_, png, _)) => Cow::Borrowed(*png),
+        let png = match resolve_built_in(TARGET, BUILT_INS, &id) {
+            Some(png) => png,
             None => {
                 run(this, data_dir, move |dir| {
-                    resolve_dock_png(BUILT_INS, &dir, &id)
+                    resolve_applied_png(TARGET, BUILT_INS, &dir, &id)
                 })
                 .await?
             }
         };
-        run_on_main_thread(move || {
-            let main = MainThreadMarker::new().ok_or("Dock icon requires the main thread")?;
-            let icon = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))
-                .ok_or("Could not load Dock icon")?;
-            // SAFETY: AppKit receives a non-null image on the main thread.
-            unsafe { NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon)) };
-            Ok(())
-        })
-        .await
-        .map_err(|error| error.to_string())?
-    }
-    #[cfg(windows)]
-    {
-        // Sky is the geometric mark embedded in the Windows executable.
-        let png = if id.starts_with("custom:") {
-            let thumb = run(this, data_dir, move |dir| {
-                thumbnail(&custom_path(&dir, &id)?)
+        #[cfg(target_os = "macos")]
+        {
+            use objc2::{AnyThread, MainThreadMarker};
+            use objc2_app_kit::{NSApplication, NSImage};
+            use objc2_foundation::NSData;
+
+            let png = png.ok_or("Could not resolve Dock icon")?;
+            run_on_main_thread(move || {
+                let main = MainThreadMarker::new().ok_or("Dock icon requires the main thread")?;
+                let icon = NSImage::initWithData(NSImage::alloc(), &NSData::with_bytes(&png))
+                    .ok_or("Could not load Dock icon")?;
+                // SAFETY: AppKit receives a non-null image on the main thread.
+                unsafe {
+                    NSApplication::sharedApplication(main).setApplicationIconImage(Some(&icon))
+                };
+                Ok(())
             })
-            .await?;
-            Some(std::borrow::Cow::Owned(thumb))
-        } else {
-            BUILT_INS
-                .iter()
-                .find(|(name, _, _)| *name == id && *name != FALLBACK_ID)
-                .map(|(_, art, _)| std::borrow::Cow::Borrowed(*art))
-        };
-        run_on_main_thread(move || {
-            nsh_platform_windows::set_application_icon(png.as_deref())
-                .map_err(|err| err.to_string())
-        })
-        .await
-        .map_err(|err| err.to_string())?
+            .await
+            .map_err(|error| error.to_string())?
+        }
+        #[cfg(windows)]
+        {
+            run_on_main_thread(move || {
+                nsh_platform_windows::set_application_icon(png.as_deref())
+                    .map_err(|err| err.to_string())
+            })
+            .await
+            .map_err(|err| err.to_string())?
+        }
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     {
@@ -397,8 +437,20 @@ mod tests {
             ("ink", b"ink-png", b"ink-thumb"),
         ];
         assert_eq!(
-            resolve_dock_png(built_ins, &dir, "ink")?.as_ref(),
-            b"ink-png"
+            resolve_applied_png(Target::Macos, built_ins, &dir, "sky")?.as_deref(),
+            Some(b"sky-png".as_slice())
+        );
+        assert_eq!(
+            resolve_applied_png(Target::Windows, built_ins, &dir, "sky")?.as_deref(),
+            None
+        );
+        assert_eq!(
+            resolve_applied_png(Target::Macos, built_ins, &dir, "ink")?.as_deref(),
+            Some(b"ink-png".as_slice())
+        );
+        assert_eq!(
+            resolve_applied_png(Target::Windows, built_ins, &dir, "ink")?.as_deref(),
+            Some(b"ink-png".as_slice())
         );
 
         let valid_id = "custom:00112233445566778899aabbccddeeff";
@@ -406,35 +458,33 @@ mod tests {
         RgbImage::new(128, 128).save_with_format(&valid_path, ImageFormat::Png)?;
         let valid_bytes = fs::read(&valid_path)?;
         assert_eq!(
-            resolve_dock_png(built_ins, &dir, valid_id)?.as_ref(),
-            valid_bytes.as_slice()
+            resolve_applied_png(Target::Macos, built_ins, &dir, valid_id)?.as_deref(),
+            Some(valid_bytes.as_slice())
         );
+        let win_custom = resolve_applied_png(Target::Windows, built_ins, &dir, valid_id)?
+            .expect("windows custom icon bytes");
+        let win_image = image::load_from_memory(&win_custom)?;
+        assert_eq!(win_image.dimensions(), (96, 96));
+        assert_eq!(win_image.color(), image::ColorType::Rgba8);
 
         let missing_id = "custom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-        assert_eq!(
-            resolve_dock_png(built_ins, &dir, missing_id)?.as_ref(),
-            b"sky-png"
-        );
-
         let corrupt_id = "custom:00000000000000000000000000000000";
         fs::write(custom_path(&dir, corrupt_id)?, b"corrupt")?;
-        assert_eq!(
-            resolve_dock_png(built_ins, &dir, corrupt_id)?.as_ref(),
-            b"sky-png"
-        );
-
         let oversized_id = "custom:ffffffffffffffffffffffffffffffff";
         fs::File::create(custom_path(&dir, oversized_id)?)?.set_len(MAX_BYTES + 1)?;
-        assert_eq!(
-            resolve_dock_png(built_ins, &dir, oversized_id)?.as_ref(),
-            b"sky-png"
-        );
 
-        assert_eq!(
-            resolve_dock_png(built_ins, &dir, "retired-preset")?.as_ref(),
-            b"sky-png"
-        );
-        assert!(resolve_dock_png(built_ins, &dir, "custom:../input").is_err());
+        for id in [missing_id, corrupt_id, oversized_id, "retired-preset"] {
+            assert_eq!(
+                resolve_applied_png(Target::Macos, built_ins, &dir, id)?.as_deref(),
+                Some(b"sky-png".as_slice())
+            );
+            assert_eq!(
+                resolve_applied_png(Target::Windows, built_ins, &dir, id)?.as_deref(),
+                None
+            );
+        }
+        assert!(resolve_applied_png(Target::Macos, built_ins, &dir, "custom:../input").is_err());
+        assert!(resolve_applied_png(Target::Windows, built_ins, &dir, "custom:../input").is_err());
         Ok(())
     }
 
@@ -442,11 +492,12 @@ mod tests {
     #[cfg(any(target_os = "macos", windows))]
     fn ships_the_official_app_icon_catalog_with_thumbnails() -> Result<(), Error> {
         let tmp = tempfile::tempdir()?;
-        let icons = list(&tmp.path().join("empty"))?;
+        let empty = tmp.path().join("empty");
+        let icons = list(&empty)?;
         assert_eq!(icons.len(), 40);
         assert_eq!(icons[0].id, "default");
+        let native = if cfg!(windows) { 96 } else { 1024 };
         for (_, art, thumb) in BUILT_INS {
-            let native = if cfg!(windows) { 96 } else { 1024 };
             assert_eq!(image::load_from_memory(art)?.dimensions(), (native, native));
             assert_eq!(image::load_from_memory(thumb)?.dimensions(), (96, 96));
         }
@@ -455,15 +506,43 @@ mod tests {
             .find(|(id, _, _)| *id == FALLBACK_ID)
             .map(|(_, art, _)| *art)
             .unwrap();
+        let ink = BUILT_INS
+            .iter()
+            .find(|(id, _, _)| *id == "ink")
+            .map(|(_, art, _)| *art)
+            .unwrap();
+        let expected_fallback = (!cfg!(windows)).then_some(sky);
         assert_eq!(
-            resolve_dock_png(
+            resolve_applied_png(TARGET, BUILT_INS, &empty, FALLBACK_ID)?.as_deref(),
+            expected_fallback
+        );
+        assert_eq!(
+            resolve_applied_png(TARGET, BUILT_INS, &empty, "ink")?.as_deref(),
+            Some(ink)
+        );
+        assert_eq!(
+            resolve_applied_png(
+                TARGET,
                 BUILT_INS,
-                &tmp.path().join("empty"),
+                &empty,
                 "custom:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             )?
-            .as_ref(),
-            sky
+            .as_deref(),
+            expected_fallback
         );
+        assert!(resolve_applied_png(TARGET, BUILT_INS, &empty, "custom:../input").is_err());
+
+        let custom_dir = tmp.path().join("app-icons");
+        let jpeg = tmp.path().join("photo.jpg");
+        RgbImage::new(256, 256).save_with_format(&jpeg, ImageFormat::Jpeg)?;
+        let Choice { id } = import(&custom_dir, &jpeg)?;
+        let resolved = resolve_applied_png(TARGET, BUILT_INS, &custom_dir, &id)?
+            .expect("imported JPEG resolves to PNG bytes");
+        let decoded = image::load_from_memory(&resolved)?;
+        assert_eq!(decoded.dimensions(), (native, native));
+        if cfg!(windows) {
+            assert_eq!(decoded.color(), image::ColorType::Rgba8);
+        }
         Ok(())
     }
 }

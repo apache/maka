@@ -1034,6 +1034,7 @@ pub(crate) fn handle(
                 resized(surface, window);
             }
             crate::chrome::dpi_changed(surface, hwnd);
+            crate::window_icons::dpi_changed(hwnd);
             Some(Some(LRESULT(0)))
         }
         crate::window::WM_NSH_SHOW => {

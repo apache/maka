@@ -1484,6 +1484,7 @@ fn handle(
             sync_size(surface, hwnd);
             crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
+            crate::window_icons::dpi_changed(hwnd);
             crate::window_state::displays_changed(surface);
         }
         WM_MOUSEMOVE => {
