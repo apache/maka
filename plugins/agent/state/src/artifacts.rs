@@ -179,19 +179,13 @@ impl PreparedUpload {
         }
     }
     /// Clone this prepared upload for another target Session (e.g. a local Room mention),
-    /// reusing the same Arc<Vec<u8>> payload without re-copying bytes.
+    /// reusing the verified payload ContentRef and Arc<Vec<u8>> without re-copying or re-hashing.
     pub fn clone_for_session(
         &self,
         target_session: String,
         created_at: u64,
     ) -> Result<Self, StoreError> {
-        let session::Write::PreparedMaterial {
-            scope,
-            registration,
-            bytes,
-            ..
-        } = &self.0
-        else {
+        let session::Write::PreparedMaterial { registration, .. } = &self.0 else {
             unreachable!("PreparedUpload always wraps PreparedMaterial");
         };
         let digest = &registration.record.payload.digest;
@@ -206,17 +200,11 @@ impl PreparedUpload {
         artifact.session_id = target_session.clone();
         artifact.turn_id = format!("upload_{logical_id}");
         artifact.created_at = created_at;
-        let upload = Upload {
-            scope: SessionScope {
-                owner: scope.owner.clone(),
-                session: target_session,
-            },
-            operation: logical_id.clone(),
+        Ok(Self(self.0.clone_prepared_for_session(
+            target_session,
             logical_id,
             artifact,
-            bytes: Arc::clone(bytes),
-        };
-        upload.prepare_statement()
+        )?))
     }
 }
 

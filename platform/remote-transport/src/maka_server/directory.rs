@@ -304,12 +304,22 @@ pub(super) fn require_host(db: &Connection, token: TokenHash) -> DbResult<()> {
 }
 
 pub(super) fn offline(db: &Connection, token: TokenHash) -> DbResult<()> {
-    if db.execute(
-        "UPDATE hosts SET last_heartbeat_at_ms = NULL WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
-        [token.bytes()],
-    )? == 0
-    {
+    let was_online: Option<bool> = db
+        .query_row(
+            "SELECT last_heartbeat_at_ms IS NOT NULL FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+            [token.bytes()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(was_online) = was_online else {
         return Err(Error::Unauthorized);
+    };
+    if was_online {
+        advance(db)?;
+        db.execute(
+            "UPDATE hosts SET last_heartbeat_at_ms = NULL WHERE token_hash = ?1",
+            [token.bytes()],
+        )?;
     }
     Ok(())
 }
@@ -584,17 +594,42 @@ pub(super) fn heartbeat(
 ) -> DbResult<Heartbeat> {
     let routes = serde_json::to_string(&request.relay_urls)?;
     let caps = serde_json::to_string(&request.capabilities)?;
-    let changed: bool = db.query_row(
-        "SELECT relay_urls_json != ?2 OR capabilities_json != ?3 FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
-        params![token.bytes(), routes, caps],
-        |row| row.get(0),
-    ).optional()?.ok_or(Error::Unauthorized)?;
+    let (routes_or_caps_changed, prev_heartbeat): (bool, Option<u64>) = db
+        .query_row(
+            "SELECT relay_urls_json != ?2 OR capabilities_json != ?3, last_heartbeat_at_ms
+             FROM hosts WHERE token_hash = ?1 AND revoked_at_ms IS NULL",
+            params![token.bytes(), routes, caps],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .optional()?
+        .ok_or(Error::Unauthorized)?;
+    let became_online = !is_online(prev_heartbeat, now);
+    let expired_others = if let Some(cutoff) = now.checked_sub(ONLINE_FOR_MS) {
+        db.execute(
+            "UPDATE hosts
+             SET last_heartbeat_at_ms = NULL
+             WHERE revoked_at_ms IS NULL
+               AND last_heartbeat_at_ms IS NOT NULL
+               AND last_heartbeat_at_ms <= ?1
+               AND token_hash <> ?2",
+            params![cutoff, token.bytes()],
+        )? > 0
+    } else {
+        false
+    };
     let previous_revision = revision(db)?;
-    let directory_revision = if changed {
+    let directory_revision = if routes_or_caps_changed {
         let next = advance(db)?;
         db.execute(
             "UPDATE hosts SET last_heartbeat_at_ms = ?2, relay_urls_json = ?3, capabilities_json = ?4, revision = ?5 WHERE token_hash = ?1",
             params![token.bytes(), now, routes, caps, next],
+        )?;
+        next
+    } else if became_online || expired_others {
+        let next = advance(db)?;
+        db.execute(
+            "UPDATE hosts SET last_heartbeat_at_ms = ?2 WHERE token_hash = ?1",
+            params![token.bytes(), now],
         )?;
         next
     } else {
@@ -894,4 +929,112 @@ fn json_column<T: DeserializeOwned>(row: &Row<'_>, index: usize) -> rusqlite::Re
 
 fn conversion(index: usize, error: Box<dyn std::error::Error + Send + Sync>) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(index, Type::Text, error)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seed_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        run(&db, MIGRATIONS).unwrap();
+        db.execute(
+            "INSERT INTO meta (singleton, admin_token_hash) VALUES (1, ?1)",
+            [TokenHash::new("admin").bytes()],
+        )
+        .unwrap();
+        db
+    }
+
+    fn insert_host(db: &Connection, root: &str, peer: &str, token: TokenHash) {
+        let rev = advance(db).unwrap();
+        db.execute(
+            "INSERT INTO hosts (root_id, peer_id, display_name, token_hash, relay_urls_json, capabilities_json, last_heartbeat_at_ms, joined_at_ms, revision)
+             VALUES (?1, ?2, ?1, ?3, '[]', '[]', NULL, 1000, ?4)",
+            params![root, peer, token.bytes(), rev],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn heartbeat_and_offline_advance_revision_only_on_liveness_transitions() {
+        let db = seed_db();
+        let tok_a = TokenHash::new("host-a");
+        let tok_b = TokenHash::new("host-b");
+        insert_host(
+            &db,
+            "r_aaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            &"a".repeat(64),
+            tok_a,
+        );
+        insert_host(
+            &db,
+            "r_bbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            &"b".repeat(64),
+            tok_b,
+        );
+        let initial = revision(&db).unwrap();
+
+        let req = |since| HeartbeatRequest {
+            relay_urls: vec![],
+            capabilities: vec![],
+            since_revision: since,
+        };
+
+        // First heartbeat transitions Host A from offline -> online, advancing directory_revision.
+        let hb_a1 = heartbeat(&db, tok_a, req(Some(initial)), 1_000_000, vec![], None).unwrap();
+        assert!(hb_a1.directory_revision > initial);
+
+        // Steady-state heartbeat within ONLINE_FOR_MS does not advance directory_revision.
+        let hb_a2 = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_a1.directory_revision)),
+            1_020_000,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(hb_a2.directory_revision, hb_a1.directory_revision);
+
+        // Host B coming online advances directory_revision so Host A observes the transition.
+        let hb_b1 = heartbeat(&db, tok_b, req(None), 1_025_000, vec![], None).unwrap();
+        assert!(hb_b1.directory_revision > hb_a2.directory_revision);
+
+        // Explicit offline transitions Host B online -> offline and advances directory_revision once.
+        offline(&db, tok_b).unwrap();
+        let after_offline = revision(&db).unwrap();
+        assert!(after_offline > hb_b1.directory_revision);
+        offline(&db, tok_b).unwrap();
+        assert_eq!(revision(&db).unwrap(), after_offline);
+
+        // Host B comes back online, then crashes without calling offline(); once past ONLINE_FOR_MS,
+        // Host A's heartbeat expires Host B and advances directory_revision.
+        let hb_b2 = heartbeat(&db, tok_b, req(None), 1_030_000, vec![], None).unwrap();
+        assert!(hb_b2.directory_revision > after_offline);
+        let hb_a_expire = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_b2.directory_revision)),
+            1_030_000 + ONLINE_FOR_MS,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert!(hb_a_expire.directory_revision > hb_b2.directory_revision);
+        // Subsequent steady-state heartbeat does not re-advance once Host B is marked offline.
+        let hb_a_steady = heartbeat(
+            &db,
+            tok_a,
+            req(Some(hb_a_expire.directory_revision)),
+            1_030_000 + ONLINE_FOR_MS + 10_000,
+            vec![],
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            hb_a_steady.directory_revision,
+            hb_a_expire.directory_revision
+        );
+    }
 }

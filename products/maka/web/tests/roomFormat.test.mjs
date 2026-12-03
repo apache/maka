@@ -104,6 +104,6 @@ test('formats delivery targets and mention tokens for local and remote members',
   );
   assert.equal(
     formatRoomMentionToken(remoteMember, hostNames),
-    `[@Build Server · CI [Runner\\]](maka://root/${ROOT_B}/session/worker_42)`,
+    `[@Build Server · CI \\[Runner\\]](maka://root/${ROOT_B}/session/worker_42)`,
   );
 });

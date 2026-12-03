@@ -30,10 +30,17 @@ const EVIDENCE: &[u8] = b"Cross-Root evidence survives the source Host shutdown.
 const TOOL_MARKER: &str = "Remote tool result from B";
 const ROOM_MARKER: &str = "Please review the cross-Root evidence.";
 
+struct MidDialGate {
+    root: String,
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
 struct Routes {
     peers: StdMutex<BTreeMap<String, HostClient>>,
     online_tx: tokio::sync::broadcast::Sender<String>,
     slow_root: StdMutex<Option<(String, Arc<tokio::sync::Notify>)>>,
+    fail_after_gate: StdMutex<Option<MidDialGate>>,
     lost_ack: StdMutex<Option<(Value, Value)>>,
     accepted: tokio::sync::Notify,
     direct_send_ack: StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -47,6 +54,7 @@ impl Default for Routes {
             peers: StdMutex::default(),
             online_tx,
             slow_root: StdMutex::default(),
+            fail_after_gate: StdMutex::default(),
             lost_ack: StdMutex::default(),
             accepted: tokio::sync::Notify::new(),
             direct_send_ack: StdMutex::default(),
@@ -189,6 +197,21 @@ impl RootRouter for Routes {
                 .map(|(_, notify)| notify.clone());
             if let Some(gate) = slow_gate {
                 gate.notified().await;
+            }
+            let mid_dial_fail = {
+                let mut guard = self.fail_after_gate.lock().unwrap();
+                if guard.as_ref().is_some_and(|g| g.root == root) {
+                    guard.take().map(|g| (g.started, g.release))
+                } else {
+                    None
+                }
+            };
+            if let Some((started, release)) = mid_dial_fail {
+                started.notify_one();
+                release.notified().await;
+                return Err(RootCallError::Unavailable(
+                    "simulated pre-reconnect dial failure".into(),
+                ));
             }
             let action = input.pointer("/operation/action");
             let kind = action.and_then(|action| action["kind"].as_str());
@@ -957,6 +980,84 @@ async fn cross_root_attachments_list_read_pagination_and_per_root_outbox() -> Te
         assert!(leaked.is_none(), "rejected Action::Send must not commit orphan UserUpload");
         drop(owner_a);
 
+        // Verify attachment-only (empty message) cross-Root Room Action::Send succeeds.
+        let att_only_bytes = b"attachment-only room post bytes";
+        let att_only_digest = content_digest(att_only_bytes);
+        let mut att_only_bundle = Vec::new();
+        let att_only_key = "att_0";
+        att_only_bundle.extend_from_slice(&(att_only_key.len() as u32).to_le_bytes());
+        att_only_bundle.extend_from_slice(att_only_key.as_bytes());
+        att_only_bundle.extend_from_slice(&(att_only_bytes.len() as u64).to_le_bytes());
+        att_only_bundle.extend_from_slice(att_only_bytes);
+        let att_only_op = maka_agent_api::contract::cross_root::Operation {
+            op_id: Uuid::new_v4(),
+            source_root: root_b.clone(),
+            target_root: root_a.clone(),
+            hop_count: 0,
+            action: maka_agent_api::contract::cross_root::Action::Send {
+                input: Box::new(serde_json::from_value(json!({
+                    "sessionId": room,
+                    "message": "",
+                    "onComplete": "none",
+                }))?),
+                caller: None,
+                attachments: vec![maka_agent_api::contract::cross_root::CrossRootAttachment {
+                    key: att_only_key.into(),
+                    source_artifact_id: "att_only_src".into(),
+                    name: "only.txt".into(),
+                    mime_type: "text/plain".into(),
+                    bytes: att_only_bytes.len() as u64,
+                    digest: att_only_digest,
+                }],
+            },
+        };
+        let att_only_req_digest = content_digest(&serde_json::to_vec(&att_only_op)?);
+        let att_only_receipt = routes
+            .transmit(
+                &root_a,
+                ENDPOINT,
+                DELIVER,
+                serde_json::to_value(DeliveryRequest {
+                    operation: att_only_op,
+                    request_digest: att_only_req_digest,
+                })?,
+                Attachments::from([(
+                    "attachments".into(),
+                    maka_capabilities::call::immutable_bytes("attachments".into(), att_only_bundle),
+                )]),
+            )
+            .await?;
+        assert_eq!(att_only_receipt["kind"], "posted", "{att_only_receipt}");
+
+        // Verify mid-dial online wakeup race: online event arrives while a pre-reconnect dial
+        // is still in flight and later writes RetryAt; pending_online_wakes must retry immediately.
+        let dial_started = Arc::new(tokio::sync::Notify::new());
+        let dial_release = Arc::new(tokio::sync::Notify::new());
+        *routes.fail_after_gate.lock().unwrap() = Some(MidDialGate {
+            root: root_b.clone(),
+            started: dial_started.clone(),
+            release: dial_release.clone(),
+        });
+        call(
+            client_a,
+            "agent",
+            "send",
+            json!({
+                "sessionId": room,
+                "message": format!("MID_DIAL_ONLINE_WAKE [@GPU]({worker_b_uri})"),
+            }),
+        )
+        .await?;
+        dial_started.notified().await;
+        let _ = routes.online_tx.send(root_b.clone());
+        dial_release.notify_one();
+        let (mid_prompt, mid_reply) =
+            tokio::time::timeout(Duration::from_millis(1200), model_b.next())
+                .await
+                .map_err(|_| "mid-dial online wakeup was lost and stalled in backoff")??;
+        assert!(mid_prompt.to_string().contains("MID_DIAL_ONLINE_WAKE"), "{mid_prompt}");
+        mid_reply.reply_text("Mid-dial wake delivered.");
+
         // Verify B1: incognito Room Wake omits historical <room_context> and reply quotes.
         let secret_room = call(
             client_a,
@@ -1010,9 +1111,17 @@ async fn cross_root_attachments_list_read_pagination_and_per_root_outbox() -> Te
         );
         incog_reply.reply_text("Incognito checked.");
 
-        // Verify B2: Action::Wake with total manifests > 64 MiB degrades gracefully to PublishedEvidence URI.
-        let forty_mib = 40u64 * 1024 * 1024;
-        let big_wake = maka_agent_api::contract::cross_root::Operation {
+        // Verify B2: partial Action::Wake transfer with identical-digest, distinct-name files
+        // suppresses the ingested item's URI while preserving the skipped item's PublishedEvidence URI.
+        let shared_bytes = b"identical payload under two filenames";
+        let shared_digest = content_digest(shared_bytes);
+        let mut partial_bundle = Vec::new();
+        let partial_key = "att_0";
+        partial_bundle.extend_from_slice(&(partial_key.len() as u32).to_le_bytes());
+        partial_bundle.extend_from_slice(partial_key.as_bytes());
+        partial_bundle.extend_from_slice(&(shared_bytes.len() as u64).to_le_bytes());
+        partial_bundle.extend_from_slice(shared_bytes);
+        let partial_wake = maka_agent_api::contract::cross_root::Operation {
             op_id: Uuid::new_v4(),
             source_root: root_a.clone(),
             target_root: root_b.clone(),
@@ -1022,62 +1131,72 @@ async fn cross_root_attachments_list_read_pagination_and_per_root_outbox() -> Te
                 source_message_id: posted["messageId"].as_str().unwrap().to_owned(),
                 target_session_id: worker_b_id.clone(),
                 author: maka_agent_facts::room::RoomAuthor::Human,
-                message: "OVERSIZED_WAKE_FALLBACK".into(),
+                message: "PARTIAL_WAKE_FALLBACK".into(),
                 evidence: vec![
                     maka_agent_facts::room::PublishedEvidence {
-                        uri: format!("maka://root/{root_a}/session/{room}/attachments/big1"),
-                        name: "big1.bin".into(),
-                        digest: format!("sha256:{}", "1".repeat(64)),
-                        bytes: forty_mib,
+                        uri: format!("maka://root/{root_a}/session/{room}/attachments/same1"),
+                        name: "same_1.txt".into(),
+                        digest: shared_digest.clone(),
+                        bytes: shared_bytes.len() as u64,
                     },
                     maka_agent_facts::room::PublishedEvidence {
-                        uri: format!("maka://root/{root_a}/session/{room}/attachments/big2"),
-                        name: "big2.bin".into(),
-                        digest: format!("sha256:{}", "2".repeat(64)),
-                        bytes: forty_mib,
+                        uri: format!("maka://root/{root_a}/session/{room}/attachments/same2"),
+                        name: "same_2.txt".into(),
+                        digest: shared_digest.clone(),
+                        bytes: shared_bytes.len() as u64,
                     },
                 ],
                 context_envelope: None,
                 delivery: Some(maka_agent_api::contract::SendDelivery::Queue),
                 attachments: vec![
                     maka_agent_api::contract::cross_root::CrossRootAttachment {
-                        key: "att_0".into(),
-                        source_artifact_id: "big1".into(),
-                        name: "big1.bin".into(),
-                        mime_type: "application/octet-stream".into(),
-                        bytes: forty_mib,
-                        digest: format!("sha256:{}", "1".repeat(64)),
+                        key: partial_key.into(),
+                        source_artifact_id: "same1".into(),
+                        name: "same_1.txt".into(),
+                        mime_type: "text/plain".into(),
+                        bytes: shared_bytes.len() as u64,
+                        digest: shared_digest.clone(),
                     },
                     maka_agent_api::contract::cross_root::CrossRootAttachment {
                         key: "att_1".into(),
-                        source_artifact_id: "big2".into(),
-                        name: "big2.bin".into(),
-                        mime_type: "application/octet-stream".into(),
-                        bytes: forty_mib,
-                        digest: format!("sha256:{}", "2".repeat(64)),
+                        source_artifact_id: "same2".into(),
+                        name: "same_2.txt".into(),
+                        mime_type: "text/plain".into(),
+                        bytes: 40u64 * 1024 * 1024,
+                        digest: shared_digest,
                     },
                 ],
             },
         };
-        let big_digest = content_digest(&serde_json::to_vec(&big_wake)?);
-        let big_receipt = routes
+        let partial_digest = content_digest(&serde_json::to_vec(&partial_wake)?);
+        let partial_receipt = routes
             .transmit(
                 &root_b,
                 ENDPOINT,
                 DELIVER,
                 serde_json::to_value(DeliveryRequest {
-                    operation: big_wake,
-                    request_digest: big_digest,
+                    operation: partial_wake,
+                    request_digest: partial_digest,
                 })?,
-                Attachments::new(),
+                Attachments::from([(
+                    "attachments".into(),
+                    maka_capabilities::call::immutable_bytes("attachments".into(), partial_bundle),
+                )]),
             )
             .await?;
-        assert_eq!(big_receipt["kind"], "queued", "{big_receipt}");
-        let (big_prompt, big_reply) = model_b.next().await?;
-        assert!(big_prompt.to_string().contains("OVERSIZED_WAKE_FALLBACK"), "{big_prompt}");
-        assert!(big_prompt.to_string().contains("attachments/big1"), "{big_prompt}");
-        assert!(big_prompt.to_string().contains("attachments/big2"), "{big_prompt}");
-        big_reply.reply_text("Fallback URIs received.");
+        assert_eq!(partial_receipt["kind"], "queued", "{partial_receipt}");
+        let (partial_prompt, partial_reply) = model_b.next().await?;
+        let partial_str = partial_prompt.to_string();
+        assert!(partial_str.contains("PARTIAL_WAKE_FALLBACK"), "{partial_str}");
+        assert!(
+            !partial_str.contains("attachments/same1"),
+            "ingested attachment URI should be suppressed: {partial_str}"
+        );
+        assert!(
+            partial_str.contains("attachments/same2"),
+            "skipped same-digest distinct-name attachment URI must be preserved: {partial_str}"
+        );
+        partial_reply.reply_text("Partial fallback verified.");
 
         // 5. cross_root::READ root-qualified URIs + ?before= pagination.
         let padding = "x".repeat(600);

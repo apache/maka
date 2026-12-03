@@ -1781,6 +1781,7 @@ function RoomDeliveryPill(props: {
     <div className="inline-flex flex-col items-start gap-1">
       <button
         type="button"
+        aria-expanded={props.expanded}
         onClick={props.onToggle}
         className={`inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-medium transition-opacity hover:opacity-85 ${tone}`}
       >
@@ -1820,6 +1821,8 @@ function RoomMembersDialog(props: {
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [dialogError, setDialogError] = useState('');
   const remoteRequestSeqRef = useRef(0);
+  const onOfflineRef = useRef(props.onOffline);
+  onOfflineRef.current = props.onOffline;
 
   const availableHosts = useMemo(() => {
     const others = props.hosts.filter(
@@ -1827,6 +1830,12 @@ function RoomMembersDialog(props: {
     );
     return [props.host, ...others];
   }, [props.host, props.hosts]);
+
+  useEffect(() => {
+    if (!availableHosts.some((h) => h.rootId === selectedRootId)) {
+      setSelectedRootId(props.host.rootId);
+    }
+  }, [availableHosts, selectedRootId, props.host.rootId]);
 
   const memberKeys = useMemo(
     () => new Set(props.members.filter((m) => !m.unavailable).map((m) => roomMemberKey(m))),
@@ -1865,7 +1874,7 @@ function RoomMembersDialog(props: {
       .catch((cause) => {
         if (seq !== remoteRequestSeqRef.current) return;
         if (cause instanceof HostOfflineError) {
-          props.onOffline(cause.code);
+          onOfflineRef.current(cause.code);
           return;
         }
         setRemoteAgents([]);
@@ -1877,7 +1886,7 @@ function RoomMembersDialog(props: {
     return () => {
       remoteRequestSeqRef.current += 1;
     };
-  }, [props.open, selectedRootId, candidateQuery, props.host.rootId, props.rpc, props.onOffline]);
+  }, [props.open, selectedRootId, candidateQuery, props.host.rootId, props.rpc]);
 
   const loadMoreRemoteAgents = async () => {
     if (!remoteNextCursor || loadingMoreRemote || selectedRootId === props.host.rootId) return;
@@ -2045,7 +2054,7 @@ function RoomMembersDialog(props: {
                     type="button"
                     disabled={busyKey !== null}
                     onClick={() => void removeMember(member)}
-                    aria-label={props.tr('Remove')}
+                    aria-label={`${props.tr('Remove')} ${formatRoomMemberName(member, props.hostNames)}`}
                     className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[6px] text-muted transition-colors hover:bg-pressed hover:text-ink disabled:opacity-40"
                   >
                     {busyKey === key ? (
@@ -2092,43 +2101,47 @@ function RoomMembersDialog(props: {
             <div className="flex justify-center py-4">
               <Loader2 className="h-4 w-4 animate-spin text-muted" />
             </div>
-          ) : candidates.length === 0 ? (
-            <p className="py-2 text-xs text-muted">
-              {props.tr('No available agents on this computer.')}
-            </p>
           ) : (
-            <div className="max-h-52 space-y-1 overflow-y-auto">
-              {candidates.map((candidate) => {
-                const isLocal = selectedRootId === props.host.rootId;
-                const key = isLocal
-                  ? candidate.id
-                  : `maka://root/${selectedRootId}/session/${candidate.id}`;
-                return (
-                  <button
-                    key={key}
-                    type="button"
-                    disabled={busyKey !== null}
-                    onClick={() => void addMember(candidate)}
-                    className="flex w-full items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left transition-colors hover:bg-card disabled:opacity-40"
-                  >
-                    <div className="min-w-0">
-                      <div className="truncate text-[13px] font-medium text-ink">
-                        {candidate.title}
-                      </div>
-                      {candidate.workspacePath && (
-                        <div className="truncate text-[11px] text-muted">
-                          {candidate.workspacePath}
+            <>
+              {candidates.length === 0 ? (
+                <p className="py-2 text-xs text-muted">
+                  {props.tr('No available agents on this computer.')}
+                </p>
+              ) : (
+                <div className="max-h-52 space-y-1 overflow-y-auto">
+                  {candidates.map((candidate) => {
+                    const isLocal = selectedRootId === props.host.rootId;
+                    const key = isLocal
+                      ? candidate.id
+                      : `maka://root/${selectedRootId}/session/${candidate.id}`;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        disabled={busyKey !== null}
+                        onClick={() => void addMember(candidate)}
+                        className="flex w-full items-center justify-between gap-2 rounded-[10px] px-3 py-2 text-left transition-colors hover:bg-card disabled:opacity-40"
+                      >
+                        <div className="min-w-0">
+                          <div className="truncate text-[13px] font-medium text-ink">
+                            {candidate.title}
+                          </div>
+                          {candidate.workspacePath && (
+                            <div className="truncate text-[11px] text-muted">
+                              {candidate.workspacePath}
+                            </div>
+                          )}
                         </div>
-                      )}
-                    </div>
-                    {busyKey === key ? (
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted" />
-                    ) : (
-                      <Plus className="h-3.5 w-3.5 shrink-0 text-muted" />
-                    )}
-                  </button>
-                );
-              })}
+                        {busyKey === key ? (
+                          <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-muted" />
+                        ) : (
+                          <Plus className="h-3.5 w-3.5 shrink-0 text-muted" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
               {selectedRootId !== props.host.rootId && remoteNextCursor && (
                 <div className="flex justify-center pt-1">
                   <button
@@ -2141,7 +2154,7 @@ function RoomMembersDialog(props: {
                   </button>
                 </div>
               )}
-            </div>
+            </>
           )}
         </div>
       </div>

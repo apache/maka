@@ -125,6 +125,7 @@ export function formatRoomMentionToken(
 ): string {
   const label = formatRoomMemberName(member, hostNames)
     .replaceAll('\\', '\\\\')
+    .replaceAll('[', '\\[')
     .replaceAll(']', '\\]');
   const uri = member.rootId
     ? `maka://root/${member.rootId}/session/${member.sessionId}`

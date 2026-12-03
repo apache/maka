@@ -194,6 +194,46 @@ impl Write {
     pub(super) fn copy(copy: CopyArtifact) -> Self {
         Self::Copy(copy)
     }
+    pub(super) fn clone_prepared_for_session(
+        &self,
+        target_session: String,
+        logical_id: String,
+        artifact: Artifact,
+    ) -> Result<Self, StoreError> {
+        let Self::PreparedMaterial {
+            scope,
+            registration,
+            bytes,
+            provenance,
+            ..
+        } = self
+        else {
+            unreachable!("PreparedUpload always wraps PreparedMaterial");
+        };
+        let new_scope = SessionScope {
+            owner: scope.owner.clone(),
+            session: target_session,
+        };
+        let new_registration = Registration {
+            schema_version: SCHEMA_VERSION,
+            owner: new_scope.owner.clone(),
+            operation: logical_id.clone(),
+            record: PublishedArtifact {
+                artifact,
+                payload: registration.record.payload.clone(),
+            },
+            origin: Origin::Upload { logical_id },
+        };
+        new_registration.validate(&new_scope)?;
+        let body = ContentBlob::json(&new_registration)?;
+        Ok(Self::PreparedMaterial {
+            scope: new_scope,
+            registration: new_registration,
+            body,
+            bytes: Arc::clone(bytes),
+            provenance: provenance.clone(),
+        })
+    }
 }
 impl Statement for Write {
     type Value = PublishedArtifact;

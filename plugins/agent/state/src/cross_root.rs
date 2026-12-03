@@ -232,9 +232,7 @@ impl Query for NextOutgoingPerRoot {
                 .map(|i| format!("?{}", i + 3))
                 .collect::<Vec<_>>()
                 .join(",");
-            format!(
-                " AND COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'), '') NOT IN ({slots})"
-            )
+            format!(" AND target_root NOT IN ({slots})")
         };
         let mut base_params: Vec<SqlValue> = Vec::with_capacity(self.exclude_roots.len() + 3);
         base_params.push(owner.into());
@@ -244,12 +242,11 @@ impl Query for NextOutgoingPerRoot {
         }
         let limit_param_idx = base_params.len() + 1;
         let ready_sql = format!(
-            "SELECT op_id, COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'), ''),
-                    room, next_attempt, attempts, request_json
+            "SELECT op_id, target_root, room, next_attempt, attempts, request_json
              FROM (
                  SELECT op_id, target_root, room, next_attempt, attempts, request_json,
                         ROW_NUMBER() OVER (
-                            PARTITION BY COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'), '')
+                            PARTITION BY target_root
                             ORDER BY next_attempt ASC, op_id ASC
                         ) AS rn
                  FROM agent_cross_root_outbox
@@ -267,7 +264,7 @@ impl Query for NextOutgoingPerRoot {
             let mut rows = ready_stmt.query(params_from_iter(ready_params))?;
             while let Some(row) = rows.next()? {
                 let op_id: String = row.get(0)?;
-                let target_root: String = row.get(1)?;
+                let target_root: String = row.get::<_, Option<String>>(1)?.unwrap_or_default();
                 let room: Option<String> = row.get(2)?;
                 let next_attempt: i64 = row.get(3)?;
                 let attempts = u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(u32::MAX);
@@ -322,7 +319,7 @@ impl Statement for SetDispatch {
             } => db.execute(
                 "UPDATE agent_cross_root_outbox
                  SET next_attempt=?, attempts=attempts+1, last_error=?
-                 WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL",
+                 WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL AND remote_status IS NULL",
                 params![next_attempt, error, owner, self.op_id],
             )?,
             Dispatch::Settled(receipt) => {
@@ -330,7 +327,7 @@ impl Statement for SetDispatch {
                     .query_row(
                         "UPDATE agent_cross_root_outbox
                          SET next_attempt=NULL, last_error=NULL, receipt_json=?
-                         WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL RETURNING room",
+                         WHERE owner=? AND op_id=? AND next_attempt IS NOT NULL AND remote_status IS NULL RETURNING room",
                         params![serde_json::to_string(receipt)?, owner, self.op_id],
                         |row| row.get(0),
                     )
@@ -381,7 +378,7 @@ impl Statement for WakeRootOutbox {
             "UPDATE agent_cross_root_outbox
              SET next_attempt=?1, attempts=0
              WHERE owner=?2
-               AND COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'))=?3
+               AND target_root=?3
                AND next_attempt IS NOT NULL
                AND next_attempt > ?1",
             params![self.now, owner, self.target_root],
@@ -461,7 +458,7 @@ impl Statement for SettleRoomRemoteCompletion {
         };
         db.execute(
             "UPDATE agent_cross_root_outbox
-             SET remote_status=?1, last_error=?2
+             SET next_attempt=NULL, remote_status=?1, last_error=?2
              WHERE owner=?3 AND op_id=?4 AND room=?5",
             params![
                 self.status,
@@ -579,5 +576,106 @@ impl Statement for PublishCompletion {
 
     fn isolated_rejection(_: &StoreError) -> bool {
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_owner() -> RunOwner {
+        RunOwner {
+            deployment: Uuid::nil(),
+            namespace: maka_plugin_core::composition::InstanceId(vec![Uuid::nil()]),
+        }
+    }
+
+    fn open_db() -> Connection {
+        let db = Connection::open_in_memory().unwrap();
+        db.pragma_update(None, "foreign_keys", "ON").unwrap();
+        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
+            .iter()
+            .chain(crate::MIGRATIONS)
+            .copied()
+            .collect();
+        maka_event_log::migration::run(&db, &catalog).unwrap();
+        db
+    }
+
+    #[test]
+    fn completion_settling_before_dispatch_blocks_stale_retry_and_error_clear() {
+        let db = open_db();
+        db.execute(
+            "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+             VALUES('room-1', 'fp', 1, 1, 1, 0, '{}')",
+            [],
+        )
+        .unwrap();
+        let owner = test_owner();
+        db.execute(
+            "INSERT INTO agent_rooms(owner, session, revision) VALUES(?1, 'room-1', 1)",
+            [serde_json::to_string(&owner).unwrap()],
+        )
+        .unwrap();
+        let op_id = Uuid::new_v4();
+        let outgoing = Outgoing {
+            op_id,
+            request: serde_json::json!({
+                "operation": {
+                    "targetRoot": "root-b",
+                    "action": {
+                        "kind": "wake",
+                        "sourceRoomId": "room-1",
+                        "sourceMessageId": "msg-1",
+                        "targetSessionId": "worker-b"
+                    }
+                }
+            }),
+        };
+        outgoing.insert(&db, &owner, Some("room-1")).unwrap();
+
+        let settle = SettleRoomRemoteCompletion {
+            inbox: Inbox {
+                op_id: Uuid::new_v4(),
+                source_root: "root-b".into(),
+                digest: "sha256:test".into(),
+            },
+            owner: owner.clone(),
+            original_op_id: op_id,
+            session_id: "room-1".into(),
+            source_message_id: "msg-1".into(),
+            worker_session_id: "worker-b".into(),
+            status: "failed",
+            error: Some("worker crashed".into()),
+        };
+        settle.execute(&db).unwrap();
+
+        let late_retry = SetDispatch {
+            owner: owner.clone(),
+            op_id: op_id.to_string(),
+            result: Dispatch::RetryAt {
+                next_attempt: 99_999,
+                error: "stale ack timeout".into(),
+            },
+        };
+        assert!(!late_retry.execute(&db).unwrap().changed);
+
+        let late_settled = SetDispatch {
+            owner: owner.clone(),
+            op_id: op_id.to_string(),
+            result: Dispatch::Settled(serde_json::json!({"kind": "queued"})),
+        };
+        assert!(!late_settled.execute(&db).unwrap().changed);
+
+        let (next_attempt, remote_status, last_error): (Option<i64>, Option<String>, Option<String>) =
+            db.query_row(
+                "SELECT next_attempt, remote_status, last_error FROM agent_cross_root_outbox WHERE op_id=?1",
+                [op_id.to_string()],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(next_attempt, None);
+        assert_eq!(remote_status.as_deref(), Some("failed"));
+        assert_eq!(last_error.as_deref(), Some("worker crashed"));
     }
 }

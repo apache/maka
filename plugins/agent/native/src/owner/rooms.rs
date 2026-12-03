@@ -553,7 +553,10 @@ impl Owner {
         if input.expected_run_id.is_some() {
             return Err("agent_room_expected_run_unsupported".into());
         }
-        if input.message.trim().is_empty() && input.attachments.is_empty() {
+        if input.message.trim().is_empty()
+            && input.attachments.is_empty()
+            && relay.as_ref().is_none_or(|r| r.uploads.is_empty())
+        {
             return Err("agent_message_invalid".into());
         }
         let writer = self.message_writer(scope)?;

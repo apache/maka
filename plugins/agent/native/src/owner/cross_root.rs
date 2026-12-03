@@ -160,7 +160,7 @@ pub(super) struct RoomRelay {
 struct PreparedCrossRootAttachments {
     uploads: Vec<PreparedUpload>,
     refs: Vec<AttachmentRef>,
-    ingested_digests: BTreeSet<String>,
+    ingested_items: BTreeSet<(String, String)>,
 }
 
 impl Owner {
@@ -527,29 +527,29 @@ impl Owner {
         let target_session = target_session_id.to_owned();
         let run_owner = self.run_owner();
         tokio::task::spawn_blocking(move || {
-            let unpacked = unpack_attachment_bundle(&*bundle_resource, &cancellation, &stop)?;
+            let mut unpacked = unpack_attachment_bundle(&*bundle_resource, &cancellation, &stop)?;
             let mut uploads = Vec::with_capacity(manifests_owned.len());
             let mut refs = Vec::with_capacity(manifests_owned.len());
-            let mut ingested_digests = BTreeSet::new();
+            let mut ingested_items = BTreeSet::new();
             let mut seen_artifact_ids = BTreeSet::new();
             for manifest in manifests_owned {
-                let Some(bytes) = unpacked.get(&manifest.key) else {
+                let Some(bytes) = unpacked.remove(&manifest.key) else {
                     if strict {
                         return Err("agent_attachment_unavailable".into());
                     }
                     continue;
                 };
-                if bytes.len() as u64 != manifest.bytes || content_digest(bytes) != manifest.digest
+                if bytes.len() as u64 != manifest.bytes || content_digest(&bytes) != manifest.digest
                 {
                     return Err("agent_attachment_digest_mismatch".into());
                 }
-                let detected_mime = sniff_mime(&manifest.name, bytes);
                 let normalized = normalize_name(&manifest.name);
+                let detected_mime = sniff_mime(&normalized, &bytes);
                 let dedup_key = serde_json::to_vec(&(&manifest.digest, &normalized))
                     .map_err(|e| e.to_string())?;
                 let logical_id = format!("cross_root_{}", &content_digest(&dedup_key)[7..39]);
                 let id = upload_artifact_id(&target_session, &logical_id);
-                ingested_digests.insert(manifest.digest.clone());
+                ingested_items.insert((manifest.digest.clone(), normalized.clone()));
                 if !seen_artifact_ids.insert(id.clone()) {
                     continue;
                 }
@@ -592,7 +592,7 @@ impl Owner {
                     logical_id.clone(),
                     logical_id,
                     record,
-                    bytes.clone(),
+                    bytes,
                 )
                 .prepare_statement()
                 .map_err(|e| e.to_string())?;
@@ -602,7 +602,7 @@ impl Owner {
             Ok::<_, String>(PreparedCrossRootAttachments {
                 uploads,
                 refs,
-                ingested_digests,
+                ingested_items,
             })
         })
         .await
@@ -864,7 +864,8 @@ impl Owner {
                     .await?
                 };
                 for item in evidence {
-                    if !prepared_attachments.ingested_digests.contains(&item.digest) {
+                    let key = (item.digest.clone(), normalize_name(&item.name));
+                    if !prepared_attachments.ingested_items.contains(&key) {
                         message.push_str(&format!(
                             "\n\nPublished evidence: {} ({}, {} bytes) {}",
                             item.name, item.digest, item.bytes, item.uri
@@ -1220,6 +1221,7 @@ impl Owner {
             let mut inflight: FuturesUnordered<BoxFuture<'static, Result<(String, bool), String>>> =
                 FuturesUnordered::new();
             let mut inflight_roots: HashSet<String> = HashSet::new();
+            let mut pending_online_wakes: HashSet<String> = HashSet::new();
             loop {
                 let mut next_wake_delay: Option<Duration> = None;
                 if inflight.len() < MAX_INFLIGHT_ROOTS {
@@ -1287,6 +1289,19 @@ impl Owner {
                         match completed {
                             Ok((target_root, true)) => {
                                 inflight_roots.remove(&target_root);
+                                if pending_online_wakes.remove(&target_root)
+                                    && let Ok(writer) = owner.root_writer()
+                                    && let Ok(now) = clock()
+                                    && owner.producer().await.is_some()
+                                {
+                                    let _ = writer
+                                        .write(WakeRootOutbox {
+                                            owner: owner.run_owner(),
+                                            target_root,
+                                            now,
+                                        })
+                                        .await;
+                                }
                             }
                             Ok((_, false)) => return,
                             Err(error) => {
@@ -1299,7 +1314,9 @@ impl Owner {
                     result = changes.changed() => if result.is_err() { return; },
                     event = online_event => match event {
                         Some(Ok(root_id)) => {
-                            if let Ok(writer) = owner.root_writer()
+                            if inflight_roots.contains(&root_id) {
+                                pending_online_wakes.insert(root_id);
+                            } else if let Ok(writer) = owner.root_writer()
                                 && let Ok(now) = clock()
                                 && owner.producer().await.is_some()
                             {
