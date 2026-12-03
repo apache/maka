@@ -77,6 +77,7 @@ mod tray;
 mod view;
 mod window;
 mod window_close;
+mod window_icons;
 mod window_state;
 
 pub use nsh_core::{
@@ -86,6 +87,7 @@ pub use nsh_core::{
 pub use nsh_engine::{
     App, Bundle, ByteSize, CacheLocation, CacheOptions, CachePolicy, Limits, Root,
 };
+pub use window_icons::set_application_icon;
 pub use windows;
 
 #[cfg(feature = "dev")]

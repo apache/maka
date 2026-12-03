@@ -25,7 +25,9 @@ type Choices = { light: string; dark?: string };
 const key = 'appearance-app-icons';
 const defaults: Choices = { light: 'sky' };
 export const supportsAppIcon =
-  platform.os === 'macos' && platform.desktop && platform.idiom !== 'terminal';
+  (platform.os === 'macos' || platform.os === 'windows') &&
+  platform.desktop &&
+  platform.idiom !== 'terminal';
 
 function createAppIcons() {
   const choices = signal<Choices>(defaults);

@@ -10584,6 +10584,7 @@ dependencies = [
  "nsh-core",
  "nsh-engine",
  "nsh-js",
+ "nsh-platform-windows",
  "nsh-system-controls",
  "nsh-testing",
  "objc2 0.6.5",
