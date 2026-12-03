@@ -75,6 +75,7 @@ import type { Browsing, BrowserProject, BrowserScope, BrowserWorkspace } from '.
 import { ProjectMenuItems } from './ProjectActions';
 import type { SidebarProjectRemoveTarget } from './projectRegistration';
 import { SessionActions } from './SessionActions';
+import { evaluateAutoLoad, type AutoLoadRequest } from './scopedRoots';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 
 import {
@@ -615,63 +616,48 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   effect(() => {
     if (props.focusRequest()) untracked(focusBrowser);
   });
-  // Hidden rows can extend a page without making the List emit its end edge again.
-  const endRequest = signal<{
-    rows: number;
-    loaded: number;
-    scope: BrowserScope;
-    filter: ReturnType<Browsing['filter']>;
-  } | null>(null);
+  // Automatically load additional pages driven by visible-row progress and active paging
+  // demand (scroll-to-end or underfilled viewport) so large collapsed/capped projects never
+  // stall NSH List's onLoadMore on an unchanged row count.
+  const endRequest = signal<AutoLoadRequest<string> | null>(null);
+  const pagingContextKey = () => `${browser.scope()}:${browser.filter()}`;
   const loadMore = () => {
-    if (!choosingWorkspace())
+    if (!choosingWorkspace()) {
       endRequest.set({
-        rows: rowIds().length,
-        loaded: browser.sessions().length,
-        scope: browser.scope(),
-        filter: browser.filter(),
+        startVisibleRows: rowIds().length,
+        contextKey: pagingContextKey(),
+        pagesWithoutProgress: 0,
       });
-  };
-  const showOlder = () => {
-    const request = endRequest();
-    return (
-      platform.idiom !== 'terminal' &&
-      !!request &&
-      browser.hasMore() &&
-      !browser.error() &&
-      request.scope === browser.scope() &&
-      request.filter === browser.filter() &&
-      rowIds().length === request.rows &&
-      browser.sessions().length > request.loaded &&
-      groups().some(
-        (group) =>
-          !collapsed().has(group.key) &&
-          !expanded().has(group.key) &&
-          topLevelCount(group) > projectSessionLimit(group),
-      )
-    );
+    }
   };
   effect(() => {
-    const rows = rowIds().length;
     const requested = endRequest();
-    if (
-      requested &&
-      (browser.scope() !== requested.scope ||
-        browser.filter() !== requested.filter ||
-        rows > requested.rows)
-    ) {
+    const step = evaluateAutoLoad({
+      request: requested,
+      contextKey: pagingContextKey(),
+      visibleRows: rowIds().length,
+      viewportRows: Math.ceil(viewportHeight() / rowHeight()),
+      hasMore: browser.hasMore(),
+      loading: browser.loading(),
+      blocked: choosingWorkspace() || Boolean(browser.error()),
+    });
+    if (step.kind === 'clear') {
       endRequest.set(null);
       return;
     }
-    if (requested && rows < requested.rows) {
-      endRequest.set({ ...requested, rows });
+    if (step.kind === 'start') {
+      endRequest.set(step.next);
       return;
     }
-    if (choosingWorkspace() || browser.loading() || browser.error() || showOlder()) return;
-    if (!requested && browser.hasMore() && rows < Math.ceil(viewportHeight() / rowHeight())) {
-      loadMore();
-    } else if (requested) {
+    if (step.kind === 'fetch' && requested) {
       void browser.loadMore().then((result) => {
-        if (alive && endRequest() === requested && result === 'complete') endRequest.set(null);
+        if (!alive || endRequest() !== requested) return;
+        if (result === 'complete') endRequest.set(null);
+        else
+          endRequest.set({
+            ...requested,
+            pagesWithoutProgress: requested.pagesWithoutProgress + 1,
+          });
       });
     }
   });
@@ -1404,25 +1390,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         )}
         onLayout={({ bounds: frame }) => viewportHeight.set(frame.size.height)}
         onLoadMore={loadMore}
-        footer={() => (
-          <If when={showOlder()}>
-            <Button
-              onPress={loadMore}
-              style={{
-                height: 28,
-                justifyContent: 'center',
-                paddingHorizontal: 8,
-                borderRadius: radius(8),
-              }}
-              hoverStyle={{ backgroundColor: stateLayer('quiet') }}
-              focusStyle={quietFocusStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                {tr('Load older conversations')}
-              </Text>
-            </Button>
-          </If>
-        )}
         style={{
           flex: 1,
           minHeight: 32,

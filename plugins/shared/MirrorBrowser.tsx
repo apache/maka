@@ -93,6 +93,14 @@ export function MirrorBrowser(props: {
   const title = signal('');
   const failure = signal('');
   const busy = signal(false);
+  const scrollMetrics = signal({ offsetY: 0, contentHeight: 0, viewportHeight: 0 });
+  effect(() => {
+    if (searched() || cursor() === null || busy() || failure()) return;
+    const { offsetY, contentHeight, viewportHeight } = scrollMetrics();
+    if (viewportHeight > 0 && contentHeight - viewportHeight - offsetY <= 240) {
+      void load(true);
+    }
+  });
   const computer = () => props.session()?.rootId ?? props.rootId;
   const insetX = () => (props.embedded ? 0 : 16);
   const formatTime = (ms: number) => formatCompactTime(ms);
@@ -544,222 +552,233 @@ export function MirrorBrowser(props: {
         </View>
       </If>
 
-      <Scroll style={{ flex: 1, minHeight: 0 }}>
-        <If
-          when={props.session()}
-          else={
-            <View style={{ paddingHorizontal: props.embedded ? 0 : 8, paddingVertical: 8, gap: 4 }}>
-              <If
-                when={searched()}
-                else={
-                  <>
-                    <If when={project()}>
-                      <View style={{ alignItems: 'flex-start', paddingHorizontal: 4 }}>
-                        {actionButton(props.labels().back, () => project.set(null), {
-                          subtle: true,
-                        })}
-                      </View>
-                    </If>
-                    <If when={!project()}>
-                      <If
-                        when={projects()
-                          .flatMap((item) => item.checkouts)
-                          .some((row) => !props.rootId || row.rootId === props.rootId)}
-                      >
-                        {sectionTitle(props.labels().projects)}
-                        <Each
-                          of={projects()
-                            .flatMap((item) => item.checkouts)
-                            .filter((row) => !props.rootId || row.rootId === props.rootId)}
-                          key={({ rootId, projectId }) => JSON.stringify([rootId, projectId])}
-                        >
-                          {(row) =>
-                            listRow(
-                              row().name,
-                              () => project.set(row()),
-                              props.hostName(row().rootId),
-                              true,
-                            )
-                          }
-                        </Each>
-                      </If>
-                    </If>
-                    {sectionTitle(props.labels().sessions)}
-                    <Each
-                      of={sessions()}
-                      key={({ rootId, sessionId }) => JSON.stringify([rootId, sessionId])}
-                    >
-                      {(row) =>
-                        listRow(row().title, () => open(row()), props.hostName(row().rootId))
-                      }
-                    </Each>
-                    <If
-                      when={!busy() && !failure() && sessions().length === 0 && cursor() === null}
-                    >
-                      <Text
-                        style={{
-                          ...props.theme().type.secondary,
-                          color: props.theme().colors.muted,
-                          paddingHorizontal: 12,
-                          paddingVertical: 16,
-                        }}
-                      >
-                        {props.labels().empty}
-                      </Text>
-                    </If>
-                  </>
-                }
-              >
-                <Each
-                  of={hits()}
-                  key={({ rootId, sessionId }) => JSON.stringify([rootId, sessionId])}
-                >
-                  {(hit) =>
-                    listRow(
-                      hit().title,
-                      () => open(hit()),
-                      renderSnippet(hit().rootId, hit().snippet),
-                    )
-                  }
-                </Each>
-                <If when={!busy() && !failure() && hits().length === 0}>
-                  <Text
-                    style={{
-                      ...props.theme().type.secondary,
-                      color: props.theme().colors.muted,
-                      paddingHorizontal: 12,
-                      paddingVertical: 16,
-                    }}
-                  >
-                    {props.labels().empty}
-                  </Text>
-                </If>
-              </If>
-              <If when={!searched() && cursor() !== null && !busy() && !failure()}>
-                <View style={{ alignItems: 'flex-start', paddingHorizontal: 12, paddingTop: 8 }}>
-                  {actionButton(props.labels().next, () => void load(true))}
-                </View>
-              </If>
-            </View>
+      <Scroll
+        style={{ flex: 1, minHeight: 0 }}
+        onLayout={({ bounds: frame }) =>
+          scrollMetrics.update((prev) => ({ ...prev, viewportHeight: frame.size.height }))
+        }
+        onScroll={(event) => {
+          scrollMetrics.set({
+            offsetY: event.offset.y,
+            contentHeight: event.contentSize.height,
+            viewportHeight: event.size.height,
+          });
+        }}
+      >
+        <View
+          onLayout={({ bounds: frame }) =>
+            scrollMetrics.update((prev) => ({ ...prev, contentHeight: frame.size.height }))
           }
         >
-          <View
-            style={{
-              width: '100%',
-              maxWidth: 760,
-              alignSelf: 'center',
-              paddingHorizontal: 16,
-              paddingVertical: 16,
-              gap: 12,
-            }}
-          >
-            <If when={approvals().length}>
+          <If
+            when={props.session()}
+            else={
               <View
-                style={{
-                  backgroundColor: props.theme().colors.card,
-                  borderRadius: props.theme().radius(12),
-                  padding: 12,
-                  gap: 8,
-                }}
+                style={{ paddingHorizontal: props.embedded ? 0 : 8, paddingVertical: 8, gap: 4 }}
               >
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-                  <View
-                    style={{
-                      width: 6,
-                      height: 6,
-                      borderRadius: 3,
-                      backgroundColor: props.theme().colors.warning,
-                    }}
-                  />
-                  <Text
-                    style={{
-                      ...props.theme().type.secondary,
-                      fontWeight: '600',
-                      color: props.theme().colors.text,
-                    }}
-                  >
-                    {props.labels().pendingApprovals}
-                  </Text>
-                </View>
-                <Each of={approvals()} key={(approval) => approval.requestId}>
-                  {(approval) => (
-                    <View style={{ gap: 2 }}>
-                      <Text
-                        style={{
-                          ...props.theme().type.body,
-                          color: props.theme().colors.text,
-                        }}
+                <If
+                  when={searched()}
+                  else={
+                    <>
+                      <If when={project()}>
+                        <View style={{ alignItems: 'flex-start', paddingHorizontal: 4 }}>
+                          {actionButton(props.labels().back, () => project.set(null), {
+                            subtle: true,
+                          })}
+                        </View>
+                      </If>
+                      <If when={!project()}>
+                        <If
+                          when={projects()
+                            .flatMap((item) => item.checkouts)
+                            .some((row) => !props.rootId || row.rootId === props.rootId)}
+                        >
+                          {sectionTitle(props.labels().projects)}
+                          <Each
+                            of={projects()
+                              .flatMap((item) => item.checkouts)
+                              .filter((row) => !props.rootId || row.rootId === props.rootId)}
+                            key={({ rootId, projectId }) => JSON.stringify([rootId, projectId])}
+                          >
+                            {(row) =>
+                              listRow(
+                                row().name,
+                                () => project.set(row()),
+                                props.hostName(row().rootId),
+                                true,
+                              )
+                            }
+                          </Each>
+                        </If>
+                      </If>
+                      {sectionTitle(props.labels().sessions)}
+                      <Each
+                        of={sessions()}
+                        key={({ rootId, sessionId }) => JSON.stringify([rootId, sessionId])}
                       >
-                        {approval().summary}
-                      </Text>
+                        {(row) =>
+                          listRow(row().title, () => open(row()), props.hostName(row().rootId))
+                        }
+                      </Each>
+                      <If
+                        when={!busy() && !failure() && sessions().length === 0 && cursor() === null}
+                      >
+                        <Text
+                          style={{
+                            ...props.theme().type.secondary,
+                            color: props.theme().colors.muted,
+                            paddingHorizontal: 12,
+                            paddingVertical: 16,
+                          }}
+                        >
+                          {props.labels().empty}
+                        </Text>
+                      </If>
+                    </>
+                  }
+                >
+                  <Each
+                    of={hits()}
+                    key={({ rootId, sessionId }) => JSON.stringify([rootId, sessionId])}
+                  >
+                    {(hit) =>
+                      listRow(
+                        hit().title,
+                        () => open(hit()),
+                        renderSnippet(hit().rootId, hit().snippet),
+                      )
+                    }
+                  </Each>
+                  <If when={!busy() && !failure() && hits().length === 0}>
+                    <Text
+                      style={{
+                        ...props.theme().type.secondary,
+                        color: props.theme().colors.muted,
+                        paddingHorizontal: 12,
+                        paddingVertical: 16,
+                      }}
+                    >
+                      {props.labels().empty}
+                    </Text>
+                  </If>
+                </If>
+              </View>
+            }
+          >
+            <View
+              style={{
+                width: '100%',
+                maxWidth: 760,
+                alignSelf: 'center',
+                paddingHorizontal: 16,
+                paddingVertical: 16,
+                gap: 12,
+              }}
+            >
+              <If when={approvals().length}>
+                <View
+                  style={{
+                    backgroundColor: props.theme().colors.card,
+                    borderRadius: props.theme().radius(12),
+                    padding: 12,
+                    gap: 8,
+                  }}
+                >
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: props.theme().colors.warning,
+                      }}
+                    />
+                    <Text
+                      style={{
+                        ...props.theme().type.secondary,
+                        fontWeight: '600',
+                        color: props.theme().colors.text,
+                      }}
+                    >
+                      {props.labels().pendingApprovals}
+                    </Text>
+                  </View>
+                  <Each of={approvals()} key={(approval) => approval.requestId}>
+                    {(approval) => (
+                      <View style={{ gap: 2 }}>
+                        <Text
+                          style={{
+                            ...props.theme().type.body,
+                            color: props.theme().colors.text,
+                          }}
+                        >
+                          {approval().summary}
+                        </Text>
+                        <Text
+                          style={{
+                            ...props.theme().type.caption,
+                            color: props.theme().colors.muted,
+                          }}
+                        >
+                          {formatTime(approval().createdAtMs)}
+                        </Text>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
+              <Each of={messages()} key={(message) => message.messageId}>
+                {(message) => {
+                  const isUser = () => message().role === 'user';
+                  return (
+                    <View
+                      style={{
+                        alignSelf: isUser() ? 'flex-end' : 'stretch',
+                        maxWidth: isUser() ? '85%' : '100%',
+                        backgroundColor: isUser() ? props.theme().colors.card : undefined,
+                        borderRadius: props.theme().radius(12),
+                        paddingHorizontal: isUser() ? 12 : 4,
+                        paddingVertical: isUser() ? 8 : 4,
+                        gap: 4,
+                      }}
+                    >
                       <Text
                         style={{
                           ...props.theme().type.caption,
                           color: props.theme().colors.muted,
                         }}
                       >
-                        {formatTime(approval().createdAtMs)}
+                        {isUser()
+                          ? props.labels().user
+                          : message().role === 'assistant'
+                            ? props.labels().assistant
+                            : message().role}
+                        {message().createdAtMs != null &&
+                          ` · ${formatTime(message().createdAtMs!)}`}
                       </Text>
+                      <If
+                        when={!isUser() && Boolean(props.renderMarkdown)}
+                        else={
+                          <Text
+                            style={{
+                              ...props.theme().type.body,
+                              color: props.theme().colors.text,
+                              userSelect: 'text',
+                            }}
+                          >
+                            {message().bodyText}
+                          </Text>
+                        }
+                      >
+                        {props.renderMarkdown!(message().bodyText, message())}
+                      </If>
                     </View>
-                  )}
-                </Each>
-              </View>
-            </If>
-            <Each of={messages()} key={(message) => message.messageId}>
-              {(message) => {
-                const isUser = () => message().role === 'user';
-                return (
-                  <View
-                    style={{
-                      alignSelf: isUser() ? 'flex-end' : 'stretch',
-                      maxWidth: isUser() ? '85%' : '100%',
-                      backgroundColor: isUser() ? props.theme().colors.card : undefined,
-                      borderRadius: props.theme().radius(12),
-                      paddingHorizontal: isUser() ? 12 : 4,
-                      paddingVertical: isUser() ? 8 : 4,
-                      gap: 4,
-                    }}
-                  >
-                    <Text
-                      style={{
-                        ...props.theme().type.caption,
-                        color: props.theme().colors.muted,
-                      }}
-                    >
-                      {isUser()
-                        ? props.labels().user
-                        : message().role === 'assistant'
-                          ? props.labels().assistant
-                          : message().role}
-                      {message().createdAtMs != null && ` · ${formatTime(message().createdAtMs!)}`}
-                    </Text>
-                    <If
-                      when={!isUser() && Boolean(props.renderMarkdown)}
-                      else={
-                        <Text
-                          style={{
-                            ...props.theme().type.body,
-                            color: props.theme().colors.text,
-                            userSelect: 'text',
-                          }}
-                        >
-                          {message().bodyText}
-                        </Text>
-                      }
-                    >
-                      {props.renderMarkdown!(message().bodyText, message())}
-                    </If>
-                  </View>
-                );
-              }}
-            </Each>
-            <If when={!searched() && cursor() !== null && !busy() && !failure()}>
-              <View style={{ alignItems: 'flex-start', paddingTop: 4 }}>
-                {actionButton(props.labels().next, () => void load(true))}
-              </View>
-            </If>
-          </View>
-        </If>
+                  );
+                }}
+              </Each>
+            </View>
+          </If>
+        </View>
       </Scroll>
 
       <If when={props.session()}>
