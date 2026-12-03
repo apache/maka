@@ -3468,6 +3468,7 @@ export function createConversationUi(
                   ? { flexShrink: 1, minHeight: 0 }
                   : {
                       flex: 1,
+                      flexDirection: 'column',
                       minHeight: 0,
                       display: automationsOpen() ? 'none' : 'flex',
                     }
