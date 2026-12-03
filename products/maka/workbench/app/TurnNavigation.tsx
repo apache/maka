@@ -44,6 +44,7 @@ import {
   layered,
   quietFocusStyle,
   richTooltipStyle,
+  stateLayer,
   tooltipTextStyle,
 } from './ui';
 import { Icon } from './Icon';
@@ -325,7 +326,8 @@ function NavigationMark(props: {
         alignItems: 'center',
         justifyContent: 'center',
       }}
-      focusVisibleStyle={quietFocusStyle()}
+      // A mark is too small to ring: keyboard focus lays the hover layer behind it.
+      focusVisibleStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <TurnMark active={props.active} busy={props.busy} distance={props.distance} />
     </Button>
