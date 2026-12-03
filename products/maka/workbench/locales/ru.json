@@ -3438,5 +3438,12 @@
   "Confirm this code matches on the new device.": "Убедитесь, что этот код совпадает на новом устройстве.",
   "This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.": "Этот компьютер подключился как Host, но сервер устаревшей версии не привязал настольный клиент автоматически.",
   "Enter Root ID, endpoint URL, and Bearer token.": "Введите Root ID, URL конечной точки и токен Bearer.",
-  "Connected computer.": "Компьютер подключён."
+  "Connected computer.": "Компьютер подключён.",
+  "Host + Client (different servers)": "Хост + Клиент (разные серверы)",
+  "Host only": "Только хост",
+  "This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.": "Этот хост зарегистрирован на {hostServer}, а настольный клиент подключён к {clientServer}.",
+  "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "Этот компьютер зарегистрирован как хост, но настольное приложение ещё не подключено как клиент. Вставьте ссылку-приглашение устройства ниже для подключения.",
+  "Invalid server membership": "Недействительная регистрация на сервере",
+  "Attach Desktop client (invitation link)": "Подключить настольный клиент (ссылка-приглашение)",
+  "Connect Desktop client": "Подключить настольный клиент"
 }

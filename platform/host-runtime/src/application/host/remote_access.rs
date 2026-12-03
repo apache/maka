@@ -250,6 +250,8 @@ pub struct BuiltinServerStatus {
     pub admin_token: Option<String>,
     pub error: Option<String>,
     pub blocked_reason: Option<BuiltinServerBlockedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 impl BuiltinServerStatus {

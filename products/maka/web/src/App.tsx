@@ -476,7 +476,7 @@ export function App() {
               title={tr('Language')}
               value={locale}
               onChange={(e) => setLocale(e.target.value as Locale)}
-              className="max-w-[132px] cursor-pointer truncate bg-transparent pr-1 text-xs font-medium text-inherit focus:outline-none"
+              className="max-w-[132px] cursor-pointer truncate rounded bg-transparent pr-1 text-xs font-medium text-inherit focus:outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
               {SUPPORTED_LOCALES.map((entry) => (
                 <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">

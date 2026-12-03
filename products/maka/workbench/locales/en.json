@@ -3438,5 +3438,12 @@
   "Confirm this code matches on the new device.": "Confirm this code matches on the new device.",
   "This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.": "This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.",
   "Enter Root ID, endpoint URL, and Bearer token.": "Enter Root ID, endpoint URL, and Bearer token.",
-  "Connected computer.": "Connected computer."
+  "Connected computer.": "Connected computer.",
+  "Host + Client (different servers)": "Host + Client (different servers)",
+  "Host only": "Host only",
+  "This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.": "This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.",
+  "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.",
+  "Invalid server membership": "Invalid server membership",
+  "Attach Desktop client (invitation link)": "Attach Desktop client (invitation link)",
+  "Connect Desktop client": "Connect Desktop client"
 }

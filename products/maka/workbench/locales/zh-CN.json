@@ -3438,5 +3438,12 @@
   "Confirm this code matches on the new device.": "请确认新设备上显示的校验码与此一致。",
   "This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.": "本机已作为 Host 加入，但该服务器版本较旧，未能自动挂载当前桌面客户端。",
   "Enter Root ID, endpoint URL, and Bearer token.": "请输入 Root ID、端点 URL 与 Bearer 令牌。",
-  "Connected computer.": "已连接电脑。"
+  "Connected computer.": "已连接电脑。",
+  "Host + Client (different servers)": "Host + 客户端（不同服务器）",
+  "Host only": "仅 Host",
+  "This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.": "本机 Host 已加入 {hostServer}，但当前桌面客户端连接在 {clientServer}。",
+  "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "这台电脑已作为 Host 入网，但当前桌面客户端尚未挂载。在下方粘贴设备邀请链接即可连接。",
+  "Invalid server membership": "服务器成员配置无效",
+  "Attach Desktop client (invitation link)": "挂载桌面客户端（邀请链接）",
+  "Connect Desktop client": "连接桌面客户端"
 }

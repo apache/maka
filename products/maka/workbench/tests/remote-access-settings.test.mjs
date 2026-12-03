@@ -477,3 +477,75 @@ test('unified join detects invite role hint, joins atomically, and leave resets 
   assert.equal(owner.confirmingLeave(), false);
   assert.equal(owner.mode(), 'off');
 });
+
+test('mode switcher discards uncommitted builtin draft, triggers leave on Off, and isolates server scopes', async (t) => {
+  const { owner } = await setup(t);
+
+  // 1. Clicking Host a Server then switching to Join without saving must discard builtinDirty.
+  owner.setMode('builtin');
+  assert.equal(owner.builtinDirty(), true);
+  owner.setMode('join');
+  assert.equal(owner.builtinDirty(), false);
+  assert.equal(owner.builtinDraft()?.enabled, false);
+
+  // 2. When connected client-only to external server A, clicking Off opens Leave confirmation
+  //    instead of hiding the Leave button in a fake Off view.
+  globalThis.remoteFixture.fleetServerStatus = async () => ({
+    serverUrl: 'https://server-a.example/',
+    builtinAttached: false,
+    builtinInstanceId: null,
+    devicePeerId: 'self-peer',
+  });
+  const scopesRequested = [];
+  globalThis.remoteFixture.serverDirectory = async (scope) => {
+    scopesRequested.push(scope);
+    if (scope === 'builtin') {
+      throw new Error('Built-in Maka Server is not attached');
+    }
+    return {
+      directoryRevision: 3,
+      hosts: [],
+      devices: [{ peerId: 'self-peer', displayName: 'My Mac', role: 'control', joinedAtMs: 1 }],
+    };
+  };
+  await owner.refresh();
+  assert.equal(owner.mode(), 'join');
+  owner.setMode('off');
+  assert.equal(owner.confirmingLeave(), true);
+  assert.equal(owner.mode(), 'join');
+  owner.cancelLeaveServer();
+
+  // 3. Managed relay cliOverride=true without blockedReason='cliOverride' must NOT lock the mode switcher,
+  //    and builtin directory errors must stay isolated to builtin scope without falling back to external server A.
+  globalThis.remoteFixture.remoteAccessStatus = async () => ({
+    config: { enabled: false, relayOnly: false, relays: [] },
+    status: 'connected',
+    peerId: 'host-peer',
+    connectedRelays: ['https://127.0.0.1:3340/'],
+    sas: null,
+    inviteState: null,
+    error: null,
+    cliOverride: true,
+    externalServer: null,
+  });
+  globalThis.remoteFixture.builtinServerStatus = async () => ({
+    config: { enabled: true, apiPort: 3341, relayPort: 3340, bindMode: 'localOnly', allowInsecureHttp: false },
+    state: 'running',
+    webUrl: 'http://127.0.0.1:3341/',
+    localWebUrl: 'http://127.0.0.1:3341/',
+    localApiUrl: 'http://127.0.0.1:3341/',
+    serverUrl: 'http://127.0.0.1:3341/',
+    certSha256: null,
+    adminToken: 'adm',
+    error: null,
+    blockedReason: null,
+    instanceId: 'inst-b',
+  });
+  await owner.refresh();
+  assert.equal(owner.cliLaunchOverride(), false);
+  assert.equal(owner.directoryFor('builtin'), null);
+  assert.match(owner.directoryErrorFor('builtin'), /not attached/);
+  assert.equal(owner.directoryFor('external')?.directoryRevision, 3);
+  assert.ok(scopesRequested.includes('builtin'));
+  assert.ok(scopesRequested.includes('external'));
+});

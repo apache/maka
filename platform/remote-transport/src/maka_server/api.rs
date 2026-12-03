@@ -180,6 +180,7 @@ async fn health(State(api): State<Api>) -> ApiResult<Json<Health>> {
         ok: true,
         directory_revision,
         relay_urls: api.public.relay_urls.clone(),
+        server_url: Some(api.public.server_url.clone()),
     }))
 }
 

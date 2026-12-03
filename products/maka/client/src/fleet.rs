@@ -30,10 +30,10 @@ use maka_plugin_core::operation::{
 use maka_remote_client::{
     DeviceIdentity, FleetRouter, MirrorRequest, PendingOperationJournal, RemoteCallHandle,
     RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, ServerConnection,
-    ServerDirectorySnapshot, ServerEnrollment, ServerPeerId, TlsTrust,
+    ServerDirectorySnapshot, ServerEnrollment, ServerPeerId, ServerReadError, TlsTrust,
     sign_device_enrollment_proof,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -77,12 +77,31 @@ pub struct WebSocketRoot {
     pub client_instance: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServerScope {
+    Builtin,
+    External,
+}
+
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetServerStatus {
-    pub server_url: String,
-    pub ephemeral: bool,
+    /// Persisted external Maka Server URL when this Desktop is enrolled as a client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_url: Option<String>,
+    /// True when this Desktop has an active ephemeral attachment to its own Built-in Server.
+    pub builtin_attached: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub builtin_instance_id: Option<String>,
+    /// Local Desktop client's Ed25519 peer ID.
     pub device_peer_id: String,
+}
+
+#[derive(Clone)]
+struct EphemeralAttachment {
+    instance_id: String,
+    connection: ServerConnection,
 }
 
 /// The shell's original IPC scope and its independently admitted remote Roots.
@@ -91,9 +110,9 @@ pub struct FleetClient {
     remotes: Arc<StdMutex<BTreeMap<RootId, Registration>>>,
     mutations: OnceCell<RemoteMutations>,
     server: OnceCell<StdMutex<Option<ServerConnection>>>,
-    /// In-memory connection to this Desktop's own running Built-in Maka Server.
+    /// In-memory connection to this Desktop's own running Built-in Maka Server, keyed by instance_id.
     /// Never overwrites persisted external `server.json` and drops cleanly when Built-in Server stops.
-    ephemeral_server: StdMutex<Option<ServerConnection>>,
+    ephemeral_server: StdMutex<Option<EphemeralAttachment>>,
     server_update: Mutex<()>,
     revoked: StdMutex<HashSet<RootId>>,
     shutdown: CancellationToken,
@@ -348,9 +367,9 @@ impl FleetClient {
             .map_err(error)?
     }
 
-    async fn active_server(&self) -> Result<Option<(ServerConnection, bool)>> {
+    async fn active_server(&self) -> Result<Option<(ServerConnection, Option<String>)>> {
         if let Some(ephemeral) = self.ephemeral_server.lock().unwrap().clone() {
-            return Ok(Some((ephemeral, true)));
+            return Ok(Some((ephemeral.connection, Some(ephemeral.instance_id))));
         }
         Ok(self
             .server()
@@ -358,7 +377,49 @@ impl FleetClient {
             .lock()
             .unwrap()
             .clone()
-            .map(|server| (server, false)))
+            .map(|server| (server, None)))
+    }
+
+    async fn server_for_scope(
+        &self,
+        scope: ServerScope,
+    ) -> Result<(ServerConnection, Option<String>)> {
+        match scope {
+            ServerScope::Builtin => {
+                let ephemeral = self
+                    .ephemeral_server
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or("Built-in Maka Server is not attached to this Desktop")?;
+                Ok((ephemeral.connection, Some(ephemeral.instance_id)))
+            }
+            ServerScope::External => {
+                let server = self
+                    .server()
+                    .await?
+                    .lock()
+                    .unwrap()
+                    .clone()
+                    .ok_or("Not connected to an external Maka Server")?;
+                Ok((server, None))
+            }
+        }
+    }
+
+    fn invalidate_ephemeral_if_unauthorized(
+        &self,
+        instance_id: Option<&str>,
+        err: &ServerReadError,
+    ) {
+        if let Some(id) = instance_id
+            && err.is_unauthorized()
+        {
+            let mut guard = self.ephemeral_server.lock().unwrap();
+            if guard.as_ref().is_some_and(|a| a.instance_id == id) {
+                *guard = None;
+            }
+        }
     }
 
     fn clear_server_managed_remotes(&self) {
@@ -431,16 +492,25 @@ impl FleetClient {
         Ok(())
     }
 
-    pub async fn connect_builtin_server(&self, input: ServerEnrollment) -> Result<()> {
-        let _update = self.server_update.lock().await;
-        let target_url = input.server_url.trim_end_matches('/');
-        if self
-            .ephemeral_server
+    pub fn is_builtin_connected(&self, instance_id: &str, target_url: &str) -> bool {
+        let target = target_url.trim_end_matches('/');
+        self.ephemeral_server
             .lock()
             .unwrap()
             .as_ref()
-            .is_some_and(|existing| existing.server_url().trim_end_matches('/') == target_url)
-        {
+            .is_some_and(|existing| {
+                existing.instance_id == instance_id
+                    && existing.connection.server_url().trim_end_matches('/') == target
+            })
+    }
+
+    pub async fn connect_builtin_server(
+        &self,
+        instance_id: String,
+        input: ServerEnrollment,
+    ) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        if self.is_builtin_connected(&instance_id, &input.server_url) {
             return Ok(());
         }
         let identity = self.device_identity().await?;
@@ -448,7 +518,10 @@ impl FleetClient {
             .await
             .map_err(error)?;
         self.clear_server_managed_remotes();
-        *self.ephemeral_server.lock().unwrap() = Some(server);
+        *self.ephemeral_server.lock().unwrap() = Some(EphemeralAttachment {
+            instance_id,
+            connection: server,
+        });
         Ok(())
     }
 
@@ -473,59 +546,81 @@ impl FleetClient {
         Ok(())
     }
 
-    pub async fn server_status(&self) -> Result<Option<FleetServerStatus>> {
-        let Some((server, ephemeral)) = self.active_server().await? else {
-            return Ok(None);
-        };
+    pub async fn server_status(&self) -> Result<FleetServerStatus> {
+        let external_url = self
+            .server()
+            .await?
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|server| server.server_url().to_owned());
+        let builtin_instance_id = self
+            .ephemeral_server
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|ephemeral| ephemeral.instance_id.clone());
         let identity = self.device_identity().await?;
-        Ok(Some(FleetServerStatus {
-            server_url: server.server_url().to_owned(),
-            ephemeral,
+        Ok(FleetServerStatus {
+            server_url: external_url,
+            builtin_attached: builtin_instance_id.is_some(),
+            builtin_instance_id,
             device_peer_id: identity.public_key().to_string(),
-        }))
+        })
     }
 
-    pub async fn server_directory(&self) -> Result<ServerDirectorySnapshot> {
-        let (server, _) = self
-            .active_server()
-            .await?
-            .ok_or("Maka Server is not configured")?;
-        server.snapshot().await.map_err(error)
+    pub async fn server_directory(&self, scope: ServerScope) -> Result<ServerDirectorySnapshot> {
+        let (server, instance_id) = self.server_for_scope(scope).await?;
+        server.snapshot().await.map_err(|err| {
+            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+            error(err)
+        })
     }
 
-    pub async fn revoke_server_host(&self, root_id: &str, purge_mirror: bool) -> Result<bool> {
-        let (server, _) = self
-            .active_server()
-            .await?
-            .ok_or("Maka Server is not configured")?;
+    pub async fn revoke_server_host(
+        &self,
+        scope: ServerScope,
+        root_id: &str,
+        purge_mirror: bool,
+    ) -> Result<bool> {
+        let (server, instance_id) = self.server_for_scope(scope).await?;
         server
             .revoke_host(root_id, purge_mirror)
             .await
-            .map_err(error)
+            .map_err(|err| {
+                self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+                error(err)
+            })
     }
 
-    pub async fn revoke_server_device(&self, peer_id: &str) -> Result<bool> {
-        let (server, _) = self
-            .active_server()
-            .await?
-            .ok_or("Maka Server is not configured")?;
-        server.revoke_device(peer_id).await.map_err(error)
+    pub async fn revoke_server_device(&self, scope: ServerScope, peer_id: &str) -> Result<bool> {
+        let (server, instance_id) = self.server_for_scope(scope).await?;
+        server.revoke_device(peer_id).await.map_err(|err| {
+            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+            error(err)
+        })
     }
 
     pub async fn mirror(&self, request: MirrorRequest) -> Result<Value> {
-        let (server, _) = self
+        let (server, instance_id) = self
             .active_server()
             .await?
             .ok_or("Maka Server is not configured")?;
-        server.mirror(request).await.map_err(error)
+        server.mirror(request).await.map_err(|err| {
+            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+            error(err)
+        })
     }
 
     pub async fn refresh_directory(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
-        let Some((server, _)) = self.active_server().await? else {
+        let Some((server, instance_id)) = self.active_server().await? else {
             return Ok(());
         };
-        let directory = Arc::new(server.directory().await.map_err(error)?);
+        let directory = Arc::new(server.directory().await.map_err(|err| {
+            self.invalidate_ephemeral_if_unauthorized(instance_id.as_deref(), &err);
+            error(err)
+        })?);
         self.revoked
             .lock()
             .unwrap()

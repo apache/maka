@@ -685,12 +685,19 @@ pub(super) async fn supervise(
                     ));
                     continue;
                 }
-                let previous = std::mem::replace(&mut routing, ActiveRouting::Saved(None));
+                // Keep routing behind SavedBlockedOnRevocation while tearing down so an early
+                // failure can never allow manual saved relays to start with stale server peer grants.
+                let previous =
+                    std::mem::replace(&mut routing, ActiveRouting::SavedBlockedOnRevocation);
                 if let Err(error) = previous.stop().await {
                     log::warn!("error stopping managed Maka Server routing on leave: {error}");
                 }
-                if let Ok(Some(existing)) =
-                    Membership::load(host.root_owner().canonical_path().to_owned()).await
+                let existing_membership =
+                    Membership::load(host.root_owner().canonical_path().to_owned())
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some(existing) = existing_membership.as_ref()
                     && let Ok(client) = existing.client()
                 {
                     let _ = tokio::time::timeout(
@@ -700,10 +707,32 @@ pub(super) async fn supervise(
                     .await;
                 }
                 if let Err(error) = Membership::remove(host.root_owner().clone()).await {
+                    if let Some(existing) = existing_membership {
+                        routing = ActiveRouting::Managed(start_sync(
+                            product,
+                            socket,
+                            &ingress,
+                            &stop,
+                            existing,
+                            router.clone(),
+                        ));
+                    }
                     let _ = reply.send(Err(error.to_string()));
                     continue;
                 }
-                host.set_external_server_status(None);
+                if let Err(error) = config_sync::clear_adopted(host.root_owner()).await {
+                    let msg = format!(
+                        "Removed server membership, but failed to clear adopted shared config: {error}"
+                    );
+                    host.set_builtin_server_status(BuiltinServerStatus {
+                        config: active_builtin_config.clone(),
+                        state: BuiltinServerState::Error,
+                        error: Some(msg.clone()),
+                        ..Default::default()
+                    });
+                    let _ = reply.send(Err(msg));
+                    continue;
+                }
                 let (next_routing, clear_err) =
                     start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
                 routing = next_routing;
@@ -720,6 +749,7 @@ pub(super) async fn supervise(
                     let _ = reply.send(Err(msg));
                     continue;
                 }
+                host.set_external_server_status(None);
                 host.set_builtin_server_status(BuiltinServerStatus {
                     config: active_builtin_config.clone(),
                     state: BuiltinServerState::Stopped,

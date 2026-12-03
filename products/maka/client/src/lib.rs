@@ -22,7 +22,7 @@ mod fleet;
 mod journal;
 pub use fleet::{
     FleetClient, FleetServerStatus, PendingRootMutation, RootInfo, RootKind, RootMutation,
-    RootScope, RootSubscription, WebSocketRoot,
+    RootScope, RootSubscription, ServerScope, WebSocketRoot,
 };
 pub use journal::{
     Draft, DraftAttachment, DraftEdit, DraftKey, DraftReference, Journal, Operation, RecentModel,

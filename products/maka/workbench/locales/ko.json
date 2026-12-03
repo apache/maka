@@ -3438,5 +3438,12 @@
   "Confirm this code matches on the new device.": "새 기기에 표시된 코드와 일치하는지 확인하세요.",
   "This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.": "이 컴퓨터가 Host로 참가했지만 서버 버전이 오래되어 데스크톱 클라이언트가 자동으로 연결되지 않았습니다.",
   "Enter Root ID, endpoint URL, and Bearer token.": "Root ID, 엔드포인트 URL 및 Bearer 토큰을 입력하세요.",
-  "Connected computer.": "컴퓨터에 연결되었습니다."
+  "Connected computer.": "컴퓨터에 연결되었습니다.",
+  "Host + Client (different servers)": "호스트 + 클라이언트(서로 다른 서버)",
+  "Host only": "호스트 전용",
+  "This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.": "이 호스트는 {hostServer}에 등록되어 있으며, 데스크톱 클라이언트는 {clientServer}에 연결되어 있습니다.",
+  "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "이 컴퓨터는 호스트로 등록되어 있지만 데스크톱 앱은 아직 클라이언트로 연결되지 않았습니다. 아래에 기기 초대 링크를 붙여넣어 연결하세요.",
+  "Invalid server membership": "잘못된 서버 멤버십",
+  "Attach Desktop client (invitation link)": "데스크톱 클라이언트 연결(초대 링크)",
+  "Connect Desktop client": "데스크톱 클라이언트 연결"
 }

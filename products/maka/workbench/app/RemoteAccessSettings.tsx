@@ -40,6 +40,7 @@ import {
   builtinDraftUsesHttps,
   type RemoteAccessMode,
   type RemoteAccessSettingsOwner,
+  type ServerScope,
 } from './remoteAccessSettingsState';
 import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 
@@ -172,7 +173,7 @@ function RemoteAccessForm({ owner }: Props) {
           <SettingsSection
             title={tr('Remote Access')}
             note={
-              live().cliOverride
+              owner.cliLaunchOverride()
                 ? tr('Relay settings are controlled by Host launch flags.')
                 : tr(
                     'Connect your computers, browsers, and phones through a Maka Server so all your sessions stay reachable from one place.',
@@ -183,7 +184,7 @@ function RemoteAccessForm({ owner }: Props) {
               <SettingsSegmented
                 label={tr('Mode')}
                 value={mode()}
-                disabled={owner.anyBusy() || live().cliOverride}
+                disabled={owner.anyBusy() || owner.cliLaunchOverride()}
                 choices={[
                   { value: 'off', title: tr('Off') },
                   {
@@ -248,14 +249,14 @@ function RemoteAccessForm({ owner }: Props) {
         <If when={mode() === 'builtin'}>
           <BuiltinServerSection owner={owner} />
           <If when={owner.builtinStatus()?.state === 'running'}>
-            <ServerMembersSection owner={owner} />
+            <ServerMembersSection owner={owner} scope="builtin" />
           </If>
         </If>
 
         <If when={mode() === 'join'}>
           <JoinServerSection owner={owner} />
-          <If when={owner.externalServer() || (owner.fleetServer() && !owner.fleetServer()!.ephemeral)}>
-            <ServerMembersSection owner={owner} />
+          <If when={owner.fleetServer()?.serverUrl}>
+            <ServerMembersSection owner={owner} scope="external" />
           </If>
         </If>
 
@@ -448,7 +449,6 @@ function RemoteAccessForm({ owner }: Props) {
               </Each>
             </SettingsAnchor>
 
-            <RowLine />
             <SettingsRow
               label={tr('Connect computer manually (WebSocket)')}
               description={tr('Direct wss:// connection using a provisioned Root ID and Bearer token.')}
@@ -697,8 +697,11 @@ function BuiltinServerSection({ owner }: Props) {
                 <If when={invite()!.role !== 'host' && qrModules()}>
                   <View style={{ alignItems: 'center', paddingVertical: 8 }}>
                     <Canvas
-                      width={(qrModules()!.length + 8) * qrModuleSize()}
-                      height={(qrModules()!.length + 8) * qrModuleSize()}
+                      accessibilityElementsHidden
+                      style={{
+                        width: (qrModules()!.length + 8) * qrModuleSize(),
+                        height: (qrModules()!.length + 8) * qrModuleSize(),
+                      }}
                       draw={(ctx) => {
                         const grid = qrModules();
                         if (!grid) return;
@@ -721,7 +724,14 @@ function BuiltinServerSection({ owner }: Props) {
                 <SettingsRow
                   label={tr('Invitation link')}
                   detail={
-                    <Text style={{ ...peerIdStyle, color: C.muted }} numberOfLines={2}>
+                    <Text
+                      style={{
+                        ...peerIdStyle,
+                        color: C.muted,
+                        numberOfLines: 2,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
                       {invite()!.inviteUri}
                     </Text>
                   }
@@ -736,7 +746,14 @@ function BuiltinServerSection({ owner }: Props) {
                   <SettingsRow
                     label={tr('Headless CLI command')}
                     detail={
-                      <Text style={{ ...peerIdStyle, color: C.muted }} numberOfLines={2}>
+                      <Text
+                        style={{
+                          ...peerIdStyle,
+                          color: C.muted,
+                          numberOfLines: 2,
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
                         {invite()!.cliCommand!}
                       </Text>
                     }
@@ -1019,12 +1036,49 @@ function BuiltinServerSection({ owner }: Props) {
   );
 }
 
+function normalizeOrigin(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
 function JoinServerSection({ owner }: Props) {
   const showJoinAdvanced = signal(false);
   const ext = () => owner.externalServer();
-  const fleet = () => owner.fleetServer();
-  const joinedExternal = () => Boolean(ext() || (fleet() && !fleet()!.ephemeral));
-  const serverUrl = () => ext()?.serverUrl ?? fleet()?.serverUrl ?? '';
+  const externalClientUrl = () => owner.fleetServer()?.serverUrl ?? null;
+  const invalidMembership = () => owner.builtinStatus()?.blockedReason === 'invalidMembership';
+  const joinedExternal = () =>
+    Boolean(ext() || externalClientUrl() || invalidMembership());
+  const hostOnly = () => Boolean(ext() && !externalClientUrl());
+  const sameServer = () =>
+    Boolean(
+      ext() &&
+        externalClientUrl() &&
+        normalizeOrigin(ext()!.serverUrl) === normalizeOrigin(externalClientUrl()!),
+    );
+  const serverUrl = () => ext()?.serverUrl ?? externalClientUrl() ?? '';
+
+  const roleBadge = () => {
+    if (ext() && externalClientUrl()) {
+      return sameServer() ? tr('Host + Client') : tr('Host + Client (different servers)');
+    }
+    if (ext()) return tr('Host only');
+    return tr('Client only');
+  };
+  const roleDescription = () => {
+    if (ext() && externalClientUrl()) {
+      return sameServer()
+        ? tr('This computer is enrolled as a Host and connected as a Desktop client.')
+        : tr(
+            'This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.',
+            { hostServer: ext()!.serverUrl, clientServer: externalClientUrl()! },
+          );
+    }
+    if (ext()) {
+      return tr(
+        'This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.',
+      );
+    }
+    return tr('Connected as a Desktop client only (this computer is not exposed as a Host).');
+  };
 
   return (
     <SettingsSection
@@ -1036,7 +1090,11 @@ function JoinServerSection({ owner }: Props) {
       <If when={joinedExternal()}>
         <SettingsRow
           label={tr('Server URL')}
-          detail={<Text style={{ ...peerIdStyle, color: C.muted }}>{serverUrl()}</Text>}
+          detail={
+            <Text style={{ ...peerIdStyle, color: C.muted }}>
+              {serverUrl() || tr('Invalid server membership')}
+            </Text>
+          }
           trailing={
             <SettingsButton
               label={tr('Leave Server')}
@@ -1046,19 +1104,23 @@ function JoinServerSection({ owner }: Props) {
             />
           }
         />
-        <SettingsRow
-          label={tr('Role on this server')}
-          description={
-            ext()
-              ? tr('This computer is enrolled as a Host and connected as a Desktop client.')
-              : tr('Connected as a Desktop client only (this computer is not exposed as a Host).')
-          }
-          trailing={
-            <Text style={{ ...captionTextStyle, color: C.success, fontWeight: fontWeights.medium }}>
-              {ext() ? tr('Host + Client') : tr('Client only')}
-            </Text>
-          }
-        />
+        <If when={ext() || externalClientUrl()}>
+          <SettingsRow
+            label={tr('Role on this server')}
+            description={roleDescription()}
+            trailing={
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: hostOnly() ? C.warning : C.success,
+                  fontWeight: fontWeights.medium,
+                }}
+              >
+                {roleBadge()}
+              </Text>
+            }
+          />
+        </If>
         <If when={ext()}>
           <SettingsRow
             label={tr('Server sync')}
@@ -1070,23 +1132,25 @@ function JoinServerSection({ owner }: Props) {
         </If>
       </If>
 
-      <If when={!joinedExternal()}>
+      <If when={!joinedExternal() || hostOnly()}>
         <SettingsInput
-          label={tr('Invitation link')}
+          label={hostOnly() ? tr('Attach Desktop client (invitation link)') : tr('Invitation link')}
           placeholder="maka://server/v1?url=…"
           value={owner.joinInviteLink()}
           disabled={owner.joinBusy()}
           change={owner.setJoinInviteLink}
         />
-        <SettingsSwitch
-          label={tr('Expose this computer as a Host')}
-          description={tr(
-            'Enroll this computer so your other devices can reach it, and connect this Desktop app in one step.',
-          )}
-          checked={owner.joinExposeAsHost()}
-          disabled={owner.joinBusy()}
-          onPress={() => owner.setJoinExposeAsHost(!owner.joinExposeAsHost())}
-        />
+        <If when={!hostOnly()}>
+          <SettingsSwitch
+            label={tr('Expose this computer as a Host')}
+            description={tr(
+              'Enroll this computer so your other devices can reach it, and connect this Desktop app in one step.',
+            )}
+            checked={owner.joinExposeAsHost()}
+            disabled={owner.joinBusy()}
+            onPress={() => owner.setJoinExposeAsHost(!owner.joinExposeAsHost())}
+          />
+        </If>
         <SettingsInput
           label={tr('Computer name (optional)')}
           placeholder="MacBook Pro"
@@ -1105,7 +1169,7 @@ function JoinServerSection({ owner }: Props) {
           }
         />
         <If when={showJoinAdvanced()}>
-          <If when={owner.joinExposeAsHost()}>
+          <If when={!hostOnly() && owner.joinExposeAsHost()}>
             <SettingsSwitch
               label={tr('Mirror local conversations')}
               checked={!owner.joinNoMirror()}
@@ -1130,7 +1194,13 @@ function JoinServerSection({ owner }: Props) {
           label=""
           trailing={
             <SettingsButton
-              label={owner.joinBusy() ? tr('Joining…') : tr('Join Maka Server')}
+              label={
+                owner.joinBusy()
+                  ? tr('Joining…')
+                  : hostOnly()
+                    ? tr('Connect Desktop client')
+                    : tr('Join Maka Server')
+              }
               disabled={owner.joinBusy() || !owner.joinInviteLink().trim()}
               onPress={() => void owner.joinServer()}
             />
@@ -1148,77 +1218,99 @@ function JoinServerSection({ owner }: Props) {
   );
 }
 
-function ServerMembersSection({ owner }: Props) {
-  const dir = () => owner.serverDirectory();
-  const canRevoke = () => owner.canRevokeServerMembers();
+function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) {
+  const dir = () => owner.directoryFor(scope);
+  const dirError = () => owner.directoryErrorFor(scope);
+  const canRevoke = () => owner.canRevokeServerMembers(scope);
+  const selfPeerId = () => owner.fleetServer()?.devicePeerId ?? '';
   const hostNameFor = (rootId: string) =>
     dir()?.hosts.find((h) => h.rootId === rootId)?.displayName ?? null;
 
   return (
-    <If when={dir()}>
+    <If when={dir() || dirError()}>
       <SettingsSection title={tr('Computers & devices on this server')}>
-        <If when={dir()!.hosts.length === 0}>
-          <SettingsRow label={tr('No computers enrolled yet.')} />
+        <If when={dirError()}>
+          <SettingsRow
+            label={tr('Error')}
+            description={dirError()!}
+            tone="danger"
+            trailing={
+              <SettingsButton
+                label={tr('Retry')}
+                disabled={owner.anyBusy()}
+                onPress={owner.refresh}
+              />
+            }
+          />
         </If>
-        <Each of={dir()!.hosts} key={(item) => item.rootId}>
-          {(item) => (
-            <SettingsRow
-              label={item().displayName}
-              description={[
-                item().online ? tr('Online') : tr('Offline'),
-                shortPeerId(item().rootId),
-              ].join(' · ')}
-              trailing={
-                <If when={canRevoke()}>
-                  <SettingsButton
-                    label={tr('Revoke')}
-                    tone="danger"
-                    disabled={owner.serverRevokeBusy()}
-                    onPress={() =>
-                      owner.requestServerRevoke({
-                        kind: 'host',
-                        rootId: item().rootId,
-                        displayName: item().displayName,
-                      })
-                    }
-                  />
-                </If>
-              }
-            />
-          )}
-        </Each>
-        <If when={dir()!.devices.length > 0}>
-          <RowLine />
+        <If when={dir()}>
+          <If when={dir()!.hosts.length === 0}>
+            <SettingsRow label={tr('No computers enrolled yet.')} />
+          </If>
+          <Each of={dir()!.hosts} key={(item) => item.rootId}>
+            {(item) => (
+              <SettingsRow
+                label={item().displayName}
+                description={[
+                  item().online ? tr('Online') : tr('Offline'),
+                  shortPeerId(item().rootId),
+                ].join(' · ')}
+                trailing={
+                  <If when={canRevoke()}>
+                    <SettingsButton
+                      label={tr('Revoke')}
+                      tone="danger"
+                      disabled={owner.serverRevokeBusy()}
+                      onPress={() =>
+                        owner.requestServerRevoke({
+                          kind: 'host',
+                          scope,
+                          rootId: item().rootId,
+                          displayName: item().displayName,
+                        })
+                      }
+                    />
+                  </If>
+                }
+              />
+            )}
+          </Each>
+          <Each of={dir()!.devices} key={(item) => item.peerId}>
+            {(item) => {
+              const isSelf = () => item().peerId === selfPeerId();
+              return (
+                <SettingsRow
+                  label={item().displayName}
+                  description={[
+                    item().role === 'control' ? tr('Control') : tr('Device'),
+                    isSelf()
+                      ? tr('This computer')
+                      : item().hostRootId && hostNameFor(item().hostRootId!)
+                        ? hostNameFor(item().hostRootId!)!
+                        : shortPeerId(item().peerId),
+                  ].join(' · ')}
+                  trailing={
+                    <If when={canRevoke() && !isSelf()}>
+                      <SettingsButton
+                        label={tr('Revoke')}
+                        tone="danger"
+                        disabled={owner.serverRevokeBusy()}
+                        onPress={() =>
+                          owner.requestServerRevoke({
+                            kind: 'device',
+                            scope,
+                            peerId: item().peerId,
+                            displayName: item().displayName,
+                          })
+                        }
+                      />
+                    </If>
+                  }
+                />
+              );
+            }}
+          </Each>
         </If>
-        <Each of={dir()!.devices} key={(item) => item.peerId}>
-          {(item) => (
-            <SettingsRow
-              label={item().displayName}
-              description={[
-                item().role === 'control' ? tr('Control') : tr('Device'),
-                item().hostRootId && hostNameFor(item().hostRootId!)
-                  ? hostNameFor(item().hostRootId!)!
-                  : shortPeerId(item().peerId),
-              ].join(' · ')}
-              trailing={
-                <If when={canRevoke()}>
-                  <SettingsButton
-                    label={tr('Revoke')}
-                    tone="danger"
-                    disabled={owner.serverRevokeBusy()}
-                    onPress={() =>
-                      owner.requestServerRevoke({
-                        kind: 'device',
-                        peerId: item().peerId,
-                        displayName: item().displayName,
-                      })
-                    }
-                  />
-                </If>
-              }
-            />
-          )}
-        </Each>
       </SettingsSection>
     </If>
   );
@@ -1268,8 +1360,11 @@ function Pairing({ owner }: Props) {
         <If when={code()}>
           <View style={{ alignItems: 'center', paddingVertical: 8 }}>
             <Canvas
-              width={(code()!.length + 8) * moduleSize()}
-              height={(code()!.length + 8) * moduleSize()}
+              accessibilityElementsHidden
+              style={{
+                width: (code()!.length + 8) * moduleSize(),
+                height: (code()!.length + 8) * moduleSize(),
+              }}
               draw={(ctx) => {
                 const grid = code();
                 if (!grid) return;

@@ -132,11 +132,13 @@ impl BuiltinRunning {
                 let mut parts = vec![
                     "maka host join".to_owned(),
                     shell_quote(&invite.server_url),
-                    "--invite".to_owned(),
+                    "--token".to_owned(),
                     shell_quote(&invite.token),
+                    "--root".to_owned(),
+                    "~/.maka/root".to_owned(),
                 ];
                 if let Some(pin) = invite.cert_sha256.as_deref() {
-                    parts.push("--pin".to_owned());
+                    parts.push("--cert-sha256".to_owned());
                     parts.push(shell_quote(pin));
                 }
                 if self.allow_insecure_http && invite.server_url.starts_with("http://") {
@@ -177,6 +179,21 @@ impl BuiltinRunning {
             Err(error) => Err(error.into()),
         }
     }
+}
+
+async fn pick_loopback_http_port(config: &BuiltinServerConfig) -> u16 {
+    let preferred = config.api_port.checked_add(1000).unwrap_or(0);
+    if preferred >= 1024
+        && preferred != config.api_port
+        && preferred != config.relay_port
+        && config.quic_port != Some(preferred)
+        && tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, preferred))
+            .await
+            .is_ok()
+    {
+        return preferred;
+    }
+    0
 }
 
 fn shell_quote(value: &str) -> String {
@@ -506,10 +523,14 @@ pub(super) async fn start(
             config
                 .quic_port
                 .map(|port| SocketAddr::from((bind_ip, port))),
-            // Also bind a loopback-only ephemeral HTTP listener so local Desktop Web UI clicks
-            // and local FleetClient ephemeral attachment work with zero browser cert warnings
-            // while external URLs, invitations, and remote relays remain strictly HTTPS.
-            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
+            // Also bind a loopback-only HTTP listener (preferring a deterministic port to keep
+            // local Web Console localStorage stable across restarts, falling back to ephemeral :0)
+            // so local Desktop Web UI clicks and local FleetClient attachment work with zero
+            // browser cert warnings while external URLs, invitations, and relays stay HTTPS.
+            Some(SocketAddr::from((
+                Ipv4Addr::LOCALHOST,
+                pick_loopback_http_port(&config).await,
+            ))),
             Some(SocketAddr::from((bind_ip, config.api_port))),
             Some(tls),
             staged,
@@ -680,6 +701,7 @@ pub(super) async fn start(
         admin_token: Some(admin_token),
         error: None,
         blocked_reason: None,
+        instance_id: Some(uuid::Uuid::new_v4().to_string()),
     };
 
     let inviter = server.inviter();

@@ -81,15 +81,37 @@ export function SignInView(props: {
         const targetUrl = new URL(parsed.serverUrl);
         const targetOrigin = targetUrl.origin;
         if (targetOrigin !== window.location.origin) {
-          setMismatchOrigin(
-            targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:' ? targetOrigin : null,
-          );
-          setError(
-            props.tr('This invite belongs to {origin}. Open that server to join.', {
-              origin: targetOrigin,
-            }),
-          );
-          return;
+          // When opened over the built-in server's loopback HTTP listener, verify via
+          // same-origin /api/v1/health whether this listener belongs to the exact same
+          // server instance that issued the HTTPS invite before accepting it locally.
+          let sameInstanceLoopback = false;
+          const host = window.location.hostname;
+          if (host === '127.0.0.1' || host === 'localhost' || host === '[::1]' || host === '::1') {
+            try {
+              const healthRes = await fetch('/api/v1/health', { cache: 'no-store' });
+              if (healthRes.ok) {
+                const health = (await healthRes.json()) as { serverUrl?: string };
+                if (health.serverUrl && new URL(health.serverUrl).origin === targetOrigin) {
+                  sameInstanceLoopback = true;
+                }
+              }
+            } catch {
+              sameInstanceLoopback = false;
+            }
+          }
+          if (!sameInstanceLoopback) {
+            setMismatchOrigin(
+              targetUrl.protocol === 'http:' || targetUrl.protocol === 'https:'
+                ? targetOrigin
+                : null,
+            );
+            setError(
+              props.tr('This invite belongs to {origin}. Open that server to join.', {
+                origin: targetOrigin,
+              }),
+            );
+            return;
+          }
         }
         inviteToken = parsed.inviteToken;
       }
@@ -146,7 +168,7 @@ export function SignInView(props: {
               title={props.tr('Language')}
               value={props.locale}
               onChange={(e) => props.onChangeLocale(e.target.value as Locale)}
-              className="max-w-[116px] cursor-pointer truncate bg-transparent text-xs font-medium text-inherit focus:outline-none"
+              className="max-w-[116px] cursor-pointer truncate rounded bg-transparent text-xs font-medium text-inherit focus:outline-none focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
               {SUPPORTED_LOCALES.map((entry) => (
                 <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">

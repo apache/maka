@@ -3438,5 +3438,12 @@
   "Confirm this code matches on the new device.": "Confirme que este código corresponde no novo dispositivo.",
   "This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.": "Este computador entrou como Host, mas o servidor é de uma versão anterior e não vinculou este cliente desktop automaticamente.",
   "Enter Root ID, endpoint URL, and Bearer token.": "Informe o Root ID, a URL do endpoint e o token Bearer.",
-  "Connected computer.": "Computador conectado."
+  "Connected computer.": "Computador conectado.",
+  "Host + Client (different servers)": "Host + Cliente (servidores diferentes)",
+  "Host only": "Somente host",
+  "This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.": "Este host está registrado em {hostServer}, enquanto este cliente desktop está conectado a {clientServer}.",
+  "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "Este computador está registrado como host, mas este app desktop ainda não está conectado como cliente. Cole um link de convite de dispositivo abaixo para conectar.",
+  "Invalid server membership": "Associação ao servidor inválida",
+  "Attach Desktop client (invitation link)": "Conectar cliente desktop (link de convite)",
+  "Connect Desktop client": "Conectar cliente desktop"
 }

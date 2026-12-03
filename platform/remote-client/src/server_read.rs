@@ -55,6 +55,12 @@ pub enum ServerReadError {
     Storage(#[from] io::Error),
 }
 
+impl ServerReadError {
+    pub fn is_unauthorized(&self) -> bool {
+        matches!(self, Self::Status(StatusCode::UNAUTHORIZED))
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MirrorReadFilter<'a> {
     pub repo_identity: Option<&'a str>,

@@ -3438,5 +3438,12 @@
   "Confirm this code matches on the new device.": "新しいデバイスに表示されるコードと一致することを確認してください。",
   "This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.": "このコンピューターは Host として参加しましたが、サーバーのバージョンが古いためデスクトップクライアントは自動接続されませんでした。",
   "Enter Root ID, endpoint URL, and Bearer token.": "Root ID、エンドポイント URL、Bearer トークンを入力してください。",
-  "Connected computer.": "コンピューターに接続しました。"
+  "Connected computer.": "コンピューターに接続しました。",
+  "Host + Client (different servers)": "ホスト + クライアント（別のサーバー）",
+  "Host only": "ホストのみ",
+  "This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.": "このホストは {hostServer} に登録されていますが、デスクトップクライアントは {clientServer} に接続されています。",
+  "This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.": "このコンピューターはホストとして登録されていますが、デスクトップアプリはまだクライアントとして接続されていません。下の欄にデバイス招待リンクを貼り付けて接続してください。",
+  "Invalid server membership": "サーバーメンバーシップが無効です",
+  "Attach Desktop client (invitation link)": "デスクトップクライアントを接続（招待リンク）",
+  "Connect Desktop client": "デスクトップクライアントを接続"
 }

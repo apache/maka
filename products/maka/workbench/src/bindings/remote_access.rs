@@ -23,8 +23,8 @@ use maka_host_runtime::application::host::{
     PeerPairingOptions, default_host_name,
     protocol::{Request, Response},
     remote_access::{
-        BuiltinServerConfig, BuiltinServerInviteRequest, BuiltinServerInviteRole,
-        BuiltinServerState, JoinServer, RemoteAccessUpdate, ServerTrust,
+        BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerInviteRequest,
+        BuiltinServerInviteRole, BuiltinServerState, JoinServer, RemoteAccessUpdate, ServerTrust,
     },
 };
 use nsh_core::{JsonValue, prelude::Instance};
@@ -65,34 +65,50 @@ fn default_true() -> bool {
     true
 }
 
+pub(super) fn parse_server_scope(raw: &str) -> Result<maka_app_client::ServerScope, String> {
+    match raw {
+        "builtin" => Ok(maka_app_client::ServerScope::Builtin),
+        "external" => Ok(maka_app_client::ServerScope::External),
+        _ => Err(format!("invalid Maka Server scope: {raw}")),
+    }
+}
+
 /// Keep Desktop's ephemeral FleetClient connection aligned with the local Built-in Maka Server.
 /// Never touches persisted external `server.json` on disk.
-pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) {
-    let Ok(Response::BuiltinServerStatus(Ok(status))) = owner
+pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) -> Result<(), String> {
+    let status = match owner
         .client()
         .local_owner_control(Request::BuiltinServerStatus)
         .await
-    else {
-        return;
+        .map_err(|error| error.to_string())?
+    {
+        Response::BuiltinServerStatus(value) => value?,
+        _ => return Err("unexpected built-in server status response".into()),
     };
     if status.state != BuiltinServerState::Running {
         let _ = owner.fleet.disconnect_builtin_server().await;
-        return;
+        return Ok(());
     }
-    let (connect_url, cert_sha256) = if let Some(local_api) = status.local_api_url.clone() {
-        (local_api, None)
-    } else if let Some(server_url) = status.server_url.clone() {
-        (server_url, status.cert_sha256.clone())
-    } else {
-        return;
-    };
-    if let Ok(Some(current)) = owner.fleet.server_status().await
-        && current.ephemeral
-        && current.server_url.trim_end_matches('/') == connect_url.trim_end_matches('/')
-    {
-        return;
+    let instance_id = status
+        .instance_id
+        .clone()
+        .ok_or("built-in Maka Server status is missing an instance identifier")?;
+    let (connect_url, cert_sha256, allow_insecure_http) =
+        if let Some(local_api) = status.local_api_url.clone() {
+            (local_api, None, status.config.allow_insecure_http)
+        } else if let Some(server_url) = status.server_url.clone() {
+            (
+                server_url,
+                status.cert_sha256.clone(),
+                status.config.allow_insecure_http,
+            )
+        } else {
+            return Err("built-in Maka Server is running without an API URL".into());
+        };
+    if owner.fleet.is_builtin_connected(&instance_id, &connect_url) {
+        return Ok(());
     }
-    let Ok(Response::BuiltinServerInvited(Ok(invite))) = owner
+    let invite = match owner
         .client()
         .local_owner_control(Request::BuiltinServerInvite(BuiltinServerInviteRequest {
             role: BuiltinServerInviteRole::Device,
@@ -102,19 +118,24 @@ pub(super) async fn sync_builtin_fleet(owner: &Arc<Owner>) {
             control: true,
         }))
         .await
-    else {
-        return;
+        .map_err(|error| error.to_string())?
+    {
+        Response::BuiltinServerInvited(value) => value?,
+        _ => return Err("unexpected built-in server invite response".into()),
     };
-    let _ = owner
+    owner
         .fleet
-        .connect_builtin_server(ServerEnrollment {
-            server_url: connect_url,
-            invite_token: invite.token,
-            cert_sha256,
-            device_name: default_host_name(),
-            allow_insecure_http: false,
-        })
-        .await;
+        .connect_builtin_server(
+            instance_id,
+            ServerEnrollment {
+                server_url: connect_url,
+                invite_token: invite.token,
+                cert_sha256,
+                device_name: default_host_name(),
+                allow_insecure_http,
+            },
+        )
+        .await
 }
 
 pub(super) async fn update_builtin_server(
@@ -136,7 +157,10 @@ pub(super) async fn update_builtin_server(
             Response::BuiltinServerUpdated(value) => value?,
             _ => return Err("unexpected built-in server response".into()),
         };
-        sync_builtin_fleet(&owner).await;
+        // Always drop any prior ephemeral attachment when the built-in server configuration
+        // is updated so switching state_dir on the same port cannot reuse stale credentials.
+        let _ = owner.fleet.disconnect_builtin_server().await;
+        let _ = sync_builtin_fleet(&owner).await;
         let _ = owner.fleet.refresh_directory().await;
         to_value(status).map_err(|error| error.to_string())
     })
@@ -245,14 +269,25 @@ pub(super) async fn leave_maka_server(this: Instance<ApplicationHost>) -> Result
         .ok_or("Remote Access requires the desktop's local Host")?;
     drop(this);
     execute(owner.clone(), async move {
-        let has_host_membership = matches!(
-            owner
-                .client()
-                .local_owner_control(Request::RemoteAccessStatus { invite_id: None })
-                .await,
-            Ok(Response::RemoteAccessStatus(Ok(status))) if status.external_server.is_some()
-        );
-        if has_host_membership {
+        let remote_status = match owner
+            .client()
+            .local_owner_control(Request::RemoteAccessStatus { invite_id: None })
+            .await?
+        {
+            Response::RemoteAccessStatus(value) => value?,
+            _ => return Err("unexpected Remote Access status response".into()),
+        };
+        let builtin_status = match owner
+            .client()
+            .local_owner_control(Request::BuiltinServerStatus)
+            .await?
+        {
+            Response::BuiltinServerStatus(value) => value?,
+            _ => return Err("unexpected built-in server status response".into()),
+        };
+        let needs_host_leave = remote_status.external_server.is_some()
+            || builtin_status.blocked_reason == Some(BuiltinServerBlockedReason::InvalidMembership);
+        if needs_host_leave {
             match owner
                 .client()
                 .local_owner_control(Request::LeaveServer)

@@ -3658,7 +3658,50 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
             Some(BuiltinServerBlockedReason::ExternalServer)
         );
 
-        // LeaveServer removes external membership and immediately unblocks Built-in Server.
+        // Publish a shared skill on the external server and wait for the joined Host to adopt it,
+        // then verify LeaveServer removes both membership AND Server-owned shared-config.json!
+        {
+            use sha2::Digest as _;
+            let md = "---
+name: external-leave-skill
+description: cleared on leave
+---
+body";
+            api.publish_config(
+                admin,
+                &maka_remote_transport::maka_server::PublishConfig {
+                    expected_revision: 0,
+                    config: maka_remote_transport::maka_server::SharedConfig {
+                        skills: vec![maka_remote_transport::maka_server::SharedSkill {
+                            name: "external-leave-skill".into(),
+                            markdown: md.into(),
+                            sha256: hex::encode(sha2::Sha256::digest(md.as_bytes())),
+                        }],
+                        ..Default::default()
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            tokio::time::timeout(Duration::from_secs(15), async {
+                loop {
+                    let mut snap = maka_skills::DiscoverySnapshot::default();
+                    if snap.include_shared_skills(&sandbox.root, 0).is_ok()
+                        && snap
+                            .inventory
+                            .iter()
+                            .any(|s| s.location.id == "external-leave-skill")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            })
+            .await
+            .expect("joined Host did not adopt external shared skill before leave");
+        }
+
+        // LeaveServer removes external membership, clears adopted shared skills, and unblocks Built-in Server.
         Client::leave_server(socket, epoch).await.unwrap();
         let status_left = Client::remote_access_status(socket, epoch, None)
             .await
@@ -3666,6 +3709,14 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
         assert!(status_left.external_server.is_none());
         let unblocked = Client::builtin_server_status(socket, epoch).await.unwrap();
         assert!(unblocked.blocked_reason.is_none());
+        {
+            let mut snap = maka_skills::DiscoverySnapshot::default();
+            snap.include_shared_skills(&sandbox.root, 0).unwrap();
+            assert!(
+                snap.inventory.is_empty(),
+                "LeaveServer must clear Server-owned shared-config.json so external shared skills disappear"
+            );
+        }
 
         // Start Built-in Server in LAN HTTPS mode: must expose BOTH HTTPS web_url AND loopback local_web_url,
         // and mint in-place Host + Device invites via BuiltinServerInvite IPC!
@@ -3706,9 +3757,20 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
             .clone()
             .expect("LAN HTTPS built-in server must expose loopback local_web_url");
         assert!(local_web.starts_with("http://127.0.0.1:"));
-        // Verify loopback HTTP listener serves /api/v1/health cleanly with zero TLS errors.
+        // Verify loopback HTTP listener serves /api/v1/health cleanly with zero TLS errors
+        // AND publishes the canonical HTTPS server_url so the local Web UI can verify same-instance invites.
         let local_client = MakaServerClient::new(&local_web, TlsTrust::System).unwrap();
-        assert!(local_client.health().await.unwrap().ok);
+        let local_health = local_client.health().await.unwrap();
+        assert!(local_health.ok);
+        assert_eq!(
+            local_health.server_url.as_deref(),
+            builtin.server_url.as_deref(),
+            "loopback /api/v1/health must publish the canonical server_url for same-instance invite verification"
+        );
+        assert!(
+            builtin.instance_id.is_some(),
+            "running Built-in Server must publish an instance_id"
+        );
 
         let inv_host = Client::builtin_server_invite(
             socket,
@@ -3725,11 +3787,34 @@ async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() 
         .unwrap();
         assert!(inv_host.invite_uri.starts_with("maka://server/v1?"));
         assert!(inv_host.invite_uri.contains("role=host"));
+        let cli_cmd = inv_host
+            .cli_command
+            .as_deref()
+            .expect("host invite must include a headless CLI command");
+        // Execute the exact generated CLI arguments against the real maka binary (substituting
+        // only the placeholder ~/.maka/root directory) to prove clap parsing + TLS pin + join work!
+        let second_root = tempfile::tempdir().unwrap();
+        let cli_args: Vec<String> = cli_cmd
+            .split_whitespace()
+            .skip(1) // drop leading "maka"
+            .map(|arg| {
+                let unquoted = arg.trim_matches('\'');
+                if unquoted == "~/.maka/root" {
+                    second_root.path().display().to_string()
+                } else {
+                    unquoted.to_owned()
+                }
+            })
+            .collect();
+        let join_output = Command::new(env!("CARGO_BIN_EXE_maka"))
+            .args(&cli_args)
+            .output()
+            .await
+            .unwrap();
         assert!(
-            inv_host
-                .cli_command
-                .as_deref()
-                .is_some_and(|cmd| cmd.contains("maka host join") && cmd.contains("--pin"))
+            join_output.status.success(),
+            "generated CLI command must execute cleanly via real maka binary: cmd={cli_cmd} stderr={}",
+            String::from_utf8_lossy(&join_output.stderr)
         );
 
         let inv_dev = Client::builtin_server_invite(
