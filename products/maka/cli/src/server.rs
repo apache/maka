@@ -19,7 +19,7 @@
 
 mod membership;
 
-pub(super) use membership::{Membership, enroll};
+pub(super) use membership::{Membership, enroll, enroll_builtin_local};
 
 use clap::{Args, Subcommand, ValueEnum};
 use maka_host_runtime::{
@@ -688,7 +688,7 @@ impl ServerUp {
     }
 }
 
-fn embedded_web_assets() -> &'static [WebAsset] {
+pub(crate) fn embedded_web_assets() -> &'static [WebAsset] {
     static ASSETS: std::sync::LazyLock<Vec<WebAsset>> = std::sync::LazyLock::new(|| {
         maka_server_web::ASSETS
             .iter()

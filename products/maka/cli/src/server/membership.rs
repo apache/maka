@@ -53,6 +53,9 @@ pub(crate) struct Membership {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) allow_insecure_http: bool,
     trust: ServerTrust,
+    /// Built-in Maka Server self-membership lives in memory only; never overwrite external maka-server.json.
+    #[serde(skip)]
+    pub(crate) ephemeral: bool,
 }
 
 impl Membership {
@@ -135,7 +138,9 @@ impl Membership {
             ..self.clone()
         };
         updated.relays()?;
-        updated.persist(owner).await?;
+        if !self.ephemeral {
+            updated.persist(owner).await?;
+        }
         *self = updated;
         Ok(true)
     }
@@ -264,6 +269,27 @@ pub(super) async fn join_local(
     membership.persist(owner).await
 }
 
+pub(crate) async fn enroll_builtin_local(
+    owner: &RootOwner,
+    identity: &DeviceIdentity,
+    server: &MakaServer,
+    server_url: &str,
+    trust: ServerTrust,
+    allow_insecure_http: bool,
+) -> Result<Membership, HostError> {
+    let root_id: RegisteredRootId = owner.root_id().parse()?;
+    let peer_id = identity.public_key().to_string();
+    let joined = server
+        .join_local_host(identity, root_id.clone(), root_name(owner.canonical_path()))
+        .await?;
+    let mut membership =
+        Membership::from_enrollment(root_id, peer_id.try_into()?, server_url, trust, joined);
+    membership.allow_insecure_http = allow_insecure_http;
+    membership.ephemeral = true;
+    membership.relays()?;
+    Ok(membership)
+}
+
 impl Membership {
     fn from_enrollment(
         root_id: RegisteredRootId,
@@ -283,6 +309,7 @@ impl Membership {
             no_config_sync: false,
             allow_insecure_http: false,
             trust,
+            ephemeral: false,
         }
     }
 }

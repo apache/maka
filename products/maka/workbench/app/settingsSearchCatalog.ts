@@ -92,6 +92,12 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['connection-status', 'Connection status', '远程连接状态'],
     ['remote-access', 'Remote Access', '远程访问'],
     ['host-peer-id', 'Host Peer ID', '主机标识'],
+    ['maka-server', 'Maka Server', 'Maka Server'],
+    [
+      'expose-maka-server',
+      'Expose this computer as a Maka Server',
+      '将此电脑作为 Maka Server 提供访问',
+    ],
   ],
   plugins: [
     ['maka-plugins', 'Maka plugins', '已安装插件'],

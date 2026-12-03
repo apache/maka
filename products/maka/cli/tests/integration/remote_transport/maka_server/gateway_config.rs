@@ -1548,3 +1548,220 @@ async fn web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami() {
     .await
     .expect("web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami timed out");
 }
+
+#[tokio::test]
+async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restart_and_stops() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState,
+    };
+
+    tokio::time::timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready, client) = start_host(&sandbox).await;
+        let socket = Path::new(ready["socketPath"].as_str().unwrap());
+        let epoch = client.epoch();
+
+        // Pick two free ephemeral loopback ports.
+        let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let api_port = api_listener.local_addr().unwrap().port();
+        let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        drop(api_listener);
+        drop(relay_listener);
+
+        let initial = Client::builtin_server_status(socket, epoch).await.unwrap();
+        assert_eq!(initial.state, BuiltinServerState::Stopped);
+
+        let enabled = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::LocalOnly,
+                advertise_host: None,
+                allow_insecure_http: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(enabled.state, BuiltinServerState::Running);
+        let web_url = enabled.web_url.clone().expect("web_url when running");
+        let server_url = enabled.server_url.clone().expect("server_url when running");
+        let admin_token = enabled.admin_token.clone().expect("admin_token when running");
+
+        let http = reqwest::Client::new();
+        let html = http.get(&web_url).send().await.unwrap();
+        assert_eq!(html.status(), StatusCode::OK);
+        assert!(html.text().await.unwrap().contains(r#"<div id="root">"#));
+
+        // Local Host must automatically enroll and appear online in its own directory.
+        let dir_url = format!("{}/api/v1/directory", server_url.trim_end_matches('/'));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let dir: Value = http
+                .get(&dir_url)
+                .bearer_auth(&admin_token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let online = dir["hosts"]
+                .as_array()
+                .is_some_and(|hosts| hosts.iter().any(|h| h["online"] == true));
+            if online {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "local Host did not come online in built-in Maka Server directory: {dir}"
+            );
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+
+        // Restart Host -> built-in server must auto-start with the same admin token and re-enroll.
+        drop(client);
+        stop(host_child).await;
+
+        let (host_child_2, ready_2, client_2) = start_host(&sandbox).await;
+        let socket_2 = Path::new(ready_2["socketPath"].as_str().unwrap());
+        let epoch_2 = client_2.epoch();
+        let restored = Client::builtin_server_status(socket_2, epoch_2).await.unwrap();
+        assert_eq!(restored.state, BuiltinServerState::Running);
+        assert_eq!(restored.admin_token.as_deref(), Some(admin_token.as_str()));
+        assert_eq!(restored.web_url.as_deref(), Some(web_url.as_str()));
+        assert_eq!(
+            http.get(&web_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Switching to a busy port fails cleanly and restores the previously running server.
+        let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_port = occupied.local_addr().unwrap().port();
+        let busy_err = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                api_port: busy_port,
+                ..restored.config.clone()
+            },
+        )
+        .await;
+        assert!(busy_err.is_err(), "binding an occupied port must fail");
+        drop(occupied);
+        let after_rollback = Client::builtin_server_status(socket_2, epoch_2).await.unwrap();
+        assert_eq!(after_rollback.state, BuiltinServerState::Running);
+        assert_eq!(
+            http.get(&web_url).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // Network HTTPS mode persists TLS pin A; a failed update that also changes SANs must keep pin A usable.
+        let net1 = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                advertise_host: Some("127.0.0.1".into()),
+                allow_insecure_http: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(net1.state, BuiltinServerState::Running);
+        let pin_a_hex = net1.cert_sha256.clone().expect("pin A");
+        let net1_server_url = net1.server_url.clone().expect("net1 server_url");
+
+        let occupied_tls = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let busy_tls_port = occupied_tls.local_addr().unwrap().port();
+        // Use an advertise_host outside the default SAN list ("127.0.0.1", "localhost") so
+        // candidate cert rotation is genuinely triggered, then fail bind on an occupied port.
+        let failed_san_update = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                api_port: busy_tls_port,
+                advertise_host: Some("maka-rotated.local".into()),
+                ..net1.config.clone()
+            },
+        )
+        .await;
+        assert!(
+            failed_san_update.is_err(),
+            "SAN change onto an occupied port must fail"
+        );
+        drop(occupied_tls);
+
+        let after_san_rollback = Client::builtin_server_status(socket_2, epoch_2).await.unwrap();
+        assert_eq!(after_san_rollback.state, BuiltinServerState::Running);
+        assert_eq!(
+            after_san_rollback.cert_sha256.as_deref(),
+            Some(pin_a_hex.as_str()),
+            "failed SAN update must preserve previous TLS pin A"
+        );
+        let mut pin_a = [0u8; 32];
+        hex::decode_to_slice(&pin_a_hex, &mut pin_a).unwrap();
+        let pin_a_client =
+            MakaServerClient::new(&net1_server_url, TlsTrust::LeafSha256(pin_a)).unwrap();
+        if let Err(err) = pin_a_client.directory(&admin_token).await {
+            panic!("paired clients holding old pin A must still connect after failed SAN update: {err}");
+        }
+
+        // Successful Network HTTPS SAN rotation to a new non-default SAN commits a new cert pin.
+        let net2 = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                advertise_host: Some("maka-rotated.local".into()),
+                ..net1.config.clone()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(net2.state, BuiltinServerState::Running);
+        let pin_b_hex = net2.cert_sha256.clone().expect("rotated pin B");
+        assert_ne!(
+            pin_b_hex, pin_a_hex,
+            "switching to a non-default SAN must genuinely rotate the self-signed certificate"
+        );
+
+        // Disabling stops the built-in server cleanly and releases the port.
+        let stopped = Client::update_builtin_server(
+            socket_2,
+            epoch_2,
+            BuiltinServerConfig {
+                enabled: false,
+                ..net2.config
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped.state, BuiltinServerState::Stopped);
+        assert!(http.get(&web_url).send().await.is_err());
+
+        drop(client_2);
+        stop(host_child_2).await;
+
+        // Disarmed config (enabled: false) paired with a persisted candidate TLS file on disk must
+        // stay Stopped across a cold Host restart and never publish Running.
+        assert!(sandbox.root.join("maka-server/server-tls.json").is_file());
+        let (host_child_3, ready_3, client_3) = start_host(&sandbox).await;
+        let socket_3 = Path::new(ready_3["socketPath"].as_str().unwrap());
+        let epoch_3 = client_3.epoch();
+        let after_disarmed_restart = Client::builtin_server_status(socket_3, epoch_3)
+            .await
+            .unwrap();
+        assert_eq!(after_disarmed_restart.state, BuiltinServerState::Stopped);
+        assert!(after_disarmed_restart.cert_sha256.is_none());
+        drop(client_3);
+        stop(host_child_3).await;
+    })
+    .await
+    .expect("builtin_server_enables_web_ui_enrolls_local_host_persists_across_restart_and_stops timed out");
+}

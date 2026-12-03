@@ -701,6 +701,27 @@ impl Client {
         }
     }
 
+    pub async fn builtin_server_status(
+        address: &Path,
+        epoch: Uuid,
+    ) -> Result<super::remote_access::BuiltinServerStatus> {
+        match control(address, Some(epoch), Request::BuiltinServerStatus).await? {
+            Response::BuiltinServerStatus(result) => result,
+            _ => Err("unexpected Host response to built-in server status".into()),
+        }
+    }
+
+    pub async fn update_builtin_server(
+        address: &Path,
+        epoch: Uuid,
+        config: super::remote_access::BuiltinServerConfig,
+    ) -> Result<super::remote_access::BuiltinServerStatus> {
+        match control(address, Some(epoch), Request::UpdateBuiltinServer(config)).await? {
+            Response::BuiltinServerUpdated(result) => result,
+            _ => Err("unexpected Host response to built-in server update".into()),
+        }
+    }
+
     pub async fn prepare_peer_pairing(
         address: &Path,
         epoch: Uuid,

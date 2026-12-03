@@ -17,6 +17,8 @@
  * under the License.
  */
 
+#[path = "builtin_server.rs"]
+mod builtin_server;
 #[path = "config_sync.rs"]
 mod config_sync;
 #[path = "web_gateway.rs"]
@@ -27,8 +29,11 @@ use crate::server::{Membership, enroll};
 use maka_host_runtime::{
     HostError,
     application::host::{
-        AuthenticatedPeerStream, Host,
-        remote_access::{RemoteAccessCommand, RemoteTransport},
+        AuthenticatedPeerStream, Host, PeerAccessSync,
+        remote_access::{
+            BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerState,
+            BuiltinServerStatus, RemoteAccessCommand, RemoteTransport,
+        },
     },
 };
 use maka_remote_transport::{Relay, host::HostPeerTransport};
@@ -44,7 +49,11 @@ use tokio_util::sync::CancellationToken;
 
 enum ActiveRouting {
     Saved(Option<Running>),
+    /// Directory-managed peer revocation failed; manual saved relays MUST NOT start
+    /// until a subsequent revocation attempt succeeds.
+    SavedBlockedOnRevocation,
     Managed(Option<Running>),
+    Builtin(builtin_server::BuiltinRunning),
     Override(Running),
 }
 
@@ -54,7 +63,8 @@ impl ActiveRouting {
             Self::Saved(Some(running)) | Self::Managed(Some(running)) | Self::Override(running) => {
                 running.stop().await
             }
-            Self::Saved(None) | Self::Managed(None) => Ok(()),
+            Self::Builtin(running) => running.stop().await,
+            Self::Saved(None) | Self::SavedBlockedOnRevocation | Self::Managed(None) => Ok(()),
         }
     }
 }
@@ -69,18 +79,182 @@ pub(super) async fn supervise(
     router: Arc<DirectoryRouter>,
 ) -> Result<(), HostError> {
     let host = &product.host;
+    let loaded_builtin = builtin_server::load_config(host.root_owner().canonical_path()).await;
+    let saved_builtin = loaded_builtin.as_ref().cloned().unwrap_or_default();
     let mut routing = match routing {
-        ReadyRouting::Background(BackgroundRouting::Saved) => {
-            ActiveRouting::Saved(start(host, &ingress, &stop).await)
+        ReadyRouting::Background(BackgroundRouting::Saved) => match loaded_builtin {
+            Err(error) => {
+                log::warn!("could not read built-in Maka Server configuration: {error}");
+                let (next_routing, clear_err) =
+                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                let msg = match clear_err {
+                    Some(ce) => format!(
+                        "could not read built-in server config ({error}); also failed to revoke server peer grants ({ce})"
+                    ),
+                    None => format!("could not read built-in server config: {error}"),
+                };
+                host.set_builtin_server_status(BuiltinServerStatus {
+                    config: BuiltinServerConfig::default(),
+                    state: BuiltinServerState::Error,
+                    error: Some(msg),
+                    ..Default::default()
+                });
+                next_routing
+            }
+            Ok(config) if config.enabled => {
+                let launch_result: Result<builtin_server::StartedBuiltin, CommitLaunchError> =
+                    match builtin_server::start(
+                        host.root_owner(),
+                        host.device_identity(),
+                        config.clone(),
+                        &stop,
+                    )
+                    .await
+                    {
+                        Ok(started) => {
+                            commit_builtin_launch(
+                                host.root_owner().clone(),
+                                started,
+                                &config,
+                                &config,
+                                false,
+                            )
+                            .await
+                        }
+                        Err(error) => Err(CommitLaunchError {
+                            error: error.to_string(),
+                            identity_dirty: false,
+                            config_disarmed: false,
+                        }),
+                    };
+                match launch_result {
+                    Ok(started) => {
+                        host.set_builtin_server_status(started.status);
+                        let sync = start_sync(
+                            product,
+                            socket,
+                            &ingress,
+                            &stop,
+                            started.membership,
+                            router.clone(),
+                        );
+                        ActiveRouting::Builtin(builtin_server::into_running(
+                            started.server_cancel,
+                            started.server_task,
+                            sync,
+                        ))
+                    }
+                    Err(launch_err) => {
+                        log::warn!(
+                            "could not start built-in Maka Server on launch: {}",
+                            launch_err.error
+                        );
+                        let mut msg = launch_err.error;
+                        let status_config = if launch_err.identity_dirty
+                            && !launch_err.config_disarmed
+                        {
+                            let disabled_cfg = BuiltinServerConfig {
+                                enabled: false,
+                                ..config
+                            };
+                            if let Err(save_err) = builtin_server::save_config(
+                                host.root_owner().clone(),
+                                &disabled_cfg,
+                            )
+                            .await
+                            {
+                                msg = format!(
+                                    "{msg}; also failed to persist disabled built-in server config ({save_err})"
+                                );
+                            }
+                            disabled_cfg
+                        } else if launch_err.config_disarmed {
+                            BuiltinServerConfig {
+                                enabled: false,
+                                ..config
+                            }
+                        } else {
+                            config
+                        };
+                        let (next_routing, clear_err) =
+                            start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
+                                .await;
+                        if let Some(ce) = clear_err {
+                            msg = format!(
+                                "{msg}; also failed to revoke server peer grants so manual relay stayed off ({ce})"
+                            );
+                        }
+                        host.set_builtin_server_status(BuiltinServerStatus {
+                            config: status_config,
+                            state: BuiltinServerState::Error,
+                            error: Some(msg),
+                            ..Default::default()
+                        });
+                        next_routing
+                    }
+                }
+            }
+            Ok(config) => {
+                let (next_routing, clear_err) =
+                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                if let Some(ce) = clear_err {
+                    host.set_builtin_server_status(BuiltinServerStatus {
+                        config,
+                        state: BuiltinServerState::Error,
+                        error: Some(format!(
+                            "failed to revoke stale server peer grants so manual relay stayed off: {ce}"
+                        )),
+                        ..Default::default()
+                    });
+                } else {
+                    host.set_builtin_server_status(BuiltinServerStatus {
+                        config,
+                        state: BuiltinServerState::Stopped,
+                        ..Default::default()
+                    });
+                }
+                next_routing
+            }
+        },
+        ReadyRouting::Background(BackgroundRouting::Joined(membership)) => {
+            host.set_builtin_server_status(BuiltinServerStatus {
+                config: BuiltinServerConfig {
+                    enabled: false,
+                    ..saved_builtin
+                },
+                state: BuiltinServerState::Stopped,
+                blocked_reason: Some(BuiltinServerBlockedReason::ExternalServer),
+                ..Default::default()
+            });
+            ActiveRouting::Managed(start_sync(
+                product,
+                socket,
+                &ingress,
+                &stop,
+                membership,
+                router.clone(),
+            ))
         }
-        ReadyRouting::Background(BackgroundRouting::Joined(membership)) => ActiveRouting::Managed(
-            start_sync(product, socket, &ingress, &stop, membership, router.clone()),
-        ),
         ReadyRouting::Background(BackgroundRouting::InvalidMembership) => {
             host.remote_access_error("could not read Maka Server membership".into());
+            host.set_builtin_server_status(BuiltinServerStatus {
+                config: saved_builtin,
+                state: BuiltinServerState::Stopped,
+                blocked_reason: Some(BuiltinServerBlockedReason::InvalidMembership),
+                ..Default::default()
+            });
             ActiveRouting::Managed(None)
         }
         ReadyRouting::Override(transport, pairing_output) => {
+            host.set_builtin_server_status(BuiltinServerStatus {
+                config: BuiltinServerConfig {
+                    enabled: false,
+                    ..saved_builtin
+                },
+                state: BuiltinServerState::Stopped,
+                blocked_reason: Some(BuiltinServerBlockedReason::CliOverride),
+                ..Default::default()
+            });
             let cancel = stop.child_token();
             let task = tokio::spawn({
                 let ingress = ingress.clone();
@@ -97,20 +271,64 @@ pub(super) async fn supervise(
         }
     };
     loop {
-        let command = tokio::select! {
+        enum LoopEvent {
+            Command(RemoteAccessCommand),
+            OverrideExited(Result<Result<(), HostError>, tokio::task::JoinError>),
+            BuiltinExited(Result<Result<(), HostError>, tokio::task::JoinError>),
+        }
+        let event = tokio::select! {
             biased;
             () = stop.cancelled() => break,
             () = ingress.closed() => break,
-            result = async {
+            event = async {
                 match &mut routing {
-                    ActiveRouting::Override(running) => (&mut running.task).await,
+                    ActiveRouting::Override(running) => {
+                        LoopEvent::OverrideExited((&mut running.task).await)
+                    }
+                    ActiveRouting::Builtin(running) => {
+                        LoopEvent::BuiltinExited(running.wait_server().await)
+                    }
                     _ => std::future::pending().await,
                 }
-            } => {
+            } => event,
+            command = commands.recv() => {
+                LoopEvent::Command(command.expect("Host owns the remote access command sender"))
+            }
+        };
+        let command = match event {
+            LoopEvent::Command(command) => command,
+            LoopEvent::OverrideExited(result) => {
                 host.remote_access_reset(false, false);
                 return result?;
             }
-            command = commands.recv() => command.expect("Host owns the remote access command sender"),
+            LoopEvent::BuiltinExited(result) => {
+                let prev = std::mem::replace(&mut routing, ActiveRouting::Saved(None));
+                if let ActiveRouting::Builtin(running) = prev {
+                    running.stop_sync_only().await;
+                }
+                let prev_status = host.builtin_server_status();
+                let reason = match result {
+                    Ok(Ok(())) => "Built-in Maka Server exited unexpectedly.".to_owned(),
+                    Ok(Err(error)) => error.to_string(),
+                    Err(join_err) => join_err.to_string(),
+                };
+                let (next_routing, clear_err) =
+                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                let error_msg = match clear_err {
+                    Some(ce) => format!(
+                        "{reason}; also failed to revoke server peer grants so manual relay stayed off ({ce})"
+                    ),
+                    None => reason,
+                };
+                host.set_builtin_server_status(BuiltinServerStatus {
+                    config: prev_status.config,
+                    state: BuiltinServerState::Error,
+                    error: Some(error_msg),
+                    ..Default::default()
+                });
+                routing = next_routing;
+                continue;
+            }
         };
         match command {
             RemoteAccessCommand::Update { update, reply } => {
@@ -125,8 +343,35 @@ pub(super) async fn supervise(
                         }
                         result
                     }
+                    ActiveRouting::SavedBlockedOnRevocation => {
+                        // A previous directory-peer revocation failed; retry revocation before
+                        // ever permitting manual relay settings to start.
+                        match clear_server_peers(host, &router).await {
+                            Ok(()) => {
+                                let result = host.save_remote_access(update).await;
+                                if result.is_ok() {
+                                    routing =
+                                        ActiveRouting::Saved(start(host, &ingress, &stop).await);
+                                } else {
+                                    routing = ActiveRouting::Saved(None);
+                                }
+                                result
+                            }
+                            Err(clear_err) => {
+                                let msg = format!(
+                                    "manual remote access cannot start until server-managed peer grants are revoked: {clear_err}"
+                                );
+                                host.remote_access_reset(false, false);
+                                host.remote_access_error(msg.clone());
+                                Err(msg)
+                            }
+                        }
+                    }
                     ActiveRouting::Managed(_) => {
                         Err("relay settings are managed by Maka Server enrollment".into())
+                    }
+                    ActiveRouting::Builtin(_) => {
+                        Err("disable the built-in Maka Server before editing manual relays".into())
                     }
                     ActiveRouting::Override(_) => {
                         Err("relay settings are controlled by the Host command line".into())
@@ -134,7 +379,218 @@ pub(super) async fn supervise(
                 };
                 let _ = reply.send(result);
             }
+            RemoteAccessCommand::UpdateBuiltinServer { mut config, reply } => {
+                if matches!(routing, ActiveRouting::Override(_)) {
+                    let _ = reply.send(Err(
+                        "Relay settings are controlled by Host launch flags.".into()
+                    ));
+                    continue;
+                }
+                if matches!(routing, ActiveRouting::Managed(_)) {
+                    let _ = reply.send(Err(
+                        "This computer is already joined to an external Maka Server.".into(),
+                    ));
+                    continue;
+                }
+                if let Err(error) = builtin_server::validate_config(&mut config) {
+                    let _ = reply.send(Err(error));
+                    continue;
+                }
+                let prev_status = host.builtin_server_status();
+                let was_builtin = matches!(routing, ActiveRouting::Builtin(_));
+
+                // Stop previous routing first so reusing the same port when changing settings succeeds.
+                let previous = std::mem::replace(&mut routing, ActiveRouting::Saved(None));
+                if let Err(error) = previous.stop().await {
+                    log::warn!("error stopping previous remote access routing: {error}");
+                }
+                let mut tls_identity_dirty = false;
+                let mut config_already_disarmed = false;
+                let outcome: Result<BuiltinServerStatus, String> = if config.enabled {
+                    match builtin_server::start(
+                        host.root_owner(),
+                        host.device_identity(),
+                        config.clone(),
+                        &stop,
+                    )
+                    .await
+                    {
+                        Ok(started) => {
+                            match commit_builtin_launch(
+                                host.root_owner().clone(),
+                                started,
+                                &config,
+                                &prev_status.config,
+                                true,
+                            )
+                            .await
+                            {
+                                Ok(started) => {
+                                    host.set_builtin_server_status(started.status.clone());
+                                    let sync = start_sync(
+                                        product,
+                                        socket,
+                                        &ingress,
+                                        &stop,
+                                        started.membership,
+                                        router.clone(),
+                                    );
+                                    routing = ActiveRouting::Builtin(builtin_server::into_running(
+                                        started.server_cancel,
+                                        started.server_task,
+                                        sync,
+                                    ));
+                                    Ok(started.status)
+                                }
+                                Err(commit_err) => {
+                                    tls_identity_dirty = commit_err.identity_dirty;
+                                    config_already_disarmed = commit_err.config_disarmed;
+                                    Err(commit_err.error)
+                                }
+                            }
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                } else if let Err(error) =
+                    builtin_server::save_config(host.root_owner().clone(), &config).await
+                {
+                    Err(error.to_string())
+                } else {
+                    let (next_routing, clear_err) =
+                        start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
+                            .await;
+                    routing = next_routing;
+                    if let Some(ce) = clear_err {
+                        let msg = format!(
+                            "Built-in server stopped, but failed to revoke server peer grants so manual relay stayed off: {ce}"
+                        );
+                        host.set_builtin_server_status(BuiltinServerStatus {
+                            config,
+                            state: BuiltinServerState::Error,
+                            error: Some(msg.clone()),
+                            ..Default::default()
+                        });
+                        let _ = reply.send(Err(msg));
+                        continue;
+                    }
+                    let stopped = BuiltinServerStatus {
+                        config,
+                        state: BuiltinServerState::Stopped,
+                        ..Default::default()
+                    };
+                    host.set_builtin_server_status(stopped.clone());
+                    Ok(stopped)
+                };
+
+                match outcome {
+                    Ok(status) => {
+                        let _ = reply.send(Ok(status));
+                    }
+                    Err(err_msg) => {
+                        // Restore previous built-in server through the same start-first 3-phase
+                        // commit path: never re-arm enabled: true on disk until the restored server
+                        // has bound and any rotated TLS identity has been committed safely.
+                        // If the previous TLS identity could not be confirmed restored on disk, stay
+                        // stopped instead of silently minting a third certificate.
+                        if was_builtin && prev_status.config.enabled && !tls_identity_dirty {
+                            match builtin_server::start(
+                                host.root_owner(),
+                                host.device_identity(),
+                                prev_status.config.clone(),
+                                &stop,
+                            )
+                            .await
+                            {
+                                Ok(restored) => {
+                                    match commit_builtin_launch(
+                                        host.root_owner().clone(),
+                                        restored,
+                                        &prev_status.config,
+                                        &prev_status.config,
+                                        true,
+                                    )
+                                    .await
+                                    {
+                                        Ok(restored) => {
+                                            host.set_builtin_server_status(restored.status);
+                                            let sync = start_sync(
+                                                product,
+                                                socket,
+                                                &ingress,
+                                                &stop,
+                                                restored.membership,
+                                                router.clone(),
+                                            );
+                                            routing = ActiveRouting::Builtin(
+                                                builtin_server::into_running(
+                                                    restored.server_cancel,
+                                                    restored.server_task,
+                                                    sync,
+                                                ),
+                                            );
+                                            let _ = reply.send(Err(err_msg));
+                                            continue;
+                                        }
+                                        Err(restore_err) => {
+                                            config_already_disarmed = restore_err.config_disarmed;
+                                            log::warn!(
+                                                "failed to persist restored built-in server after update error: {}",
+                                                restore_err.error
+                                            );
+                                        }
+                                    }
+                                }
+                                Err(restore_err) => {
+                                    log::warn!(
+                                        "failed to restore previous built-in server after update error: {restore_err}"
+                                    );
+                                }
+                            }
+                        }
+                        let disabled_cfg = BuiltinServerConfig {
+                            enabled: false,
+                            ..prev_status.config
+                        };
+                        let mut final_err = err_msg;
+                        if !config_already_disarmed
+                            && let Err(save_err) = builtin_server::save_config(
+                                host.root_owner().clone(),
+                                &disabled_cfg,
+                            )
+                            .await
+                        {
+                            final_err = format!(
+                                "{final_err}; also failed to persist disabled built-in server config ({save_err})"
+                            );
+                        }
+                        let (next_routing, clear_err) =
+                            start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
+                                .await;
+                        if let Some(ce) = clear_err {
+                            final_err = format!(
+                                "{final_err}; also failed to revoke server peer grants so manual relay stayed off ({ce})"
+                            );
+                        }
+                        let failed = BuiltinServerStatus {
+                            config: disabled_cfg,
+                            state: BuiltinServerState::Error,
+                            error: Some(final_err.clone()),
+                            ..Default::default()
+                        };
+                        host.set_builtin_server_status(failed);
+                        routing = next_routing;
+                        let _ = reply.send(Err(final_err));
+                    }
+                }
+            }
             RemoteAccessCommand::Join { request, reply } => {
+                if matches!(routing, ActiveRouting::Builtin(_)) {
+                    let _ = reply.send(Err(
+                        "disable the built-in Maka Server before joining an external Maka Server"
+                            .into(),
+                    ));
+                    continue;
+                }
                 if matches!(routing, ActiveRouting::Override(_)) {
                     let _ = reply.send(Err(
                         "relay settings are controlled by the Host command line; restart without --relay before joining Maka Server"
@@ -183,6 +639,16 @@ pub(super) async fn supervise(
                     .disable_mirror_if_requested()
                     .await
                     .map(|()| membership.receipt());
+                let current_builtin = host.builtin_server_status();
+                host.set_builtin_server_status(BuiltinServerStatus {
+                    config: BuiltinServerConfig {
+                        enabled: false,
+                        ..current_builtin.config
+                    },
+                    state: BuiltinServerState::Stopped,
+                    blocked_reason: Some(BuiltinServerBlockedReason::ExternalServer),
+                    ..Default::default()
+                });
                 routing = ActiveRouting::Managed(start_sync(
                     product,
                     socket,
@@ -199,6 +665,151 @@ pub(super) async fn supervise(
     let shutdown = routing.stop().await;
     host.remote_access_reset(false, false);
     shutdown
+}
+
+#[derive(Debug)]
+struct CommitLaunchError {
+    error: String,
+    identity_dirty: bool,
+    config_disarmed: bool,
+}
+
+/// Unified 3-phase crash-safe persistence for ALL built-in server launch paths
+/// (cold start, interactive Apply, and rollback restore):
+/// 1) When staged TLS is present, persist enabled: false BEFORE touching server-tls.json.
+/// 2) Commit staged TLS. If this fails, config_disarmed is true and identity_dirty mirrors
+///    CommitTlsError::identity_dirty.
+/// 3) Persist target_config (enabled: true). Because an atomic rename may have already replaced
+///    maka-server-builtin.json before a directory sync error, any failure here returns
+///    config_disarmed: false (and identity_dirty: true when TLS was just rotated) so failure
+///    cleanup unconditionally re-disarms disk.
+async fn commit_builtin_launch_with<T, SaveFn, SaveFut, TlsFn, TlsFut>(
+    staged_tls: &mut Option<T>,
+    target_config: &BuiltinServerConfig,
+    disarm_base: &BuiltinServerConfig,
+    save_when_no_tls: bool,
+    mut save_config: SaveFn,
+    commit_tls: TlsFn,
+) -> Result<(), CommitLaunchError>
+where
+    SaveFn: FnMut(&BuiltinServerConfig) -> SaveFut,
+    SaveFut: std::future::Future<Output = Result<(), HostError>>,
+    TlsFn: FnOnce(T) -> TlsFut,
+    TlsFut: std::future::Future<Output = Result<(), maka_remote_transport::server::CommitTlsError>>,
+{
+    if let Some(staged) = staged_tls.take() {
+        let disarmed = BuiltinServerConfig {
+            enabled: false,
+            ..disarm_base.clone()
+        };
+        if let Err(error) = save_config(&disarmed).await {
+            return Err(CommitLaunchError {
+                error: error.to_string(),
+                identity_dirty: false,
+                config_disarmed: false,
+            });
+        }
+        if let Err(error) = commit_tls(staged).await {
+            return Err(CommitLaunchError {
+                error: error.to_string(),
+                identity_dirty: error.identity_dirty,
+                config_disarmed: true,
+            });
+        }
+        if let Err(error) = save_config(target_config).await {
+            // Phase 3 attempted an enabled write whose rename may have succeeded before dir-sync
+            // failed, so disk can NO LONGER be assumed disarmed.
+            return Err(CommitLaunchError {
+                error: error.to_string(),
+                identity_dirty: true,
+                config_disarmed: false,
+            });
+        }
+        Ok(())
+    } else if save_when_no_tls {
+        save_config(target_config)
+            .await
+            .map_err(|error| CommitLaunchError {
+                error: error.to_string(),
+                identity_dirty: false,
+                config_disarmed: false,
+            })
+    } else {
+        Ok(())
+    }
+}
+
+async fn commit_builtin_launch(
+    owner: Arc<maka_event_log::root::RootOwner>,
+    mut started: builtin_server::StartedBuiltin,
+    target_config: &BuiltinServerConfig,
+    disarm_base: &BuiltinServerConfig,
+    save_when_no_tls: bool,
+) -> Result<builtin_server::StartedBuiltin, CommitLaunchError> {
+    let result = commit_builtin_launch_with(
+        &mut started.staged_tls,
+        target_config,
+        disarm_base,
+        save_when_no_tls,
+        |cfg| {
+            let owner = owner.clone();
+            let cfg = cfg.clone();
+            async move { builtin_server::save_config(owner, &cfg).await }
+        },
+        |staged| async move { staged.commit().await },
+    )
+    .await;
+    match result {
+        Ok(()) => Ok(started),
+        Err(err) => {
+            let _ = builtin_server::into_running(started.server_cancel, started.server_task, None)
+                .stop()
+                .await;
+            Err(err)
+        }
+    }
+}
+
+/// Remove directory-managed peer grants (such as WEB_ADMIN_PEER and enrolled server peers)
+/// before ever falling back to manual saved relays, while leaving manually paired devices intact.
+async fn clear_server_peers(
+    host: &Arc<Host>,
+    router: &Arc<DirectoryRouter>,
+) -> Result<(), HostError> {
+    router.clear_hosts();
+    host.sync_peer_access(
+        PeerAccessSync::Snapshot,
+        Vec::new(),
+        Default::default(),
+        Vec::new(),
+    )
+    .await
+    .map(|_| ())
+    .map_err(|error| HostError::from(error.to_string()))
+}
+
+/// Revocation of directory-managed grants is a strict precondition for opening manual saved
+/// relay routing. If revocation fails, manual routing remains closed and the error is returned.
+async fn start_saved_after_clearing_server_peers(
+    host: &Arc<Host>,
+    router: &Arc<DirectoryRouter>,
+    ingress: &mpsc::Sender<AuthenticatedPeerStream>,
+    stop: &CancellationToken,
+) -> (ActiveRouting, Option<String>) {
+    if let Err(error) = clear_server_peers(host, router).await {
+        log::error!(
+            "refusing to start manual remote access because server peer revocation failed: {error}"
+        );
+        host.remote_access_reset(false, false);
+        host.remote_access_error(format!(
+            "manual remote access kept off until server-managed peer grants are revoked: {error}"
+        ));
+        return (
+            ActiveRouting::SavedBlockedOnRevocation,
+            Some(error.to_string()),
+        );
+    }
+    (ActiveRouting::Saved(start(host, ingress, stop).await), None)
 }
 
 async fn start(
@@ -697,6 +1308,204 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "relay CA certificate must be a regular file"
+        );
+    }
+
+    #[tokio::test]
+    async fn phase3_dir_sync_failure_does_not_skip_redisarm_on_disk() {
+        use maka_event_log::root::{RootNamespaces, RootOwner};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(dir.path(), &RootNamespaces::for_current_account().unwrap()).unwrap(),
+        );
+        let prev = BuiltinServerConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let target = BuiltinServerConfig {
+            enabled: true,
+            api_port: 19443,
+            relay_port: 19444,
+            ..Default::default()
+        };
+        builtin_server::save_config(owner.clone(), &prev)
+            .await
+            .unwrap();
+
+        let save_calls = Arc::new(AtomicUsize::new(0));
+        let mut staged = Some(());
+        let err = commit_builtin_launch_with(
+            &mut staged,
+            &target,
+            &prev,
+            true,
+            |cfg| {
+                let owner = owner.clone();
+                let cfg = cfg.clone();
+                let call = save_calls.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if call == 1 {
+                        // Phase 3: rename writes enabled: true onto maka-server-builtin.json,
+                        // then directory sync fails.
+                        builtin_server::save_config_with_dir_sync(owner, &cfg, |_| {
+                            Err(std::io::Error::other("injected phase-3 dir sync failure"))
+                        })
+                        .await
+                    } else {
+                        builtin_server::save_config(owner, &cfg).await
+                    }
+                }
+            },
+            |()| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+
+        // Phase 3 rename actually placed enabled: true on disk before dir sync failed,
+        // so config_disarmed MUST be false and identity_dirty MUST be true.
+        assert!(err.identity_dirty);
+        assert!(!err.config_disarmed);
+        assert!(
+            builtin_server::load_config(owner.canonical_path())
+                .await
+                .unwrap()
+                .enabled
+        );
+
+        // Failure cleanup uses !config_disarmed to re-disarm disk so cold restart stays off.
+        if !err.config_disarmed {
+            let disabled = BuiltinServerConfig {
+                enabled: false,
+                ..prev
+            };
+            builtin_server::save_config(owner.clone(), &disabled)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !builtin_server::load_config(owner.canonical_path())
+                .await
+                .unwrap()
+                .enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn cold_start_staged_tls_failure_disarms_config_before_touching_tls() {
+        use maka_event_log::root::{RootNamespaces, RootOwner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(dir.path(), &RootNamespaces::for_current_account().unwrap()).unwrap(),
+        );
+        let config = BuiltinServerConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        builtin_server::save_config(owner.clone(), &config)
+            .await
+            .unwrap();
+
+        let owner_for_tls = owner.clone();
+        let mut staged = Some(());
+        let err = commit_builtin_launch_with(
+            &mut staged,
+            &config,
+            &config,
+            false,
+            |cfg| {
+                let owner = owner.clone();
+                let cfg = cfg.clone();
+                async move { builtin_server::save_config(owner, &cfg).await }
+            },
+            |()| async move {
+                // Verify Phase 1 already disarmed disk BEFORE TLS identity commit ran.
+                assert!(
+                    !builtin_server::load_config(owner_for_tls.canonical_path())
+                        .await
+                        .unwrap()
+                        .enabled
+                );
+                Err(maka_remote_transport::server::CommitTlsError {
+                    error: "injected dirty TLS commit failure".into(),
+                    identity_dirty: true,
+                })
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(err.identity_dirty);
+        assert!(err.config_disarmed);
+        assert!(
+            !builtin_server::load_config(owner.canonical_path())
+                .await
+                .unwrap()
+                .enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn rollback_restore_save_failure_clears_disarmed_flag_so_cleanup_redisarms() {
+        use maka_event_log::root::{RootNamespaces, RootOwner};
+
+        let dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(dir.path(), &RootNamespaces::for_current_account().unwrap()).unwrap(),
+        );
+        let prev = BuiltinServerConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let disarmed = BuiltinServerConfig {
+            enabled: false,
+            ..prev.clone()
+        };
+        // Simulate prior Phase 1 having disarmed disk before Phase 2 cleanly restored old TLS.
+        builtin_server::save_config(owner.clone(), &disarmed)
+            .await
+            .unwrap();
+
+        let mut staged: Option<()> = None;
+        let err = commit_builtin_launch_with(
+            &mut staged,
+            &prev,
+            &prev,
+            true,
+            |cfg| {
+                let owner = owner.clone();
+                let cfg = cfg.clone();
+                async move {
+                    builtin_server::save_config_with_dir_sync(owner, &cfg, |_| {
+                        Err(std::io::Error::other("injected restore dir sync failure"))
+                    })
+                    .await
+                }
+            },
+            |()| async { Ok(()) },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(!err.config_disarmed);
+        assert!(
+            builtin_server::load_config(owner.canonical_path())
+                .await
+                .unwrap()
+                .enabled
+        );
+        if !err.config_disarmed {
+            builtin_server::save_config(owner.clone(), &disarmed)
+                .await
+                .unwrap();
+        }
+        assert!(
+            !builtin_server::load_config(owner.canonical_path())
+                .await
+                .unwrap()
+                .enabled
         );
     }
 }

@@ -739,6 +739,19 @@ impl Host {
                 let result = self.request_server_join(request).await;
                 wire::write(&mut output, &Response::ServerJoined(result)).await
             }
+            Request::BuiltinServerStatus => {
+                authority.local()?;
+                wire::write(
+                    &mut output,
+                    &Response::BuiltinServerStatus(Ok(self.builtin_server_status())),
+                )
+                .await
+            }
+            Request::UpdateBuiltinServer(config) => {
+                authority.local()?;
+                let result = self.request_builtin_server_update(config).await;
+                wire::write(&mut output, &Response::BuiltinServerUpdated(result)).await
+            }
             Request::PreparePeerPairing(options) => {
                 authority.local()?;
                 let result = self.prepare_peer_pairing(options).await;

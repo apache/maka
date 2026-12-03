@@ -185,6 +185,8 @@ pub enum Request {
     },
     UpdateRemoteAccess(super::remote_access::RemoteAccessUpdate),
     JoinServer(super::remote_access::JoinServer),
+    BuiltinServerStatus,
+    UpdateBuiltinServer(super::remote_access::BuiltinServerConfig),
     PreparePeerPairing(super::PeerPairingOptions),
     ListPeerAccess,
     RevokePeerAccess {
@@ -229,6 +231,8 @@ pub enum Response {
     RemoteAccessStatus(Result<super::remote_access::RemoteAccessStatus>),
     RemoteAccessUpdated(Result<super::remote_access::RemoteAccessConfig>),
     ServerJoined(Result<super::remote_access::JoinedServer>),
+    BuiltinServerStatus(Result<super::remote_access::BuiltinServerStatus>),
+    BuiltinServerUpdated(Result<super::remote_access::BuiltinServerStatus>),
     PeerPairingInvite(Result<super::PeerPairingInvite>),
     PeerAccess(Result<Vec<super::HostPeerAccess>>),
     PeerPairingInfo(Option<maka_remote_pairing::HostPlatform>),

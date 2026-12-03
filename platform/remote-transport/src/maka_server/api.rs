@@ -350,6 +350,23 @@ impl Api {
         invite: &str,
         request: HostJoinRequest,
     ) -> ApiResult<HostJoined> {
+        self.join_host_inner(invite, request, false).await
+    }
+
+    pub(super) async fn join_local_host(
+        &self,
+        invite: &str,
+        request: HostJoinRequest,
+    ) -> ApiResult<HostJoined> {
+        self.join_host_inner(invite, request, true).await
+    }
+
+    async fn join_host_inner(
+        &self,
+        invite: &str,
+        request: HostJoinRequest,
+        allow_rejoin_revoked: bool,
+    ) -> ApiResult<HostJoined> {
         let host_token = Enrollment::Host(&request.root_id)
             .token(&request.peer_id, invite, &request.proof)
             .map_err(|_| Error::Unauthorized)?;
@@ -359,7 +376,15 @@ impl Api {
         let directory = self
             .store
             .transaction(move |db, now| {
-                directory::join_host(db, request, invite, member, &public.relay_urls, now)?;
+                directory::join_host(
+                    db,
+                    request,
+                    invite,
+                    member,
+                    &public.relay_urls,
+                    now,
+                    allow_rejoin_revoked,
+                )?;
                 directory::snapshot(db, None, now, public.relay_auth_token.clone())
             })
             .await?;
