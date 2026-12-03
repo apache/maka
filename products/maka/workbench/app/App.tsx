@@ -103,7 +103,7 @@ import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
-import { MakaServerDialog, MirrorBrowser } from './MirrorBrowser';
+import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, RootSidebar } from './RootSidebar';
 import { WorkspacePicker } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
@@ -174,7 +174,6 @@ function App(
   const isLocal = () => rootId() === localRootId;
   const showComputers = signal(saved?.showComputers ?? !isLocal());
   const computersDialog = signal(false);
-  const serverDialog = signal(false);
   const serverSearch = signal(false);
   const roots = signal<RootInfo[]>([]);
   const appHost = createHost(uiHost);
@@ -1034,6 +1033,7 @@ function App(
       if (!settingsOpened() || blocked()) return false;
       navigationGeneration++;
       settingsOpened.set(false);
+      void discover();
       return true;
     },
     get openBeside() {
@@ -1274,7 +1274,7 @@ function App(
       retryCreation={retryCreation}
       configureServer={() => {
         computersDialog.set(false);
-        serverDialog.set(true);
+        shell.openSettings(undefined, 'remote-access');
       }}
       searchServer={() => {
         computersDialog.set(false);
@@ -1501,6 +1501,7 @@ function App(
                 if (!alive || blocked()) return;
                 navigationGeneration++;
                 settingsOpened.set(false);
+                void discover();
               },
               get model() {
                 return settingsModel();
@@ -1591,15 +1592,7 @@ function App(
           }}
         />
       </If>
-      <If when={serverDialog()}>
-        <MakaServerDialog
-          close={() => serverDialog.set(false)}
-          joined={async () => {
-            await discover();
-            showComputers.set(true);
-          }}
-        />
-      </If>
+
       <If when={serverSearch()}>
         <ModalDialog size="form" height={600} onCancel={() => serverSearch.set(false)}>
           <DialogHeader title={tr('Search across computers')} />

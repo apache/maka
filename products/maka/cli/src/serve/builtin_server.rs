@@ -24,13 +24,17 @@ use maka_event_log::root::RootOwner;
 use maka_host_runtime::{
     HostError,
     application::host::remote_access::{
-        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState, BuiltinServerStatus,
-        ServerTrust,
+        BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerInvite,
+        BuiltinServerInviteRequest, BuiltinServerInviteRole, BuiltinServerState,
+        BuiltinServerStatus, ServerTrust,
     },
 };
 use maka_remote_pairing::DeviceIdentity;
 use maka_remote_transport::{
-    maka_server::{MakaServer, MakaServerConfig, WebGatewayLimits},
+    maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerConfig, MakaServerInviter,
+        WebGatewayLimits,
+    },
     server::{RelayTls, StagedTlsCommit},
 };
 use std::{
@@ -46,9 +50,37 @@ const CONFIG_FILE: &str = "maka-server-builtin.json";
 pub(super) const STATE_SUBDIR: &str = "maka-server";
 const ADMIN_TOKEN_FILE: &str = "builtin-admin.token";
 
+pub(super) struct BuiltinServerHandle {
+    server_cancel: CancellationToken,
+    server_task: JoinHandle<Result<(), HostError>>,
+    inviter: MakaServerInviter,
+    local_api_url: Option<String>,
+    allow_insecure_http: bool,
+}
+
+impl BuiltinServerHandle {
+    pub(super) fn into_running(self, sync: Option<super::Running>) -> BuiltinRunning {
+        BuiltinRunning {
+            server_cancel: self.server_cancel,
+            server_task: self.server_task,
+            inviter: self.inviter,
+            local_api_url: self.local_api_url,
+            allow_insecure_http: self.allow_insecure_http,
+            sync,
+        }
+    }
+
+    pub(super) async fn stop(self) -> Result<(), HostError> {
+        self.into_running(None).stop().await
+    }
+}
+
 pub(super) struct BuiltinRunning {
     server_cancel: CancellationToken,
     server_task: JoinHandle<Result<(), HostError>>,
+    inviter: MakaServerInviter,
+    local_api_url: Option<String>,
+    allow_insecure_http: bool,
     sync: Option<super::Running>,
 }
 
@@ -57,6 +89,75 @@ impl BuiltinRunning {
         &mut self,
     ) -> Result<Result<(), HostError>, tokio::task::JoinError> {
         (&mut self.server_task).await
+    }
+
+    pub(super) async fn create_invite(
+        &self,
+        request: BuiltinServerInviteRequest,
+    ) -> Result<BuiltinServerInvite, HostError> {
+        let role = match request.role {
+            BuiltinServerInviteRole::Host => InviteRole::Host,
+            BuiltinServerInviteRole::Device => InviteRole::Device,
+            BuiltinServerInviteRole::Any => InviteRole::Any,
+        };
+        let invite = self
+            .inviter
+            .create_invite(InviteRequest {
+                role,
+                label: request.label,
+                ttl_secs: request.ttl_secs,
+                max_uses: request.max_uses,
+                control: request.control,
+            })
+            .await?;
+        let mut link = reqwest::Url::parse("maka://server/v1")?;
+        {
+            let mut pairs = link.query_pairs_mut();
+            pairs.append_pair("url", &invite.server_url);
+            pairs.append_pair("invite", &invite.token);
+            if let Some(pin) = invite.cert_sha256.as_deref() {
+                pairs.append_pair("pin", pin);
+            }
+            pairs.append_pair(
+                "role",
+                match request.role {
+                    BuiltinServerInviteRole::Host => "host",
+                    BuiltinServerInviteRole::Device => "device",
+                    BuiltinServerInviteRole::Any => "any",
+                },
+            );
+        }
+        let cli_command = match request.role {
+            BuiltinServerInviteRole::Host | BuiltinServerInviteRole::Any => {
+                let mut parts = vec![
+                    "maka host join".to_owned(),
+                    shell_quote(&invite.server_url),
+                    "--invite".to_owned(),
+                    shell_quote(&invite.token),
+                ];
+                if let Some(pin) = invite.cert_sha256.as_deref() {
+                    parts.push("--pin".to_owned());
+                    parts.push(shell_quote(pin));
+                }
+                if self.allow_insecure_http && invite.server_url.starts_with("http://") {
+                    parts.push("--allow-insecure-http".to_owned());
+                }
+                Some(parts.join(" "))
+            }
+            BuiltinServerInviteRole::Device => None,
+        };
+        Ok(BuiltinServerInvite {
+            server_url: invite.server_url,
+            local_api_url: self.local_api_url.clone(),
+            token: invite.token,
+            cert_sha256: invite.cert_sha256,
+            role: request.role,
+            control: request.control,
+            expires_at_ms: invite.expires_at_ms,
+            max_uses: invite.max_uses,
+            invite_uri: link.into(),
+            cli_command,
+        })
     }
 
     pub(super) async fn stop_sync_only(self) {
@@ -75,6 +176,17 @@ impl BuiltinRunning {
             Err(error) if error.is_cancelled() => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+}
+
+fn shell_quote(value: &str) -> String {
+    if value
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/'))
+    {
+        value.to_owned()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
     }
 }
 
@@ -305,8 +417,7 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
 pub(super) struct StartedBuiltin {
     pub(super) status: BuiltinServerStatus,
     pub(super) membership: Membership,
-    pub(super) server_cancel: CancellationToken,
-    pub(super) server_task: JoinHandle<Result<(), HostError>>,
+    pub(super) handle: BuiltinServerHandle,
     pub(super) staged_tls: Option<StagedTlsCommit>,
     pub(super) canonical_state_dir: PathBuf,
 }
@@ -395,7 +506,10 @@ pub(super) async fn start(
             config
                 .quic_port
                 .map(|port| SocketAddr::from((bind_ip, port))),
-            None,
+            // Also bind a loopback-only ephemeral HTTP listener so local Desktop Web UI clicks
+            // and local FleetClient ephemeral attachment work with zero browser cert warnings
+            // while external URLs, invitations, and remote relays remain strictly HTTPS.
+            Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))),
             Some(SocketAddr::from((bind_ip, config.api_port))),
             Some(tls),
             staged,
@@ -537,12 +651,30 @@ pub(super) async fn start(
         .into());
     }
 
+    let local_loopback_api_url = ready.api_http_addr.map(|addr| {
+        let connect_ip = if addr.ip().is_unspecified() {
+            if addr.ip().is_ipv6() {
+                IpAddr::V6(Ipv6Addr::LOCALHOST)
+            } else {
+                IpAddr::V4(Ipv4Addr::LOCALHOST)
+            }
+        } else {
+            addr.ip()
+        };
+        format!("http://{}/", SocketAddr::new(connect_ip, addr.port()))
+    });
+    let local_web_url = config
+        .web_enabled
+        .then(|| local_loopback_api_url.clone())
+        .flatten();
     let has_relay_auth_token = config.relay_auth_token.is_some();
     let status = BuiltinServerStatus {
         config,
         has_relay_auth_token,
         state: BuiltinServerState::Running,
         web_url: ready.web_url.clone(),
+        local_web_url,
+        local_api_url: local_loopback_api_url.clone(),
         server_url: Some(ready.server_url.clone()),
         cert_sha256: ready.cert_sha256.clone(),
         admin_token: Some(admin_token),
@@ -550,6 +682,7 @@ pub(super) async fn start(
         blocked_reason: None,
     };
 
+    let inviter = server.inviter();
     let server_cancel = stop.child_token();
     let task_cancel = server_cancel.clone();
     let server_task = tokio::spawn(async move {
@@ -566,23 +699,16 @@ pub(super) async fn start(
     Ok(StartedBuiltin {
         status,
         membership,
-        server_cancel,
-        server_task,
+        handle: BuiltinServerHandle {
+            server_cancel,
+            server_task,
+            inviter,
+            local_api_url: local_loopback_api_url,
+            allow_insecure_http,
+        },
         staged_tls,
         canonical_state_dir: state_dir,
     })
-}
-
-pub(super) fn into_running(
-    server_cancel: CancellationToken,
-    server_task: JoinHandle<Result<(), HostError>>,
-    sync: Option<super::Running>,
-) -> BuiltinRunning {
-    BuiltinRunning {
-        server_cancel,
-        server_task,
-        sync,
-    }
 }
 
 async fn prepare_state_dir_and_admin_token(

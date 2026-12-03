@@ -3432,3 +3432,333 @@ body";
     .await
     .expect("builtin_server_preserves_ipv4_pin_supports_ipv4_pem_and_clears_stale_shared_skills timed out");
 }
+
+#[tokio::test]
+async fn unified_companion_enrollment_cascade_revoke_builtin_invite_and_leave() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerBindMode, BuiltinServerBlockedReason, BuiltinServerConfig,
+        BuiltinServerInviteRequest, BuiltinServerInviteRole, BuiltinServerState,
+        CompanionDeviceJoin, JoinServer, ServerTrust,
+    };
+    use maka_remote_transport::maka_server::{
+        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
+        RegisteredRootId, ServerDeviceRole, device_join_request,
+    };
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        // 1. Atomic Host + Companion Device enrollment, distinct-key enforcement, idempotent retry,
+        //    and cascade revocation on Host revoke.
+        let state = tempfile::tempdir().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: state.path().to_owned(),
+            relay_http: Some("127.0.0.1:0".parse().unwrap()),
+            relay_https: None,
+            quic: None,
+            api_http: Some("127.0.0.1:0".parse().unwrap()),
+            api_https: None,
+            advertise_host: None,
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: Some("unified-admin-token".into()),
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: Default::default(),
+            web_ui: None,
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+        let admin = "unified-admin-token";
+        let api = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+
+        let host_id = DeviceIdentity::generate().unwrap();
+        let dev_id = DeviceIdentity::generate().unwrap();
+        let standalone_id = DeviceIdentity::generate().unwrap();
+        let root_id: RegisteredRootId = "c".repeat(64).parse().unwrap();
+
+        // Mint a single-use Host invite with control=true (authorizing companion Desktop client).
+        let invite = api
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("MacBook".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                },
+            )
+            .await
+            .unwrap();
+
+        // Using the SAME key for Host and companion device must be rejected BEFORE consuming invite.
+        let same_key_dev = device_join_request(&invite.token, &host_id, "Same Key".into()).unwrap();
+        assert!(
+            api.join_host_with_device(
+                &invite.token,
+                &host_id,
+                root_id.clone(),
+                "MacBook".into(),
+                Some(same_key_dev),
+            )
+            .await
+            .is_err(),
+            "companion device sharing the Host Ed25519 key must be rejected"
+        );
+
+        // Distinct companion device key succeeds and consumes the single-use invite once.
+        let comp_req =
+            device_join_request(&invite.token, &dev_id, "MacBook Desktop".into()).unwrap();
+        let joined = api
+            .join_host_with_device(
+                &invite.token,
+                &host_id,
+                root_id.clone(),
+                "MacBook".into(),
+                Some(comp_req.clone()),
+            )
+            .await
+            .unwrap();
+        let comp_token = joined
+            .device
+            .as_ref()
+            .expect("atomic join must return companion DeviceJoined")
+            .device_token
+            .clone();
+        let comp_entry = joined
+            .directory
+            .devices
+            .iter()
+            .find(|d| d.peer_id.as_str() == dev_id.public_key().to_string())
+            .expect("companion device must appear in directory");
+        assert_eq!(comp_entry.role, ServerDeviceRole::Control);
+        assert_eq!(
+            comp_entry.host_root_id.as_ref().map(|r| r.as_str()),
+            Some(root_id.as_str())
+        );
+
+        // Idempotent retry with identical invite & proofs must succeed without consuming a 2nd use.
+        let retried = api
+            .join_host_with_device(
+                &invite.token,
+                &host_id,
+                root_id.clone(),
+                "MacBook".into(),
+                Some(comp_req),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            retried.device.unwrap().device_token,
+            comp_token,
+            "idempotent retry must return the exact same companion device token"
+        );
+
+        // Enroll an unrelated standalone device.
+        let dev_invite = api
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Device,
+                    label: Some("iPhone".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
+        let standalone = api
+            .join_device(&dev_invite.token, &standalone_id, "iPhone".into())
+            .await
+            .unwrap();
+
+        // Revoking the Host must cascade-revoke its linked companion device, while standalone stays valid.
+        assert!(
+            api.revoke_host(admin, root_id.clone())
+                .await
+                .unwrap()
+                .revoked
+        );
+        assert!(
+            api.directory(&comp_token).await.is_err(),
+            "revoking Host must cascade-revoke its companion device token"
+        );
+        let after_revoke = api.directory(&standalone.device_token).await.unwrap();
+        assert!(
+            after_revoke
+                .revoked_peers
+                .iter()
+                .any(|p| p.as_str() == dev_id.public_key().to_string()),
+            "cascade-revoked companion device must appear in revoked_peers"
+        );
+
+        // 2. Host IPC Join (with companion device) -> LeaveServer unblocks Built-in Server ->
+        //    Built-in Server exposes loopback local_web_url + in-place BuiltinServerInvite!
+        let sandbox = Sandbox::new().await.unwrap();
+        let (host_child, ready_host, host_client) = start_host(&sandbox).await;
+        let socket = Path::new(ready_host["socketPath"].as_str().unwrap());
+        let epoch = host_client.epoch();
+        let host_invite = api
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("Live Desktop".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: true,
+                },
+            )
+            .await
+            .unwrap();
+        let live_dev = DeviceIdentity::generate().unwrap();
+        let live_comp =
+            device_join_request(&host_invite.token, &live_dev, "Live Desktop Client".into())
+                .unwrap();
+        let joined_live = Client::join_server(
+            socket,
+            epoch,
+            JoinServer {
+                server_url: ready.server_url.clone(),
+                invite: host_invite.token.clone(),
+                name: Some("Live Desktop".into()),
+                trust: ServerTrust::System,
+                no_mirror: false,
+                no_config_sync: false,
+                allow_insecure_http: false,
+                companion_device: Some(CompanionDeviceJoin {
+                    peer_id: live_comp.peer_id,
+                    display_name: live_comp.display_name,
+                    proof: live_comp.proof,
+                }),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            joined_live.device_token.is_some(),
+            "Host IPC JoinServer with companion_device must return companion device_token"
+        );
+        let status_joined = Client::remote_access_status(socket, epoch, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            status_joined
+                .external_server
+                .as_ref()
+                .map(|s| s.server_url.as_str()),
+            Some(ready.server_url.as_str())
+        );
+        let blocked = Client::builtin_server_status(socket, epoch).await.unwrap();
+        assert_eq!(
+            blocked.blocked_reason,
+            Some(BuiltinServerBlockedReason::ExternalServer)
+        );
+
+        // LeaveServer removes external membership and immediately unblocks Built-in Server.
+        Client::leave_server(socket, epoch).await.unwrap();
+        let status_left = Client::remote_access_status(socket, epoch, None)
+            .await
+            .unwrap();
+        assert!(status_left.external_server.is_none());
+        let unblocked = Client::builtin_server_status(socket, epoch).await.unwrap();
+        assert!(unblocked.blocked_reason.is_none());
+
+        // Start Built-in Server in LAN HTTPS mode: must expose BOTH HTTPS web_url AND loopback local_web_url,
+        // and mint in-place Host + Device invites via BuiltinServerInvite IPC!
+        let api_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let relay_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let builtin = Client::update_builtin_server(
+            socket,
+            epoch,
+            BuiltinServerConfig {
+                enabled: true,
+                api_port,
+                relay_port,
+                bind_mode: BuiltinServerBindMode::Network,
+                advertise_host: Some("127.0.0.1".into()),
+                allow_insecure_http: false,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(builtin.state, BuiltinServerState::Running);
+        assert!(
+            builtin
+                .web_url
+                .as_deref()
+                .is_some_and(|u| u.starts_with("https://"))
+        );
+        let local_web = builtin
+            .local_web_url
+            .clone()
+            .expect("LAN HTTPS built-in server must expose loopback local_web_url");
+        assert!(local_web.starts_with("http://127.0.0.1:"));
+        // Verify loopback HTTP listener serves /api/v1/health cleanly with zero TLS errors.
+        let local_client = MakaServerClient::new(&local_web, TlsTrust::System).unwrap();
+        assert!(local_client.health().await.unwrap().ok);
+
+        let inv_host = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Host,
+                label: Some("Second Mac".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: true,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inv_host.invite_uri.starts_with("maka://server/v1?"));
+        assert!(inv_host.invite_uri.contains("role=host"));
+        assert!(
+            inv_host
+                .cli_command
+                .as_deref()
+                .is_some_and(|cmd| cmd.contains("maka host join") && cmd.contains("--pin"))
+        );
+
+        let inv_dev = Client::builtin_server_invite(
+            socket,
+            epoch,
+            BuiltinServerInviteRequest {
+                role: BuiltinServerInviteRole::Device,
+                label: Some("Phone".into()),
+                ttl_secs: 3600,
+                max_uses: 1,
+                control: false,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(inv_dev.invite_uri.contains("role=device"));
+        assert!(inv_dev.cli_command.is_none());
+        // Ephemeral-like device join over loopback local_api_url must succeed cleanly.
+        let phone = DeviceIdentity::generate().unwrap();
+        let phone_joined = local_client
+            .join_device(&inv_dev.token, &phone, "Phone".into())
+            .await
+            .unwrap();
+        assert!(!phone_joined.device_token.is_empty());
+
+        drop(host_client);
+        stop(host_child).await;
+        server.shutdown().await.unwrap();
+    })
+    .await
+    .expect("unified companion enrollment test timed out");
+}

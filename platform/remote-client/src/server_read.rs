@@ -73,6 +73,14 @@ pub struct MakaServerReadClient {
 
 impl MakaServerReadClient {
     pub fn new(server_url: &str, trust: TlsTrust) -> Result<Self, ServerReadError> {
+        Self::new_with_insecure_http(server_url, trust, false)
+    }
+
+    pub fn new_with_insecure_http(
+        server_url: &str,
+        trust: TlsTrust,
+        allow_insecure_http: bool,
+    ) -> Result<Self, ServerReadError> {
         let origin = Url::parse(server_url).map_err(|_| ServerReadError::InvalidOrigin)?;
         let host = origin.host_str().ok_or(ServerReadError::InvalidOrigin)?;
         if !origin.username().is_empty()
@@ -83,15 +91,14 @@ impl MakaServerReadClient {
         {
             return Err(ServerReadError::InvalidOrigin);
         }
+        let is_loopback = host == "localhost"
+            || host
+                .trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback());
         match origin.scheme() {
             "https" => {}
-            "http"
-                if host == "localhost"
-                    || host
-                        .trim_matches(['[', ']'])
-                        .parse::<IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback()) =>
-            {
+            "http" if is_loopback || allow_insecure_http => {
                 if trust != TlsTrust::System {
                     return Err(ServerReadError::InsecureTrust);
                 }
@@ -233,6 +240,61 @@ impl MakaServerReadClient {
         Ok(joined.device_token)
     }
 
+    pub async fn revoke_host(
+        &self,
+        token: &str,
+        root_id: &str,
+        purge_mirror: bool,
+    ) -> Result<bool, ServerReadError> {
+        if !valid_relay_bearer(token) {
+            return Err(ServerReadError::InvalidToken);
+        }
+        #[derive(Deserialize)]
+        struct Revoked {
+            revoked: bool,
+        }
+        let url = self
+            .origin
+            .join("/api/v1/hosts/revoke")
+            .expect("static API path");
+        let mut req = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({
+                "rootId": root_id,
+                "purgeMirror": purge_mirror,
+            }))?);
+        if purge_mirror {
+            req = req.timeout(Duration::from_secs(60));
+        }
+        Ok(Self::json::<Revoked>(req).await?.revoked)
+    }
+
+    pub async fn revoke_device(&self, token: &str, peer_id: &str) -> Result<bool, ServerReadError> {
+        if !valid_relay_bearer(token) {
+            return Err(ServerReadError::InvalidToken);
+        }
+        #[derive(Deserialize)]
+        struct Revoked {
+            revoked: bool,
+        }
+        let url = self
+            .origin
+            .join("/api/v1/devices/revoke")
+            .expect("static API path");
+        let req = self
+            .http
+            .post(url)
+            .bearer_auth(token)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serde_json::to_vec(&serde_json::json!({
+                "peerId": peer_id,
+            }))?);
+        Ok(Self::json::<Revoked>(req).await?.revoked)
+    }
+
     async fn relays(&self) -> Result<Vec<RelayEndpoint>, ServerReadError> {
         #[derive(Deserialize)]
         #[serde(rename_all = "camelCase")]
@@ -267,6 +329,8 @@ struct Membership {
     server_url: String,
     device_token: String,
     cert_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    allow_insecure_http: bool,
 }
 
 #[derive(Deserialize)]
@@ -276,6 +340,8 @@ pub struct ServerEnrollment {
     pub invite_token: String,
     pub cert_sha256: Option<String>,
     pub device_name: String,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Clone)]
@@ -315,6 +381,10 @@ pub struct ServerDirectory {
 }
 
 impl ServerConnection {
+    pub fn server_url(&self) -> &str {
+        self.client.origin.as_str()
+    }
+
     pub async fn load(path: &Path) -> Result<Option<Self>, ServerReadError> {
         let path = path.to_owned();
         let membership = tokio::task::spawn_blocking(move || match std::fs::File::open(path) {
@@ -328,7 +398,11 @@ impl ServerConnection {
         membership
             .map(|membership| {
                 Ok(Self {
-                    client: client(&membership.server_url, membership.cert_sha256.as_deref())?,
+                    client: client(
+                        &membership.server_url,
+                        membership.cert_sha256.as_deref(),
+                        membership.allow_insecure_http,
+                    )?,
                     token: membership.device_token.into(),
                 })
             })
@@ -340,14 +414,68 @@ impl ServerConnection {
         identity: &DeviceIdentity,
         input: ServerEnrollment,
     ) -> Result<Self, ServerReadError> {
-        let client = client(&input.server_url, input.cert_sha256.as_deref())?;
+        let client = client(
+            &input.server_url,
+            input.cert_sha256.as_deref(),
+            input.allow_insecure_http,
+        )?;
         let token = client
             .enroll(identity, &input.invite_token, &input.device_name)
             .await?;
+        Self::persist_membership(
+            path,
+            client,
+            token,
+            input.cert_sha256,
+            input.allow_insecure_http,
+        )
+        .await
+    }
+
+    /// Enroll in memory without modifying persisted external server membership on disk.
+    /// Used to auto-attach Desktop Workbench to its own running Built-in Maka Server.
+    pub async fn enroll_ephemeral(
+        identity: &DeviceIdentity,
+        input: ServerEnrollment,
+    ) -> Result<Self, ServerReadError> {
+        let client = client(
+            &input.server_url,
+            input.cert_sha256.as_deref(),
+            input.allow_insecure_http,
+        )?;
+        let token = client
+            .enroll(identity, &input.invite_token, &input.device_name)
+            .await?;
+        Ok(Self {
+            client,
+            token: token.into(),
+        })
+    }
+
+    /// Persist a device token obtained atomically from companion Host+Device enrollment.
+    pub async fn save_membership(
+        path: &Path,
+        server_url: &str,
+        cert_sha256: Option<String>,
+        device_token: String,
+        allow_insecure_http: bool,
+    ) -> Result<Self, ServerReadError> {
+        let client = client(server_url, cert_sha256.as_deref(), allow_insecure_http)?;
+        Self::persist_membership(path, client, device_token, cert_sha256, allow_insecure_http).await
+    }
+
+    async fn persist_membership(
+        path: &Path,
+        client: MakaServerReadClient,
+        token: String,
+        cert_sha256: Option<String>,
+        allow_insecure_http: bool,
+    ) -> Result<Self, ServerReadError> {
         let membership = Membership {
             server_url: client.origin.to_string(),
             device_token: token.clone(),
-            cert_sha256: input.cert_sha256,
+            cert_sha256,
+            allow_insecure_http,
         };
         let path = path.to_owned();
         tokio::task::spawn_blocking(move || {
@@ -364,6 +492,35 @@ impl ServerConnection {
             client,
             token: token.into(),
         })
+    }
+
+    pub async fn remove(path: &Path) -> Result<(), ServerReadError> {
+        let path = path.to_owned();
+        tokio::task::spawn_blocking(move || match std::fs::remove_file(&path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(ServerReadError::Storage(error)),
+        })
+        .await??;
+        Ok(())
+    }
+
+    pub async fn snapshot(&self) -> Result<ServerDirectorySnapshot, ServerReadError> {
+        self.client.directory(&self.token).await
+    }
+
+    pub async fn revoke_host(
+        &self,
+        root_id: &str,
+        purge_mirror: bool,
+    ) -> Result<bool, ServerReadError> {
+        self.client
+            .revoke_host(&self.token, root_id, purge_mirror)
+            .await
+    }
+
+    pub async fn revoke_device(&self, peer_id: &str) -> Result<bool, ServerReadError> {
+        self.client.revoke_device(&self.token, peer_id).await
     }
 
     pub async fn directory(&self) -> Result<ServerDirectory, ServerReadError> {
@@ -495,7 +652,11 @@ impl ServerDirectory {
     }
 }
 
-fn client(url: &str, pin: Option<&str>) -> Result<MakaServerReadClient, ServerReadError> {
+fn client(
+    url: &str,
+    pin: Option<&str>,
+    allow_insecure_http: bool,
+) -> Result<MakaServerReadClient, ServerReadError> {
     let trust = match pin {
         Some(pin) => {
             let mut digest = [0; 32];
@@ -504,5 +665,18 @@ fn client(url: &str, pin: Option<&str>) -> Result<MakaServerReadClient, ServerRe
         }
         None => TlsTrust::System,
     };
-    MakaServerReadClient::new(url, trust)
+    MakaServerReadClient::new_with_insecure_http(url, trust, allow_insecure_http)
+}
+
+/// Sign a Maka Server device enrollment proof for atomic companion Host+Device enrollment.
+pub fn sign_device_enrollment_proof(identity: &DeviceIdentity, invite: &str) -> String {
+    hex::encode(
+        identity.sign_enrollment(
+            format!(
+                "device
+{invite}"
+            )
+            .as_bytes(),
+        ),
+    )
 }

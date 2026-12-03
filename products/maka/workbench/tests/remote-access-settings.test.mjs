@@ -40,8 +40,9 @@ const hooks = registerHooks({
         shortCircuit: true,
       };
     }
-    if (specifier === './pairingQr' || specifier === './settingsDiscard')
+    if (specifier.startsWith('.') && !/\.[cm]?[jt]sx?$/.test(specifier)) {
       return next(specifier + '.ts', context);
+    }
     return next(specifier, context);
   },
 });
@@ -367,6 +368,7 @@ test('built-in Maka Server validates distinct ports and applies updates', async 
   owner.setBuiltinTlsMode('http');
   owner.saveBuiltin();
   await flush();
+
   assert.equal(owner.builtinError(), '');
   assert.equal(owner.builtinStatus().config.allowInsecureHttp, true);
   assert.equal(owner.builtinStatus().config.quicPort, null);
@@ -379,4 +381,99 @@ test('built-in Maka Server validates distinct ports and applies updates', async 
   assert.equal(owner.builtinError(), '');
   assert.equal(owner.builtinStatus().config.bindMode, 'localOnly');
   assert.equal(owner.builtinStatus().config.allowInsecureHttp, false);
+});
+
+test('openBuiltinWebUrl prefers loopback localWebUrl and in-place invites generate QR and CLI commands', async (t) => {
+  const { owner } = await setup(t);
+  globalThis.remoteFixture.builtinServerStatus = async () => ({
+    config: {
+      enabled: true,
+      apiPort: 3341,
+      relayPort: 3340,
+      bindMode: 'network',
+      advertiseHost: '192.168.1.20',
+      allowInsecureHttp: false,
+    },
+    state: 'running',
+    webUrl: 'https://192.168.1.20:3341/',
+    localWebUrl: 'http://127.0.0.1:54321/',
+    localApiUrl: 'http://127.0.0.1:54321/',
+    serverUrl: 'https://192.168.1.20:3341/',
+    certSha256: 'a'.repeat(64),
+    adminToken: 'adm',
+    error: null,
+    blockedReason: null,
+  });
+  const inviteRequests = [];
+  globalThis.remoteFixture.builtinServerInvite = async (req) => {
+    inviteRequests.push(req);
+    return {
+      serverUrl: 'https://192.168.1.20:3341/',
+      localApiUrl: 'http://127.0.0.1:54321/',
+      token: 'join_tok',
+      certSha256: 'a'.repeat(64),
+      role: req.role,
+      control: req.control,
+      expiresAtMs: started + 3_600_000,
+      maxUses: 1,
+      inviteUri: `maka://server/v1?url=https%3A%2F%2F192.168.1.20%3A3341%2F&invite=join_tok&role=${req.role}`,
+      cliCommand:
+        req.role === 'host'
+          ? 'maka host join https://192.168.1.20:3341/ --invite join_tok'
+          : null,
+    };
+  };
+  await owner.refresh();
+  const opened = [];
+  globalThis.remoteFixture.openUrl = async (url) => opened.push(url);
+  owner.openBuiltinWebUrl('storage');
+  assert.deepEqual(opened, ['http://127.0.0.1:54321/#storage']);
+
+  owner.setBuiltinInviteControl(true);
+  await owner.createBuiltinInvite('host');
+  assert.equal(inviteRequests[0].role, 'host');
+  assert.equal(inviteRequests[0].control, true);
+  assert.ok(owner.builtinInvite()?.cliCommand?.includes('maka host join'));
+  assert.ok(owner.builtinInvite()?.qr);
+
+  await owner.createBuiltinInvite('device');
+  assert.equal(owner.builtinInvite()?.role, 'device');
+  assert.equal(owner.builtinInvite()?.cliCommand, null);
+});
+
+test('unified join detects invite role hint, joins atomically, and leave resets mode', async (t) => {
+  const { owner } = await setup(t);
+  const joinCalls = [];
+  let left = 0;
+  globalThis.remoteFixture.joinMakaServer = async (req) => {
+    joinCalls.push(req);
+    return { joined: { serverUrl: req.serverUrl }, clientAttached: true };
+  };
+  globalThis.remoteFixture.leaveMakaServer = async () => {
+    left++;
+  };
+
+  owner.setJoinInviteLink(
+    `maka://server/v1?url=https%3A%2F%2Ffleet.example%2F&invite=dev_tok&pin=${'b'.repeat(64)}&role=device`,
+  );
+  assert.equal(owner.joinExposeAsHost(), false, 'role=device invite must default to client-only');
+
+  owner.setJoinInviteLink(
+    `maka://server/v1?url=https%3A%2F%2Ffleet.example%2F&invite=host_tok&pin=${'b'.repeat(64)}&role=host`,
+  );
+  assert.equal(owner.joinExposeAsHost(), true, 'role=host invite must default to Host + Client');
+  owner.setJoinDisplayName('Mac Studio');
+  await owner.joinServer();
+  assert.equal(joinCalls.length, 1);
+  assert.equal(joinCalls[0].exposeAsHost, true);
+  assert.equal(joinCalls[0].inviteToken, 'host_tok');
+  assert.equal(joinCalls[0].displayName, 'Mac Studio');
+  assert.equal(owner.joinInviteLink(), '');
+
+  owner.requestLeaveServer();
+  assert.equal(owner.confirmingLeave(), true);
+  await owner.leaveServer();
+  assert.equal(left, 1);
+  assert.equal(owner.confirmingLeave(), false);
+  assert.equal(owner.mode(), 'off');
 });

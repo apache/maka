@@ -711,6 +711,13 @@ impl Client {
         }
     }
 
+    pub async fn leave_server(address: &Path, epoch: Uuid) -> Result<()> {
+        match control(address, Some(epoch), Request::LeaveServer).await? {
+            Response::ServerLeft(result) => result,
+            _ => Err("unexpected Host response to server leave".into()),
+        }
+    }
+
     pub async fn update_builtin_server(
         address: &Path,
         epoch: Uuid,
@@ -719,6 +726,17 @@ impl Client {
         match control(address, Some(epoch), Request::UpdateBuiltinServer(config)).await? {
             Response::BuiltinServerUpdated(result) => result,
             _ => Err("unexpected Host response to built-in server update".into()),
+        }
+    }
+
+    pub async fn builtin_server_invite(
+        address: &Path,
+        epoch: Uuid,
+        request: super::remote_access::BuiltinServerInviteRequest,
+    ) -> Result<super::remote_access::BuiltinServerInvite> {
+        match control(address, Some(epoch), Request::BuiltinServerInvite(request)).await? {
+            Response::BuiltinServerInvited(result) => result,
+            _ => Err("unexpected Host response to built-in server invite".into()),
         }
     }
 

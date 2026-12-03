@@ -1274,7 +1274,7 @@ function LiveSessionPane(props: {
       )}
 
       <div
-        className={`flex flex-col gap-2 rounded-[24px] border border-transparent bg-card p-2 transition-colors focus-within:border-accent ${
+        className={`flex flex-col gap-2 rounded-[24px] border border-line bg-card p-2 transition-colors focus-within:border-muted/45 ${
           isEmptyHero ? 'min-h-[120px] justify-between' : ''
         }`}
       >
@@ -1287,7 +1287,7 @@ function LiveSessionPane(props: {
           }}
           onKeyDown={handleKeyDown}
           placeholder={isRoom ? props.tr('Message room…') : props.tr('Message or run a task…')}
-          className="max-h-44 w-full resize-none bg-transparent px-2.5 pt-1.5 text-[16px] leading-[24px] text-ink placeholder:text-muted focus:outline-none md:text-[14px]"
+          className="max-h-44 w-full resize-none bg-transparent px-2.5 pt-1.5 text-[16px] leading-[24px] text-ink placeholder:text-muted outline-none focus:outline-none focus-visible:outline-none md:text-[14px]"
         />
         <div className="flex items-center gap-1">
           <div className="min-w-0 flex-1">

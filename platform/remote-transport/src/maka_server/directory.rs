@@ -56,6 +56,11 @@ const MIGRATIONS: &[Migration] = &[
         "create mirror storage policy",
         include_str!("../../migrations/0003_mirror_storage_policy.sql"),
     ),
+    Migration::sql(
+        4,
+        "link companion devices to host root",
+        include_str!("../../migrations/0004_companion_device_host_root.sql"),
+    ),
 ];
 
 pub(super) mod config;
@@ -376,9 +381,8 @@ pub(super) fn invite(
     if request.max_uses == 0 {
         return Err(Error::Invalid("invite maxUses must be positive"));
     }
-    if request.control && request.role == InviteRole::Host {
-        return Err(Error::Invalid("control requires a device invitation"));
-    }
+    // InviteRole::Host with control=true authorizes only the optional companion
+    // Desktop device in HostJoinRequest.device; the Host itself always remains PeerGrant::Root.
     let token = random_token("join");
     db.execute(
         "INSERT INTO join_tokens
@@ -420,17 +424,35 @@ fn consume_invite(
     })
 }
 
-pub(super) fn join_host(
-    db: &Connection,
-    request: HostJoinRequest,
-    invite: TokenHash,
-    member: TokenHash,
-    relays: &[RelayEndpoint],
-    now: u64,
-    allow_rejoin_revoked: bool,
-) -> DbResult<()> {
+pub(super) struct HostJoinParams<'a> {
+    pub(super) request: HostJoinRequest,
+    pub(super) invite: TokenHash,
+    pub(super) member: TokenHash,
+    pub(super) companion: Option<(DeviceJoinRequest, TokenHash)>,
+    pub(super) relays: &'a [RelayEndpoint],
+    pub(super) now: u64,
+    pub(super) allow_rejoin_revoked: bool,
+}
+
+pub(super) fn join_host(db: &Connection, params: HostJoinParams<'_>) -> DbResult<()> {
+    let HostJoinParams {
+        request,
+        invite,
+        member,
+        companion,
+        relays,
+        now,
+        allow_rejoin_revoked,
+    } = params;
     let root = request.root_id.as_str();
     let peer = request.peer_id.as_str();
+    if let Some((dev, _)) = &companion
+        && dev.peer_id.as_str() == peer
+    {
+        return Err(Error::Conflict(
+            "companion device must use a distinct identity from the Host",
+        ));
+    }
     let existing = db
         .query_row(
             "SELECT root_id, peer_id, token_hash, revoked_at_ms IS NOT NULL FROM hosts WHERE root_id = ?1 OR peer_id = ?2",
@@ -445,6 +467,7 @@ pub(super) fn join_host(
             },
         )
         .optional()?;
+    let mut host_idempotent = false;
     if let Some((registered_root, registered_peer, token, revoked)) = existing {
         if registered_root != root || registered_peer != peer {
             return Err(Error::Conflict("Host identity is already registered"));
@@ -453,7 +476,7 @@ pub(super) fn join_host(
             return Err(Error::Forbidden);
         }
         if !revoked && bool::from(token.ct_eq(member.bytes())) {
-            return Ok(());
+            host_idempotent = true;
         }
     }
     if db.query_row(
@@ -465,7 +488,57 @@ pub(super) fn join_host(
             "peer identity is already registered as a device",
         ));
     }
-    consume_invite(db, invite, InviteRole::Host, now)?;
+
+    let mut companion_idempotent = companion.is_none();
+    if let Some((dev, dev_member)) = &companion {
+        let dev_peer = dev.peer_id.as_str();
+        if db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM hosts WHERE peer_id = ?1)",
+            [dev_peer],
+            |row| row.get::<_, bool>(0),
+        )? {
+            return Err(Error::Conflict(
+                "companion device identity is already registered as a Host",
+            ));
+        }
+        let existing_dev = db
+            .query_row(
+                "SELECT token_hash, revoked_at_ms IS NOT NULL, host_root_id FROM devices WHERE peer_id = ?1",
+                [dev_peer],
+                |row| {
+                    Ok((
+                        row.get::<_, Vec<u8>>(0)?,
+                        row.get::<_, bool>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                    ))
+                },
+            )
+            .optional()?;
+        if let Some((dev_token, dev_revoked, linked_root)) = existing_dev {
+            if dev_revoked && !allow_rejoin_revoked {
+                return Err(Error::Forbidden);
+            }
+            if let Some(other_root) = linked_root.as_deref()
+                && other_root != root
+            {
+                return Err(Error::Conflict(
+                    "companion device is already linked to another Host",
+                ));
+            }
+            if !dev_revoked
+                && linked_root.as_deref() == Some(root)
+                && bool::from(dev_token.ct_eq(dev_member.bytes()))
+            {
+                companion_idempotent = true;
+            }
+        }
+    }
+
+    if host_idempotent && companion_idempotent {
+        return Ok(());
+    }
+
+    let device_role = consume_invite(db, invite, InviteRole::Host, now)?;
     let revision = advance(db)?;
     db.execute(
         "INSERT INTO hosts (root_id, peer_id, token_hash, display_name, relay_urls_json, capabilities_json, joined_at_ms, revision)
@@ -476,6 +549,27 @@ pub(super) fn join_host(
          revision = excluded.revision",
         params![root, peer, member.bytes(), request.display_name, serde_json::to_string(relays)?, now, revision],
     )?;
+    if let Some((dev, dev_member)) = companion {
+        db.execute(
+            "INSERT INTO devices (peer_id, display_name, role, token_hash, joined_at_ms, revision, host_root_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT (peer_id) DO UPDATE SET display_name = excluded.display_name,
+             role = excluded.role, token_hash = excluded.token_hash, revoked_at_ms = NULL,
+             revision = excluded.revision, host_root_id = excluded.host_root_id",
+            params![
+                dev.peer_id.as_str(),
+                dev.display_name,
+                match device_role {
+                    ServerDeviceRole::Device => "device",
+                    ServerDeviceRole::Control => "control",
+                },
+                dev_member.bytes(),
+                now,
+                revision,
+                root,
+            ],
+        )?;
+    }
     storage::cancel_pending_delete_root(db, root)?;
     Ok(())
 }
@@ -572,10 +666,11 @@ pub(super) fn join_device(
     let role = consume_invite(db, invite, InviteRole::Device, now)?;
     let revision = advance(db)?;
     db.execute(
-        "INSERT INTO devices (peer_id, display_name, role, token_hash, joined_at_ms, revision)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO devices (peer_id, display_name, role, token_hash, joined_at_ms, revision, host_root_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL)
          ON CONFLICT (peer_id) DO UPDATE SET display_name = excluded.display_name,
-         role = excluded.role, token_hash = excluded.token_hash, revision = excluded.revision",
+         role = excluded.role, token_hash = excluded.token_hash, revision = excluded.revision,
+         host_root_id = NULL",
         params![
             peer,
             request.display_name,
@@ -609,17 +704,33 @@ pub(super) fn revoke_host(
 ) -> DbResult<Revoked> {
     require_control(db, token)?;
     let root = request.root_id.as_str();
-    let changed = db.execute(
+    let host_changed = db.execute(
         "UPDATE hosts SET revoked_at_ms = ?2, last_heartbeat_at_ms = NULL
          WHERE root_id = ?1 AND revoked_at_ms IS NULL",
         params![root, now],
     )? != 0;
+    // Cascade-revoke any companion Desktop client linked to this Host so revoking a lost
+    // computer cuts off both its Host grant and its companion client in one transaction.
+    let companion_changed = db.execute(
+        "UPDATE devices SET revoked_at_ms = ?2
+         WHERE host_root_id = ?1 AND revoked_at_ms IS NULL",
+        params![root, now],
+    )? != 0;
+    let changed = host_changed || companion_changed;
     let directory_revision = if changed {
         let revision = advance(db)?;
-        db.execute(
-            "UPDATE hosts SET revision = ?2 WHERE root_id = ?1",
-            params![root, revision],
-        )?;
+        if host_changed {
+            db.execute(
+                "UPDATE hosts SET revision = ?2 WHERE root_id = ?1",
+                params![root, revision],
+            )?;
+        }
+        if companion_changed {
+            db.execute(
+                "UPDATE devices SET revision = ?2 WHERE host_root_id = ?1 AND revoked_at_ms = ?3",
+                params![root, revision, now],
+            )?;
+        }
         revision
     } else {
         revision(db)?
@@ -701,7 +812,7 @@ fn devices(
     since: u64,
 ) -> rusqlite::Result<(Vec<ServerDeviceEntry>, Vec<RevokedPeer>)> {
     let mut query = db.prepare_cached(
-        "SELECT peer_id, display_name, role, joined_at_ms, revision, revoked_at_ms IS NOT NULL
+        "SELECT peer_id, display_name, role, joined_at_ms, revision, revoked_at_ms IS NOT NULL, host_root_id
          FROM devices WHERE revision > ?1 ORDER BY revision",
     )?;
     let mut rows = query.query([since])?;
@@ -712,6 +823,18 @@ fn devices(
         if row.get::<_, bool>(5)? {
             revoked.push(peer_id);
         } else {
+            let host_root_id = row
+                .get::<_, Option<String>>(6)?
+                .map(|value| {
+                    value.try_into().map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            6,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })
+                })
+                .transpose()?;
             authorized.push(ServerDeviceEntry {
                 peer_id,
                 display_name: row.get(1)?,
@@ -719,6 +842,7 @@ fn devices(
                 joined_at_ms: row.get(3)?,
                 revoked_at_ms: None,
                 revision: row.get(4)?,
+                host_root_id,
             });
         }
     }

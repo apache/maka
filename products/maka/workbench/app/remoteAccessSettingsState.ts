@@ -19,6 +19,7 @@
 
 import { Clipboard, openUrl, platform, signal } from 'nsh';
 import { host } from 'maka/host';
+import { parseServerInviteLink } from '../../../../plugins/shared/makaServer';
 import { tr } from './locale';
 import { pairingQr } from './pairingQr';
 import { createSettingsDiscard } from './settingsDiscard';
@@ -29,6 +30,12 @@ type RelayConfig = {
   hasAuthToken: boolean;
 };
 type Config = { enabled: boolean; relayOnly: boolean; relays: RelayConfig[] };
+export type ExternalServerStatus = {
+  serverUrl: string;
+  mirrorEnabled: boolean;
+  configSyncEnabled: boolean;
+  certSha256?: string | null;
+};
 type Status = {
   config: Config;
   status: 'disabled' | 'starting' | 'connected' | 'error';
@@ -38,6 +45,7 @@ type Status = {
   inviteState: 'pending' | 'expired' | 'consumed' | null;
   error: string | null;
   cliOverride: boolean;
+  externalServer?: ExternalServerStatus | null;
 };
 type Device = { peerId: string; label: string; createdAt: string; lastActiveAt: string | null };
 type Invite = { uri: string; inviteId: string; expiresAtMs: number };
@@ -81,6 +89,8 @@ type BuiltinServerStatus = {
   hasRelayAuthToken?: boolean;
   state: 'stopped' | 'running' | 'error';
   webUrl: string | null;
+  localWebUrl?: string | null;
+  localApiUrl?: string | null;
   serverUrl: string | null;
   certSha256: string | null;
   adminToken: string | null;
@@ -108,6 +118,48 @@ type BuiltinServerDraft = {
   stateDir: string;
   mirrorEnabled: boolean;
 };
+export type BuiltinServerInviteRole = 'host' | 'device' | 'any';
+export type ActiveBuiltinInvite = {
+  serverUrl: string;
+  token: string;
+  certSha256: string | null;
+  role: BuiltinServerInviteRole;
+  control: boolean;
+  expiresAtMs: number;
+  maxUses: number;
+  inviteUri: string;
+  cliCommand: string | null;
+  qr: ReturnType<typeof pairingQr>;
+};
+export type FleetServerStatus = {
+  serverUrl: string;
+  ephemeral: boolean;
+  devicePeerId: string;
+};
+export type ServerHostEntry = {
+  rootId: string;
+  peerId: string;
+  displayName: string;
+  lastHeartbeatAtMs: number | null;
+  joinedAtMs: number;
+  online: boolean;
+};
+export type ServerDeviceEntry = {
+  peerId: string;
+  displayName: string;
+  role: 'device' | 'control';
+  joinedAtMs: number;
+  hostRootId?: string | null;
+};
+export type ServerDirectorySnapshot = {
+  directoryRevision: number;
+  hosts: ServerHostEntry[];
+  devices: ServerDeviceEntry[];
+};
+export type ServerRevokeTarget =
+  | { kind: 'host'; rootId: string; displayName: string }
+  | { kind: 'device'; peerId: string; displayName: string };
+export type RemoteAccessMode = 'off' | 'builtin' | 'join';
 
 function parseCsvList(raw: string): string[] {
   return raw
@@ -140,6 +192,46 @@ export function createRemoteAccessSettings() {
   const builtinDirty = signal(false);
   const builtinBusy = signal(false);
   const builtinError = signal('');
+
+  // Mode switcher ('off' | 'builtin' | 'join')
+  const selectedMode = signal<RemoteAccessMode | null>(null);
+
+  // In-place Built-in Server invitations
+  const builtinInvite = signal<ActiveBuiltinInvite | null>(null);
+  const builtinInviteBusy = signal(false);
+  const builtinInviteError = signal('');
+  const builtinInviteControl = signal(false);
+
+  // Unified external Maka Server join / leave
+  const fleetServer = signal<FleetServerStatus | null>(null);
+  const joinInviteLink = signal('');
+  const joinExposeAsHost = signal(true);
+  const joinDisplayName = signal('');
+  const joinNoMirror = signal(false);
+  const joinNoConfigSync = signal(false);
+  const joinAllowInsecureHttp = signal(false);
+  const joinBusy = signal(false);
+  const joinError = signal('');
+  const joinNotice = signal('');
+  const confirmingLeave = signal(false);
+
+  // In-Desktop Server directory & member management
+  const serverDirectory = signal<ServerDirectorySnapshot | null>(null);
+  const serverDirectoryError = signal('');
+  const serverRevokeTarget = signal<ServerRevokeTarget | null>(null);
+  const serverRevokePurgeMirror = signal(false);
+  const serverRevokeBusy = signal(false);
+  const serverRevokeError = signal('');
+
+  // Manual WebSocket computer connection (advanced)
+  const manualRootId = signal('');
+  const manualEndpoint = signal('');
+  const manualBearer = signal('');
+  const manualName = signal('');
+  const manualBusy = signal(false);
+  const manualError = signal('');
+  const manualNotice = signal('');
+
   const pairing = signal<Pairing>({ kind: 'idle' });
   const activeInvite = () => {
     const value = pairing();
@@ -149,6 +241,8 @@ export function createRemoteAccessSettings() {
     const now = Date.now();
     const invite = activeInvite();
     if (invite && now >= invite.expiresAtMs) pairing.set({ kind: 'expired' });
+    const bInvite = builtinInvite();
+    if (bInvite && now >= bInvite.expiresAtMs) builtinInvite.set(null);
     clock.set(now);
   };
   const confirming = signal<Device | null>(null);
@@ -160,6 +254,7 @@ export function createRemoteAccessSettings() {
   const clock = signal(Date.now());
   let generation = 0;
   let observation = 0;
+  let directoryFetchedAt = 0;
   let active = false;
   let nextId = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -234,7 +329,7 @@ export function createRemoteAccessSettings() {
     actionError.set('');
   };
   const anyDirty = () => dirty() || builtinDirty();
-  const anyBusy = () => busy() || builtinBusy();
+  const anyBusy = () => busy() || builtinBusy() || joinBusy() || serverRevokeBusy();
   const discardAll = () => {
     if (dirty() && status()) reset(status()!.config);
     if (builtinDirty() && builtinStatus()) resetBuiltin(builtinStatus()!.config);
@@ -247,18 +342,52 @@ export function createRemoteAccessSettings() {
     dirty.set(true);
     actionError.set('');
   };
-  const load = async (run: number) => {
+
+  const derivedMode = (): RemoteAccessMode => {
+    if (builtinStatus()?.state === 'running' || builtinDraft()?.enabled) return 'builtin';
+    if (status()?.externalServer || (fleetServer() && !fleetServer()!.ephemeral)) return 'join';
+    return 'off';
+  };
+  const mode = (): RemoteAccessMode => selectedMode() ?? derivedMode();
+
+  const refreshServerDirectory = async (run: number, force = false) => {
+    const now = Date.now();
+    if (!force && now - directoryFetchedAt < 4500) return;
+    if (typeof host.serverDirectory !== 'function') return;
+    const hasServer =
+      builtinStatus()?.state === 'running' || Boolean(fleetServer());
+    if (!hasServer) {
+      serverDirectory.set(null);
+      serverDirectoryError.set('');
+      return;
+    }
+    directoryFetchedAt = now;
+    try {
+      const snapshot = (await host.serverDirectory()) as ServerDirectorySnapshot;
+      if (run !== generation) return;
+      serverDirectory.set(snapshot);
+      serverDirectoryError.set('');
+    } catch (error) {
+      if (run !== generation) return;
+      serverDirectoryError.set(String(error));
+    }
+  };
+
+  const load = async (run: number, forceDirectory = false) => {
     if (!active) return;
     const id = ++observation;
     updateClock();
     const inviteId = activeInvite()?.inviteId;
     const current = () => run === generation && id === observation;
     try {
-      const [next, peers, builtin] = await Promise.all([
+      const [next, peers, builtin, fleet] = await Promise.all([
         host.remoteAccessStatus(inviteId ?? null),
         host.listPairedDevices(),
         typeof host.builtinServerStatus === 'function'
           ? host.builtinServerStatus().catch(() => null)
+          : Promise.resolve(null),
+        typeof host.fleetServerStatus === 'function'
+          ? host.fleetServerStatus().catch(() => null)
           : Promise.resolve(null),
       ]);
       if (!current()) return;
@@ -272,7 +401,11 @@ export function createRemoteAccessSettings() {
           resetBuiltin(liveBuiltin.config);
         }
         builtinStatus.set(liveBuiltin);
+        if (liveBuiltin.state !== 'running') {
+          builtinInvite.set(null);
+        }
       }
+      fleetServer.set((fleet as FleetServerStatus | null) ?? null);
       updateClock();
       if (inviteId && activeInvite()?.inviteId === inviteId) {
         if (live.inviteState === 'expired') pairing.set({ kind: 'expired' });
@@ -281,6 +414,7 @@ export function createRemoteAccessSettings() {
       devices.set(peers as Device[]);
       status.set(live);
       loadError.set('');
+      void refreshServerDirectory(run, forceDirectory);
     } catch (error) {
       if (current()) loadError.set(String(error));
     }
@@ -305,7 +439,7 @@ export function createRemoteAccessSettings() {
     }
   };
   const portError = (relay: RelayDraft) =>
-    relay.quicPort.trim() &&
+    relay.quicPort.trim() !== '' &&
     (!/^\d+$/.test(relay.quicPort.trim()) ||
       Number(relay.quicPort) < 1 ||
       Number(relay.quicPort) > 65535);
@@ -319,6 +453,7 @@ export function createRemoteAccessSettings() {
   };
   const relayAuth = (relay: RelayDraft) =>
     relay.auth === 'clear' && !hasSavedToken(relay) ? 'keep' : relay.auth;
+
   const saveBuiltinInternal = () => {
     const currentDraft = builtinDraft();
     if (!currentDraft || builtinBusy()) return;
@@ -395,20 +530,33 @@ export function createRemoteAccessSettings() {
         const nextStatus = updated as BuiltinServerStatus;
         builtinStatus.set(nextStatus);
         resetBuiltin(nextStatus.config);
-        void load(generation);
+        selectedMode.set(nextStatus.state === 'running' ? 'builtin' : null);
+        void load(generation, true);
       })
       .catch((error) => {
         if (run !== generation) return;
         builtinError.set(String(error));
-        // Always refresh live status on failure so UI reflects real Host state.
-        void load(generation);
+        void load(generation, true);
       })
       .finally(() => {
         if (run === generation) builtinBusy.set(false);
       });
   };
+
   const canPair = () =>
     !loadError() && status()?.status === 'connected' && !!status()?.connectedRelays.length;
+
+  const canRevokeServerMembers = () => {
+    const fleet = fleetServer();
+    if (!fleet) return false;
+    if (fleet.ephemeral) return true;
+    const dir = serverDirectory();
+    if (!dir) return false;
+    return dir.devices.some(
+      (device) => device.peerId === fleet.devicePeerId && device.role === 'control',
+    );
+  };
+
   const apply = async ({ enabled, relayOnly, relays }: Draft) => {
     if ((enabled && !relays.length) || relays.some(urlError))
       throw new Error(tr('Enter an HTTP or HTTPS relay URL.'));
@@ -430,6 +578,7 @@ export function createRemoteAccessSettings() {
       relays.map((relay) => (relay.auth === 'replace' ? relay.token : null)),
     )) as Config;
   };
+
   return {
     status,
     devices,
@@ -439,6 +588,231 @@ export function createRemoteAccessSettings() {
     builtinDirty,
     builtinBusy,
     builtinError,
+    mode,
+    setMode(next: RemoteAccessMode) {
+      selectedMode.set(next);
+      builtinError.set('');
+      joinError.set('');
+      const bDraft = builtinDraft();
+      const bLive = builtinStatus();
+      if (next === 'builtin' && bDraft && !bLive?.blockedReason && !bDraft.enabled) {
+        setBuiltinDraft({ ...bDraft, enabled: true });
+      } else if (next === 'off' && bDraft && bDraft.enabled && !bLive?.blockedReason) {
+        setBuiltinDraft({ ...bDraft, enabled: false });
+      }
+    },
+    builtinInvite,
+    builtinInviteBusy,
+    builtinInviteError,
+    builtinInviteControl,
+    setBuiltinInviteControl: builtinInviteControl.set,
+    dismissBuiltinInvite() {
+      builtinInvite.set(null);
+      builtinInviteError.set('');
+    },
+    async createBuiltinInvite(role: 'host' | 'device') {
+      if (builtinInviteBusy() || typeof host.builtinServerInvite !== 'function') return;
+      const run = generation;
+      builtinInviteBusy.set(true);
+      builtinInviteError.set('');
+      try {
+        const res = (await host.builtinServerInvite({
+          role,
+          ttlSecs: 3600,
+          maxUses: 1,
+          control: builtinInviteControl(),
+        })) as Omit<ActiveBuiltinInvite, 'qr'>;
+        if (run !== generation) return;
+        copied.set('');
+        builtinInvite.set({ ...res, qr: pairingQr(res.inviteUri) });
+      } catch (error) {
+        if (run === generation) builtinInviteError.set(String(error));
+      } finally {
+        if (run === generation) builtinInviteBusy.set(false);
+      }
+    },
+    externalServer: () => status()?.externalServer ?? null,
+    fleetServer,
+    serverDirectory,
+    serverDirectoryError,
+    canRevokeServerMembers,
+    joinInviteLink,
+    setJoinInviteLink(raw: string) {
+      joinInviteLink.set(raw);
+      joinError.set('');
+      joinNotice.set('');
+      try {
+        const parsed = parseServerInviteLink(raw);
+        if (parsed.role === 'device') {
+          joinExposeAsHost.set(false);
+        } else if (parsed.role === 'host') {
+          joinExposeAsHost.set(true);
+        }
+      } catch {
+        // Ignore partial input while typing.
+      }
+    },
+    joinExposeAsHost,
+    setJoinExposeAsHost: joinExposeAsHost.set,
+    joinDisplayName,
+    setJoinDisplayName: joinDisplayName.set,
+    joinNoMirror,
+    setJoinNoMirror: joinNoMirror.set,
+    joinNoConfigSync,
+    setJoinNoConfigSync: joinNoConfigSync.set,
+    joinAllowInsecureHttp,
+    setJoinAllowInsecureHttp: joinAllowInsecureHttp.set,
+    joinBusy,
+    joinError,
+    joinNotice,
+    async joinServer() {
+      if (joinBusy() || typeof host.joinMakaServer !== 'function') return;
+      let parsed;
+      try {
+        parsed = parseServerInviteLink(joinInviteLink());
+      } catch (error) {
+        joinError.set(error instanceof Error ? error.message : String(error));
+        return;
+      }
+      const run = generation;
+      joinBusy.set(true);
+      joinError.set('');
+      joinNotice.set('');
+      try {
+        const result = (await host.joinMakaServer({
+          serverUrl: parsed.serverUrl,
+          inviteToken: parsed.inviteToken,
+          certSha256: parsed.certSha256 ?? null,
+          displayName: joinDisplayName().trim() || null,
+          exposeAsHost: joinExposeAsHost(),
+          noMirror: joinNoMirror(),
+          noConfigSync: joinNoConfigSync(),
+          allowInsecureHttp: joinAllowInsecureHttp(),
+        })) as { clientAttached?: boolean };
+        if (run !== generation) return;
+        joinInviteLink.set('');
+        selectedMode.set('join');
+        if (joinExposeAsHost() && result && result.clientAttached === false) {
+          joinNotice.set(
+            tr(
+              'This computer joined as a Host, but the server is an older version that did not attach this Desktop client automatically.',
+            ),
+          );
+        }
+        await load(generation, true);
+      } catch (error) {
+        if (run === generation) joinError.set(String(error));
+      } finally {
+        if (run === generation) joinBusy.set(false);
+      }
+    },
+    confirmingLeave,
+    requestLeaveServer() {
+      joinError.set('');
+      confirmingLeave.set(true);
+    },
+    cancelLeaveServer() {
+      confirmingLeave.set(false);
+    },
+    async leaveServer() {
+      if (joinBusy() || typeof host.leaveMakaServer !== 'function') return;
+      const run = generation;
+      joinBusy.set(true);
+      joinError.set('');
+      try {
+        await host.leaveMakaServer();
+        if (run !== generation) return;
+        confirmingLeave.set(false);
+        selectedMode.set('off');
+        serverDirectory.set(null);
+        await load(generation, true);
+      } catch (error) {
+        if (run === generation) joinError.set(String(error));
+      } finally {
+        if (run === generation) joinBusy.set(false);
+      }
+    },
+    serverRevokeTarget,
+    serverRevokePurgeMirror,
+    setServerRevokePurgeMirror: serverRevokePurgeMirror.set,
+    serverRevokeBusy,
+    serverRevokeError,
+    requestServerRevoke(target: ServerRevokeTarget) {
+      serverRevokeError.set('');
+      serverRevokePurgeMirror.set(false);
+      serverRevokeTarget.set(target);
+    },
+    cancelServerRevoke() {
+      serverRevokeTarget.set(null);
+      serverRevokeError.set('');
+      serverRevokePurgeMirror.set(false);
+    },
+    async confirmServerRevoke() {
+      const target = serverRevokeTarget();
+      if (!target || serverRevokeBusy()) return;
+      const run = generation;
+      serverRevokeBusy.set(true);
+      serverRevokeError.set('');
+      try {
+        if (target.kind === 'host') {
+          await host.revokeServerHost(target.rootId, serverRevokePurgeMirror());
+        } else {
+          await host.revokeServerDevice(target.peerId);
+        }
+        if (run !== generation) return;
+        serverRevokeTarget.set(null);
+        serverRevokePurgeMirror.set(false);
+        await load(generation, true);
+      } catch (error) {
+        if (run === generation) serverRevokeError.set(String(error));
+      } finally {
+        if (run === generation) serverRevokeBusy.set(false);
+      }
+    },
+    manualRootId,
+    setManualRootId: manualRootId.set,
+    manualEndpoint,
+    setManualEndpoint: manualEndpoint.set,
+    manualBearer,
+    setManualBearer: manualBearer.set,
+    manualName,
+    setManualName: manualName.set,
+    manualBusy,
+    manualError,
+    manualNotice,
+    async connectManualComputer() {
+      if (manualBusy() || typeof host.connectRoot !== 'function') return;
+      const rootId = manualRootId().trim();
+      const endpoint = manualEndpoint().trim();
+      const bearer = manualBearer().trim();
+      const name = manualName().trim();
+      if (!rootId || !endpoint || !bearer) {
+        manualError.set(tr('Enter Root ID, endpoint URL, and Bearer token.'));
+        return;
+      }
+      const run = generation;
+      manualBusy.set(true);
+      manualError.set('');
+      manualNotice.set('');
+      try {
+        await host.connectRoot({
+          rootId,
+          endpoint,
+          bearer,
+          ...(name ? { name } : {}),
+        });
+        if (run !== generation) return;
+        manualRootId.set('');
+        manualEndpoint.set('');
+        manualBearer.set('');
+        manualName.set('');
+        manualNotice.set(tr('Connected computer.'));
+      } catch (error) {
+        if (run === generation) manualError.set(String(error));
+      } finally {
+        if (run === generation) manualBusy.set(false);
+      }
+    },
     pairing,
     activeInvite,
     confirming,
@@ -467,6 +841,7 @@ export function createRemoteAccessSettings() {
     activate() {
       if (active || platform.idiom === 'terminal') return;
       active = true;
+      directoryFetchedAt = 0;
       clock.set(Date.now());
       clockTimer = setInterval(updateClock, 1000);
       void tick(++generation);
@@ -485,6 +860,24 @@ export function createRemoteAccessSettings() {
       builtinDirty.set(false);
       builtinBusy.set(false);
       builtinError.set('');
+      selectedMode.set(null);
+      builtinInvite.set(null);
+      builtinInviteBusy.set(false);
+      builtinInviteError.set('');
+      fleetServer.set(null);
+      serverDirectory.set(null);
+      serverDirectoryError.set('');
+      serverRevokeTarget.set(null);
+      serverRevokePurgeMirror.set(false);
+      serverRevokeBusy.set(false);
+      serverRevokeError.set('');
+      confirmingLeave.set(false);
+      joinBusy.set(false);
+      joinError.set('');
+      joinNotice.set('');
+      manualBusy.set(false);
+      manualError.set('');
+      manualNotice.set('');
       devices.set([]);
       confirming.set(null);
       pairing.set({ kind: 'idle' });
@@ -494,7 +887,7 @@ export function createRemoteAccessSettings() {
       actionError.set('');
       discarding.clear();
     },
-    refresh: () => load(generation),
+    refresh: () => load(generation, true),
     discard: discardAll,
     cancelRevoke,
     confirmRevoke(device: Device) {
@@ -502,13 +895,23 @@ export function createRemoteAccessSettings() {
       confirming.set(device);
     },
     back() {
+      if (confirmingLeave()) {
+        confirmingLeave.set(false);
+        return false;
+      }
+      if (serverRevokeTarget()) {
+        serverRevokeTarget.set(null);
+        serverRevokeError.set('');
+        return false;
+      }
       if (confirming()) {
         cancelRevoke();
         return false;
       }
       return !discarding.back();
     },
-    navigation: () => (confirming() ? 'revoke' : 'remote-access'),
+    navigation: () =>
+      confirmingLeave() || serverRevokeTarget() || confirming() ? 'revoke' : 'remote-access',
     leave: discarding.leave,
     setEnabled(enabled: boolean) {
       const value = draft()!;
@@ -553,7 +956,7 @@ export function createRemoteAccessSettings() {
           if (!current()) return;
           pairing.set({ kind: 'idle' });
           reset(config);
-          await load(generation);
+          await load(generation, true);
         });
       }
       if (builtinDirty() && !builtinStatus()?.blockedReason) {
@@ -565,7 +968,7 @@ export function createRemoteAccessSettings() {
         await apply(fromConfig(status()!.config));
         if (!current()) return;
         pairing.set({ kind: 'idle' });
-        await load(generation);
+        await load(generation, true);
       }),
     pair: () =>
       void perform(async (current) => {
@@ -586,7 +989,7 @@ export function createRemoteAccessSettings() {
         await host.revokePairedDevice(peer.peerId);
         if (!current()) return;
         confirming.set(null);
-        await load(generation);
+        await load(generation, true);
       }),
     setBuiltinEnabled(enabled: boolean) {
       const current = builtinDraft();
@@ -661,7 +1064,9 @@ export function createRemoteAccessSettings() {
     },
     saveBuiltin: () => saveBuiltinInternal(),
     openBuiltinWebUrl(hash?: string) {
-      const url = builtinStatus()?.webUrl;
+      // Prefer loopback HTTP URL on this machine so local Web Console & Storage open with
+      // zero browser self-signed certificate warnings even in LAN HTTPS mode.
+      const url = builtinStatus()?.localWebUrl ?? builtinStatus()?.webUrl;
       if (url && (url.startsWith('http://') || url.startsWith('https://'))) {
         const target = hash ? url.replace(/#.*$/, '') + '#' + hash : url;
         void openUrl(target).catch((error) => builtinError.set(String(error)));

@@ -739,6 +739,11 @@ impl Host {
                 let result = self.request_server_join(request).await;
                 wire::write(&mut output, &Response::ServerJoined(result)).await
             }
+            Request::LeaveServer => {
+                authority.local()?;
+                let result = self.request_server_leave().await;
+                wire::write(&mut output, &Response::ServerLeft(result)).await
+            }
             Request::BuiltinServerStatus => {
                 authority.local()?;
                 wire::write(
@@ -751,6 +756,11 @@ impl Host {
                 authority.local()?;
                 let result = self.request_builtin_server_update(config).await;
                 wire::write(&mut output, &Response::BuiltinServerUpdated(result)).await
+            }
+            Request::BuiltinServerInvite(request) => {
+                authority.local()?;
+                let result = self.request_builtin_server_invite(request).await;
+                wire::write(&mut output, &Response::BuiltinServerInvited(result)).await
             }
             Request::PreparePeerPairing(options) => {
                 authority.local()?;

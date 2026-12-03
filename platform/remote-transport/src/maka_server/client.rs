@@ -310,8 +310,21 @@ impl MakaServerClient {
         root_id: RegisteredRootId,
         display_name: String,
     ) -> Result<HostJoined> {
+        self.join_host_with_device(token, identity, root_id, display_name, None)
+            .await
+    }
+
+    pub async fn join_host_with_device(
+        &self,
+        token: &str,
+        identity: &DeviceIdentity,
+        root_id: RegisteredRootId,
+        display_name: String,
+        device: Option<DeviceJoinRequest>,
+    ) -> Result<HostJoined> {
         validate_bearer(token)?;
-        let request = host_join_request(token, identity, root_id, display_name)?;
+        let mut request = host_join_request(token, identity, root_id, display_name)?;
+        request.device = device;
         Self::json(
             self.request(Method::POST, "/api/v1/hosts/join")
                 .bearer_auth(token)
@@ -662,6 +675,18 @@ impl MakaServerClient {
     }
 }
 
+pub fn device_join_request(
+    token: &str,
+    identity: &DeviceIdentity,
+    display_name: String,
+) -> Result<DeviceJoinRequest> {
+    Ok(DeviceJoinRequest {
+        peer_id: identity.public_key().to_string().try_into()?,
+        display_name,
+        proof: Enrollment::Device.proof(identity, token),
+    })
+}
+
 pub(super) fn host_join_request(
     token: &str,
     identity: &DeviceIdentity,
@@ -673,6 +698,7 @@ pub(super) fn host_join_request(
         proof: Enrollment::Host(&root_id).proof(identity, token),
         root_id,
         display_name,
+        device: None,
     })
 }
 

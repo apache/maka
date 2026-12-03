@@ -21,14 +21,17 @@ use super::{
     CONTROL_METHODS, Client, Result, Subscription, SubscriptionEvent, error, settings_route,
 };
 use maka_capabilities::call::Attachments;
-use maka_host_runtime::application::host::{Client as HostClient, default_host_name};
+use maka_host_runtime::application::host::{
+    Client as HostClient, default_host_name, remote_access::CompanionDeviceJoin,
+};
 use maka_plugin_core::operation::{
     OperationCleanup, OperationOutcome, OperationReply, OperationResult, Receipt,
 };
 use maka_remote_client::{
     DeviceIdentity, FleetRouter, MirrorRequest, PendingOperationJournal, RemoteCallHandle,
     RemoteClientError, RemoteHostConnection, RemoteSubscription, RootId, ServerConnection,
-    ServerEnrollment, ServerPeerId, TlsTrust,
+    ServerDirectorySnapshot, ServerEnrollment, ServerPeerId, TlsTrust,
+    sign_device_enrollment_proof,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -74,12 +77,23 @@ pub struct WebSocketRoot {
     pub client_instance: Option<String>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FleetServerStatus {
+    pub server_url: String,
+    pub ephemeral: bool,
+    pub device_peer_id: String,
+}
+
 /// The shell's original IPC scope and its independently admitted remote Roots.
 pub struct FleetClient {
     local: Client,
     remotes: Arc<StdMutex<BTreeMap<RootId, Registration>>>,
     mutations: OnceCell<RemoteMutations>,
     server: OnceCell<StdMutex<Option<ServerConnection>>>,
+    /// In-memory connection to this Desktop's own running Built-in Maka Server.
+    /// Never overwrites persisted external `server.json` and drops cleanly when Built-in Server stops.
+    ephemeral_server: StdMutex<Option<ServerConnection>>,
     server_update: Mutex<()>,
     revoked: StdMutex<HashSet<RootId>>,
     shutdown: CancellationToken,
@@ -273,6 +287,7 @@ impl FleetClient {
             remotes: Default::default(),
             mutations: OnceCell::new(),
             server: OnceCell::new(),
+            ephemeral_server: StdMutex::new(None),
             server_update: Mutex::new(()),
             revoked: StdMutex::new(HashSet::new()),
             shutdown: CancellationToken::new(),
@@ -333,12 +348,20 @@ impl FleetClient {
             .map_err(error)?
     }
 
-    pub async fn enroll_server(&self, input: ServerEnrollment) -> Result<()> {
-        let _update = self.server_update.lock().await;
-        let identity = self.device_identity().await?;
-        let server = ServerConnection::enroll(&self.server_path(), &identity, input)
-            .await
-            .map_err(error)?;
+    async fn active_server(&self) -> Result<Option<(ServerConnection, bool)>> {
+        if let Some(ephemeral) = self.ephemeral_server.lock().unwrap().clone() {
+            return Ok(Some((ephemeral, true)));
+        }
+        Ok(self
+            .server()
+            .await?
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|server| (server, false)))
+    }
+
+    fn clear_server_managed_remotes(&self) {
         self.remotes.lock().unwrap().retain(|_, root| {
             if root.server_peer.is_some() {
                 if let Some(connection) = root.connection.take() {
@@ -350,24 +373,156 @@ impl FleetClient {
             }
         });
         self.revoked.lock().unwrap().clear();
+    }
+
+    pub async fn prepare_companion_device_join(
+        &self,
+        invite_token: &str,
+        display_name: Option<String>,
+    ) -> Result<CompanionDeviceJoin> {
+        let identity = self.device_identity().await?;
+        let peer_id = identity
+            .public_key()
+            .to_string()
+            .try_into()
+            .map_err(error)?;
+        let proof = sign_device_enrollment_proof(&identity, invite_token);
+        let name = display_name
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(default_host_name);
+        Ok(CompanionDeviceJoin {
+            peer_id,
+            display_name: name,
+            proof,
+        })
+    }
+
+    pub async fn enroll_server(&self, input: ServerEnrollment) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        let identity = self.device_identity().await?;
+        let server = ServerConnection::enroll(&self.server_path(), &identity, input)
+            .await
+            .map_err(error)?;
+        self.clear_server_managed_remotes();
         *self.server().await?.lock().unwrap() = Some(server);
         Ok(())
     }
 
-    pub async fn mirror(&self, request: MirrorRequest) -> Result<Value> {
-        let server = self
-            .server()
-            .await?
+    pub async fn adopt_server_membership(
+        &self,
+        server_url: String,
+        cert_sha256: Option<String>,
+        device_token: String,
+        allow_insecure_http: bool,
+    ) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        let server = ServerConnection::save_membership(
+            &self.server_path(),
+            &server_url,
+            cert_sha256,
+            device_token,
+            allow_insecure_http,
+        )
+        .await
+        .map_err(error)?;
+        self.clear_server_managed_remotes();
+        *self.server().await?.lock().unwrap() = Some(server);
+        Ok(())
+    }
+
+    pub async fn connect_builtin_server(&self, input: ServerEnrollment) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        let target_url = input.server_url.trim_end_matches('/');
+        if self
+            .ephemeral_server
             .lock()
             .unwrap()
-            .clone()
+            .as_ref()
+            .is_some_and(|existing| existing.server_url().trim_end_matches('/') == target_url)
+        {
+            return Ok(());
+        }
+        let identity = self.device_identity().await?;
+        let server = ServerConnection::enroll_ephemeral(&identity, input)
+            .await
+            .map_err(error)?;
+        self.clear_server_managed_remotes();
+        *self.ephemeral_server.lock().unwrap() = Some(server);
+        Ok(())
+    }
+
+    pub async fn disconnect_builtin_server(&self) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        let had = self.ephemeral_server.lock().unwrap().take().is_some();
+        if had {
+            self.clear_server_managed_remotes();
+        }
+        Ok(())
+    }
+
+    pub async fn leave_server(&self) -> Result<()> {
+        let _update = self.server_update.lock().await;
+        ServerConnection::remove(&self.server_path())
+            .await
+            .map_err(error)?;
+        *self.server().await?.lock().unwrap() = None;
+        if self.ephemeral_server.lock().unwrap().is_none() {
+            self.clear_server_managed_remotes();
+        }
+        Ok(())
+    }
+
+    pub async fn server_status(&self) -> Result<Option<FleetServerStatus>> {
+        let Some((server, ephemeral)) = self.active_server().await? else {
+            return Ok(None);
+        };
+        let identity = self.device_identity().await?;
+        Ok(Some(FleetServerStatus {
+            server_url: server.server_url().to_owned(),
+            ephemeral,
+            device_peer_id: identity.public_key().to_string(),
+        }))
+    }
+
+    pub async fn server_directory(&self) -> Result<ServerDirectorySnapshot> {
+        let (server, _) = self
+            .active_server()
+            .await?
+            .ok_or("Maka Server is not configured")?;
+        server.snapshot().await.map_err(error)
+    }
+
+    pub async fn revoke_server_host(&self, root_id: &str, purge_mirror: bool) -> Result<bool> {
+        let (server, _) = self
+            .active_server()
+            .await?
+            .ok_or("Maka Server is not configured")?;
+        server
+            .revoke_host(root_id, purge_mirror)
+            .await
+            .map_err(error)
+    }
+
+    pub async fn revoke_server_device(&self, peer_id: &str) -> Result<bool> {
+        let (server, _) = self
+            .active_server()
+            .await?
+            .ok_or("Maka Server is not configured")?;
+        server.revoke_device(peer_id).await.map_err(error)
+    }
+
+    pub async fn mirror(&self, request: MirrorRequest) -> Result<Value> {
+        let (server, _) = self
+            .active_server()
+            .await?
             .ok_or("Maka Server is not configured")?;
         server.mirror(request).await.map_err(error)
     }
 
     pub async fn refresh_directory(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
-        let Some(server) = self.server().await?.lock().unwrap().clone() else {
+        let Some((server, _)) = self.active_server().await? else {
             return Ok(());
         };
         let directory = Arc::new(server.directory().await.map_err(error)?);

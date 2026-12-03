@@ -607,7 +607,62 @@ impl ApplicationHost {
         let owner = roots::fleet_owner(&this)?;
         drop(this);
         execute(owner.clone(), async move {
+            remote_access::sync_builtin_fleet(&owner).await;
             owner.fleet.refresh_directory().await
+        })
+        .await
+    }
+
+    pub async fn fleet_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            remote_access::sync_builtin_fleet(&owner).await;
+            serde_json::to_value(owner.fleet.server_status().await?)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    pub async fn server_directory(this: Instance<Self>) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            remote_access::sync_builtin_fleet(&owner).await;
+            serde_json::to_value(owner.fleet.server_directory().await?)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    pub async fn revoke_server_host(
+        this: Instance<Self>,
+        root_id: String,
+        purge_mirror: bool,
+    ) -> Result<bool, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            let revoked = owner
+                .fleet
+                .revoke_server_host(&root_id, purge_mirror)
+                .await?;
+            let _ = owner.fleet.refresh_directory().await;
+            Ok(revoked)
+        })
+        .await
+    }
+
+    pub async fn revoke_server_device(
+        this: Instance<Self>,
+        peer_id: String,
+    ) -> Result<bool, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            let revoked = owner.fleet.revoke_server_device(&peer_id).await?;
+            let _ = owner.fleet.refresh_directory().await;
+            Ok(revoked)
         })
         .await
     }
@@ -803,6 +858,24 @@ impl ApplicationHost {
         config: JsonValue,
     ) -> Result<JsonValue, String> {
         remote_access::update_builtin_server(this, config).await
+    }
+
+    pub async fn builtin_server_invite(
+        this: Instance<Self>,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        remote_access::builtin_server_invite(this, request).await
+    }
+
+    pub async fn join_maka_server(
+        this: Instance<Self>,
+        input: JsonValue,
+    ) -> Result<JsonValue, String> {
+        remote_access::join_maka_server(this, input).await
+    }
+
+    pub async fn leave_maka_server(this: Instance<Self>) -> Result<(), String> {
+        remote_access::leave_maka_server(this).await
     }
 
     pub async fn community_plugins(
