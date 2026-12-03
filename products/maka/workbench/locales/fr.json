@@ -853,6 +853,7 @@
   "Discovery web tools": "Outils Web",
   "Discovery workspace": "Espace de travail du Bot",
   "Discovery workspace scope": "Accès à l’espace de travail : {access}.",
+  "Discovery: {title}": "Découverte proactive : {title}",
   "Dismiss": "Fermer",
   "Dismiss Goal": "Fermer l’objectif",
   "Dismiss action feedback": "Fermer le retour d’action",

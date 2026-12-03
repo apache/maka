@@ -394,12 +394,121 @@ async fn quiet(f: &Fixture, server: &mut MockAiServer, turn: TurnHandle) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn completed_discovery_chat_matches_expanded_work_after_reopen() {
+    let mut server = MockAiBuilder::new().interactive(8).start().await.unwrap();
+    let mut f = Fixture::new(&server).await;
+    let title = "Check the release feed";
+    let task = f.create(title).await;
+    f.change(&task, "trigger_now").await;
+    let (turn, _) = next(&mut server).await;
+    let worker = f.active_worker();
+    let response = "I checked the release feed.";
+    turn.send_plan(
+        TurnPlan::new()
+            .push_text(response)
+            .push_tool_call(
+                "finish-discovery",
+                "DiscoveryComplete",
+                json!({"request":{"kind":"no_report","note":"No changes"}}),
+            )
+            .with_usage(Usage::new(100, 10))
+            .finish(FinishReason::ToolCalls),
+    );
+    let settled = f.settled(&task, 1).await;
+    assert_eq!(settled["task"]["runs"][0]["outcome"], "ok");
+    f.reopen().await;
+
+    let chat = f
+        .query(
+            "history",
+            json!({"sessionId":worker,"position":{"kind":"tail"},"view":"chat","includeThinking":true}),
+        )
+        .await;
+    let through = &chat["through"];
+    let chat_rows = chat["chunks"].as_array().unwrap();
+    let final_reply = chat_rows
+        .iter()
+        .find(|row| row["finalOutput"] == true)
+        .expect("final reply in chat");
+    assert_eq!(final_reply["text"], response);
+    let anchor = chat_rows
+        .iter()
+        .find(|row| row["foldedWork"].is_object())
+        .expect("folded work anchor in chat");
+    let expanded = f
+        .query(
+            "history",
+            json!({"sessionId":worker,"position":{"kind":"row","field":"body","position":anchor["position"]},
+                "view":"turn","through":through,"includeThinking":true}),
+        )
+        .await;
+    let turn_rows = expanded["chunks"].as_array().unwrap();
+    let origin = json!({"kind":"discovery","taskId":task,"title":title});
+    let opening_group = turn_rows
+        .iter()
+        .find(|row| row["origin"] == origin)
+        .expect("discovery opening group in expanded turn");
+    assert_eq!(opening_group["work"]["messages"], 1);
+    let steps = f
+        .query(
+            "history",
+            json!({"sessionId":worker,"position":{"kind":"row","field":opening_group["field"],"position":opening_group["position"]},
+                "view":"steps","through":through,"includeThinking":true}),
+        )
+        .await;
+    let conversation = f
+        .query(
+            "history",
+            json!({"sessionId":worker,"position":{"kind":"tail"},"view":"conversation","through":through,"includeThinking":true}),
+        )
+        .await;
+    f.close().await;
+
+    for page in [&expanded, &steps, &conversation] {
+        assert_eq!(&page["through"], through);
+    }
+    let full_opening = conversation["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["origin"] == origin)
+        .expect("unfolded discovery opening in conversation");
+    let [opening] = steps["chunks"].as_array().unwrap().as_slice() else {
+        panic!("expected one discovery message step: {steps}");
+    };
+    assert_eq!(opening["origin"], origin);
+    assert_eq!(opening["position"], full_opening["position"]);
+    assert_eq!(opening["text"], full_opening["text"]);
+    let prompt = opening["text"].as_str().unwrap();
+    assert!(prompt.contains("Perform one authorized investigation"));
+    assert!(prompt.contains(title));
+    assert_eq!(opening["totalBytes"], json!(prompt.len()));
+
+    for (kind, expected) in [("messages", 1), ("tools", 1)] {
+        let expanded_count: u64 = turn_rows
+            .iter()
+            .filter_map(|row| row["work"][kind].as_u64())
+            .sum();
+        assert_eq!(expanded_count, expected, "expanded {kind}");
+        assert_eq!(
+            final_reply["foldedWork"][kind], expanded_count,
+            "folded {kind}"
+        );
+    }
+    assert!(
+        chat_rows.iter().all(|row| row["origin"] != origin),
+        "discovery opening should only appear when its folded work is expanded: {chat}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn discovery_notification_receipt_is_idempotent_across_retry_and_reopen() {
     let mut server = MockAiBuilder::new().interactive(8).start().await.unwrap();
     let mut f = Fixture::new(&server).await;
     let task = f.create("Notification receipt").await;
     f.change(&task, "trigger_now").await;
     let (turn, request) = next(&mut server).await;
+    let worker = f.active_worker();
     let tools = request["tools"].as_array().unwrap();
     assert!(tools.iter().any(|tool| tool["function"]["name"] == "Read"));
     #[cfg(target_os = "macos")]
@@ -548,6 +657,29 @@ async fn discovery_notification_receipt_is_idempotent_across_retry_and_reopen() 
     );
     assert_eq!(displayed["hasReferences"], true);
     assert_eq!(displayed["text"], "");
+    let history = f
+        .query(
+            "history",
+            json!({"sessionId":worker,"position":{"kind":"tail"}}),
+        )
+        .await;
+    let opening = history["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|chunk| {
+            chunk["offset"] == 0
+                && chunk["text"].as_str().is_some_and(|text| {
+                    text.contains("Check authorized sources for Notification receipt")
+                })
+        })
+        .expect("persisted discovery prompt missing from worker history");
+    assert_eq!(
+        opening["origin"],
+        json!({
+            "kind":"discovery", "taskId":task, "title":"Notification receipt"
+        })
+    );
     f.close().await;
 }
 

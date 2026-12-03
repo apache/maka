@@ -1018,7 +1018,10 @@ impl Owner {
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 message_id: format!("m_{}", job.request),
-                origin: None,
+                origin: Some(MessageOrigin::Discovery {
+                    task_id: job.task_id.clone(),
+                    title: fire.title.clone(),
+                }),
                 submitted_content_digest: input.content_digest().map_err(reason)?,
                 content: input.clone(),
             },
