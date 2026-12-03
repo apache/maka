@@ -173,11 +173,8 @@ pub enum ScheduleRead {
         #[serde(default)]
         count: Option<u8>,
     },
-    TestScript {
+    SessionCount {
         session_id: String,
-        source: String,
-        #[serde(default)]
-        task_id: Option<String>,
     },
     Discovery {
         session_id: String,
@@ -332,20 +329,18 @@ pub enum Schedules {
     SchedulePreview {
         next_fires: Vec<i64>,
     },
-    ScriptTest {
-        ok: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        triggered: Option<bool>,
-        stdout: String,
-        stderr: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-        duration_ms: u64,
+    SessionCount {
+        revision: u64,
+        active: u32,
+        paused: u32,
+        has_error: bool,
     },
     Page {
         revision: u64,
         tasks: Vec<ScheduledSummary>,
         next_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        counts: Option<ScheduleCounts>,
     },
     Task {
         detail: Option<Box<ScheduledDetail>>,
@@ -416,4 +411,36 @@ pub enum ScheduleResult {
     Cleared { count: u32, revision: u64 },
     Conflict { actual: Option<u64> },
     Rejected { reason: String },
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentScheduleCounts")]
+pub struct ScheduleCounts {
+    pub active: u32,
+    pub paused: u32,
+    pub finished: u32,
+    pub clearable_finished: u32,
+    pub total: u32,
+}
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentScheduleScriptTest")]
+pub struct ScheduleScriptTest {
+    pub session_id: String,
+    pub source: String,
+    #[serde(default)]
+    pub task_id: Option<String>,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentScheduleScriptTestResult")]
+pub struct ScheduleScriptTestResult {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub triggered: Option<bool>,
+    pub stdout: String,
+    pub stderr: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    pub duration_ms: u64,
 }

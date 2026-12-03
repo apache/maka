@@ -34,12 +34,15 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Button, Input, Popover } from 'nsh/base';
+import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   AgentScheduleChange,
+  AgentScheduleCounts,
   AgentScheduleResult,
   AgentScheduleSummary,
   AgentScheduledDetail,
   AgentScheduledSummary,
+  AgentSchedules,
   AgentSession,
   AutomationDelivery,
   IntervalCadence,
@@ -47,6 +50,8 @@ import type {
   Outcome,
   Schedule,
 } from '../../../../packages/plugin-sdk/src/generated/runtime';
+
+type AgentScheduleScriptTestResult = ServiceMethods['agent']['testScheduleScript']['output'];
 import {
   buildDraftSchedule,
   countAutomations,
@@ -59,6 +64,7 @@ import {
   isAutomationTargetSession,
   isDraftDirty,
   isFinishedStatus,
+  isValidTimeZone,
   localTimeZone,
   msToWallClock,
   supportedTimeZones,
@@ -116,13 +122,15 @@ export type AutomationsProps = {
   browserHeader(): BrowserHeader;
   commands(): void;
   openConversation(id: string): void;
+  registerLeaveGuard?(guard: ((after: () => void) => boolean) | null): void;
 };
 
 type ScriptTestState =
   | { kind: 'idle' }
-  | { kind: 'running' }
+  | { kind: 'running'; key: string }
   | {
       kind: 'done';
+      key: string;
       ok: boolean;
       triggered: boolean | null;
       stdout: string;
@@ -130,7 +138,11 @@ type ScriptTestState =
       error: string | null;
       durationMs: number;
     }
-  | { kind: 'failed'; message: string };
+  | { kind: 'failed'; key: string; message: string };
+
+function scriptTestKey(sessionId: string | null, source: string, taskId?: string | null): string {
+  return `${sessionId ?? ''}\0${taskId ?? ''}\0${source}`;
+}
 
 type EditorSession = {
   mode: 'create' | 'edit' | 'duplicate';
@@ -162,6 +174,7 @@ const CRON_PRESETS: readonly (readonly [string, MessageKey])[] = [
 ];
 
 function formatDateTime(at: number, timeZone?: string) {
+  const effectiveTz = timeZone && isValidTimeZone(timeZone) ? timeZone : undefined;
   try {
     return new Date(at).toLocaleString(currentLocale(), {
       month: 'short',
@@ -169,7 +182,7 @@ function formatDateTime(at: number, timeZone?: string) {
       hour: '2-digit',
       minute: '2-digit',
       hourCycle: 'h23',
-      ...(timeZone ? { timeZone } : {}),
+      ...(effectiveTz ? { timeZone: effectiveTz } : {}),
     });
   } catch {
     return new Date(at).toLocaleString(currentLocale(), {
@@ -190,10 +203,18 @@ function formatScheduleCaption(
   timeZone: string,
   localTz: string,
 ): string {
+  const tzSupported = isValidTimeZone(timeZone);
   let base: string;
+  let showZoneTag = Boolean(timeZone && timeZone !== localTz);
   switch (schedule.kind) {
     case 'once':
-      base = tr('Once · {time}', { time: formatDateTime(schedule.runAt, timeZone) });
+      if (tzSupported) {
+        base = tr('Once · {time}', { time: formatDateTime(schedule.runAt, timeZone) });
+      } else {
+        // Never stamp a foreign timezone label onto a locally formatted timestamp.
+        base = tr('Once · {time}', { time: formatDateTime(schedule.runAt) });
+        showZoneTag = false;
+      }
       break;
     case 'interval':
       base =
@@ -203,6 +224,15 @@ function formatScheduleCaption(
       break;
     case 'calendar': {
       const clock = msToWallClock(schedule.anchorAt, timeZone);
+      if (!clock) {
+        base =
+          schedule.recurrence === 'daily'
+            ? tr('Daily schedule')
+            : schedule.recurrence === 'weekly'
+              ? tr('Weekly schedule')
+              : tr('Monthly schedule');
+        break;
+      }
       const time = formatTimeValue(clock);
       if (schedule.recurrence === 'daily') {
         base = tr('Daily at {time}', { time });
@@ -223,7 +253,7 @@ function formatScheduleCaption(
       });
       break;
   }
-  return timeZone && timeZone !== localTz ? `${base} (${timeZone})` : base;
+  return showZoneTag ? `${base} (${timeZone})` : base;
 }
 
 function statusLabelKey(status: AgentScheduledSummary['status']): MessageKey {
@@ -517,6 +547,7 @@ function SessionPicker(props: {
   hasMore(): boolean;
   loadingMore(): boolean;
   loadMore(): void;
+  onOpen?(): void;
   error?: string;
   disabled?: boolean;
   change(sessionId: string): void;
@@ -556,8 +587,11 @@ function SessionPicker(props: {
         onOpenChange={({ open: next }) => {
           open.set(next);
           if (!next) query.set('');
-          if (next && props.hasMore() && choices().length < 25 && !props.loadingMore()) {
-            props.loadMore();
+          if (next) {
+            props.onOpen?.();
+            if (props.hasMore() && choices().length < 25 && !props.loadingMore()) {
+              props.loadMore();
+            }
           }
         }}
         placement="bottom"
@@ -923,6 +957,7 @@ function AutomationEditor(props: {
   hasMoreSessions(): boolean;
   loadingSessions(): boolean;
   loadMoreSessions(): void;
+  onOpenSessions(): void;
   pending(): boolean;
   saveError(): string;
   conflict(): boolean;
@@ -1080,16 +1115,45 @@ function AutomationEditor(props: {
   };
 
   const applyOncePreset = (ms: number) => {
-    const clock = msToWallClock(ms, draft().timezone);
-    patch({ onceDate: formatDateValue(clock), onceTime: formatTimeValue(clock) });
+    const tz = isValidTimeZone(draft().timezone)
+      ? draft().timezone
+      : isValidTimeZone(localTz)
+        ? localTz
+        : 'UTC';
+    const clock = msToWallClock(ms, tz) ?? msToWallClock(ms, 'UTC')!;
+    patch({
+      ...(tz !== draft().timezone ? { timezone: tz } : {}),
+      onceDate: formatDateValue(clock),
+      onceTime: formatTimeValue(clock),
+    });
   };
 
   const tomorrowNine = () => {
-    const nowClock = msToWallClock(Date.now() + 86_400_000, draft().timezone);
+    const tz = isValidTimeZone(draft().timezone)
+      ? draft().timezone
+      : isValidTimeZone(localTz)
+        ? localTz
+        : 'UTC';
+    const nowClock =
+      msToWallClock(Date.now() + 86_400_000, tz) ?? msToWallClock(Date.now() + 86_400_000, 'UTC')!;
     return {
       date: formatDateValue(nowClock),
       time: '09:00',
+      timezone: tz,
     };
+  };
+
+  const editorScriptKey = () =>
+    scriptTestKey(
+      draft().sessionId,
+      draft().scriptSource,
+      props.session.mode === 'edit' ? props.session.detail?.task.id : null,
+    );
+  const editorScriptTest = (): ScriptTestState => {
+    const current = props.scriptTest();
+    return current.kind !== 'idle' && current.key === editorScriptKey()
+      ? current
+      : { kind: 'idle' };
   };
 
   const errText = (key: keyof DraftErrors) => {
@@ -1250,6 +1314,7 @@ function AutomationEditor(props: {
             hasMore={props.hasMoreSessions}
             loadingMore={props.loadingSessions}
             loadMore={props.loadMoreSessions}
+            onOpen={props.onOpenSessions}
             error={errText('sessionId')}
             disabled={props.pending()}
             change={(sessionId) => patch({ sessionId })}
@@ -1361,7 +1426,11 @@ function AutomationEditor(props: {
                   label={tr('Tomorrow 09:00')}
                   onPress={() => {
                     const next = tomorrowNine();
-                    patch({ onceDate: next.date, onceTime: next.time });
+                    patch({
+                      ...(next.timezone !== draft().timezone ? { timezone: next.timezone } : {}),
+                      onceDate: next.date,
+                      onceTime: next.time,
+                    });
                   }}
                 />
               </View>
@@ -1655,7 +1724,7 @@ function AutomationEditor(props: {
                   icon="play"
                   disabled={
                     props.pending() ||
-                    props.scriptTest().kind === 'running' ||
+                    editorScriptTest().kind === 'running' ||
                     !draft().sessionId ||
                     !draft().scriptSource.trim()
                   }
@@ -1671,7 +1740,7 @@ function AutomationEditor(props: {
                   }}
                 />
               </View>
-              <ScriptTestOutput state={props.scriptTest} />
+              <ScriptTestOutput state={editorScriptTest} />
             </View>
           </If>
         </View>
@@ -2209,7 +2278,18 @@ function AutomationDetailPane(props: {
                       label={tr('Test script')}
                       icon="play"
                       tone="quiet"
-                      disabled={props.pending() || props.scriptTest().kind === 'running'}
+                      disabled={
+                        props.pending() ||
+                        (() => {
+                          const sched = current().schedule;
+                          if (sched.kind !== 'script') return false;
+                          const s = props.scriptTest();
+                          return (
+                            s.kind === 'running' &&
+                            s.key === scriptTestKey(summary().sessionId, sched.source, current().id)
+                          );
+                        })()
+                      }
                       onPress={() => {
                         const sched = current().schedule;
                         if (sched.kind === 'script') {
@@ -2241,7 +2321,17 @@ function AutomationDetailPane(props: {
                       })()}
                     </Text>
                   </View>
-                  <ScriptTestOutput state={props.scriptTest} />
+                  <ScriptTestOutput
+                    state={() => {
+                      const sched = current().schedule;
+                      if (sched.kind !== 'script') return { kind: 'idle' };
+                      const s = props.scriptTest();
+                      return s.kind !== 'idle' &&
+                        s.key === scriptTestKey(summary().sessionId, sched.source, current().id)
+                        ? s
+                        : { kind: 'idle' };
+                    }}
+                  />
                 </View>
               </If>
 
@@ -2379,7 +2469,7 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
     void (async () => {
       try {
         const opened = await host.subscribe('agent', 'watchSchedules', {
-          kind: 'list',
+          kind: 'session_count',
           sessionId: sid,
         });
         if (!alive) {
@@ -2388,12 +2478,11 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
         }
         subscription = opened;
         for (;;) {
-          const page = await opened.next();
-          if (!alive || page === null) break;
-          if (page.kind !== 'page') continue;
-          const live = page.tasks.filter((task) => !isFinishedStatus(task.status));
-          activeCount.set(live.length);
-          hasError.set(live.some((task) => Boolean(task.lastError)));
+          const msg = await opened.next();
+          if (!alive || msg === null) break;
+          if (msg.kind !== 'session_count') continue;
+          activeCount.set(msg.active + msg.paused);
+          hasError.set(msg.hasError);
         }
       } catch {
         // Silent in header badge; full view reports transport failures.
@@ -2439,7 +2528,11 @@ export function Automations(props: AutomationsProps) {
   const host = useHost();
   const localTz = localTimeZone();
   const tasks = signal<AgentScheduledSummary[]>([]);
+  const serverCounts = signal<AgentScheduleCounts | null>(null);
   const nextCursor = signal<string | null>(null);
+  const listSyncing = signal(false);
+  const listIncomplete = signal(false);
+  const listLoadMoreError = createText();
   const revision = signal(0);
   const loading = signal(true);
   const pending = signal(false);
@@ -2454,7 +2547,7 @@ export function Automations(props: AutomationsProps) {
   const loadingDetail = signal(false);
   const editor = signal<EditorSession | null>(null);
   const editorDraft = signal<EditorDraft | null>(null);
-  const pendingDiscard = signal<(() => void) | null>(null);
+  const pendingDiscard = signal<{ run: () => void } | null>(null);
   const confirmClearFinished = signal(false);
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
 
@@ -2466,53 +2559,142 @@ export function Automations(props: AutomationsProps) {
 
   let alive = true;
   let detailRequest = 0;
-  let subscription: { close(): Promise<void> } | null = null;
+  let loadedDetailId: string | null = null;
+  let scriptTestReq = 0;
+  let activeScriptTestKey = '';
+  let sessionsCatalogLoaded = false;
+  let listLoadGen = 0;
+  let hasCommittedList = false;
+
+  const invalidateScriptTest = () => {
+    scriptTestReq += 1;
+    activeScriptTestKey = '';
+    scriptTest.set({ kind: 'idle' });
+  };
+
   cleanup(() => {
     alive = false;
-    void subscription?.close();
+    props.registerLeaveGuard?.(null);
   });
 
-  const loadMoreTasks = async (cursor: string, expected: number) => {
+  const fetchRemainingPages = async (
+    initialRows: AgentScheduledSummary[],
+    firstCursor: string,
+    expected: number,
+    sid: string | null,
+    gen: number,
+  ) => {
+    listSyncing.set(true);
+    listIncomplete.set(true);
+    listLoadMoreError.set('');
+    const merged = new Map(initialRows.map((row) => [row.id, row]));
+    let cursor: string | null = firstCursor;
     try {
-      const page = await host.query('agent', 'schedules', {
-        kind: 'list',
-        cursor,
-        expectedRevision: expected,
-      });
-      if (!alive || revision() !== expected || page.kind !== 'page') return;
-      tasks.set([...new Map([...tasks(), ...page.tasks].map((row) => [row.id, row])).values()]);
-      nextCursor.set(page.nextCursor ?? null);
-      if (page.nextCursor) void loadMoreTasks(page.nextCursor, expected);
-    } catch {
-      // Initial page already loaded; silently stop background continuation.
+      while (cursor) {
+        const page: AgentSchedules = await host.query('agent', 'schedules', {
+          kind: 'list',
+          cursor,
+          expectedRevision: expected,
+          ...(sid ? { sessionId: sid } : {}),
+        });
+        if (!alive || gen !== listLoadGen) return;
+        if (page.kind !== 'page') {
+          // Catalog changed mid-pagination; subscription will deliver the fresh revision.
+          return;
+        }
+        for (const row of page.tasks) merged.set(row.id, row);
+        if (page.counts !== undefined) serverCounts.set(page.counts ?? null);
+        cursor = page.nextCursor ?? null;
+        nextCursor.set(cursor);
+      }
+      if (!alive || gen !== listLoadGen) return;
+      tasks.set([...merged.values()]);
+      hasCommittedList = true;
+      listIncomplete.set(false);
+      listSyncing.set(false);
+      listLoadMoreError.set('');
+    } catch (reason) {
+      if (!alive || gen !== listLoadGen) return;
+      // Commit whatever pages succeeded without discarding existing selection or pretending the list is complete.
+      tasks.set([...merged.values()]);
+      hasCommittedList = true;
+      listSyncing.set(false);
+      listIncomplete.set(true);
+      listLoadMoreError.set(errorText(reason, 'Could not load automations.'));
     }
   };
 
-  void (async () => {
-    try {
-      const opened = await host.subscribe('agent', 'watchSchedules', { kind: 'list' });
-      if (!alive) {
-        await opened.close();
-        return;
+  const retryLoadMore = () => {
+    const cursor = nextCursor();
+    if (!cursor || listSyncing()) return;
+    const gen = ++listLoadGen;
+    void fetchRemainingPages(tasks(), cursor, revision(), props.sessionFilter(), gen);
+  };
+
+  effect(() => {
+    const sid = props.sessionFilter();
+    let activeSub = true;
+    let subscription: { close(): Promise<void> } | null = null;
+    const subGen = ++listLoadGen;
+    hasCommittedList = false;
+    loading.set(true);
+    listError.set('');
+    listLoadMoreError.set('');
+    listSyncing.set(false);
+    listIncomplete.set(false);
+    nextCursor.set(null);
+    serverCounts.set(null);
+
+    void (async () => {
+      try {
+        const opened = await host.subscribe('agent', 'watchSchedules', {
+          kind: 'list',
+          ...(sid ? { sessionId: sid } : {}),
+        });
+        if (!alive || !activeSub) {
+          await opened.close();
+          return;
+        }
+        subscription = opened;
+        for (;;) {
+          const page = await opened.next();
+          if (!alive || !activeSub || page === null) break;
+          if (page.kind !== 'page') continue;
+          const gen = ++listLoadGen;
+          revision.set(page.revision);
+          serverCounts.set(page.counts ?? null);
+          nextCursor.set(page.nextCursor ?? null);
+          loading.set(false);
+          listError.set('');
+          if (page.nextCursor) {
+            if (!hasCommittedList) {
+              tasks.set(page.tasks);
+              hasCommittedList = true;
+            }
+            void fetchRemainingPages(page.tasks, page.nextCursor, page.revision, sid, gen);
+          } else {
+            tasks.set(page.tasks);
+            hasCommittedList = true;
+            listSyncing.set(false);
+            listIncomplete.set(false);
+            listLoadMoreError.set('');
+          }
+        }
+      } catch (reason) {
+        if (alive && activeSub && subGen <= listLoadGen) {
+          listError.set(errorText(reason, 'Could not load automations.'));
+        }
+      } finally {
+        if (alive && activeSub) loading.set(false);
       }
-      subscription = opened;
-      for (;;) {
-        const page = await opened.next();
-        if (!alive || page === null) break;
-        if (page.kind !== 'page') continue;
-        tasks.set(page.tasks);
-        revision.set(page.revision);
-        nextCursor.set(page.nextCursor ?? null);
-        loading.set(false);
-        listError.set('');
-        if (page.nextCursor) void loadMoreTasks(page.nextCursor, page.revision);
-      }
-    } catch (reason) {
-      if (alive) listError.set(errorText(reason, 'Could not load automations.'));
-    } finally {
-      if (alive) loading.set(false);
-    }
-  })();
+    })();
+
+    cleanup(() => {
+      activeSub = false;
+      listLoadGen += 1;
+      void subscription?.close();
+    });
+  });
 
   const loadSessions = async (after: { cursor: string; revision: string } | null) => {
     if (loadingSessions()) return;
@@ -2523,12 +2705,13 @@ export function Automations(props: AutomationsProps) {
         position: after ? { kind: 'after', ...after } : { kind: 'start' },
       });
       if (!alive) return;
+      if (after === null) sessionsCatalogLoaded = true;
       sessions.set([
         ...new Map([...sessions(), ...result.sessions].map((row) => [row.id, row])).values(),
       ]);
       nextSession.set(result.after ? { cursor: result.after, revision: result.revision } : null);
     } catch {
-      // Picker still shows already-known target session.
+      // Picker still shows already-known target session and retries on next open.
     } finally {
       if (alive) loadingSessions.set(false);
     }
@@ -2545,10 +2728,26 @@ export function Automations(props: AutomationsProps) {
         // Non-fatal if session was removed.
       }
     }
-    if (sessions().length === 0) void loadSessions(null);
+    if (!sessionsCatalogLoaded) void loadSessions(null);
   };
 
-  const counts = computed(() => countAutomations(tasks(), props.sessionFilter()));
+  const counts = computed(() => {
+    const server = serverCounts();
+    if (server) {
+      return {
+        active: server.active + server.paused,
+        finished: server.finished,
+        clearableFinished: server.clearableFinished,
+        all: server.total,
+        exact: true,
+      };
+    }
+    const local = countAutomations(tasks(), props.sessionFilter());
+    return {
+      ...local,
+      exact: !listIncomplete() && !listSyncing(),
+    };
+  });
   const filteredTasks = computed(() =>
     filterAutomations(tasks(), {
       tab: tab(),
@@ -2557,7 +2756,7 @@ export function Automations(props: AutomationsProps) {
     }),
   );
 
-  // If user enters with 0 active tasks and some finished ones, default to All/Finished only on first load.
+  // If user enters with 0 active tasks and some finished ones, default to Finished only on first load.
   let initializedTab = false;
   effect(() => {
     if (initializedTab || loading()) return;
@@ -2566,16 +2765,21 @@ export function Automations(props: AutomationsProps) {
     if (c.active === 0 && c.finished > 0) tab.set('finished');
   });
 
-  // Keep selected task valid on wide split view.
+  // Keep selected task valid on wide split view without evicting page-2+ selections during partial loads.
   effect(() => {
     const visible = filteredTasks();
     const cur = selectedId();
-    if (cur && !tasks().some((t) => t.id === cur)) {
+    const completeSnapshot = !listSyncing() && !listIncomplete();
+    if (cur && completeSnapshot && !tasks().some((t) => t.id === cur)) {
       selectedId.set(null);
+      loadedDetailId = null;
       detail.set(null);
     }
-    if (split() && !editor() && (!cur || !visible.some((t) => t.id === cur))) {
-      selectedId.set(visible[0]?.id ?? null);
+    if (split() && !editor()) {
+      const stillValid = cur && (!completeSnapshot || visible.some((t) => t.id === cur));
+      if (!stillValid) {
+        selectedId.set(visible[0]?.id ?? null);
+      }
     }
   });
 
@@ -2589,25 +2793,32 @@ export function Automations(props: AutomationsProps) {
   const selectedSummary = computed(() => tasks().find((task) => task.id === selectedId()) ?? null);
 
   // Live detail sync whenever selectedId or catalog revision changes.
+  // Never read detail() inside this effect — RPC responses allocate new objects every call.
   effect(() => {
     const id = selectedId();
     revision();
     if (!id) {
+      detailRequest += 1;
+      loadedDetailId = null;
       detail.set(null);
       loadingDetail.set(false);
       return;
     }
     const req = ++detailRequest;
-    if (detail()?.task.id !== id) {
+    if (loadedDetailId !== id) {
+      loadedDetailId = null;
       detail.set(null);
-      scriptTest.set({ kind: 'idle' });
+      invalidateScriptTest();
       loadingDetail.set(true);
     }
     void (async () => {
       try {
         const res = await host.query('agent', 'schedules', { kind: 'get', taskId: id });
         if (!alive || req !== detailRequest) return;
-        if (res.kind === 'task') detail.set(res.detail ?? null);
+        if (res.kind === 'task') {
+          loadedDetailId = res.detail?.task.id ?? null;
+          detail.set(res.detail ?? null);
+        }
       } catch (reason) {
         if (alive && req === detailRequest) {
           actionError.set(errorText(reason, 'Could not load automations.'));
@@ -2618,24 +2829,33 @@ export function Automations(props: AutomationsProps) {
     })();
   });
 
-  const guardDirty = (action: () => void) => {
+  const guardDirty = (action: () => void): boolean => {
     const current = editor();
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
-      pendingDiscard.set(() => () => {
-        pendingDiscard.set(null);
-        action();
+      pendingDiscard.set({
+        run: () => {
+          pendingDiscard.set(null);
+          editor.set(null);
+          editorDraft.set(null);
+          actionError.set('');
+          saveConflict.set(false);
+          invalidateScriptTest();
+          action();
+        },
       });
-      return;
+      return false;
     }
     action();
+    return true;
   };
+  props.registerLeaveGuard?.(guardDirty);
 
   const openEditor = async (mode: 'create' | 'edit' | 'duplicate', taskId?: string) => {
     if (pending()) return;
     actionError.set('');
     saveConflict.set(false);
-    scriptTest.set({ kind: 'idle' });
+    invalidateScriptTest();
     let loaded: AgentScheduledDetail | null = null;
     if (taskId) {
       pending.set(true);
@@ -2738,7 +2958,9 @@ export function Automations(props: AutomationsProps) {
     if (res?.kind === 'committed') {
       if (selectedId() === summary.id) {
         selectedId.set(null);
+        loadedDetailId = null;
         detail.set(null);
+        invalidateScriptTest();
       }
     }
   };
@@ -2767,30 +2989,36 @@ export function Automations(props: AutomationsProps) {
   };
 
   const handleTestScript = async (sessionId: string, source: string, taskId?: string | null) => {
-    scriptTest.set({ kind: 'running' });
+    const key = scriptTestKey(sessionId, source, taskId);
+    const req = ++scriptTestReq;
+    activeScriptTestKey = key;
+    scriptTest.set({ kind: 'running', key });
     try {
-      const res = await host.query('agent', 'schedules', {
-        kind: 'test_script',
-        sessionId,
-        source,
-        taskId: taskId ?? undefined,
+      const res = settingsValue(
+        (
+          await host.control('testScheduleScript', {
+            sessionId,
+            source,
+            ...(taskId ? { taskId } : {}),
+          })
+        ).reply,
+      ) as AgentScheduleScriptTestResult;
+      if (!alive || req !== scriptTestReq || activeScriptTestKey !== key) return;
+      scriptTest.set({
+        kind: 'done',
+        key,
+        ok: res.ok,
+        triggered: res.triggered ?? null,
+        stdout: res.stdout,
+        stderr: res.stderr,
+        error: res.error ?? null,
+        durationMs: res.durationMs,
       });
-      if (!alive) return;
-      if (res.kind === 'script_test') {
-        scriptTest.set({
-          kind: 'done',
-          ok: res.ok,
-          triggered: res.triggered ?? null,
-          stdout: res.stdout,
-          stderr: res.stderr,
-          error: res.error ?? null,
-          durationMs: res.durationMs,
-        });
-      }
     } catch (reason) {
-      if (alive) {
+      if (alive && req === scriptTestReq && activeScriptTestKey === key) {
         scriptTest.set({
           kind: 'failed',
+          key,
           message: renderText(errorText(reason, 'Script reported an error')),
         });
       }
@@ -2959,9 +3187,11 @@ export function Automations(props: AutomationsProps) {
                     }}
                   >
                     <Text style={{ ...captionTextStyle, color: C.text }}>
-                      {tr('Delete {count} finished automations?', {
-                        count: counts().clearableFinished,
-                      })}
+                      {counts().exact
+                        ? tr('Delete {count} finished automations?', {
+                            count: counts().clearableFinished,
+                          })
+                        : tr('Delete all finished automations?')}
                     </Text>
                     <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 6 }}>
                       <ActionButton
@@ -2993,6 +3223,29 @@ export function Automations(props: AutomationsProps) {
               >
                 {listError()}
               </Text>
+            </If>
+
+            <If when={!listError() && listLoadMoreError()}>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  paddingHorizontal: 12,
+                  paddingBottom: 8,
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+                  {listLoadMoreError()}
+                </Text>
+                <ActionButton
+                  label={tr('Retry')}
+                  tone="quiet"
+                  disabled={listSyncing()}
+                  onPress={retryLoadMore}
+                />
+              </View>
             </If>
 
             <Scroll
@@ -3208,6 +3461,9 @@ export function Automations(props: AutomationsProps) {
                     const cursor = nextSession();
                     if (cursor) void loadSessions(cursor);
                   }}
+                  onOpenSessions={() => {
+                    if (!sessionsCatalogLoaded) void loadSessions(null);
+                  }}
                   pending={pending}
                   saveError={actionError}
                   conflict={saveConflict}
@@ -3246,7 +3502,7 @@ export function Automations(props: AutomationsProps) {
                   onDuplicate={() => void openEditor('duplicate', current().id)}
                   onDelete={() => void handleDelete(current())}
                   onClearHistory={() => void handleClearHistory(current())}
-                  onOpenConversation={props.openConversation}
+                  onOpenConversation={(id) => guardDirty(() => props.openConversation(id))}
                   onTestScript={(sid, src, tid) => void handleTestScript(sid, src, tid)}
                 />
               )}
@@ -3284,7 +3540,7 @@ export function Automations(props: AutomationsProps) {
         {(proceed) => (
           <SettingsDiscard
             name={editorDraft()?.title.trim() || undefined}
-            onDiscard={() => proceed()()}
+            onDiscard={() => proceed().run()}
             onKeep={() => pendingDiscard.set(null)}
           />
         )}

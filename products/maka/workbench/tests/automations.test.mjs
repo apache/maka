@@ -18,8 +18,10 @@
  */
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import test from 'node:test';
 import {
+  BUNDLED_TIME_ZONES,
   calendarAnchorMs,
   countAutomations,
   createEditorDraft,
@@ -260,4 +262,85 @@ test('counts and filters distinguish active, finished, clearable finished, and s
     filterAutomations(tasks, { tab: 'active', query: '', sessionId: 's1' }).map((t) => t.id),
     ['1', '2'],
   );
+});
+
+test('editing title only preserves exact once runAt and expiresAt across DST folds and sub-minute precision', () => {
+  // 2027-11-07 01:30 in America/New_York occurs twice; 06:30:45.300Z is the SECOND (EST) 01:30.
+  const exactRunAt = Date.parse('2027-11-07T06:30:45.300Z');
+  const exactExpiresAt = Date.parse('2027-11-07T06:45:12.750Z');
+  const now = Date.parse('2027-01-01T00:00:00.000Z');
+  const detail = {
+    revision: 4,
+    timezone: 'America/New_York',
+    misfire: 'skip',
+    approved: true,
+    task: {
+      id: 't-fold',
+      title: 'Original title',
+      intent: { kind: 'text', body: 'Check rollout' },
+      schedule: { kind: 'once', runAt: exactRunAt },
+      effect: {
+        kind: 'session',
+        delivery: 'steering',
+        target: {
+          sessionId: 's-1',
+          workspace: modelSession.workspace,
+          permissions: modelSession.permissions,
+          boundaryRevision: 2,
+          binding: {},
+        },
+        model: { connectionId: 'main', modelId: 'gpt-5' },
+        thinkingLevel: null,
+      },
+      status: 'active',
+      expiresAt: exactExpiresAt,
+      fireCount: 0,
+      createdBy: { kind: 'user' },
+      createdAt: now,
+      updatedAt: now,
+      runs: [],
+    },
+  };
+
+  const draft = createEditorDraft(detail, 's-1', 'UTC', now, 'edit');
+  assert.equal(draft.onceDate, '2027-11-07');
+  assert.equal(draft.onceTime, '01:30');
+  draft.title = 'Renamed title only';
+
+  const built = validateAndBuildInput(draft, modelSession, detail, now);
+  assert.ok(built.input !== null, JSON.stringify(built.errors));
+  assert.equal(built.input.task.title, 'Renamed title only');
+  assert.equal(built.input.task.schedule.kind, 'once');
+  assert.equal(built.input.task.schedule.runAt, exactRunAt);
+  assert.equal(built.input.task.expiresAt, exactExpiresAt);
+});
+
+test('nonexistent DST spring-forward wall-clock is rejected and new fall-back fold picks earliest occurrence', () => {
+  // Europe/Berlin jumps from 01:59 CET (+1) to 03:00 CEST (+2) on 2027-03-28: 02:30 does not exist.
+  assert.equal(
+    wallClockToMs({ year: 2027, month: 3, day: 28, hour: 2, minute: 30 }, 'Europe/Berlin'),
+    null,
+  );
+  const now = Date.parse('2027-01-01T00:00:00.000Z');
+  const gapDraft = createEditorDraft(null, 's-1', 'Europe/Berlin', now, 'create');
+  gapDraft.intentBody = 'Spring gap check';
+  gapDraft.triggerKind = 'once';
+  gapDraft.onceDate = '2027-03-28';
+  gapDraft.onceTime = '02:30';
+  const gapBuilt = validateAndBuildInput(gapDraft, modelSession, null, now);
+  assert.equal(gapBuilt.input, null);
+  assert.equal(gapBuilt.errors.onceTime, 'Enter a valid time');
+
+  // New user entry in America/New_York fall-back fold 2027-11-07 01:30 resolves deterministically
+  // to the earlier occurrence (05:30Z, matching Rust jiff Disambiguation::Compatible).
+  assert.equal(
+    wallClockToMs({ year: 2027, month: 11, day: 7, hour: 1, minute: 30 }, 'America/New_York'),
+    Date.parse('2027-11-07T05:30:00.000Z'),
+  );
+});
+
+test('msToWallClock returns null for unsupported timezones and BUNDLED_TIME_ZONES matches app/nsh.json', () => {
+  assert.equal(msToWallClock(Date.UTC(2026, 6, 15, 12, 0), 'Not/A_Zone'), null);
+  const nshJson = JSON.parse(fs.readFileSync(new URL('../app/nsh.json', import.meta.url), 'utf8'));
+  assert.deepEqual(nshJson.timeZones, [...BUNDLED_TIME_ZONES]);
 });

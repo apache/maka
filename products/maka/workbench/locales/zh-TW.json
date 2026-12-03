@@ -3468,5 +3468,6 @@
   "When conversation is busy": "會話忙碌時",
   "Will default to: {title}": "留空將命名為：{title}",
   "{count} finished": "{count} 條已結束",
-  "{count} runs": "共 {count} 次"
+  "{count} runs": "共 {count} 次",
+  "Delete all finished automations?": "確定永久刪除所有已結束的自動化？"
 }

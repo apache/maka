@@ -2534,10 +2534,8 @@ export type AgentScheduleRead =
       count?: number | null;
     }
   | {
-      kind: 'test_script';
+      kind: 'session_count';
       sessionId: string;
-      source: string;
-      taskId?: string | null;
     }
   | {
       kind: 'discovery';
@@ -2658,19 +2656,18 @@ export type AgentSchedules =
       nextFires: number[];
     }
   | {
-      kind: 'script_test';
-      ok: boolean;
-      triggered?: boolean | null;
-      stdout: string;
-      stderr: string;
-      error?: string | null;
-      durationMs: number;
+      kind: 'session_count';
+      revision: number;
+      active: number;
+      paused: number;
+      hasError: boolean;
     }
   | {
       kind: 'page';
       revision: number;
       tasks: AgentScheduledSummary[];
       nextCursor?: string | null;
+      counts?: AgentScheduleCounts | null;
     }
   | {
       kind: 'task';
@@ -7822,6 +7819,13 @@ export interface AgentScheduledSummary {
   updatedAt: number;
   pendingFire?: string | null;
   lastError?: string | null;
+}
+export interface AgentScheduleCounts {
+  active: number;
+  paused: number;
+  finished: number;
+  clearableFinished: number;
+  total: number;
 }
 export interface AgentScheduledDetail {
   investigation?: AgentScheduledInvestigation | null;

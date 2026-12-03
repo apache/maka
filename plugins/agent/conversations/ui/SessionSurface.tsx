@@ -2462,13 +2462,26 @@ export function createConversationUi(
   };
   const automationsView = signal<{ sessionId: string | null } | null>(null);
   const automationsOpen = () => !side && automationsView() !== null;
+  let automationsLeaveGuard: ((after: () => void) => boolean) | null = null;
   const closeAutomations = () => {
     if (automationsView() !== null) automationsView.set(null);
+  };
+  const withAutomationsLeave = (after: () => void): boolean => {
+    if (automationsOpen() && automationsLeaveGuard) {
+      return automationsLeaveGuard(after);
+    }
+    after();
+    return true;
   };
   const openAutomations = (sessionFilter: string | null = null) => {
     if (side) return;
     const current = overlay();
     if (current?.kind === 'sessions') closeOverlay(current.instance);
+    if (automationsOpen()) {
+      if ((automationsView()?.sessionId ?? null) === sessionFilter) return;
+      withAutomationsLeave(() => automationsView.set({ sessionId: sessionFilter }));
+      return;
+    }
     automationsView.set({ sessionId: sessionFilter });
   };
   let automationsLastSelected = selected();
@@ -2479,7 +2492,7 @@ export function createConversationUi(
       automationsView.set(null);
     }
   });
-  const selectBrowsed = async (id: string, origin: string | null) => {
+  const commitSelectBrowsed = async (id: string, origin: string | null) => {
     const current = overlay();
     const instance = current?.kind === 'sessions' ? current.instance : null;
     if (automationsOpen() && id === selected()) {
@@ -2499,6 +2512,16 @@ export function createConversationUi(
     browserFocus.set(false);
     if (side === null) handle()?.focus();
     return true;
+  };
+  const selectBrowsed = async (id: string, origin: string | null) => {
+    if (automationsOpen() && automationsLeaveGuard) {
+      let deferred: Promise<boolean> | null = null;
+      const immediate = automationsLeaveGuard(() => {
+        deferred = commitSelectBrowsed(id, origin);
+      });
+      return immediate && deferred ? await deferred : false;
+    }
+    return commitSelectBrowsed(id, origin);
   };
   const openRecalled = async (instance: number, origin: string | null, target: RecallTarget) => {
     if (!alive || overlay()?.instance !== instance || selected() !== origin) return false;
@@ -2609,12 +2632,21 @@ export function createConversationUi(
       await changeBrowsedSession(action, origin);
     },
     create: async (workspace, expectedSessionId, label) => {
+      if (automationsOpen() && automationsLeaveGuard) {
+        automationsLeaveGuard(() => {
+          closeAutomations();
+          void create(workspace, expectedSessionId, label);
+        });
+        return;
+      }
       closeAutomations();
       await create(workspace, expectedSessionId, label);
     },
     newConversation: (sessionId) => {
-      closeAutomations();
-      invokeCommand({ id: 'new', sessionId });
+      withAutomationsLeave(() => {
+        closeAutomations();
+        invokeCommand({ id: 'new', sessionId });
+      });
     },
     addProject: projectRegistration.addProject,
     addingProject: projectRegistration.adding,
@@ -2622,8 +2654,10 @@ export function createConversationUi(
     removeProject: startRemoveProject,
     projectActionBusy,
     openBot: (sessionId) => {
-      closeAutomations();
-      invokeCommand({ id: 'bot', sessionId });
+      withAutomationsLeave(() => {
+        closeAutomations();
+        invokeCommand({ id: 'bot', sessionId });
+      });
     },
     automationsActive: automationsOpen,
     openAutomations: side ? undefined : () => openAutomations(null),
@@ -3762,12 +3796,17 @@ export function createConversationUi(
               <Automations
                 selected={selected}
                 sessionFilter={() => automationsView()?.sessionId ?? null}
-                clearSessionFilter={() => automationsView.set({ sessionId: null })}
+                clearSessionFilter={() =>
+                  withAutomationsLeave(() => automationsView.set({ sessionId: null }))
+                }
                 browserHeader={() => browserHeader(selected())}
                 commands={() => invokeOwn('commands')}
+                registerLeaveGuard={(guard) => {
+                  automationsLeaveGuard = guard;
+                }}
                 openConversation={(id) => {
                   closeAutomations();
-                  void selectBrowsed(id, selected());
+                  void commitSelectBrowsed(id, selected());
                 }}
               />
             </If>

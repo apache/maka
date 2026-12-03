@@ -3468,5 +3468,6 @@
   "When conversation is busy": "Se la conversazione è occupata",
   "Will default to: {title}": "Predefinito: «{title}»",
   "{count} finished": "{count} completate",
-  "{count} runs": "{count} esecuzioni"
+  "{count} runs": "{count} esecuzioni",
+  "Delete all finished automations?": "Eliminare tutte le automazioni terminate?"
 }

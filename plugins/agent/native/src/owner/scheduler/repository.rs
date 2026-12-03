@@ -320,6 +320,7 @@ impl Scheduler {
         catalog.ids = ids;
         catalog.ready_revision = Some(written[2].revision);
         catalog.ready = ready;
+        self.invalidate_session_counts();
         self.changed.send_replace(written[0].revision);
         if let Some(plan) = plan {
             catalog.plans.insert(
@@ -677,6 +678,7 @@ impl Statement for ScheduleMutation {
     }
     fn committed(value: ScheduleCompletion) -> ScheduleResult {
         if let Some(revision) = value.index_revision {
+            value.scheduler.invalidate_session_counts();
             value.scheduler.changed.send_replace(revision);
             value.scheduler.wake.notify_one();
         }
@@ -975,5 +977,86 @@ mod wake_tests {
                 "finished-old",
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn session_count_cache_tracks_more_than_50_tasks_and_invalidates_on_write() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = maka_event_log::root::RootOwner::create(
+            &temp.path().join("root"),
+            &maka_event_log::root::RootNamespaces {
+                ownership: temp.path().join("owners"),
+                control: temp.path().join("control"),
+            },
+        )
+        .unwrap();
+        let store = Arc::new(
+            RootStore::open(Arc::new(root), maka_event_log::ROOT_MIGRATIONS)
+                .await
+                .unwrap(),
+        );
+        let scheduler = Arc::new(Scheduler::new(store.clone(), "sched-count/".into()));
+        let mut catalog = scheduler.load().await.unwrap();
+
+        for i in 0..50 {
+            let mut plan = test_plan(&format!("act-{i:02}"), "s1", false, Status::Active);
+            if i == 0 {
+                plan.task.last_error = Some("boom".into());
+            }
+            let id = plan.task.id.clone();
+            scheduler
+                .commit(&mut catalog, &id, Some(plan), None)
+                .await
+                .unwrap();
+        }
+        for i in 0..2 {
+            let plan = test_plan(&format!("pau-{i}"), "s1", false, Status::Paused);
+            let id = plan.task.id.clone();
+            scheduler
+                .commit(&mut catalog, &id, Some(plan), None)
+                .await
+                .unwrap();
+        }
+        for i in 0..3 {
+            let plan = test_plan(&format!("done-{i}"), "s1", false, Status::Completed);
+            let id = plan.task.id.clone();
+            scheduler
+                .commit(&mut catalog, &id, Some(plan), None)
+                .await
+                .unwrap();
+        }
+        let disc = test_plan("disc-s1", "s1", true, Status::Active);
+        scheduler
+            .commit(&mut catalog, "disc-s1", Some(disc), None)
+            .await
+            .unwrap();
+
+        let loaded = scheduler.load().await.unwrap();
+        let (rev, by_session) = scheduler.store_session_counts(&loaded);
+        assert!(rev > 0);
+        let stats = by_session.get("s1").copied().unwrap();
+        assert_eq!(stats.active, 50);
+        assert_eq!(stats.paused, 2);
+        assert!(stats.has_error);
+        assert_eq!(scheduler.lookup_session_count("s1"), Some((rev, stats)));
+
+        // Commit invalidates the cached session counts.
+        let writer = store.data_writer().unwrap();
+        let gate = Arc::new(scheduler.gate.clone().lock_owned().await);
+        let res = writer
+            .write(ScheduleMutation {
+                scheduler: scheduler.clone(),
+                gate,
+                writer: writer.clone(),
+                input: ScheduleChange::ClearFinished {
+                    session_id: Some("s1".into()),
+                },
+                id: String::new(),
+                approval: Ok(None),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(res, ScheduleResult::Cleared { count: 3, .. }));
+        assert!(scheduler.lookup_session_count("s1").is_none());
     }
 }

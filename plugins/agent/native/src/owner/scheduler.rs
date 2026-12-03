@@ -210,6 +210,19 @@ pub(super) struct ActiveInvestigation {
     pub(super) profile: DiscoveryWorkerTools,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SessionAutomationStats {
+    active: u32,
+    paused: u32,
+    has_error: bool,
+}
+
+#[derive(Clone, Debug)]
+struct CachedSessionCounts {
+    revision: u64,
+    by_session: BTreeMap<String, SessionAutomationStats>,
+}
+
 pub(crate) struct Scheduler {
     pub(super) storage: Arc<Storage>,
     pub(in crate::owner) gate: Arc<Mutex<()>>,
@@ -217,6 +230,7 @@ pub(crate) struct Scheduler {
     changed: tokio::sync::watch::Sender<u64>,
     pub(super) link: OnceLock<Weak<Owner>>,
     pub(super) investigation: std::sync::RwLock<Option<ActiveInvestigation>>,
+    session_counts: std::sync::RwLock<Option<CachedSessionCounts>>,
 }
 impl Scheduler {
     pub(in crate::owner) async fn followup_is_current(
@@ -231,6 +245,56 @@ impl Scheduler {
 
     pub(super) fn notify_status_changed(&self) {
         self.changed.send_modify(|_| {});
+    }
+    pub(super) fn invalidate_session_counts(&self) {
+        *self.session_counts.write().unwrap() = None;
+    }
+    fn lookup_session_count(&self, session_id: &str) -> Option<(u64, SessionAutomationStats)> {
+        let guard = self.session_counts.read().unwrap();
+        let cached = guard.as_ref()?;
+        Some((
+            cached.revision,
+            cached
+                .by_session
+                .get(session_id)
+                .copied()
+                .unwrap_or_default(),
+        ))
+    }
+    fn store_session_counts(
+        &self,
+        catalog: &repository::Catalog,
+    ) -> (u64, BTreeMap<String, SessionAutomationStats>) {
+        let revision = catalog.revision.unwrap_or(0);
+        let mut by_session: BTreeMap<String, SessionAutomationStats> = BTreeMap::new();
+        for saved in catalog.plans.values() {
+            if matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. }) {
+                continue;
+            }
+            let session_id = &saved.plan.task.effect.target().session_id;
+            match saved.plan.task.status {
+                Status::Active => {
+                    let stats = by_session.entry(session_id.clone()).or_default();
+                    stats.active = stats.active.saturating_add(1);
+                    if saved.plan.task.last_error.is_some() {
+                        stats.has_error = true;
+                    }
+                }
+                Status::Paused => {
+                    let stats = by_session.entry(session_id.clone()).or_default();
+                    stats.paused = stats.paused.saturating_add(1);
+                    if saved.plan.task.last_error.is_some() {
+                        stats.has_error = true;
+                    }
+                }
+                Status::Completed | Status::Expired => {}
+            }
+        }
+        *self.session_counts.write().unwrap() = Some(CachedSessionCounts {
+            revision,
+            by_session: by_session.clone(),
+        });
+        (revision, by_session)
     }
     pub fn new(store: Arc<RootStore>, prefix: String) -> Self {
         Self {
@@ -248,6 +312,7 @@ impl Scheduler {
             changed: tokio::sync::watch::channel(0).0,
             link: OnceLock::new(),
             investigation: std::sync::RwLock::new(None),
+            session_counts: std::sync::RwLock::new(None),
         }
     }
     pub fn bind(&self, owner: &Arc<Owner>) {
@@ -302,7 +367,7 @@ impl Owner {
     pub async fn schedules(
         &self,
         input: ScheduleRead,
-        scope: &maka_capabilities::call::Scope,
+        _scope: &maka_capabilities::call::Scope,
     ) -> Result<Schedules, String> {
         let scheduler = &self.scheduler;
         if let ScheduleRead::PreviewSchedule {
@@ -317,44 +382,33 @@ impl Owner {
                 .map_err(reason)?;
             return Ok(Schedules::SchedulePreview { next_fires });
         }
-        if let ScheduleRead::TestScript {
-            session_id,
-            source,
-            task_id,
-        } = input
-        {
-            if scope.identity.agent().is_some() {
-                return Err("scheduler_use_tool".into());
+        if let ScheduleRead::SessionCount { session_id } = input {
+            if let Some((revision, stats)) = scheduler.lookup_session_count(&session_id) {
+                return Ok(Schedules::SessionCount {
+                    revision,
+                    active: stats.active,
+                    paused: stats.paused,
+                    has_error: stats.has_error,
+                });
             }
-            if !self.settings.scheduled_tasks {
-                return Err("scheduler_disabled".into());
+            let _gate = scheduler.gate.lock().await;
+            if let Some((revision, stats)) = scheduler.lookup_session_count(&session_id) {
+                return Ok(Schedules::SessionCount {
+                    revision,
+                    active: stats.active,
+                    paused: stats.paused,
+                    has_error: stats.has_error,
+                });
             }
-            let session = self.session(&session_id).await?;
-            if session.archived {
-                return Err("scheduler_authorization_changed".into());
-            }
-            let saved = match &task_id {
-                Some(id) => scheduler.change_basis(id).await?,
-                None => None,
-            };
-            let ceiling = saved
-                .as_ref()
-                .and_then(|saved| saved.plan.authorization.as_ref())
-                .and_then(Approval::sandbox_ceiling)
-                .cloned()
-                .unwrap_or(maka_sandbox::Sandbox::Disabled);
-            let cancel = self.stop.child_token();
-            let stop_watch = scope.cancellation.clone();
-            let cancel_forward = cancel.clone();
-            let guard = tokio::spawn(async move {
-                stop_watch.cancelled().await;
-                cancel_forward.cancel();
+            let catalog = scheduler.load().await?;
+            let (revision, by_session) = scheduler.store_session_counts(&catalog);
+            let stats = by_session.get(&session_id).copied().unwrap_or_default();
+            return Ok(Schedules::SessionCount {
+                revision,
+                active: stats.active,
+                paused: stats.paused,
+                has_error: stats.has_error,
             });
-            let result = self
-                .test_script_preview(&session.configuration, &ceiling, source, cancel)
-                .await;
-            guard.abort();
-            return result;
         }
         if let ScheduleRead::PreviewDiscovery { effect, task_id } = input {
             let ScheduledEffect::Discovery {
@@ -424,7 +478,7 @@ impl Owner {
         match input {
             ScheduleRead::PreviewDiscovery { .. }
             | ScheduleRead::PreviewSchedule { .. }
-            | ScheduleRead::TestScript { .. } => {
+            | ScheduleRead::SessionCount { .. } => {
                 unreachable!("handled before acquiring the schedule lock")
             }
             ScheduleRead::List {
@@ -449,6 +503,21 @@ impl Owner {
                             })
                     })
                     .collect();
+                let mut counts = ScheduleCounts::default();
+                for saved in &entries {
+                    counts.total = counts.total.saturating_add(1);
+                    match saved.plan.task.status {
+                        Status::Active => counts.active = counts.active.saturating_add(1),
+                        Status::Paused => counts.paused = counts.paused.saturating_add(1),
+                        Status::Completed | Status::Expired => {
+                            counts.finished = counts.finished.saturating_add(1);
+                            if saved.plan.pending.is_none() {
+                                counts.clearable_finished =
+                                    counts.clearable_finished.saturating_add(1);
+                            }
+                        }
+                    }
+                }
                 entries.sort_by(|a, b| compare_list_entries(a, b));
                 let start = match cursor.as_deref() {
                     Some(after) => {
@@ -478,6 +547,7 @@ impl Owner {
                     revision,
                     tasks,
                     next_cursor,
+                    counts: Some(counts),
                 })
             }
             ScheduleRead::Discovery {
@@ -517,6 +587,7 @@ impl Owner {
                     revision,
                     tasks,
                     next_cursor,
+                    counts: None,
                 })
             }
             ScheduleRead::Get { task_id } => {
@@ -530,6 +601,52 @@ impl Owner {
                 Ok(Schedules::Task { detail })
             }
         }
+    }
+    pub async fn test_schedule_script(
+        &self,
+        input: ScheduleScriptTest,
+        scope: &maka_capabilities::call::Scope,
+    ) -> Result<ScheduleScriptTestResult, String> {
+        if scope.identity.agent().is_some() {
+            return Err("scheduler_use_tool".into());
+        }
+        if !self.settings.scheduled_tasks {
+            return Err("scheduler_disabled".into());
+        }
+        {
+            let runs = self.runs.state().await;
+            if runs.closing || self.stop.is_cancelled() {
+                return Err("agent_closed".into());
+            }
+        }
+        let session = self.session(&input.session_id).await?;
+        if session.archived {
+            return Err("scheduler_authorization_changed".into());
+        }
+        let saved = match &input.task_id {
+            Some(id) => self.scheduler.change_basis(id).await?,
+            None => None,
+        };
+        let mut ceiling = scope.sandbox_floor().clone();
+        if let Some(saved_ceiling) = saved
+            .as_ref()
+            .and_then(|saved| saved.plan.authorization.as_ref())
+            .and_then(Approval::sandbox_ceiling)
+        {
+            ceiling = ceiling.intersect(saved_ceiling).map_err(reason)?;
+        }
+        let cancel = self.stop.child_token();
+        let stop_watch = scope.cancellation.clone();
+        let cancel_forward = cancel.clone();
+        let guard = tokio::spawn(async move {
+            stop_watch.cancelled().await;
+            cancel_forward.cancel();
+        });
+        let result = self
+            .test_script_preview(&session.configuration, &ceiling, input.source, cancel)
+            .await;
+        guard.abort();
+        result
     }
     pub async fn schedule_change(
         self: &Arc<Self>,

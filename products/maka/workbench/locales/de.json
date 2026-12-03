@@ -3468,5 +3468,6 @@
   "When conversation is busy": "Wenn Unterhaltung aktiv ist",
   "Will default to: {title}": "Standardname: „{title}“",
   "{count} finished": "{count} beendet",
-  "{count} runs": "{count} Ausführungen"
+  "{count} runs": "{count} Ausführungen",
+  "Delete all finished automations?": "Alle abgeschlossenen Automatisierungen löschen?"
 }

@@ -18,6 +18,8 @@
  */
 
 import { mount, signal, Text, View } from 'nsh';
+import { Button } from 'nsh/base';
+import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   AgentScheduleChange,
   AgentScheduleRead,
@@ -25,14 +27,16 @@ import type {
   AgentScheduledSummary,
   AgentSession,
 } from '../../../../../packages/plugin-sdk/src/generated/runtime';
-import { Automations } from '../../app/Automations';
+
+type AgentScheduleScriptTest = ServiceMethods['agent']['testScheduleScript']['input'];
+import { Automations, SessionAutomationsBadge } from '../../app/Automations';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
 
-  const session: AgentSession = {
+  const sessionMain: AgentSession = {
     id: 'session-main',
     title: 'Core Refactor',
     kind: 'agent',
@@ -55,16 +59,28 @@ mount(() => {
     },
   };
 
+  const sessionRelease: AgentSession = {
+    ...sessionMain,
+    id: 'session-release',
+    title: 'Release Pipeline',
+    workspace: { path: '/Users/dev/release' },
+  };
+
   let rev = 1;
+  let activeGetCount = 0;
   const lastRpc = signal('');
+  const navLog = signal('');
+  const getCalls = signal(0);
+  let leaveGuard: ((after: () => void) => boolean) | null = null;
+
   let tasks: AgentScheduledSummary[] = [
     {
       id: 't-active',
       revision: 1,
       title: 'Daily PR digest',
-      sessionId: session.id,
-      sessionTitle: session.title,
-      workspacePath: session.workspace.path,
+      sessionId: sessionMain.id,
+      sessionTitle: sessionMain.title,
+      workspacePath: sessionMain.workspace.path,
       schedule: { kind: 'calendar', recurrence: 'daily', anchorAt: Date.UTC(2024, 0, 1, 9, 0) },
       timezone: 'UTC',
       startsNewSession: false,
@@ -84,9 +100,9 @@ mount(() => {
       id: 't-done',
       revision: 1,
       title: 'Finished check',
-      sessionId: session.id,
-      sessionTitle: session.title,
-      workspacePath: session.workspace.path,
+      sessionId: sessionMain.id,
+      sessionTitle: sessionMain.title,
+      workspacePath: sessionMain.workspace.path,
       schedule: { kind: 'once', runAt: Date.UTC(2026, 11, 2, 10, 0) },
       timezone: 'UTC',
       startsNewSession: false,
@@ -106,9 +122,9 @@ mount(() => {
       id: 't-expired',
       revision: 1,
       title: 'Expired alert',
-      sessionId: session.id,
-      sessionTitle: session.title,
-      workspacePath: session.workspace.path,
+      sessionId: sessionMain.id,
+      sessionTitle: sessionMain.title,
+      workspacePath: sessionMain.workspace.path,
       schedule: { kind: 'once', runAt: Date.UTC(2026, 11, 1, 8, 0) },
       timezone: 'UTC',
       startsNewSession: false,
@@ -144,11 +160,11 @@ mount(() => {
             kind: 'session',
             delivery: 'steering',
             target: {
-              sessionId: session.id,
-              workspace: session.workspace,
-              permissions: session.permissions,
-              boundaryRevision: session.boundaryRevision,
-              binding: session.binding,
+              sessionId: sessionMain.id,
+              workspace: sessionMain.workspace,
+              permissions: sessionMain.permissions,
+              boundaryRevision: 1,
+              binding: sessionMain.binding,
             },
             model: { connectionId: 'main', modelId: 'gpt-5' },
             thinkingLevel: null,
@@ -157,6 +173,8 @@ mount(() => {
           nextFireAt: Date.UTC(2026, 11, 4, 9, 0),
           lastFireAt: Date.UTC(2026, 11, 3, 9, 0),
           fireCount: 3,
+          maxFires: null,
+          expiresAt: null,
           createdBy: { kind: 'user' },
           createdAt: 1_764_000_000_000,
           updatedAt: 1_765_000_000_000,
@@ -166,7 +184,7 @@ mount(() => {
               at: Date.UTC(2026, 11, 3, 9, 0),
               outcome: 'ok',
               message: 'Delivered summary to Core Refactor',
-              sessionId: session.id,
+              sessionId: sessionMain.id,
             },
           ],
           lastError: null,
@@ -175,52 +193,110 @@ mount(() => {
     ],
   ]);
 
+  const computeCounts = () => {
+    let active = 0;
+    let paused = 0;
+    let finished = 0;
+    let clearableFinished = 0;
+    for (const t of tasks) {
+      if (t.status === 'active') active++;
+      else if (t.status === 'paused') paused++;
+      else {
+        finished++;
+        if (!t.pendingFire) clearableFinished++;
+      }
+    }
+    return { active, paused, finished, clearableFinished, total: tasks.length };
+  };
+
   const waiters: ((page: unknown) => void)[] = [];
   const pushPage = () => {
-    const page = { kind: 'page', revision: rev, tasks: [...tasks], nextCursor: null };
+    const page = {
+      kind: 'page',
+      revision: rev,
+      tasks: JSON.parse(JSON.stringify(tasks)),
+      nextCursor: null,
+      counts: computeCounts(),
+    };
     for (const resolve of waiters.splice(0)) resolve(page);
   };
 
   const host = {
     query: async (_service: string, method: string, input: any) => {
+      await Promise.resolve();
       if (method === 'list') {
-        return { sessions: [session], after: null, revision: 's1' };
+        return {
+          sessions: [sessionMain, sessionRelease],
+          after: null,
+          revision: 's1',
+        };
       }
       if (method === 'observe') {
-        return { session };
+        return {
+          session: input.sessionId === sessionRelease.id ? sessionRelease : sessionMain,
+        };
       }
       if (method === 'schedules') {
         const req = input as AgentScheduleRead;
         if (req.kind === 'get') {
-          return { kind: 'task', detail: details.get(req.taskId) ?? null };
+          if (req.taskId === 't-active') {
+            activeGetCount += 1;
+            getCalls.set(activeGetCount);
+          }
+          const found = details.get(req.taskId);
+          // Return a fresh object every call (matching real RPC deserialization) to catch effect loops.
+          return {
+            kind: 'task',
+            detail: found ? JSON.parse(JSON.stringify(found)) : null,
+          };
         }
         if (req.kind === 'preview_schedule') {
           return { kind: 'schedule_preview', nextFires: [Date.UTC(2026, 11, 4, 9, 0)] };
         }
-        if (req.kind === 'test_script') {
-          lastRpc.set(`test_script:${req.sessionId}`);
-          return {
-            kind: 'script_test',
-            ok: true,
-            triggered: true,
-            stdout: 'status=ready\ntrue',
-            stderr: '',
-            error: null,
-            durationMs: 42,
-          };
-        }
-        return { kind: 'page', revision: rev, tasks: [...tasks], nextCursor: null };
+        return {
+          kind: 'page',
+          revision: rev,
+          tasks: JSON.parse(JSON.stringify(tasks)),
+          nextCursor: null,
+          counts: computeCounts(),
+        };
       }
       throw new Error(method);
     },
-    subscribe: async (_service: string, method: string) => {
+    subscribe: async (_service: string, method: string, input: any) => {
       if (method !== 'watchSchedules') throw new Error(method);
+      const req = input as AgentScheduleRead;
+      if (req.kind === 'session_count') {
+        let first = true;
+        return {
+          async next() {
+            if (first) {
+              first = false;
+              return {
+                kind: 'session_count',
+                revision: rev,
+                active: 50,
+                paused: 2,
+                hasError: false,
+              };
+            }
+            return new Promise(() => {});
+          },
+          async close() {},
+        };
+      }
       let first = true;
       return {
         async next() {
           if (first) {
             first = false;
-            return { kind: 'page', revision: rev, tasks: [...tasks], nextCursor: null };
+            return {
+              kind: 'page',
+              revision: rev,
+              tasks: JSON.parse(JSON.stringify(tasks)),
+              nextCursor: null,
+              counts: computeCounts(),
+            };
           }
           return new Promise((resolve) => waiters.push(resolve));
         },
@@ -229,14 +305,40 @@ mount(() => {
         },
       };
     },
-    control: async (method: string, input: AgentScheduleChange) => {
+    control: async (method: string, input: any) => {
+      if (method === 'testScheduleScript') {
+        const req = input as AgentScheduleScriptTest;
+        lastRpc.set(`control:testScheduleScript:${req.sessionId}`);
+        return {
+          reply: {
+            receipt: {
+              kind: 'recorded',
+              outcome: {
+                kind: 'returned',
+                result: {
+                  kind: 'success',
+                  value: {
+                    ok: true,
+                    triggered: true,
+                    stdout: 'status=ready\ntrue',
+                    stderr: '',
+                    error: null,
+                    durationMs: 42,
+                  },
+                },
+              },
+            },
+          },
+        };
+      }
       if (method !== 'schedule') throw new Error(method);
+      const change = input as AgentScheduleChange;
       let value: any;
-      if (input.kind === 'trigger_now') {
-        lastRpc.set(`trigger_now:${input.taskId}`);
+      if (change.kind === 'trigger_now') {
+        lastRpc.set(`trigger_now:${change.taskId}`);
         rev++;
-        value = { kind: 'committed', taskId: input.taskId, revision: rev };
-      } else if (input.kind === 'clear_finished') {
+        value = { kind: 'committed', taskId: change.taskId, revision: rev };
+      } else if (change.kind === 'clear_finished') {
         const before = tasks.length;
         tasks = tasks.filter((t) => t.status !== 'completed' && t.status !== 'expired');
         const count = before - tasks.length;
@@ -244,32 +346,38 @@ mount(() => {
         lastRpc.set(`clear_finished:${count}`);
         value = { kind: 'cleared', count, revision: rev };
         pushPage();
-      } else if (input.kind === 'create') {
+      } else if (change.kind === 'create') {
         rev++;
         const id = `t-new-${rev}`;
         const delivery =
-          input.input.task.effect.kind === 'session'
-            ? input.input.task.effect.delivery
-            : input.input.task.effect.kind;
-        lastRpc.set(`create:${input.input.task.title}:${delivery}`);
+          change.input.task.effect.kind === 'session'
+            ? change.input.task.effect.delivery
+            : change.input.task.effect.kind;
+        lastRpc.set(
+          `create:${change.input.task.title}:${delivery}:${change.input.task.effect.target.sessionId}`,
+        );
+        const targetSession =
+          change.input.task.effect.target.sessionId === sessionRelease.id
+            ? sessionRelease
+            : sessionMain;
         const summary: AgentScheduledSummary = {
           id,
           revision: 1,
-          title: input.input.task.title,
-          sessionId: session.id,
-          sessionTitle: session.title,
-          workspacePath: session.workspace.path,
+          title: change.input.task.title,
+          sessionId: targetSession.id,
+          sessionTitle: targetSession.title,
+          workspacePath: targetSession.workspace.path,
           schedule:
-            input.input.task.schedule.kind === 'calendar'
+            change.input.task.schedule.kind === 'calendar'
               ? {
                   kind: 'calendar',
-                  recurrence: input.input.task.schedule.recurrence,
-                  anchorAt: input.input.task.schedule.anchorAt,
+                  recurrence: change.input.task.schedule.recurrence,
+                  anchorAt: change.input.task.schedule.anchorAt,
                 }
               : { kind: 'cron', expression: '0 9 * * *' },
-          timezone: input.input.timezone,
-          startsNewSession: input.input.task.effect.kind === 'agent_run',
-          script: input.input.task.schedule.kind === 'script',
+          timezone: change.input.timezone,
+          startsNewSession: change.input.task.effect.kind === 'agent_run',
+          script: change.input.task.schedule.kind === 'script',
           approved: true,
           status: 'active',
           nextFireAt: Date.UTC(2026, 11, 4, 9, 0),
@@ -284,16 +392,16 @@ mount(() => {
         tasks = [summary, ...tasks];
         details.set(id, {
           revision: 1,
-          timezone: input.input.timezone,
-          misfire: input.input.misfire,
+          timezone: change.input.timezone,
+          misfire: change.input.misfire,
           approved: true,
           pendingFire: null,
           task: {
             id,
-            title: input.input.task.title,
-            intent: { kind: 'text', body: input.input.task.intentBody },
-            schedule: input.input.task.schedule,
-            effect: input.input.task.effect,
+            title: change.input.task.title,
+            intent: { kind: 'text', body: change.input.task.intentBody },
+            schedule: change.input.task.schedule,
+            effect: change.input.task.effect,
             status: 'active',
             nextFireAt: Date.UTC(2026, 11, 4, 9, 0),
             lastFireAt: null,
@@ -325,8 +433,25 @@ mount(() => {
   return (
     <HostProvider value={host}>
       <View style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, height: 28 }}>
+          <SessionAutomationsBadge sessionId={sessionMain.id} open={() => {}} />
+          <Button
+            accessibilityLabel="Leave via sidebar"
+            onPress={() => {
+              if (leaveGuard) {
+                leaveGuard(() => navLog.set('navigated:sidebar'));
+              } else {
+                navLog.set('navigated:sidebar');
+              }
+            }}
+          >
+            <Text>Leave via sidebar</Text>
+          </Button>
+          <Text id="get-calls">{`get-calls:${getCalls()}`}</Text>
+          <Text id="nav-log">{navLog()}</Text>
+        </View>
         <Automations
-          selected={() => session.id}
+          selected={() => sessionMain.id}
           sessionFilter={() => null}
           clearSessionFilter={() => {}}
           browserHeader={() => ({
@@ -338,6 +463,9 @@ mount(() => {
           })}
           commands={() => {}}
           openConversation={() => {}}
+          registerLeaveGuard={(guard) => {
+            leaveGuard = guard;
+          }}
         />
         <Text id="rpc-log" style={{ height: 18 }}>
           {lastRpc()}

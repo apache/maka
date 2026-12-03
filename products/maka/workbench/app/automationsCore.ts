@@ -131,23 +131,36 @@ const WEEKDAY_INDEX: Record<string, number> = {
   Sun: 7,
 };
 
-const FALLBACK_TIME_ZONES = [
+// Keep in sync with products/maka/workbench/app/nsh.json "timeZones".
+export const BUNDLED_TIME_ZONES = [
   'UTC',
   'Asia/Shanghai',
+  'Asia/Singapore',
   'Asia/Tokyo',
   'Asia/Seoul',
-  'Asia/Singapore',
   'Asia/Hong_Kong',
   'Asia/Taipei',
   'Asia/Kolkata',
+  'Asia/Bangkok',
+  'Asia/Dubai',
   'Europe/London',
   'Europe/Berlin',
   'Europe/Paris',
+  'Europe/Amsterdam',
+  'Europe/Zurich',
+  'Europe/Madrid',
+  'Europe/Rome',
+  'Europe/Stockholm',
   'America/New_York',
   'America/Chicago',
   'America/Denver',
   'America/Los_Angeles',
+  'America/Toronto',
+  'America/Sao_Paulo',
+  'America/Mexico_City',
   'Australia/Sydney',
+  'Australia/Melbourne',
+  'Pacific/Auckland',
 ] as const;
 
 export function localTimeZone(): string {
@@ -158,6 +171,23 @@ export function localTimeZone(): string {
   }
 }
 
+const tzValidityCache = new Map<string, boolean>();
+export function isValidTimeZone(timeZone: string): boolean {
+  const trimmed = timeZone.trim();
+  if (!trimmed) return false;
+  const cached = tzValidityCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  let valid = false;
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: trimmed }).format(0);
+    valid = true;
+  } catch {
+    valid = false;
+  }
+  tzValidityCache.set(trimmed, valid);
+  return valid;
+}
+
 let cachedTimeZones: readonly string[] | null = null;
 export function supportedTimeZones(): readonly string[] {
   if (cachedTimeZones) return cachedTimeZones;
@@ -165,49 +195,50 @@ export function supportedTimeZones(): readonly string[] {
     const intl = Intl as typeof Intl & { supportedValuesOf?: (key: string) => string[] };
     const values = intl.supportedValuesOf?.('timeZone');
     if (values && values.length > 0) {
-      cachedTimeZones = values.includes('UTC') ? values : ['UTC', ...values];
-      return cachedTimeZones;
+      const merged = values.includes('UTC') ? values : ['UTC', ...values];
+      cachedTimeZones = merged.filter((zone) => isValidTimeZone(zone));
+      if (cachedTimeZones.length > 0) return cachedTimeZones;
     }
   } catch {
-    // Fall back to curated zones below.
+    // Fall back to runtime-probed bundled zones below.
   }
-  cachedTimeZones = [...FALLBACK_TIME_ZONES];
+  const candidates = new Set<string>([localTimeZone(), ...BUNDLED_TIME_ZONES]);
+  const verified = [...candidates].filter((zone) => isValidTimeZone(zone));
+  cachedTimeZones = verified.length > 0 ? verified : ['UTC'];
   return cachedTimeZones;
 }
 
-export function isValidTimeZone(timeZone: string): boolean {
-  const trimmed = timeZone.trim();
-  if (!trimmed) return false;
+/**
+ * Convert epoch ms into wall-clock parts in the exact requested IANA timezone.
+ * Returns null if the current JS runtime does not support that timezone — never
+ * silently substitutes UTC while keeping a foreign timezone label.
+ */
+export function msToWallClock(ms: number, timeZone: string): WallClock | null {
+  if (!isValidTimeZone(timeZone)) return null;
   try {
-    new Intl.DateTimeFormat('en-US', { timeZone: trimmed });
-    return true;
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone: timeZone.trim(),
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      weekday: 'short',
+      hourCycle: 'h23',
+    }).formatToParts(new Date(ms));
+    const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
+    const hourRaw = Number(get('hour'));
+    return {
+      year: Number(get('year')),
+      month: Number(get('month')),
+      day: Number(get('day')),
+      hour: hourRaw === 24 ? 0 : hourRaw,
+      minute: Number(get('minute')),
+      weekday: WEEKDAY_INDEX[get('weekday')] ?? 1,
+    };
   } catch {
-    return false;
+    return null;
   }
-}
-
-export function msToWallClock(ms: number, timeZone: string): WallClock {
-  const zone = isValidTimeZone(timeZone) ? timeZone : 'UTC';
-  const parts = new Intl.DateTimeFormat('en-US', {
-    timeZone: zone,
-    year: 'numeric',
-    month: '2-digit',
-    day: '2-digit',
-    hour: '2-digit',
-    minute: '2-digit',
-    weekday: 'short',
-    hourCycle: 'h23',
-  }).formatToParts(new Date(ms));
-  const get = (type: string) => parts.find((part) => part.type === type)?.value ?? '';
-  const hourRaw = Number(get('hour'));
-  return {
-    year: Number(get('year')),
-    month: Number(get('month')),
-    day: Number(get('day')),
-    hour: hourRaw === 24 ? 0 : hourRaw,
-    minute: Number(get('minute')),
-    weekday: WEEKDAY_INDEX[get('weekday')] ?? 1,
-  };
 }
 
 export function pad2(value: number): string {
@@ -249,9 +280,34 @@ export function parseTimeInput(raw: string): { hour: number; minute: number } | 
   return { hour, minute };
 }
 
+function wallClockOffsetMs(epochMs: number, timeZone: string): number | null {
+  const clock = msToWallClock(epochMs, timeZone);
+  if (!clock) return null;
+  const wallUtc = Date.UTC(clock.year, clock.month - 1, clock.day, clock.hour, clock.minute, 0, 0);
+  // Strip sub-minute remainder from epochMs so offset is exact to the minute.
+  const roundedEpoch = Math.floor(epochMs / 60_000) * 60_000;
+  return wallUtc - roundedEpoch;
+}
+
+function matchesWallClock(
+  clock: WallClock | null,
+  target: { year: number; month: number; day: number; hour: number; minute: number },
+): boolean {
+  return (
+    clock !== null &&
+    clock.year === target.year &&
+    clock.month === target.month &&
+    clock.day === target.day &&
+    clock.hour === target.hour &&
+    clock.minute === target.minute
+  );
+}
+
 /**
  * Convert a wall-clock date/time in an IANA timezone to epoch milliseconds.
- * Iterates twice so DST offset shifts converge cleanly.
+ * - Rejects nonexistent DST spring-forward gaps (returns null).
+ * - Resolves ambiguous DST fall-back folds deterministically to the earliest
+ *   occurrence (matching Rust jiff Disambiguation::Compatible).
  */
 export function wallClockToMs(
   target: { year: number; month: number; day: number; hour: number; minute: number },
@@ -268,23 +324,28 @@ export function wallClockToMs(
     0,
   );
   if (!Number.isFinite(targetUtc)) return null;
-  let guess = targetUtc;
-  for (let pass = 0; pass < 3; pass++) {
-    const actual = msToWallClock(guess, timeZone);
-    const actualUtc = Date.UTC(
-      actual.year,
-      actual.month - 1,
-      actual.day,
-      actual.hour,
-      actual.minute,
-      0,
-      0,
-    );
-    const diff = targetUtc - actualUtc;
-    if (diff === 0) break;
-    guess += diff;
+
+  // Converge a midpoint estimate so +/- 3h probes straddle any DST transition
+  // regardless of the timezone's base UTC offset (-12h .. +14h).
+  let mid = targetUtc;
+  for (let pass = 0; pass < 2; pass++) {
+    const off = wallClockOffsetMs(mid, timeZone);
+    if (off === null) return null;
+    mid = targetUtc - off;
   }
-  return guess;
+
+  const probeSpan = 3 * 3_600_000;
+  const candidates = new Set<number>();
+  for (const probe of [mid - probeSpan, mid, mid + probeSpan]) {
+    const off = wallClockOffsetMs(probe, timeZone);
+    if (off !== null) candidates.add(targetUtc - off);
+  }
+
+  const matches = [...candidates]
+    .sort((a, b) => a - b)
+    .filter((candidate) => matchesWallClock(msToWallClock(candidate, timeZone), target));
+
+  return matches[0] ?? null;
 }
 
 /**
@@ -306,14 +367,16 @@ export function calendarAnchorMs(
     existing.timezone === timeZone
   ) {
     const prev = msToWallClock(existing.schedule.anchorAt, timeZone);
-    const sameClock = prev.hour === params.hour && prev.minute === params.minute;
-    const sameAnchor =
-      recurrence === 'daily'
-        ? sameClock
-        : recurrence === 'weekly'
-          ? sameClock && prev.weekday === params.weekday
-          : sameClock && prev.day === params.dayOfMonth;
-    if (sameAnchor) return existing.schedule.anchorAt;
+    if (prev) {
+      const sameClock = prev.hour === params.hour && prev.minute === params.minute;
+      const sameAnchor =
+        recurrence === 'daily'
+          ? sameClock
+          : recurrence === 'weekly'
+            ? sameClock && prev.weekday === params.weekday
+            : sameClock && prev.day === params.dayOfMonth;
+      if (sameAnchor) return existing.schedule.anchorAt;
+    }
   }
   const day =
     recurrence === 'daily'
@@ -438,14 +501,23 @@ export function createEditorDraft(
   const task = detail?.task;
   const schedule = task?.schedule;
   const effect = task?.effect;
-  const timezone = detail?.timezone ?? localTz;
-  const defaultFutureClock = msToWallClock(nowMs + 3_600_000, timezone);
+  const fallbackZone = isValidTimeZone(localTz) ? localTz : 'UTC';
+  const rawTimezone = detail?.timezone ?? fallbackZone;
+  // When duplicating a task whose saved timezone isn't supported locally, switch to localTz
+  // so the user starts from a valid, editable timezone; in edit mode preserve the stored zone
+  // so editing title/message never mutates an unsupported foreign schedule.
+  const timezone =
+    mode === 'duplicate' && !isValidTimeZone(rawTimezone) ? fallbackZone : rawTimezone;
+  const tzSupported = isValidTimeZone(timezone);
+  const defaultFutureClock =
+    msToWallClock(nowMs + 3_600_000, tzSupported ? timezone : fallbackZone) ??
+    msToWallClock(nowMs + 3_600_000, 'UTC')!;
 
   let triggerKind: TriggerKind = 'repeat';
   let repeatKind: RepeatKind = 'daily';
-  let onceDate = formatDateValue(defaultFutureClock);
-  let onceTime = formatTimeValue(defaultFutureClock);
-  let repeatTime = '09:00';
+  let onceDate = tzSupported ? formatDateValue(defaultFutureClock) : '';
+  let onceTime = tzSupported ? formatTimeValue(defaultFutureClock) : '';
+  let repeatTime = tzSupported ? '09:00' : '';
   let repeatWeekday = defaultFutureClock.weekday;
   let repeatDayOfMonth = defaultFutureClock.day;
   let intervalAmount = '30';
@@ -463,8 +535,13 @@ export function createEditorDraft(
         const effectiveAt =
           mode === 'duplicate' && schedule.runAt <= nowMs ? nowMs + 3_600_000 : schedule.runAt;
         const clock = msToWallClock(effectiveAt, timezone);
-        onceDate = formatDateValue(clock);
-        onceTime = formatTimeValue(clock);
+        if (clock) {
+          onceDate = formatDateValue(clock);
+          onceTime = formatTimeValue(clock);
+        } else {
+          onceDate = '';
+          onceTime = '';
+        }
         break;
       }
       case 'interval': {
@@ -480,9 +557,13 @@ export function createEditorDraft(
         triggerKind = 'repeat';
         repeatKind = schedule.recurrence;
         const clock = msToWallClock(schedule.anchorAt, timezone);
-        repeatTime = formatTimeValue(clock);
-        repeatWeekday = clock.weekday;
-        repeatDayOfMonth = clock.day;
+        if (clock) {
+          repeatTime = formatTimeValue(clock);
+          repeatWeekday = clock.weekday;
+          repeatDayOfMonth = clock.day;
+        } else {
+          repeatTime = '';
+        }
         break;
       }
       case 'cron': {
@@ -505,8 +586,10 @@ export function createEditorDraft(
   let expiresTime = '23:59';
   if (task?.expiresAt != null && (mode === 'edit' || task.expiresAt > nowMs)) {
     const expClock = msToWallClock(task.expiresAt, timezone);
-    expiresDate = formatDateValue(expClock);
-    expiresTime = formatTimeValue(expClock);
+    if (expClock) {
+      expiresDate = formatDateValue(expClock);
+      expiresTime = formatTimeValue(expClock);
+    }
   }
 
   const deliveryMode: DeliveryMode = effect?.kind === 'agent_run' ? 'new_session' : 'same_session';
@@ -558,13 +641,36 @@ export function buildDraftSchedule(
 ): { schedule: Schedule; errors: DraftErrors } | { schedule: null; errors: DraftErrors } {
   const errors: DraftErrors = {};
   const timezone = draft.timezone.trim();
-  if (!isValidTimeZone(timezone)) {
+  const tzValid = isValidTimeZone(timezone);
+  const preservedForeignTz = Boolean(existing && timezone === existing.timezone && !tzValid);
+
+  if (!tzValid && !preservedForeignTz) {
     errors.timezone = 'Enter a valid time zone';
     return { schedule: null, errors };
   }
 
   switch (draft.triggerKind) {
     case 'once': {
+      // Preserve exact original epoch (seconds, ms, and DST fold) when date/time/timezone are unchanged.
+      if (existing?.schedule.kind === 'once' && timezone === existing.timezone) {
+        const origClock = msToWallClock(existing.schedule.runAt, existing.timezone);
+        const unchanged =
+          (origClock !== null &&
+            draft.onceDate.trim() === formatDateValue(origClock) &&
+            draft.onceTime.trim() === formatTimeValue(origClock)) ||
+          (origClock === null && !draft.onceDate.trim() && !draft.onceTime.trim());
+        if (unchanged) {
+          if (existing.schedule.runAt <= nowMs) {
+            errors.onceTime = 'Automation time must be in the future';
+            return { schedule: null, errors };
+          }
+          return { schedule: { kind: 'once', runAt: existing.schedule.runAt }, errors };
+        }
+      }
+      if (!tzValid) {
+        errors.timezone = 'Enter a valid time zone';
+        return { schedule: null, errors };
+      }
       const date = parseDateInput(draft.onceDate);
       const time = parseTimeInput(draft.onceTime);
       if (!date) errors.onceDate = 'Enter a valid date';
@@ -572,7 +678,7 @@ export function buildDraftSchedule(
       if (!date || !time) return { schedule: null, errors };
       const runAt = wallClockToMs({ ...date, ...time }, timezone);
       if (runAt === null) {
-        errors.onceDate = 'Enter a valid date';
+        errors.onceTime = 'Enter a valid time';
         return { schedule: null, errors };
       }
       if (runAt <= nowMs) {
@@ -602,6 +708,19 @@ export function buildDraftSchedule(
           },
           errors,
         };
+      }
+      // Preserve foreign-timezone calendar anchor verbatim when user didn't touch time fields.
+      if (
+        preservedForeignTz &&
+        existing?.schedule.kind === 'calendar' &&
+        existing.schedule.recurrence === draft.repeatKind &&
+        !draft.repeatTime.trim()
+      ) {
+        return { schedule: existing.schedule, errors };
+      }
+      if (!tzValid) {
+        errors.timezone = 'Enter a valid time zone';
+        return { schedule: null, errors };
       }
       const time = parseTimeInput(draft.repeatTime);
       if (!time) {
@@ -719,13 +838,33 @@ export function validateAndBuildInput(
 
   let expiresAt: number | undefined;
   const rawExpires = draft.expiresDate.trim();
-  if (rawExpires) {
+  const rawExpiresTime = draft.expiresTime.trim() || '23:59';
+  const trimmedTz = draft.timezone.trim();
+  const origExpires = existing?.task.expiresAt ?? null;
+  if (origExpires != null && existing && trimmedTz === existing.timezone) {
+    const origExpClock = msToWallClock(origExpires, existing.timezone);
+    const unchangedExpiry =
+      (origExpClock !== null &&
+        rawExpires === formatDateValue(origExpClock) &&
+        rawExpiresTime === formatTimeValue(origExpClock)) ||
+      (origExpClock === null && !rawExpires);
+    if (unchangedExpiry) {
+      if (origExpires <= nowMs) {
+        errors.expiresDate = 'Expiry time must be in the future';
+      } else {
+        expiresAt = origExpires;
+      }
+    }
+  }
+  if (expiresAt === undefined && !errors.expiresDate && rawExpires) {
     const date = parseDateInput(rawExpires);
-    const time = parseTimeInput(draft.expiresTime || '23:59');
+    const time = parseTimeInput(rawExpiresTime);
     if (!date || !time) {
       errors.expiresDate = 'Enter a valid date';
-    } else if (isValidTimeZone(draft.timezone)) {
-      const ms = wallClockToMs({ ...date, ...time }, draft.timezone.trim());
+    } else if (!isValidTimeZone(trimmedTz)) {
+      errors.timezone = 'Enter a valid time zone';
+    } else {
+      const ms = wallClockToMs({ ...date, ...time }, trimmedTz);
       if (ms === null) {
         errors.expiresDate = 'Enter a valid date';
       } else if (ms <= nowMs) {

@@ -3468,5 +3468,6 @@
   "When conversation is busy": "If conversation is busy",
   "Will default to: {title}": "Defaults to “{title}”",
   "{count} finished": "{count} finished",
-  "{count} runs": "{count} runs"
+  "{count} runs": "{count} runs",
+  "Delete all finished automations?": "Delete all finished automations?"
 }

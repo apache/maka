@@ -46622,21 +46622,14 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'test_script',
+                    const: 'session_count',
                   },
                   sessionId: {
                     type: 'string',
                   },
-                  source: {
-                    type: 'string',
-                  },
-                  taskId: {
-                    type: ['string', 'null'],
-                    default: null,
-                  },
                 },
                 additionalProperties: false,
-                required: ['kind', 'sessionId', 'source'],
+                required: ['kind', 'sessionId'],
               },
               {
                 type: 'object',
@@ -47191,31 +47184,29 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'script_test',
+                    const: 'session_count',
                   },
-                  ok: {
-                    type: 'boolean',
-                  },
-                  triggered: {
-                    type: ['boolean', 'null'],
-                  },
-                  stdout: {
-                    type: 'string',
-                  },
-                  stderr: {
-                    type: 'string',
-                  },
-                  error: {
-                    type: ['string', 'null'],
-                  },
-                  durationMs: {
+                  revision: {
                     type: 'integer',
                     format: 'uint64',
                     minimum: 0,
                   },
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  hasError: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['kind', 'ok', 'stdout', 'stderr', 'durationMs'],
+                required: ['kind', 'revision', 'active', 'paused', 'hasError'],
               },
               {
                 type: 'object',
@@ -47237,6 +47228,16 @@ export const contracts: {
                   },
                   nextCursor: {
                     type: ['string', 'null'],
+                  },
+                  counts: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentScheduleCounts',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,
@@ -47501,6 +47502,38 @@ export const contracts: {
               Outcome: {
                 type: 'string',
                 enum: ['ok', 'failed', 'blocked'],
+              },
+              AgentScheduleCounts: {
+                type: 'object',
+                properties: {
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  finished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  clearableFinished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  total: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['active', 'paused', 'finished', 'clearableFinished', 'total'],
               },
               AgentScheduledDetail: {
                 type: 'object',
@@ -60352,6 +60385,58 @@ export const contracts: {
           },
           resources: {},
         },
+        testScheduleScript: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentScheduleScriptTest',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              source: {
+                type: 'string',
+              },
+              taskId: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'source'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentScheduleScriptTestResult',
+            type: 'object',
+            properties: {
+              ok: {
+                type: 'boolean',
+              },
+              triggered: {
+                type: ['boolean', 'null'],
+              },
+              stdout: {
+                type: 'string',
+              },
+              stderr: {
+                type: 'string',
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+              durationMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['ok', 'stdout', 'stderr', 'durationMs'],
+          },
+          resources: {},
+        },
         toolImage: {
           mode: 'query',
           input: {
@@ -63323,21 +63408,14 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'test_script',
+                    const: 'session_count',
                   },
                   sessionId: {
                     type: 'string',
                   },
-                  source: {
-                    type: 'string',
-                  },
-                  taskId: {
-                    type: ['string', 'null'],
-                    default: null,
-                  },
                 },
                 additionalProperties: false,
-                required: ['kind', 'sessionId', 'source'],
+                required: ['kind', 'sessionId'],
               },
               {
                 type: 'object',
@@ -63892,31 +63970,29 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'script_test',
+                    const: 'session_count',
                   },
-                  ok: {
-                    type: 'boolean',
-                  },
-                  triggered: {
-                    type: ['boolean', 'null'],
-                  },
-                  stdout: {
-                    type: 'string',
-                  },
-                  stderr: {
-                    type: 'string',
-                  },
-                  error: {
-                    type: ['string', 'null'],
-                  },
-                  durationMs: {
+                  revision: {
                     type: 'integer',
                     format: 'uint64',
                     minimum: 0,
                   },
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  hasError: {
+                    type: 'boolean',
+                  },
                 },
                 additionalProperties: false,
-                required: ['kind', 'ok', 'stdout', 'stderr', 'durationMs'],
+                required: ['kind', 'revision', 'active', 'paused', 'hasError'],
               },
               {
                 type: 'object',
@@ -63938,6 +64014,16 @@ export const contracts: {
                   },
                   nextCursor: {
                     type: ['string', 'null'],
+                  },
+                  counts: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentScheduleCounts',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,
@@ -64202,6 +64288,38 @@ export const contracts: {
               Outcome: {
                 type: 'string',
                 enum: ['ok', 'failed', 'blocked'],
+              },
+              AgentScheduleCounts: {
+                type: 'object',
+                properties: {
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  finished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  clearableFinished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  total: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['active', 'paused', 'finished', 'clearableFinished', 'total'],
               },
               AgentScheduledDetail: {
                 type: 'object',

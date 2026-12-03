@@ -3468,5 +3468,6 @@
   "When conversation is busy": "대화가 진행 중일 때",
   "Will default to: {title}": "기본 이름: {title}",
   "{count} finished": "{count}개 종료됨",
-  "{count} runs": "{count}회 실행"
+  "{count} runs": "{count}회 실행",
+  "Delete all finished automations?": "종료된 자동화를 모두 삭제할까요?"
 }

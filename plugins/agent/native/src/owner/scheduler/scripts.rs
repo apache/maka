@@ -128,7 +128,7 @@ impl Owner {
         ceiling: &Sandbox,
         source: String,
         cancellation: CancellationToken,
-    ) -> Result<Schedules, String> {
+    ) -> Result<ScheduleScriptTestResult, String> {
         TaskSchedule::Script {
             source: source.clone(),
             every_seconds: 60,
@@ -145,7 +145,7 @@ impl Owner {
         let stdout = diagnostic(&execution.stdout).to_owned();
         let stderr = diagnostic(&execution.stderr).to_owned();
         Ok(match execution.result {
-            Ok(outcome) => Schedules::ScriptTest {
+            Ok(outcome) => ScheduleScriptTestResult {
                 ok: true,
                 triggered: Some(outcome.triggered),
                 stdout,
@@ -153,7 +153,7 @@ impl Owner {
                 error: None,
                 duration_ms,
             },
-            Err(error) => Schedules::ScriptTest {
+            Err(error) => ScheduleScriptTestResult {
                 ok: false,
                 triggered: None,
                 stdout,
