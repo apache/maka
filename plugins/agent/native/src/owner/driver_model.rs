@@ -5246,6 +5246,45 @@ enum ReceiveOutcome {
     Steered,
 }
 
+const COALESCED_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Anchors the coalesced flush deadline to the first buffered part. Events that
+/// arrive later must not postpone it, or a steady stream keeps completed parts
+/// in memory until the stream ends.
+fn coalesced_flush_deadline(
+    current: Option<tokio::time::Instant>,
+    buffered: bool,
+    now: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    match (buffered, current) {
+        (false, _) => None,
+        (true, None) => Some(now + COALESCED_FLUSH_INTERVAL),
+        (true, Some(deadline)) => Some(deadline),
+    }
+}
+
+#[cfg(test)]
+mod coalesced_flush_tests {
+    use super::{COALESCED_FLUSH_INTERVAL, coalesced_flush_deadline};
+    use std::time::Duration;
+
+    #[test]
+    fn deadline_is_anchored_to_the_first_buffered_part() {
+        let start = tokio::time::Instant::now();
+        let deadline = coalesced_flush_deadline(None, true, start).expect("deadline");
+        assert_eq!(deadline, start + COALESCED_FLUSH_INTERVAL);
+
+        let later = start + Duration::from_millis(10);
+        assert_eq!(
+            coalesced_flush_deadline(Some(deadline), true, later),
+            Some(deadline),
+            "a later event must not move the flush deadline"
+        );
+        assert_eq!(coalesced_flush_deadline(Some(deadline), false, later), None);
+        assert_eq!(coalesced_flush_deadline(None, false, later), None);
+    }
+}
+
 async fn pending_steering(log: &SessionStore, state: &Store, run: RunId) -> Result<(), RunError> {
     let mut changes = log.subscribe_commits()?;
     let queue = state.queue();
@@ -5286,13 +5325,16 @@ async fn receive(
     let mut can_steer = !private_summary && observation.contract.is_some();
     let steering = pending_steering(log, &observation.state, observation.run);
     tokio::pin!(steering);
+    let mut flush_at: Option<tokio::time::Instant> = None;
     loop {
         // Only poll steering between complete event observations. Dropping a
         // partially published item could leave its tool or replay proof orphaned.
-        // If parts were buffered for coalesced closure and the stream pauses for
-        // >25ms (slow streaming response or mid-stream interruption), flush them
-        // durably so partial output remains crash-recoverable and live-observable.
+        // Parts buffered for coalesced closure are flushed durably 25ms after
+        // the first one arrives, so partial output remains crash-recoverable and
+        // live-observable even while events keep arriving (a trailing debounce
+        // restarted by every event never fires during a steady stream).
         let has_buffered = !pending.is_empty();
+        flush_at = coalesced_flush_deadline(flush_at, has_buffered, tokio::time::Instant::now());
         let next = tokio::select! {
             biased;
             next = stream.next() => next,
@@ -5300,7 +5342,8 @@ async fn receive(
                 result?;
                 return Ok(ReceiveOutcome::Steered);
             }
-            _ = tokio::time::sleep(std::time::Duration::from_millis(25)), if has_buffered => {
+            _ = tokio::time::sleep_until(flush_at.unwrap_or_else(tokio::time::Instant::now)), if has_buffered => {
+                flush_at = None;
                 if let Some(first_at) = pending_first_token.take() {
                     let fact = observation.witness.first_token(first_at).await?;
                     emit(send, cancellation, Ok(ModelObservation::Recorded { fact })).await;
