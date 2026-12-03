@@ -224,7 +224,10 @@ fn fallback_png<'a>(
     match target {
         // Sky is the geometric mark embedded in the Windows executable.
         #[cfg(any(windows, test))]
-        Target::Windows => Ok(None),
+        Target::Windows => {
+            let _ = built_ins;
+            Ok(None)
+        }
         #[cfg(any(target_os = "macos", test))]
         Target::Macos => built_ins
             .iter()
