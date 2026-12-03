@@ -104,7 +104,7 @@ import {
   type SessionActionTarget,
 } from './sessionLifecycle';
 import { sessionStatusCaption } from './sessionStatus';
-import { hasTopChromeBar, ownTitleBar, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import { inlineTitleBar, ownTitleBar, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 
 export type WorkspaceBrowserProps = {
@@ -299,8 +299,7 @@ function branchCaption(session: AgentSession): string {
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
-  const titleBarRow = () =>
-    ownTitleBar && !hasTopChromeBar() && (props.docked() || !!props.pinSidebar);
+  const titleBarRow = () => inlineTitleBar && (props.docked() || !!props.pinSidebar);
   const navIcon = () => (platform.idiom === 'terminal' ? C.secondary : C.muted);
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
@@ -794,7 +793,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         backgroundColor: C.chrome,
         padding: sidebarPadding,
         // Docked, its top row is the window's title bar there (unless the top chrome bar owns it).
-        paddingTop: titleBarRow() ? 0 : hasTopChromeBar() ? 4 : sidebarPadding,
+        paddingTop: titleBarRow() ? 0 : topChromeBar ? 4 : sidebarPadding,
         gap: 8,
       }}
     >

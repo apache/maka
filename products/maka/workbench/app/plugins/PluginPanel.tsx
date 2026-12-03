@@ -22,7 +22,7 @@ import { Button } from 'nsh/base';
 import { displayText, tr } from '../locale';
 import { Icon } from '../Icon';
 import { C, controlStyle, captionTextStyle } from '../ui';
-import { controlsRight, hasTopChromeBar, windowDrag } from '../chrome';
+import { inlineTitleBar, windowDrag } from '../chrome';
 import { PluginView } from './PluginView';
 import type { WorkbenchPlugins } from './context';
 
@@ -39,12 +39,11 @@ export function PluginPanel(props: { docked: boolean; controller: WorkbenchPlugi
         return (
           <View style={{ flex: 1, minHeight: 0, backgroundColor: C.panel, gap: 8, padding: 8 }}>
             <View
-              desktop={props.docked && !hasTopChromeBar() ? windowDrag : undefined}
+              desktop={props.docked && inlineTitleBar ? windowDrag : undefined}
               style={{
                 flexDirection: 'row',
                 alignItems: 'center',
                 flexShrink: 0,
-                paddingRight: controlsRight(props.docked),
               }}
             >
               <Text style={{ ...captionTextStyle, flex: 1, color: C.text }}>

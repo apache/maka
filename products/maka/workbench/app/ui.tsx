@@ -33,11 +33,12 @@ import {
 import { Icon } from './Icon';
 import {
   controlsLeft,
-  controlsRight,
-  hasTopChromeBar,
-  ownTitleBar,
+  headerShowsSidebarToggle,
+  inlineTitleBar,
+  PANEL_HEADER_HEIGHT,
   PANEL_INSET,
   TITLE_BAR_HEIGHT,
+  topChromeBar,
   windowDrag,
 } from './chrome';
 import { appearance } from './appearance';
@@ -937,41 +938,27 @@ export function Header(props: {
         .at(-1) || path
     );
   };
-  // The docked sidebar's title bar row (or top chrome bar on Windows/Linux) holds the desktop's toggle.
-  const toggle = () =>
-    !props.browser.close &&
-    !(desktop && ownTitleBar && (props.browser.navigationDocked || hasTopChromeBar()));
-  // The desktop's panel is inset from the window's edges, so window controls
-  // over it need only what reaches past that inset.
+  const toggle = () => headerShowsSidebarToggle(props.browser);
+  // On macOS (inlineTitleBar), the panel is inset from the window's edges, so
+  // left traffic lights over it need only what reaches past that inset.
   const paddingLeft = () =>
     !desktop
-      ? 16 + controlsLeft(!props.browser.navigationDocked)
+      ? 16
       : toggle()
-        ? Math.max(8, controlsLeft(!props.browser.navigationDocked) - PANEL_INSET)
+        ? Math.max(8, controlsLeft(inlineTitleBar && !props.browser.navigationDocked) - PANEL_INSET)
         : 16;
-  const paddingRight = () =>
-    desktop
-      ? Math.max(8, controlsRight(!props.browser.previewDocked) - PANEL_INSET)
-      : 16 + controlsRight(!props.browser.previewDocked);
+  const paddingRight = () => (desktop ? 8 : 16);
   return (
     <View
       accessibilityElementsHidden={props.browser.hidden}
-      desktop={hasTopChromeBar() ? undefined : windowDrag}
+      desktop={inlineTitleBar ? windowDrag : undefined}
       style={{
         opacity: props.browser.hidden ? 0 : 1,
         flexDirection: 'row',
         alignItems: 'center',
         paddingLeft: paddingLeft(),
         paddingRight: paddingRight(),
-        height: desktop
-          ? hasTopChromeBar()
-            ? 36
-            : 32
-          : ownTitleBar
-            ? TITLE_BAR_HEIGHT
-            : compact()
-              ? 32
-              : 48,
+        height: desktop ? (topChromeBar ? PANEL_HEADER_HEIGHT : 32) : compact() ? 32 : 48,
         gap: desktop ? 4 : 8,
         borderBottomWidth: desktop ? 0 : 1,
         borderBottomColor: C.line,

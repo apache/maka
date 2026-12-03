@@ -19,7 +19,7 @@
 
 import { Scroll, Text, View, platform, reduceMotion, signal, type JSX } from 'nsh';
 import { Button, Input, Tab, Tabs } from 'nsh/base';
-import { hasTopChromeBar, ownTitleBar } from './chrome';
+import { inlineTitleBar, topChromeBar } from './chrome';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
@@ -314,11 +314,11 @@ export function RootSidebar(props: {
         flex: 1,
         minHeight: 0,
         paddingHorizontal: 8,
-        paddingTop: hasTopChromeBar() && !props.dialog ? 4 : 0,
+        paddingTop: topChromeBar && !props.dialog ? 4 : 0,
         paddingBottom: 8,
       }}
     >
-      <If when={ownTitleBar && !hasTopChromeBar() && !props.dialog}>
+      <If when={inlineTitleBar && !props.dialog}>
         <SidebarTitleRow
           toggle={props.toggle}
           pin={props.pin}

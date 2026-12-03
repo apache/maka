@@ -150,8 +150,12 @@ test('theme changes during an in-flight apply settle on the latest native appear
   assert.deepEqual(events, ['forest', 'ink']);
 });
 
-test('preview tracks the active app icon across startup, choices, split modes, and removals', async (t) => {
-  const { icons, fixture } = await setup(t, JSON.stringify({ light: 'ink' }));
+test('preview tracks the active app icon on Windows desktop across startup, choices, and removals', async (t) => {
+  const { icons, fixture } = await setup(t, JSON.stringify({ light: 'ink' }), {
+    os: 'windows',
+    desktop: true,
+    idiom: 'desktop',
+  });
   const catalog = [
     { id: 'sky', preview: 'data:image/png;base64,sky' },
     { id: 'ink', preview: 'data:image/png;base64,ink' },
@@ -164,6 +168,23 @@ test('preview tracks the active app icon across startup, choices, split modes, a
   assert.equal(icons.preview(), 'data:image/png;base64,custom1');
   await icons.remove('custom:1');
   assert.equal(icons.preview(), 'data:image/png;base64,sky');
+});
+
+test('macOS desktop skips listAppIcons preview sync on startup and icon changes', async (t) => {
+  const { icons, fixture } = await setup(t, JSON.stringify({ light: 'ink' }), {
+    os: 'macos',
+    desktop: true,
+    idiom: 'desktop',
+  });
+  let listCalls = 0;
+  fixture.listAppIcons = async () => {
+    listCalls++;
+    return [{ id: 'ink', preview: 'data:image/png;base64,ink' }];
+  };
+  await icons.follow('light');
+  await icons.choose('light', 'forest');
+  assert.equal(listCalls, 0);
+  assert.equal(icons.preview(), null);
 });
 
 test('a selection replaces malformed saved JSON and survives restart', async (t) => {

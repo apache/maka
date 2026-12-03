@@ -204,9 +204,10 @@ import { createScopedCatalog } from '../../../../products/maka/workbench/app/sco
 import { appUpdater } from '../../../../products/maka/workbench/app/appUpdater';
 import {
   applicationMenu,
-  hasTopChromeBar,
+  floatingSidebarDialogTop,
   ownTitleBar,
   PANEL_INSET,
+  topChromeBar,
 } from '../../../../products/maka/workbench/app/chrome';
 import {
   performSessionAction,
@@ -2404,10 +2405,15 @@ export function createConversationUi(
   };
   const sidebarShown = () =>
     overlay()?.kind === 'sessions' || (sidebarExpanded() && (shell()?.sidebarDocked() ?? false));
-  const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
+  const toggleSidebar = (request: {
+    sessionId: string | null;
+    expanded: boolean;
+    suppressHover?: boolean;
+  }) => {
     if (
       !alive ||
       !(shell()?.visible() ?? false) ||
+      (shell()?.blocked() ?? false) ||
       selected() !== request.sessionId ||
       sidebarShown() !== request.expanded
     )
@@ -2421,7 +2427,10 @@ export function createConversationUi(
     }
     if (current) closeOverlay(current.instance);
     if (current?.kind === 'sessions') handle()?.focus();
-    else closeSidebar();
+    else {
+      if (request.suppressHover) shell()?.suppressSidebarHover?.();
+      closeSidebar();
+    }
   };
   const navigationDocked = () =>
     (shell()?.sidebarShown() ?? false) &&
@@ -2947,6 +2956,18 @@ export function createConversationUi(
   };
   const sessionHandle: ConversationSessionHandle = {
     title: () => (automationsOpen() ? tr('Automations') : (handle()?.title() ?? null)),
+    sidebar: {
+      shown: sidebarShown,
+      toggle: (options) =>
+        toggleSidebar({
+          sessionId: selected(),
+          expanded: sidebarShown(),
+          suppressHover: options?.suppressHover,
+        }),
+      hover: (inside) => {
+        if (!overlay() || !inside) shell()?.sidebarHover?.(inside);
+      },
+    },
     appendToDraft(text) {
       const owner = handle();
       if (!owner?.editable()) return false;
@@ -4012,6 +4033,7 @@ export function createConversationUi(
                       onOpenChange={() => closeOverlay(current.instance)}
                       style={{
                         flex: 1,
+                        paddingTop: floatingSidebarDialogTop(),
                         backgroundColor: C.scrim,
                       }}
                     >
@@ -4022,7 +4044,7 @@ export function createConversationUi(
                             : // The panel's inset keeps the header on the window controls' center line.
                               {
                                 backgroundColor: C.chrome,
-                                paddingTop: hasTopChromeBar() ? 0 : PANEL_INSET,
+                                paddingTop: topChromeBar ? 0 : PANEL_INSET,
                               }
                         }
                       >

@@ -75,7 +75,7 @@ import {
   fontWeights,
   fontSizes,
 } from './ui';
-import { hasTopChromeBar, ownTitleBar } from './chrome';
+import { inlineTitleBar, topChromeBar } from './chrome';
 import { WorkspacePicker } from './WorkspacePicker';
 import { ModalDialog, DialogHeader, DialogFooter } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
@@ -576,13 +576,11 @@ export function createRoomWorkspace(options: {
           minHeight: 0,
           backgroundColor: C.chrome,
           padding: 12,
-          paddingTop: ownTitleBar && !hasTopChromeBar() ? 0 : hasTopChromeBar() ? 4 : 12,
+          paddingTop: inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
           gap: 8,
         }}
       >
-        <If
-          when={ownTitleBar && !hasTopChromeBar() && (options.browser().navigationDocked || !!pin)}
-        >
+        <If when={inlineTitleBar && (options.browser().navigationDocked || !!pin)}>
           <SidebarTitleRow
             toggle={options.browser().toggle}
             pin={pin}

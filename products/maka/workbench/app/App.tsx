@@ -75,11 +75,14 @@ import {
 } from './QuickTools';
 import logo from './assets/maka.png';
 import {
-  hasTopChromeBar,
+  controlsLeft,
+  controlsRight,
+  createTopChromeSidebar,
   ownTitleBar,
-  rawControlsRight,
   routeRootCreation,
   TOP_CHROME_HEIGHT,
+  topChromeBar,
+  topChromeEdgePadding,
   windowDrag,
   windowTitle,
 } from './chrome';
@@ -1099,6 +1102,7 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     sidebarHover: (inside) => sidebarHover.hover(inside),
+    suppressSidebarHover: () => sidebarHover.suppressUntilExit(),
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
     previewDocked: () =>
       sideCardBudget() > 0 ||
@@ -1136,9 +1140,43 @@ function App(
     sessionRemoved,
     sessionChanged,
   };
+  const conversationSidebarDocked = () =>
+    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
   const sidebarHover = createSidebarHover(
-    () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
+    () => !conversationSidebarDocked() && conversationPaneVisible() && !blocked(),
   );
+  const topChromeSidebar = createTopChromeSidebar({
+    mode: workspaceMode,
+    blocked,
+    rooms: () => roomWorkspace()?.sidebar ?? null,
+    conversations: () => session()?.sidebar ?? null,
+    computersDrawer: () =>
+      showComputers() && !canDockBrowser(previewShown(), sideCardBudget())
+        ? {
+            shown: computersDialog,
+            toggle: () => {
+              sidebarHover.close();
+              computersDialog.set(!computersDialog());
+            },
+            hover: (inside) => {
+              if (!computersDialog() || !inside) sidebarHover.hover(inside);
+            },
+          }
+        : null,
+    fallback: {
+      shown: conversationSidebarDocked,
+      hover: (inside) => sidebarHover.hover(inside),
+      toggle: (options) => {
+        if (sidebarExpanded()) {
+          if (options?.suppressHover) sidebarHover.suppressUntilExit();
+          sidebarExpanded.set(false);
+        } else {
+          sidebarHover.close();
+          sidebarExpanded.set(true);
+        }
+      },
+    },
+  });
   const switchWorkspace = (mode: 'conversations' | 'rooms') => {
     if (mode === workspaceMode()) {
       settingsOpened.set(false);
@@ -1401,7 +1439,6 @@ function App(
       };
     }),
   );
-  let topChromeSidebarHovered = false;
   return (
     <View
       style={{
@@ -1410,7 +1447,7 @@ function App(
         backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
       }}
     >
-      <If when={hasTopChromeBar()}>
+      <If when={topChromeBar}>
         <View
           testID="top-chrome-bar"
           desktop={windowDrag}
@@ -1419,8 +1456,8 @@ function App(
             flexShrink: 0,
             flexDirection: 'row',
             alignItems: 'center',
-            paddingLeft: 12,
-            paddingRight: rawControlsRight(true) + 8,
+            paddingLeft: topChromeEdgePadding(controlsLeft(true)),
+            paddingRight: topChromeEdgePadding(controlsRight(true)),
             gap: 8,
             backgroundColor: C.chrome,
           }}
@@ -1442,20 +1479,9 @@ function App(
           </View>
           <If when={!settingsOpened()}>
             <SidebarToggle
-              expanded={sidebarExpanded()}
-              hover={(inside) => {
-                topChromeSidebarHovered = inside;
-                if (!sidebarExpanded()) sidebarHover.hover(inside);
-              }}
-              toggle={() => {
-                if (sidebarExpanded()) {
-                  if (topChromeSidebarHovered) sidebarHover.suppressUntilExit();
-                  sidebarExpanded.set(false);
-                } else {
-                  sidebarHover.close();
-                  sidebarExpanded.set(true);
-                }
-              }}
+              expanded={topChromeSidebar.shown()}
+              hover={topChromeSidebar.hover}
+              toggle={topChromeSidebar.toggle}
             />
           </If>
           <View style={{ flex: 1, minWidth: 0 }} />

@@ -31,7 +31,7 @@ import {
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
 import { C, lineWidth, radius } from './ui';
 import { tr } from './locale';
-import { cardTopInset, dialogTop, hasTopChromeBar, PANEL_INSET, windowDrag } from './chrome';
+import { dialogTop, inlineTitleBar, PANEL_INSET, topChromeBar, windowDrag } from './chrome';
 import { WindowDialog } from './ModalDialog';
 
 const CELL = 8;
@@ -180,8 +180,8 @@ export function Workbench(props: {
                 }}
               >
                 <View
-                  desktop={cardAtRight() ? windowDrag : undefined}
-                  style={{ height: cardTopInset(cardAtRight()), flexShrink: 0 }}
+                  desktop={cardAtRight() && inlineTitleBar ? windowDrag : undefined}
+                  style={{ height: 12, flexShrink: 0 }}
                 />
                 {shown().render()}
               </View>
@@ -261,7 +261,7 @@ export function Workbench(props: {
                 flex: 1,
                 minHeight: 0,
                 margin: INSET,
-                marginTop: hasTopChromeBar() ? 0 : INSET,
+                marginTop: topChromeBar ? 0 : INSET,
                 marginLeft: browser() ? 0 : INSET,
                 borderRadius: radius(12),
                 overflow: 'hidden',

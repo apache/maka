@@ -31,9 +31,8 @@ import {
 import { Button } from 'nsh/base';
 import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
 import {
-  controlsRight,
-  hasTopChromeBar,
-  PANEL_INSET,
+  inlineTitleBar,
+  PANEL_HEADER_HEIGHT,
   windowDrag,
 } from '../../../../products/maka/workbench/app/chrome';
 import { CurrentDiff } from '../../../../products/maka/workbench/app/CurrentDiff';
@@ -155,8 +154,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     return 'file';
   };
 
-  const paddingRight = () =>
-    props.docked ? Math.max(8, controlsRight(true) - PANEL_INSET) : controlsRight(false);
+  const paddingRight = () => (props.docked ? 8 : 0);
 
   const inChangesOrPr = () => {
     if (resources.active() === 'changes') return true;
@@ -200,9 +198,9 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     >
       {/* Unified Browser-Style Stage Tab Bar (36pt high; aligned with conversation header) */}
       <View
-        desktop={props.docked && !hasTopChromeBar() ? windowDrag : undefined}
+        desktop={props.docked && inlineTitleBar ? windowDrag : undefined}
         style={{
-          height: 36,
+          height: PANEL_HEADER_HEIGHT,
           paddingLeft: 8,
           paddingRight: paddingRight(),
           borderBottomWidth: 1,

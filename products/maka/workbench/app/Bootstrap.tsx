@@ -157,7 +157,7 @@ mount(() => (
   <Window
     id="main"
     title="Maka"
-    titleBar={{ style: 'hidden', height: windowTitleBarHeight() }}
+    titleBar={{ style: 'hidden', height: windowTitleBarHeight }}
     minSize={WINDOW_MIN_SIZE}
     restoreBounds
     closeOnPress={false}

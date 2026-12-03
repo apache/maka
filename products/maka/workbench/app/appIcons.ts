@@ -28,6 +28,9 @@ export const supportsAppIcon =
   (platform.os === 'macos' || platform.os === 'windows') &&
   platform.desktop &&
   platform.idiom !== 'terminal';
+// Only platforms that render the top chrome bar display `appIcons.preview()`.
+// Avoid scanning/encoding every icon on macOS startup when nothing reads the preview.
+const syncsPreview = supportsAppIcon && platform.os !== 'macos';
 
 function createAppIcons() {
   const choices = signal<Choices>(defaults);
@@ -44,7 +47,7 @@ function createAppIcons() {
     return task;
   };
   async function syncPreview(id: string) {
-    if (typeof host.listAppIcons !== 'function') return;
+    if (!syncsPreview || typeof host.listAppIcons !== 'function') return;
     if (!previews.has(id)) {
       try {
         const list = await host.listAppIcons();
