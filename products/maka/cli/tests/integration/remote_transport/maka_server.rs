@@ -769,6 +769,8 @@ fn local_options(path: &Path) -> MakaServerConfig {
         limits: Default::default(),
         web_origins: Vec::new(),
         web_limits: Default::default(),
+        web_ui: None,
+        allow_insecure_http: false,
     }
 }
 

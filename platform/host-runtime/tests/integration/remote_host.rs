@@ -1025,6 +1025,7 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
                 trust: maka_host_runtime::application::host::remote_access::ServerTrust::System,
                 no_mirror: false,
                 no_config_sync: false,
+                allow_insecure_http: false,
             },
         ),
         Request::PreparePeerPairing(options(None, None)),

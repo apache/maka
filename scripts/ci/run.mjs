@@ -402,6 +402,7 @@ export function executor(
           [
             'scripts/**/*.test.mjs',
             'products/maka/ios-shell/tests/*.test.mjs',
+            'products/maka/web/tests/*.test.mjs',
             'products/maka/workbench/tests/*.test.mjs',
             'packages/cli/tests/*.test.mjs',
           ],
@@ -734,6 +735,12 @@ export function executor(
         'packages/plugin-sdk/tsconfig.acceptance.json',
       ]);
       await node(['node_modules/typescript/bin/tsc', '-p', 'products/maka/bundle/tsconfig.json']);
+      await node([
+        'node_modules/typescript/bin/tsc',
+        '-p',
+        'products/maka/web/tsconfig.json',
+        '--noEmit',
+      ]);
       const temporary = mkdtempSync(join(tmpdir(), 'maka-ci-types-'));
       try {
         const output = join(temporary, 'ui-types');

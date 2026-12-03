@@ -9160,6 +9160,7 @@ dependencies = [
  "maka-remote-transport",
  "maka-sandbox",
  "maka-schema",
+ "maka-server-web",
  "maka-settings-native",
  "maka-skills",
  "maka-terminal-shell",
@@ -10230,6 +10231,10 @@ dependencies = [
  "schemars 1.2.3",
  "serde_json",
 ]
+
+[[package]]
+name = "maka-server-web"
+version = "0.3.0"
 
 [[package]]
 name = "maka-session-import"

@@ -74,6 +74,11 @@ pub struct MakaServerConfig {
     pub limits: MakaServerLimits,
     pub web_origins: Vec<String>,
     pub web_limits: WebGatewayLimits,
+    /// Optional embedded Web App static assets served on `/`.
+    pub web_ui: Option<&'static [WebAsset]>,
+    /// Allow plaintext HTTP control API and Web Gateway on non-loopback interfaces
+    /// (for private encrypted networks such as Tailscale or WireGuard).
+    pub allow_insecure_http: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -134,6 +139,8 @@ pub struct ServerReady {
     /// The generated admin credential, delivered once for a new state directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_url: Option<String>,
 }
 
 pub struct MakaServer {
@@ -152,25 +159,27 @@ impl MakaServer {
             return Err("Maka Server capacity exceeds the supported limit".into());
         }
         let stop = CancellationToken::new();
-        let web = if options.web_origins.is_empty() {
-            None
-        } else {
-            if options.api_https.is_none() {
-                return Err("--web-origin requires an HTTPS control API listener".into());
-            }
-            Some(Arc::new(api::web::Gateway::new(
-                options.web_origins,
-                options.web_limits,
-                api_connections,
-                stop.clone(),
-            )?))
-        };
+        if !options.web_origins.is_empty()
+            && options.api_https.is_none()
+            && !options.allow_insecure_http
+        {
+            return Err(
+                "--web-origin requires an HTTPS control API listener (or --allow-insecure-http)"
+                    .into(),
+            );
+        }
         if options
             .api_http
             .is_some_and(|addr| !addr.ip().is_loopback())
         {
-            return Err(
-                "the HTTP API must bind to loopback; use --api-https for remote access".into(),
+            if !options.allow_insecure_http {
+                return Err(
+                    "the HTTP API must bind to loopback; use --api-https for remote access or pass --allow-insecure-http on a private encrypted network"
+                        .into(),
+                );
+            }
+            tracing::warn!(
+                "Maka Server HTTP API is bound to a non-loopback address with --allow-insecure-http; ensure transport encryption (e.g. Tailscale/WireGuard) is in place"
             );
         }
         if options.quic.is_some() && options.relay_https.is_none() {
@@ -220,9 +229,72 @@ impl MakaServer {
         let api_advertise = options
             .advertise_host
             .as_deref()
-            .filter(|_| api_https_addr.is_some());
+            .filter(|_| api_https_addr.is_some() || options.allow_insecure_http);
         let api_url = url_at(api_addr, api_advertise, api_https_addr.is_some())?;
-        let server_url = client::origin(api_url.as_str())?.to_string();
+        let server_url =
+            client::origin_with_policy(api_url.as_str(), options.allow_insecure_http)?.to_string();
+        let mut web_origins = options.web_origins;
+        if options.web_ui.is_some() {
+            let mut push_origin = |origin: String| {
+                if !web_origins.contains(&origin) {
+                    web_origins.push(origin);
+                }
+            };
+            let is_loopback_adv = |adv: Option<&str>| {
+                adv.is_none_or(|host| matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]"))
+            };
+            let api_https = api_https_addr.is_some();
+            push_origin(api_url.origin().ascii_serialization());
+            if (api_addr.ip().is_loopback() && is_loopback_adv(api_advertise))
+                || api_addr.ip().is_unspecified()
+            {
+                push_origin(
+                    url_at(api_addr, Some("localhost"), api_https)?
+                        .origin()
+                        .ascii_serialization(),
+                );
+                push_origin(
+                    url_at(api_addr, Some("127.0.0.1"), api_https)?
+                        .origin()
+                        .ascii_serialization(),
+                );
+            }
+            if let Some(http_addr) = api_http_addr {
+                let http_adv = options
+                    .advertise_host
+                    .as_deref()
+                    .filter(|_| options.allow_insecure_http);
+                push_origin(
+                    url_at(http_addr, http_adv, false)?
+                        .origin()
+                        .ascii_serialization(),
+                );
+                if (http_addr.ip().is_loopback() && is_loopback_adv(http_adv))
+                    || http_addr.ip().is_unspecified()
+                {
+                    push_origin(
+                        url_at(http_addr, Some("localhost"), false)?
+                            .origin()
+                            .ascii_serialization(),
+                    );
+                    push_origin(
+                        url_at(http_addr, Some("127.0.0.1"), false)?
+                            .origin()
+                            .ascii_serialization(),
+                    );
+                }
+            }
+        }
+        let web = if web_origins.is_empty() {
+            None
+        } else {
+            Some(Arc::new(api::web::Gateway::new(
+                web_origins,
+                options.web_limits,
+                api_connections,
+                stop.clone(),
+            )?))
+        };
         let cert_sha256 = tls.map(|tls| hex::encode(tls.cert_sha256()));
         let pin = cert_sha256.as_ref().filter(|_| options.publish_pin);
         let webhook = options.notify_webhook.map(api::Webhook::new).transpose()?;
@@ -286,6 +358,7 @@ impl MakaServer {
             server_url: server_url.clone(),
             relay_urls: relay_urls.clone(),
             admin_token,
+            web_url: options.web_ui.map(|_| server_url.clone()),
         };
         let mut tasks = JoinSet::new();
         let notifications = webhook.map(|webhook| {
@@ -310,18 +383,19 @@ impl MakaServer {
             }),
         };
         if let Some(listener) = http {
-            let router = api::router(api.clone(), false);
+            let allow_web_http = options.web_ui.is_some() || options.allow_insecure_http;
+            let router = api::router(api.clone(), allow_web_http, options.web_ui);
             tasks.spawn(serve(
                 listener,
                 None,
                 router,
                 stop.clone(),
                 api_connections,
-                false,
+                allow_web_http && api.web.is_some(),
             ));
         }
         if let Some(listener) = https {
-            let router = api::router(api.clone(), true);
+            let router = api::router(api.clone(), true, options.web_ui);
             tasks.spawn(serve(
                 listener,
                 api_tls,

@@ -1248,3 +1248,303 @@ async fn publish_config(server: &Server, expected_revision: u64, config: &Value)
         .unwrap();
     response["revision"].as_u64().unwrap()
 }
+
+#[tokio::test]
+async fn web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami() {
+    timeout(Duration::from_secs(90), async {
+        let sandbox = Sandbox::new().await.unwrap();
+
+        // Without --web, root path stays closed (404) and ready JSON omits webUrl.
+        let mut plain_cmd = command(&sandbox, "server-no-web");
+        plain_cmd
+            .args([
+                "server",
+                "up",
+                "--http",
+                "127.0.0.1:0",
+                "--api-http",
+                "127.0.0.1:0",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("plain-server"));
+        let (plain_child, plain_ready) = spawn_ready(plain_cmd, Stdio::inherit()).await;
+        assert!(plain_ready.get("webUrl").is_none());
+        let http = reqwest::Client::new();
+        let plain_url = plain_ready["serverUrl"].as_str().unwrap();
+        assert_eq!(
+            http.get(format!("{plain_url}/"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        stop(plain_child).await;
+
+        // With --web, embedded assets, SPA fallback, strict headers, and /api/v1/whoami work.
+        let mut web_cmd = command(&sandbox, "server-web");
+        web_cmd
+            .args([
+                "server",
+                "up",
+                "--http",
+                "127.0.0.1:0",
+                "--api-http",
+                "127.0.0.1:0",
+                "--web",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("web-server"));
+        let (web_child, web_ready) = spawn_ready(web_cmd, Stdio::inherit()).await;
+        let web_url = web_ready["webUrl"]
+            .as_str()
+            .expect("webUrl emitted when --web is enabled");
+        let server_url = web_ready["serverUrl"]
+            .as_str()
+            .unwrap()
+            .trim_end_matches('/');
+        let admin_token = web_ready["adminToken"].as_str().unwrap();
+        assert_eq!(web_url, format!("{server_url}/"));
+
+        let root_resp = http.get(web_url).send().await.unwrap();
+        assert_eq!(root_resp.status(), StatusCode::OK);
+        assert!(
+            root_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("text/html")
+        );
+        assert_eq!(
+            root_resp
+                .headers()
+                .get("x-content-type-options")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "nosniff"
+        );
+        assert_eq!(
+            root_resp
+                .headers()
+                .get("referrer-policy")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-referrer"
+        );
+        assert_eq!(
+            root_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "no-cache"
+        );
+        assert!(
+            root_resp
+                .headers()
+                .get("content-security-policy")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("default-src 'self'")
+        );
+        let html = root_resp.text().await.unwrap();
+        assert!(html.contains("<div id=\"root\">"));
+
+        // Hashed bundle asset is served with immutable cache headers.
+        let asset_start = html
+            .find("/assets/")
+            .expect("index.html references a hashed /assets/ bundle");
+        let asset_rest = &html[asset_start..];
+        let asset_end = asset_rest.find('"').expect("closing quote for asset URL");
+        let asset_path = &asset_rest[..asset_end];
+        let asset_resp = http
+            .get(format!("{server_url}{asset_path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(asset_resp.status(), StatusCode::OK);
+        assert_eq!(
+            asset_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "public, max-age=31536000, immutable"
+        );
+
+        // SPA fallback serves HTML for client routes, never for /api/*.
+        let spa_resp = http
+            .get(format!("{server_url}/fleet"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spa_resp.status(), StatusCode::OK);
+        assert_eq!(spa_resp.text().await.unwrap(), html);
+        assert_eq!(
+            http.get(format!("{server_url}/api/v1/does-not-exist"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+
+        // /api/v1/whoami distinguishes admin, device, host (403), and invalid (401) tokens.
+        let admin_whoami: Value = http
+            .get(format!("{server_url}/api/v1/whoami"))
+            .header(header::ORIGIN, server_url)
+            .bearer_auth(admin_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(admin_whoami["role"], "admin");
+
+        assert_eq!(
+            http.get(format!("{server_url}/api/v1/whoami"))
+                .bearer_auth("not-a-valid-token")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let control = MakaServerClient::new(server_url, TlsTrust::System).unwrap();
+        let dev_invite = control
+            .invite(admin_token, &invite_request(InviteRole::Device))
+            .await
+            .unwrap();
+        let dev_id = DeviceIdentity::generate().unwrap();
+        let dev_joined = control
+            .join_device(&dev_invite.token, &dev_id, "Browser Client".into())
+            .await
+            .unwrap();
+        let dev_whoami: Value = http
+            .get(format!("{server_url}/api/v1/whoami"))
+            .bearer_auth(&dev_joined.device_token)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(dev_whoami["role"], "device");
+        assert_eq!(dev_whoami["displayName"], "Browser Client");
+
+        let host_invite = control
+            .invite(admin_token, &invite_request(InviteRole::Host))
+            .await
+            .unwrap();
+        let host_id = DeviceIdentity::generate().unwrap();
+        let host_joined = control
+            .join_host(
+                &host_invite.token,
+                &host_id,
+                "e".repeat(64).parse::<RegisteredRootId>().unwrap(),
+                "Host Box".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            http.get(format!("{server_url}/api/v1/whoami"))
+                .bearer_auth(&host_joined.host_token)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Default loopback --web allows same-port localhost Origin while rejecting unrelated origins.
+        let parsed_server = reqwest::Url::parse(server_url).unwrap();
+        let localhost_origin = format!("http://localhost:{}", parsed_server.port().unwrap());
+        let ticket_url = format!("{server_url}/api/v1/web/ticket");
+        let ticket_body = serde_json::json!({ "rootId": "e".repeat(64) });
+        let localhost_status = http
+            .post(&ticket_url)
+            .header("origin", &localhost_origin)
+            .bearer_auth(admin_token)
+            .json(&ticket_body)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_ne!(
+            localhost_status,
+            StatusCode::FORBIDDEN,
+            "loopback --web must accept same-port localhost origin"
+        );
+        let evil_status = http
+            .post(&ticket_url)
+            .header("origin", "http://evil.example")
+            .bearer_auth(admin_token)
+            .json(&ticket_body)
+            .send()
+            .await
+            .unwrap()
+            .status();
+        assert_eq!(evil_status, StatusCode::FORBIDDEN);
+
+        stop(web_child).await;
+
+        // Non-loopback HTTP API is rejected by default and permitted only with --allow-insecure-http.
+        let rejected = command(&sandbox, "server-non-loopback-rejected")
+            .args([
+                "server",
+                "up",
+                "--http",
+                "0.0.0.0:0",
+                "--api-http",
+                "0.0.0.0:0",
+                "--advertise-host",
+                "127.0.0.1",
+                "--web",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("rejected-http"))
+            .output()
+            .await
+            .unwrap();
+        assert!(!rejected.status.success());
+
+        let mut opt_in_cmd = command(&sandbox, "server-non-loopback-opt-in");
+        opt_in_cmd
+            .args([
+                "server",
+                "up",
+                "--http",
+                "0.0.0.0:0",
+                "--api-http",
+                "0.0.0.0:0",
+                "--advertise-host",
+                "127.0.0.1",
+                "--allow-insecure-http",
+                "--web",
+                "--state-dir",
+            ])
+            .arg(sandbox.directory.path().join("opt-in-http"));
+        let (opt_in_child, opt_in_ready) = spawn_ready(opt_in_cmd, Stdio::inherit()).await;
+        let opt_in_web = opt_in_ready["webUrl"].as_str().unwrap();
+        assert_eq!(
+            http.get(opt_in_web).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+        stop(opt_in_child).await;
+    })
+    .await
+    .expect("web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami timed out");
+}

@@ -122,9 +122,10 @@ fn bearer(headers: &HeaderMap) -> ApiResult<&str> {
     Ok(token)
 }
 
-pub(super) fn router(api: Api, https: bool) -> Router {
+pub(super) fn router(api: Api, https: bool, web_ui: Option<&'static [WebAsset]>) -> Router {
     let router = Router::new()
         .route("/api/v1/health", get(health))
+        .route("/api/v1/whoami", get(whoami))
         .route("/api/v1/invites", post(invite))
         .route("/api/v1/hosts/join", post(host_join))
         .route("/api/v1/hosts/heartbeat", post(heartbeat))
@@ -137,10 +138,27 @@ pub(super) fn router(api: Api, https: bool) -> Router {
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(mirror::router())
         .merge(config::router());
-    match api.web.as_ref().filter(|_| https) {
-        Some(gateway) => web::router(router, gateway.clone()).with_state(api),
+    let mount_web = https || web_ui.is_some();
+    match api.web.as_ref().filter(|_| mount_web) {
+        Some(gateway) => web::router(router, gateway.clone(), web_ui).with_state(api),
         None => router.with_state(api),
     }
+}
+
+async fn whoami(State(api): State<Api>, headers: HeaderMap) -> ApiResult<Json<WhoAmI>> {
+    let token = TokenHash::new(bearer(&headers)?);
+    let (role, peer_id, display_name) = api
+        .store
+        .transaction(move |db, _| directory::web::whoami(db, token))
+        .await?;
+    Ok(Json(WhoAmI {
+        role,
+        peer_id,
+        display_name,
+        server_url: api.public.server_url.clone(),
+        cert_sha256: api.public.cert_sha256.clone(),
+        web_gateway: api.web.is_some(),
+    }))
 }
 
 async fn offline(State(api): State<Api>, headers: HeaderMap) -> ApiResult<StatusCode> {

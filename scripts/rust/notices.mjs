@@ -156,7 +156,7 @@ export async function cargoLicenseRecord(root, pkg, supplements, provenance) {
 /** Resolve installed components and licensing facts, independently of the reviewed snapshot. */
 async function components(
   root,
-  { bundleInputs, target, env = process.env, run: metadataCommand = run },
+  { bundleInputs, webInputs, target, env = process.env, run: metadataCommand = run },
   scope = { cargoTargets: target ? [target] : distributionTargets },
 ) {
   if (!bundleInputs) throw new Error('The current product bundle input manifest is required');
@@ -249,9 +249,11 @@ async function components(
   }
   const bundled = new Set();
   // Ajv standalone validators embed compiler-generated code without importing it.
+  const webBundleInputs = webInputs ? JSON.parse(await readFile(webInputs, 'utf8')) : [];
   for (const input of [
     require.resolve('ajv/dist/standalone/index.js'),
     ...JSON.parse(await readFile(bundleInputs, 'utf8')),
+    ...webBundleInputs,
   ]) {
     if (!input.includes('node_modules')) continue;
     let directory = dirname(resolve(root, input));
@@ -409,9 +411,23 @@ async function withProduct(root, action, options) {
       MAKA_UI_BUNDLER: await uiCompiler(root),
       MAKA_UI_BUNDLE_DIR: '',
     });
+    const webInputs = join(stage, 'web-inputs.json');
+    run(
+      process.execPath,
+      [
+        'products/maka/web/scripts/build.mjs',
+        '--outDir',
+        join(stage, 'web-dist'),
+        '--inputsOut',
+        webInputs,
+      ],
+      root,
+      process.env,
+    );
     return await action(root, {
       ...options,
       bundleInputs: join(product, 'bundle-inputs.json'),
+      webInputs,
     });
   } finally {
     await rm(stage, { recursive: true, force: true });
