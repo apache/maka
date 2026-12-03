@@ -481,7 +481,45 @@ test('switching from unsupported timezone to supported timezone projects existin
   assert.equal(weeklyUtc.expiresTime, '00:00');
   const builtWeekly = validateAndBuildInput(weeklyUtc, modelSession, weeklyDetail, now);
   assert.ok(builtWeekly.input !== null, JSON.stringify(builtWeekly.errors));
+  assert.equal(builtWeekly.input.task.schedule.kind, 'calendar');
+  assert.equal(builtWeekly.input.task.schedule.anchorAt, runAt);
   assert.equal(builtWeekly.input.task.expiresAt, expiresAt);
+
+  // Editing weekday after switching to a supported timezone recomputes anchorAt for the new day.
+  const builtWeeklyEdited = validateAndBuildInput(
+    { ...weeklyUtc, repeatWeekday: 5 },
+    modelSession,
+    weeklyDetail,
+    now,
+  );
+  assert.ok(builtWeeklyEdited.input !== null, JSON.stringify(builtWeeklyEdited.errors));
+  assert.equal(builtWeeklyEdited.input.task.schedule.kind, 'calendar');
+  assert.notEqual(builtWeeklyEdited.input.task.schedule.anchorAt, runAt);
+  assert.equal(msToWallClock(builtWeeklyEdited.input.task.schedule.anchorAt, 'UTC')?.weekday, 5);
+
+  // Once + expiry landing on the SECOND DST fall-back fold with sub-minute precision preserve exact instants.
+  const foldRunAt = Date.parse('2027-11-07T06:30:45.300Z');
+  const foldExpiresAt = Date.parse('2027-11-07T06:45:12.800Z');
+  const foldDetail = {
+    ...onceDetail,
+    task: {
+      ...onceDetail.task,
+      id: 't-fold-foreign',
+      schedule: { kind: 'once', runAt: foldRunAt },
+      expiresAt: foldExpiresAt,
+    },
+  };
+  const foldDraft = createEditorDraft(foldDetail, 's-1', 'UTC', now, 'edit');
+  const foldToNy = applyDraftTimeZoneChange(foldDraft, 'America/New_York', foldDetail, 'edit', now);
+  assert.equal(foldToNy.onceDate, '2027-11-07');
+  assert.equal(foldToNy.onceTime, '01:30');
+  assert.equal(foldToNy.expiresDate, '2027-11-07');
+  assert.equal(foldToNy.expiresTime, '01:45');
+  const builtFoldNy = validateAndBuildInput(foldToNy, modelSession, foldDetail, now);
+  assert.ok(builtFoldNy.input !== null, JSON.stringify(builtFoldNy.errors));
+  assert.equal(builtFoldNy.input.task.schedule.kind, 'once');
+  assert.equal(builtFoldNy.input.task.schedule.runAt, foldRunAt);
+  assert.equal(builtFoldNy.input.task.expiresAt, foldExpiresAt);
 
   const intervalDetail = {
     ...onceDetail,

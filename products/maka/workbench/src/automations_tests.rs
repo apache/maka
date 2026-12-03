@@ -243,15 +243,28 @@ mount(() => {{
   }} as any;
   const foreignDraft = createEditorDraft(foreignDetail, 's-1', 'UTC', now, 'edit');
   const rejectedEdit = validateAndBuildInput({{ ...foreignDraft, repeatWeekday: 7 }}, session, foreignDetail, now);
-  const onceRunAt = Date.UTC(2031, 0, 7, 19, 0, 0);
-  const onceExpiresAt = Date.UTC(2031, 1, 1, 0, 0, 0);
+  const weeklyAnchor = Date.UTC(2031, 0, 7, 19, 0, 0);
+  const foreignWeeklyFuture = {{
+    ...foreignDetail,
+    task: {{ ...foreignDetail.task, schedule: {{ kind: 'calendar', recurrence: 'weekly', anchorAt: weeklyAnchor }} }},
+  }} as any;
+  const weeklyUtc = applyDraftTimeZoneChange(
+    createEditorDraft(foreignWeeklyFuture, 's-1', 'UTC', now, 'edit'),
+    'UTC',
+    foreignWeeklyFuture,
+    'edit',
+    now,
+  );
+  const builtWeeklyUtc = validateAndBuildInput(weeklyUtc, session, foreignWeeklyFuture, now);
+  const foldRunAt = Date.parse('2027-11-07T06:30:45.300Z');
+  const foldExpiresAt = Date.parse('2027-11-07T06:45:12.800Z');
   const foreignOnce = {{
     ...foreignDetail,
-    task: {{ ...foreignDetail.task, id: 't-once-hi', schedule: {{ kind: 'once', runAt: onceRunAt }}, expiresAt: onceExpiresAt }},
+    task: {{ ...foreignDetail.task, id: 't-once-hi', schedule: {{ kind: 'once', runAt: foldRunAt }}, expiresAt: foldExpiresAt }},
   }} as any;
   const foreignOnceDraft = createEditorDraft(foreignOnce, 's-1', 'UTC', now, 'edit');
-  const switchedToUtc = applyDraftTimeZoneChange(foreignOnceDraft, 'UTC', foreignOnce, 'edit', now);
-  const builtUtc = validateAndBuildInput(switchedToUtc, session, foreignOnce, now);
+  const switchedToNy = applyDraftTimeZoneChange(foreignOnceDraft, 'America/New_York', foreignOnce, 'edit', now);
+  const builtNy = validateAndBuildInput(switchedToNy, session, foreignOnce, now);
   const ok =
     hasNy &&
     summer === Date.UTC(2026, 6, 15, 13, 30) &&
@@ -262,11 +275,14 @@ mount(() => {{
     foreignDraft.repeatWeekday === 0 &&
     rejectedEdit.input === null &&
     rejectedEdit.errors.timezone === 'Enter a valid time zone' &&
-    builtUtc.input !== null &&
-    builtUtc.input.task.schedule.kind === 'once' &&
-    builtUtc.input.task.schedule.runAt === onceRunAt &&
-    builtUtc.input.task.expiresAt === onceExpiresAt;
-  return <Text>{{ok ? 'tz-ok' : `tz-fail:${{hasNy}}:${{summer}}:${{winter?.hour}}:${{gap}}:${{unbundledClock}}:${{foreignDraft.repeatWeekday}}:${{rejectedEdit.errors.timezone}}:${{builtUtc.input?.task.schedule.kind}}:${{builtUtc.input?.task.expiresAt}}`}}</Text>;
+    builtWeeklyUtc.input !== null &&
+    builtWeeklyUtc.input.task.schedule.kind === 'calendar' &&
+    builtWeeklyUtc.input.task.schedule.anchorAt === weeklyAnchor &&
+    builtNy.input !== null &&
+    builtNy.input.task.schedule.kind === 'once' &&
+    builtNy.input.task.schedule.runAt === foldRunAt &&
+    builtNy.input.task.expiresAt === foldExpiresAt;
+  return <Text>{{ok ? 'tz-ok' : `tz-fail:${{hasNy}}:${{summer}}:${{winter?.hour}}:${{gap}}:${{unbundledClock}}:${{foreignDraft.repeatWeekday}}:${{rejectedEdit.errors.timezone}}:${{builtWeeklyUtc.input?.task.schedule.kind}}:${{builtNy.input?.task.schedule.kind}}:${{builtNy.input?.task.expiresAt}}`}}</Text>;
 }});
 "#
         ),

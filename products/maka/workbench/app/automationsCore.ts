@@ -354,6 +354,13 @@ export function wallClockToMs(
  * so `anchorAt <= now` always evaluates the very next matching occurrence
  * while preserving exact weekday, day-of-month clamping, and wall-clock time.
  */
+function canPreserveOriginalInstant(existingTimezone: string, targetTimezone: string): boolean {
+  return (
+    existingTimezone === targetTimezone ||
+    (!isValidTimeZone(existingTimezone) && isValidTimeZone(targetTimezone))
+  );
+}
+
 export function calendarAnchorMs(
   recurrence: Recurrence,
   params: { hour: number; minute: number; weekday: number; dayOfMonth: number },
@@ -364,7 +371,7 @@ export function calendarAnchorMs(
     existing &&
     existing.schedule.kind === 'calendar' &&
     existing.schedule.recurrence === recurrence &&
-    existing.timezone === timeZone
+    canPreserveOriginalInstant(existing.timezone, timeZone)
   ) {
     const prev = msToWallClock(existing.schedule.anchorAt, timeZone);
     if (prev) {
@@ -710,14 +717,21 @@ export function buildDraftSchedule(
 
   switch (draft.triggerKind) {
     case 'once': {
-      // Preserve exact original epoch (seconds, ms, and DST fold) when date/time/timezone are unchanged.
-      if (existing?.schedule.kind === 'once' && timezone === existing.timezone) {
-        const origClock = msToWallClock(existing.schedule.runAt, existing.timezone);
+      // Preserve exact original epoch (seconds, ms, and DST fold) when date/time match
+      // the original instant in this timezone (same timezone or projected from an unsupported timezone).
+      if (
+        existing?.schedule.kind === 'once' &&
+        canPreserveOriginalInstant(existing.timezone, timezone)
+      ) {
+        const origClock = msToWallClock(existing.schedule.runAt, timezone);
         const unchanged =
           (origClock !== null &&
             draft.onceDate.trim() === formatDateValue(origClock) &&
             draft.onceTime.trim() === formatTimeValue(origClock)) ||
-          (origClock === null && !draft.onceDate.trim() && !draft.onceTime.trim());
+          (origClock === null &&
+            timezone === existing.timezone &&
+            !draft.onceDate.trim() &&
+            !draft.onceTime.trim());
         if (unchanged) {
           if (existing.schedule.runAt <= nowMs) {
             errors.onceTime = 'Automation time must be in the future';
@@ -902,13 +916,13 @@ export function validateAndBuildInput(
   const rawExpiresTime = draft.expiresTime.trim() || '23:59';
   const trimmedTz = draft.timezone.trim();
   const origExpires = existing?.task.expiresAt ?? null;
-  if (origExpires != null && existing && trimmedTz === existing.timezone) {
-    const origExpClock = msToWallClock(origExpires, existing.timezone);
+  if (origExpires != null && existing && canPreserveOriginalInstant(existing.timezone, trimmedTz)) {
+    const origExpClock = msToWallClock(origExpires, trimmedTz);
     const unchangedExpiry =
       (origExpClock !== null &&
         rawExpires === formatDateValue(origExpClock) &&
         rawExpiresTime === formatTimeValue(origExpClock)) ||
-      (origExpClock === null && !rawExpires);
+      (origExpClock === null && trimmedTz === existing.timezone && !rawExpires);
     if (unchangedExpiry) {
       if (origExpires <= nowMs) {
         errors.expiresDate = 'Expiry time must be in the future';
