@@ -156,6 +156,8 @@ fn default_true() -> bool {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BuiltinServerBindMode {
+    /// Kept as enum default so legacy persisted configs missing `bindMode` stay loopback-only;
+    /// new installs created via `BuiltinServerConfig::default()` bind `Network` (0.0.0.0).
     #[default]
     LocalOnly,
     Network,
@@ -206,7 +208,7 @@ impl Default for BuiltinServerConfig {
             enabled: false,
             api_port: 3341,
             relay_port: 3340,
-            bind_mode: BuiltinServerBindMode::LocalOnly,
+            bind_mode: BuiltinServerBindMode::Network,
             bind_ip: None,
             advertise_host: None,
             allow_insecure_http: false,

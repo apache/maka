@@ -148,15 +148,10 @@ impl Gateway {
         self.tasks.wait().await;
     }
 
-    fn origin<'a>(&self, headers: &'a HeaderMap) -> ApiResult<Option<&'a HeaderValue>> {
+    fn cors_origin<'a>(&self, headers: &'a HeaderMap) -> Option<&'a HeaderValue> {
         let mut origins = headers.get_all(ORIGIN).iter();
-        match origins.next() {
-            None => Ok(None),
-            Some(value) if origins.next().is_none() && self.origins.contains(value) => {
-                Ok(Some(value))
-            }
-            Some(_) => Err(Error::Forbidden),
-        }
+        let value = origins.next()?;
+        (origins.next().is_none() && self.origins.contains(value)).then_some(value)
     }
 
     fn issue(
@@ -190,19 +185,39 @@ impl Gateway {
         })
     }
 
-    fn consume(&self, query: Option<&str>) -> ApiResult<Ticket> {
-        let ticket = query
+    fn consume_for_handshake(
+        &self,
+        query: Option<&str>,
+    ) -> ApiResult<(Ticket, tokio::sync::OwnedSemaphorePermit)> {
+        let raw = query
             .and_then(|query| query.strip_prefix("ticket="))
             .filter(|ticket| {
                 ticket.len() == 64 && ticket.bytes().all(|byte| byte.is_ascii_hexdigit())
             })
             .ok_or(Error::WebTicket)?;
-        self.tickets
-            .lock()
-            .expect("ticket registry")
-            .remove(&TokenHash::new(ticket))
-            .filter(|ticket| ticket.expires > Instant::now())
-            .ok_or(Error::WebTicket)
+        let hash = TokenHash::new(raw);
+        let now = Instant::now();
+        let mut tickets = self.tickets.lock().expect("ticket registry");
+        let valid = match tickets.get(&hash) {
+            Some(ticket) if ticket.expires > now => true,
+            Some(_) => {
+                tickets.remove(&hash);
+                false
+            }
+            None => false,
+        };
+        if !valid {
+            return Err(Error::WebTicket);
+        }
+        // Leave listener capacity for the Host's stream attach and ordinary API calls, and keep
+        // valid tickets intact if handshake capacity is temporarily saturated.
+        let permit = self
+            .handshakes
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Error::Unavailable("WebSocket handshake capacity reached"))?;
+        let ticket = tickets.remove(&hash).expect("validated WebSocket ticket");
+        Ok((ticket, permit))
     }
 
     fn host(&self, root: &RegisteredRootId) -> Option<HostControl> {
@@ -432,7 +447,7 @@ async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next)
     if !eligible {
         return next.run(request).await;
     }
-    let origin = gateway.origin(request.headers()).ok().flatten().cloned();
+    let origin = gateway.cors_origin(request.headers()).cloned();
     let mut response = if request.method() == Method::OPTIONS && origin.is_some() {
         (
             StatusCode::NO_CONTENT,
@@ -465,7 +480,6 @@ async fn issue(
     TimedJson(request): TimedJson<WebTicketRequest>,
 ) -> ApiResult<impl IntoResponse> {
     let gateway = gateway(&api);
-    gateway.origin(&headers)?;
     let token = TokenHash::new(bearer(&headers)?);
     let root = request.root_id;
     let authorized_root = root.clone();
@@ -485,7 +499,6 @@ async fn issue(
 
 async fn websocket(State(api): State<Api>, mut request: Request) -> ApiResult<Response> {
     let gateway = gateway(&api);
-    gateway.origin(request.headers())?;
     let mut handshake = axum::http::Request::builder()
         .method(request.method())
         .version(request.version());
@@ -495,13 +508,7 @@ async fn websocket(State(api): State<Api>, mut request: Request) -> ApiResult<Re
         .clone_from(request.headers());
     let response = create_response(&handshake.body(()).expect("valid handshake"))
         .map_err(|_| Error::Invalid("invalid WebSocket upgrade"))?;
-    // Leave listener capacity for the Host's stream attach and ordinary API calls.
-    let handshake_permit = gateway
-        .handshakes
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| Error::Unavailable("WebSocket handshake capacity reached"))?;
-    let ticket = gateway.consume(request.uri().query())?;
+    let (ticket, handshake_permit) = gateway.consume_for_handshake(request.uri().query())?;
     let root = ticket.root.clone();
     let (principal, active) = api
         .store
@@ -739,4 +746,188 @@ fn prepare_host_upgrade(headers: &HeaderMap) -> ApiResult<(TokenHash, Response)>
         )
             .into_response(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        TlsTrust,
+        maka_server::{
+            InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig, WebAsset,
+        },
+    };
+    use maka_remote_pairing::DeviceIdentity;
+    use std::num::NonZeroUsize;
+
+    const TEST_WEB_UI: &[WebAsset] = &[WebAsset {
+        path: "index.html",
+        content_type: "text/html; charset=utf-8",
+        bytes: b"<!doctype html><html></html>",
+        immutable: false,
+    }];
+
+    #[test]
+    fn cors_origin_matches_only_single_explicit_allowlist_entry() {
+        let gateway = Gateway::new(
+            vec!["https://console.example.test".into()],
+            WebGatewayLimits::default(),
+            128,
+            CancellationToken::new(),
+        )
+        .unwrap();
+
+        let mut allowed = HeaderMap::new();
+        allowed.insert(
+            ORIGIN,
+            HeaderValue::from_static("https://console.example.test"),
+        );
+        assert_eq!(
+            gateway.cors_origin(&allowed),
+            Some(&HeaderValue::from_static("https://console.example.test"))
+        );
+
+        let mut duplicate = allowed.clone();
+        duplicate.append(
+            ORIGIN,
+            HeaderValue::from_static("https://console.example.test"),
+        );
+        assert_eq!(gateway.cors_origin(&duplicate), None);
+
+        let mut unlisted = HeaderMap::new();
+        unlisted.insert(ORIGIN, HeaderValue::from_static("https://evil.example"));
+        assert_eq!(gateway.cors_origin(&unlisted), None);
+        assert_eq!(gateway.cors_origin(&HeaderMap::new()), None);
+    }
+
+    #[tokio::test]
+    async fn web_gateway_allows_direct_and_proxied_origins_without_cors_reflection() {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, ready) = MakaServer::bind(MakaServerConfig {
+            state_dir: dir.path().to_path_buf(),
+            relay_http: Some(([127, 0, 0, 1], 0).into()),
+            relay_https: None,
+            quic: None,
+            api_http: Some(([127, 0, 0, 1], 0).into()),
+            api_https: None,
+            advertise_host: None,
+            credentials: None,
+            publish_pin: false,
+            relay_auth_token: None,
+            admin_token: Some("a".repeat(64)),
+            notify_webhook: None,
+            limits: Default::default(),
+            web_origins: Vec::new(),
+            web_limits: WebGatewayLimits {
+                handshakes: NonZeroUsize::new(1).unwrap(),
+                ..Default::default()
+            },
+            web_ui: Some(TEST_WEB_UI),
+            allow_insecure_http: false,
+        })
+        .await
+        .unwrap();
+
+        let invite = server
+            .inviter()
+            .create_invite(InviteRequest {
+                role: InviteRole::Host,
+                label: None,
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+            })
+            .await
+            .unwrap();
+        let root_id = "e".repeat(64);
+        let client = MakaServerClient::new(&ready.server_url, TlsTrust::System).unwrap();
+        client
+            .join_host(
+                &invite.token,
+                &DeviceIdentity::generate().unwrap(),
+                root_id.parse().unwrap(),
+                "Host".into(),
+            )
+            .await
+            .unwrap();
+
+        let http = reqwest::Client::new();
+        let admin = "a".repeat(64);
+        let base = ready.server_url.trim_end_matches('/');
+        let ticket_url = format!("{base}/api/v1/web/ticket");
+        let ws_url = format!("{base}/api/v1/web/ws");
+
+        // LAN direct access and TLS-terminating / host-rewriting reverse proxies succeed on
+        // /api/v1/web/ticket with a valid Bearer credential without needing --web-origin.
+        for origin in [
+            "http://192.168.124.8:3341",
+            "https://maka.reverse-proxy.example",
+        ] {
+            let response = http
+                .post(&ticket_url)
+                .header(ORIGIN, origin)
+                .bearer_auth(&admin)
+                .json(&serde_json::json!({ "rootId": root_id }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                response.status(),
+                StatusCode::OK,
+                "origin {origin} should be allowed for Bearer-authenticated ticket issuance"
+            );
+            assert!(
+                response
+                    .headers()
+                    .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                    .is_none(),
+                "unlisted origin {origin} must never receive Access-Control-Allow-Origin"
+            );
+        }
+
+        // Cross-origin preflight from an unlisted origin must not receive CORS permission.
+        let preflight = http
+            .request(Method::OPTIONS, &ticket_url)
+            .header(ORIGIN, "https://evil.example")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+
+        // Unauthenticated cross-origin WebSocket upgrades are rejected before acquiring a
+        // handshake permit, so exhausting the handshake semaphore still yields 401.
+        let held_permit = server
+            .api
+            .web
+            .as_ref()
+            .unwrap()
+            .handshakes
+            .clone()
+            .try_acquire_owned()
+            .unwrap();
+        let ws_unauth = http
+            .get(format!("{ws_url}?ticket={}", "0".repeat(64)))
+            .header(ORIGIN, "https://evil.example")
+            .header(CONNECTION, "Upgrade")
+            .header(UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ws_unauth.status(), StatusCode::UNAUTHORIZED);
+        drop(held_permit);
+
+        server.shutdown().await.unwrap();
+    }
 }
