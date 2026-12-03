@@ -38,6 +38,7 @@ import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/gener
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import type { ConnectionEditor, ModelSettingsOwner } from './settings';
 import { ConnectionLogin } from './ConnectionLogin';
+import { baseUrlPlaceholder } from './connectionEndpoint';
 import { ExternalAgentSection } from './ExternalAgentSettings';
 import { InlineCallout } from './Feedback';
 import { useHost } from './host';
@@ -83,13 +84,6 @@ const modelViewportHeight = () =>
 
 const blocked = (o: ModelSettingsOwner) =>
   o.busy() || o.loading() || !!o.openingProvider() || !o.pendingKnown() || o.pending().length > 0;
-
-const baseUrlPlaceholder = (provider: ConnectionEditor['provider']) => {
-  const defaults = provider.descriptor.configurationDefaults as Record<string, unknown> | null;
-  return typeof defaults?.baseUrl === 'string' && defaults.baseUrl.trim()
-    ? defaults.baseUrl
-    : 'https://…';
-};
 
 const submitConnection = (owner: ModelSettingsOwner) => () => {
   const form = owner.editor();
@@ -425,7 +419,7 @@ function ConnectionStandardForm(props: {
               label={tr('Base URL')}
               value={form().baseUrl}
               autoFocus={props.autoFocus() && !keyed()}
-              placeholder={baseUrlPlaceholder(form().provider)}
+              placeholder={baseUrlPlaceholder(form().provider.descriptor)}
               change={(text) => owner.edit('baseUrl', text)}
               onSubmit={submit}
               disabled={disabled()}
@@ -769,7 +763,7 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
           <SettingsInput
             label={tr('Base URL')}
             value={form().baseUrl}
-            placeholder={baseUrlPlaceholder(form().provider)}
+            placeholder={baseUrlPlaceholder(form().provider.descriptor)}
             change={(text) => owner.edit('baseUrl', text)}
             onSubmit={submit}
             disabled={disabled()}
