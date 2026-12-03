@@ -23,7 +23,7 @@ import { initializeAppearance } from '../workbench/app/appearance';
 import { PANEL_INSET } from '../workbench/app/chrome';
 import { initializeComposerToolbar } from '../workbench/app/composerToolbar';
 import { Icon } from '../workbench/app/Icon';
-import { tr } from '../workbench/app/locale';
+import { currentLocale, resolveUiLocale, tr } from '../workbench/app/locale';
 import { installWorkbenchLocaleCatalog } from '../workbench/app/localeCatalog';
 import { createPlugins } from '../workbench/app/plugins/registry';
 import { PluginInstances, renderContribution } from '../workbench/app/plugins/RuntimeView';
@@ -171,6 +171,7 @@ export default function App() {
   void (async () => {
     const origin = await getServerOrigin();
     await webHostRuntime.initialize(origin);
+    currentLocale.set(resolveUiLocale(webHostRuntime.locale()));
     const hash = await getBrowserHash();
     await consumeHash(hash);
     if (alive) ready.set(true);

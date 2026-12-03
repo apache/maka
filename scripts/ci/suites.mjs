@@ -152,7 +152,8 @@ export const suites = {
           'maka-skills-native',
         ],
       },
-      { inputs: uiProductInputs, packages: productConsumers },
+      { inputs: uiProductInputs, packages: [...productConsumers, 'maka-server-web'] },
+      { inputs: ['products/maka/web-nsh'], packages: ['maka-server-web', 'maka-cli'] },
       {
         inputs: [
           'packages/plugin-sdk',
@@ -223,6 +224,7 @@ export const suites = {
       'products/maka/ios-shell/locales',
       'products/maka/terminal-shell/tests/real_host',
       'products/maka/web',
+      'products/maka/web-nsh',
       'skills/maka-plugin-authoring/assets',
     ],
   },
