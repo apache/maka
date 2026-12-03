@@ -631,6 +631,62 @@ export function createEditorDraft(
   };
 }
 
+export function applyDraftTimeZoneChange(
+  draft: EditorDraft,
+  timezone: string,
+  existing: AgentScheduledDetail | null,
+  mode: 'create' | 'edit' | 'duplicate',
+  nowMs: number,
+): EditorDraft {
+  const prevUnsupported = !isValidTimeZone(draft.timezone);
+  const nextSupported = isValidTimeZone(timezone);
+  if (!prevUnsupported || !nextSupported) {
+    return { ...draft, timezone };
+  }
+
+  const next: EditorDraft = { ...draft, timezone };
+  const task = existing?.task ?? null;
+  const schedule = task?.schedule ?? null;
+
+  if (schedule?.kind === 'once') {
+    const effectiveAt =
+      mode === 'duplicate' && schedule.runAt <= nowMs ? nowMs + 3_600_000 : schedule.runAt;
+    const clock = msToWallClock(effectiveAt, timezone);
+    if (clock) {
+      if (!next.onceDate.trim()) next.onceDate = formatDateValue(clock);
+      if (!next.onceTime.trim()) next.onceTime = formatTimeValue(clock);
+    }
+  } else if (schedule?.kind === 'calendar') {
+    const clock = msToWallClock(schedule.anchorAt, timezone);
+    if (clock) {
+      if (!next.repeatTime.trim()) next.repeatTime = formatTimeValue(clock);
+      if (next.repeatWeekday === 0) next.repeatWeekday = clock.weekday;
+      if (next.repeatDayOfMonth === 0) next.repeatDayOfMonth = clock.day;
+    }
+  }
+
+  if (
+    task?.expiresAt != null &&
+    (mode === 'edit' || task.expiresAt > nowMs) &&
+    !next.expiresDate.trim()
+  ) {
+    const expClock = msToWallClock(task.expiresAt, timezone);
+    if (expClock) {
+      next.expiresDate = formatDateValue(expClock);
+      next.expiresTime = formatTimeValue(expClock);
+    }
+  }
+
+  const fallback =
+    msToWallClock(nowMs + 3_600_000, timezone) ?? msToWallClock(nowMs + 3_600_000, 'UTC')!;
+  if (!next.onceDate.trim()) next.onceDate = formatDateValue(fallback);
+  if (!next.onceTime.trim()) next.onceTime = formatTimeValue(fallback);
+  if (!next.repeatTime.trim()) next.repeatTime = '09:00';
+  if (next.repeatWeekday === 0) next.repeatWeekday = fallback.weekday;
+  if (next.repeatDayOfMonth === 0) next.repeatDayOfMonth = fallback.day;
+  return next;
+}
+
 export function isDraftDirty(current: EditorDraft, initial: EditorDraft): boolean {
   return (Object.keys(initial) as (keyof EditorDraft)[]).some(
     (key) => current[key] !== initial[key],

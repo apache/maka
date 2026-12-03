@@ -197,7 +197,7 @@ fn workbench_nsh_json_bundles_working_iana_timezones_for_native_nsh() {
         format!(
             r#"
 import {{ mount, Text }} from 'nsh';
-import {{ createEditorDraft, msToWallClock, supportedTimeZones, validateAndBuildInput, wallClockToMs }} from '{core_path}';
+import {{ applyDraftTimeZoneChange, createEditorDraft, msToWallClock, supportedTimeZones, validateAndBuildInput, wallClockToMs }} from '{core_path}';
 
 mount(() => {{
   const zones = supportedTimeZones();
@@ -205,8 +205,10 @@ mount(() => {{
   const summer = wallClockToMs({{ year: 2026, month: 7, day: 15, hour: 9, minute: 30 }}, 'America/New_York');
   const winter = msToWallClock(Date.UTC(2027, 0, 15, 14, 30), 'America/New_York');
   const gap = wallClockToMs({{ year: 2027, month: 3, day: 28, hour: 2, minute: 30 }}, 'Europe/Berlin');
-  // Unbundled valid zone (Pacific/Honolulu) must not fabricate a UTC clock or silently drop weekday edits.
-  const honoluluClock = msToWallClock(Date.UTC(2026, 6, 15, 12, 0), 'Pacific/Honolulu');
+  // Choose a valid IANA zone that is neither bundled in app/nsh.json nor the host OS timezone.
+  const hostTz = new Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const unbundledZone = hostTz === 'Pacific/Honolulu' ? 'Pacific/Kiritimati' : 'Pacific/Honolulu';
+  const unbundledClock = msToWallClock(Date.UTC(2026, 6, 15, 12, 0), unbundledZone);
   const now = Date.UTC(2026, 11, 3, 4, 0, 0);
   const session = {{
     id: 's-1',
@@ -220,13 +222,13 @@ mount(() => {{
   }} as any;
   const foreignDetail = {{
     revision: 1,
-    timezone: 'Pacific/Honolulu',
+    timezone: unbundledZone,
     misfire: 'skip',
     approved: true,
     pendingFire: null,
     task: {{
       id: 't-hi',
-      title: 'Honolulu weekly',
+      title: 'Foreign weekly',
       intent: {{ kind: 'text', body: 'Check' }},
       schedule: {{ kind: 'calendar', recurrence: 'weekly', anchorAt: Date.UTC(2024, 0, 3, 19, 0) }},
       effect: {{ kind: 'session', delivery: 'steering', target: {{ sessionId: 's-1', workspace: session.workspace, permissions: session.permissions, boundaryRevision: 1, binding: session.binding }}, model: {{ connectionId: 'main', modelId: 'gpt-5' }}, thinkingLevel: null }},
@@ -241,17 +243,30 @@ mount(() => {{
   }} as any;
   const foreignDraft = createEditorDraft(foreignDetail, 's-1', 'UTC', now, 'edit');
   const rejectedEdit = validateAndBuildInput({{ ...foreignDraft, repeatWeekday: 7 }}, session, foreignDetail, now);
+  const onceRunAt = Date.UTC(2031, 0, 7, 19, 0, 0);
+  const onceExpiresAt = Date.UTC(2031, 1, 1, 0, 0, 0);
+  const foreignOnce = {{
+    ...foreignDetail,
+    task: {{ ...foreignDetail.task, id: 't-once-hi', schedule: {{ kind: 'once', runAt: onceRunAt }}, expiresAt: onceExpiresAt }},
+  }} as any;
+  const foreignOnceDraft = createEditorDraft(foreignOnce, 's-1', 'UTC', now, 'edit');
+  const switchedToUtc = applyDraftTimeZoneChange(foreignOnceDraft, 'UTC', foreignOnce, 'edit', now);
+  const builtUtc = validateAndBuildInput(switchedToUtc, session, foreignOnce, now);
   const ok =
     hasNy &&
     summer === Date.UTC(2026, 6, 15, 13, 30) &&
     winter?.hour === 9 &&
     winter?.minute === 30 &&
     gap === null &&
-    honoluluClock === null &&
+    unbundledClock === null &&
     foreignDraft.repeatWeekday === 0 &&
     rejectedEdit.input === null &&
-    rejectedEdit.errors.timezone === 'Enter a valid time zone';
-  return <Text>{{ok ? 'tz-ok' : `tz-fail:${{hasNy}}:${{summer}}:${{winter?.hour}}:${{gap}}:${{honoluluClock}}:${{foreignDraft.repeatWeekday}}:${{rejectedEdit.errors.timezone}}`}}</Text>;
+    rejectedEdit.errors.timezone === 'Enter a valid time zone' &&
+    builtUtc.input !== null &&
+    builtUtc.input.task.schedule.kind === 'once' &&
+    builtUtc.input.task.schedule.runAt === onceRunAt &&
+    builtUtc.input.task.expiresAt === onceExpiresAt;
+  return <Text>{{ok ? 'tz-ok' : `tz-fail:${{hasNy}}:${{summer}}:${{winter?.hour}}:${{gap}}:${{unbundledClock}}:${{foreignDraft.repeatWeekday}}:${{rejectedEdit.errors.timezone}}:${{builtUtc.input?.task.schedule.kind}}:${{builtUtc.input?.task.expiresAt}}`}}</Text>;
 }});
 "#
         ),
@@ -405,23 +420,42 @@ mount(() => {{
 
   const sessionFilter = signal<string | null>('session-a');
   const clearCalls = signal(0);
-  const staleCursorCalls = signal(0);
-  let staleCursorCount = 0;
+  const sessionStartCalls = signal(0);
+  const page3StaleCalls = signal(0);
+  const leaveResult = signal('none');
+  let sessionStartCount = 0;
+  let page3StaleCount = 0;
+  let leaveGuard: ((after: () => void, onCancel?: () => void) => boolean) | null = null;
   let globalWaiter: ((v: any) => void) | null = null;
   let scopedWaiter: ((v: any) => void) | null = null;
+  let failRev1Page3 = true;
   let failRev2Page2 = true;
+
+  const sessionB = {{
+    ...sessionA,
+    id: 'session-b',
+    title: 'Session Beta',
+  }};
 
   const host = {{
     query: async (_service: string, method: string, input: any) => {{
       await Promise.resolve();
       if (method === 'observe') return {{ session: sessionA }};
       if (method === 'list') {{
-        if (input.position?.kind === 'after') {{
-          staleCursorCount += 1;
-          staleCursorCalls.set(staleCursorCount);
+        if (input.position?.kind === 'start') {{
+          sessionStartCount += 1;
+          sessionStartCalls.set(sessionStartCount);
+          return {{ sessions: [sessionA], after: 'c-page-2', revision: 'r1' }};
+        }}
+        if (input.position?.kind === 'after' && input.position.cursor === 'c-page-2') {{
+          // Page 2 succeeds; page 3 always hits agent_catalog_changed to test 3+-page restart budget.
+          return {{ sessions: [sessionB], after: 'c-page-3', revision: 'r1' }};
+        }}
+        if (input.position?.kind === 'after' && input.position.cursor === 'c-page-3') {{
+          page3StaleCount += 1;
+          page3StaleCalls.set(page3StaleCount);
           throw new Error('agent_catalog_changed');
         }}
-        return {{ sessions: [sessionA], after: 'stale-cursor-1', revision: 'r1' }};
       }}
       if (method === 'schedules') {{
         if (input.kind === 'get') {{
@@ -439,8 +473,21 @@ mount(() => {{
             kind: 'page',
             revision: input.expectedRevision,
             tasks: [makeSummary('t-p2', 'Page Two Task', 'active')],
+            nextCursor: input.expectedRevision === 1 ? 'c2' : null,
+            counts: {{ active: input.expectedRevision === 1 ? 3 : 2, paused: 0, finished: 2, clearableFinished: 2, total: input.expectedRevision === 1 ? 5 : 4 }},
+          }};
+        }}
+        if (input.kind === 'list' && input.cursor === 'c2') {{
+          if (input.expectedRevision === 1 && failRev1Page3) {{
+            failRev1Page3 = false;
+            throw new Error('transient page 3 failure');
+          }}
+          return {{
+            kind: 'page',
+            revision: input.expectedRevision,
+            tasks: [makeSummary('t-p3', 'Page Three Task', 'active')],
             nextCursor: null,
-            counts: {{ active: 2, paused: 0, finished: 2, clearableFinished: 2, total: 4 }},
+            counts: {{ active: 3, paused: 0, finished: 2, clearableFinished: 2, total: 5 }},
           }};
         }}
       }}
@@ -527,8 +574,27 @@ mount(() => {{
           >
             <Text>Push rev2</Text>
           </Button>
+          <Button
+            accessibilityLabel="Leave via pane"
+            onPress={{() => {{
+              if (!leaveGuard) {{
+                leaveResult.set('true');
+                return;
+              }}
+              void new Promise<boolean>((resolve) => {{
+                leaveGuard!(
+                  () => resolve(true),
+                  () => resolve(false),
+                );
+              }}).then((ok) => leaveResult.set(String(ok)));
+            }}}}
+          >
+            <Text>Leave via pane</Text>
+          </Button>
           <Text>{{`clear-calls:${{clearCalls()}}`}}</Text>
-          <Text>{{`stale-cursor-calls:${{staleCursorCalls()}}`}}</Text>
+          <Text>{{`session-start-calls:${{sessionStartCalls()}}`}}</Text>
+          <Text>{{`page3-stale-calls:${{page3StaleCalls()}}`}}</Text>
+          <Text>{{`leave-result:${{leaveResult()}}`}}</Text>
         </View>
         <Automations
           selected={{() => sessionA.id}}
@@ -543,6 +609,7 @@ mount(() => {{
           }})}}
           commands={{() => {{}}}}
           openConversation={{() => {{}}}}
+          registerLeaveGuard={{(guard) => {{ leaveGuard = guard; }}}}
         />
       </View>
     </HostProvider>
@@ -555,33 +622,43 @@ mount(() => {{
 
     let mut app = start_entry(&entry, 1100.0, 760.0);
 
-    // 1. Page 2 loads cleanly; select Page Two Task and verify its detail renders.
+    // 1. Initial 3-page load where page 2 succeeds and page 3 fails transiently MUST still show Page Two Task + Retry.
     app.wait_for("text:Page Two Task").unwrap();
+    app.wait_for("role:button[Retry]").unwrap();
+    app.press("role:button[Retry]").unwrap();
+    app.wait_for("text:Page Three Task").unwrap();
     app.press("role:button[Page Two Task]").unwrap();
     app.wait_for("text:Page 2 detail body").unwrap();
 
-    // 2. Minor #7b: push rev 2 whose page 2 fails transiently; Page Two Task detail MUST stay mounted + Retry appears.
+    // 2. Minor #7b: once a complete snapshot exists, rev 2 failing on page 2 MUST keep Page Two Task detail mounted + Retry.
     app.press("role:button[Push rev2]").unwrap();
     app.wait_for("role:button[Retry]").unwrap();
     app.wait_for("text:Page 2 detail body").unwrap();
     app.press("role:button[Retry]").unwrap();
     app.wait_for("text:Page 2 detail body").unwrap();
 
-    // 3. Major #6: open editor, open Conversation picker, search -> stale cursor rejected with agent_catalog_changed
-    //    must invalidate & stop auto-looping (at most 2 attempts: initial stale + 1 restart, never an infinite loop) and show Retry.
+    // 3. Major #6 (3+-page stale cursor): page 1 & page 2 succeed, page 3 always returns agent_catalog_changed.
+    //    Restart budget must NOT reset on intermediate page 2: at most 2 page-3 attempts / 2 start loads, then stop & show Retry.
     app.press("role:button[New automation]").unwrap();
     app.wait_for("role:button[Conversation]").unwrap();
     app.press("role:button[Conversation]").unwrap();
     app.wait_for("role:button[Session Alpha]").unwrap();
     app.type_text("label:Search conversations…", "zzz").unwrap();
     app.wait_for("role:button[Retry]").unwrap();
-    assert!(
-        app.screen().matches("text:stale-cursor-calls:2").unwrap()
-            || app.screen().matches("text:stale-cursor-calls:1").unwrap(),
-        "stale cursor must stop auto-looping after single restart"
-    );
-    // Close picker and editor cleanly.
-    app.press("role:button[Cancel]").unwrap();
+    app.wait_for("text:page3-stale-calls:2").unwrap();
+    app.wait_for("text:session-start-calls:2").unwrap();
+    // Dismiss picker, dirty the title, and test async pane leave() Keep/Discard (Major #5).
+    app.press("role:button[Conversation]").unwrap();
+    app.type_text("label:Name", "Dirty room leave").unwrap();
+    app.press("role:button[Leave via pane]").unwrap();
+    app.wait_for("text:Discard unsaved changes?").unwrap();
+    app.press("role:button[Keep editing]").unwrap();
+    app.wait_for("text:leave-result:false").unwrap();
+    app.wait_for("label:Name").unwrap();
+    app.press("role:button[Leave via pane]").unwrap();
+    app.wait_for("text:Discard unsaved changes?").unwrap();
+    app.press("role:button[Discard changes]").unwrap();
+    app.wait_for("text:leave-result:true").unwrap();
     app.wait_for("role:tab[Finished]").unwrap();
 
     // 4. Blocker #7: open scoped Clear finished confirmation in Session Alpha, then clear filter (global page delayed).

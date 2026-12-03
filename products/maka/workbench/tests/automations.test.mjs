@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import test from 'node:test';
 import {
+  applyDraftTimeZoneChange,
   BUNDLED_TIME_ZONES,
   calendarAnchorMs,
   countAutomations,
@@ -398,4 +399,101 @@ test('foreign unsupported timezone calendar edit preserves anchor on title-only 
   const rejected = validateAndBuildInput(changedDay, modelSession, weeklyDetail, now);
   assert.equal(rejected.input, null);
   assert.equal(rejected.errors.timezone, 'Enter a valid time zone');
+});
+
+test('switching from unsupported timezone to supported timezone projects existing runAt, anchorAt, and expiresAt', () => {
+  const now = Date.UTC(2026, 11, 3, 4, 0, 0);
+  const runAt = Date.UTC(2031, 0, 7, 19, 0, 0);
+  const expiresAt = Date.UTC(2031, 1, 1, 0, 0, 0);
+  const baseEffect = {
+    kind: 'session',
+    delivery: 'steering',
+    target: {
+      sessionId: 's-1',
+      workspace: modelSession.workspace,
+      permissions: modelSession.permissions,
+      boundaryRevision: 2,
+      binding: {},
+    },
+    model: { connectionId: 'main', modelId: 'gpt-5' },
+    thinkingLevel: null,
+  };
+  const onceDetail = {
+    revision: 3,
+    timezone: 'Foreign/Unsupported',
+    misfire: 'skip',
+    approved: true,
+    task: {
+      id: 't-once-foreign',
+      title: 'Once foreign',
+      intent: { kind: 'text', body: 'Deploy release' },
+      schedule: { kind: 'once', runAt },
+      effect: baseEffect,
+      status: 'active',
+      expiresAt,
+      fireCount: 0,
+      createdBy: { kind: 'user' },
+      createdAt: now,
+      updatedAt: now,
+      runs: [],
+    },
+  };
+
+  const onceDraft = createEditorDraft(onceDetail, 's-1', 'UTC', now, 'edit');
+  assert.equal(onceDraft.onceDate, '');
+  assert.equal(onceDraft.expiresDate, '');
+
+  const toUtc = applyDraftTimeZoneChange(onceDraft, 'UTC', onceDetail, 'edit', now);
+  assert.equal(toUtc.onceDate, '2031-01-07');
+  assert.equal(toUtc.onceTime, '19:00');
+  assert.equal(toUtc.expiresDate, '2031-02-01');
+  assert.equal(toUtc.expiresTime, '00:00');
+  const builtUtc = validateAndBuildInput(toUtc, modelSession, onceDetail, now);
+  assert.ok(builtUtc.input !== null, JSON.stringify(builtUtc.errors));
+  assert.equal(builtUtc.input.task.schedule.kind, 'once');
+  assert.equal(builtUtc.input.task.schedule.runAt, runAt);
+  assert.equal(builtUtc.input.task.expiresAt, expiresAt);
+
+  const toNy = applyDraftTimeZoneChange(onceDraft, 'America/New_York', onceDetail, 'edit', now);
+  assert.equal(toNy.onceDate, '2031-01-07');
+  assert.equal(toNy.onceTime, '14:00');
+  assert.equal(toNy.expiresDate, '2031-01-31');
+  assert.equal(toNy.expiresTime, '19:00');
+  const builtNy = validateAndBuildInput(toNy, modelSession, onceDetail, now);
+  assert.ok(builtNy.input !== null, JSON.stringify(builtNy.errors));
+  assert.equal(builtNy.input.task.schedule.runAt, runAt);
+  assert.equal(builtNy.input.task.expiresAt, expiresAt);
+
+  // Weekly calendar and interval tasks with expiresAt also project accurately.
+  const weeklyDetail = {
+    ...onceDetail,
+    task: {
+      ...onceDetail.task,
+      id: 't-weekly-foreign',
+      schedule: { kind: 'calendar', recurrence: 'weekly', anchorAt: runAt },
+    },
+  };
+  const weeklyDraft = createEditorDraft(weeklyDetail, 's-1', 'UTC', now, 'edit');
+  const weeklyUtc = applyDraftTimeZoneChange(weeklyDraft, 'UTC', weeklyDetail, 'edit', now);
+  assert.equal(weeklyUtc.repeatWeekday, 2); // 2031-01-07 is Tuesday
+  assert.equal(weeklyUtc.repeatTime, '19:00');
+  assert.equal(weeklyUtc.expiresDate, '2031-02-01');
+  assert.equal(weeklyUtc.expiresTime, '00:00');
+  const builtWeekly = validateAndBuildInput(weeklyUtc, modelSession, weeklyDetail, now);
+  assert.ok(builtWeekly.input !== null, JSON.stringify(builtWeekly.errors));
+  assert.equal(builtWeekly.input.task.expiresAt, expiresAt);
+
+  const intervalDetail = {
+    ...onceDetail,
+    task: {
+      ...onceDetail.task,
+      id: 't-interval-foreign',
+      schedule: { kind: 'interval', everySeconds: 900, startAt: now },
+    },
+  };
+  const intervalDraft = createEditorDraft(intervalDetail, 's-1', 'UTC', now, 'edit');
+  const intervalUtc = applyDraftTimeZoneChange(intervalDraft, 'UTC', intervalDetail, 'edit', now);
+  const builtInterval = validateAndBuildInput(intervalUtc, modelSession, intervalDetail, now);
+  assert.ok(builtInterval.input !== null, JSON.stringify(builtInterval.errors));
+  assert.equal(builtInterval.input.task.expiresAt, expiresAt);
 });

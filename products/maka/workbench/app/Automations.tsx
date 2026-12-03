@@ -53,6 +53,7 @@ import type {
 
 type AgentScheduleScriptTestResult = ServiceMethods['agent']['testScheduleScript']['output'];
 import {
+  applyDraftTimeZoneChange,
   buildDraftSchedule,
   countAutomations,
   createEditorDraft,
@@ -122,7 +123,7 @@ export type AutomationsProps = {
   browserHeader(): BrowserHeader;
   commands(): void;
   openConversation(id: string): void;
-  registerLeaveGuard?(guard: ((after: () => void) => boolean) | null): void;
+  registerLeaveGuard?(guard: ((after: () => void, onCancel?: () => void) => boolean) | null): void;
 };
 
 type ScriptTestState =
@@ -1206,23 +1207,15 @@ function AutomationEditor(props: {
   const tzUnsupported = () => !isValidTimeZone(draft().timezone);
   const localTimeReadOnly = () => props.pending() || tzUnsupported();
   const handleTimeZoneChange = (timezone: string) => {
-    const prevUnsupported = !isValidTimeZone(draft().timezone);
-    const nextSupported = isValidTimeZone(timezone);
-    if (prevUnsupported && nextSupported) {
-      const clock =
-        msToWallClock(Date.now() + 3_600_000, timezone) ??
-        msToWallClock(Date.now() + 3_600_000, 'UTC')!;
-      patch({
+    props.onDraftChange(
+      applyDraftTimeZoneChange(
+        draft(),
         timezone,
-        ...(!draft().onceDate.trim() ? { onceDate: formatDateValue(clock) } : {}),
-        ...(!draft().onceTime.trim() ? { onceTime: formatTimeValue(clock) } : {}),
-        ...(!draft().repeatTime.trim() ? { repeatTime: '09:00' } : {}),
-        ...(draft().repeatWeekday === 0 ? { repeatWeekday: clock.weekday } : {}),
-        ...(draft().repeatDayOfMonth === 0 ? { repeatDayOfMonth: clock.day } : {}),
-      });
-      return;
-    }
-    patch({ timezone });
+        props.session.detail,
+        props.session.mode,
+        Date.now(),
+      ),
+    );
   };
 
   return (
@@ -2639,7 +2632,7 @@ export function Automations(props: AutomationsProps) {
   const loadingDetail = signal(false);
   const editor = signal<EditorSession | null>(null);
   const editorDraft = signal<EditorDraft | null>(null);
-  const pendingDiscard = signal<{ run: () => void } | null>(null);
+  const pendingDiscard = signal<{ run: () => void; cancel?: () => void } | null>(null);
   // Bind confirmation to the exact sessionFilter scope that displayed the prompt.
   const confirmClearFinished = signal<{ sessionId: string | null } | null>(null);
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
@@ -2660,7 +2653,7 @@ export function Automations(props: AutomationsProps) {
   let sessionsCatalogLoaded = false;
   let staleSessionRetried = false;
   let listLoadGen = 0;
-  let hasCommittedList = false;
+  let hasCompleteSnapshot = false;
   let pendingContinuation: {
     rows: AgentScheduledSummary[];
     cursor: string;
@@ -2676,6 +2669,11 @@ export function Automations(props: AutomationsProps) {
 
   cleanup(() => {
     alive = false;
+    const pendingPrompt = pendingDiscard();
+    if (pendingPrompt) {
+      pendingDiscard.set(null);
+      pendingPrompt.cancel?.();
+    }
     props.registerLeaveGuard?.(null);
   });
 
@@ -2712,7 +2710,7 @@ export function Automations(props: AutomationsProps) {
       if (!alive || gen !== listLoadGen) return;
       pendingContinuation = null;
       tasks.set([...merged.values()]);
-      hasCommittedList = true;
+      hasCompleteSnapshot = true;
       listIncomplete.set(false);
       listSyncing.set(false);
       listLoadMoreError.set('');
@@ -2721,11 +2719,10 @@ export function Automations(props: AutomationsProps) {
       pendingContinuation = cursor
         ? { rows: [...merged.values()], cursor, revision: expected, sessionId: sid }
         : null;
-      // If we already have a previously complete list, keep it intact so a selected page-2 detail
-      // stays mounted until Retry or the next revision succeeds.
-      if (!hasCommittedList) {
+      // Keep an earlier complete snapshot intact on refresh errors so a selected page-2 detail
+      // stays mounted, but on initial load keep showing every page fetched so far.
+      if (!hasCompleteSnapshot) {
         tasks.set([...merged.values()]);
-        hasCommittedList = true;
       }
       listSyncing.set(false);
       listIncomplete.set(true);
@@ -2753,7 +2750,7 @@ export function Automations(props: AutomationsProps) {
     let activeSub = true;
     let subscription: { close(): Promise<void> } | null = null;
     const subGen = ++listLoadGen;
-    hasCommittedList = false;
+    hasCompleteSnapshot = false;
     pendingContinuation = null;
     confirmClearFinished.set(null);
     tasks.set([]);
@@ -2790,15 +2787,14 @@ export function Automations(props: AutomationsProps) {
           loading.set(false);
           listError.set('');
           if (page.nextCursor) {
-            if (!hasCommittedList) {
+            if (!hasCompleteSnapshot) {
               tasks.set(page.tasks);
-              hasCommittedList = true;
             }
             void fetchRemainingPages(page.tasks, page.nextCursor, page.revision, sid, gen);
           } else {
             pendingContinuation = null;
             tasks.set(page.tasks);
-            hasCommittedList = true;
+            hasCompleteSnapshot = true;
             listSyncing.set(false);
             listIncomplete.set(false);
             listLoadMoreError.set('');
@@ -2832,9 +2828,10 @@ export function Automations(props: AutomationsProps) {
       });
       if (!alive) return;
       if (after === null) sessionsCatalogLoaded = true;
-      // Only clear the stale-cursor retry guard once a continuation page succeeds
-      // or the full catalog finishes; resetting on page 1 lets a restart loop forever.
-      if (after !== null || !result.after) staleSessionRetried = false;
+      // Only reset the auto-restart budget once the entire pagination chain finishes
+      // (or the user explicitly retries); resetting on intermediate pages lets a 3+-page
+      // search loop forever when a later page keeps returning agent_catalog_changed.
+      if (!result.after) staleSessionRetried = false;
       sessionAutoLoadPaused.set(false);
       sessions.set([
         ...new Map([...sessions(), ...result.sessions].map((row) => [row.id, row])).values(),
@@ -2985,10 +2982,15 @@ export function Automations(props: AutomationsProps) {
     })();
   });
 
-  const guardDirty = (action: () => void): boolean => {
+  const guardDirty = (action: () => void, onCancel?: () => void): boolean => {
     const current = editor();
     const draft = editorDraft();
     if (current && draft && isDraftDirty(draft, current.initial)) {
+      const previous = pendingDiscard();
+      if (previous) {
+        pendingDiscard.set(null);
+        previous.cancel?.();
+      }
       pendingDiscard.set({
         run: () => {
           pendingDiscard.set(null);
@@ -2999,6 +3001,7 @@ export function Automations(props: AutomationsProps) {
           invalidateScriptTest();
           action();
         },
+        cancel: onCancel,
       });
       return false;
     }
@@ -3714,7 +3717,11 @@ export function Automations(props: AutomationsProps) {
           <SettingsDiscard
             name={editorDraft()?.title.trim() || undefined}
             onDiscard={() => proceed().run()}
-            onKeep={() => pendingDiscard.set(null)}
+            onKeep={() => {
+              const current = pendingDiscard();
+              pendingDiscard.set(null);
+              current?.cancel?.();
+            }}
           />
         )}
       </If>

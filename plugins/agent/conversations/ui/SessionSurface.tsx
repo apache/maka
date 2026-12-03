@@ -1015,7 +1015,7 @@ export function createConversationUi(
   };
   const automationsView = signal<{ sessionId: string | null } | null>(null);
   const automationsOpen = () => !side && automationsView() !== null;
-  let automationsLeaveGuard: ((after: () => void) => boolean) | null = null;
+  let automationsLeaveGuard: ((after: () => void, onCancel?: () => void) => boolean) | null = null;
   const closeAutomations = () => {
     if (automationsView() !== null) automationsView.set(null);
   };
@@ -1025,6 +1025,15 @@ export function createConversationUi(
     }
     after();
     return true;
+  };
+  const confirmAutomationsLeave = (): Promise<boolean> => {
+    if (!automationsOpen() || !automationsLeaveGuard) return Promise.resolve(true);
+    return new Promise<boolean>((resolve) => {
+      automationsLeaveGuard!(
+        () => resolve(true),
+        () => resolve(false),
+      );
+    });
   };
   const create = async (
     workspace: BrowserWorkspace,
@@ -2983,14 +2992,20 @@ export function createConversationUi(
       const origin = selected();
       const originalOverlay = overlay();
       const visible = shell()?.visible();
+      let shouldCloseAutomations = false;
+      if (automationsOpen() && automationsLeaveGuard) {
+        if (!(await confirmAutomationsLeave())) return false;
+        shouldCloseAutomations = true;
+      }
       if (owner && !(await owner.flushDraft())) return false;
-      return (
+      const ok =
         alive &&
         handle() === owner &&
         selected() === origin &&
         overlay() === originalOverlay &&
-        shell()?.visible() === visible
-      );
+        shell()?.visible() === visible;
+      if (ok && shouldCloseAutomations) closeAutomations();
+      return ok;
     },
   };
   const computerSource = computed<ComputerFrameSource | null>(() => {
