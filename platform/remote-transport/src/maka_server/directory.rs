@@ -407,6 +407,7 @@ pub(super) fn join_host(
     member: TokenHash,
     relays: &[RelayEndpoint],
     now: u64,
+    allow_rejoin_revoked: bool,
 ) -> DbResult<()> {
     let root = request.root_id.as_str();
     let peer = request.peer_id.as_str();
@@ -428,10 +429,10 @@ pub(super) fn join_host(
         if registered_root != root || registered_peer != peer {
             return Err(Error::Conflict("Host identity is already registered"));
         }
-        if revoked {
+        if revoked && !allow_rejoin_revoked {
             return Err(Error::Forbidden);
         }
-        if bool::from(token.ct_eq(member.bytes())) {
+        if !revoked && bool::from(token.ct_eq(member.bytes())) {
             return Ok(());
         }
     }
@@ -451,7 +452,8 @@ pub(super) fn join_host(
          VALUES (?1, ?2, ?3, ?4, ?5, '[]', ?6, ?7)
          ON CONFLICT (root_id) DO UPDATE SET token_hash = excluded.token_hash,
          display_name = excluded.display_name, relay_urls_json = excluded.relay_urls_json,
-         capabilities_json = '[]', last_heartbeat_at_ms = NULL, revision = excluded.revision",
+         capabilities_json = '[]', last_heartbeat_at_ms = NULL, revoked_at_ms = NULL,
+         revision = excluded.revision",
         params![root, peer, member.bytes(), request.display_name, serde_json::to_string(relays)?, now, revision],
     )?;
     Ok(())

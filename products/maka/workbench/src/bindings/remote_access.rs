@@ -21,7 +21,7 @@ use super::{ApplicationClient, ApplicationHost, execute};
 use maka_host_runtime::application::host::{
     PeerPairingOptions, default_host_name,
     protocol::{Request, Response},
-    remote_access::RemoteAccessUpdate,
+    remote_access::{BuiltinServerConfig, RemoteAccessUpdate},
 };
 use nsh_core::{JsonValue, prelude::Instance};
 use serde_json::{json, to_value};
@@ -32,6 +32,17 @@ pub(super) enum Action {
     List,
     Revoke(String),
     Update(RemoteAccessUpdate),
+    BuiltinServerStatus,
+    UpdateBuiltinServer(BuiltinServerConfig),
+}
+
+pub(super) async fn update_builtin_server(
+    this: Instance<ApplicationHost>,
+    config: JsonValue,
+) -> Result<JsonValue, String> {
+    let parsed: BuiltinServerConfig =
+        serde_json::from_value(config).map_err(|_| "invalid built-in Maka Server settings")?;
+    control(this, Action::UpdateBuiltinServer(parsed)).await
 }
 
 pub(super) async fn update(
@@ -85,11 +96,16 @@ pub(super) async fn control(
             Action::List => Request::ListPeerAccess,
             Action::Revoke(peer_id) => Request::RevokePeerAccess { peer_id },
             Action::Update(update) => Request::UpdateRemoteAccess(update),
+            Action::BuiltinServerStatus => Request::BuiltinServerStatus,
+            Action::UpdateBuiltinServer(config) => Request::UpdateBuiltinServer(config),
         };
         let response = client.local_owner_control(request).await?;
         match response {
             Response::RemoteAccessStatus(value) => to_value(value?),
             Response::RemoteAccessUpdated(value) => to_value(value?),
+            Response::BuiltinServerStatus(value) | Response::BuiltinServerUpdated(value) => {
+                to_value(value?)
+            }
             Response::PeerPairingInvite(value) => to_value(value?),
             Response::PeerAccess(value) => to_value(
                 value?

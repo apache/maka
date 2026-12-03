@@ -73,6 +73,71 @@ pub struct JoinedServer {
     pub config_sync_enabled: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerBindMode {
+    #[default]
+    LocalOnly,
+    Network,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuiltinServerConfig {
+    pub enabled: bool,
+    pub api_port: u16,
+    pub relay_port: u16,
+    #[serde(default)]
+    pub bind_mode: BuiltinServerBindMode,
+    #[serde(default)]
+    pub advertise_host: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+}
+
+impl Default for BuiltinServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            api_port: 3341,
+            relay_port: 3340,
+            bind_mode: BuiltinServerBindMode::LocalOnly,
+            advertise_host: None,
+            allow_insecure_http: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerState {
+    #[default]
+    Stopped,
+    Running,
+    Error,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum BuiltinServerBlockedReason {
+    ExternalServer,
+    InvalidMembership,
+    CliOverride,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerStatus {
+    pub config: BuiltinServerConfig,
+    pub state: BuiltinServerState,
+    pub web_url: Option<String>,
+    pub server_url: Option<String>,
+    pub cert_sha256: Option<String>,
+    pub admin_token: Option<String>,
+    pub error: Option<String>,
+    pub blocked_reason: Option<BuiltinServerBlockedReason>,
+}
+
 pub enum RemoteAccessCommand {
     Update {
         update: RemoteAccessUpdate,
@@ -81,6 +146,10 @@ pub enum RemoteAccessCommand {
     Join {
         request: JoinServer,
         reply: oneshot::Sender<Result<JoinedServer>>,
+    },
+    UpdateBuiltinServer {
+        config: BuiltinServerConfig,
+        reply: oneshot::Sender<Result<BuiltinServerStatus>>,
     },
 }
 
@@ -96,6 +165,7 @@ struct RuntimeState {
     cli_override: bool,
     sas_generation: u64,
     sas: Option<SasNotice>,
+    builtin_server: BuiltinServerStatus,
 }
 
 #[derive(Default)]
@@ -207,6 +277,19 @@ impl Host {
         state.phase = TransportPhase::Failed(error);
         state.sas_generation += 1;
         state.sas = None;
+    }
+
+    pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
+        self.remote_access.state.lock().unwrap().builtin_server = status;
+    }
+
+    pub fn builtin_server_status(&self) -> BuiltinServerStatus {
+        self.remote_access
+            .state
+            .lock()
+            .unwrap()
+            .builtin_server
+            .clone()
     }
 
     pub(super) fn clear_peer_sas(&self, peer: &PeerId) {
@@ -325,6 +408,25 @@ impl Host {
         receive
             .await
             .map_err(|_| "remote access transport stopped before completing enrollment")?
+    }
+
+    pub(super) async fn request_builtin_server_update(
+        &self,
+        config: BuiltinServerConfig,
+    ) -> Result<BuiltinServerStatus> {
+        let apply = self
+            .remote_access
+            .apply
+            .get()
+            .ok_or("this Host does not support a built-in Maka Server")?;
+        let (reply, receive) = oneshot::channel();
+        apply
+            .send(RemoteAccessCommand::UpdateBuiltinServer { config, reply })
+            .await
+            .map_err(|_| "remote access transport is stopping")?;
+        receive
+            .await
+            .map_err(|_| "remote access transport stopped before updating built-in server")?
     }
 
     pub(super) async fn remote_access_status(

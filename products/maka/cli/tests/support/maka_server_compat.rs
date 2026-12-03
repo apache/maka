@@ -17,7 +17,11 @@
  * under the License.
  */
 
-use super::{EnvDirs, build_command};
+use super::{EnvDirs, Host, build_command};
+use maka_host_runtime::application::host::{
+    Client,
+    remote_access::{BuiltinServerBindMode, BuiltinServerConfig, BuiltinServerState},
+};
 use maka_remote_pairing::{DeviceIdentity, directory::RevokedHost};
 use maka_remote_transport::{
     TlsTrust,
@@ -36,6 +40,14 @@ const SNAPSHOT_NAME: &str = "Shared compatibility preferences";
 pub(super) const CONTINUATION_NAME: &str = "Shared compatibility preferences after upgrade";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct BuiltinFixture {
+    pin: String,
+    admin_token: String,
+    device_token: String,
+    device_peer_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct Fixture {
     root_id: String,
     peer_id: String,
@@ -44,6 +56,8 @@ pub(super) struct Fixture {
     revoked: RevokedHost,
     #[serde(default)]
     shared_config_revision: Option<u64>,
+    #[serde(default)]
+    builtin_server: Option<BuiltinFixture>,
 }
 
 async fn start(
@@ -167,6 +181,7 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         .expect("one revoked Host");
     let shared_config_revision = publish(&client, 0, SNAPSHOT_NAME).await;
     server.shutdown().await.unwrap();
+    let builtin_server = Some(produce_builtin(bin, capsule_dir, dirs).await);
     Fixture {
         root_id: joined["rootId"].as_str().unwrap().into(),
         peer_id: joined["peerId"].as_str().unwrap().into(),
@@ -174,14 +189,151 @@ pub(super) async fn produce(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> F
         revision,
         revoked,
         shared_config_revision: Some(shared_config_revision),
+        builtin_server,
     }
 }
 
+async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> BuiltinFixture {
+    let builtin_root = capsule_dir.join("builtin-server-root");
+    tokio::fs::create_dir_all(&builtin_root).await.unwrap();
+    let mut host = Host::spawn_command(build_command(bin, dirs), &builtin_root)
+        .unwrap_or_else(|e| panic!("spawn builtin-server Host {}: {e}", bin.display()));
+    let (client, address) = host.ready().await.expect("builtin-server Host ready");
+
+    let api_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let api_port = api_listener.local_addr().unwrap().port();
+    let relay_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay_port = relay_listener.local_addr().unwrap().port();
+    drop(api_listener);
+    drop(relay_listener);
+
+    let enabled = Client::update_builtin_server(
+        &address,
+        client.epoch(),
+        BuiltinServerConfig {
+            enabled: true,
+            api_port,
+            relay_port,
+            bind_mode: BuiltinServerBindMode::Network,
+            advertise_host: Some("127.0.0.1".into()),
+            allow_insecure_http: false,
+        },
+    )
+    .await
+    .expect("enable built-in Maka Server in capsule");
+    assert_eq!(enabled.state, BuiltinServerState::Running);
+    let server_url = enabled.server_url.clone().expect("built-in server_url");
+    let admin_token = enabled.admin_token.clone().expect("built-in admin_token");
+    let pin_hex = enabled.cert_sha256.clone().expect("built-in cert_sha256");
+    let mut pin = [0u8; 32];
+    hex::decode_to_slice(&pin_hex, &mut pin).unwrap();
+
+    let api = MakaServerClient::new(&server_url, TlsTrust::LeafSha256(pin)).unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let dir = api.directory(&admin_token).await.unwrap();
+            if dir.hosts.iter().any(|h| h.online) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("built-in local Host did not come online in capsule");
+
+    let invite = api
+        .invite(
+            &admin_token,
+            &InviteRequest {
+                role: InviteRole::Device,
+                label: Some("Compat Builtin Phone".into()),
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+            },
+        )
+        .await
+        .unwrap();
+    let dev_identity = DeviceIdentity::generate().unwrap();
+    let joined = api
+        .join_device(&invite.token, &dev_identity, "Compat Builtin Phone".into())
+        .await
+        .unwrap();
+
+    drop(client);
+    host.cleanup().await.expect("builtin-server Host cleanup");
+    BuiltinFixture {
+        pin: pin_hex,
+        admin_token,
+        device_token: joined.device_token,
+        device_peer_id: dev_identity.public_key().to_string(),
+    }
+}
+
+async fn verify_builtin_reopen(
+    bin: &Path,
+    capsule_dir: &Path,
+    dirs: &EnvDirs,
+    fixture: &BuiltinFixture,
+) {
+    let builtin_root = capsule_dir.join("builtin-server-root");
+    let mut host = Host::spawn_command(build_command(bin, dirs), &builtin_root)
+        .unwrap_or_else(|e| panic!("reopen builtin-server Host {}: {e}", bin.display()));
+    let (client, address) = host
+        .ready()
+        .await
+        .expect("reopened builtin-server Host ready");
+
+    let restored = Client::builtin_server_status(&address, client.epoch())
+        .await
+        .expect("read reopened built-in server status");
+    assert_eq!(restored.state, BuiltinServerState::Running);
+    assert_eq!(restored.cert_sha256.as_deref(), Some(fixture.pin.as_str()));
+    assert_eq!(
+        restored.admin_token.as_deref(),
+        Some(fixture.admin_token.as_str())
+    );
+    let server_url = restored.server_url.expect("reopened built-in server_url");
+    let mut pin = [0u8; 32];
+    hex::decode_to_slice(&fixture.pin, &mut pin).unwrap();
+
+    let api = MakaServerClient::new(&server_url, TlsTrust::LeafSha256(pin)).unwrap();
+    // Existing member device must still authenticate with its saved token and pinned TLS cert.
+    let member_dir = api.directory(&fixture.device_token).await.unwrap();
+    assert!(
+        member_dir
+            .devices
+            .iter()
+            .any(|d| d.peer_id.as_str() == fixture.device_peer_id),
+        "reopened built-in server lost enrolled member device"
+    );
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let dir = api.directory(&fixture.admin_token).await.unwrap();
+            if dir.hosts.iter().any(|h| h.online) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("reopened built-in local Host did not reconnect");
+
+    drop(client);
+    host.cleanup()
+        .await
+        .expect("reopened builtin-server Host cleanup");
+}
+
 pub(super) async fn reopen(
+    bin: &Path,
     capsule_dir: &Path,
     dirs: &EnvDirs,
     fixture: &Fixture,
 ) -> (MakaServer, MakaServerClient, u64) {
+    if let Some(builtin) = &fixture.builtin_server {
+        verify_builtin_reopen(bin, capsule_dir, dirs, builtin).await;
+    }
     let membership = tokio::fs::read(dirs.root.join("maka-server.json"))
         .await
         .unwrap();
