@@ -19,7 +19,7 @@
 import { Tabs } from '@base-ui/react/tabs';
 import { parseServerInviteLink } from '@shared/makaServer';
 import { Globe } from 'lucide-react';
-import { type FormEvent, useRef, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import { MakaMark } from '../components/MakaMark';
 import { ApiError, joinDeviceWithInvite, MakaServerApi, type WhoAmI } from '../lib/api';
 import { createDeviceEnrollmentProof } from '../lib/crypto';
@@ -36,6 +36,14 @@ export function SignInView(props: {
   const [tab, setTab] = useState<'token' | 'invite'>(() => (initialInvite ? 'invite' : 'token'));
   const [token, setToken] = useState('');
   const [inviteInput, setInviteInput] = useState(() => initialInvite);
+  useEffect(() => {
+    if (initialInvite) {
+      setTab('invite');
+      setInviteInput(initialInvite);
+      setMismatchOrigin(null);
+      pendingJoinRef.current = null;
+    }
+  }, [initialInvite]);
   const [deviceName, setDeviceName] = useState(() => defaultDeviceName());
   const [persist, setPersist] = useState(true);
   const [busy, setBusy] = useState(false);

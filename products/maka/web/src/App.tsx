@@ -99,11 +99,17 @@ function loadTheme(): ThemePreference {
 
 export function App() {
   // Always consume and strip any #invite=<token> URL fragment at the entrypoint before
-  // auth branching so raw invite tokens never linger in the address bar even when signed in.
-  const initialInviteRef = useRef<string | null>(null);
-  if (initialInviteRef.current === null) {
-    initialInviteRef.current = consumeHashInviteToken();
-  }
+  // auth branching (both on initial load and on same-document hashchange navigations) so
+  // raw invite tokens never linger in the address bar even when already signed in.
+  const [hashInviteToken, setHashInviteToken] = useState<string>(() => consumeHashInviteToken());
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = consumeHashInviteToken();
+      if (next) setHashInviteToken(next);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
   const [locale, setLocale] = useState<Locale>(() => detectLocale());
   const [theme, setTheme] = useState<ThemePreference>(() => loadTheme());
   const [token, setToken] = useState<string | null>(() => loadStoredToken());
@@ -314,7 +320,7 @@ export function App() {
         locale={locale}
         onChangeLocale={setLocale}
         tr={tr}
-        initialInviteToken={initialInviteRef.current ?? ''}
+        initialInviteToken={hashInviteToken}
         onAuthenticated={(newToken, me, persist) => {
           saveStoredToken(newToken, persist);
           setWhoami(me);

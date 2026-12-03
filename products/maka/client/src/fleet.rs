@@ -160,6 +160,92 @@ pub struct FleetClient {
     anchors: TaskTracker,
 }
 
+fn clear_server_managed_remotes_locked(
+    remotes: &StdMutex<BTreeMap<RootId, Registration>>,
+    server_epoch: &AtomicU64,
+    revoked: &StdMutex<HashSet<RootId>>,
+) {
+    // Hold remotes lock while advancing server_epoch and clearing server-managed entries
+    // so directory publication (apply_directory_if_current) and dial installation are
+    // strictly serialized against rejection/disconnect cleanup.
+    let mut roots = remotes.lock().unwrap();
+    server_epoch.fetch_add(1, Ordering::AcqRel);
+    roots.retain(|_, root| {
+        if root.server_peer.is_some() {
+            if let Some(connection) = root.connection.take() {
+                connection.stop.cancel();
+            }
+            false
+        } else {
+            true
+        }
+    });
+    revoked.lock().unwrap().clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_directory_if_current(
+    remotes: &StdMutex<BTreeMap<RootId, Registration>>,
+    server_epoch: &AtomicU64,
+    revoked_slot: &StdMutex<HashSet<RootId>>,
+    shutdown: &CancellationToken,
+    expected_epoch: u64,
+    local: &str,
+    hosts: &[maka_remote_client::ServerHostEntry],
+    revoked: &HashSet<RootId>,
+) -> Result<Vec<(RootId, maka_remote_client::ServerHostEntry)>> {
+    let mut roots = remotes.lock().unwrap();
+    if shutdown.is_cancelled() {
+        return Err("client fleet is closing".into());
+    }
+    // Discard stale snapshots if the server attachment was rejected, switched, or cleared
+    // while the network request was in flight.
+    if server_epoch.load(Ordering::Acquire) != expected_epoch {
+        return Ok(Vec::new());
+    }
+    revoked_slot.lock().unwrap().clone_from(revoked);
+    roots.retain(|id, registration| {
+        let current = hosts
+            .iter()
+            .find(|host| host.root_id.as_str() == id.as_str());
+        let removed =
+            revoked.contains(id) || (registration.server_peer.is_some() && current.is_none());
+        if removed {
+            if let Some(connection) = registration.connection.take() {
+                connection.stop.cancel();
+            }
+            return false;
+        }
+        true
+    });
+    let mut to_dial = Vec::new();
+    for host in hosts {
+        if host.root_id.as_str() == local {
+            continue;
+        }
+        let id: RootId = host.root_id.clone().into();
+        let root = roots.entry(id.clone()).or_insert_with(|| Registration {
+            name: host.display_name.clone(),
+            server_peer: Some(host.peer_id.clone()),
+            online: host.online,
+            endpoints: Vec::new(),
+            connection: None,
+        });
+        if (root.server_peer.as_ref() != Some(&host.peer_id) || !host.online)
+            && let Some(connection) = root.connection.take()
+        {
+            connection.stop.cancel();
+        }
+        root.name.clone_from(&host.display_name);
+        root.server_peer = Some(host.peer_id.clone());
+        root.online = host.online;
+        if host.online && root.connection.is_none() {
+            to_dial.push((id, host.clone()));
+        }
+    }
+    Ok(to_dial)
+}
+
 struct Registration {
     server_peer: Option<ServerPeerId>,
     online: bool,
@@ -500,20 +586,7 @@ impl FleetClient {
     }
 
     fn clear_server_managed_remotes(&self) {
-        // Bump epoch before clearing so any in-flight server-managed dial from an older
-        // directory snapshot is discarded instead of resurrecting a stale/unmanaged entry.
-        self.server_epoch.fetch_add(1, Ordering::AcqRel);
-        self.remotes.lock().unwrap().retain(|_, root| {
-            if root.server_peer.is_some() {
-                if let Some(connection) = root.connection.take() {
-                    connection.stop.cancel();
-                }
-                false
-            } else {
-                true
-            }
-        });
-        self.revoked.lock().unwrap().clear();
+        clear_server_managed_remotes_locked(&self.remotes, &self.server_epoch, &self.revoked);
     }
 
     pub async fn prepare_companion_device_join(
@@ -764,8 +837,31 @@ impl FleetClient {
         })
     }
 
+    fn apply_directory_snapshot(
+        &self,
+        expected_epoch: u64,
+        local: &str,
+        hosts: &[maka_remote_client::ServerHostEntry],
+        revoked: &HashSet<RootId>,
+    ) -> Result<Vec<(RootId, maka_remote_client::ServerHostEntry)>> {
+        apply_directory_if_current(
+            &self.remotes,
+            &self.server_epoch,
+            &self.revoked,
+            &self.shutdown,
+            expected_epoch,
+            local,
+            hosts,
+            revoked,
+        )
+    }
+
     pub async fn refresh_directory(&self) -> Result<()> {
         let _update = self.server_update.lock().await;
+        // Capture epoch BEFORE reading active_server / awaiting network I/O so any concurrent
+        // rejection/disconnect (which flips ephemeral_server then advances server_epoch under
+        // the remotes lock) strictly invalidates this in-flight directory response.
+        let expected_epoch = self.server_epoch.load(Ordering::Acquire);
         let Some((server, instance_id)) = self.active_server().await? else {
             return Ok(());
         };
@@ -775,59 +871,13 @@ impl FleetClient {
             }
             error(err)
         })?);
-        self.revoked
-            .lock()
-            .unwrap()
-            .clone_from(&directory.revoked.iter().cloned().collect());
-        let local = &self.local.source().state_domain;
-        let expected_epoch = self.server_epoch.load(Ordering::Acquire);
-        let to_dial = {
-            let mut roots = self.remotes.lock().unwrap();
-            if self.shutdown.is_cancelled() {
-                return Err("client fleet is closing".into());
-            }
-            roots.retain(|id, registration| {
-                let current = directory
-                    .hosts
-                    .iter()
-                    .find(|host| host.root_id.as_str() == id.as_str());
-                let removed = directory.revoked.contains(id)
-                    || (registration.server_peer.is_some() && current.is_none());
-                if removed {
-                    if let Some(connection) = registration.connection.take() {
-                        connection.stop.cancel();
-                    }
-                    return false;
-                }
-                true
-            });
-            let mut to_dial = Vec::new();
-            for host in &directory.hosts {
-                if host.root_id.as_str() == local {
-                    continue;
-                }
-                let id: RootId = host.root_id.clone().into();
-                let root = roots.entry(id.clone()).or_insert_with(|| Registration {
-                    name: host.display_name.clone(),
-                    server_peer: Some(host.peer_id.clone()),
-                    online: host.online,
-                    endpoints: Vec::new(),
-                    connection: None,
-                });
-                if (root.server_peer.as_ref() != Some(&host.peer_id) || !host.online)
-                    && let Some(connection) = root.connection.take()
-                {
-                    connection.stop.cancel();
-                }
-                root.name.clone_from(&host.display_name);
-                root.server_peer = Some(host.peer_id.clone());
-                root.online = host.online;
-                if host.online && root.connection.is_none() {
-                    to_dial.push((id, host.clone()));
-                }
-            }
-            to_dial
-        };
+        let revoked_set: HashSet<RootId> = directory.revoked.iter().cloned().collect();
+        let to_dial = self.apply_directory_snapshot(
+            expected_epoch,
+            &self.local.source().state_domain,
+            &directory.hosts,
+            &revoked_set,
+        )?;
         if to_dial.is_empty() {
             return Ok(());
         }
