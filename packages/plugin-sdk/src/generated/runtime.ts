@@ -2444,6 +2444,14 @@ export type AgentSessionListScope =
       kind: 'side_questions';
       sessionId: string;
     };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type RoleLocation = 'project:maka' | 'project:agents' | 'user:maka' | 'user:agents';
 export type AgentWorkspaceSelection =
   | {
       kind: 'isolated_git';
@@ -2853,7 +2861,15 @@ export type HistoryRowAddress =
       partOrdinal: number;
     };
 export type FactId = string;
-export type PresetRevision = number;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type RoleWorkspace = 'same' | 'worktree';
 /**
  * A complete logical Turn boundary within the source session.
  */
@@ -3516,12 +3532,11 @@ export type AgentCreated =
       reason: AgentRejection;
     };
 export type AgentRejection =
-  | 'preset_not_found'
-  | 'preset_disabled'
-  | 'preset_conflict'
-  | 'preset_model_unavailable'
-  | 'preset_thinking_level_unavailable'
-  | 'preset_backend_conflict'
+  | 'role_not_found'
+  | 'role_disabled'
+  | 'role_invalid'
+  | 'role_backend_unavailable'
+  | 'role_thinking_level_unavailable'
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
@@ -7675,9 +7690,13 @@ export interface AgentCreate {
    */
   kind?: AgentSessionKind & string;
   /**
-   * Apply a preset at creation; mutually exclusive with backend.
+   * Apply a file-driven Agent Role by slug at creation.
    */
-  presetId?: string | null;
+  role?: RoleSlug | null;
+  /**
+   * Optional explicit location disambiguating project vs user role with the same slug.
+   */
+  roleLocation?: RoleLocation | null;
   /**
    * Initial next-turn preference; admission resolves it again.
    */
@@ -7931,7 +7950,7 @@ export interface MemoryMetadata {
 export interface AgentSession {
   incognito?: boolean;
   kind: AgentSessionKind;
-  appliedPreset?: AppliedPreset | null;
+  appliedRole?: AppliedRole | null;
   /**
    * Session that initiated creation, independent of fork ancestry and task ownership.
    */
@@ -7972,15 +7991,20 @@ export interface AgentSession {
   activity: AgentSessionActivity;
 }
 /**
- * Immutable execution configuration captured when a session is created.
+ * Immutable role snapshot frozen when a session is created from a Role.
  */
-export interface AppliedPreset {
-  id: string;
-  revision: PresetRevision;
+export interface AppliedRole {
+  slug: RoleSlug;
   name: string;
-  instruction: string;
-  model: ModelSelection;
-  thinkingLevel?: ThinkingLevel | null;
+  location?: RoleLocation | null;
+  description?: string;
+  instruction?: string;
+  backend?: AgentBackendPreference | null;
+  backendLabel?: string | null;
+  backendSourceName?: string | null;
+  permissions?: RolePermissions & string;
+  workspace?: RoleWorkspace & string;
+  skills?: string[];
 }
 /**
  * Frozen conversation ancestry for presentation, not authority over the source.
@@ -9264,7 +9288,8 @@ export interface AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   workspacePath: string;
   activity: AgentRoomParticipantActivity;
   pendingInteractions?: number;

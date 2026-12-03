@@ -163,8 +163,14 @@ import {
   type RecentWorkspace,
 } from '../../../../products/maka/workbench/app/RecentWorkspaces';
 import { ModelSelect } from '../../../../products/maka/workbench/app/ModelSelect';
+import { RoleSelect } from '../../../../products/maka/workbench/app/RoleSelect';
 import { goalRejection } from '../../../../products/maka/workbench/app/sessionGoal';
-import { AppliedPresetDialog } from '../../../../products/maka/workbench/app/AppliedPresetDetails';
+import { AppliedRoleDialog } from '../../../../products/maka/workbench/app/AppliedRoleDetails';
+import {
+  rememberUsedRole,
+  stageRoleNavigation,
+  type RoleSummary,
+} from '../../../../products/maka/workbench/app/roleSettingsState';
 import { GoalDialog } from '../../../../products/maka/workbench/app/GoalDialog';
 import { CompactDialog } from '../../../../products/maka/workbench/app/CompactDialog';
 import type {
@@ -238,8 +244,8 @@ type OverlayTarget = {
     }
   | { kind: 'compact'; owner: ConversationHandle; prompt?: string }
   | {
-      kind: 'preset';
-      preset: NonNullable<AgentSession['appliedPreset']>;
+      kind: 'role';
+      role: NonNullable<AgentSession['appliedRole']>;
       backend?: AgentSession['backend'];
     }
 );
@@ -274,10 +280,20 @@ const accessOfSandboxMode = {
   SettingsAssistantPreferences['defaultSandboxMode'],
   AgentWorkspaceAccess
 >;
+function clipAccessByRole(
+  access: AgentWorkspaceAccess | null,
+  role: RoleSummary | null,
+): AgentWorkspaceAccess | null {
+  if (!role || role.permissions === 'inherit') return access;
+  if (role.permissions === 'read_only') return 'read_only';
+  return access === 'danger_full_access' ? 'workspace_write' : access;
+}
+
 type PendingDraft = {
   workspace: BrowserWorkspace;
   workspaceLabel: string;
   text: string;
+  role: RoleSummary | null;
   backend: ModelBackend | null;
   backendLabel: string | null;
   rememberedModel: boolean;
@@ -516,6 +532,7 @@ export function createConversationUi(
       }
     });
   };
+  const pendingRole = computed(() => pending()?.role ?? null);
   const pendingRequests = computed(() => pending()?.requests ?? null);
   const pendingBackend = computed(() => pending()?.backend ?? null);
   const pendingBackendLabel = computed(() => pending()?.backendLabel ?? null);
@@ -1073,7 +1090,11 @@ export function createConversationUi(
           );
           return;
         }
-        updatePending({ workspace, workspaceLabel: label });
+        updatePending({
+          workspace,
+          workspaceLabel: label,
+          ...(pendingRole()?.scope === 'project' ? { role: null } : {}),
+        });
         if (remember) rememberWorkspace(recentWorkspace, label);
         pendingDraftGeneration.set(pendingDraftGeneration() + 1);
         pendingModelInstance.set(null);
@@ -1086,6 +1107,7 @@ export function createConversationUi(
         (pendingText() ||
           pendingFiles().length ||
           pendingCreated() ||
+          pendingRole() !== null ||
           pendingAccess() !== null ||
           pendingRequests() !== null ||
           pendingModelChosen())
@@ -1098,6 +1120,7 @@ export function createConversationUi(
         workspace,
         workspaceLabel: label,
         text: '',
+        role: null,
         backend: null,
         backendLabel: null,
         rememberedModel: false,
@@ -1360,7 +1383,12 @@ export function createConversationUi(
         pending: pendingSending,
         selectAccess: (access: AgentWorkspaceAccess) => {
           if (owns() && !pendingSending() && pendingAccess() !== access) {
-            updatePending({ access });
+            const currentRole = pendingRole();
+            const roleDeviated =
+              currentRole !== null &&
+              currentRole.permissions !== 'inherit' &&
+              currentRole.permissions !== access;
+            updatePending({ access, ...(roleDeviated ? { role: null } : {}) });
             rememberDefaultAccess(access);
           }
         },
@@ -1398,9 +1426,10 @@ export function createConversationUi(
       reportError: report,
       submit(text: string, expected?: string) {
         const workspace = pendingWorkspace();
+        const role = pendingRole();
         const staged = pendingFiles();
         const files = staged.map((item) => item.file);
-        const access = draftAccess();
+        const access = clipAccessByRole(draftAccess(), role);
         const requests = pendingRequests();
         if (
           !owns() ||
@@ -1473,17 +1502,24 @@ export function createConversationUi(
             }
             const reusingSession = id !== null;
             if (!id) {
+              const createWorkspace =
+                role?.workspace === 'worktree' &&
+                (workspace.kind === 'directory' || workspace.kind === 'project')
+                  ? ({ kind: 'isolated_git', path: workspace.path } as const)
+                  : workspace;
               const result = await control('create', {
                 title: tr('New conversation'),
                 automaticTitle: true,
                 labels: [],
-                workspace,
+                workspace: createWorkspace,
                 backend,
+                ...(role ? { role: role.slug, roleLocation: role.location } : {}),
               });
               if (result.kind !== 'created')
                 throw new UiError('Conversation creation rejected: {reason}', {
                   reason: result.reason ?? result.kind,
                 });
+              if (role) rememberUsedRole(role.slug);
               id = result.session.id as string;
             }
             requireUnchangedDraft();
@@ -1921,9 +1957,10 @@ export function createConversationUi(
       )
         return false;
       const generation = pendingDraftGeneration();
+      const role = pendingRole();
       const draft = pendingText();
       const files = pendingFiles().map((item) => item.file);
-      const access = draftAccess();
+      const access = clipAccessByRole(draftAccess(), role);
       const requests = pendingRequests();
       const owns = () =>
         alive &&
@@ -1958,15 +1995,22 @@ export function createConversationUi(
         let id = pendingCreated();
         const reusingSession = id !== null;
         if (!id) {
+          const createWorkspace =
+            role?.workspace === 'worktree' &&
+            (workspace.kind === 'directory' || workspace.kind === 'project')
+              ? ({ kind: 'isolated_git', path: workspace.path } as const)
+              : workspace;
           const result = await control('create', {
             title: tr('New conversation'),
             automaticTitle: true,
             labels: [],
-            workspace,
+            workspace: createWorkspace,
             backend,
+            ...(role ? { role: role.slug, roleLocation: role.location } : {}),
           });
           if (result.kind !== 'created')
-            throw new Error(`Goal conversation creation rejected: ${result.kind}`);
+            throw new Error(`Goal conversation creation rejected: ${result.reason ?? result.kind}`);
+          if (role) rememberUsedRole(role.slug);
           id = result.session.id as string;
         }
         requireOwner();
@@ -3618,8 +3662,8 @@ export function createConversationUi(
                         ? (target) => resources.openPullRequest({ sessionId: id(), ...target })
                         : undefined
                     }
-                    openPreset={(preset, backend) =>
-                      open({ kind: 'preset', sessionId: id(), preset, backend })
+                    openRole={(role, backend) =>
+                      open({ kind: 'role', sessionId: id(), role, backend })
                     }
                     filesOpener={(node) => resources.attachOpener(id(), node)}
                     previewImage={previewImage}
@@ -3723,6 +3767,51 @@ export function createConversationUi(
                     bindKeys(side ? paneRoot : undefined, node);
                   }}
                   commands={composerCommands}
+                  role={
+                    <If when={selected() === null && pendingWorkspace() !== null}>
+                      <RoleSelect
+                          workspace={pendingWorkspace}
+                          selected={pendingRole}
+                          disabled={() => pendingSending() || pendingFileBusy()}
+                          select={(role) => {
+                            if (pendingSending()) return;
+                            const patch: Partial<Omit<PendingDraft, 'revision'>> = { role };
+                            if (role.backendDisplay?.backend) {
+                              patch.backend = role.backendDisplay.backend;
+                              patch.backendLabel = role.backendDisplay.label;
+                              patch.modelChosen = true;
+                              patch.rememberedModel = false;
+                            }
+                            const clippedAccess = clipAccessByRole(draftAccess(), role);
+                            if (clippedAccess !== null && clippedAccess !== draftAccess()) {
+                              patch.access = clippedAccess;
+                            }
+                            updatePending(patch);
+                            if (role.backendDisplay?.backend) void pendingModel.refreshModel();
+                          }}
+                          clear={() => {
+                            if (pendingSending()) return;
+                            updatePending({ role: null });
+                          }}
+                          createFromCurrent={() => {
+                            const currentAccess = draftAccess();
+                            stageRoleNavigation({
+                              kind: 'create',
+                              prefill: {
+                                backend: pendingBackend(),
+                                permissions:
+                                  currentAccess === 'read_only'
+                                    ? 'read_only'
+                                    : currentAccess === 'workspace_write'
+                                      ? 'workspace_write'
+                                      : 'inherit',
+                              },
+                            });
+                            shell()?.openSettings(undefined, 'roles');
+                          }}
+                        />
+                    </If>
+                  }
                   models={
                     <>
                       <If when={selected() === null && pendingWorkspace() !== null}>
@@ -3752,11 +3841,15 @@ export function createConversationUi(
                             const nextLabel =
                               label ??
                               (sameRoute(pendingBackend(), backend) ? pendingBackendLabel() : null);
+                            const pinnedRole = pendingRole()?.backendDisplay?.backend ?? null;
+                            const roleDeviated =
+                              pinnedRole !== null && !sameBackend(pinnedRole, backend);
                             updatePending({
                               backend,
                               backendLabel: nextLabel,
                               modelChosen: true,
                               rememberedModel: false,
+                              ...(roleDeviated ? { role: null } : {}),
                             });
                             rememberModel(backend, nextLabel);
                             await pendingModel.refreshModel();
@@ -3874,11 +3967,23 @@ export function createConversationUi(
                       close={() => closeOverlay(current.instance)}
                     />
                   );
-                if (current.kind === 'preset')
+                if (current.kind === 'role')
                   return (
-                    <AppliedPresetDialog
-                      preset={current.preset}
+                    <AppliedRoleDialog
+                      role={current.role}
                       backend={current.backend}
+                      edit={(slug, location) => {
+                        const activeWs = browsing
+                          .sessions()
+                          .find((session) => session.id === current.sessionId)?.workspace;
+                        stageRoleNavigation({
+                          kind: 'edit',
+                          slug,
+                          location: location ?? undefined,
+                          workspace: location?.startsWith('project:') ? activeWs : undefined,
+                        });
+                        shell()?.openSettings(undefined, 'roles');
+                      }}
                       close={() => closeOverlay(current.instance)}
                     />
                   );
@@ -4168,6 +4273,27 @@ function projectComposerCompletion(
     },
     skills: ({ query, backend }) =>
       host.query('agent', 'skillCandidates', { target, backend, query }),
+    async roles(query) {
+      const response = await host.query(
+        'agent',
+        'roles',
+        target.kind === 'session'
+          ? { sessionId: target.sessionId }
+          : target.workspace
+            ? { workspace: target.workspace }
+            : {},
+      );
+      const q = query.trim().toLowerCase();
+      return response.roles.filter((role) => {
+        if (role.overridden || role.availability.kind !== 'available') return false;
+        if (!q) return true;
+        return (
+          role.name.toLowerCase().includes(q) ||
+          role.slug.toLowerCase().includes(q) ||
+          (role.description ?? '').toLowerCase().includes(q)
+        );
+      });
+    },
     pathLabel: host.pathLabel,
   };
 }

@@ -1160,7 +1160,18 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     />
                   </If>
                   <If when={props.session() !== null || pending() !== null}>
-                    <View style={[{ flex: 1, minWidth: 0 }, { pointerEvents: 'box-none' }]}>
+                    <View
+                      style={[
+                        {
+                          flex: 1,
+                          minWidth: 0,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                        },
+                        { pointerEvents: 'box-none' },
+                      ]}
+                    >
+                      {props.role}
                       {props.models}
                     </View>
                   </If>
@@ -1209,6 +1220,19 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         return (
                           <If when={props.session()?.contextUsage?.()}>
                             <ContextGauge usage={() => props.session()!.contextUsage!()!} />
+                          </If>
+                        );
+                      }
+                      if (slot === 'role') {
+                        return (
+                          <If
+                            when={
+                              props.role !== undefined &&
+                              composerToolbar.rolePicker() &&
+                              (props.session() !== null || pending() !== null)
+                            }
+                          >
+                            {props.role}
                           </If>
                         );
                       }

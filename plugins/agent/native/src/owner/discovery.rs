@@ -993,7 +993,7 @@ impl Owner {
                             job.approval.thinking_level,
                         )),
                         compaction_prompt: None,
-                        applied_preset: None,
+                        applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: Some(allowed_tools.clone()),
                         title: fire.title.clone(),

@@ -182,7 +182,6 @@
   "Permission request": "权限申请",
   "Permission requests are disabled.": "权限请求已禁用。",
   "Permissions have changed.": "权限已发生变化。",
-  "Presets": "预设",
   "Publish": "发布",
   "Publish as rev {rev}": "基于版本 {rev} 发布",
   "Publishing…": "发布中…",
@@ -266,5 +265,10 @@
   "Working": "处理中",
   "Working…": "正在处理…",
   "Workspace": "工作区",
-  "You": "我"
+  "You": "我",
+  "None": "无",
+  "Read-only": "只读",
+  "Roles": "角色",
+  "Workspace write": "工作区写入",
+  "Worktree": "Worktree"
 }

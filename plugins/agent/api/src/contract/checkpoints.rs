@@ -422,6 +422,8 @@ pub struct CheckpointActivate {
     pub backend: super::BackendPreference,
     /// Explicit target capabilities; source tool bindings and credentials are never adopted.
     pub tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_role: Option<crate::role::AppliedRole>,
     pub accept_external_writers_risk: bool,
 }
 #[derive(Serialize, Deserialize, JsonSchema)]

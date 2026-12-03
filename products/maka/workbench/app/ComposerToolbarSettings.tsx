@@ -52,6 +52,8 @@ function widgetLabel(widget: ComposerToolbarWidget): string {
       return tr('Usage');
     case 'context':
       return tr('Context');
+    case 'role':
+      return tr('Role');
     case 'model':
       return tr('Model');
   }
@@ -104,7 +106,8 @@ export function ComposerToolbarSettings() {
 
   const isOff = (widget: ComposerToolbarWidget) =>
     (widget === 'context' && composerToolbar.contextUsage() === 'off') ||
-    (widget === 'usage' && !composerToolbar.usageLimits());
+    (widget === 'usage' && !composerToolbar.usageLimits()) ||
+    (widget === 'role' && !composerToolbar.rolePicker());
 
   const dragController = createToolbarDragController({
     onPreview: (preview) => drag.set(preview),
@@ -412,6 +415,14 @@ export function ComposerToolbarSettings() {
             description={tr('Show remaining usage when the selected model connection reports it.')}
             checked={composerToolbar.usageLimits()}
             onPress={() => composerToolbar.setUsageLimits(!composerToolbar.usageLimits())}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="role-picker">
+          <SettingsSwitch
+            label={tr('Role selector')}
+            description={tr('Show the Agent Role selector in the composer toolbar for new conversations.')}
+            checked={composerToolbar.rolePicker()}
+            onPress={() => composerToolbar.setRolePicker(!composerToolbar.rolePicker())}
           />
         </SettingsAnchor>
       </SettingsSection>

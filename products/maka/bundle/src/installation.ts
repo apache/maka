@@ -203,29 +203,9 @@ export function installation(
       'List selectable native models and enabled executor runtimes. Search model IDs, labels and source names with query. Pass a choice selection as SessionCreate/SessionSend backend; its kind preserves the execution source. Thinking levels are source-specific. Continue with the returned revision and next cursor; restart on changed. This is a catalog observation, not an execution or permissions grant.',
     ],
     [
-      'presets',
-      'SubagentPresetList',
-      'List shared subagent preset summaries: stable ID, name, description, native model, revision and availability, without full instructions. For task selection use availability.kind=available; disabled or invalid entries remain visible for management. Query when a role is relevant, not before every conversation. No match or an empty list still permits ordinary delegation.',
-    ],
-    [
-      'preset',
-      'SubagentPresetRead',
-      'Read a shared subagent preset by stable ID, including its full instruction, revision and availability. Use before editing or resolving an ambiguous role; null means not found. Description explains when to select a role; instruction guides its execution; the current task belongs in SessionSend.',
-    ],
-    [
-      'createPreset',
-      'SubagentPresetCreate',
-      'Persist a shared subagent preset only when the user explicitly asks to create a reusable role; never save one-off task requirements or store roles in workspace files. Clarify an ambiguous name or missing description/model choice before saving. Pass a native ModelList kind=model choice as model: {connectionId, modelId} with optional thinkingLevel (executor runtimes are unsupported). Report success only for kind=saved; if an outcome is uncertain, check SubagentPresetList before retrying.',
-    ],
-    [
-      'updatePreset',
-      'SubagentPresetUpdate',
-      'Modify a shared preset only at the user\'s explicit request, supplying expectedRevision from SubagentPresetRead. Send only fields to change: omitted fields stay untouched, instruction="" clears the instruction, thinkingLevel={kind:"default"} restores default, and enabled toggles availability. Changes apply to future sessions only; on revision conflict, re-read and reconcile instead of overwriting.',
-    ],
-    [
-      'deletePreset',
-      'SubagentPresetDelete',
-      'Delete an explicitly requested shared preset by stable ID and expectedRevision. Existing sessions keep their applied role; on revision conflict, re-read before retrying.',
+      'agentRole',
+      'AgentRole',
+      'Read, save, or delete file-driven reusable Agent Roles stored in project (.maka/agents/<slug>.md) or personal (~/.maka/agents/<slug>.md) locations. Available roles for the current workspace are already listed in your system prompt; call AgentRole only to inspect full instructions or when the user explicitly asks to create, edit, or delete a role (especially personal roles outside the workspace sandbox). Role files support optional backend (native model or external executor), declarative permissions (inherit | read_only | workspace_write), workspace mode (same | worktree), associated skills, and markdown instructions.',
     ],
     [
       'rememberConversation',
@@ -245,7 +225,7 @@ export function installation(
     [
       'sessionCreate',
       'SessionCreate',
-      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, presetId, backend, tools, and automaticTitle, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (reuses your workspace); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. For a reusable role, pass presetId from SubagentPresetList and omit backend (report an unavailable requested preset without substituting); otherwise omit backend to inherit defaults or pass a ModelList selection. Follow up with SessionSend to dispatch the task.',
+      'Create a new Agent conversation or shared Room (kind="room"), or branch from an existing conversation via forkFrom (when using forkFrom, omit workspace, kind, role, roleLocation, backend, tools, and automaticTitle, which are cloned from the source). Choose a specific, recognizable task title (e.g. "Fix queued-message cancellation"). Workspace defaults to { kind: "same" } (or { kind: "worktree" } when the selected role specifies workspace: worktree); pass { kind: "worktree" } for an isolated Git worktree or { kind: "directory", path } for another allowed root. To apply an Agent Role from your available roles list, pass role: "<slug>" (omit backend to use the role\'s backend or inherit defaults, or pass backend to override explicitly; report an unavailable requested role without silently substituting). Follow up with SessionSend to dispatch the task.',
     ],
     [
       'sessionSend',

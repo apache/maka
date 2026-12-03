@@ -98,6 +98,9 @@ pub struct Manifest {
     /// imported archive's missing live tables. This is not an execution grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub continuation: Option<Continuation>,
+    /// Frozen applied-role snapshot captured from the source session for handoff continuation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub applied_role: Option<serde_json::Value>,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]

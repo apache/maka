@@ -270,15 +270,9 @@ test('the built default installation nests service tools except computer REPL an
   }
 });
 
-test('preset tools bind shared Agent methods and recoverable product grants', () => {
+test('agent role tool binds shared Agent method and recoverable product grants', () => {
   const tools = instances.agent.configuration.values.tools;
-  for (const [name, method] of [
-    ['SubagentPresetList', 'presets'],
-    ['SubagentPresetRead', 'preset'],
-    ['SubagentPresetCreate', 'createPreset'],
-    ['SubagentPresetUpdate', 'updatePreset'],
-    ['SubagentPresetDelete', 'deletePreset'],
-  ]) {
+  for (const [name, method] of [['AgentRole', 'agentRole']]) {
     const selected = tools.filter((tool) => tool.name === name);
     assert.equal(selected.length, 1);
     assert.deepEqual(selected[0].target, { kind: 'export', name: 'agent' });
@@ -289,6 +283,9 @@ test('preset tools bind shared Agent methods and recoverable product grants', ()
       built.agent.manifest.application.host.exports.agent.contract.interface.methods[method],
       contracts.agent.interface.methods[method],
     );
+  }
+  for (const method of ['roles', 'watchRoles', 'role', 'saveRole', 'deleteRole']) {
+    assert.ok(source.endpoints.agent.grant.methods.includes(method), `missing grant for ${method}`);
   }
   assert.equal(source.endpoints.agent.grant.recovery, true);
 });

@@ -17,49 +17,102 @@
  * under the License.
  */
 
-import { mount, View, Text, signal, effect, cleanup, host as events } from 'nsh';
+import { cleanup, effect, host as events, mount, signal, Text, View } from 'nsh';
 import { Button } from 'nsh/base';
-import { AppliedPresetDetails } from '../../app/AppliedPresetDetails';
-import { SubagentSettings } from '../../app/SubagentSettings';
-import { createPresetSettings } from '../../app/presetSettingsState';
+import { AppliedRoleDetails } from '../../app/AppliedRoleDetails';
+import { RoleSettings } from '../../app/RoleSettings';
+import {
+  createRoleSettings,
+  type RoleDetail,
+  type RoleSummary,
+} from '../../app/roleSettingsState';
 import { createSettingsOperations } from '../../app/settingsOperations';
 import { C, captionTextStyle } from '../../app/ui';
 import { currentLocale } from '../../app/locale';
 import type { Host } from '../../app/host';
-import type { ServiceMethods } from '../../../../../packages/plugin-sdk/src/index';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 
 mount(() => {
   installWorkbenchLocaleCatalog();
-  type Preset = NonNullable<ServiceMethods['agent']['preset']['output']>['preset'];
-  let saved: Preset | null = null;
+  let saved: RoleDetail | null = null;
+  let revision = 1;
   let conflict = false;
+  const choice = {
+    label: 'Test model',
+    sourceName: 'Local',
+    selection: { kind: 'model' as const, connectionId: 'local', modelId: 'test' },
+    thinkingLevels: ['low', 'high'],
+  };
+  const makeDetail = (input: Record<string, any>, nextDigest: string): RoleDetail => {
+    const hasBackend = Boolean(input.backend);
+    const summary: RoleSummary = {
+      slug: input.slug ?? 'reviewer',
+      location: input.location ?? 'user:maka',
+      scope: (input.location ?? 'user:maka').startsWith('project:') ? 'project' : 'user',
+      path: `/home/.maka/agents/${input.slug ?? 'reviewer'}.md`,
+      name: input.name ?? 'Reviewer',
+      description: input.description ?? '',
+      enabled: input.enabled ?? true,
+      backend: input.backend ?? null,
+      backendDisplay: hasBackend
+        ? {
+            label: 'Test model',
+            sourceName: 'Local',
+            thinkingLevel:
+              input.backend.kind === 'model'
+                ? input.backend.thinkingLevel ?? null
+                : input.backend.selection?.settings?.thinkingLevel ?? null,
+            backend: {
+              kind: 'model',
+              connectionId: 'local',
+              modelId: 'test',
+              thinkingLevel:
+                input.backend.kind === 'model' ? input.backend.thinkingLevel ?? null : null,
+            },
+          }
+        : null,
+      permissions: input.permissions ?? 'inherit',
+      workspace: input.workspaceMode ?? 'same',
+      skills: input.skills ?? [],
+      availability:
+        input.enabled === false ? { kind: 'disabled' } : { kind: 'available' },
+      overridden: false,
+    };
+    return {
+      summary,
+      instruction: input.instruction ?? '',
+      digest: nextDigest,
+    };
+  };
+
   const host = {
     pendingSettings: async () => [],
     query: async (_: string, method: string) => {
-      if (method === 'presets')
-        return saved ? [{ ...saved, availability: { kind: 'available' } }] : [];
-      if (method === 'preset') return { preset: saved, availability: { kind: 'available' } };
-      const choice = {
-        label: 'Test model',
-        sourceName: 'Local',
-        selection: { kind: 'model', connectionId: 'local', modelId: 'test' },
-        thinkingLevels: ['low', 'high'],
-      };
+      if (method === 'roles') {
+        return {
+          revision,
+          roles: saved ? [saved.summary] : [],
+          writableLocations: ['user:maka', 'user:agents'],
+        };
+      }
+      if (method === 'role') return saved;
       if (method === 'model') return { kind: 'ready', choice };
       if (method === 'models')
         return { kind: 'ready', revision: 'models', next: null, choices: [choice] };
       throw Error(method);
     },
-    settingsMutation: async (_: string, method: string, input: any) => {
-      let result;
-      if (conflict) result = { kind: 'conflict', actual: 2 };
-      else if (method === 'deletePreset') {
+    settingsMutation: async (_: string, method: string, input: Record<string, any>) => {
+      let result: Record<string, unknown>;
+      if (conflict) {
+        result = { kind: 'conflict', actualDigest: 'digest-2' };
+      } else if (method === 'deleteRole') {
         saved = null;
-        result = { kind: 'deleted', id: 'preset' };
+        revision += 1;
+        result = { kind: 'deleted', slug: input.slug, location: input.location };
       } else {
-        saved = { ...saved, ...input, id: 'preset', revision: (saved?.revision ?? 0) + 1 };
-        result = { kind: 'saved', preset: saved };
+        revision += 1;
+        saved = makeDetail(input, `digest-${revision}`);
+        result = { kind: 'saved', role: saved };
       }
       return {
         reply: {
@@ -71,18 +124,30 @@ mount(() => {
       };
     },
   } as unknown as Host;
+
   const snapshot = {
-    id: 'preset',
-    revision: 1,
+    slug: 'reviewer',
     name: 'Reviewer',
+    location: 'user:maka' as const,
+    description: 'Review Rust changes',
     instruction:
       '# Review Rust changes\n\nIdentify correctness regressions.\nExplain the affected execution path and a concrete fix.\n\n保留完整的角色指令。',
-    model: { connectionId: 'local', modelId: 'test' },
-    thinkingLevel: 'high' as const,
+    backend: {
+      kind: 'model' as const,
+      connectionId: 'local',
+      modelId: 'test',
+      thinkingLevel: 'high' as const,
+    },
+    backendLabel: 'Test model',
+    backendSourceName: 'Local',
+    permissions: 'read_only' as const,
+    workspace: 'worktree' as const,
+    skills: ['deep-code-review'],
   };
+
   const details = signal(false);
   const operations = createSettingsOperations(host);
-  const owner = createPresetSettings(host, operations);
+  const owner = createRoleSettings(host, operations);
   effect(() => {
     void events.call('fixture.outcome', {
       error: operations.error(),
@@ -91,16 +156,7 @@ mount(() => {
     });
   });
   owner.activate();
-  cleanup(
-    events.on('fixture.seed', () => {
-      saved = {
-        ...snapshot,
-        description: 'Review correctness and recovery behavior',
-        enabled: true,
-      };
-      owner.refresh();
-    }),
-  );
+
   cleanup(
     events.on('fixture.conflict', () => {
       conflict = true;
@@ -115,6 +171,7 @@ mount(() => {
       details.set(true);
     }),
   );
+
   return (
     <View style={{ flex: 1, backgroundColor: C.background }}>
       <View style={{ flexDirection: 'row', gap: 12, padding: 12 }}>
@@ -143,10 +200,10 @@ mount(() => {
         </Button>
       </View>
       <Text style={{ ...captionTextStyle, color: C.text }}>{operations.error()}</Text>
-      <If when={details()} else={<SubagentSettings owner={owner} />}>
+      <If when={details()} else={<RoleSettings owner={owner} />}>
         <View style={{ padding: 24 }}>
-          <AppliedPresetDetails
-            preset={snapshot}
+          <AppliedRoleDetails
+            role={snapshot}
             backend={{
               kind: 'model',
               connectionId: 'other',

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, platform, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, effect, platform, signal, Text, View, type JSX } from 'nsh';
 import { Button, Input, Menu, Popover } from 'nsh/base';
 import type {
   AgentCreated,
@@ -63,7 +63,22 @@ import {
   sectionHeaderTextStyle,
 } from './ui';
 
-type PresetSummary = Output<'agent', 'presets'>[number];
+import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
+
+function roleUnavailableReason(role: RoleSummary): string | null {
+  switch (role.availability.kind) {
+    case 'disabled':
+      return tr('Disabled');
+    case 'backendUnavailable':
+      return tr('Model or runtime unavailable');
+    case 'thinkingLevelUnavailable':
+      return tr('Reasoning effort unavailable');
+    case 'invalidFile':
+      return role.availability.message;
+    default:
+      return null;
+  }
+}
 type SearchMatch = Output<'agent', 'roomSearch'>['items'][number];
 
 /** Only mounted while a member is actively working, keeping idle rooms at 0fps. */
@@ -766,11 +781,11 @@ export function RoomEmptySeating(props: {
   );
 }
 
-/** Modal for managing Room roster: add existing sessions, remove members, or spawn from Preset. */
+/** Modal for managing Room roster: add existing sessions, remove members, or add from a Role. */
 export function RoomMembersModal(props: {
   sessionId: string;
   workspacePath: string | undefined;
-  host: Pick<Host, 'query' | 'control'>;
+  host: Pick<Host, 'query' | 'control'> & Partial<Pick<Host, 'subscribe'>>;
   directory?: RoomDirectory;
   name(id: string): string;
   members(): readonly AgentRoomMember[];
@@ -793,16 +808,45 @@ export function RoomMembersModal(props: {
   const selectedRoot = () =>
     remoteRoots().some((root) => root.rootId === candidateRoot()) ? candidateRoot() : null;
 
-  const presets = signal<PresetSummary[]>([]);
+  const roles = signal<RoleSummary[]>([]);
   const useWorktree = signal(false);
   const busy = signal(false);
   const error = signal('');
   let gen = 0;
+  let alive = true;
+  let roleStream: { close(): Promise<void> } | null = null;
 
-  void props.host
-    .query('agent', 'presets', {})
-    .then((list) => presets.set(list))
-    .catch(() => {});
+  cleanup(() => {
+    alive = false;
+    void roleStream?.close().catch(() => {});
+    roleStream = null;
+  });
+
+  void (async () => {
+    try {
+      if (!props.host.subscribe) throw new Error('no subscribe');
+      const stream = await props.host.subscribe('agent', 'watchRoles', {
+        sessionId: props.sessionId,
+      });
+      if (!alive) {
+        await stream.close().catch(() => {});
+        return;
+      }
+      roleStream = stream;
+      for (;;) {
+        const snapshot = await stream.next();
+        if (!alive || snapshot === null) break;
+        roles.set(snapshot.roles.filter((role) => !role.overridden));
+      }
+    } catch {
+      try {
+        const result = await props.host.query('agent', 'roles', { sessionId: props.sessionId });
+        if (alive) roles.set(result.roles.filter((role) => !role.overridden));
+      } catch {
+        // Ignore if role discovery fails.
+      }
+    }
+  })();
 
   effect(() => {
     const q = query();
@@ -869,37 +913,47 @@ export function RoomMembersModal(props: {
     }
   };
 
-  const spawnPreset = async (preset: PresetSummary) => {
+  const pendingRoleSessions = new Map<string, string>();
+
+  const spawnRole = async (role: RoleSummary) => {
     busy.set(true);
     error.set('');
     try {
-      const workspace =
-        useWorktree() && props.workspacePath
-          ? { kind: 'worktree' as const, path: props.workspacePath }
-          : { kind: 'session' as const, sessionId: props.sessionId };
-      const created = roomResult<AgentCreated>(
-        (
-          await props.host.control('create', {
-            kind: 'agent',
-            title: preset.name,
-            labels: [],
-            presetId: preset.id,
-            workspace,
-          })
-        ).reply,
-      );
-      if (created.kind !== 'created') throw new Error(created.kind);
+      let sessionId = pendingRoleSessions.get(role.slug);
+      if (!sessionId) {
+        const workspace =
+          (useWorktree() || role.workspace === 'worktree') && props.workspacePath
+            ? { kind: 'isolated_git' as const, path: props.workspacePath }
+            : { kind: 'session' as const, sessionId: props.sessionId };
+        const created = roomResult<AgentCreated>(
+          (
+            await props.host.control('create', {
+              kind: 'agent',
+              title: role.name,
+              labels: [],
+              role: role.slug,
+              roleLocation: role.location,
+              workspace,
+            })
+          ).reply,
+        );
+        if (created.kind !== 'created') throw new Error(created.reason ?? created.kind);
+        sessionId = created.session.id;
+        pendingRoleSessions.set(role.slug, sessionId);
+      }
       roomResult(
         (
           await props.host.control('roomManage', {
             sessionId: props.sessionId,
             action: {
               kind: 'add_members',
-              memberSessionIds: [created.session.id],
+              memberSessionIds: [sessionId],
             },
           })
         ).reply,
       );
+      pendingRoleSessions.delete(role.slug);
+      rememberUsedRole(role.slug);
       await props.onChanged();
     } catch (reason) {
       error.set(reason instanceof Error ? reason.message : String(reason));
@@ -959,8 +1013,8 @@ export function RoomMembersModal(props: {
                 <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
                   {memberLabel(member())}
                 </Text>
-                <If when={Boolean(member().presetName)}>
-                  <Text style={{ ...captionTextStyle, color: C.muted }}>{member().presetName}</Text>
+                <If when={Boolean(member().roleName)}>
+                  <Text style={{ ...captionTextStyle, color: C.muted }}>{member().roleName}</Text>
                 </If>
               </Button>
               <Button
@@ -1069,7 +1123,7 @@ export function RoomMembersModal(props: {
           </Each>
         </View>
 
-        <If when={presets().length > 0}>
+        <If when={roles().length > 0}>
           <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.line }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Text
@@ -1078,7 +1132,7 @@ export function RoomMembersModal(props: {
                   flex: 1,
                 }}
               >
-                {tr('Spawn from preset')}
+                {tr('Add from role')}
               </Text>
               <Button
                 accessibilityLabel={tr('Use isolated worktree')}
@@ -1107,27 +1161,47 @@ export function RoomMembersModal(props: {
               </Button>
             </View>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-              <Each of={presets()} key={(p) => p.id}>
-                {(preset) => (
-                  <Button
-                    accessibilityLabel={preset().name}
-                    disabled={busy()}
-                    onPress={() => void spawnPreset(preset())}
-                    style={{
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 5,
-                      paddingHorizontal: 10,
-                      paddingVertical: 6,
-                      borderRadius: radius(8),
-                      backgroundColor: C.raised,
-                    }}
-                    hoverStyle={{ backgroundColor: C.surface }}
-                  >
-                    <Icon name="plus" size={12} color={C.accentText} />
-                    <Text style={{ ...captionTextStyle, color: C.text }}>{preset().name}</Text>
-                  </Button>
-                )}
+              <Each of={roles()} key={(role) => `${role.location}:${role.slug}`}>
+                {(role) => {
+                  const unavailable = () => roleUnavailableReason(role());
+                  const disabled = () => busy() || unavailable() !== null;
+                  const tip = () => {
+                    const reason = unavailable();
+                    if (reason) return `${role().name} · ${reason}`;
+                    const parts = [
+                      role().backendDisplay?.label ?? tr('Follow default'),
+                      role().permissions === 'read_only'
+                        ? tr('Read-only')
+                        : role().permissions === 'workspace_write'
+                          ? tr('Workspace write')
+                          : null,
+                      role().workspace === 'worktree' ? tr('Worktree') : null,
+                    ].filter(Boolean);
+                    return parts.join(' · ');
+                  };
+                  return (
+                    <Button
+                      accessibilityLabel={role().name}
+                      tooltip={textTooltip(tip)}
+                      disabled={disabled()}
+                      onPress={() => void spawnRole(role())}
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 5,
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: radius(8),
+                        backgroundColor: C.raised,
+                        opacity: unavailable() ? 0.5 : 1,
+                      }}
+                      hoverStyle={{ backgroundColor: C.surface }}
+                    >
+                      <Icon name="plus" size={12} color={unavailable() ? C.muted : C.accentText} />
+                      <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
+                    </Button>
+                  );
+                }}
               </Each>
             </View>
           </View>

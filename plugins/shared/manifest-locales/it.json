@@ -111,10 +111,10 @@
   "title.Skills": "Competenze",
   "title.Start a conversation in another folder": "Avvia una conversazione in un’altra cartella",
   "title.Stop": "Interrompi",
-  "title.Subagents": "Subagenti",
   "title.Summarize context for the next request": "Riassumi il contesto per la richiesta successiva",
   "title.System permissions": "Permessi di sistema",
   "title.Text Snippets": "Frammenti di testo",
   "title.Web search": "Ricerca web",
-  "title.Your persistent Bot conversation, created on first use": "La tua conversazione persistente con il Bot, creata al primo utilizzo"
+  "title.Your persistent Bot conversation, created on first use": "La tua conversazione persistente con il Bot, creata al primo utilizzo",
+  "title.Roles": "Ruoli"
 }

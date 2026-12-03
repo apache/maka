@@ -182,7 +182,6 @@
   "Permission request": "権限リクエスト",
   "Permission requests are disabled.": "権限リクエストは無効になっています。",
   "Permissions have changed.": "権限が変更されました。",
-  "Presets": "プリセット",
   "Publish": "公開",
   "Publish as rev {rev}": "リビジョン {rev} として公開",
   "Publishing…": "公開中…",
@@ -266,5 +265,10 @@
   "Working": "実行中",
   "Working…": "処理中…",
   "Workspace": "ワークスペース",
-  "You": "あなた"
+  "You": "あなた",
+  "None": "なし",
+  "Read-only": "読み取り専用",
+  "Roles": "ロール",
+  "Workspace write": "ワークスペース書き込み",
+  "Worktree": "Worktree"
 }

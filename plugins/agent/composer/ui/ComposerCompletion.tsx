@@ -435,10 +435,42 @@ export function createComposerCompletion(options: Options) {
       true,
     );
   };
+  const lookupRoles = async (read: Read) => {
+    const queryRoles = read.owner.completion.roles;
+    if (!queryRoles) return;
+    const roles = (await queryRoles(read.inputQuery))
+      .filter((role) => !role.overridden && role.availability.kind === 'available')
+      .slice(0, 8);
+    if (roles.length === 0) return;
+    appendRows(
+      read,
+      roles.map((role) =>
+        row(read, {
+          id: `role:${role.location}:${role.slug}`,
+          kind: 'insert',
+          insert: `[@${role.name.replace(/([\[\]\\])/g, '\\$1')}](maka://role/${role.slug}) `,
+          title: role.name,
+          detail:
+            role.description ||
+            role.backendDisplay?.label ||
+            `@${role.slug}`,
+          get heading() {
+            return tr('Roles');
+          },
+          icon: 'bot',
+        }),
+      ),
+      true,
+    );
+  };
   const lookup = async (read: Read): Promise<void> => {
     if (read.source === 'files') return lookupFiles(read);
     if (read.source === 'references') {
-      for (const result of await Promise.allSettled([lookupSessions(read), lookupFiles(read)])) {
+      for (const result of await Promise.allSettled([
+        lookupRoles(read),
+        lookupSessions(read),
+        lookupFiles(read),
+      ])) {
         if (result.status === 'rejected') throw result.reason;
       }
       return;

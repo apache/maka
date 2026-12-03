@@ -128,11 +128,14 @@ async fn bot_controls_remain_visible_with_tool_discovery() -> TestResult<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bot_delegation_preserves_preset_models_and_ordinary_inheritance() -> TestResult<()> {
+async fn bot_delegation_preserves_role_models_and_ordinary_inheritance() -> TestResult<()> {
     let mut rig = Rig::new()?;
     let base = rig.directory.path().to_path_buf();
+    let home = base.join("home");
+    std::fs::create_dir_all(&home)?;
     let mut provider = MockAiBuilder::new().interactive(1).start().await?;
     let boot = bootstrap_with(&base, provider.base_url(), |config| {
+        config["assistant"] = json!({"home": home});
         config["bot"] = json!(true);
         config["todo"] = json!(true);
         config["scheduledTasks"] = json!(true);
@@ -169,18 +172,18 @@ async fn bot_delegation_preserves_preset_models_and_ordinary_inheritance() -> Te
         }
         let owner = rig.captured.lock().unwrap().clone().ok_or("Native owner missing")?;
         let role = "# Reviewer\nPreserve this role during Bot delegation.\n";
-        let preset = call(client, "agent", "createPreset", json!({
+        let preset = call(client, "agent", "saveRole", json!({
+            "slug":"bot-reviewer","location":"user:maka",
             "name":"Bot reviewer","description":"Review delegated work","instruction":role,
-            "model":{"connectionId":connection["connection"]["connectionId"],"modelId":"preset"},
-            "thinkingLevel":"high"
+            "backend":{"kind":"model","connection":connection["connection"]["connectionId"],"modelId":"preset","thinkingLevel":"high"}
         })).await?;
         assert_eq!(preset["kind"], "saved", "{preset}");
-        let mut input = json!({"presetId":preset["preset"]["id"],"title":"Preset worker",
+        let mut input = json!({"role":"bot-reviewer","title":"Preset worker",
             "labels":[],"workspace":{"kind":"directory","path":base.join("workspace")}});
         let created = agent_call(&owner, bot_id, "create", input.clone()).await?;
         assert_eq!(created["kind"], "created", "{created}");
         let preset_session = created["session"]["id"].clone();
-        input.as_object_mut().unwrap().remove("presetId");
+        input.as_object_mut().unwrap().remove("role");
         input["backend"] = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"preset"});
         let ordinary = agent_call(&owner, bot_id, "create", input).await?;
         assert_eq!(ordinary["kind"], "created", "{ordinary}");

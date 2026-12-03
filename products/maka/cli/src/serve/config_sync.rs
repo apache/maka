@@ -17,17 +17,16 @@
  * under the License.
  */
 
-use maka_agent_api::preset::{
-    Preset, PresetAvailability, PresetCreate, PresetDelete, PresetDetail, PresetRead, PresetResult,
-    PresetRevision, PresetSummary, PresetThinkingChange, PresetUpdate,
+use maka_agent_api::role::{
+    RoleAvailability, RoleBackend, RoleDelete, RoleDetail, RoleLocation, RolePermissions, RoleRead,
+    RoleResult, RoleSave, RoleSlug, RoleWorkspace, RolesRead, RolesView,
 };
 use maka_agent_facts::{
     configuration::{
         CatalogMutationResult, ConnectionCatalogEntry, ConnectionCatalogEntryDraft,
-        ConnectionVersionBasis, CreateCatalogConnectionInput, ModelSelection,
-        RemoveCatalogConnectionInput,
+        ConnectionVersionBasis, CreateCatalogConnectionInput, RemoveCatalogConnectionInput,
         policy::{MessagePredictionSettings, RuntimePolicy, RuntimePolicyMutationResult},
-        validation::{MAX_SAFE_INTEGER, normalize_draft, revision},
+        validation::{normalize_draft, revision},
     },
     execution::ThinkingLevel,
     language::LanguagePreference,
@@ -466,7 +465,7 @@ async fn adopt_catalog(
             .into());
         }
     }
-    let presets = prepare_presets(client, config, &connections, &snapshot).await?;
+    let roles = prepare_roles(client, config, &connections, &snapshot).await?;
 
     let mut revision = catalog.revision;
     for template in templates {
@@ -502,30 +501,34 @@ async fn adopt_catalog(
             }
         }
     }
-    for (slug, change) in presets {
-        undo.presets.push(
-            change
-                .apply(client, &connections[slug].connection_id)
-                .await?,
-        );
+    for (slug, change) in roles {
+        undo.roles.push(change.apply(client, slug).await?);
     }
     Ok(())
 }
 
-async fn prepare_presets<'a>(
+async fn prepare_roles<'a>(
     client: &Client,
     config: &'a SharedConfig,
     connections: &BTreeMap<String, ConnectionCatalogEntry>,
     snapshot: &Arc<Snapshot>,
-) -> Result<Vec<(&'a str, PresetChange)>, HostError> {
+) -> Result<Vec<(&'a str, RoleChange)>, HostError> {
     if config.presets.is_empty() {
         return Ok(Vec::new());
     }
-    let saved: Vec<PresetSummary> = query(client, "presets", json!({})).await?;
-    let saved: BTreeMap<_, _> = saved
+    let view: RolesView =
+        query(client, "roles", serde_json::to_value(RolesRead::default())?).await?;
+    let personal: Vec<_> = view
+        .roles
         .into_iter()
-        .map(|preset| (preset.name.clone(), preset))
+        .filter(|role| role.location == RoleLocation::UserMaka)
         .collect();
+    let saved_by_name: BTreeMap<_, _> = personal
+        .iter()
+        .map(|role| (role.name.clone(), role.slug.clone()))
+        .collect();
+    let mut used_slugs: std::collections::HashSet<RoleSlug> =
+        personal.iter().map(|role| role.slug.clone()).collect();
     let mut prepared = Vec::with_capacity(config.presets.len());
     for preset in &config.presets {
         let target = config
@@ -533,190 +536,205 @@ async fn prepare_presets<'a>(
             .get(&preset.model_alias)
             .ok_or("shared preset model alias is missing")?;
         let row = &connections[&target.connection_slug];
-        let model = ModelSelection {
-            connection_id: row.connection_id.clone(),
+        let thinking_level = decode_string::<ThinkingLevel>(&preset.thinking_level)?;
+        let backend = RoleBackend::Model {
+            connection: target.connection_slug.clone(),
             model_id: target.model_id.clone(),
             service_tier: target.service_tier.clone(),
+            thinking_level,
         };
-        let thinking_level = decode_string::<ThinkingLevel>(&preset.thinking_level)?;
-        let current = if let Some(current) = saved.get(&preset.name) {
-            let detail: Option<PresetDetail> = query(
+        let (slug, existing_match) = if let Some(matched_slug) = saved_by_name.get(&preset.name) {
+            (matched_slug.clone(), true)
+        } else {
+            let base = RoleSlug::from_name(&preset.name);
+            let mut candidate = base.clone();
+            let mut suffix = 2u32;
+            while used_slugs.contains(&candidate) {
+                let next = format!("{}-{}", base.as_str(), suffix);
+                candidate =
+                    RoleSlug::parse(&next).unwrap_or_else(|_| RoleSlug(format!("role-{suffix}")));
+                suffix += 1;
+            }
+            used_slugs.insert(candidate.clone());
+            (candidate, false)
+        };
+        let current = if existing_match {
+            let detail: Option<RoleDetail> = query(
                 client,
-                "preset",
-                serde_json::to_value(PresetRead {
-                    id: current.id.clone(),
+                "role",
+                serde_json::to_value(RoleRead {
+                    slug: slug.clone(),
+                    location: Some(RoleLocation::UserMaka),
+                    session_id: None,
+                    workspace: None,
                 })?,
             )
             .await?;
-            Some(detail.ok_or("local preset changed during adoption")?.preset)
+            Some(detail.ok_or("local role changed during adoption")?)
         } else {
             None
         };
-        if current.as_ref().is_none_or(|current| {
-            current.model != model || current.thinking_level != thinking_level
-        }) {
-            let availability = maka_agent_native::preset_model_availability(
+        if current
+            .as_ref()
+            .is_none_or(|current| current.summary.backend.as_ref() != Some(&backend))
+        {
+            let availability = maka_agent_native::role_model_availability(
                 row,
-                &model.model_id,
+                &target.model_id,
                 thinking_level,
                 snapshot.clone(),
             )
             .await;
-            if !matches!(availability, PresetAvailability::Available) {
+            if !matches!(availability, RoleAvailability::Available) {
                 return Err(
                     format!("invalid shared preset {}: {availability:?}", preset.name).into(),
                 );
             }
         }
-        let change = if let Some(current) = current {
-            let model = (current.model != model).then_some(model);
-            let thinking_level = (current.thinking_level != thinking_level).then(|| {
-                thinking_level.map_or(PresetThinkingChange::Default, |value| {
-                    PresetThinkingChange::Set { value }
-                })
-            });
-            let description =
-                (current.description != preset.description).then(|| preset.description.clone());
-            let instruction =
-                (current.instruction != preset.instruction).then(|| preset.instruction.clone());
-            let enabled = (current.enabled != preset.enabled).then_some(preset.enabled);
-            if model.is_none()
-                && thinking_level.is_none()
-                && description.is_none()
-                && instruction.is_none()
-                && enabled.is_none()
-            {
-                continue;
-            }
-            if current.revision.0 >= MAX_SAFE_INTEGER - 1 {
-                return Err(format!("local preset {} revision exhausted", preset.name).into());
-            }
-            let input = PresetUpdate {
-                id: current.id.clone(),
-                expected_revision: current.revision,
-                name: None,
-                description,
-                instruction,
-                model,
-                thinking_level,
-                enabled,
-            };
-            PresetChange::Update {
-                input,
-                previous: current,
-            }
-        } else {
-            PresetChange::Create(PresetCreate {
-                name: preset.name.clone(),
-                description: preset.description.clone(),
-                instruction: preset.instruction.clone(),
-                model,
-                thinking_level,
-                enabled: preset.enabled,
-            })
+        if let Some(current) = &current
+            && current.summary.name == preset.name
+            && current.summary.description == preset.description
+            && current.instruction == preset.instruction
+            && current.summary.backend.as_ref() == Some(&backend)
+            && current.summary.enabled == preset.enabled
+        {
+            continue;
+        }
+        let save = RoleSave {
+            slug,
+            location: RoleLocation::UserMaka,
+            session_id: None,
+            workspace: None,
+            expected_digest: current.as_ref().map(|d| d.digest.clone()),
+            rename_from: None,
+            name: preset.name.clone(),
+            description: preset.description.clone(),
+            instruction: preset.instruction.clone(),
+            backend: Some(backend),
+            permissions: current
+                .as_ref()
+                .map(|d| d.summary.permissions)
+                .unwrap_or(RolePermissions::Inherit),
+            workspace_mode: current
+                .as_ref()
+                .map(|d| d.summary.workspace)
+                .unwrap_or(RoleWorkspace::Same),
+            skills: current
+                .as_ref()
+                .map(|d| d.summary.skills.clone())
+                .unwrap_or_default(),
+            enabled: preset.enabled,
         };
-        prepared.push((target.connection_slug.as_str(), change));
+        prepared.push((
+            target.connection_slug.as_str(),
+            RoleChange {
+                input: save,
+                previous: current,
+            },
+        ));
     }
     Ok(prepared)
 }
 
-enum PresetChange {
-    Create(PresetCreate),
-    Update {
-        input: PresetUpdate,
-        previous: Preset,
-    },
+struct RoleChange {
+    input: RoleSave,
+    previous: Option<RoleDetail>,
 }
 
-impl PresetChange {
-    async fn apply(self, client: &Client, connection_id: &str) -> Result<PresetUndo, HostError> {
-        let (method, input, previous) = match self {
-            Self::Create(mut input) => {
-                input.model.connection_id = connection_id.to_owned();
-                ("createPreset", serde_json::to_value(input)?, None)
-            }
-            Self::Update {
-                mut input,
-                previous,
-            } => {
-                if let Some(model) = &mut input.model {
-                    model.connection_id = connection_id.to_owned();
-                }
-                ("updatePreset", serde_json::to_value(input)?, Some(previous))
-            }
+impl RoleChange {
+    async fn apply(self, client: &Client, _connection_slug: &str) -> Result<RoleUndo, HostError> {
+        let result: RoleResult = mutate(
+            client,
+            maka_agent_api::EXPORT,
+            "saveRole",
+            serde_json::to_value(self.input)?,
+        )
+        .await?;
+        let RoleResult::Saved { role } = result else {
+            return Err(format!("Agent rejected shared role: {result:?}").into());
         };
-        let result: PresetResult = mutate(client, maka_agent_api::EXPORT, method, input).await?;
-        let PresetResult::Saved { preset } = result else {
-            return Err(format!("Agent rejected shared preset: {result:?}").into());
-        };
-        Ok(match previous {
-            Some(previous) => PresetUndo::Restore {
+        Ok(match self.previous {
+            Some(previous) => RoleUndo::Restore {
                 previous,
-                expected: preset.revision,
+                expected_digest: role.digest,
             },
-            None => PresetUndo::Delete(PresetDelete {
-                id: preset.id,
-                expected_revision: preset.revision,
+            None => RoleUndo::Delete(RoleDelete {
+                slug: role.summary.slug,
+                location: role.summary.location,
+                session_id: None,
+                workspace: None,
+                expected_digest: Some(role.digest),
             }),
         })
     }
 }
 
-enum PresetUndo {
-    Delete(PresetDelete),
+enum RoleUndo {
+    Delete(RoleDelete),
     Restore {
-        previous: Preset,
-        expected: PresetRevision,
+        previous: RoleDetail,
+        expected_digest: String,
     },
 }
 
-impl PresetUndo {
-    async fn rollback(self, store: &RootStore, client: &Client) -> Result<(), HostError> {
-        let result = match self {
+impl RoleUndo {
+    async fn rollback(self, _store: &RootStore, client: &Client) -> Result<(), HostError> {
+        let result: RoleResult = match self {
             Self::Delete(input) => {
                 mutate(
                     client,
                     maka_agent_api::EXPORT,
-                    "deletePreset",
+                    "deleteRole",
                     serde_json::to_value(input)?,
                 )
                 .await?
             }
-            Self::Restore { previous, expected } => {
-                let instance = &client
-                    .catalogue()
-                    .describe(maka_agent_api::EXPORT)?
-                    .provider;
-                maka_agent_native::restore_shared_preset(
-                    store,
-                    client.source(),
-                    instance,
-                    expected,
-                    previous,
+            Self::Restore {
+                previous,
+                expected_digest,
+            } => {
+                mutate(
+                    client,
+                    maka_agent_api::EXPORT,
+                    "saveRole",
+                    serde_json::to_value(RoleSave {
+                        slug: previous.summary.slug,
+                        location: previous.summary.location,
+                        session_id: None,
+                        workspace: None,
+                        expected_digest: Some(expected_digest),
+                        rename_from: None,
+                        name: previous.summary.name,
+                        description: previous.summary.description,
+                        instruction: previous.instruction,
+                        backend: previous.summary.backend,
+                        permissions: previous.summary.permissions,
+                        workspace_mode: previous.summary.workspace,
+                        skills: previous.summary.skills,
+                        enabled: previous.summary.enabled,
+                    })?,
                 )
                 .await?
             }
         };
         match result {
-            PresetResult::Saved { .. } | PresetResult::Deleted { .. } | PresetResult::NotFound => {
-                Ok(())
-            }
-            result => Err(format!("Agent rejected preset rollback: {result:?}").into()),
+            RoleResult::Saved { .. } | RoleResult::Deleted { .. } | RoleResult::NotFound => Ok(()),
+            result => Err(format!("Agent rejected role rollback: {result:?}").into()),
         }
     }
 }
 
 #[derive(Default)]
 struct CatalogUndo {
-    presets: Vec<PresetUndo>,
+    roles: Vec<RoleUndo>,
     connections: Vec<ConnectionVersionBasis>,
 }
 
 impl CatalogUndo {
     async fn rollback(self, store: &RootStore, client: &Client, error: HostError) -> HostError {
         let mut failures = Vec::new();
-        for preset in self.presets.into_iter().rev() {
-            if let Err(error) = preset.rollback(store, client).await {
+        for role in self.roles.into_iter().rev() {
+            if let Err(error) = role.rollback(store, client).await {
                 failures.push(error.to_string());
             }
         }

@@ -107,7 +107,7 @@ export function ConfigView(props: {
   const counts = parsed.ok
     ? [
         {
-          label: props.tr('Presets'),
+          label: props.tr('Roles'),
           count: Array.isArray(parsed.value.presets) ? parsed.value.presets.length : 0,
         },
         {

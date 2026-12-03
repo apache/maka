@@ -26,20 +26,21 @@ use nsh_core::{
 use nsh_testing::Headless;
 
 #[nsh_core::element::class]
-struct PresetHost;
+struct RoleHost;
 #[nsh_core::element::class]
-impl PresetHost {
+impl RoleHost {
     #[getter]
     pub fn system_locale(&self) -> String {
         "en".into()
     }
 }
+
 fn start(idiom: Idiom) -> Headless {
     let mut registry = crate::bindings::ui_registry();
-    registry.value("host", || Instance::new(PresetHost));
+    registry.value("host", || Instance::new(RoleHost));
     let sets = vec![nsh_base::registry(), registry];
     let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
-        entry: std::path::Path::new("tests/fixtures/subagent-settings.tsx")
+        entry: std::path::Path::new("tests/fixtures/role-settings.tsx")
             .canonicalize()
             .unwrap(),
         minify: false,
@@ -54,7 +55,7 @@ fn start(idiom: Idiom) -> Headless {
     })
     .unwrap();
     let config = nsh_engine::EngineConfig {
-        viewport: Size::new(px(400.0), px(800.0)),
+        viewport: Size::new(px(520.0), px(900.0)),
         environment: Environment {
             os: Os::MacOs,
             idiom,
@@ -70,31 +71,33 @@ fn start(idiom: Idiom) -> Headless {
 }
 
 #[test]
-fn refresh_stays_beside_the_subagent_preset_heading_as_the_window_grows() {
+fn role_settings_has_no_manual_refresh_and_saves_follow_default_roles() {
     let mut app = start(Idiom::Desktop);
-    app.wait_for("text:No subagent presets.").unwrap();
-    let bounds =
-        |app: &Headless, selector: &str| app.screen().layout(selector).unwrap().unwrap().bounds;
-    let button = "role:button[Refresh]";
-    let width = bounds(&app, button).size.width;
-    app.set_viewport(Size::new(px(1280.0), px(820.0))).unwrap();
-    let heading = bounds(&app, "text:Presets");
-    let refresh = bounds(&app, button);
-    assert_eq!(refresh.size.width, width);
-    assert!(heading.origin.x + heading.size.width <= refresh.origin.x);
-    assert!(
-        refresh.origin.y <= heading.center().y
-            && heading.center().y <= refresh.origin.y + refresh.size.height
-    );
+    app.wait_for("text:No roles yet.").unwrap();
+    assert!(!app.screen().shows("Refresh"));
+    assert!(!app.screen().shows("Refresh models"));
+
+    app.press("id:new").unwrap();
+    app.wait_for("text:Follow default").unwrap();
+    app.type_text("label:Role name", "Reviewer").unwrap();
+    app.type_text("label:Description", "Review Rust").unwrap();
+    app.type_text(
+        "label:Role instruction",
+        "# Review\nPreserve complete instructions",
+    )
+    .unwrap();
+    app.press("role:button[Save role]").unwrap();
+    app.wait_for("text:Reviewer").unwrap();
+    app.wait_for("text:/Review Rust · Follow default/").unwrap();
 }
 
 #[test]
-fn subagent_settings_desktop_and_terminal_keep_conflicting_drafts() {
+fn role_settings_desktop_and_terminal_keep_conflicting_drafts_and_localize() {
     for idiom in [Idiom::Desktop, Idiom::Terminal] {
         let mut app = start(idiom);
-        app.wait_for("text:No subagent presets.").unwrap();
+        app.wait_for("text:No roles yet.").unwrap();
         app.press("id:new").unwrap();
-        app.type_text("label:Subagent name", "Reviewer").unwrap();
+        app.type_text("label:Role name", "Reviewer").unwrap();
         app.type_text("label:Description", "Review Rust").unwrap();
         app.type_text(
             "label:Role instruction",
@@ -105,19 +108,19 @@ fn subagent_settings_desktop_and_terminal_keep_conflicting_drafts() {
         app.wait_for("label:Search models and sources").unwrap();
         app.press("role:button[Test model]").unwrap();
         assert!(!app.screen().shows("Search models and sources"));
-        app.press("role:button[Save subagent]").unwrap();
+        app.press("role:button[Save role]").unwrap();
         app.wait_for("text:Reviewer").unwrap();
         app.press("role:button[Reviewer]").unwrap();
         app.wait_for("label:Role instruction").unwrap();
         assert_eq!(
             app.screen().input_text("label:Role instruction").unwrap(),
-            Some("# Review\nPreserve complete instructions")
+            Some("# Review\nPreserve complete instructions".into())
         );
         app.press("id:conflict").unwrap();
         app.type_text("label:Description", " locally edited")
             .unwrap();
-        app.press("role:button[Save subagent]").unwrap();
-        app.wait_for("text:These settings changed elsewhere. Reload before saving again.")
+        app.press("role:button[Save role]").unwrap();
+        app.wait_for("text:This role changed on disk. Reload it before saving again.")
             .unwrap();
         assert!(
             app.screen()
@@ -127,22 +130,25 @@ fn subagent_settings_desktop_and_terminal_keep_conflicting_drafts() {
                 .contains("locally edited")
         );
         app.press("id:zh").unwrap();
-        app.wait_for("label:子 Agent 名称").unwrap();
+        app.wait_for("label:角色名称").unwrap();
         app.press("id:tw").unwrap();
-        app.wait_for("label:子 Agent 名稱").unwrap();
+        app.wait_for("label:角色名稱").unwrap();
     }
 }
 
 #[test]
-fn applied_subagent_details_keep_the_creation_snapshot_after_source_deletion() {
+fn applied_role_details_render_human_labels_boundaries_and_keep_snapshot_after_deletion() {
     let mut app = start(Idiom::Desktop);
-    app.wait_for("text:No subagent presets.").unwrap();
+    app.wait_for("text:No roles yet.").unwrap();
     app.host()
         .send("fixture.details", serde_json::json!({}))
         .unwrap();
-    app.wait_for("text:/Initial model: local / test/").unwrap();
-    app.wait_for("text:/Current model: other / switched/")
+    app.wait_for("text:/Role backend: Test model · Local · high/")
+        .unwrap();
+    app.wait_for("text:/Current model: switched · low/")
+        .unwrap();
+    app.wait_for("text:/Read-only · Worktree · Skills: deep-code-review/")
         .unwrap();
     app.wait_for("text:/保留完整的角色指令/").unwrap();
-    assert!(app.screen().shows("Reviewer"));
+    assert!(app.screen().shows("Reviewer (@reviewer)"));
 }

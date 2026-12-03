@@ -512,6 +512,13 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    maka_event_log::migration::Migration {
+        version: 75,
+        description: "migrate persisted appliedPreset snapshots to appliedRole",
+        sql: include_str!("../migrations/0075_agent_roles.sql"),
+        configure: None,
+        data: Some(migrate_applied_preset_to_role),
+    },
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
@@ -595,6 +602,120 @@ fn retire_session_recap(c: &rusqlite::Connection) -> Result<(), maka_event_log::
             let updated = serde_json::to_string(&parsed)?;
             update.execute(rusqlite::params![updated, deployment, revision])?;
         }
+    }
+    Ok(())
+}
+
+fn role_slug_from_name(name: &str) -> String {
+    let mut slug = String::new();
+    let mut last_dash = true;
+    for ch in name.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() {
+            slug.push(lower);
+            last_dash = false;
+        } else if !last_dash && !slug.is_empty() {
+            slug.push('-');
+            last_dash = true;
+        }
+        if slug.len() >= 48 {
+            break;
+        }
+    }
+    while slug.ends_with('-') {
+        slug.pop();
+    }
+    if !slug.is_empty()
+        && slug
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+    {
+        return slug;
+    }
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in name.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("role-{hash:08x}")
+}
+
+fn migrate_applied_preset_to_role(
+    c: &rusqlite::Connection,
+) -> Result<(), maka_event_log::StoreError> {
+    let mut stmt = c.prepare(
+        r#"SELECT id, configuration FROM session_control WHERE instr(configuration, '"appliedPreset"') > 0"#,
+    )?;
+    let rows: Vec<(String, String)> = stmt
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    drop(stmt);
+    let mut update = c.prepare("UPDATE session_control SET configuration = ?1 WHERE id = ?2")?;
+    for (id, raw) in rows {
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        let Some(obj) = parsed.as_object_mut() else {
+            continue;
+        };
+        let Some(legacy) = obj.remove("appliedPreset") else {
+            continue;
+        };
+        if let Some(preset) = legacy.as_object() {
+            let name = preset
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("Role")
+                .to_owned();
+            let instruction = preset
+                .get("instruction")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let backend = preset
+                .get("model")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|model| {
+                    let connection_id = model.get("connectionId")?.as_str()?;
+                    let model_id = model.get("modelId")?.as_str()?;
+                    let mut map = serde_json::Map::new();
+                    map.insert("kind".into(), serde_json::Value::String("model".into()));
+                    map.insert(
+                        "connectionId".into(),
+                        serde_json::Value::String(connection_id.into()),
+                    );
+                    map.insert("modelId".into(), serde_json::Value::String(model_id.into()));
+                    if let Some(tier) = model.get("serviceTier").filter(|v| !v.is_null()) {
+                        map.insert("serviceTier".into(), tier.clone());
+                    }
+                    if let Some(thinking) = preset.get("thinkingLevel").filter(|v| !v.is_null()) {
+                        map.insert("thinkingLevel".into(), thinking.clone());
+                    }
+                    Some(serde_json::Value::Object(map))
+                });
+            let mut role = serde_json::Map::new();
+            role.insert(
+                "slug".into(),
+                serde_json::Value::String(role_slug_from_name(&name)),
+            );
+            role.insert("name".into(), serde_json::Value::String(name));
+            role.insert(
+                "description".into(),
+                serde_json::Value::String(String::new()),
+            );
+            role.insert("instruction".into(), serde_json::Value::String(instruction));
+            if let Some(backend) = backend {
+                role.insert("backend".into(), backend);
+            }
+            role.insert(
+                "permissions".into(),
+                serde_json::Value::String("inherit".into()),
+            );
+            role.insert("workspace".into(), serde_json::Value::String("same".into()));
+            role.insert("skills".into(), serde_json::Value::Array(Vec::new()));
+            obj.insert("appliedRole".into(), serde_json::Value::Object(role));
+        }
+        let updated = serde_json::to_string(&parsed)?;
+        update.execute(rusqlite::params![updated, id])?;
     }
     Ok(())
 }

@@ -182,7 +182,6 @@
   "Permission request": "Permission request",
   "Permission requests are disabled.": "Permission requests are disabled.",
   "Permissions have changed.": "Permissions have changed.",
-  "Presets": "Presets",
   "Publish": "Publish",
   "Publish as rev {rev}": "Publish as rev {rev}",
   "Publishing…": "Publishing…",
@@ -266,5 +265,10 @@
   "Working": "Working",
   "Working…": "Working…",
   "Workspace": "Workspace",
-  "You": "You"
+  "You": "You",
+  "None": "None",
+  "Read-only": "Read-only",
+  "Roles": "Roles",
+  "Workspace write": "Workspace write",
+  "Worktree": "Worktree"
 }

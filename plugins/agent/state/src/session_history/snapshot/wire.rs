@@ -229,6 +229,7 @@ mod tests {
             inventory: None,
             objects: 2,
             continuation: Some(Continuation::OrdinaryNativeV1),
+            applied_role: None,
         }
     }
     fn reference(bytes: &[u8]) -> ContentRef {

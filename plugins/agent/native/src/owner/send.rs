@@ -280,7 +280,13 @@ impl Owner {
         )
         .await?;
         let mut selection = selection.or_else(|| session.configuration.backend.clone());
-        if session.configuration.applied_preset.is_none() {
+        if session
+            .configuration
+            .applied_role
+            .as_ref()
+            .and_then(|r| r.backend.as_ref())
+            .is_none()
+        {
             selection = self.use_bot_model(parent, selection).await?;
         }
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
@@ -358,13 +364,18 @@ impl Owner {
             return Err("agent_executor_cannot_use_session_mcp".into());
         }
         let allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        let advertise_roles = allowed_tools
+            .as_deref()
+            .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
         let behavior = self.bot_behavior(
             id,
             self.capture_behavior(
                 (!host_bridge).then_some(&session.configuration.workspace),
+                Some(&session.configuration.workspace),
                 &snapshot,
                 language,
-                session.configuration.applied_preset.as_ref(),
+                session.configuration.applied_role.as_ref(),
+                advertise_roles,
             )
             .await?,
             &snapshot,

@@ -211,7 +211,7 @@ impl Owner {
             incognito,
             parent_session_id: parent_session_id.clone(),
             backend,
-            applied_preset: None,
+            applied_role: None,
             compaction_prompt: None,
             collaboration_mode: CollaborationMode::Agent,
             tools,

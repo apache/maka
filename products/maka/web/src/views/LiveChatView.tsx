@@ -39,6 +39,9 @@ import type {
   InteractionAnswer,
   InteractionRecord,
 } from '@sdk/runtime';
+import type { ServiceMethods } from '@sdk/methods';
+
+type RoleSummary = ServiceMethods['agent']['roles']['output']['roles'][number];
 import {
   ArrowLeft,
   ArrowUp,
@@ -2494,6 +2497,8 @@ function NewConversationDialog(props: {
   const [kind, setKind] = useState<'agent' | 'room'>('agent');
   const [title, setTitle] = useState('');
   const [workspaceKey, setWorkspaceKey] = useState('');
+  const [roles, setRoles] = useState<RoleSummary[]>([]);
+  const [roleSlug, setRoleSlug] = useState('');
   const [modelKey, setModelKey] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -2501,11 +2506,54 @@ function NewConversationDialog(props: {
   useEffect(() => {
     if (props.open) {
       setTitle('');
+      setRoleSlug('');
       setError('');
       setWorkspaceKey((prev) => prev || props.workspaces[0]?.key || '');
       setModelKey((prev) => prev || backendKey(props.models[0]?.selection) || '');
     }
   }, [props.open, props.workspaces, props.models]);
+
+  useEffect(() => {
+    if (!props.open) return;
+    let active = true;
+    const workspace = props.workspaces.find((w) => w.key === workspaceKey) ?? props.workspaces[0];
+    void props.rpc
+      .agentQuery('roles', { workspace: workspace?.selection ?? null })
+      .then((res) => {
+        if (!active) return;
+        setRoles(
+          res.roles.filter((item) => !item.overridden && item.availability.kind === 'available'),
+        );
+      })
+      .catch(() => {
+        if (active) setRoles([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [props.open, props.rpc, props.workspaces, workspaceKey]);
+
+  const selectRole = (slug: string) => {
+    setRoleSlug(slug);
+    if (!slug) return; // Honest clear: keep applied model selection.
+    const role = roles.find((item) => item.slug === slug);
+    const targetBackend = role?.backendDisplay?.backend ?? null;
+    if (targetBackend) {
+      const targetKey = backendKey(targetBackend);
+      if (props.models.some((choice) => backendKey(choice.selection) === targetKey)) {
+        setModelKey(targetKey);
+      }
+    }
+  };
+
+  const selectModel = (nextKey: string) => {
+    setModelKey(nextKey);
+    const activeRole = roles.find((item) => item.slug === roleSlug);
+    const targetBackend = activeRole?.backendDisplay?.backend ?? null;
+    if (targetBackend && backendKey(targetBackend) !== nextKey) {
+      setRoleSlug('');
+    }
+  };
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -2514,25 +2562,38 @@ function NewConversationDialog(props: {
       setError(props.tr('No workspace available on this computer.'));
       return;
     }
+    const role = kind === 'agent' ? (roles.find((item) => item.slug === roleSlug) ?? null) : null;
     const modelChoice =
       props.models.find((m) => backendKey(m.selection) === modelKey) ?? props.models[0] ?? null;
+    const targetWorkspace: AgentWorkspaceSelection =
+      role?.workspace === 'worktree' &&
+      (workspace.selection.kind === 'directory' || workspace.selection.kind === 'project')
+        ? { kind: 'isolated_git', path: workspace.selection.path }
+        : workspace.selection;
     setBusy(true);
     setError('');
     try {
       const res = await props.rpc.agentMutate('create', {
         incognito: false,
         kind,
-        presetId: null,
-        backend: kind === 'room' ? null : (modelChoice?.selection ?? null),
+        role: role?.slug ?? null,
+        roleLocation: role?.location ?? null,
+        backend:
+          kind === 'room' || role?.backendDisplay?.backend
+            ? null
+            : (modelChoice?.selection ?? null),
         automaticTitle: kind === 'agent' && !title.trim(),
         tools: null,
         title:
-          title.trim() || (kind === 'room' ? props.tr('New room') : props.tr('New conversation')),
+          title.trim() ||
+          (kind === 'room'
+            ? props.tr('New room')
+            : (role?.name ?? props.tr('New conversation'))),
         labels: [],
-        workspace: workspace.selection,
+        workspace: targetWorkspace,
       });
       if (res.kind !== 'created') {
-        setError(props.tr('Could not create conversation.'));
+        setError(('reason' in res && res.reason) || props.tr('Could not create conversation.'));
         return;
       }
       props.onCreated(res.session);
@@ -2603,12 +2664,40 @@ function NewConversationDialog(props: {
           </label>
         )}
 
+        {kind === 'agent' && roles.length > 0 && (
+          <label className="block space-y-1.5">
+            <span className="block text-xs font-medium text-secondary">{props.tr('Role')}</span>
+            <select
+              value={roleSlug}
+              onChange={(e) => selectRole(e.target.value)}
+              className="h-11 w-full rounded-[10px] border border-line bg-panel px-2.5 text-[13px] text-ink focus:border-accent focus:outline-none md:h-9"
+            >
+              <option value="">{props.tr('None')}</option>
+              {roles.map((role) => (
+                <option key={`${role.location}:${role.slug}`} value={role.slug}>
+                  {[
+                    role.name,
+                    role.permissions === 'read_only'
+                      ? props.tr('Read-only')
+                      : role.permissions === 'workspace_write'
+                        ? props.tr('Workspace write')
+                        : null,
+                    role.workspace === 'worktree' ? props.tr('Worktree') : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+
         {kind === 'agent' && props.models.length > 0 && (
           <label className="block space-y-1.5">
             <span className="block text-xs font-medium text-secondary">{props.tr('Model')}</span>
             <select
               value={modelKey}
-              onChange={(e) => setModelKey(e.target.value)}
+              onChange={(e) => selectModel(e.target.value)}
               className="h-11 w-full rounded-[10px] border border-line bg-panel px-2.5 text-[13px] text-ink focus:border-accent focus:outline-none md:h-9"
             >
               {props.models.map((choice) => {

@@ -111,7 +111,6 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         caller: Option<maka_agent_state::CallerFence>,
         purpose: Purpose,
-        preset: Option<presets::CreationFence>,
         configuration: F,
     ) -> Result<PreparedCreation, String>
     where
@@ -208,7 +207,6 @@ impl Owner {
                 Ok(Creation {
                     creation,
                     room,
-                    preset,
                     extra,
                     planned,
                     source,
@@ -227,7 +225,6 @@ impl Owner {
 struct Creation<S, B> {
     creation: S,
     room: Option<maka_agent_state::room::CreateRoom>,
-    preset: Option<presets::CreationFence>,
     extra: Option<(Option<usize>, B)>,
     planned: maka_agent_state::session_catalog::PlannedCatalog,
     source: DataSource,
@@ -319,18 +316,6 @@ where
             && let Some(receipt) = relay.inbox.read(connection)?
         {
             return Ok(reply_only(receipt));
-        }
-        if let Some(fence) = &self.preset
-            && let Some(reason) = fence.check(connection)?
-        {
-            let mut rejected = reply_only(creation_reply(reply_format, reason)?);
-            if let Some(relay) = &self.relay {
-                relay
-                    .inbox
-                    .record(connection, &rejected.value.reply, Some(&relay.material))?;
-                rejected.changed = true;
-            }
-            return Ok(rejected);
         }
         if let Some(caller) = &self.caller {
             let reason = match caller.status(connection)? {

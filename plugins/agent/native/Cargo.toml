@@ -89,6 +89,7 @@ tokio-util = { workspace = true, features = ["codec"] }
 tokio-tungstenite.workspace = true
 tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 uuid.workspace = true
+yaml-rust2 = { version = "0.13.2", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_System_Threading"] }
