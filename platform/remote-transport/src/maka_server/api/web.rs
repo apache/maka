@@ -344,8 +344,14 @@ impl Drop for OfferGuard<'_> {
     }
 }
 
-pub(super) fn router(router: Router<Api>, gateway: Arc<Gateway>) -> Router<Api> {
-    router
+const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
+
+pub(super) fn router(
+    router: Router<Api>,
+    gateway: Arc<Gateway>,
+    assets: Option<&'static [WebAsset]>,
+) -> Router<Api> {
+    let router = router
         .merge(
             Router::new()
                 .route(WEB_TICKET_PATH, post(issue))
@@ -357,13 +363,71 @@ pub(super) fn router(router: Router<Api>, gateway: Arc<Gateway>) -> Router<Api> 
             &format!("{WEB_HOST_STREAM_PATH}/{{offer}}"),
             get(host_stream),
         )
-        .layer(middleware::from_fn_with_state(gateway, cors))
+        .layer(middleware::from_fn_with_state(gateway, cors));
+    match assets {
+        Some(assets) => {
+            router.fallback(move |request: Request| async move { serve_asset(assets, request) })
+        }
+        None => router,
+    }
+}
+
+fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
+    if request.method() != Method::GET && request.method() != Method::HEAD {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let raw = request.uri().path();
+    if raw == "/api" || raw.starts_with("/api/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let normalized = if raw == "/" { "/index.html" } else { raw };
+    let asset = assets
+        .iter()
+        .find(|item| item.path == normalized)
+        .or_else(|| {
+            let last = normalized.rsplit('/').next().unwrap_or("");
+            (!last.contains('.'))
+                .then(|| assets.iter().find(|item| item.path == "/index.html"))
+                .flatten()
+        });
+    let Some(asset) = asset else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let cache = if asset.immutable {
+        "public, max-age=31536000, immutable"
+    } else {
+        "no-cache"
+    };
+    let body = if request.method() == Method::HEAD {
+        Body::empty()
+    } else {
+        Body::from(asset.bytes)
+    };
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, asset.content_type),
+            (CACHE_CONTROL, cache),
+            (header::CONTENT_SECURITY_POLICY, WEB_CSP),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        body,
+    )
+        .into_response()
 }
 
 async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
     let path = request.uri().path();
     let eligible = path == WEB_TICKET_PATH
+        || path == "/api/v1/whoami"
         || path == "/api/v1/directory"
+        || path == "/api/v1/invites"
+        || path == "/api/v1/hosts/revoke"
+        || path == "/api/v1/devices/join"
+        || path == "/api/v1/devices/revoke"
+        || path == "/api/v1/config/latest"
+        || path == "/api/v1/config/publish"
         || path.starts_with("/api/v1/mirror/");
     if !eligible {
         return next.run(request).await;

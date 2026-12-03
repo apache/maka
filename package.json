@@ -11,6 +11,7 @@
   "workspaces": [
     "packages/plugin-sdk",
     "products/maka/bundle",
+    "products/maka/web",
     "packages/cli"
   ],
   "scripts": {
@@ -29,6 +30,8 @@
     "zod": "4.6.7"
   },
   "overrides": {
-    "tinyglobby": "npm:glob@14.0.6"
+    "json-schema-to-typescript": {
+      "tinyglobby": "npm:glob@14.0.6"
+    }
   }
 }

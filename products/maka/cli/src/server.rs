@@ -27,12 +27,11 @@ use maka_host_runtime::{
     application::host::remote_access::{JoinServer, ServerTrust},
 };
 use maka_remote_transport::{
-    TlsTrust,
     maka_server::WebGatewayLimits,
     maka_server::{
         InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
         MirrorSessionCursor, MirrorSessionFilter, MirrorTranscriptCursor, PublishConfig,
-        RegisteredRootId, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig,
+        RegisteredRootId, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig, WebAsset,
     },
     server::RelayTls,
 };
@@ -180,20 +179,27 @@ pub(super) struct ServerUp {
     /// Destination for JSON notification POSTs.
     #[arg(long)]
     notify_webhook: Option<reqwest::Url>,
+    /// Serve the built-in Maka Web console and chat interface on this server.
+    #[arg(long)]
+    web: bool,
+    /// Allow plaintext HTTP control API and Web Gateway on non-loopback addresses
+    /// (for private encrypted networks such as Tailscale or WireGuard).
+    #[arg(long)]
+    allow_insecure_http: bool,
     /// Enable the HTTPS Web gateway and allow this browser Origin. Repeat to allow more.
     #[arg(long)]
     web_origin: Vec<String>,
     /// Maximum pending browser upgrades.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_handshakes: Option<NonZeroUsize>,
     /// Maximum live browser bridges.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_bridges: Option<NonZeroUsize>,
     /// Maximum outstanding browser tickets.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_tickets: Option<NonZeroUsize>,
     /// Maximum outstanding offers awaiting attach per Host.
-    #[arg(long, requires = "web_origin")]
+    #[arg(long)]
     web_host_offers: Option<NonZeroUsize>,
     /// Also run the selected Host in this process.
     #[arg(long, requires = "root")]
@@ -282,24 +288,34 @@ struct TrustArgs {
     /// Trust this CA certificate (DER) for the control API.
     #[arg(long)]
     ca_der: Option<PathBuf>,
+    /// Allow plaintext HTTP to non-loopback servers (for private encrypted networks
+    /// such as Tailscale or WireGuard).
+    #[arg(long)]
+    allow_insecure_http: bool,
 }
 
 impl TrustArgs {
-    async fn read_server_trust(self) -> Result<ServerTrust, HostError> {
-        if let Some(pin) = self.cert_sha256 {
+    async fn read_server_trust(self) -> Result<(ServerTrust, bool), HostError> {
+        let allow_insecure_http = self.allow_insecure_http;
+        let trust = if let Some(pin) = self.cert_sha256 {
             let mut bytes = [0; 32];
             hex::decode_to_slice(pin, &mut bytes)?;
-            Ok(ServerTrust::LeafSha256(bytes))
+            ServerTrust::LeafSha256(bytes)
         } else if let Some(path) = self.ca_der {
-            Ok(ServerTrust::CaDer(
-                crate::serve::remote_access::read_ca(path).await?,
-            ))
+            ServerTrust::CaDer(crate::serve::remote_access::read_ca(path).await?)
         } else {
-            Ok(ServerTrust::System)
-        }
+            ServerTrust::System
+        };
+        Ok((trust, allow_insecure_http))
     }
-    async fn read(self) -> Result<TlsTrust, HostError> {
-        Ok(membership::tls_trust(&self.read_server_trust().await?))
+
+    async fn client(self, server_url: &str) -> Result<MakaServerClient, HostError> {
+        let (trust, allow_insecure_http) = self.read_server_trust().await?;
+        MakaServerClient::new_with_insecure_http(
+            server_url,
+            membership::tls_trust(&trust),
+            allow_insecure_http,
+        )
     }
 }
 
@@ -313,8 +329,7 @@ impl ServerCommand {
                 file,
             }) => {
                 use tokio::io::AsyncReadExt;
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let mut data = Vec::new();
                 tokio::fs::File::open(file)
                     .await?
@@ -341,8 +356,7 @@ impl ServerCommand {
                 connection,
                 since_revision,
             }) => {
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let result = client
                     .latest_config(&connection.token, since_revision)
                     .await?;
@@ -350,8 +364,12 @@ impl ServerCommand {
                 Ok(())
             }
             Self::Invite(args) => {
-                let trust = args.trust.read_server_trust().await?;
-                let client = MakaServerClient::new(&args.server, membership::tls_trust(&trust))?;
+                let (trust, allow_insecure_http) = args.trust.read_server_trust().await?;
+                let client = MakaServerClient::new_with_insecure_http(
+                    &args.server,
+                    membership::tls_trust(&trust),
+                    allow_insecure_http,
+                )?;
                 let mut invite = client
                     .invite(
                         &args.admin_token,
@@ -413,7 +431,7 @@ impl ServerCommand {
                     }),
                 ..
             }) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 println!(
                     "{}",
                     serde_json::to_string(&client.revoke_host(&args.token, root_id).await?)?
@@ -429,7 +447,7 @@ impl ServerCommand {
                 let (server, token) = server
                     .zip(token)
                     .ok_or("listing Hosts requires --server and --token")?;
-                let client = MakaServerClient::new(&server, trust.read().await?)?;
+                let client = trust.client(&server).await?;
                 let directory = client.directory(&token).await?;
                 println!(
                     "{}",
@@ -438,7 +456,7 @@ impl ServerCommand {
                 Ok(())
             }
             Self::Devices(Devices::List(args)) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 let directory = client.directory(&args.token).await?;
                 println!(
                     "{}",
@@ -454,7 +472,7 @@ impl ServerCommand {
                 directory: args,
                 peer_id,
             }) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 println!(
                     "{}",
                     serde_json::to_string(&client.revoke(&args.token, peer_id).await?)?
@@ -462,7 +480,7 @@ impl ServerCommand {
                 Ok(())
             }
             Self::Projects(args) => {
-                let client = MakaServerClient::new(&args.server, args.trust.read().await?)?;
+                let client = args.trust.client(&args.server).await?;
                 println!(
                     "{}",
                     serde_json::to_string(&client.mirror_projects(&args.token).await?)?
@@ -471,8 +489,7 @@ impl ServerCommand {
             }
             Self::Sessions(args) => {
                 let connection = args.connection;
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let filter = MirrorSessionFilter {
                     repo_identity: args.repo_identity,
                     root_id: args.root_id,
@@ -498,8 +515,7 @@ impl ServerCommand {
                 cursor,
                 limit,
             } => {
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 let cursor = cursor
                     .as_deref()
                     .map(serde_json::from_str::<MirrorTranscriptCursor>)
@@ -525,8 +541,7 @@ impl ServerCommand {
                 query,
                 limit,
             } => {
-                let client =
-                    MakaServerClient::new(&connection.server, connection.trust.read().await?)?;
+                let client = connection.trust.client(&connection.server).await?;
                 println!(
                     "{}",
                     serde_json::to_string(
@@ -551,7 +566,7 @@ impl ServerUp {
                 self.api_https = Some(adjacent(relay)?);
             } else if let Some(relay) = self.http {
                 let mut api = adjacent(relay)?;
-                if !api.ip().is_loopback() {
+                if !self.allow_insecure_http && !api.ip().is_loopback() {
                     api.set_ip(if api.is_ipv4() {
                         std::net::Ipv4Addr::LOCALHOST.into()
                     } else {
@@ -608,6 +623,8 @@ impl ServerUp {
             limits: Default::default(),
             web_origins: self.web_origin,
             web_limits,
+            web_ui: self.web.then(embedded_web_assets),
+            allow_insecure_http: self.allow_insecure_http,
         })
         .await?;
         let initialize_host = async {
@@ -629,7 +646,14 @@ impl ServerUp {
                     ServerTrust::System
                 };
                 Ok(Some(
-                    membership::join_local(owner, &server, &ready.server_url, trust).await?,
+                    membership::join_local(
+                        owner,
+                        &server,
+                        &ready.server_url,
+                        trust,
+                        self.allow_insecure_http,
+                    )
+                    .await?,
                 ))
             } else {
                 Ok(None)
@@ -664,6 +688,21 @@ impl ServerUp {
     }
 }
 
+fn embedded_web_assets() -> &'static [WebAsset] {
+    static ASSETS: std::sync::LazyLock<Vec<WebAsset>> = std::sync::LazyLock::new(|| {
+        maka_server_web::ASSETS
+            .iter()
+            .map(|asset| WebAsset {
+                path: asset.path,
+                content_type: asset.content_type,
+                bytes: asset.bytes,
+                immutable: asset.immutable,
+            })
+            .collect()
+    });
+    ASSETS.as_slice()
+}
+
 async fn run_server(mut server: MakaServer, cancel: &CancellationToken) -> Result<(), HostError> {
     let result = tokio::select! {
         () = cancel.cancelled() => Ok(()),
@@ -689,13 +728,15 @@ impl HostJoin {
         use crate::host_client::HostClient;
         use std::io::ErrorKind;
 
+        let (trust, allow_insecure_http) = self.trust.read_server_trust().await?;
         let request = JoinServer {
             server_url: self.server_url,
             invite: self.token,
             name: self.name,
-            trust: self.trust.read_server_trust().await?,
+            trust,
             no_mirror: self.no_mirror,
             no_config_sync: self.no_config_sync,
+            allow_insecure_http,
         };
         let path = &self.root.root;
         let unavailable = |error: &HostError, kinds: &[ErrorKind]| {
