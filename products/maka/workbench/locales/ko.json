@@ -1403,7 +1403,6 @@
   "More scheduled tasks are available": "추가 자동화가 있습니다",
   "More source available": "추가 소스 있음",
   "Mosaic": "모자이크",
-  "Most OpenAI-compatible services expect a base URL ending in /v1, such as {example}.": "대부분의 OpenAI 호환 서비스는 기본 URL이 /v1로 끝납니다(예: {example}).",
   "Move left": "왼쪽으로 이동",
   "Move right": "오른쪽으로 이동",
   "Multiple plugins render the same tool presentation: {presentation}": "여러 플러그인이 동일한 도구 화면을 렌더링합니다: {presentation}",

@@ -20,7 +20,7 @@
 type EndpointDescriptor = { configurationSchema: unknown; configurationDefaults: unknown };
 
 /** The versioned example base a custom endpoint advertises, if any. */
-export function endpointExample(descriptor: EndpointDescriptor): string | undefined {
+function endpointExample(descriptor: EndpointDescriptor): string | undefined {
   const schema = descriptor.configurationSchema as {
     properties?: { baseUrl?: { examples?: unknown[] } };
   } | null;
@@ -32,23 +32,4 @@ export function baseUrlPlaceholder(descriptor: EndpointDescriptor): string {
   const defaults = descriptor.configurationDefaults as Record<string, unknown> | null;
   if (typeof defaults?.baseUrl === 'string' && defaults.baseUrl.trim()) return defaults.baseUrl;
   return endpointExample(descriptor) ?? 'https://…';
-}
-
-const apiPath = (value: string) => {
-  try {
-    const url = new URL(value.trim());
-    return /^https?:$/.test(url.protocol) ? url.pathname.replace(/\/+$/, '') : undefined;
-  } catch {
-    return undefined;
-  }
-};
-
-/**
- * The example to show when a bare host root is entered where the provider's
- * example is a `/v1` base. The entered value is never rewritten: some
- * services do serve their API at the root.
- */
-export function bareRootExample(descriptor: EndpointDescriptor, value: string): string | undefined {
-  const example = endpointExample(descriptor);
-  return example && apiPath(example) === '/v1' && apiPath(value) === '' ? example : undefined;
 }

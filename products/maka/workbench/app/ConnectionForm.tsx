@@ -38,7 +38,7 @@ import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/gener
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import type { ConnectionEditor, ModelSettingsOwner } from './settings';
 import { ConnectionLogin } from './ConnectionLogin';
-import { bareRootExample, baseUrlPlaceholder } from './connectionEndpoint';
+import { baseUrlPlaceholder } from './connectionEndpoint';
 import { ExternalAgentSection } from './ExternalAgentSettings';
 import { InlineCallout } from './Feedback';
 import { useHost } from './host';
@@ -84,15 +84,6 @@ const modelViewportHeight = () =>
 
 const blocked = (o: ModelSettingsOwner) =>
   o.busy() || o.loading() || !!o.openingProvider() || !o.pendingKnown() || o.pending().length > 0;
-
-const baseUrlNote = (form: ConnectionEditor) => {
-  const example = bareRootExample(form.provider.descriptor, form.baseUrl);
-  return example
-    ? tr('Most OpenAI-compatible services expect a base URL ending in /v1, such as {example}.', {
-        example,
-      })
-    : undefined;
-};
 
 const submitConnection = (owner: ModelSettingsOwner) => () => {
   const form = owner.editor();
@@ -429,7 +420,6 @@ function ConnectionStandardForm(props: {
               value={form().baseUrl}
               autoFocus={props.autoFocus() && !keyed()}
               placeholder={baseUrlPlaceholder(form().provider.descriptor)}
-              note={baseUrlNote(form())}
               change={(text) => owner.edit('baseUrl', text)}
               onSubmit={submit}
               disabled={disabled()}

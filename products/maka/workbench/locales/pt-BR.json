@@ -1403,7 +1403,6 @@
   "More scheduled tasks are available": "Há mais automações disponíveis",
   "More source available": "Há mais código-fonte disponível",
   "Mosaic": "Mosaico",
-  "Most OpenAI-compatible services expect a base URL ending in /v1, such as {example}.": "A maioria dos serviços compatíveis com a OpenAI espera uma URL base terminada em /v1, por exemplo {example}.",
   "Move left": "Mover para a esquerda",
   "Move right": "Mover para a direita",
   "Multiple plugins render the same tool presentation: {presentation}": "Vários plugins renderizam a mesma apresentação de ferramenta: {presentation}",
