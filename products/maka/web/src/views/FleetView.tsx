@@ -32,7 +32,7 @@ import {
 import { buildHostJoinCommand, buildServerInviteLink } from '../lib/crypto';
 
 type RevokeTarget =
-  | { kind: 'host'; id: string; name: string }
+  | { kind: 'host'; id: string; name: string; purgeMirror: boolean }
   | { kind: 'device'; id: string; name: string };
 
 function shortId(id: string): string {
@@ -136,7 +136,7 @@ export function FleetView(props: {
     setRevokeError('');
     try {
       if (revokeTarget.kind === 'host') {
-        await props.api.revokeHost(revokeTarget.id);
+        await props.api.revokeHost(revokeTarget.id, isAdmin && revokeTarget.purgeMirror);
       } else {
         await props.api.revokeDevice(revokeTarget.id);
       }
@@ -251,6 +251,7 @@ export function FleetView(props: {
                             kind: 'host',
                             id: host.rootId,
                             name: host.displayName,
+                            purgeMirror: false,
                           });
                         }}
                         className="inline-flex h-11 items-center gap-1.5 rounded-lg px-3 text-xs font-medium text-muted transition-colors hover:bg-card-raised hover:text-danger md:h-8 md:px-2.5"
@@ -486,7 +487,9 @@ export function FleetView(props: {
       <ModalDialog
         open={Boolean(revokeTarget)}
         onOpenChange={(open) => {
-          if (!open) setRevokeTarget(null);
+          if (!open) {
+            setRevokeTarget(null);
+          }
         }}
         title={revokeTarget ? props.tr('Revoke {name}?', { name: revokeTarget.name }) : ''}
         closeLabel={props.tr('Close')}
@@ -495,6 +498,30 @@ export function FleetView(props: {
           <p className="text-[13px] text-secondary">
             {props.tr('Active connections will be disconnected immediately.')}
           </p>
+          {isAdmin && revokeTarget?.kind === 'host' && (
+            <label className="flex cursor-pointer items-start gap-2.5 rounded-lg bg-card px-3 py-2.5 text-[13px] text-secondary">
+              <input
+                type="checkbox"
+                checked={revokeTarget.purgeMirror}
+                onChange={(e) =>
+                  setRevokeTarget((prev) =>
+                    prev?.kind === 'host' ? { ...prev, purgeMirror: e.target.checked } : prev,
+                  )
+                }
+                className="mt-0.5 h-4 w-4 shrink-0 rounded accent-accent"
+              />
+              <span className="space-y-0.5">
+                <span className="block font-medium text-ink">
+                  {props.tr('Also delete mirrored history on this server')}
+                </span>
+                <span className="block text-xs text-muted">
+                  {props.tr(
+                    'Frees server disk space immediately. Local conversations on that computer are unaffected.',
+                  )}
+                </span>
+              </span>
+            </label>
+          )}
           {revokeError && (
             <div role="alert" className="rounded-lg bg-surface px-3 py-2 text-[13px] text-danger">
               {revokeError}

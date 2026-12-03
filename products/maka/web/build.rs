@@ -46,7 +46,9 @@ fn main() {
     watch_path(&crate_dir.join("vite.config.ts"));
     watch_path(&crate_dir.join("scripts/build.mjs"));
     watch_tree(&crate_dir.join("src"));
+    watch_tree(&crate_dir.join("locales"));
     watch_path(&repo_root.join("plugins/shared/makaServer.ts"));
+    watch_path(&repo_root.join("packages/plugin-sdk/src/i18n.ts"));
 
     let vite_bin = deps_root.join("node_modules/vite/bin/vite.js");
     assert!(

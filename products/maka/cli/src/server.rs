@@ -19,7 +19,7 @@
 
 mod membership;
 
-pub(super) use membership::{Membership, enroll, enroll_builtin_local};
+pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
 
 use clap::{Args, Subcommand, ValueEnum};
 use maka_host_runtime::{
@@ -29,9 +29,11 @@ use maka_host_runtime::{
 use maka_remote_transport::{
     maka_server::WebGatewayLimits,
     maka_server::{
-        InviteRequest, InviteRole, MakaServer, MakaServerClient, MakaServerConfig,
-        MirrorSessionCursor, MirrorSessionFilter, MirrorTranscriptCursor, PublishConfig,
-        RegisteredRootId, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig, WebAsset,
+        ExcludeSessionRequest, HostMirrorPauseRequest, InviteRequest, InviteRole, MakaServer,
+        MakaServerClient, MakaServerConfig, MirrorSessionCursor, MirrorSessionFilter,
+        MirrorTranscriptCursor, PruneOrphansRequest, PublishConfig, RegisteredRootId,
+        RestoreSessionRequest, SHARED_CONFIG_BYTES, ServerPeerId, SharedConfig,
+        StoragePolicyPreviewRequest, StoragePolicyUpdateRequest, WebAsset,
     },
     server::RelayTls,
 };
@@ -77,6 +79,9 @@ pub(super) enum ServerCommand {
         #[arg(long)]
         limit: Option<u32>,
     },
+    /// Inspect and clean up server mirror storage and retention policy.
+    #[command(subcommand)]
+    Storage(StorageCommand),
 }
 
 #[derive(Args)]
@@ -99,7 +104,96 @@ enum HostAction {
         directory: DirectoryArgs,
         #[arg(long)]
         root_id: RegisteredRootId,
+        /// Also delete mirrored history for this computer from the server.
+        #[arg(long)]
+        purge_mirror: bool,
     },
+}
+
+#[derive(Subcommand)]
+pub(super) enum StorageCommand {
+    /// Show mirror disk usage, per-computer breakdown, policy, and largest sessions.
+    Status(DirectoryArgs),
+    /// Update (or preview) global retention policy and prune matching idle sessions.
+    Policy {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        /// Retain sessions updated within the last N days (1-3650). Omit with --keep-forever to retain all.
+        #[arg(long, conflicts_with = "keep_forever")]
+        retention_days: Option<u32>,
+        /// Retain sessions indefinitely.
+        #[arg(long)]
+        keep_forever: bool,
+        /// Skip mirroring archived sessions and remove existing archived copies.
+        #[arg(long, conflicts_with = "include_archived")]
+        exclude_archived: bool,
+        /// Include archived sessions in the mirror.
+        #[arg(long, conflicts_with = "exclude_archived")]
+        include_archived: bool,
+        /// Preview matching sessions without modifying policy or deleting data.
+        #[arg(long)]
+        dry_run: bool,
+        /// Skip database compaction (VACUUM) after pruning.
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Pause mirroring for a computer and clear its mirrored history on the server.
+    Pause {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        /// Keep existing mirrored copies while pausing future updates.
+        #[arg(long)]
+        keep_existing: bool,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Resume mirroring for a paused computer.
+    Resume {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+    },
+    /// Delete mirrored history for a revoked, orphan, or paused computer.
+    DeleteHost {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Delete residual mirrored history for all revoked and orphan computers.
+    PruneOrphans {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Remove a single session from the server mirror and exclude it from future mirroring.
+    ExcludeSession {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        no_compact: bool,
+    },
+    /// Restore mirroring for a previously excluded session.
+    RestoreSession {
+        #[command(flatten)]
+        connection: DirectoryArgs,
+        #[arg(long)]
+        root_id: RegisteredRootId,
+        #[arg(long)]
+        session_id: String,
+    },
+    /// Optimize search index and compact mirror.sqlite (VACUUM) to reclaim disk space.
+    Compact(DirectoryArgs),
 }
 
 #[derive(Subcommand)]
@@ -428,13 +522,18 @@ impl ServerCommand {
                     Some(HostAction::Revoke {
                         directory: args,
                         root_id,
+                        purge_mirror,
                     }),
                 ..
             }) => {
                 let client = args.trust.client(&args.server).await?;
                 println!(
                     "{}",
-                    serde_json::to_string(&client.revoke_host(&args.token, root_id).await?)?
+                    serde_json::to_string(
+                        &client
+                            .revoke_host_with_options(&args.token, root_id, purge_mirror)
+                            .await?
+                    )?
                 );
                 Ok(())
             }
@@ -552,6 +651,177 @@ impl ServerCommand {
                 );
                 Ok(())
             }
+            Self::Storage(cmd) => match cmd {
+                StorageCommand::Status(args) => {
+                    let client = args.trust.client(&args.server).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string(&client.storage_overview(&args.token).await?)?
+                    );
+                    Ok(())
+                }
+                StorageCommand::Policy {
+                    connection,
+                    retention_days,
+                    keep_forever,
+                    exclude_archived,
+                    include_archived,
+                    dry_run,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let preserve_retention = !keep_forever && retention_days.is_none();
+                    let days = if keep_forever { None } else { retention_days };
+                    let exclude_archived = if exclude_archived {
+                        Some(true)
+                    } else if include_archived {
+                        Some(false)
+                    } else {
+                        None
+                    };
+                    if dry_run {
+                        let out = client
+                            .storage_policy_preview(
+                                &connection.token,
+                                &StoragePolicyPreviewRequest {
+                                    retention_days: days,
+                                    preserve_retention,
+                                    exclude_archived,
+                                },
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string(&out)?);
+                    } else {
+                        let out = client
+                            .storage_update_policy(
+                                &connection.token,
+                                &StoragePolicyUpdateRequest {
+                                    retention_days: days,
+                                    preserve_retention,
+                                    exclude_archived,
+                                    compact: !no_compact,
+                                },
+                            )
+                            .await?;
+                        println!("{}", serde_json::to_string(&out)?);
+                    }
+                    Ok(())
+                }
+                StorageCommand::Pause {
+                    connection,
+                    root_id,
+                    keep_existing,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_set_host_pause(
+                            &connection.token,
+                            &root_id,
+                            &HostMirrorPauseRequest {
+                                paused: true,
+                                purge_existing: !keep_existing,
+                                compact: !no_compact,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::Resume {
+                    connection,
+                    root_id,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_set_host_pause(
+                            &connection.token,
+                            &root_id,
+                            &HostMirrorPauseRequest {
+                                paused: false,
+                                purge_existing: false,
+                                compact: false,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::DeleteHost {
+                    connection,
+                    root_id,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_delete_host(&connection.token, &root_id, !no_compact)
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::PruneOrphans {
+                    connection,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_prune_orphans(
+                            &connection.token,
+                            &PruneOrphansRequest {
+                                compact: !no_compact,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::ExcludeSession {
+                    connection,
+                    root_id,
+                    session_id,
+                    no_compact,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_exclude_session(
+                            &connection.token,
+                            &ExcludeSessionRequest {
+                                root_id,
+                                session_id,
+                                compact: !no_compact,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::RestoreSession {
+                    connection,
+                    root_id,
+                    session_id,
+                } => {
+                    let client = connection.trust.client(&connection.server).await?;
+                    let out = client
+                        .storage_restore_session(
+                            &connection.token,
+                            &RestoreSessionRequest {
+                                root_id,
+                                session_id,
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string(&out)?);
+                    Ok(())
+                }
+                StorageCommand::Compact(args) => {
+                    let client = args.trust.client(&args.server).await?;
+                    println!(
+                        "{}",
+                        serde_json::to_string(&client.storage_compact(&args.token).await?)?
+                    );
+                    Ok(())
+                }
+            },
         }
     }
 }

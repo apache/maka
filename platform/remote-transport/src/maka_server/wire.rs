@@ -181,6 +181,8 @@ pub struct RevokeDeviceRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeHostRequest {
     pub root_id: RegisteredRootId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purge_mirror: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +206,9 @@ pub use mirror::*;
 mod config;
 pub(super) use config::MAX_CONFIG_REVISION;
 pub use config::*;
+
+mod storage;
+pub use storage::*;
 
 mod web;
 pub use web::*;

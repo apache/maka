@@ -44,7 +44,7 @@ use maka_host_runtime::{
 };
 use maka_remote_transport::maka_server::{
     MakaServerClient, MirrorActivity, MirrorApproval, MirrorApprovals, MirrorDelta, MirrorProject,
-    MirrorPush, MirrorPushed, MirrorSession, MirrorSessionKind,
+    MirrorPush, MirrorPushed, MirrorSession, MirrorSessionKind, MirrorSyncPolicy,
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
@@ -110,6 +110,7 @@ pub(super) async fn run(
         projects: BTreeMap::new(),
         sessions: BTreeMap::new(),
         settings: None,
+        server_policy: MirrorSyncPolicy::default(),
         project_refresh: Instant::now(),
         catalog_dirty: true,
         project_records: Vec::new(),
@@ -134,13 +135,21 @@ pub(super) async fn run(
                     source = None;
                     return Ok(());
                 }
+                if publisher.server_policy.paused && publisher.sessions.is_empty() {
+                    source = None;
+                    return Ok(());
+                }
                 if source.is_none() {
                     source = Some(
                         Source::open(store, socket, host.epoch(), &settings_path, stop).await?,
                     );
                 }
                 let source = source.as_mut().expect("opened mirror source");
-                publisher.refresh(source, settings, status).await
+                if publisher.server_policy.paused {
+                    publisher.retract_while_paused(source, settings).await
+                } else {
+                    publisher.refresh(source, settings, status).await
+                }
             })
             .await;
         match result {
@@ -324,6 +333,7 @@ struct Publisher<'a> {
     projects: BTreeMap<String, Option<MirrorProject>>,
     sessions: BTreeMap<String, Option<KnownSession>>,
     settings: Option<Settings>,
+    server_policy: MirrorSyncPolicy,
     project_refresh: Instant,
     catalog_dirty: bool,
     project_records: Vec<ProjectRecord>,
@@ -332,6 +342,11 @@ struct Publisher<'a> {
 impl Publisher<'_> {
     async fn reconcile(&mut self) -> Result<bool, HostError> {
         let status = self.client.mirror_sync(self.token, self.cursor).await?;
+        let next_policy = status.policy.unwrap_or_default();
+        if next_policy != self.server_policy {
+            self.server_policy = next_policy;
+            self.catalog_dirty = true;
+        }
         if let Some(inventory) = status.inventory {
             self.cursor = status.cursor;
             self.projects = inventory
@@ -389,6 +404,32 @@ impl Publisher<'_> {
         Ok(())
     }
 
+    async fn retract_while_paused(
+        &mut self,
+        source: &mut Source<'_>,
+        settings: Settings,
+    ) -> Result<(), HostError> {
+        let settings_changed = self.settings.as_ref() != Some(&settings);
+        let data_changed = source.changes.has_changed()?;
+        if data_changed {
+            source.changes.borrow_and_update();
+        }
+        self.catalog_dirty |= data_changed || settings_changed;
+        if self.catalog_dirty {
+            let local_permitted = source.catalog(&settings).await?;
+            let removed: Vec<_> = self
+                .sessions
+                .keys()
+                .filter(|id| !local_permitted.contains_key(*id))
+                .cloned()
+                .collect();
+            self.remove_sessions(&removed).await?;
+            self.catalog_dirty = false;
+        }
+        self.settings = Some(settings);
+        Ok(())
+    }
+
     async fn refresh(
         &mut self,
         source: &mut Source<'_>,
@@ -411,15 +452,18 @@ impl Publisher<'_> {
                 .cloned()
                 .collect::<Vec<_>>();
             self.remove_sessions(&excluded).await?;
-            let current = source.catalog(&settings).await?;
+            let local_permitted = source.catalog(&settings).await?;
+            // Only emit removals for sessions deleted or excluded locally; server-side retention
+            // policies are enforced using the server's own clock so a skewed Host clock cannot
+            // delete unexpired mirrored copies.
             let removed: Vec<_> = self
                 .sessions
                 .keys()
-                .filter(|id| !current.contains_key(*id))
+                .filter(|id| !local_permitted.contains_key(*id))
                 .cloned()
                 .collect();
             self.remove_sessions(&removed).await?;
-            sessions = Some(current);
+            sessions = Some(local_permitted);
         }
         let refresh_projects = self.project_refresh <= Instant::now() || settings_changed;
         if refresh_projects || self.catalog_dirty {
@@ -435,7 +479,26 @@ impl Publisher<'_> {
             }
         }
         if let Some(sessions) = sessions {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             for (_, item) in sessions {
+                let already_mirrored = self.sessions.contains_key(&item.session.session_id);
+                let active = item.session.activity != MirrorActivity::Idle;
+                // Only skip uploading sessions that are not yet on the server; for already-mirrored
+                // sessions, always deliver metadata updates (such as archiving) so the server
+                // enforces policy with its own clock and rotates synced_cursor on deletion.
+                if !already_mirrored
+                    && !self.server_policy.permits_session(
+                        &item.session.session_id,
+                        item.session.archived,
+                        active,
+                        item.session.updated_at_ms,
+                        now_ms,
+                    )
+                {
+                    continue;
+                }
                 self.refresh_session(source, item).await?;
             }
             self.catalog_dirty = false;

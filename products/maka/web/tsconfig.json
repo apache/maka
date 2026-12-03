@@ -9,6 +9,8 @@
     "noEmit": true,
     "skipLibCheck": true,
     "isolatedModules": true,
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true,
     "paths": {
       "@shared/*": ["../../../plugins/shared/*"],
       "@sdk/*": ["../../../packages/plugin-sdk/src/generated/*"]

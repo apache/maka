@@ -331,6 +331,8 @@ impl MakaServer {
             .await??;
             let (store, worker, admin_token) =
                 directory::Store::open(&state_dir, options.admin_token).await?;
+            // Replay any crash-interrupted directory->mirror storage mutations before serving traffic.
+            store.mirror.replay_pending_ops(&store).await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 relay_urls,
                 store,
@@ -370,6 +372,71 @@ impl MakaServer {
             });
             send
         });
+        {
+            // Periodically enforce server-side retention policy and reclaim large freelists.
+            let sweep_store = store.clone();
+            let sweep_stop = stop.clone();
+            tasks.spawn(async move {
+                const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+                const AUTO_COMPACT_MIN_BYTES: u64 = 4 * 1024 * 1024;
+                loop {
+                    tokio::select! {
+                        () = sweep_stop.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                    }
+                    if let Err(error) = sweep_store.mirror.replay_pending_ops(&sweep_store).await {
+                        tracing::warn!(%error, "mirror pending ops replay failed during sweep");
+                    }
+                    let _ = sweep_store
+                        .mirror
+                        .with_directory_and_connection(
+                            &sweep_store,
+                            |db, now| {
+                                let policy = directory::storage::get_global_policy(db)?;
+                                let excluded = directory::storage::list_excluded_pairs(db)?;
+                                Ok((policy, excluded, now))
+                            },
+                            |db, path, (policy, excluded, now)| {
+                                if policy.retention_days.is_none()
+                                    && !policy.exclude_archived
+                                    && excluded.is_empty()
+                                {
+                                    return Ok(());
+                                }
+                                let mut removed_total = 0u64;
+                                {
+                                    let tx = db.transaction()?;
+                                    let (pruned_sessions, _) = mirror::storage::prune_by_policy(
+                                        &tx,
+                                        policy.retention_days,
+                                        policy.exclude_archived,
+                                        now,
+                                    )?;
+                                    removed_total = removed_total.saturating_add(pruned_sessions);
+                                    for (root_id, session_id) in &excluded {
+                                        let (removed, _, _) = mirror::storage::delete_session(
+                                            &tx, root_id, session_id,
+                                        )?;
+                                        removed_total = removed_total.saturating_add(removed);
+                                    }
+                                    tx.commit()?;
+                                }
+                                if removed_total > 0 {
+                                    let (active, reclaimable) = mirror::storage::page_metrics(db)?;
+                                    let total = active.saturating_add(reclaimable);
+                                    if reclaimable >= AUTO_COMPACT_MIN_BYTES
+                                        && reclaimable.saturating_mul(4) >= total
+                                    {
+                                        let _ = mirror::storage::best_effort_compact(db, path);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await;
+                }
+            });
+        }
         let api = api::Api {
             limits: options.limits,
             store,
@@ -482,7 +549,12 @@ fn url_at(address: SocketAddr, advertise_host: Option<&str>, https: bool) -> Res
     let scheme = if https { "https" } else { "http" };
     let mut url = Url::parse(&format!("{scheme}://{address}/"))?;
     if let Some(host) = advertise_host {
-        url.set_host(Some(host))?;
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            url.set_ip_host(ip)
+                .map_err(|()| "invalid advertise IP host")?;
+        } else {
+            url.set_host(Some(host))?;
+        }
     }
     if url.host().is_none() || (advertise_host.is_none() && address.ip().is_unspecified()) {
         return Err("a wildcard listener requires a public hostname or IP".into());

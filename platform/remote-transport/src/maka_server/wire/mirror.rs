@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use super::RegisteredRootId;
+use super::{MirrorSyncPolicy, RegisteredRootId};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -151,6 +151,9 @@ pub struct MirrorSync {
     pub mirror_enabled: bool,
     /// Returned when the caller's cursor differs, so it can reconcile deletions.
     pub inventory: Option<MirrorInventory>,
+    /// Server-side mirror storage policy effective for this Host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<MirrorSyncPolicy>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

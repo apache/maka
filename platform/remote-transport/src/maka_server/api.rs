@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 
 mod config;
 mod mirror;
+mod storage;
 pub(super) mod web;
 
 #[derive(Clone)]
@@ -137,7 +138,8 @@ pub(super) fn router(api: Api, https: bool, web_ui: Option<&'static [WebAsset]>)
         .route("/api/v1/hosts/offline", post(offline))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(mirror::router())
-        .merge(config::router());
+        .merge(config::router())
+        .merge(storage::router());
     let mount_web = https || web_ui.is_some();
     match api.web.as_ref().filter(|_| mount_web) {
         Some(gateway) => web::router(router, gateway.clone(), web_ui).with_state(api),
@@ -274,19 +276,59 @@ async fn revoke_host(
 ) -> ApiResult<Json<Revoked>> {
     let token = TokenHash::new(bearer(&headers)?);
     let web = api.web;
+    let purge_mirror = request.purge_mirror;
+    let root_for_mirror = request.root_id.clone();
+    // Single lock order (mirror permit -> directory tx -> mirror op): finishes any previously
+    // admitted mirror write, enforces Admin authority BEFORE side effects when purge_mirror=true,
+    // and purges mirror rows atomically without TOCTOU races.
     let revoked = api
         .store
-        .transaction(move |db, now| {
-            let root = request.root_id.clone();
-            let revoked = directory::revoke_host(db, token, request, now)?;
-            if let Some(gateway) = web {
-                gateway.disconnect_host(&root);
-            }
-            Ok(revoked)
-        })
+        .mirror
+        .with_directory_outbox_and_connection(
+            &api.store,
+            move |db, now| {
+                if purge_mirror {
+                    directory::storage::require_admin(db, token)?;
+                }
+                let root = request.root_id.clone();
+                let revoked = directory::revoke_host(db, token, request, now)?;
+                if let Some(gateway) = web {
+                    gateway.disconnect_host(&root);
+                }
+                let op_ids = if purge_mirror {
+                    directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
+                    vec![directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::DeleteRoot,
+                        Some(root.as_str()),
+                        None,
+                        now,
+                    )?]
+                } else {
+                    Vec::new()
+                };
+                Ok((revoked, op_ids))
+            },
+            move |db, path, revoked, op_ids| {
+                if !purge_mirror {
+                    return Ok(revoked);
+                }
+                let (removed_roots, removed_sessions, _) = {
+                    let tx = db.transaction()?;
+                    for &op_id in op_ids {
+                        let _ = super::mirror::storage::claim_pending_op(&tx, op_id)?;
+                    }
+                    let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
+                    tx.commit()?;
+                    purged
+                };
+                if removed_roots > 0 || removed_sessions > 0 {
+                    let _ = super::mirror::storage::best_effort_compact(db, path);
+                }
+                Ok(revoked)
+            },
+        )
         .await?;
-    // Finish any previously admitted mirror write before acknowledging revocation.
-    api.store.mirror.transaction(|_| Ok(())).await?;
     Ok(Json(revoked))
 }
 
