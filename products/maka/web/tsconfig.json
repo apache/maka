@@ -10,7 +10,8 @@
     "skipLibCheck": true,
     "isolatedModules": true,
     "paths": {
-      "@shared/*": ["../../../plugins/shared/*"]
+      "@shared/*": ["../../../plugins/shared/*"],
+      "@sdk/*": ["../../../packages/plugin-sdk/src/generated/*"]
     }
   },
   "include": ["src", "vite.config.ts"]
