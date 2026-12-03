@@ -42,6 +42,7 @@ const SOURCES: &[&str] = &[
     "products/maka/workbench/app/CapabilityRequest.tsx",
     "products/maka/workbench/tests/fixtures/composer-completion.tsx",
     "products/maka/workbench/tests/fixtures/computer-stage.tsx",
+    "products/maka/workbench/tests/fixtures/general-dictation-settings.tsx",
     "products/maka/workbench/tests/fixtures/inline-dictation.tsx",
     "products/maka/workbench/tests/fixtures/messages-dock.tsx",
     "products/maka/workbench/tests/fixtures/discovery.tsx",

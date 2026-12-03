@@ -22,6 +22,7 @@ import { appIconLabel } from './appIconCatalog';
 import { appIcons, supportsAppIcon } from './appIcons';
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
+import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import { dictationPreferences as dictation } from './dictationPreferences';
 import { colorScheme, Image, inputAction, platform, signal, Text, View } from 'nsh';
 import { Button, Menu, MenuItem } from 'nsh/base';
@@ -310,6 +311,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
 }
 
 function DictationSettings(props: { addConnection(): void }) {
+  void dictation.initialize();
   if (dictation.enabled()) void dictation.refresh().catch((e) => dictation.error.set(String(e)));
   return (
     <SettingsBody>
@@ -323,6 +325,7 @@ function DictationSettings(props: { addConnection(): void }) {
             onPress={() => void dictation.save('enabled', String(!dictation.enabled()))}
           />
         </SettingsAnchor>
+        <DictationMicrophoneSelect />
       </SettingsSection>
       <If when={dictation.enabled()}>
         <SettingsSection>

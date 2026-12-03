@@ -18,6 +18,7 @@
  */
 
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import test from 'node:test';
 import { dictateIntoDraft, speechEndpoint } from '../app/composerDictation.ts';
 
@@ -98,4 +99,31 @@ test('silence or a single click never submits an empty launcher recording', () =
   limit(0, 0.8);
   limit(180, 0.8);
   assert.equal(limit(120000, -1), 'finish');
+});
+
+test('general settings search catalog exposes microphone alongside dictation', async () => {
+  const appRoot = new URL('../app/', import.meta.url);
+  const hooks = registerHooks({
+    resolve(specifier, context, next) {
+      if (context.parentURL?.startsWith(appRoot.href) && specifier === './locale') {
+        return {
+          url: `data:text/javascript,${encodeURIComponent(
+            'export const tr = (key) => key; export const searchLabels = (key) => [key];',
+          )}`,
+          shortCircuit: true,
+        };
+      }
+      return next(specifier, context);
+    },
+  });
+  try {
+    const { settingsItems } = await import(new URL('settingsSearchCatalog.ts', appRoot));
+    const generalMic = settingsItems('general').find((item) => item.id === 'microphone');
+    assert.ok(generalMic);
+    assert.equal(generalMic.title, 'Microphone');
+    assert.ok(generalMic.keywords.includes('Microphone'));
+    assert.ok(generalMic.keywords.includes('麦克风'));
+  } finally {
+    hooks.deregister();
+  }
 });

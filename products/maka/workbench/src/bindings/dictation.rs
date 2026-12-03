@@ -22,7 +22,10 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nsh_core::prelude::*;
 #[cfg(target_os = "macos")]
 use std::ffi::{CStr, CString, c_char, c_void};
-use std::sync::{Arc, OnceLock};
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::Duration;
 #[cfg(target_os = "macos")]
 use tokio::sync::oneshot;
@@ -112,6 +115,69 @@ pub(super) fn legacy_key() -> bool {
     }
 }
 
+fn cancel_recording(
+    recorded: &AtomicBool,
+    cancelled: &CancellationToken,
+    wav_path: &std::path::Path,
+    stop: impl FnOnce(),
+) {
+    let was_cancelled = cancelled.is_cancelled();
+    cancelled.cancel();
+    let was_recorded = recorded.swap(false, Ordering::AcqRel);
+    if !was_cancelled && !was_recorded {
+        stop();
+    }
+    let _ = std::fs::remove_file(wav_path);
+}
+
+async fn finish_audio<S, SFut, T, TFut>(
+    wav_path: &std::path::Path,
+    recorded: &AtomicBool,
+    cancelled: &CancellationToken,
+    stop_recording: S,
+    transcribe_audio: T,
+) -> Result<String, String>
+where
+    S: FnOnce() -> SFut,
+    SFut: std::future::Future<Output = Result<bool, String>>,
+    T: FnOnce(Vec<u8>) -> TFut,
+    TFut: std::future::Future<Output = Result<String, String>>,
+{
+    if cancelled.is_cancelled() {
+        return Err("Dictation cancelled".into());
+    }
+    if !recorded.load(Ordering::Acquire) {
+        let stopped = tokio::select! {
+            biased;
+            _ = cancelled.cancelled() => return Err("Dictation cancelled".into()),
+            result = stop_recording() => result?,
+        };
+        if !stopped {
+            return Err("dictation.error.no_audio_recorded".into());
+        }
+        if cancelled.is_cancelled() {
+            return Err("Dictation cancelled".into());
+        }
+        let has_audio = tokio::fs::metadata(wav_path)
+            .await
+            .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+        if !has_audio {
+            return Err("dictation.error.no_audio_recorded".into());
+        }
+        recorded.store(true, Ordering::Release);
+    }
+    tokio::select! {
+        biased;
+        _ = cancelled.cancelled() => Err("Dictation cancelled".into()),
+        result = async {
+            let wav = tokio::fs::read(wav_path)
+                .await
+                .map_err(|e| e.to_string())?;
+            transcribe_audio(wav).await
+        } => result,
+    }
+}
+
 #[class]
 pub struct MessageDictation {
     owner: Arc<Owner>,
@@ -121,6 +187,7 @@ pub struct MessageDictation {
     #[cfg(target_os = "macos")]
     path: CString,
     key: OnceLock<String>,
+    recorded: Arc<AtomicBool>,
     cancelled: CancellationToken,
 }
 
@@ -144,6 +211,7 @@ impl MessageDictation {
             #[cfg(target_os = "macos")]
             path,
             key: OnceLock::new(),
+            recorded: Arc::new(AtomicBool::new(false)),
             cancelled: CancellationToken::new(),
         })
     }
@@ -249,52 +317,81 @@ impl MessageDictation {
     }
 
     pub fn cancel(&self) {
-        self.cancelled.cancel();
-        self.stop();
+        cancel_recording(
+            &self.recorded,
+            &self.cancelled,
+            &self.directory.path().join("speech.wav"),
+            || self.stop(),
+        );
     }
 
     pub async fn finish(this: Instance<Self>) -> Result<String, String> {
-        #[cfg(target_os = "macos")]
-        {
-            // Wait until the input queue has stopped and the WAV is finalized.
-            let (tx, rx) = oneshot::channel::<f64>();
-            this.with(|r| unsafe {
-                maka_record_stop(
-                    r.path.as_ptr(),
-                    Box::into_raw(Box::new(tx)).cast(),
-                    Some(sampled),
-                )
-            });
-            if rx.await.map_err(|e| e.to_string())? < 0.0 {
-                return Err("dictation.error.no_audio_recorded".into());
-            }
-        }
-        let (owner, directory, key, model, cancelled) = this.with(|r| {
+        let (owner, directory, key, model, recorded, cancelled, path) = this.with(|r| {
             (
                 r.owner.clone(),
                 r.directory.clone(),
                 r.key.get().cloned(),
                 r.model.get().cloned(),
+                r.recorded.clone(),
                 r.cancelled.clone(),
+                #[cfg(target_os = "macos")]
+                r.path.clone(),
+                #[cfg(not(target_os = "macos"))]
+                (),
             )
         });
         let key = key.ok_or("Recording has not started")?;
         execute(owner, async move {
-            tokio::select! {
-                biased;
-                _ = cancelled.cancelled() => Err("Dictation cancelled".into()),
-                result = async {
-                    let wav = tokio::fs::read(directory.path().join("speech.wav")).await.map_err(|e|e.to_string())?;
+            let wav_path = directory.path().join("speech.wav");
+            finish_audio(
+                &wav_path,
+                &recorded,
+                &cancelled,
+                || async move {
+                    #[cfg(target_os = "macos")]
+                    {
+                        // Wait until the input queue has stopped and the WAV is finalized.
+                        let (tx, rx) = oneshot::channel::<f64>();
+                        unsafe {
+                            maka_record_stop(
+                                path.as_ptr(),
+                                Box::into_raw(Box::new(tx)).cast(),
+                                Some(sampled),
+                            )
+                        };
+                        Ok(rx.await.map_err(|e| e.to_string())? >= 0.0)
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        let _ = path;
+                        Ok(true)
+                    }
+                },
+                |wav| async move {
                     if let Some((client, connection)) = model {
-                        let result = client.query("settings", "transcribeDictation",
-                            serde_json::json!({"connection": connection, "audio": STANDARD.encode(wav)})).await.map_err(|e| e.to_string())?;
-                        result.as_str().map(str::to_owned).ok_or_else(|| "Missing transcript".into())
+                        let result = client
+                            .query(
+                                "settings",
+                                "transcribeDictation",
+                                serde_json::json!({
+                                    "connection": connection,
+                                    "audio": STANDARD.encode(wav),
+                                }),
+                            )
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        result
+                            .as_str()
+                            .map(str::to_owned)
+                            .ok_or_else(|| "Missing transcript".into())
                     } else {
                         transcribe(wav, &key).await
                     }
-                } => result
-            }
-        }).await
+                },
+            )
+            .await
+        })
+        .await
     }
 }
 
@@ -331,10 +428,130 @@ async fn transcribe(wav: Vec<u8>, key: &str) -> Result<String, String> {
     Ok(result.text)
 }
 
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicUsize;
 
+    #[tokio::test]
+    async fn finish_retries_existing_audio_without_stopping_twice() {
+        let directory = tempfile::tempdir().unwrap();
+        let wav_path = directory.path().join("speech.wav");
+        let recorded = AtomicBool::new(false);
+        let cancelled = CancellationToken::new();
+        let stops = AtomicUsize::new(0);
+        let uploads = AtomicUsize::new(0);
+        let payload = b"RIFF-fake-wav-data".to_vec();
+
+        let first = finish_audio(
+            &wav_path,
+            &recorded,
+            &cancelled,
+            || {
+                let stops = &stops;
+                let wav_path = wav_path.clone();
+                let payload = payload.clone();
+                async move {
+                    stops.fetch_add(1, Ordering::SeqCst);
+                    tokio::fs::write(&wav_path, &payload).await.unwrap();
+                    Ok(true)
+                }
+            },
+            |bytes| {
+                let uploads = &uploads;
+                let expected = payload.clone();
+                async move {
+                    uploads.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(bytes, expected);
+                    Err("Offline".into())
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(first.unwrap_err(), "Offline");
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert_eq!(uploads.load(Ordering::SeqCst), 1);
+        assert!(recorded.load(Ordering::SeqCst));
+        assert!(wav_path.exists());
+
+        let second = finish_audio(
+            &wav_path,
+            &recorded,
+            &cancelled,
+            || async {
+                stops.fetch_add(1, Ordering::SeqCst);
+                Ok(false)
+            },
+            |bytes| {
+                let uploads = &uploads;
+                let expected = payload.clone();
+                async move {
+                    uploads.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(bytes, expected);
+                    Ok("hello world".into())
+                }
+            },
+        )
+        .await;
+
+        assert_eq!(second.unwrap(), "hello world");
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        assert_eq!(uploads.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn finish_errors_when_stop_produces_no_wav_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let wav_path = directory.path().join("speech.wav");
+        let recorded = AtomicBool::new(false);
+        let cancelled = CancellationToken::new();
+
+        let err = finish_audio(
+            &wav_path,
+            &recorded,
+            &cancelled,
+            || async { Ok(true) },
+            |_bytes| async { Ok("unexpected".into()) },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err, "dictation.error.no_audio_recorded");
+        assert!(!recorded.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn cancel_clears_recorded_state_and_removes_wav() {
+        let directory = tempfile::tempdir().unwrap();
+        let wav_path = directory.path().join("speech.wav");
+        std::fs::write(&wav_path, b"RIFF-fake-wav-data").unwrap();
+        let recorded = AtomicBool::new(true);
+        let cancelled = CancellationToken::new();
+        let stops = AtomicUsize::new(0);
+
+        cancel_recording(&recorded, &cancelled, &wav_path, || {
+            stops.fetch_add(1, Ordering::SeqCst);
+        });
+
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        assert!(!recorded.load(Ordering::SeqCst));
+        assert!(cancelled.is_cancelled());
+        assert!(!wav_path.exists());
+
+        let err = finish_audio(
+            &wav_path,
+            &recorded,
+            &cancelled,
+            || async { Ok(true) },
+            |_bytes| async { Ok("unexpected".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err, "Dictation cancelled");
+    }
+
+    #[cfg(target_os = "macos")]
     #[tokio::test]
     #[ignore = "uses a DeepSeek key and a short, billable synthetic recording"]
     async fn recognizes_synthesized_speech() {
