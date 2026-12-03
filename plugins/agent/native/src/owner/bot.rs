@@ -304,7 +304,7 @@ impl Bot {
                 definition: ToolDefinition {
                     provider: None,
                     name: SLEEP.into(),
-                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action, after any SendUser, once nothing is left to do now. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
+                    description: "End this Turn and wait. You are woken by a user message, a finished background task or a scheduled event; there is no duration to choose, and nothing runs until one of them arrives. Call it on its own as your last action once nothing is left to do now: either after any SendUser, or with `reply` to publish your final messages and end the Turn in this step. It is refused while a message is about to reach you in this Turn; handle that message first.".into(),
                     input_schema: serde_json::to_value(schemars::schema_for!(SleepInput))
                         .expect("sleep schema"),
                     output_schema: None,
@@ -536,6 +536,20 @@ struct DiscoveryDecision {
 struct SleepInput {
     /// Optionally record why a discovery was withheld while ending this Turn.
     discovery: Option<DiscoveryDecision>,
+    /// Optionally publish a final reply through the same durable outbox as
+    /// `SendUser`, then end the Turn in this step.
+    reply: Option<SleepReply>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SleepReply {
+    /// Idempotency key you choose for this reply; reuse it only to retry the same content.
+    #[schemars(length(min = 1))]
+    message_id: String,
+    /// One or more messages, shown to the user in order.
+    #[schemars(length(min = 1))]
+    messages: Vec<SendUserMessage>,
 }
 
 impl ToolPreparer for Bot {
@@ -560,6 +574,37 @@ impl ToolPreparer for Bot {
             let owner = owner.ok_or(ToolRejection::Unavailable)?;
             if name == SLEEP {
                 let input: SleepInput = serde_json::from_value(input).map_err(invalid)?;
+                let discovery = input.discovery;
+                let reply = match input.reply {
+                    Some(reply) => {
+                        let message_id = reply.message_id.trim().to_owned();
+                        if message_id.is_empty() {
+                            return Err(invalid("reply.messageId must not be empty"));
+                        }
+                        if reply.messages.is_empty() {
+                            return Err(invalid("reply.messages must not be empty"));
+                        }
+                        if reply
+                            .messages
+                            .iter()
+                            .any(|message| message.text.trim().is_empty())
+                        {
+                            return Err(invalid("every reply message needs non-empty text"));
+                        }
+                        let texts: Vec<String> = reply
+                            .messages
+                            .into_iter()
+                            .map(|message| message.text)
+                            .collect();
+                        let fingerprint = hex::encode(Sha256::digest(if discovery.is_some() {
+                            serde_json::to_vec(&(&texts, &discovery)).map_err(invalid)?
+                        } else {
+                            serde_json::to_vec(&texts).map_err(invalid)?
+                        }));
+                        Some((message_id, texts, fingerprint))
+                    }
+                    None => None,
+                };
                 owner
                     .check_bot_invocation(&context)
                     .await
@@ -582,21 +627,56 @@ impl ToolPreparer for Bot {
                                 "A message is about to reach you in this Turn. Read it and handle it before you sleep.".into(),
                             ));
                         }
-                        if let Some(decision) = input.discovery {
+                        let (output, text) = if let Some((message_id, texts, fingerprint)) = reply {
+                            if owner.runs.lock().await.closing {
+                                return Err(ToolError::Failed("sleep unavailable".into()));
+                            }
                             owner
-                                .record_discovery_decision(
+                                .check_bot_invocation(&context)
+                                .await
+                                .map_err(ToolError::Failed)?;
+                            let (count, duplicate) = owner
+                                .publish_bot_reply(
                                     &context,
-                                    &decision.record,
-                                    &decision.reason,
-                                    None,
+                                    &message_id,
+                                    &fingerprint,
+                                    &texts,
+                                    discovery,
                                 )
                                 .await?;
-                        }
+                            let text = if duplicate {
+                                format!("Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again. Turn ended. You will be woken by a user message, a background task result or a scheduled event.")
+                            } else {
+                                format!("Sent {count} message(s) to the user. Turn ended. You will be woken by a user message, a background task result or a scheduled event.")
+                            };
+                            (
+                                serde_json::json!({
+                                    "sleeping": true,
+                                    "messageId": message_id,
+                                    "count": count,
+                                    "duplicate": duplicate,
+                                }),
+                                text,
+                            )
+                        } else {
+                            if let Some(decision) = discovery {
+                                owner
+                                    .record_discovery_decision(
+                                        &context,
+                                        &decision.record,
+                                        &decision.reason,
+                                        None,
+                                    )
+                                    .await?;
+                            }
+                            (
+                                serde_json::json!({ "sleeping": true }),
+                                "Turn ended. You will be woken by a user message, a background task result or a scheduled event.".into(),
+                            )
+                        };
                         Ok(ToolSuccess::projected(
-                            ToolOutput::Json(serde_json::json!({ "sleeping": true })),
-                            DurableToolProjection::Text {
-                                text: "Turn ended. You will be woken by a user message, a background task result or a scheduled event.".into(),
-                            },
+                            ToolOutput::Json(output),
+                            DurableToolProjection::Text { text },
                         ))
                     })
                 })
@@ -648,33 +728,15 @@ impl ToolPreparer for Bot {
                             .check_bot_invocation(&context)
                             .await
                             .map_err(ToolError::Failed)?;
-                        let publication = if let Some(decision) = &discovery {
-                            if captured.bot.has_message(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)? {
-                                captured.bot.published_discovery(&context.execution.session_id, &message_id).await.map_err(ToolError::Failed)?
-                            } else {
-                                Some(captured.validate_discovery_decision(&context, &decision.record, &decision.reason).await?)
-                            }
-                        } else { None };
-                        let appended = captured
-                            .bot
-                            .append(
-                                &context.execution.session_id,
-                                &context.execution.turn_id,
+                        let (count, duplicate) = captured
+                            .publish_bot_reply(
+                                &context,
                                 &message_id,
                                 &fingerprint,
                                 &texts,
-                                now() as i64,
-                                publication,
+                                discovery,
                             )
                             .await?;
-                        let (count, duplicate) = match appended {
-                            Appended::Recorded(count) => (count, false),
-                            Appended::Duplicate(count) => (count, true),
-                        };
-                        if let Some(decision) = discovery {
-                            captured.record_discovery_decision(&context, &decision.record, &decision.reason, Some(&message_id)).await
-                                .map_err(|error| ToolError::OutcomeUnknown(format!("SendUser was recorded; discovery decision acknowledgement failed: {error}")))?;
-                        }
                         let text = if duplicate {
                             format!("Already sent: {count} message(s) with messageId {message_id}. Nothing was sent again.")
                         } else {
@@ -700,6 +762,69 @@ impl ToolPreparer for Bot {
 }
 
 impl Owner {
+    /// Publish one durable Bot reply and acknowledge its optional discovery
+    /// decision. Shared by `SendUser` and `sleep` with a final `reply`.
+    async fn publish_bot_reply(
+        &self,
+        context: &ToolCallContext,
+        message_id: &str,
+        fingerprint: &str,
+        texts: &[String],
+        discovery: Option<DiscoveryDecision>,
+    ) -> Result<(u64, bool), ToolError> {
+        let publication = if let Some(decision) = &discovery {
+            if self
+                .bot
+                .has_message(&context.execution.session_id, message_id)
+                .await
+                .map_err(ToolError::Failed)?
+            {
+                self.bot
+                    .published_discovery(&context.execution.session_id, message_id)
+                    .await
+                    .map_err(ToolError::Failed)?
+            } else {
+                Some(
+                    self.validate_discovery_decision(context, &decision.record, &decision.reason)
+                        .await?,
+                )
+            }
+        } else {
+            None
+        };
+        let appended = self
+            .bot
+            .append(
+                &context.execution.session_id,
+                &context.execution.turn_id,
+                message_id,
+                fingerprint,
+                texts,
+                now() as i64,
+                publication,
+            )
+            .await?;
+        let (count, duplicate) = match appended {
+            Appended::Recorded(count) => (count, false),
+            Appended::Duplicate(count) => (count, true),
+        };
+        if let Some(decision) = discovery {
+            self.record_discovery_decision(
+                context,
+                &decision.record,
+                &decision.reason,
+                Some(message_id),
+            )
+            .await
+            .map_err(|error| {
+                ToolError::OutcomeUnknown(format!(
+                    "reply was recorded; discovery decision acknowledgement failed: {error}"
+                ))
+            })?;
+        }
+        Ok((count, duplicate))
+    }
+
     /// Only steering committed for this logical Run can affect its next step.
     async fn has_steering_for(&self, context: &ToolCallContext) -> Result<bool, String> {
         let queue = self
