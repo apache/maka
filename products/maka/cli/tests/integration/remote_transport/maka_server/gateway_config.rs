@@ -465,14 +465,35 @@ async fn https_web_ticket_routes_host_rpc_once() {
             .unwrap();
         let (host, ready, mut local) = start_host(&sandbox).await;
 
-        let ticket = server.ready_ticket(&joined.device_token, root).await;
+        let unknown_preflight = server
+            .http
+            .request(reqwest::Method::OPTIONS, server.url("/api/v1/web/ticket"))
+            .header(header::ORIGIN, "https://unknown.example.test")
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            unknown_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
         assert_eq!(
             server
-                .websocket(&ticket, "https://unknown.example.test")
+                .websocket(
+                    &format!("/api/v1/web/ws?ticket={}", "0".repeat(64)),
+                    "https://unknown.example.test"
+                )
                 .await
                 .status(),
-            StatusCode::FORBIDDEN
+            StatusCode::UNAUTHORIZED
         );
+        let ticket = server.ready_ticket(&joined.device_token, root).await;
         let response = server.websocket(&ticket, ORIGIN).await;
         assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
         assert_eq!(
@@ -1473,35 +1494,64 @@ async fn web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami() {
             StatusCode::FORBIDDEN
         );
 
-        // Default loopback --web allows same-port localhost Origin while rejecting unrelated origins.
+        // Embedded --web accepts direct/proxied Bearer ticket calls without --web-origin while
+        // withholding Access-Control-Allow-Origin from unlisted origins and requiring a valid
+        // single-use ticket on WebSocket upgrades.
         let parsed_server = reqwest::Url::parse(server_url).unwrap();
         let localhost_origin = format!("http://localhost:{}", parsed_server.port().unwrap());
         let ticket_url = format!("{server_url}/api/v1/web/ticket");
         let ticket_body = serde_json::json!({ "rootId": "e".repeat(64) });
-        let localhost_status = http
+        let localhost_resp = http
             .post(&ticket_url)
             .header("origin", &localhost_origin)
             .bearer_auth(admin_token)
             .json(&ticket_body)
             .send()
             .await
-            .unwrap()
-            .status();
-        assert_ne!(
-            localhost_status,
-            StatusCode::FORBIDDEN,
+            .unwrap();
+        assert_eq!(
+            localhost_resp.status(),
+            StatusCode::OK,
             "loopback --web must accept same-port localhost origin"
         );
-        let evil_status = http
-            .post(&ticket_url)
+        assert!(
+            localhost_resp
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none()
+        );
+        let evil_preflight = http
+            .request(reqwest::Method::OPTIONS, &ticket_url)
             .header("origin", "http://evil.example")
-            .bearer_auth(admin_token)
-            .json(&ticket_body)
+            .header("access-control-request-method", "POST")
+            .header(
+                "access-control-request-headers",
+                "authorization, content-type",
+            )
             .send()
             .await
-            .unwrap()
-            .status();
-        assert_eq!(evil_status, StatusCode::FORBIDDEN);
+            .unwrap();
+        assert!(
+            evil_preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "unlisted origin must not receive CORS permission"
+        );
+        let evil_ws = http
+            .get(format!(
+                "{server_url}/api/v1/web/ws?ticket={}",
+                "0".repeat(64)
+            ))
+            .header("origin", "http://evil.example")
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(evil_ws.status(), StatusCode::UNAUTHORIZED);
 
         stop(web_child).await;
 
@@ -1575,6 +1625,7 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
 
         let initial = Client::builtin_server_status(socket, epoch).await.unwrap();
         assert_eq!(initial.state, BuiltinServerState::Stopped);
+        assert_eq!(initial.config.bind_mode, BuiltinServerBindMode::Network);
 
         let enabled = Client::update_builtin_server(
             socket,

@@ -461,7 +461,11 @@ pub(super) async fn start(
     let advertise_host = if bind_ip.is_loopback() {
         config.advertise_host.clone()
     } else if bind_ip.is_unspecified() {
-        config.advertise_host.clone().or_else(detect_lan_ipv4)
+        config
+            .advertise_host
+            .clone()
+            .or_else(detect_lan_ipv4)
+            .or_else(|| Some(Ipv4Addr::LOCALHOST.to_string()))
     } else {
         config
             .advertise_host

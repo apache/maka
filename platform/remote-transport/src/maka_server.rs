@@ -250,67 +250,15 @@ impl MakaServer {
         let api_url = url_at(api_addr, api_advertise, api_https_addr.is_some())?;
         let server_url =
             client::origin_with_policy(api_url.as_str(), options.allow_insecure_http)?.to_string();
-        let mut web_origins = options.web_origins;
-        if options.web_ui.is_some() {
-            let mut push_origin = |origin: String| {
-                if !web_origins.contains(&origin) {
-                    web_origins.push(origin);
-                }
-            };
-            let is_loopback_adv = |adv: Option<&str>| {
-                adv.is_none_or(|host| matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]"))
-            };
-            let api_https = api_https_addr.is_some();
-            push_origin(api_url.origin().ascii_serialization());
-            if (api_addr.ip().is_loopback() && is_loopback_adv(api_advertise))
-                || api_addr.ip().is_unspecified()
-            {
-                push_origin(
-                    url_at(api_addr, Some("localhost"), api_https)?
-                        .origin()
-                        .ascii_serialization(),
-                );
-                push_origin(
-                    url_at(api_addr, Some("127.0.0.1"), api_https)?
-                        .origin()
-                        .ascii_serialization(),
-                );
-            }
-            if let Some(http_addr) = api_http_addr {
-                let http_adv = options
-                    .advertise_host
-                    .as_deref()
-                    .filter(|_| options.allow_insecure_http);
-                push_origin(
-                    url_at(http_addr, http_adv, false)?
-                        .origin()
-                        .ascii_serialization(),
-                );
-                if (http_addr.ip().is_loopback() && is_loopback_adv(http_adv))
-                    || http_addr.ip().is_unspecified()
-                {
-                    push_origin(
-                        url_at(http_addr, Some("localhost"), false)?
-                            .origin()
-                            .ascii_serialization(),
-                    );
-                    push_origin(
-                        url_at(http_addr, Some("127.0.0.1"), false)?
-                            .origin()
-                            .ascii_serialization(),
-                    );
-                }
-            }
-        }
-        let web = if web_origins.is_empty() {
-            None
-        } else {
+        let web = if options.web_ui.is_some() || !options.web_origins.is_empty() {
             Some(Arc::new(api::web::Gateway::new(
-                web_origins,
+                options.web_origins,
                 options.web_limits,
                 api_connections,
                 stop.clone(),
             )?))
+        } else {
+            None
         };
         let cert_sha256 = tls.map(|tls| hex::encode(tls.cert_sha256()));
         let pin = cert_sha256.as_ref().filter(|_| options.publish_pin);
