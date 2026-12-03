@@ -197,6 +197,9 @@ impl PreparedTool {
         cancellation: CancellationToken,
         semantics: ToolSemantics,
     ) -> Result<Self, ToolRejection> {
+        if name == super::discovery::COMPLETE {
+            owner.require_discovery_evidence(catalog, &context).await?;
+        }
         if name == super::compaction::TOOL
             && let Some(target) = input.get("resumeModel")
         {
