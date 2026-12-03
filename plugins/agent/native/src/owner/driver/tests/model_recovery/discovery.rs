@@ -31,9 +31,18 @@ impl Fixture {
         Self::with_tools(server, &[]).await
     }
     async fn with_tools(server: &MockAiServer, extra: &[Value]) -> Self {
+        Self::configured(server, extra, false, false).await
+    }
+    async fn configured(
+        server: &MockAiServer,
+        extra: &[Value],
+        code_mode: bool,
+        tool_discovery: bool,
+    ) -> Self {
         let mut rig = Rig::new().unwrap();
         let base = rig.directory.path().to_path_buf();
         let boot = bootstrap_with(&base, server.base_url(), |config| {
+            config["toolDiscovery"] = json!(tool_discovery);
             config["bot"] = json!(true);
             config["scheduledTasks"] = json!(true);
             config["recall"] = json!(true);
@@ -77,7 +86,7 @@ impl Fixture {
         let catalog = call(client, "settings", "connections", json!({"kind":"start"}))
             .await
             .unwrap();
-        let connection=call(client,"settings","create",json!({"expectedCatalogRevision":catalog["revision"],"connection":{"slug":"discovery","name":"Discovery fixture","provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},"configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],"modelOverrides":{"llama3.2":{"codeMode":false,"apiProtocol":"openai-chat-completions"}}}})).await.unwrap();
+        let connection=call(client,"settings","create",json!({"expectedCatalogRevision":catalog["revision"],"connection":{"slug":"discovery","name":"Discovery fixture","provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},"configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],"modelOverrides":{"llama3.2":{"codeMode":code_mode,"apiProtocol":"openai-chat-completions"}}}})).await.unwrap();
         assert_eq!(connection["kind"], "committed");
         let model = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"llama3.2","thinkingLevel":null});
         let opened = call(
@@ -434,7 +443,7 @@ async fn discovery_notification_receipt_is_idempotent_across_retry_and_reopen() 
     assert!(
         output(&body)
             .to_string()
-            .contains("no investigation tool has returned a successful result"),
+            .contains("no investigation tool has returned anything"),
         "{body}"
     );
     complete(
@@ -1877,5 +1886,124 @@ async fn discovery_desktop_lists_only_its_plans_and_tracks_the_original_worker()
         "changed"
     );
     drop(owner);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_code_mode_completion_needs_a_tool_result_inside_exec() {
+    let mut server = MockAiBuilder::new().interactive(16).start().await.unwrap();
+    let mut f = Fixture::configured(&server, &[], true, false).await;
+    let task = f.create("Code mode evidence").await;
+    f.change(&task, "trigger_now").await;
+    let (worker, request) = next(&mut server).await;
+    assert!(model_tool_names(&request).contains(&"exec"), "{request}");
+    let refused = |body: &Value| output(body).to_string().contains("inside exec");
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(
+        worker,
+        "exec",
+        json!({"code":"throw new Error('no tool called')","yield_time_ms":30000}),
+    );
+    let (worker, _) = next(&mut server).await;
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(
+        worker,
+        "exec",
+        json!({"code":"text(JSON.stringify(await tools.DiscoveryMemory({request:{action:'list'}})))","yield_time_ms":30000}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(output(&body).to_string().contains("records"), "{body}");
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"Checked"}),
+    );
+    f.settled(&task, 1).await;
+
+    // A worker with no investigation tool may finish at once.
+    let mut effect = f.effect("session").await;
+    effect["selectedTools"] = json!({});
+    let schedule = json!({"kind":"interval","everySeconds":3600,"startAt":maka_agent_authority::now()+3_600_000});
+    let empty = f.create_effect("No tools", "", schedule, effect).await;
+    f.change(&empty, "trigger_now").await;
+    let (worker, _) = next(&mut server).await;
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"Nothing to inspect"}),
+    );
+    f.settled(&empty, 1).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_completion_with_deferred_tools_needs_more_than_tool_search() {
+    let mut server = MockAiBuilder::new().interactive(16).start().await.unwrap();
+    let mut f = Fixture::configured(&server, &[
+        json!({"name":"OpenDocument","description":"Read a document.","input":"json","result":"image","confirmation":"preapproved","target":{"kind":"import","name":"files"},"method":"read"}),
+    ], false, true).await;
+    let mut effect = f.effect("session").await;
+    effect["selectedTools"] = json!({"OpenDocument":"read_files"});
+    let schedule = json!({"kind":"interval","everySeconds":3600,"startAt":maka_agent_authority::now()+3_600_000});
+    let task = f
+        .create_effect("Deferred tools", "", schedule, effect)
+        .await;
+    f.change(&task, "trigger_now").await;
+    let (worker, request) = next(&mut server).await;
+    assert!(
+        !model_tool_names(&request).contains(&"OpenDocument"),
+        "{request}"
+    );
+    let refused = |body: &Value| {
+        output(body)
+            .to_string()
+            .contains("no investigation tool has returned anything")
+    };
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(
+        worker,
+        "tool_search",
+        json!({"query":"OpenDocument","limit":1}),
+    );
+    let (worker, _) = next(&mut server).await;
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(worker, "OpenDocument", json!({"path":"discovery.txt"}));
+    let (worker, body) = next(&mut server).await;
+    assert!(
+        output(&body)
+            .to_string()
+            .contains("Observed fixture evidence"),
+        "{body}"
+    );
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"Checked"}),
+    );
+    f.settled(&task, 1).await;
     f.close().await;
 }

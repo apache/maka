@@ -913,16 +913,13 @@ impl Store {
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
         self.data.query(FindRun(run)).await
     }
-    /// Whether a call to a tool outside `except` returned a successful result in this Run.
-    pub async fn run_tool_succeeded(
-        &self,
-        run: RunId,
-        except: &[&str],
-    ) -> Result<bool, StoreError> {
+    /// Whether a tool outside `except` returned a result or an error in this Run,
+    /// either as a direct call or inside a code cell.
+    pub async fn run_tool_returned(&self, run: RunId, except: &[&str]) -> Result<bool, StoreError> {
         self.data
-            .query(RunToolSucceeded {
+            .query(RunToolReturned {
                 run,
-                except: serde_json::to_string(except)?,
+                except: except.iter().map(|name| name.to_string()).collect(),
             })
             .await
     }
@@ -1896,20 +1893,40 @@ impl Statement for Rebuild {
     }
 }
 
-struct RunToolSucceeded {
+struct RunToolReturned {
     run: RunId,
-    except: String,
+    except: Vec<String>,
 }
-impl Query for RunToolSucceeded {
+impl Query for RunToolReturned {
     type Output = bool;
     fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
-        Ok(c
+        let run = self.run.to_string();
+        let direct: bool = c
             .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND json_extract(body,'$.accepted.outcome.kind')='succeeded' AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)))",
+                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND pending=0 AND json_extract(body,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)))",
             )?
-            .query_row(rusqlite::params![self.run.to_string(), self.except], |row| {
-                row.get(0)
-            })?)
+            .query_row(
+                rusqlite::params![run, serde_json::to_string(&self.except)?],
+                |row| row.get(0),
+            )?;
+        if direct {
+            return Ok(true);
+        }
+        let mut cells =
+            c.prepare_cached("SELECT body, body_encoding FROM agent_cells WHERE run=?1")?;
+        let mut rows = cells.query([run])?;
+        while let Some(row) = rows.next()? {
+            let body = maka_event_log::content::decode_inline_text(row.get_ref(0)?, row.get(1)?)?;
+            let cell: maka_agent_facts::cells::CellView = serde_json::from_str(&body)?;
+            if cell
+                .children
+                .values()
+                .any(|child| child.returned() && !self.except.contains(&child.name))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 struct FindRun(RunId);
