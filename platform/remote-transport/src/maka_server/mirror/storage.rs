@@ -27,6 +27,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::Path,
 };
+use uuid::Uuid;
 
 pub(in crate::maka_server) struct MirrorRootMetrics {
     pub root_id: String,
@@ -79,6 +80,33 @@ pub(in crate::maka_server) fn page_metrics(db: &Connection) -> DbResult<(u64, u6
     Ok((active_bytes, reclaimable_bytes))
 }
 
+/// Rotates a root's synced_cursor so online Hosts observe an inventory mismatch
+/// on their next mirror_sync and cleanly reconcile server-side deletions/restores.
+pub(in crate::maka_server) fn rotate_root_cursor(db: &Connection, root_id: &str) -> DbResult<()> {
+    db.execute(
+        "UPDATE mirror_roots SET synced_cursor = ?2 WHERE root_id = ?1",
+        params![root_id, Uuid::new_v4().to_string()],
+    )?;
+    Ok(())
+}
+
+/// Rotates synced_cursor for every existing mirror root (O(hosts)) so all live
+/// Hosts reconcile when global retention or archive policy changes.
+pub(in crate::maka_server) fn rotate_all_cursors(db: &Connection) -> DbResult<()> {
+    let roots: Vec<String> = {
+        let mut stmt = db.prepare_cached("SELECT root_id FROM mirror_roots")?;
+        stmt.query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    for root in roots {
+        rotate_root_cursor(db, &root)?;
+    }
+    Ok(())
+}
+
+/// Single-pass per-session aggregation: derives both per-root totals and
+/// top-20 largest sessions from one scan of mirror_messages, counting logical
+/// messages via COUNT(DISTINCT source_message_id).
 pub(in crate::maka_server) fn inspect(
     db: &Connection,
     db_path: &Path,
@@ -89,37 +117,17 @@ pub(in crate::maka_server) fn inspect(
     let mut roots = BTreeMap::new();
     {
         let mut stmt = db.prepare_cached(
-            "SELECT r.root_id, r.mirror_enabled, r.last_synced_at_ms,
-                    COALESCE(s.session_count, 0),
-                    COALESCE(s.archived_count, 0),
-                    COALESCE(m.message_count, 0),
-                    COALESCE(s.title_bytes, 0) + COALESCE(m.body_bytes, 0)
-             FROM mirror_roots r
-             LEFT JOIN (
-                 SELECT root_id,
-                        COUNT(*) AS session_count,
-                        SUM(CASE WHEN archived != 0 THEN 1 ELSE 0 END) AS archived_count,
-                        SUM(LENGTH(CAST(title AS BLOB))) AS title_bytes
-                 FROM mirror_sessions
-                 GROUP BY root_id
-             ) s ON s.root_id = r.root_id
-             LEFT JOIN (
-                 SELECT root_id,
-                        COUNT(*) AS message_count,
-                        SUM(LENGTH(CAST(body_text AS BLOB))) AS body_bytes
-                 FROM mirror_messages
-                 GROUP BY root_id
-             ) m ON m.root_id = r.root_id",
+            "SELECT root_id, mirror_enabled, last_synced_at_ms FROM mirror_roots",
         )?;
         for row in stmt.query_map([], |row| {
             Ok(MirrorRootMetrics {
                 root_id: row.get(0)?,
                 mirror_enabled: row.get::<_, i64>(1)? != 0,
                 last_synced_at_ms: Some(row.get::<_, u64>(2)?),
-                session_count: row.get(3)?,
-                archived_session_count: row.get(4)?,
-                message_count: row.get(5)?,
-                content_bytes: row.get(6)?,
+                session_count: 0,
+                archived_session_count: 0,
+                message_count: 0,
+                content_bytes: 0,
             })
         })? {
             let entry = row?;
@@ -127,7 +135,7 @@ pub(in crate::maka_server) fn inspect(
         }
     }
 
-    let mut largest_sessions = Vec::new();
+    let mut sessions = Vec::new();
     {
         let mut stmt = db.prepare_cached(
             "SELECT s.root_id, s.session_id, s.title, s.kind, s.archived, s.activity, s.updated_at_ms,
@@ -136,13 +144,11 @@ pub(in crate::maka_server) fn inspect(
              FROM mirror_sessions s
              LEFT JOIN (
                  SELECT root_id, session_id,
-                        COUNT(*) AS message_count,
+                        COUNT(DISTINCT source_message_id) AS message_count,
                         SUM(LENGTH(CAST(body_text AS BLOB))) AS body_bytes
                  FROM mirror_messages
                  GROUP BY root_id, session_id
-             ) m ON m.root_id = s.root_id AND m.session_id = s.session_id
-             ORDER BY content_bytes DESC, s.updated_at_ms DESC
-             LIMIT 20",
+             ) m ON m.root_id = s.root_id AND m.session_id = s.session_id",
         )?;
         for row in stmt.query_map([], |row| {
             let kind_val: u8 = row.get(3)?;
@@ -169,7 +175,15 @@ pub(in crate::maka_server) fn inspect(
                 message_count,
                 content_bytes,
             ) = row?;
-            largest_sessions.push(MirrorLargeSession {
+            if let Some(entry) = roots.get_mut(&root_id) {
+                entry.session_count = entry.session_count.saturating_add(1);
+                if archived {
+                    entry.archived_session_count = entry.archived_session_count.saturating_add(1);
+                }
+                entry.message_count = entry.message_count.saturating_add(message_count);
+                entry.content_bytes = entry.content_bytes.saturating_add(content_bytes);
+            }
+            sessions.push(MirrorLargeSession {
                 root_id,
                 session_id,
                 title,
@@ -183,15 +197,24 @@ pub(in crate::maka_server) fn inspect(
         }
     }
 
+    sessions.sort_by(|a, b| {
+        b.content_bytes
+            .cmp(&a.content_bytes)
+            .then_with(|| b.updated_at_ms.cmp(&a.updated_at_ms))
+    });
+    sessions.truncate(20);
+
     Ok(MirrorStorageStats {
         mirror_db_bytes,
         mirror_active_bytes,
         mirror_reclaimable_bytes,
         roots,
-        largest_sessions,
+        largest_sessions: sessions,
     })
 }
 
+/// Filters candidate sessions FIRST, then aggregates mirror_messages strictly
+/// via the (root_id, session_id) unique index so preview never scans the full DB.
 pub(in crate::maka_server) fn preview_policy(
     db: &Connection,
     retention_days: Option<u32>,
@@ -209,16 +232,20 @@ pub(in crate::maka_server) fn preview_policy(
     let (matching_sessions, matching_messages, estimated_content_bytes): (u64, u64, u64) = db
         .query_row(
             "SELECT COUNT(*),
-                    COALESCE(SUM(COALESCE(m.message_count, 0)), 0),
-                    COALESCE(SUM(LENGTH(CAST(s.title AS BLOB)) + COALESCE(m.body_bytes, 0)), 0)
+                    COALESCE(SUM(
+                        (SELECT COUNT(DISTINCT m.source_message_id)
+                         FROM mirror_messages m
+                         WHERE m.root_id = s.root_id AND m.session_id = s.session_id)
+                    ), 0),
+                    COALESCE(SUM(
+                        LENGTH(CAST(s.title AS BLOB)) + COALESCE(
+                            (SELECT SUM(LENGTH(CAST(m.body_text AS BLOB)))
+                             FROM mirror_messages m
+                             WHERE m.root_id = s.root_id AND m.session_id = s.session_id),
+                            0
+                        )
+                    ), 0)
              FROM mirror_sessions s
-             LEFT JOIN (
-                 SELECT root_id, session_id,
-                        COUNT(*) AS message_count,
-                        SUM(LENGTH(CAST(body_text AS BLOB))) AS body_bytes
-                 FROM mirror_messages
-                 GROUP BY root_id, session_id
-             ) m ON m.root_id = s.root_id AND m.session_id = s.session_id
              WHERE s.activity = 0
                AND (
                    (?1 IS NOT NULL AND s.updated_at_ms < ?1)
@@ -280,9 +307,12 @@ pub(in crate::maka_server) fn prune_by_policy(
     }
 
     let removed_messages: u64 = db.query_row(
-        "SELECT COUNT(*)
-         FROM mirror_messages m
-         JOIN mirror_sessions s ON s.root_id = m.root_id AND s.session_id = m.session_id
+        "SELECT COALESCE(SUM(
+             (SELECT COUNT(DISTINCT m.source_message_id)
+              FROM mirror_messages m
+              WHERE m.root_id = s.root_id AND m.session_id = s.session_id)
+         ), 0)
+         FROM mirror_sessions s
          WHERE s.activity = 0
            AND (
                (?1 IS NOT NULL AND s.updated_at_ms < ?1)
@@ -304,6 +334,7 @@ pub(in crate::maka_server) fn prune_by_policy(
 
     for root in affected_roots {
         advance_list_revision(db, &root)?;
+        rotate_root_cursor(db, &root)?;
     }
 
     Ok((removed_sessions, removed_messages))
@@ -319,7 +350,12 @@ pub(in crate::maka_server) fn purge_root(
         |row| row.get(0),
     )?;
     let messages: u64 = db.query_row(
-        "SELECT COUNT(*) FROM mirror_messages WHERE root_id = ?1",
+        "SELECT COALESCE(SUM(
+             (SELECT COUNT(DISTINCT m.source_message_id)
+              FROM mirror_messages m
+              WHERE m.root_id = s.root_id AND m.session_id = s.session_id)
+         ), 0)
+         FROM mirror_sessions s WHERE s.root_id = ?1",
         [root_id],
         |row| row.get(0),
     )?;
@@ -337,7 +373,7 @@ pub(in crate::maka_server) fn purge_root(
 pub(in crate::maka_server) fn purge_orphan_roots(
     db: &Transaction<'_>,
     active_root_ids: &BTreeSet<String>,
-) -> DbResult<(u64, u64, u64, Vec<String>)> {
+) -> DbResult<(u64, u64, u64)> {
     let all_roots: Vec<String> = {
         let mut stmt = db.prepare_cached("SELECT root_id FROM mirror_roots")?;
         stmt.query_map([], |row| row.get(0))?
@@ -356,7 +392,7 @@ pub(in crate::maka_server) fn purge_orphan_roots(
         total_sessions += s;
         total_messages += m;
     }
-    Ok((total_roots, total_sessions, total_messages, orphans))
+    Ok((total_roots, total_sessions, total_messages))
 }
 
 pub(in crate::maka_server) fn delete_session(
@@ -372,7 +408,7 @@ pub(in crate::maka_server) fn delete_session(
         )
         .optional()?;
     let messages: u64 = db.query_row(
-        "SELECT COUNT(*) FROM mirror_messages WHERE root_id = ?1 AND session_id = ?2",
+        "SELECT COUNT(DISTINCT source_message_id) FROM mirror_messages WHERE root_id = ?1 AND session_id = ?2",
         params![root_id, session_id],
         |row| row.get(0),
     )?;
@@ -382,6 +418,7 @@ pub(in crate::maka_server) fn delete_session(
     )? as u64;
     if removed != 0 {
         advance_list_revision(db, root_id)?;
+        rotate_root_cursor(db, root_id)?;
     }
     Ok((removed, messages, title))
 }
@@ -397,4 +434,16 @@ pub(in crate::maka_server) fn compact(db: &mut Connection, db_path: &Path) -> Db
     db.execute_batch("VACUUM;").map_err(Error::from)?;
     let after = db_file_size(db_path);
     Ok((before, after))
+}
+
+/// Best-effort post-deletion compaction: logs errors without turning an already-committed
+/// logical deletion into a 500 failure.
+pub(in crate::maka_server) fn best_effort_compact(db: &mut Connection, db_path: &Path) -> u64 {
+    match compact(db, db_path) {
+        Ok((_, after)) => after,
+        Err(error) => {
+            tracing::warn!(%error, "mirror compaction failed after deletion committed");
+            db_file_size(db_path)
+        }
+    }
 }

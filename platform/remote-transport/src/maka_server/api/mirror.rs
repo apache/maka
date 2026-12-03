@@ -78,10 +78,27 @@ async fn push(
     HostToken(token): HostToken,
     TimedJson(push): TimedJson<MirrorPush>,
 ) -> ApiResult<Json<MirrorPushed>> {
+    let candidate_ids = match &push {
+        MirrorPush::Update { delta, .. } => {
+            let mut ids: Vec<String> = delta
+                .sessions
+                .iter()
+                .map(|s| s.session_id.clone())
+                .collect();
+            if let Some(history) = &delta.history {
+                ids.push(history.session_id.clone());
+            }
+            if let Some(approvals) = &delta.approvals {
+                ids.push(approvals.session_id.clone());
+            }
+            ids
+        }
+        MirrorPush::Disable { .. } => Vec::new(),
+    };
     deadline(async {
         api.store
             .mirror
-            .host_transaction_with_policy(&api.store, token, move |db, root, policy| {
+            .host_push_transaction(&api.store, token, candidate_ids, move |db, root, policy| {
                 mirror::apply_push(db, root, push, &policy)
             })
             .await

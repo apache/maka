@@ -181,7 +181,7 @@ pub struct RevokeDeviceRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeHostRequest {
     pub root_id: RegisteredRootId,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub purge_mirror: bool,
 }
 

@@ -128,8 +128,16 @@ async function setup(t, ttl = 300_000) {
     }),
     builtinServerStatus: async () => builtinState,
     updateBuiltinServer: async (config) => {
+      const nextHasToken = config.relayAuthTokenClear
+        ? false
+        : config.relayAuthToken
+          ? true
+          : Boolean(builtinState.hasRelayAuthToken) &&
+            !config.allowInsecureHttp &&
+            config.bindMode !== 'localOnly';
       builtinState = {
-        config,
+        config: { ...config, relayAuthToken: null, relayAuthTokenClear: false },
+        hasRelayAuthToken: nextHasToken,
         state: config.enabled ? 'running' : 'stopped',
         webUrl: config.enabled ? `http://127.0.0.1:${config.apiPort}/` : null,
         serverUrl: config.enabled ? `http://127.0.0.1:${config.apiPort}` : null,
@@ -315,11 +323,6 @@ test('built-in Maka Server validates distinct ports and applies updates', async 
   assert.equal(owner.builtinError(), 'Enter a bind IP address for custom network mode.');
 
   owner.editBuiltin({ bindIp: '100.64.0.5' });
-  owner.setBuiltinTlsMode('http');
-  owner.editBuiltin({ quicPort: '3340' });
-  owner.saveBuiltin();
-  assert.equal(owner.builtinError(), 'QUIC address discovery requires HTTPS to be enabled.');
-
   owner.setBuiltinTlsMode('custom');
   owner.editBuiltin({ tlsCertPath: '/etc/maka/cert.pem', tlsKeyPath: '' });
   owner.saveBuiltin();
@@ -328,6 +331,7 @@ test('built-in Maka Server validates distinct ports and applies updates', async 
   owner.editBuiltin({
     tlsKeyPath: '/etc/maka/key.pem',
     quicPort: '3342',
+    relayAuthAction: 'replace',
     relayAuthToken: 'secret-token',
     webEnabled: true,
     webOrigins: 'https://maka.example.com, https://console.example.com',
@@ -344,9 +348,28 @@ test('built-in Maka Server validates distinct ports and applies updates', async 
   assert.equal(saved.quicPort, 3342);
   assert.equal(saved.tlsCertPath, '/etc/maka/cert.pem');
   assert.equal(saved.tlsKeyPath, '/etc/maka/key.pem');
-  assert.equal(saved.relayAuthToken, 'secret-token');
+  assert.equal(saved.relayAuthToken, null);
+  assert.equal(owner.builtinStatus().hasRelayAuthToken, true);
   assert.deepEqual(saved.webOrigins, ['https://maka.example.com', 'https://console.example.com']);
   assert.equal(saved.notifyWebhook, 'https://hooks.example.com/maka');
   assert.equal(saved.stateDir, '/var/lib/maka-server');
   assert.equal(saved.mirrorEnabled, false);
+
+  // Switching from custom HTTPS (with QUIC + custom PEM + relay auth token) back to Plain HTTP or LocalOnly
+  // must save cleanly without disabled HTTPS fields blocking the user.
+  owner.setBuiltinTlsMode('http');
+  owner.saveBuiltin();
+  await flush();
+  assert.equal(owner.builtinError(), '');
+  assert.equal(owner.builtinStatus().config.allowInsecureHttp, true);
+  assert.equal(owner.builtinStatus().config.quicPort, null);
+  assert.equal(owner.builtinStatus().config.tlsCertPath, null);
+  assert.equal(owner.builtinStatus().hasRelayAuthToken, false);
+
+  owner.setBuiltinBindMode('localOnly');
+  owner.saveBuiltin();
+  await flush();
+  assert.equal(owner.builtinError(), '');
+  assert.equal(owner.builtinStatus().config.bindMode, 'localOnly');
+  assert.equal(owner.builtinStatus().config.allowInsecureHttp, false);
 });

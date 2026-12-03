@@ -605,7 +605,7 @@ function BuiltinServerSection({ owner }: Props) {
                 value={form()!.quicPort}
                 disabled={disabled() || !usesHttps()}
                 error={
-                  form()!.quicPort.trim() && !validPort(form()!.quicPort)
+                  usesHttps() && form()!.quicPort.trim() && !validPort(form()!.quicPort)
                     ? tr('Enter a QUIC UDP port from 1 to 65535.')
                     : undefined
                 }
@@ -623,19 +623,44 @@ function BuiltinServerSection({ owner }: Props) {
                   change={(tlsSans) => owner.editBuiltin({ tlsSans })}
                 />
               </If>
-              <SettingsInput
+              <SettingsSelect
                 label={tr('Relay auth token')}
                 description={
                   usesHttps()
                     ? tr('Optional Bearer token required by HTTPS relay clients.')
                     : tr('Requires HTTPS to be enabled.')
                 }
-                placeholder={tr('Optional Bearer token')}
-                masked
-                value={form()!.relayAuthToken}
+                value={owner.builtinRelayAuth()}
                 disabled={disabled() || !usesHttps()}
-                change={(relayAuthToken) => owner.editBuiltin({ relayAuthToken })}
+                choices={[
+                  {
+                    value: 'keep',
+                    title: owner.builtinHasSavedRelayToken()
+                      ? tr('Keep saved token')
+                      : tr('No token'),
+                  },
+                  { value: 'replace', title: tr('Replace') },
+                  ...(owner.builtinHasSavedRelayToken()
+                    ? [{ value: 'clear', title: tr('Clear') }]
+                    : []),
+                ]}
+                change={(relayAuthAction) =>
+                  owner.editBuiltin({
+                    relayAuthAction: relayAuthAction as 'keep' | 'replace' | 'clear',
+                    relayAuthToken: '',
+                  })
+                }
               />
+              <If when={usesHttps() && form()!.relayAuthAction === 'replace'}>
+                <SettingsInput
+                  label={tr('New Bearer token')}
+                  placeholder={tr('Optional Bearer token')}
+                  masked
+                  value={form()!.relayAuthToken}
+                  disabled={disabled()}
+                  change={(relayAuthToken) => owner.editBuiltin({ relayAuthToken })}
+                />
+              </If>
               <SettingsInput
                 label={tr('Additional web origins')}
                 description={tr(

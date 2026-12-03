@@ -56,6 +56,13 @@ pub(crate) struct Membership {
     /// Built-in Maka Server self-membership lives in memory only; never overwrite external maka-server.json.
     #[serde(skip)]
     pub(crate) ephemeral: bool,
+    /// Optional loopback/bound socket override for custom-PEM DNS hostnames so TLS SNI + SAN
+    /// and leaf-pin verification succeed against the local listener without external DNS.
+    #[serde(skip)]
+    pub(crate) local_override: Option<std::net::SocketAddr>,
+    /// Stable state key for config_sync adoption tracking (distinguishes different built-in state dirs).
+    #[serde(skip)]
+    pub(crate) config_sync_key: Option<String>,
 }
 
 impl Membership {
@@ -69,10 +76,11 @@ impl Membership {
     }
 
     pub(crate) fn client(&self) -> Result<MakaServerClient, HostError> {
-        MakaServerClient::new_with_insecure_http(
+        MakaServerClient::new_with_local_override(
             &self.server_url,
             tls_trust(&self.trust),
             self.allow_insecure_http,
+            self.local_override,
         )
     }
 
@@ -269,25 +277,38 @@ pub(super) async fn join_local(
     membership.persist(owner).await
 }
 
+pub(crate) struct BuiltinLocalEnrollment {
+    pub(crate) server_url: String,
+    pub(crate) local_override: Option<std::net::SocketAddr>,
+    pub(crate) config_sync_key: String,
+    pub(crate) trust: ServerTrust,
+    pub(crate) allow_insecure_http: bool,
+    pub(crate) no_mirror: bool,
+}
+
 pub(crate) async fn enroll_builtin_local(
     owner: &RootOwner,
     identity: &DeviceIdentity,
     server: &MakaServer,
-    server_url: &str,
-    trust: ServerTrust,
-    allow_insecure_http: bool,
-    no_mirror: bool,
+    options: BuiltinLocalEnrollment,
 ) -> Result<Membership, HostError> {
     let root_id: RegisteredRootId = owner.root_id().parse()?;
     let peer_id = identity.public_key().to_string();
     let joined = server
         .join_local_host(identity, root_id.clone(), root_name(owner.canonical_path()))
         .await?;
-    let mut membership =
-        Membership::from_enrollment(root_id, peer_id.try_into()?, server_url, trust, joined);
-    membership.allow_insecure_http = allow_insecure_http;
-    membership.no_mirror = no_mirror;
+    let mut membership = Membership::from_enrollment(
+        root_id,
+        peer_id.try_into()?,
+        &options.server_url,
+        options.trust,
+        joined,
+    );
+    membership.allow_insecure_http = options.allow_insecure_http;
+    membership.no_mirror = options.no_mirror;
     membership.ephemeral = true;
+    membership.local_override = options.local_override;
+    membership.config_sync_key = Some(options.config_sync_key);
     membership.relays()?;
     Ok(membership)
 }
@@ -312,6 +333,8 @@ impl Membership {
             allow_insecure_http: false,
             trust,
             ephemeral: false,
+            local_override: None,
+            config_sync_key: None,
         }
     }
 }

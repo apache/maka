@@ -81,16 +81,21 @@ pub(super) async fn run(
     socket: &Path,
     provider_catalog: &Catalog,
     client: &MakaServerClient,
-    token: &str,
+    membership: &crate::server::Membership,
     stop: &CancellationToken,
 ) {
+    let state_key = membership
+        .config_sync_key
+        .as_deref()
+        .unwrap_or(client.server_url());
+    let token = membership.host_token.as_str();
     let root = host.root_owner();
     let path = root.canonical_path().join(maka_skills::SHARED_CONFIG_STATE);
     let mut state = match read::<AdoptionState>(&path).await {
         Ok(adopted) => adopted
-            .filter(|state| state.server_url == client.server_url())
+            .filter(|state| state.server_url == state_key)
             .unwrap_or_else(|| AdoptionState {
-                server_url: client.server_url().to_owned(),
+                server_url: state_key.to_owned(),
                 adopted: None,
                 last_failure: None,
             }),

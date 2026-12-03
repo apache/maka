@@ -131,6 +131,86 @@ pub(in crate::maka_server) fn effective_host_policy(
     })
 }
 
+/// Hot-path policy fetch for apply_push: only queries exclusion rows for the
+/// session IDs actually referenced in this push batch (O(batch) index seeks).
+pub(in crate::maka_server) fn effective_push_policy(
+    db: &Connection,
+    root_id: &str,
+    candidate_session_ids: &[String],
+) -> DbResult<MirrorSyncPolicy> {
+    let global = get_global_policy(db)?;
+    let paused = db
+        .query_row(
+            "SELECT mirror_paused FROM mirror_host_policy WHERE root_id = ?1",
+            [root_id],
+            |row| Ok(row.get::<_, i64>(0)? != 0),
+        )
+        .optional()?
+        .unwrap_or(false);
+    let mut excluded_session_ids = Vec::new();
+    if !candidate_session_ids.is_empty() {
+        let mut stmt = db.prepare_cached(
+            "SELECT 1 FROM mirror_excluded_sessions WHERE root_id = ?1 AND session_id = ?2",
+        )?;
+        for sid in candidate_session_ids {
+            let excluded = stmt
+                .query_row(params![root_id, sid], |_| Ok(()))
+                .optional()?
+                .is_some();
+            if excluded && !excluded_session_ids.iter().any(|existing| existing == sid) {
+                excluded_session_ids.push(sid.clone());
+            }
+        }
+    }
+    Ok(MirrorSyncPolicy {
+        paused,
+        retention_days: global.retention_days,
+        exclude_archived: global.exclude_archived,
+        excluded_session_ids,
+    })
+}
+
+pub(in crate::maka_server) fn clear_orphan_policies_and_exclusions(
+    db: &Connection,
+) -> DbResult<()> {
+    db.execute(
+        "DELETE FROM mirror_host_policy
+         WHERE root_id NOT IN (SELECT root_id FROM hosts WHERE revoked_at_ms IS NULL)",
+        [],
+    )?;
+    db.execute(
+        "DELETE FROM mirror_excluded_sessions
+         WHERE root_id NOT IN (SELECT root_id FROM hosts WHERE revoked_at_ms IS NULL)",
+        [],
+    )?;
+    Ok(())
+}
+
+pub(in crate::maka_server) fn backfill_excluded_title(
+    db: &Connection,
+    root_id: &str,
+    session_id: &str,
+    title: &str,
+) -> DbResult<()> {
+    db.execute(
+        "UPDATE mirror_excluded_sessions
+         SET title = ?3
+         WHERE root_id = ?1 AND session_id = ?2 AND title = ''",
+        params![root_id, session_id, title],
+    )?;
+    Ok(())
+}
+
+pub(in crate::maka_server) fn list_excluded_pairs(
+    db: &Connection,
+) -> DbResult<Vec<(String, String)>> {
+    let mut stmt = db.prepare_cached("SELECT root_id, session_id FROM mirror_excluded_sessions")?;
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 pub(in crate::maka_server) fn set_host_paused(
     db: &Connection,
     token: TokenHash,

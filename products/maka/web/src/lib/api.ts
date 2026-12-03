@@ -236,7 +236,7 @@ export class MakaServerApi {
   revokeHost(rootId: string, purgeMirror = false): Promise<{ revoked: boolean }> {
     return this.request('/api/v1/hosts/revoke', {
       method: 'POST',
-      body: JSON.stringify({ rootId, purgeMirror }),
+      body: JSON.stringify(purgeMirror ? { rootId, purgeMirror: true } : { rootId }),
     });
   }
 

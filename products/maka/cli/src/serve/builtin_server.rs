@@ -17,7 +17,9 @@
  * under the License.
  */
 
-use crate::server::{Membership, embedded_web_assets, enroll_builtin_local};
+use crate::server::{
+    BuiltinLocalEnrollment, Membership, embedded_web_assets, enroll_builtin_local,
+};
 use maka_event_log::root::RootOwner;
 use maka_host_runtime::{
     HostError,
@@ -33,7 +35,7 @@ use maka_remote_transport::{
 };
 use std::{
     io::{self, Write},
-    net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -138,12 +140,19 @@ fn effective_bind_ip(config: &BuiltinServerConfig) -> Result<IpAddr, String> {
 }
 
 fn uses_https(config: &BuiltinServerConfig, bind_ip: IpAddr) -> bool {
+    if config.bind_mode == BuiltinServerBindMode::LocalOnly {
+        return false;
+    }
     let has_custom_tls = config.tls_cert_path.is_some() || config.tls_key_path.is_some();
     if bind_ip.is_loopback() {
         has_custom_tls && !config.allow_insecure_http
     } else {
         !config.allow_insecure_http
     }
+}
+
+pub(super) fn uses_https_for_config(config: &BuiltinServerConfig) -> bool {
+    effective_bind_ip(config).is_ok_and(|bind_ip| uses_https(config, bind_ip))
 }
 
 pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), String> {
@@ -170,8 +179,24 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
 
     clean_opt(&mut config.tls_cert_path);
     clean_opt(&mut config.tls_key_path);
+    if config.bind_mode == BuiltinServerBindMode::LocalOnly {
+        if config.tls_cert_path.is_some() || config.tls_key_path.is_some() {
+            return Err("Custom TLS certificates require Network or Custom bind mode".into());
+        }
+        config.allow_insecure_http = false;
+    }
     if config.tls_cert_path.is_some() != config.tls_key_path.is_some() {
         return Err("Custom TLS requires both a certificate path and a private key path".into());
+    }
+    if let Some(path) = &config.tls_cert_path
+        && !Path::new(path).is_absolute()
+    {
+        return Err("TLS certificate path must be an absolute file path".into());
+    }
+    if let Some(path) = &config.tls_key_path
+        && !Path::new(path).is_absolute()
+    {
+        return Err("TLS private key path must be an absolute file path".into());
     }
     if config.allow_insecure_http && config.tls_cert_path.is_some() {
         return Err("Plain HTTP cannot be combined with a custom TLS certificate".into());
@@ -211,6 +236,11 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
             ));
         }
         let origin = parsed.origin().ascii_serialization();
+        if origin != trimmed {
+            return Err(format!(
+                "Web origin must not include a path, query, fragment, or userinfo: {trimmed}"
+            ));
+        }
         if !clean_origins.iter().any(|existing| existing == &origin) {
             clean_origins.push(origin);
         }
@@ -218,6 +248,7 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
     config.web_origins = clean_origins;
 
     clean_opt(&mut config.relay_auth_token);
+    config.relay_auth_token_clear = false;
     clean_opt(&mut config.notify_webhook);
     if let Some(webhook) = &config.notify_webhook {
         let parsed = reqwest::Url::parse(webhook).map_err(|_| {
@@ -228,8 +259,26 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
         }
     }
     clean_opt(&mut config.state_dir);
+    if let Some(dir) = &config.state_dir
+        && !Path::new(dir).is_absolute()
+    {
+        return Err("Custom state directory must be an absolute path".into());
+    }
 
     let https = uses_https(config, bind_ip);
+    if https {
+        let advertised_ipv6 = config.advertise_host.as_deref().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<IpAddr>()
+                .is_ok_and(|ip| ip.is_ipv6())
+        });
+        if advertised_ipv6 || (config.advertise_host.is_none() && bind_ip.is_ipv6()) {
+            return Err(
+                "HTTPS built-in server on IPv6 requires a DNS advertise hostname (IPv6 literals are not supported in HTTPS relay endpoints)"
+                    .into(),
+            );
+        }
+    }
     if let Some(port) = config.quic_port {
         if port == 0 {
             return Err("QUIC UDP port must be between 1 and 65535".into());
@@ -242,9 +291,10 @@ pub(super) fn validate_config(config: &mut BuiltinServerConfig) -> Result<(), St
         if !https {
             return Err("Relay auth token requires HTTPS to be enabled".into());
         }
-        if token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        if !maka_remote_pairing::valid_relay_bearer(token) {
             return Err(
-                "Relay auth token must not contain whitespace or control characters".into(),
+                "Relay auth token must use valid bearer token characters without whitespace or control characters"
+                    .into(),
             );
         }
     }
@@ -270,12 +320,12 @@ pub(super) async fn start(
     config: BuiltinServerConfig,
     stop: &CancellationToken,
 ) -> Result<StartedBuiltin, HostError> {
-    let state_dir = config
-        .state_dir
-        .as_deref()
-        .map(PathBuf::from)
-        .unwrap_or_else(|| owner.canonical_path().join(STATE_SUBDIR));
-    let admin_token = load_or_create_admin_token(&state_dir).await?;
+    let (raw_state_dir, is_custom_state_dir) = match config.state_dir.as_deref() {
+        Some(custom) => (PathBuf::from(custom), true),
+        None => (owner.canonical_path().join(STATE_SUBDIR), false),
+    };
+    let (state_dir, admin_token) =
+        prepare_state_dir_and_admin_token(&raw_state_dir, is_custom_state_dir).await?;
     let bind_ip = effective_bind_ip(&config).map_err(HostError::from)?;
     let https = uses_https(&config, bind_ip);
     let advertise_host = if bind_ip.is_loopback() {
@@ -313,7 +363,11 @@ pub(super) async fn start(
                 (tls, None, false)
             }
             _ => {
-                let mut sans = vec!["127.0.0.1".to_owned(), "localhost".to_owned()];
+                let mut sans = vec![
+                    "127.0.0.1".to_owned(),
+                    "::1".to_owned(),
+                    "localhost".to_owned(),
+                ];
                 if !bind_ip.is_unspecified() {
                     let ip_str = bind_ip.to_string();
                     if !sans.iter().any(|existing| existing == &ip_str) {
@@ -369,6 +423,7 @@ pub(super) async fn start(
         .map(reqwest::Url::parse)
         .transpose()?;
 
+    let config_sync_key = format!("builtin:{}", state_dir.display());
     let (server, ready) = MakaServer::bind(MakaServerConfig {
         state_dir,
         relay_http,
@@ -376,7 +431,7 @@ pub(super) async fn start(
         quic,
         api_http,
         api_https,
-        advertise_host,
+        advertise_host: advertise_host.clone(),
         credentials,
         publish_pin,
         relay_auth_token: config.relay_auth_token.clone(),
@@ -406,34 +461,51 @@ pub(super) async fn start(
         ServerTrust::System
     };
 
-    // Connect the local Host over loopback (or the bound specific IP) so sync survives LAN IP changes.
-    let local_connect_host = if bind_ip.is_unspecified() {
+    // Connect the local Host over loopback (or the bound specific IP) so sync survives LAN IP
+    // changes. When custom PEM is paired with a DNS advertise_host, keep the logical hostname in
+    // the URL and bind it to the local socket via local_override so SNI, SAN, and leaf-pin checks
+    // all pass against the real local listener.
+    let local_connect_ip = if bind_ip.is_unspecified() {
         if bind_ip.is_ipv6() {
-            "[::1]".to_owned()
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
         } else {
-            "127.0.0.1".to_owned()
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
         }
-    } else if bind_ip.is_ipv6() {
-        format!("[{bind_ip}]")
     } else {
-        bind_ip.to_string()
+        bind_ip
     };
-    let local_api_url = if let Some(addr) = ready.api_https_addr {
-        format!("https://{local_connect_host}:{}", addr.port())
+    let (local_api_url, local_override) = if let Some(addr) = ready.api_https_addr {
+        let local_addr = SocketAddr::new(local_connect_ip, addr.port());
+        let dns_host = config
+            .tls_cert_path
+            .is_some()
+            .then_some(advertise_host.as_deref())
+            .flatten()
+            .filter(|host| host.trim_matches(['[', ']']).parse::<IpAddr>().is_err());
+        if let Some(host) = dns_host {
+            (format!("https://{host}:{}", addr.port()), Some(local_addr))
+        } else {
+            (format!("https://{local_addr}"), None)
+        }
     } else if let Some(addr) = ready.api_http_addr {
-        format!("http://{local_connect_host}:{}", addr.port())
+        let local_addr = SocketAddr::new(local_connect_ip, addr.port());
+        (format!("http://{local_addr}"), None)
     } else {
-        ready.server_url.clone()
+        (ready.server_url.clone(), None)
     };
 
     let membership = match enroll_builtin_local(
         owner,
         identity,
         &server,
-        &local_api_url,
-        trust,
-        allow_insecure_http,
-        !config.mirror_enabled,
+        BuiltinLocalEnrollment {
+            server_url: local_api_url,
+            local_override,
+            config_sync_key,
+            trust,
+            allow_insecure_http,
+            no_mirror: !config.mirror_enabled,
+        },
     )
     .await
     {
@@ -444,8 +516,24 @@ pub(super) async fn start(
         }
     };
 
+    // Verify the local Host can actually reach the bound API over TLS/HTTP (catches custom PEM
+    // SAN mismatches or expired certificates before committing configuration).
+    let probe_result = match membership.client() {
+        Ok(client) => client.health().await.map(|_| ()),
+        Err(error) => Err(error),
+    };
+    if let Err(error) = probe_result {
+        let _ = server.shutdown().await;
+        return Err(format!(
+            "Built-in server started but local Host health check failed (check TLS certificate SANs and advertise host): {error}"
+        )
+        .into());
+    }
+
+    let has_relay_auth_token = config.relay_auth_token.is_some();
     let status = BuiltinServerStatus {
         config,
+        has_relay_auth_token,
         state: BuiltinServerState::Running,
         web_url: ready.web_url.clone(),
         server_url: Some(ready.server_url.clone()),
@@ -489,11 +577,17 @@ pub(super) fn into_running(
     }
 }
 
-async fn load_or_create_admin_token(state_dir: &Path) -> Result<String, HostError> {
+async fn prepare_state_dir_and_admin_token(
+    state_dir: &Path,
+    is_custom: bool,
+) -> Result<(PathBuf, String), HostError> {
     let dir: PathBuf = state_dir.to_owned();
-    tokio::task::spawn_blocking(move || -> Result<String, HostError> {
-        let dir = maka_event_log::root::prepare_directory(&dir)?;
-        let path = dir.join(ADMIN_TOKEN_FILE);
+    tokio::task::spawn_blocking(move || -> Result<(PathBuf, String), HostError> {
+        if is_custom && !dir.is_absolute() {
+            return Err("Custom state directory must be an absolute path".into());
+        }
+        let canonical = prepare_private_state_dir(&dir, is_custom)?;
+        let path = canonical.join(ADMIN_TOKEN_FILE);
         match std::fs::symlink_metadata(&path) {
             Ok(meta) => {
                 if !meta.is_file() {
@@ -512,10 +606,17 @@ async fn load_or_create_admin_token(state_dir: &Path) -> Result<String, HostErro
                 let raw = std::fs::read_to_string(&path)?;
                 let trimmed = raw.trim();
                 if trimmed.len() >= 32 {
-                    return Ok(trimmed.to_owned());
+                    return Ok((canonical, trimmed.to_owned()));
                 }
             }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                if canonical.join("server.sqlite").exists() {
+                    return Err(
+                        "Selected state directory already contains a standalone Maka Server database (server.sqlite) without a built-in server token; choose a separate directory to avoid overwriting its admin credentials"
+                            .into(),
+                    );
+                }
+            }
             Err(error) => return Err(error.into()),
         }
         let token = format!(
@@ -523,10 +624,64 @@ async fn load_or_create_admin_token(state_dir: &Path) -> Result<String, HostErro
             uuid::Uuid::new_v4().simple(),
             uuid::Uuid::new_v4().simple()
         );
-        write_private_atomic(&dir, ADMIN_TOKEN_FILE, token.as_bytes())?;
-        Ok(token)
+        write_private_atomic(&canonical, ADMIN_TOKEN_FILE, token.as_bytes())?;
+        Ok((canonical, token))
     })
     .await?
+}
+
+fn prepare_private_state_dir(dir: &Path, is_custom: bool) -> Result<PathBuf, HostError> {
+    match std::fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(
+                    "Built-in server state directory must be a regular directory (not a symlink)"
+                        .into(),
+                );
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{MetadataExt, PermissionsExt};
+                // SAFETY: geteuid() has no preconditions and returns the effective UID of this process.
+                let uid = unsafe { libc::geteuid() };
+                if meta.uid() != uid {
+                    return Err(
+                        "Built-in server state directory must be owned by the current user".into(),
+                    );
+                }
+                if meta.mode() & 0o077 != 0 {
+                    if is_custom {
+                        return Err(
+                            "Existing custom state directory must be private (mode 0700, owner-only)"
+                                .into(),
+                        );
+                    }
+                    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = is_custom;
+            Ok(dir.canonicalize()?)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(dir)?;
+                std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+                Ok(dir.canonicalize()?)
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = is_custom;
+                Ok(maka_event_log::root::prepare_directory(dir)?)
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn sync_directory(dir: &Path) -> io::Result<()> {

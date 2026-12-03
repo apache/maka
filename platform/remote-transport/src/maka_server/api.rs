@@ -278,39 +278,44 @@ async fn revoke_host(
     let web = api.web;
     let purge_mirror = request.purge_mirror;
     let root_for_mirror = request.root_id.clone();
+    // Single lock order (mirror permit -> directory tx -> mirror op): finishes any previously
+    // admitted mirror write, enforces Admin authority BEFORE side effects when purge_mirror=true,
+    // and purges mirror rows atomically without TOCTOU races.
     let revoked = api
         .store
-        .transaction(move |db, now| {
-            let root = request.root_id.clone();
-            let revoked = directory::revoke_host(db, token, request, now)?;
-            if let Some(gateway) = web {
-                gateway.disconnect_host(&root);
-            }
-            if purge_mirror {
-                directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
-            }
-            Ok(revoked)
-        })
-        .await?;
-    // Finish any previously admitted mirror write before acknowledging revocation,
-    // and purge the revoked host's mirror rows if requested.
-    api.store
         .mirror
-        .execute_connection(move |db, path| {
-            if !purge_mirror {
-                return Ok(());
-            }
-            let (removed_roots, removed_sessions, _) = {
-                let tx = db.transaction()?;
-                let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
-                tx.commit()?;
-                purged
-            };
-            if removed_roots > 0 || removed_sessions > 0 {
-                let _ = super::mirror::storage::compact(db, path)?;
-            }
-            Ok(())
-        })
+        .with_directory_and_connection(
+            &api.store,
+            move |db, now| {
+                if purge_mirror {
+                    directory::storage::require_admin(db, token)?;
+                }
+                let root = request.root_id.clone();
+                let revoked = directory::revoke_host(db, token, request, now)?;
+                if let Some(gateway) = web {
+                    gateway.disconnect_host(&root);
+                }
+                if purge_mirror {
+                    directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
+                }
+                Ok(revoked)
+            },
+            move |db, path, revoked| {
+                if !purge_mirror {
+                    return Ok(revoked);
+                }
+                let (removed_roots, removed_sessions, _) = {
+                    let tx = db.transaction()?;
+                    let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
+                    tx.commit()?;
+                    purged
+                };
+                if removed_roots > 0 || removed_sessions > 0 {
+                    let _ = super::mirror::storage::best_effort_compact(db, path);
+                }
+                Ok(revoked)
+            },
+        )
         .await?;
     Ok(Json(revoked))
 }

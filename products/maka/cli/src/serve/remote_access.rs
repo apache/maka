@@ -81,6 +81,7 @@ pub(super) async fn supervise(
     let host = &product.host;
     let loaded_builtin = builtin_server::load_config(host.root_owner().canonical_path()).await;
     let saved_builtin = loaded_builtin.as_ref().cloned().unwrap_or_default();
+    let mut active_builtin_config = saved_builtin.clone();
     let mut routing = match routing {
         ReadyRouting::Background(BackgroundRouting::Saved) => match loaded_builtin {
             Err(error) => {
@@ -184,6 +185,7 @@ pub(super) async fn supervise(
                                 "{msg}; also failed to revoke server peer grants so manual relay stayed off ({ce})"
                             );
                         }
+                        active_builtin_config = status_config.clone();
                         host.set_builtin_server_status(BuiltinServerStatus {
                             config: status_config,
                             state: BuiltinServerState::Error,
@@ -231,7 +233,7 @@ pub(super) async fn supervise(
                 socket,
                 &ingress,
                 &stop,
-                membership,
+                *membership,
                 router.clone(),
             ))
         }
@@ -308,7 +310,6 @@ pub(super) async fn supervise(
                 if let ActiveRouting::Builtin(running) = prev {
                     running.stop_sync_only().await;
                 }
-                let prev_status = host.builtin_server_status();
                 let reason = match result {
                     Ok(Ok(())) => "Built-in Maka Server exited unexpectedly.".to_owned(),
                     Ok(Err(error)) => error.to_string(),
@@ -323,7 +324,7 @@ pub(super) async fn supervise(
                     None => reason,
                 };
                 host.set_builtin_server_status(BuiltinServerStatus {
-                    config: prev_status.config,
+                    config: active_builtin_config.clone(),
                     state: BuiltinServerState::Error,
                     error: Some(error_msg),
                     ..Default::default()
@@ -394,11 +395,26 @@ pub(super) async fn supervise(
                     ));
                     continue;
                 }
+                if config.relay_auth_token_clear {
+                    config.relay_auth_token = None;
+                } else if config
+                    .relay_auth_token
+                    .as_deref()
+                    .is_none_or(|token| token.trim().is_empty())
+                {
+                    if builtin_server::uses_https_for_config(&config) {
+                        config.relay_auth_token = active_builtin_config.relay_auth_token.clone();
+                    } else {
+                        config.relay_auth_token = None;
+                    }
+                }
+                config.relay_auth_token_clear = false;
+
                 if let Err(error) = builtin_server::validate_config(&mut config) {
                     let _ = reply.send(Err(error));
                     continue;
                 }
-                let prev_status = host.builtin_server_status();
+                let prev_config = active_builtin_config.clone();
                 let was_builtin = matches!(routing, ActiveRouting::Builtin(_));
 
                 // Stop previous routing first so reusing the same port when changing settings succeeds.
@@ -422,13 +438,15 @@ pub(super) async fn supervise(
                                 host.root_owner().clone(),
                                 started,
                                 &config,
-                                &prev_status.config,
+                                &prev_config,
                                 true,
                             )
                             .await
                             {
                                 Ok(started) => {
-                                    host.set_builtin_server_status(started.status.clone());
+                                    active_builtin_config = config.clone();
+                                    let redacted = started.status.redacted();
+                                    host.set_builtin_server_status(redacted.clone());
                                     let sync = start_sync(
                                         product,
                                         socket,
@@ -442,7 +460,7 @@ pub(super) async fn supervise(
                                         started.server_task,
                                         sync,
                                     ));
-                                    Ok(started.status)
+                                    Ok(redacted)
                                 }
                                 Err(commit_err) => {
                                     tls_identity_dirty = commit_err.identity_dirty;
@@ -458,6 +476,7 @@ pub(super) async fn supervise(
                 {
                     Err(error.to_string())
                 } else {
+                    active_builtin_config = config.clone();
                     let (next_routing, clear_err) =
                         start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
                             .await;
@@ -479,7 +498,8 @@ pub(super) async fn supervise(
                         config,
                         state: BuiltinServerState::Stopped,
                         ..Default::default()
-                    };
+                    }
+                    .redacted();
                     host.set_builtin_server_status(stopped.clone());
                     Ok(stopped)
                 };
@@ -494,11 +514,11 @@ pub(super) async fn supervise(
                         // has bound and any rotated TLS identity has been committed safely.
                         // If the previous TLS identity could not be confirmed restored on disk, stay
                         // stopped instead of silently minting a third certificate.
-                        if was_builtin && prev_status.config.enabled && !tls_identity_dirty {
+                        if was_builtin && prev_config.enabled && !tls_identity_dirty {
                             match builtin_server::start(
                                 host.root_owner(),
                                 host.device_identity(),
-                                prev_status.config.clone(),
+                                prev_config.clone(),
                                 &stop,
                             )
                             .await
@@ -507,13 +527,14 @@ pub(super) async fn supervise(
                                     match commit_builtin_launch(
                                         host.root_owner().clone(),
                                         restored,
-                                        &prev_status.config,
-                                        &prev_status.config,
+                                        &prev_config,
+                                        &prev_config,
                                         true,
                                     )
                                     .await
                                     {
                                         Ok(restored) => {
+                                            active_builtin_config = prev_config.clone();
                                             host.set_builtin_server_status(restored.status);
                                             let sync = start_sync(
                                                 product,
@@ -551,7 +572,7 @@ pub(super) async fn supervise(
                         }
                         let disabled_cfg = BuiltinServerConfig {
                             enabled: false,
-                            ..prev_status.config
+                            ..prev_config
                         };
                         let mut final_err = err_msg;
                         if !config_already_disarmed
@@ -565,6 +586,7 @@ pub(super) async fn supervise(
                                 "{final_err}; also failed to persist disabled built-in server config ({save_err})"
                             );
                         }
+                        active_builtin_config = disabled_cfg.clone();
                         let (next_routing, clear_err) =
                             start_saved_after_clearing_server_peers(host, &router, &ingress, &stop)
                                 .await;
@@ -641,12 +663,9 @@ pub(super) async fn supervise(
                     .disable_mirror_if_requested()
                     .await
                     .map(|()| membership.receipt());
-                let current_builtin = host.builtin_server_status();
+                active_builtin_config.enabled = false;
                 host.set_builtin_server_status(BuiltinServerStatus {
-                    config: BuiltinServerConfig {
-                        enabled: false,
-                        ..current_builtin.config
-                    },
+                    config: active_builtin_config.clone(),
                     state: BuiltinServerState::Stopped,
                     blocked_reason: Some(BuiltinServerBlockedReason::ExternalServer),
                     ..Default::default()
@@ -967,7 +986,7 @@ fn start_sync(
                                     &socket,
                                     &provider_catalog,
                                     &client,
-                                    &membership.host_token,
+                                    &membership,
                                     &cancel,
                                 )
                                 .await;

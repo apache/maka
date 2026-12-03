@@ -82,17 +82,25 @@ impl Store {
         Self::submit(self.reserve().await?, work).await
     }
 
-    pub(in crate::maka_server) async fn execute_connection<T: Send + 'static>(
+    /// Single global lock order (mirror permit -> directory tx -> mirror op) for all
+    /// cross-DB storage operations. Once directory commits, the mirror op always executes
+    /// even if the HTTP caller disconnects so directory & mirror never diverge.
+    pub(in crate::maka_server) async fn with_directory_and_connection<D, T>(
         &self,
-        work: impl FnOnce(&mut Connection, &Path) -> DbResult<T> + Send + 'static,
-    ) -> DbResult<T> {
+        directory: &directory::Store,
+        dir_work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<D> + Send + 'static,
+        mirror_work: impl FnOnce(&mut Connection, &Path, D) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T>
+    where
+        D: Send + 'static,
+        T: Send + 'static,
+    {
         let permit = self.reserve().await?;
+        let dir_data = directory.transaction(dir_work).await?;
         let (reply, received) = oneshot::channel();
         permit.send(Box::new(move |db, path| {
-            if reply.is_closed() {
-                return;
-            }
-            let _ = reply.send(work(db, path));
+            let result = mirror_work(db, path, dir_data);
+            let _ = reply.send(result);
         }));
         received
             .await
@@ -113,6 +121,32 @@ impl Store {
             .transaction(move |db, _| {
                 let root = directory::host_root(db, token)?;
                 let policy = directory::storage::effective_host_policy(db, root.as_str())?;
+                Ok((root, policy))
+            })
+            .await?;
+        Self::submit(permit, move |db| work(db, &root, policy)).await
+    }
+
+    /// Hot-path variant for apply_push: only checks exclusions for the candidate session IDs
+    /// actually present in this push delta.
+    pub(in crate::maka_server) async fn host_push_transaction<T: Send + 'static>(
+        &self,
+        directory: &directory::Store,
+        token: TokenHash,
+        candidate_session_ids: Vec<String>,
+        work: impl FnOnce(&Transaction<'_>, &RegisteredRootId, MirrorSyncPolicy) -> DbResult<T>
+        + Send
+        + 'static,
+    ) -> DbResult<T> {
+        let permit = self.reserve().await?;
+        let (root, policy) = directory
+            .transaction(move |db, _| {
+                let root = directory::host_root(db, token)?;
+                let policy = directory::storage::effective_push_policy(
+                    db,
+                    root.as_str(),
+                    &candidate_session_ids,
+                )?;
                 Ok((root, policy))
             })
             .await?;
@@ -302,8 +336,15 @@ pub(in crate::maka_server) fn apply_push(
         params![root, cursor.to_string(), now],
     )?;
     if policy.paused {
-        // Drop incoming mirror writes while paused on the server, while still advancing
+        // While paused, drop additive writes so no new data enters the mirror, but still
+        // execute Host privacy retractions (mirror:off, incognito, local deletion) and advance
         // synced_cursor so older Hosts that ignore MirrorSync.policy do not retry-loop.
+        apply_removals_only(
+            db,
+            root,
+            delta.removed_session_ids,
+            delta.removed_project_ids,
+        )?;
         return Ok(MirrorPushed::Applied { cursor });
     }
     apply_delta(db, root, *delta, policy, now)?;
@@ -330,22 +371,20 @@ fn session_exists(db: &Connection, root: &str, session: &str) -> DbResult<bool> 
     )?)
 }
 
-fn apply_delta(
+fn apply_removals(
     db: &Connection,
     root: &str,
-    delta: MirrorDelta,
-    policy: &MirrorSyncPolicy,
-    now: u64,
-) -> DbResult<()> {
+    removed_session_ids: Vec<String>,
+    removed_project_ids: Vec<String>,
+) -> DbResult<bool> {
     let mut list_changed = false;
-    let has_filters = policy.has_filters();
-    for session in delta.removed_session_ids {
+    for session in removed_session_ids {
         list_changed |= db
             .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
             .execute(params![root, session])?
             != 0;
     }
-    for project in delta.removed_project_ids {
+    for project in removed_project_ids {
         list_changed |= db
             .prepare_cached(
                 "UPDATE mirror_sessions SET project_id=NULL WHERE root_id=?1 AND project_id=?2",
@@ -357,6 +396,35 @@ fn apply_delta(
             .execute(params![root, project])?
             != 0;
     }
+    Ok(list_changed)
+}
+
+fn apply_removals_only(
+    db: &Connection,
+    root: &str,
+    removed_session_ids: Vec<String>,
+    removed_project_ids: Vec<String>,
+) -> DbResult<()> {
+    if apply_removals(db, root, removed_session_ids, removed_project_ids)? {
+        advance_list_revision(db, root)?;
+    }
+    Ok(())
+}
+
+fn apply_delta(
+    db: &Connection,
+    root: &str,
+    delta: MirrorDelta,
+    policy: &MirrorSyncPolicy,
+    now: u64,
+) -> DbResult<()> {
+    let mut list_changed = apply_removals(
+        db,
+        root,
+        delta.removed_session_ids,
+        delta.removed_project_ids,
+    )?;
+    let has_filters = policy.has_filters();
     for project in delta.projects {
         list_changed |=
             db.prepare_cached(

@@ -39,12 +39,20 @@ const ADMIN: &str = "maka-directory-compat-fixture";
 const SNAPSHOT_NAME: &str = "Shared compatibility preferences";
 pub(super) const CONTINUATION_NAME: &str = "Shared compatibility preferences after upgrade";
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ExpectedStoragePolicy {
+    retention_days: Option<u32>,
+    exclude_archived: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct BuiltinFixture {
     pin: String,
     admin_token: String,
     device_token: String,
     device_peer_id: String,
+    #[serde(default)]
+    storage_policy: Option<ExpectedStoragePolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +288,10 @@ async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Buil
         admin_token,
         device_token: joined.device_token,
         device_peer_id: dev_identity.public_key().to_string(),
+        storage_policy: Some(ExpectedStoragePolicy {
+            retention_days: Some(90),
+            exclude_archived: true,
+        }),
     }
 }
 
@@ -311,13 +323,15 @@ async fn verify_builtin_reopen(
     hex::decode_to_slice(&fixture.pin, &mut pin).unwrap();
 
     let api = MakaServerClient::new(&server_url, TlsTrust::LeafSha256(pin)).unwrap();
-    // Storage policy persisted before restart must survive cold reopen intact.
+    // Storage policy persisted before restart must survive cold reopen intact
+    // (historical capsules created before migration 0003 default to unlimited / include archived).
     let storage = api
         .storage_overview(&fixture.admin_token)
         .await
         .expect("read storage overview after reopen");
-    assert_eq!(storage.policy.retention_days, Some(90));
-    assert!(storage.policy.exclude_archived);
+    let expected = fixture.storage_policy.clone().unwrap_or_default();
+    assert_eq!(storage.policy.retention_days, expected.retention_days);
+    assert_eq!(storage.policy.exclude_archived, expected.exclude_archived);
 
     // Existing member device must still authenticate with its saved token and pinned TLS cert.
     let member_dir = api.directory(&fixture.device_token).await.unwrap();

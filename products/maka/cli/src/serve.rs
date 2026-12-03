@@ -232,7 +232,7 @@ enum Routing {
 
 pub(super) enum BackgroundRouting {
     Saved,
-    Joined(crate::server::Membership),
+    Joined(Box<crate::server::Membership>),
     InvalidMembership,
 }
 
@@ -240,7 +240,7 @@ impl BackgroundRouting {
     pub(super) async fn load(root: &Path) -> Self {
         match crate::server::Membership::load(root.to_owned()).await {
             Ok(None) => Self::Saved,
-            Ok(Some(membership)) => Self::Joined(membership),
+            Ok(Some(membership)) => Self::Joined(Box::new(membership)),
             Err(error) => {
                 log::warn!("could not read Maka Server membership: {error}");
                 Self::InvalidMembership

@@ -18,6 +18,7 @@
  */
 import type { SessionRef } from '@shared/makaServer';
 import {
+  Globe,
   HardDrive,
   LogOut,
   Menu,
@@ -39,7 +40,7 @@ import {
   type ServerHostEntry,
   type WhoAmI,
 } from './lib/api';
-import { detectLocale, type Locale, translate } from './lib/i18n';
+import { detectLocale, type Locale, SUPPORTED_LOCALES, translate } from './lib/i18n';
 import { ConfigView } from './views/ConfigView';
 import { FleetView } from './views/FleetView';
 import { LiveChatView, type SessionSendState } from './views/LiveChatView';
@@ -292,6 +293,8 @@ export function App() {
   if (!api || !whoami || !directory) {
     return (
       <SignInView
+        locale={locale}
+        onChangeLocale={setLocale}
         tr={tr}
         onAuthenticated={(newToken, me, persist) => {
           saveStoredToken(newToken, persist);
@@ -466,13 +469,22 @@ export function App() {
               <SunMoon className="h-4 w-4" />
             )}
           </button>
-          <button
-            type="button"
-            onClick={() => setLocale((cur) => (cur === 'zh-CN' ? 'en' : 'zh-CN'))}
-            className="inline-flex h-11 items-center justify-center rounded-lg px-3 text-xs font-medium text-muted hover:bg-surface hover:text-ink md:h-8 md:px-2"
-          >
-            {locale === 'zh-CN' ? 'EN' : '中文'}
-          </button>
+          <label className="relative inline-flex h-11 items-center gap-1 rounded-lg px-2 text-xs font-medium text-muted hover:bg-surface hover:text-ink md:h-8">
+            <Globe className="h-3.5 w-3.5 shrink-0 pointer-events-none" aria-hidden="true" />
+            <select
+              aria-label={tr('Language')}
+              title={tr('Language')}
+              value={locale}
+              onChange={(e) => setLocale(e.target.value as Locale)}
+              className="max-w-[132px] cursor-pointer truncate bg-transparent pr-1 text-xs font-medium text-inherit focus:outline-none"
+            >
+              {SUPPORTED_LOCALES.map((entry) => (
+                <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">
+                  {entry.autonym}
+                </option>
+              ))}
+            </select>
+          </label>
         </div>
         <button
           type="button"

@@ -114,6 +114,8 @@ pub struct BuiltinServerConfig {
     pub web_origins: Vec<String>,
     #[serde(default)]
     pub relay_auth_token: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub relay_auth_token_clear: bool,
     #[serde(default)]
     pub notify_webhook: Option<String>,
     #[serde(default)]
@@ -139,6 +141,7 @@ impl Default for BuiltinServerConfig {
             web_enabled: true,
             web_origins: Vec::new(),
             relay_auth_token: None,
+            relay_auth_token_clear: false,
             notify_webhook: None,
             state_dir: None,
             mirror_enabled: true,
@@ -167,6 +170,8 @@ pub enum BuiltinServerBlockedReason {
 #[serde(rename_all = "camelCase")]
 pub struct BuiltinServerStatus {
     pub config: BuiltinServerConfig,
+    #[serde(default)]
+    pub has_relay_auth_token: bool,
     pub state: BuiltinServerState,
     pub web_url: Option<String>,
     pub server_url: Option<String>,
@@ -174,6 +179,17 @@ pub struct BuiltinServerStatus {
     pub admin_token: Option<String>,
     pub error: Option<String>,
     pub blocked_reason: Option<BuiltinServerBlockedReason>,
+}
+
+impl BuiltinServerStatus {
+    /// Strip plaintext relay auth token before exposing status over IPC while preserving
+    /// whether a token is configured.
+    pub fn redacted(mut self) -> Self {
+        self.has_relay_auth_token |= self.config.relay_auth_token.is_some();
+        self.config.relay_auth_token = None;
+        self.config.relay_auth_token_clear = false;
+        self
+    }
 }
 
 pub enum RemoteAccessCommand {
@@ -318,7 +334,7 @@ impl Host {
     }
 
     pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
-        self.remote_access.state.lock().unwrap().builtin_server = status;
+        self.remote_access.state.lock().unwrap().builtin_server = status.redacted();
     }
 
     pub fn builtin_server_status(&self) -> BuiltinServerStatus {

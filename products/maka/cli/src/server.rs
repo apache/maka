@@ -19,7 +19,7 @@
 
 mod membership;
 
-pub(super) use membership::{Membership, enroll, enroll_builtin_local};
+pub(super) use membership::{BuiltinLocalEnrollment, Membership, enroll, enroll_builtin_local};
 
 use clap::{Args, Subcommand, ValueEnum};
 use maka_host_runtime::{
@@ -125,8 +125,11 @@ pub(super) enum StorageCommand {
         #[arg(long)]
         keep_forever: bool,
         /// Skip mirroring archived sessions and remove existing archived copies.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "include_archived")]
         exclude_archived: bool,
+        /// Include archived sessions in the mirror.
+        #[arg(long, conflicts_with = "exclude_archived")]
+        include_archived: bool,
         /// Preview matching sessions without modifying policy or deleting data.
         #[arg(long)]
         dry_run: bool,
@@ -662,11 +665,32 @@ impl ServerCommand {
                     retention_days,
                     keep_forever,
                     exclude_archived,
+                    include_archived,
                     dry_run,
                     no_compact,
                 } => {
                     let client = connection.trust.client(&connection.server).await?;
-                    let days = if keep_forever { None } else { retention_days };
+                    let retention_specified = keep_forever || retention_days.is_some();
+                    let archive_specified = exclude_archived || include_archived;
+                    let current = if !retention_specified || !archive_specified {
+                        Some(client.storage_overview(&connection.token).await?.policy)
+                    } else {
+                        None
+                    };
+                    let days = if keep_forever {
+                        None
+                    } else if retention_days.is_some() {
+                        retention_days
+                    } else {
+                        current.as_ref().and_then(|p| p.retention_days)
+                    };
+                    let exclude_archived = if exclude_archived {
+                        true
+                    } else if include_archived {
+                        false
+                    } else {
+                        current.as_ref().is_some_and(|p| p.exclude_archived)
+                    };
                     if dry_run {
                         let out = client
                             .storage_policy_preview(

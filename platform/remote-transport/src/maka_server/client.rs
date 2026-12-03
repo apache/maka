@@ -132,11 +132,27 @@ impl MakaServerClient {
         trust: TlsTrust,
         allow_insecure_http: bool,
     ) -> Result<Self> {
+        Self::new_with_local_override(server_url, trust, allow_insecure_http, None)
+    }
+
+    /// Build a client that optionally directs connections for the server's logical
+    /// hostname to a specific local socket address while preserving SNI and SAN checks.
+    pub fn new_with_local_override(
+        server_url: &str,
+        trust: TlsTrust,
+        allow_insecure_http: bool,
+        local_override: Option<std::net::SocketAddr>,
+    ) -> Result<Self> {
         let origin = origin_with_policy(server_url, allow_insecure_http)?;
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(5));
+        if let Some(addr) = local_override
+            && let Some(host) = origin.host_str()
+        {
+            builder = builder.resolve(host, addr);
+        }
         if trust != TlsTrust::System {
             if origin.scheme() != "https" {
                 return Err("Maka Server custom TLS trust requires HTTPS".into());
@@ -364,15 +380,17 @@ impl MakaServerClient {
         purge_mirror: bool,
     ) -> Result<Revoked> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/hosts/revoke")
-                .bearer_auth(token)
-                .json(&RevokeHostRequest {
-                    root_id,
-                    purge_mirror,
-                }),
-        )
-        .await
+        let mut request = self
+            .request(Method::POST, "/api/v1/hosts/revoke")
+            .bearer_auth(token)
+            .json(&RevokeHostRequest {
+                root_id,
+                purge_mirror,
+            });
+        if purge_mirror {
+            request = request.timeout(Duration::from_secs(65));
+        }
+        Self::json(request).await
     }
 
     pub async fn notify(&self, token: &str, notification: &Notification) -> Result<()> {

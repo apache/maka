@@ -135,7 +135,7 @@ pub(super) async fn run(
                     source = None;
                     return Ok(());
                 }
-                if publisher.server_policy.paused {
+                if publisher.server_policy.paused && publisher.sessions.is_empty() {
                     source = None;
                     return Ok(());
                 }
@@ -145,7 +145,11 @@ pub(super) async fn run(
                     );
                 }
                 let source = source.as_mut().expect("opened mirror source");
-                publisher.refresh(source, settings, status).await
+                if publisher.server_policy.paused {
+                    publisher.retract_while_paused(source, settings).await
+                } else {
+                    publisher.refresh(source, settings, status).await
+                }
             })
             .await;
         match result {
@@ -217,8 +221,6 @@ impl<'a> Source<'a> {
     async fn catalog(
         &self,
         settings: &Settings,
-        server_policy: &MirrorSyncPolicy,
-        now_ms: u64,
     ) -> Result<BTreeMap<String, CatalogSession>, HostError> {
         let scope = CatalogScope::IdPrefix(self.prefix.clone());
         let filter = Filter {
@@ -245,16 +247,7 @@ impl<'a> Source<'a> {
                 )?;
                 if settings.permits(&record.metadata.id, &configuration) {
                     let item = CatalogSession::new(record, configuration)?;
-                    let active = item.session.activity != MirrorActivity::Idle;
-                    if server_policy.permits_session(
-                        &item.session.session_id,
-                        item.session.archived,
-                        active,
-                        item.session.updated_at_ms,
-                        now_ms,
-                    ) {
-                        sessions.insert(item.session.session_id.clone(), item);
-                    }
+                    sessions.insert(item.session.session_id.clone(), item);
                 }
             }
             let Some(next) = page.next_cursor else {
@@ -411,6 +404,32 @@ impl Publisher<'_> {
         Ok(())
     }
 
+    async fn retract_while_paused(
+        &mut self,
+        source: &mut Source<'_>,
+        settings: Settings,
+    ) -> Result<(), HostError> {
+        let settings_changed = self.settings.as_ref() != Some(&settings);
+        let data_changed = source.changes.has_changed()?;
+        if data_changed {
+            source.changes.borrow_and_update();
+        }
+        self.catalog_dirty |= data_changed || settings_changed;
+        if self.catalog_dirty {
+            let local_permitted = source.catalog(&settings).await?;
+            let removed: Vec<_> = self
+                .sessions
+                .keys()
+                .filter(|id| !local_permitted.contains_key(*id))
+                .cloned()
+                .collect();
+            self.remove_sessions(&removed).await?;
+            self.catalog_dirty = false;
+        }
+        self.settings = Some(settings);
+        Ok(())
+    }
+
     async fn refresh(
         &mut self,
         source: &mut Source<'_>,
@@ -433,20 +452,18 @@ impl Publisher<'_> {
                 .cloned()
                 .collect::<Vec<_>>();
             self.remove_sessions(&excluded).await?;
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
-            let current = source
-                .catalog(&settings, &self.server_policy, now_ms)
-                .await?;
+            let local_permitted = source.catalog(&settings).await?;
+            // Only emit removals for sessions deleted or excluded locally; server-side retention
+            // policies are enforced using the server's own clock so a skewed Host clock cannot
+            // delete unexpired mirrored copies.
             let removed: Vec<_> = self
                 .sessions
                 .keys()
-                .filter(|id| !current.contains_key(*id))
+                .filter(|id| !local_permitted.contains_key(*id))
                 .cloned()
                 .collect();
             self.remove_sessions(&removed).await?;
-            sessions = Some(current);
+            sessions = Some(local_permitted);
         }
         let refresh_projects = self.project_refresh <= Instant::now() || settings_changed;
         if refresh_projects || self.catalog_dirty {
@@ -462,7 +479,20 @@ impl Publisher<'_> {
             }
         }
         if let Some(sessions) = sessions {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
             for (_, item) in sessions {
+                let active = item.session.activity != MirrorActivity::Idle;
+                if !self.server_policy.permits_session(
+                    &item.session.session_id,
+                    item.session.archived,
+                    active,
+                    item.session.updated_at_ms,
+                    now_ms,
+                ) {
+                    continue;
+                }
                 self.refresh_session(source, item).await?;
             }
             self.catalog_dirty = false;

@@ -89,8 +89,13 @@ export function StorageView(props: {
   const [retentionDays, setRetentionDays] = useState<number | null>(null);
   const [customDaysInput, setCustomDaysInput] = useState('');
   const [excludeArchived, setExcludeArchived] = useState(false);
-  const [preview, setPreview] = useState<StoragePolicyPreview | null>(null);
+  const [previewState, setPreviewState] = useState<{
+    key: string;
+    data: StoragePolicyPreview;
+  } | null>(null);
   const [previewBusy, setPreviewBusy] = useState(false);
+  const [previewError, setPreviewError] = useState('');
+  const [previewRetry, setPreviewRetry] = useState(0);
   const [savingPolicy, setSavingPolicy] = useState(false);
 
   // Maintenance & modals
@@ -99,7 +104,18 @@ export function StorageView(props: {
   const [confirmError, setConfirmError] = useState('');
   const [showExcluded, setShowExcluded] = useState(false);
   const [lastResult, setLastResult] = useState<string>('');
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
   const previewSeqRef = useRef(0);
+  const writeLockRef = useRef(false);
+  const isBusy = savingPolicy || actionBusy;
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const syncPolicyDraft = useCallback((data: StorageOverview) => {
     setRetentionDays(data.policy.retentionDays);
@@ -113,26 +129,33 @@ export function StorageView(props: {
   }, []);
 
   const loadOverview = useCallback(
-    async (silent = false) => {
+    async (silent = false, syncPolicy = false) => {
+      const seq = ++loadSeqRef.current;
       if (silent) setRefreshing(true);
       else setLoading(true);
       setError('');
       try {
         const data = await props.api.storageOverview();
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setOverview(data);
-        syncPolicyDraft(data);
+        if (syncPolicy) {
+          syncPolicyDraft(data);
+        }
       } catch (cause) {
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         setError(cause instanceof Error ? cause.message : String(cause));
       } finally {
-        setLoading(false);
-        setRefreshing(false);
+        if (mountedRef.current && loadSeqRef.current === seq) {
+          setLoading(false);
+          setRefreshing(false);
+        }
       }
     },
     [props.api, syncPolicyDraft],
   );
 
   useEffect(() => {
-    void loadOverview(false);
+    void loadOverview(false, true);
   }, [loadOverview]);
 
   const effectiveDraftDays = useMemo<number | null>(() => {
@@ -158,15 +181,22 @@ export function StorageView(props: {
     );
   }, [overview, effectiveDraftDays, excludeArchived]);
 
+  const draftKey = `${effectiveDraftDays ?? 'forever'}:${excludeArchived ? '1' : '0'}`;
+  const preview = previewState && previewState.key === draftKey ? previewState.data : null;
+  const previewReady = Boolean(preview) && !previewBusy && !previewError;
+
   // Live debounced dry-run preview whenever the admin edits retention or archived toggle.
   useEffect(() => {
     if (!overview || !policyDirty || customDaysInvalid) {
-      setPreview(null);
+      setPreviewState(null);
+      setPreviewError('');
       setPreviewBusy(false);
       return;
     }
     const seq = ++previewSeqRef.current;
+    const targetKey = draftKey;
     setPreviewBusy(true);
+    setPreviewError('');
     const timer = window.setTimeout(() => {
       void props.api
         .storagePolicyPreview({
@@ -174,17 +204,32 @@ export function StorageView(props: {
           excludeArchived,
         })
         .then((res) => {
-          if (previewSeqRef.current === seq) setPreview(res);
+          if (!mountedRef.current || previewSeqRef.current !== seq) return;
+          setPreviewState({ key: targetKey, data: res });
+          setPreviewError('');
         })
-        .catch(() => {
-          if (previewSeqRef.current === seq) setPreview(null);
+        .catch((cause) => {
+          if (!mountedRef.current || previewSeqRef.current !== seq) return;
+          setPreviewState(null);
+          setPreviewError(cause instanceof Error ? cause.message : String(cause));
         })
         .finally(() => {
-          if (previewSeqRef.current === seq) setPreviewBusy(false);
+          if (mountedRef.current && previewSeqRef.current === seq) {
+            setPreviewBusy(false);
+          }
         });
     }, 180);
     return () => window.clearTimeout(timer);
-  }, [props.api, overview, policyDirty, customDaysInvalid, effectiveDraftDays, excludeArchived]);
+  }, [
+    props.api,
+    overview,
+    policyDirty,
+    customDaysInvalid,
+    effectiveDraftDays,
+    excludeArchived,
+    draftKey,
+    previewRetry,
+  ]);
 
   const summarizeResult = (res: StorageActionResult, prefix: string) => {
     const parts: string[] = [];
@@ -201,12 +246,13 @@ export function StorageView(props: {
       );
     }
     const summary = parts.length > 0 ? `${prefix} · ${parts.join(' · ')}` : prefix;
-    setLastResult(summary);
+    if (mountedRef.current) setLastResult(summary);
     props.onToast(summary);
   };
 
   const savePolicy = async () => {
-    if (!overview || savingPolicy || customDaysInvalid) return;
+    if (!overview || writeLockRef.current || isBusy || customDaysInvalid || !previewReady) return;
+    writeLockRef.current = true;
     setSavingPolicy(true);
     setError('');
     try {
@@ -216,31 +262,39 @@ export function StorageView(props: {
         compact: true,
       });
       summarizeResult(res, props.tr('Storage policy saved'));
-      await loadOverview(true);
+      await loadOverview(true, true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setSavingPolicy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setSavingPolicy(false);
     }
   };
 
   const runCompact = async () => {
-    if (actionBusy) return;
+    if (writeLockRef.current || isBusy) return;
+    writeLockRef.current = true;
     setActionBusy(true);
     setError('');
     try {
       const res = await props.api.storageCompact();
       summarizeResult(res, props.tr('Database compacted'));
-      await loadOverview(true);
+      await loadOverview(true, false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setActionBusy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setActionBusy(false);
     }
   };
 
   const resumeHost = async (host: HostStorageSummary) => {
-    if (actionBusy) return;
+    if (writeLockRef.current || isBusy) return;
+    writeLockRef.current = true;
     setActionBusy(true);
     setError('');
     try {
@@ -250,35 +304,43 @@ export function StorageView(props: {
         compact: false,
       });
       const msg = props.tr('Resumed mirroring for {name}', { name: host.displayName });
-      setLastResult(msg);
+      if (mountedRef.current) setLastResult(msg);
       props.onToast(msg);
-      await loadOverview(true);
+      await loadOverview(true, false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setActionBusy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setActionBusy(false);
     }
   };
 
   const restoreSession = async (entry: ExcludedSessionEntry) => {
-    if (actionBusy) return;
+    if (writeLockRef.current || isBusy) return;
+    writeLockRef.current = true;
     setActionBusy(true);
     setError('');
     try {
       await props.api.storageRestoreSession(entry.rootId, entry.sessionId);
       const msg = props.tr('Restored mirroring for conversation');
-      setLastResult(msg);
+      if (mountedRef.current) setLastResult(msg);
       props.onToast(msg);
-      await loadOverview(true);
+      await loadOverview(true, false);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (mountedRef.current) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setActionBusy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setActionBusy(false);
     }
   };
 
   const runConfirmAction = async () => {
-    if (!confirm || actionBusy) return;
+    if (!confirm || writeLockRef.current || isBusy) return;
+    writeLockRef.current = true;
     setActionBusy(true);
     setConfirmError('');
     try {
@@ -309,12 +371,15 @@ export function StorageView(props: {
         );
         summarizeResult(res, props.tr('Removed & excluded conversation'));
       }
-      setConfirm(null);
-      await loadOverview(true);
+      if (mountedRef.current) setConfirm(null);
+      await loadOverview(true, false);
     } catch (cause) {
-      setConfirmError(cause instanceof Error ? cause.message : String(cause));
+      if (mountedRef.current) {
+        setConfirmError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setActionBusy(false);
+      writeLockRef.current = false;
+      if (mountedRef.current) setActionBusy(false);
     }
   };
 
@@ -431,7 +496,7 @@ export function StorageView(props: {
                     {overview.orphanHostCount > 0 && (
                       <button
                         type="button"
-                        disabled={actionBusy}
+                        disabled={isBusy}
                         onClick={() => {
                           setConfirmError('');
                           setConfirm({
@@ -450,7 +515,7 @@ export function StorageView(props: {
                     )}
                     <button
                       type="button"
-                      disabled={actionBusy}
+                      disabled={isBusy}
                       onClick={() => void runCompact()}
                       className={`inline-flex h-11 items-center gap-1.5 rounded-lg px-3.5 text-[13px] font-medium transition-colors disabled:opacity-40 md:h-9 ${
                         overview.mirrorReclaimableBytes >= 64 * 1024
@@ -611,6 +676,19 @@ export function StorageView(props: {
                   <div className="rounded-[10px] bg-panel px-3.5 py-2.5 text-[13px] text-secondary">
                     {previewBusy ? (
                       <span className="text-muted">{props.tr('Calculating cleanup impact…')}</span>
+                    ) : previewError ? (
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-danger">
+                        <span>
+                          {props.tr('Could not estimate cleanup impact.')} {previewError}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setPreviewRetry((n) => n + 1)}
+                          className="rounded-md bg-card px-2.5 py-1 text-xs font-medium text-ink hover:bg-card-raised"
+                        >
+                          {props.tr('Retry')}
+                        </button>
+                      </div>
                     ) : preview ? (
                       <div className="space-y-1">
                         {preview.matchingSessions > 0 ? (
@@ -648,7 +726,7 @@ export function StorageView(props: {
                   {policyDirty && (
                     <button
                       type="button"
-                      disabled={savingPolicy}
+                      disabled={isBusy}
                       onClick={() => syncPolicyDraft(overview)}
                       className="h-10 rounded-lg px-3.5 text-[13px] font-medium text-secondary hover:bg-panel hover:text-ink disabled:opacity-40 md:h-8"
                     >
@@ -657,7 +735,7 @@ export function StorageView(props: {
                   )}
                   <button
                     type="button"
-                    disabled={!policyDirty || customDaysInvalid || savingPolicy}
+                    disabled={!policyDirty || customDaysInvalid || isBusy || !previewReady}
                     onClick={() => void savePolicy()}
                     className="h-10 rounded-lg bg-action px-4 text-[13px] font-medium text-on-action hover:bg-action-hover disabled:opacity-40 md:h-8"
                   >
@@ -771,7 +849,7 @@ export function StorageView(props: {
                             {isOrphanOrRevoked ? (
                               <button
                                 type="button"
-                                disabled={actionBusy}
+                                disabled={isBusy}
                                 onClick={() => {
                                   setConfirmError('');
                                   setConfirm({ kind: 'deleteHost', host });
@@ -784,7 +862,7 @@ export function StorageView(props: {
                             ) : host.mirrorPaused ? (
                               <button
                                 type="button"
-                                disabled={actionBusy}
+                                disabled={isBusy}
                                 onClick={() => void resumeHost(host)}
                                 className="inline-flex h-11 items-center gap-1.5 rounded-lg bg-panel px-3 text-xs font-medium text-ink transition-colors hover:bg-card-raised disabled:opacity-40 md:h-8"
                               >
@@ -794,7 +872,7 @@ export function StorageView(props: {
                             ) : (
                               <button
                                 type="button"
-                                disabled={actionBusy}
+                                disabled={isBusy}
                                 onClick={() => {
                                   setConfirmError('');
                                   setConfirm({ kind: 'pauseHost', host });
@@ -868,7 +946,7 @@ export function StorageView(props: {
 
                         <button
                           type="button"
-                          disabled={actionBusy}
+                          disabled={isBusy}
                           onClick={() => {
                             setConfirmError('');
                             setConfirm({ kind: 'excludeSession', session });
@@ -924,7 +1002,7 @@ export function StorageView(props: {
                           </div>
                           <button
                             type="button"
-                            disabled={actionBusy}
+                            disabled={isBusy}
                             onClick={() => void restoreSession(entry)}
                             className="inline-flex h-10 shrink-0 items-center gap-1.5 rounded-lg bg-panel px-3 text-xs font-medium text-secondary hover:bg-card-raised hover:text-ink disabled:opacity-40 md:h-8"
                           >
@@ -946,7 +1024,7 @@ export function StorageView(props: {
       <ModalDialog
         open={Boolean(confirm)}
         onOpenChange={(open) => {
-          if (!open && !actionBusy) setConfirm(null);
+          if (!open && !isBusy) setConfirm(null);
         }}
         title={
           confirm?.kind === 'pauseHost'
@@ -1010,7 +1088,7 @@ export function StorageView(props: {
             <button
               type="button"
               autoFocus
-              disabled={actionBusy}
+              disabled={isBusy}
               onClick={() => setConfirm(null)}
               className="h-9 rounded-lg px-3.5 text-[13px] font-medium text-secondary hover:bg-surface hover:text-ink disabled:opacity-40"
             >
@@ -1018,7 +1096,7 @@ export function StorageView(props: {
             </button>
             <button
               type="button"
-              disabled={actionBusy}
+              disabled={isBusy}
               onClick={() => void runConfirmAction()}
               className="h-9 rounded-lg bg-danger px-4 text-[13px] font-medium text-white hover:opacity-90 disabled:opacity-40"
             >
