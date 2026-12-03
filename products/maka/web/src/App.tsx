@@ -20,6 +20,7 @@ import type { SessionRef } from '@shared/makaServer';
 import {
   LogOut,
   Menu,
+  Monitor,
   Moon,
   Search,
   Server,
@@ -40,6 +41,7 @@ import {
 import { detectLocale, type Locale, translate } from './lib/i18n';
 import { ConfigView } from './views/ConfigView';
 import { FleetView } from './views/FleetView';
+import { LiveChatView, type SessionSendState } from './views/LiveChatView';
 import { MirrorView } from './views/MirrorView';
 import { SearchView } from './views/SearchView';
 import { SignInView } from './views/SignInView';
@@ -89,8 +91,12 @@ export function App() {
   const [bootError, setBootError] = useState('');
   const [bootNonce, setBootNonce] = useState(0);
   const knownHostNamesRef = useRef<Map<string, string>>(new Map());
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [sendStates, setSendStates] = useState<Record<string, SessionSendState>>({});
+  const prevOnlineRef = useRef<Map<string, boolean>>(new Map());
   const [route, setRoute] = useState<Route>({ kind: 'fleet' });
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [offlineRoots, setOfflineRoots] = useState<Record<string, 'offline' | 'revoked'>>({});
   const [toast, setToast] = useState('');
 
   const tr = useCallback(
@@ -119,11 +125,23 @@ export function App() {
 
   const api = useMemo(() => (token ? new MakaServerApi(token) : null), [token]);
 
+  const clearOfflineRoot = useCallback((rootId: string) => {
+    setOfflineRoots((prev) => {
+      if (!(rootId in prev)) return prev;
+      const next = { ...prev };
+      delete next[rootId];
+      return next;
+    });
+  }, []);
+
   const signOut = useCallback(() => {
     clearStoredToken();
+    setDrafts({});
+    setSendStates({});
     setToken(null);
     setWhoami(null);
     setDirectory(null);
+    setOfflineRoots({});
     setBootError('');
     setBooting(false);
   }, []);
@@ -140,11 +158,31 @@ export function App() {
     }
   }, [api, signOut]);
 
-  // Track last-known host names so revoked hosts opened via search or mirror keep readable labels.
+  // Track last-known host names and recover live mode when a host transitions offline -> online.
   useEffect(() => {
     if (!directory) return;
+    const recovered: string[] = [];
+    const nextOnline = new Map<string, boolean>();
     for (const host of directory.hosts) {
       knownHostNamesRef.current.set(host.rootId, host.displayName);
+      nextOnline.set(host.rootId, host.online);
+      if (prevOnlineRef.current.get(host.rootId) === false && host.online) {
+        recovered.push(host.rootId);
+      }
+    }
+    prevOnlineRef.current = nextOnline;
+    if (recovered.length > 0) {
+      setOfflineRoots((prev) => {
+        let changed = false;
+        const next = { ...prev };
+        for (const id of recovered) {
+          if (id in next) {
+            delete next[id];
+            changed = true;
+          }
+        }
+        return changed ? next : prev;
+      });
     }
   }, [directory]);
 
@@ -271,8 +309,26 @@ export function App() {
     directory.hosts.find((host) => host.rootId === rootId)?.displayName ?? rootId.slice(0, 8);
 
   const selectRoute = (next: Route) => {
+    if (next.kind === 'computer') {
+      const host = directory.hosts.find((h) => h.rootId === next.rootId);
+      if (host?.online && offlineRoots[next.rootId] !== 'revoked') {
+        clearOfflineRoot(next.rootId);
+      }
+    }
     setRoute(next);
     setDrawerOpen(false);
+  };
+
+  const openDefaultComputer = () => {
+    const preferred =
+      (route.kind === 'computer' ? directory.hosts.find((h) => h.rootId === route.rootId) : null) ??
+      directory.hosts.find((h) => h.online) ??
+      directory.hosts[0];
+    if (preferred) {
+      selectRoute({ kind: 'computer', rootId: preferred.rootId, session: null });
+    } else {
+      setDrawerOpen(true);
+    }
   };
 
   const cycleTheme = () => {
@@ -446,37 +502,110 @@ export function App() {
         </div>
       )}
 
-      {/* Main content sheet: Desktop's inset rounded-12px panel */}
-      <main className="flex min-w-0 flex-1 flex-col md:py-2 md:pr-2">
-        {/* Mobile top bar */}
-        <div className="flex h-12 shrink-0 items-center justify-between bg-chrome px-3 md:hidden">
-          <button
-            type="button"
-            onClick={() => setDrawerOpen(true)}
-            aria-label={tr('Open menu')}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-ink hover:bg-raised"
-          >
-            <Menu className="h-4 w-4" />
-          </button>
-          <div className="flex items-center gap-1.5">
-            <MakaMark size={18} />
-            <span className="text-[14px] font-semibold text-ink">Maka</span>
+      {/* Main content sheet: Desktop's inset rounded-12px panel; full-bleed on mobile */}
+      <main className="flex min-w-0 flex-1 flex-col pt-[env(safe-area-inset-top)] md:py-2 md:pr-2">
+        {/* Mobile top bar (hidden when inside an active conversation so chat owns full viewport) */}
+        {!(route.kind === 'computer' && route.session !== null) && (
+          <div className="flex h-12 shrink-0 items-center justify-between bg-chrome px-3 md:hidden">
+            <button
+              type="button"
+              onClick={() => setDrawerOpen(true)}
+              aria-label={tr('Open menu')}
+              className="inline-flex h-10 w-10 items-center justify-center rounded-lg text-ink hover:bg-raised"
+            >
+              <Menu className="h-5 w-5" />
+            </button>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <MakaMark size={18} />
+              <span className="truncate text-[15px] font-semibold tracking-[-0.01em] text-ink">
+                Maka
+              </span>
+            </div>
+            <div className="w-10" />
           </div>
-          <div className="w-9" />
-        </div>
+        )}
 
         <div className="flex min-h-0 flex-1 overflow-hidden bg-panel md:rounded-[12px]">
-          {route.kind === 'computer' && activeHost && (
-            <MirrorView
-              api={api}
-              host={activeHost}
-              selectedSession={route.session}
-              onSelectSession={(session) =>
-                setRoute({ kind: 'computer', rootId: activeHost.rootId, session })
-              }
-              tr={tr}
-            />
-          )}
+          {route.kind === 'computer' &&
+            activeHost &&
+            (whoami.webGateway &&
+            activeHost.online &&
+            activeHost.revokedAtMs === null &&
+            !(activeHost.rootId in offlineRoots) ? (
+              <LiveChatView
+                api={api}
+                host={activeHost}
+                initialSessionId={route.session?.sessionId ?? null}
+                onSelectSession={(sessionId, kind = 'agent') =>
+                  setRoute({
+                    kind: 'computer',
+                    rootId: activeHost.rootId,
+                    session: sessionId ? { rootId: activeHost.rootId, sessionId, kind } : null,
+                  })
+                }
+                onOffline={(sessionId, kind = 'agent', code = 'host_offline') => {
+                  const reason = code === 'host_revoked' ? 'revoked' : 'offline';
+                  setOfflineRoots((prev) => ({ ...prev, [activeHost.rootId]: reason }));
+                  setRoute({
+                    kind: 'computer',
+                    rootId: activeHost.rootId,
+                    session: sessionId ? { rootId: activeHost.rootId, sessionId, kind } : null,
+                  });
+                  void refreshDirectory();
+                }}
+                getDraft={(sessionId) => drafts[`${activeHost.rootId}:${sessionId}`] ?? ''}
+                setDraft={(sessionId, updater) => {
+                  const key = `${activeHost.rootId}:${sessionId}`;
+                  setDrafts((prev) => {
+                    const cur = prev[key] ?? '';
+                    const next = typeof updater === 'function' ? updater(cur) : updater;
+                    if (next === cur) return prev;
+                    const copy = { ...prev };
+                    if (next) copy[key] = next;
+                    else delete copy[key];
+                    return copy;
+                  });
+                }}
+                getSendState={(sessionId) =>
+                  sendStates[`${activeHost.rootId}:${sessionId}`] ?? null
+                }
+                setSendState={(sessionId, value) => {
+                  const key = `${activeHost.rootId}:${sessionId}`;
+                  setSendStates((prev) => {
+                    const copy = { ...prev };
+                    if (value) copy[key] = value;
+                    else delete copy[key];
+                    return copy;
+                  });
+                }}
+                onSwitchComputer={
+                  directory.hosts.length > 1 ? () => setDrawerOpen(true) : undefined
+                }
+                tr={tr}
+              />
+            ) : (
+              <MirrorView
+                api={api}
+                host={
+                  offlineRoots[activeHost.rootId] === 'revoked'
+                    ? { ...activeHost, online: false, revokedAtMs: activeHost.revokedAtMs ?? 1 }
+                    : activeHost
+                }
+                selectedSession={route.session}
+                onSelectSession={(session) =>
+                  setRoute({ kind: 'computer', rootId: activeHost.rootId, session })
+                }
+                onReconnectLive={
+                  whoami.webGateway &&
+                  activeHost.online &&
+                  activeHost.revokedAtMs === null &&
+                  offlineRoots[activeHost.rootId] !== 'revoked'
+                    ? () => clearOfflineRoot(activeHost.rootId)
+                    : undefined
+                }
+                tr={tr}
+              />
+            ))}
           {route.kind === 'search' && (
             <SearchView
               api={api}
@@ -493,7 +622,7 @@ export function App() {
               whoami={whoami}
               directory={directory}
               onRefreshDirectory={refreshDirectory}
-              onOpenHost={(rootId) => setRoute({ kind: 'computer', rootId, session: null })}
+              onOpenHost={(rootId) => selectRoute({ kind: 'computer', rootId, session: null })}
               onToast={showToast}
               tr={tr}
             />
@@ -502,12 +631,63 @@ export function App() {
             <ConfigView api={api} onToast={showToast} tr={tr} />
           )}
         </div>
+
+        {/* Mobile bottom navigation bar (hidden inside active conversation for full-screen chat) */}
+        {!(route.kind === 'computer' && route.session !== null) && (
+          <nav
+            aria-label={tr('Navigation')}
+            className="flex shrink-0 items-center justify-around bg-chrome px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] md:hidden"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                if (route.kind === 'computer' && directory.hosts.length > 1) {
+                  setDrawerOpen(true);
+                } else {
+                  openDefaultComputer();
+                }
+              }}
+              className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'computer' ? 'text-ink' : 'text-muted'}`}
+            >
+              <Monitor className="h-5 w-5" />
+              <span>{tr('Computers')}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => selectRoute({ kind: 'search' })}
+              className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'search' ? 'text-ink' : 'text-muted'}`}
+            >
+              <Search className="h-5 w-5" />
+              <span>{tr('Search')}</span>
+            </button>
+            {canManageFleet && (
+              <button
+                type="button"
+                onClick={() => selectRoute({ kind: 'fleet' })}
+                className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'fleet' ? 'text-ink' : 'text-muted'}`}
+              >
+                <Server className="h-5 w-5" />
+                <span>{tr('Fleet')}</span>
+              </button>
+            )}
+            {isAdmin && (
+              <button
+                type="button"
+                onClick={() => selectRoute({ kind: 'config' })}
+                className={`flex min-w-[64px] flex-col items-center gap-0.5 rounded-lg px-3 py-1 text-[11px] font-medium transition-colors ${route.kind === 'config' ? 'text-ink' : 'text-muted'}`}
+              >
+                <SlidersHorizontal className="h-5 w-5" />
+                <span>{tr('Config')}</span>
+              </button>
+            )}
+          </nav>
+        )}
       </main>
 
       {toast && (
         <div
           role="status"
-          className="fixed right-5 bottom-5 z-50 rounded-lg border border-line bg-canvas px-3.5 py-2 text-[13px] font-medium text-ink shadow-floating"
+          className="fixed right-4 bottom-20 z-50 rounded-[10px] border border-line bg-floating px-3.5 py-2 text-[13px] font-medium text-ink shadow-floating md:right-5 md:bottom-5"
         >
           {toast}
         </div>

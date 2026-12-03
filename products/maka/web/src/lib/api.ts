@@ -67,6 +67,18 @@ export interface IssuedInvite {
   maxUses: number;
 }
 
+export type WebTicket =
+  | {
+      status: 'ready';
+      ticket: string;
+      expiresInSecs: number;
+      websocketPath: string;
+    }
+  | {
+      status: 'host_offline';
+      mirrorPath: string;
+    };
+
 export interface SharedConfigSnapshot {
   revision: number;
   config: {
@@ -164,6 +176,13 @@ export class MakaServerApi {
   async latestConfig(): Promise<SharedConfigSnapshot | null> {
     const res = await this.request<SharedConfigSnapshot | undefined>('/api/v1/config/latest');
     return res ?? null;
+  }
+
+  requestWebTicket(rootId: string): Promise<WebTicket> {
+    return this.request<WebTicket>('/api/v1/web/ticket', {
+      method: 'POST',
+      body: JSON.stringify({ rootId }),
+    });
   }
 
   publishConfig(expectedRevision: number, config: unknown): Promise<{ revision: number }> {

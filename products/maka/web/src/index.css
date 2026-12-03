@@ -179,13 +179,24 @@ html,
 body,
 #root {
   height: 100%;
+  height: 100dvh;
   margin: 0;
-  background-color: var(--maka-bg);
+  background-color: var(--maka-chrome);
   color: var(--maka-text);
   font-family: var(--font-sans);
   font-size: 14px;
   line-height: 1.5;
+  overscroll-behavior: none;
   -webkit-font-smoothing: antialiased;
+  -webkit-tap-highlight-color: transparent;
+}
+
+@media (max-width: 767px) {
+  input:not([type="checkbox"]):not([type="radio"]),
+  textarea,
+  select {
+    font-size: 16px;
+  }
 }
 
 button,

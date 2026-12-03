@@ -39,6 +39,7 @@ export function MirrorView(props: {
   host: ServerHostEntry;
   selectedSession: SessionRef | null;
   onSelectSession: (ref: SessionRef | null) => void;
+  onReconnectLive?: () => void;
   tr: (key: string, params?: Record<string, string | number>) => string;
 }) {
   const reader = useMemo(() => props.api.mirrorReader(), [props.api]);
@@ -444,12 +445,29 @@ export function MirrorView(props: {
               </div>
             </div>
 
-            <footer className="shrink-0 px-5 py-3">
+            <footer className="shrink-0 px-4 pt-2.5 pb-[max(0.75rem,env(safe-area-inset-bottom))] md:px-5 md:py-3">
               <div className="mx-auto w-full max-w-[760px]">
-                <div className="flex h-10 items-center rounded-[10px] bg-card px-3.5 text-[13px] text-muted">
-                  {props.host.online
-                    ? props.tr('Read-only mirror')
-                    : props.tr('{computer} is offline', { computer: props.host.displayName })}
+                <div className="flex min-h-10 items-center justify-between gap-3 rounded-[10px] bg-card px-3.5 py-2 text-[13px] text-muted">
+                  <span className="truncate">
+                    {props.host.revokedAtMs !== null
+                      ? props.tr('{computer} access was revoked — read-only mirror', {
+                          computer: props.host.displayName,
+                        })
+                      : props.host.online
+                        ? props.tr('Read-only mirror')
+                        : props.tr('{computer} is offline', { computer: props.host.displayName })}
+                  </span>
+                  {props.host.online &&
+                    props.host.revokedAtMs === null &&
+                    props.onReconnectLive && (
+                      <button
+                        type="button"
+                        onClick={props.onReconnectLive}
+                        className="shrink-0 rounded-[8px] bg-action px-3 py-1 text-xs font-medium text-on-action hover:bg-action-hover"
+                      >
+                        {props.tr('Reconnect')}
+                      </button>
+                    )}
                 </div>
               </div>
             </footer>
