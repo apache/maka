@@ -70,10 +70,13 @@ import {
 import {
   C,
   captionTextStyle,
-  isDark,
+  ink,
   menuDetailTextStyle,
+  PILL,
   quietFocusStyle,
   radius,
+  raisedControlStyle,
+  stateLayer,
   fontWeights,
 } from './ui';
 
@@ -107,12 +110,11 @@ function VariantMethodSwitch(p: {
         change={p.onChange}
       />
     );
-  const r6 = radius(6);
-  const bg = (sel: boolean, d: string, l: string) => (sel ? 'transparent' : isDark() ? d : l);
+  const pill = radius(PILL);
   const tabStyle = {
     minHeight: 24,
     paddingHorizontal: 10,
-    borderRadius: r6,
+    borderRadius: pill,
     justifyContent: 'center',
     transitionProperty: 'background-color',
   } as const;
@@ -128,15 +130,15 @@ function VariantMethodSwitch(p: {
             alignItems: 'center',
             padding: 2,
             gap: 2,
-            borderRadius: radius(8),
-            backgroundColor: isDark() ? C.surface : C.raised,
+            borderRadius: pill,
+            backgroundColor: ink(0.055),
             opacity: p.disabled ? 0.5 : 1,
           }}
           indicatorStyle={{
             top: 2,
             bottom: 2,
-            borderRadius: r6,
-            backgroundColor: isDark() ? C.pressed : C.background,
+            ...raisedControlStyle(),
+            borderRadius: pill,
           }}
         >
           <Each of={p.choices} key={(c) => c.value}>
@@ -155,8 +157,11 @@ function VariantMethodSwitch(p: {
                   disabled={p.disabled}
                   onPress={() => !p.disabled && !sel() && p.onChange(c().value)}
                   style={{ ...tabStyle, transitionDuration: reduceMotion() ? 0 : 120 }}
-                  hoverStyle={{ backgroundColor: bg(sel(), C.raised, C.surface) }}
-                  activeStyle={{ backgroundColor: bg(sel(), C.raised, C.pressed), opacity: 0.72 }}
+                  hoverStyle={{ backgroundColor: sel() ? 'transparent' : stateLayer('hover') }}
+                  activeStyle={{
+                    backgroundColor: sel() ? 'transparent' : stateLayer('press'),
+                    opacity: 0.72,
+                  }}
                   focusVisibleStyle={quietFocusStyle()}
                 >
                   <Text style={txt()}>{c().title}</Text>
@@ -497,7 +502,7 @@ function ConnectionStandardForm(props: {
                 paddingRight: settingsInset,
                 paddingVertical: terminal ? 0 : 8,
                 borderBottomWidth: terminal ? 0 : 1,
-                borderBottomColor: C.line,
+                borderBottomColor: C.lineSoft,
               }}
             >
               <If when={showsModelFilter()}>

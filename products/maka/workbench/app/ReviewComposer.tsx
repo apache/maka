@@ -52,14 +52,16 @@ import {
   captionTextStyle,
   codeTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
   lineWidth,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  selectedRowStyle,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -162,7 +164,7 @@ export function InlineReviewComposer(props: {
         gap: 8,
         borderRadius: radius(8),
         borderWidth: lineWidth(),
-        borderColor: C.line,
+        borderColor: C.lineSoft,
         backgroundColor: C.panel,
       }}
     >
@@ -253,8 +255,8 @@ export function InlineReviewComposer(props: {
               paddingHorizontal: 8,
               backgroundColor: C.card,
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+            focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Save note')}</Text>
@@ -273,8 +275,8 @@ export function InlineReviewComposer(props: {
                 paddingHorizontal: 8,
                 backgroundColor: C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+              focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Add to prompt')}</Text>
@@ -295,10 +297,12 @@ export function InlineReviewComposer(props: {
                 gap: 4,
                 backgroundColor: props.onAddPrComment ? C.cardRaised : C.action,
               }}
-              hoverStyle={
-                props.onAddPrComment ? controlHoverStyle() : { backgroundColor: C.actionHover }
-              }
-              focusStyle={props.onAddPrComment ? controlFocusStyle() : actionFocusStyle()}
+              hoverStyle={{
+                backgroundColor: props.onAddPrComment
+                  ? layered(C.cardRaised, 'hover')
+                  : C.actionHover,
+              }}
+              focusStyle={props.onAddPrComment ? quietFocusStyle() : actionFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Icon name="send" size={12} color={props.onAddPrComment ? C.text : C.onAction} />
@@ -376,7 +380,7 @@ export function InlineReviewNoteCard(props: {
         gap: 4,
         borderRadius: radius(8),
         borderWidth: lineWidth(),
-        borderColor: C.line,
+        borderColor: C.lineSoft,
         backgroundColor: C.panel,
       }}
     >
@@ -555,7 +559,7 @@ export function GitHubThreadCard(props: {
         gap: 8,
         borderRadius: radius(8),
         borderWidth: lineWidth(),
-        borderColor: C.line,
+        borderColor: C.lineSoft,
         backgroundColor: C.panel,
       }}
     >
@@ -564,7 +568,9 @@ export function GitHubThreadCard(props: {
           <View
             style={{
               gap: 4,
-              ...(index() > 0 ? { paddingTop: 6, borderTopWidth: 1, borderTopColor: C.line } : {}),
+              ...(index() > 0
+                ? { paddingTop: 6, borderTopWidth: 1, borderTopColor: C.lineSoft }
+                : {}),
             }}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
@@ -626,8 +632,8 @@ export function GitHubThreadCard(props: {
                 paddingHorizontal: 8,
                 backgroundColor: C.card,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+              focusStyle={quietFocusStyle()}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Reply')}</Text>
             </Button>
@@ -645,8 +651,8 @@ export function GitHubThreadCard(props: {
                   gap: 4,
                   backgroundColor: C.card,
                 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                focusStyle={quietFocusStyle()}
               >
                 <Icon name="snippet" size={12} color={C.secondary} />
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Ask Agent')}</Text>
@@ -754,10 +760,7 @@ export function ReviewBatchBar(props: {
     <If when={notes().length > 0}>
       <View
         style={{
-          borderRadius: radius(8),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          backgroundColor: C.card,
+          ...sheetStyle(8),
           padding: 8,
           gap: 8,
           flexShrink: 0,
@@ -885,8 +888,8 @@ export function ReviewBatchBar(props: {
                 paddingHorizontal: 8,
                 backgroundColor: C.cardRaised,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+              focusStyle={quietFocusStyle()}
             >
               <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Add to prompt')}</Text>
             </Button>
@@ -948,10 +951,7 @@ export function SymbolLocationsDrawer(props: {
       style={{
         height: platform.idiom === 'terminal' ? 10 : 196,
         minHeight: platform.idiom === 'terminal' ? 6 : 120,
-        borderRadius: radius(8),
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        backgroundColor: C.card,
+        ...sheetStyle(8),
         padding: 8,
         gap: 6,
         flexShrink: 0,
@@ -1009,10 +1009,12 @@ export function SymbolLocationsDrawer(props: {
               paddingVertical: 4,
               borderRadius: radius(6),
               gap: 2,
-              backgroundColor: props.batch.activeIndex === index() ? C.cardRaised : 'transparent',
+              ...(props.batch.activeIndex === index()
+                ? selectedRowStyle()
+                : { backgroundColor: 'transparent' }),
             }}
             hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
               <Text

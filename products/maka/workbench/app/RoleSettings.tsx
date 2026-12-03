@@ -24,7 +24,15 @@ import { Button, Popover } from 'nsh/base';
 import { Icon } from './Icon';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { ConfigurationScope } from './ConfigurationScope';
-import { C, captionTextStyle, controlStyle, controlDisabledStyle, floatingStyle } from './ui';
+import {
+  C,
+  captionTextStyle,
+  controlStyle,
+  controlDisabledStyle,
+  floatingStyle,
+  quietFocusStyle,
+  stateLayer,
+} from './ui';
 import {
   isValidRoleSlug,
   slugFromRoleName,
@@ -64,7 +72,11 @@ export function formatRoleMeta(row: RoleSummary): string {
   const parts: string[] = [];
   if (row.description) parts.push(row.description);
   if (row.backendDisplay) {
-    const label = [row.backendDisplay.label, row.backendDisplay.sourceName, row.backendDisplay.thinkingLevel]
+    const label = [
+      row.backendDisplay.label,
+      row.backendDisplay.sourceName,
+      row.backendDisplay.thinkingLevel,
+    ]
       .filter(Boolean)
       .join(' · ');
     parts.push(label);
@@ -108,8 +120,7 @@ export function RoleSettings(props: { owner: RoleSettingsOwner }) {
   const projectRoles = () => (owner.rows() ?? []).filter((row) => row.scope === 'project');
   const userRoles = () => (owner.rows() ?? []).filter((row) => row.scope === 'user');
   const effectiveSlug = () => draft().slug.trim() || slugFromRoleName(draft().name);
-  const canSave = () =>
-    !disabled() && !!draft().name.trim() && isValidRoleSlug(effectiveSlug());
+  const canSave = () => !disabled() && !!draft().name.trim() && isValidRoleSlug(effectiveSlug());
   const thinkingOptions = () => choice()?.thinkingLevels ?? [];
 
   const renderRoleList = (list: RoleSummary[]) => (
@@ -364,10 +375,22 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
     if (display) return `${display.label} · ${display.sourceName}`;
     return backend.kind === 'model'
       ? `${backend.modelId} · ${backend.connection}`
-      : (backend.selection.settings.model ?? backend.selection.settings.runtime ?? backend.selection.executor);
+      : (backend.selection.settings.model ??
+          backend.selection.settings.runtime ??
+          backend.selection.executor);
   };
 
-  const isChoiceSelected = (choice: { selection: { kind: string; connectionId?: string; modelId?: string; selection?: { executor: string; settings?: { runtime?: string | null; model?: string | null } } } }) => {
+  const isChoiceSelected = (choice: {
+    selection: {
+      kind: string;
+      connectionId?: string;
+      modelId?: string;
+      selection?: {
+        executor: string;
+        settings?: { runtime?: string | null; model?: string | null };
+      };
+    };
+  }) => {
     const backend = owner.editor()?.values.backend;
     if (!backend) return false;
     const sel = choice.selection;
@@ -380,7 +403,8 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
     if (backend.kind === 'executor' && sel.kind === 'executor' && sel.selection) {
       return (
         sel.selection.executor === backend.selection.executor &&
-        (sel.selection.settings?.runtime ?? null) === (backend.selection.settings.runtime ?? null) &&
+        (sel.selection.settings?.runtime ?? null) ===
+          (backend.selection.settings.runtime ?? null) &&
         (sel.selection.settings?.model ?? null) === (backend.selection.settings.model ?? null)
       );
     }
@@ -407,8 +431,8 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
           accessibilityLabel={tr('Choose model')}
           disabled={props.disabled}
           style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
           <Text

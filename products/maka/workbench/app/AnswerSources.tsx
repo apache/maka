@@ -23,6 +23,8 @@ import type { AnswerSource } from './answerCitations';
 import {
   C,
   captionTextStyle,
+  layered,
+  PILL,
   quietFocusStyle,
   quietHoverStyle,
   radius,
@@ -64,13 +66,13 @@ function SourceLink(props: { source(): AnswerSource; chip?: boolean; openLink: O
               verticalAlign: 'middle',
               alignSelf: 'flex-start',
               backgroundColor: C.raised,
-              borderRadius: 9,
+              borderRadius: radius(PILL),
               paddingHorizontal: 6,
               marginHorizontal: 2,
             }
           : { alignSelf: 'flex-start', maxWidth: '100%', paddingVertical: 2 }
       }
-      hoverStyle={quietHoverStyle()}
+      hoverStyle={props.chip ? { backgroundColor: layered(C.raised, 'hover') } : quietHoverStyle()}
       focusStyle={quietFocusStyle()}
     >
       <Text

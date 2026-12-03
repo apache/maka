@@ -33,7 +33,7 @@ import type {
   UsageModelAttempt,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
-import { C, controlStyle, controlHoverStyle, controlFocusStyle } from './ui';
+import { C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 
@@ -284,7 +284,7 @@ export function TurnUsage(props: {
               accessibilityLabel={tr('Retry original turn usage')}
               style={controlStyle()}
               hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
               onPress={inputAction(read, {
                 sessionId: props.sessionId,
                 turnId: props.turnId,

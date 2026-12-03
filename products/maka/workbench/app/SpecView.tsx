@@ -27,7 +27,7 @@ import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
 import { SpecRenderer } from './spec/runtime.tsx';
 import { SpecSession, type SpecFrame } from './spec/session.ts';
-import { C, captionTextStyle, controlFocusStyle, controlHoverStyle } from './ui';
+import { C, captionTextStyle, controlHoverStyle, PILL, quietFocusStyle, radius } from './ui';
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
@@ -101,9 +101,9 @@ export function SpecView(props: {
       <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end' }}>
         <Button
           accessibilityLabel={sourceLabel()}
-          style={{ padding: 4 }}
+          style={{ padding: 4, borderRadius: radius(PILL) }}
           hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          focusStyle={quietFocusStyle()}
           onPress={() => sourceShown.set(!sourceShown())}
         >
           <Text style={{ ...captionTextStyle, color: C.muted }}>{sourceLabel()}</Text>

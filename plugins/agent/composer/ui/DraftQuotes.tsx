@@ -28,6 +28,7 @@ import {
   C,
   captionTextStyle,
   IconButton,
+  PILL,
   quietFocusStyle,
   quietHoverStyle,
   radius,
@@ -285,7 +286,7 @@ export function DraftQuotes(props: {
               style={{
                 height: 24,
                 paddingHorizontal: 8,
-                borderRadius: radius(6),
+                borderRadius: radius(PILL),
                 flexDirection: 'row',
                 alignItems: 'center',
                 gap: 5,

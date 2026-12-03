@@ -36,8 +36,9 @@ import {
   captionTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
   controlDisabledStyle,
+  quietFocusStyle,
+  radius,
   textTooltip,
   floatingStyle,
 } from './ui';
@@ -255,7 +256,7 @@ export function SessionTree(props: {
                           onPress={inputAction(() => load(parent().id, true), null)}
                           style={controlStyle()}
                           hoverStyle={controlHoverStyle()}
-                          focusStyle={controlFocusStyle()}
+                          focusStyle={quietFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
                           <Text style={{ color: C.text }}>{tr('Refresh')}</Text>
@@ -278,7 +279,7 @@ export function SessionTree(props: {
                             onPress={inputAction(() => load(parent().id), null)}
                             style={controlStyle()}
                             hoverStyle={controlHoverStyle()}
-                            focusStyle={controlFocusStyle()}
+                            focusStyle={quietFocusStyle()}
                             disabledStyle={controlDisabledStyle}
                           >
                             <Text style={{ color: C.text }}>{tr('Load more')}</Text>
@@ -383,7 +384,7 @@ export function SessionTree(props: {
                               justifyContent: 'center',
                             }}
                             hoverStyle={controlHoverStyle()}
-                            focusStyle={controlFocusStyle()}
+                            focusStyle={quietFocusStyle()}
                             disabledStyle={controlDisabledStyle}
                           >
                             <Icon
@@ -403,11 +404,12 @@ export function SessionTree(props: {
                             flex: 1,
                             minWidth: 0,
                             height: 48,
+                            borderRadius: radius(8),
                             paddingHorizontal: 8,
                             justifyContent: 'center',
                           }}
                           hoverStyle={controlHoverStyle()}
-                          focusStyle={controlFocusStyle()}
+                          focusStyle={quietFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
                           <Text style={[{ ...bodyTextStyle, color: C.text }, { numberOfLines: 1 }]}>
@@ -443,7 +445,7 @@ export function SessionTree(props: {
                                 justifyContent: 'center',
                               }}
                               hoverStyle={controlHoverStyle()}
-                              focusStyle={controlFocusStyle()}
+                              focusStyle={quietFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
                               <Icon name="more" color={C.muted} />

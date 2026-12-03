@@ -63,14 +63,16 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   shortcut,
+  stateLayer,
   textTooltip,
   fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
@@ -203,7 +205,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           paddingLeft: 8,
           paddingRight: paddingRight(),
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           flexShrink: 0,
@@ -267,7 +269,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       flexDirection: 'row',
                       alignItems: 'center',
                       borderRadius: radius(8),
-                      backgroundColor: selected() ? C.cardRaised : C.card,
+                      backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
                     }}
                   >
                     <Button
@@ -333,7 +335,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.pressed }}
+                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
@@ -355,7 +357,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       flexDirection: 'row',
                       alignItems: 'center',
                       borderRadius: radius(8),
-                      backgroundColor: selected() ? C.cardRaised : C.card,
+                      backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
                     }}
                   >
                     <Button
@@ -431,7 +433,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.pressed }}
+                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
@@ -513,15 +515,15 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             style={{
               height: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.card,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
               flexShrink: 0,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            activeStyle={quietActiveStyle()}
+            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+            activeStyle={{ backgroundColor: layered(C.card, 'press') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="minimize" size={13} color={C.secondary} />
@@ -571,7 +573,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             height: 36,
             paddingHorizontal: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 4,
@@ -586,7 +588,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: personal() ? C.card : 'transparent',
+              backgroundColor: personal() ? stateLayer('selected') : 'transparent',
               justifyContent: 'center',
             }}
             hoverStyle={quietHoverStyle()}
@@ -611,7 +613,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: agent() ? C.card : 'transparent',
+              backgroundColor: agent() ? stateLayer('selected') : 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
@@ -738,7 +740,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                       }}
                       hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Icon name="back" size={14} color={C.muted} />
                     </Button>

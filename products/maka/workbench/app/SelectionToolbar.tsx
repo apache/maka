@@ -26,6 +26,7 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
+  PILL,
   quietFocusStyle,
   quietHoverStyle,
   radius,
@@ -50,7 +51,7 @@ function ToolbarAction(props: {
       style={{
         height: 26,
         paddingHorizontal: 8,
-        borderRadius: radius(6),
+        borderRadius: radius(PILL),
         flexDirection: 'row',
         alignItems: 'center',
         gap: 5,
@@ -95,7 +96,7 @@ export function SelectionToolbar(props: {
             gap: 2,
             paddingHorizontal: 4,
             paddingVertical: 3,
-            borderRadius: radius(9),
+            borderRadius: radius(PILL),
           }}
         >
           <If when={props.onQuote !== undefined}>

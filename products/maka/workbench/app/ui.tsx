@@ -44,6 +44,7 @@ import {
   darkBackground,
   lookShadow,
   lookTokens,
+  mix,
   scaledRadius,
   shapeValue,
   type Look,
@@ -89,9 +90,15 @@ export function textTooltip(text: () => string | undefined): JSX.Element {
 
 // The default look: cool, nearly colorless neutrals, ink for the one action a view asks for,
 // and the logo's blue only where something is focused, selected or a link.
+// The canvas has three layers and the content is the extreme one: the panel is the window's lightest
+// surface in light and its darkest in dark; the sidebar sits one step toward the middle (about 2%
+// ink in light, 4% white in dark), and sheets, menus and fills step from the panel.
 const DARK = {
+  /** The content panel: the darkest surface. */
   background: '#111418',
-  surface: '#181b20',
+  /** A sheet, a menu or a popover: about 5% white over the panel. */
+  surface: '#1d2025',
+  /** A fill on a sheet: inline code, a track, a badge. */
   raised: '#21252b',
   text: '#eef1f5',
   secondary: '#c3c9d1',
@@ -112,11 +119,17 @@ const DARK = {
   brand: '#47a3e2',
   warning: '#e7b86b',
   danger: '#f48a8a',
-  line: '#2b3037',
+  /** Lines and state layers are the ink (`text`) at a fixed opacity, so one reads alike on every
+   * surface it crosses. `line` (9% in light, 11% in dark) frames a field or the panel's edge and
+   * marks a focused composer. */
+  line: '#eef1f51c',
+  /** The quiet line (6%, 7% in dark): what rests on the panel (a message, a tool's card, a menu)
+   * and the rules that divide rows. */
+  lineSoft: '#eef1f512',
   /** A fill one step above `raised`: a control pressed or hovered there. Never a look's lines. */
   pressed: '#2b3037',
-  /** The sidebar's fill. */
-  sidebar: '#0f1215',
+  /** The sidebar's and title bar's fill. */
+  sidebar: '#1b1e22',
   success: '#9bd5a5',
   added: '#1d3326',
   removed: '#3a2428',
@@ -127,8 +140,8 @@ const DARK = {
 };
 const LIGHT: typeof DARK = {
   background: '#ffffff',
-  surface: '#f0f3f7',
-  raised: '#e7ebf0',
+  surface: '#f3f5f7',
+  raised: '#e9ecf0',
   text: '#12161c',
   secondary: '#3d444e',
   muted: '#5f6772',
@@ -142,9 +155,10 @@ const LIGHT: typeof DARK = {
   brand: '#47a3e2',
   warning: '#9a5b00',
   danger: '#c43c3c',
-  line: '#e1e5eb',
-  pressed: '#dde2e8',
-  sidebar: '#f6f8fa',
+  line: '#12161c17',
+  lineSoft: '#12161c0f',
+  pressed: '#e0e4e9',
+  sidebar: '#f8f9fa',
   success: '#1f7a3a',
   added: '#e2f3e6',
   removed: '#fbe7e8',
@@ -209,17 +223,19 @@ export const { radius, lineWidth, letterSpacing, raisedShadow, floatingShadow } 
   appearance.look(),
 );
 type Tone = keyof typeof DARK;
-// The desktop window's regions, by fill: the sidebar (`chrome`) sits one step
-// below the content `panel` in both appearances, and what rests on the panel
-// (`card`, then `cardRaised`) steps up from it. What floats (`floating`, its
-// rows' hover `floatingRaised`) sits one step above the panel. The dark panel is `surface`, so
-// there each step is one token higher; terminals keep the light steps.
+// The desktop window's regions. The sidebar (`chrome`) and the content `panel` are the canvas; the
+// panel is framed by a line. On the panel, a container (a message, a tool's card, the composer's
+// field) is a `sheet`: the panel's fill in light, a step above it in dark, set apart by `lineSoft`.
+// `card` and `cardRaised` are fills for small inline things (inline code, a track, a badge), never
+// for hover: states are layers of ink (`stateLayer`). What floats (`floating`) is a sheet with a
+// level-2 shadow. Terminals keep the light steps.
 const REGIONS = {
   chrome: ['sidebar', 'sidebar'],
-  panel: ['background', 'surface'],
+  panel: ['background', 'background'],
+  sheet: ['background', 'surface'],
   card: ['surface', 'raised'],
   cardRaised: ['raised', 'pressed'],
-  floating: ['background', 'raised'],
+  floating: ['background', 'surface'],
   floatingRaised: ['raised', 'pressed'],
 } satisfies Record<string, [Tone, Tone]>;
 type Colors = Record<Tone | keyof typeof REGIONS, string>;
@@ -289,9 +305,9 @@ export const fontSizes = {
   body: 14,
   /** A third-level heading in a reply: between reading text and a title. */
   subtitle: 15,
-  title: 17,
-  heading: 22,
-  display: 28,
+  title: 16,
+  heading: 20,
+  display: 24,
 } as const;
 /** The weights the interface uses; text carries no other. Text is light by default: `medium`
  * marks emphasis (a selected row, a control's label), `semibold` only a dialog's or page's
@@ -305,30 +321,31 @@ export const fontWeights = {
 /** The greeting a new conversation leads with: large, tight, regular weight. */
 export const displayTextStyle = {
   fontSize: fontSizes.display,
-  lineHeight: 34,
+  lineHeight: 32,
   letterSpacing: -0.6,
   fontWeight: fontWeights.regular,
 };
-/** A section header in a list or rail (`Projects`, `Pinned`): small, regular and muted, so the
- * rows under it lead. */
+/** A section header in a list or rail (`Projects`, `Pinned`): small, medium and muted, a label
+ * the rows under it outrank. */
 export const sectionHeaderTextStyle = () => ({
-  fontSize: fontSizes.secondary,
+  fontSize: fontSizes.small,
   lineHeight: 20,
-  fontWeight: fontWeights.regular,
+  fontWeight: fontWeights.medium,
   color: C.muted,
 });
 /** A pane's, card's or dialog's title. */
 export const titleTextStyle = {
   fontSize: fontSizes.title,
   lineHeight: 24,
-  letterSpacing: -0.1,
+  letterSpacing: -0.2,
   fontWeight: fontWeights.semibold,
 };
 /** How long motion takes: `fast` for press and hover feedback, `base` for what appears or
  * moves in place, `slow` for what crosses the window. */
 export const durations = { fast: 150, base: 200, slow: 300 } as const;
-/** The one curve the interface moves on: a quick start that settles (ease-out-quart). */
-export const easeOut = [0.165, 0.84, 0.44, 1] as const;
+/** The one curve the interface moves on: a quick start that settles long (ease-out-expo). Color
+ * and opacity change at `fast`; what moves or resizes takes `base` or `slow`. */
+export const easeOut = [0.16, 1, 0.3, 1] as const;
 
 // Cells have a fixed 16-point row; native pixels retain the prose leading.
 export const bodyTextStyle = {
@@ -370,7 +387,7 @@ export const controlStyle = () =>
     minHeight: 32,
     paddingHorizontal: 12,
     paddingVertical: 8,
-    borderRadius: radius(8),
+    borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
   }) as const;
 export const composerToolbarIconSize = platform.idiom === 'terminal' ? 16 : 14;
@@ -419,12 +436,58 @@ export const fieldBoxStyle = () =>
   platform.idiom === 'terminal'
     ? {}
     : { borderWidth: lineWidth(), borderColor: C.line, backgroundColor: C.background };
-export const controlHoverStyle = () => ({ backgroundColor: C.raised });
-export const controlFocusStyle = () => ({ backgroundColor: C.raised, borderColor: C.accent });
-/** Focus for a control that rests on a card: one step above the card. */
-export const cardFocusStyle = () => ({ ...controlFocusStyle(), backgroundColor: C.cardRaised });
+// State layers. Hover, press, selection and keyboard focus lay the ink over whatever the element
+// rests on, so a state reads alike on the sidebar, the panel, a sheet or a menu and no surface needs
+// a hover fill of its own. Dark layers are a little stronger so they look equal. A transparent
+// element takes `stateLayer(state)` as its fill; one with a fill of its own takes
+// `layered(fill, state)`. A hover also raises the label one text level where it was muted.
+// Terminals keep their solid steps.
+const STATE_ALPHA = {
+  /** A sidebar row hovered: the quietest step. */
+  quiet: { light: 0.042, dark: 0.048 },
+  hover: { light: 0.06, dark: 0.075 },
+  selected: { light: 0.075, dark: 0.09 },
+  press: { light: 0.09, dark: 0.11 },
+} as const;
+const TERMINAL_STATE = {
+  quiet: 'raised',
+  hover: 'raised',
+  selected: 'raised',
+  press: 'pressed',
+} as const;
+type State = keyof typeof STATE_ALPHA;
+const alphaHex = (alpha: number) =>
+  Math.round(alpha * 255)
+    .toString(16)
+    .padStart(2, '0');
+const stateAlpha = (state: State) => STATE_ALPHA[state][isDark() ? 'dark' : 'light'];
+/** The ink at `alpha`: a line, a layer or a ring that reads alike on any surface. */
+export const ink = (alpha: number) => `${C.text}${alphaHex(alpha)}`;
+/** The `state` layer as a fill, for an element that is transparent at rest. */
+export const stateLayer = (state: State) =>
+  platform.idiom === 'terminal' ? C[TERMINAL_STATE[state]] : ink(stateAlpha(state));
+/** `fill` with the `state` layer laid over it, for an element with a fill of its own. */
+export const layered = (fill: string, state: State) =>
+  platform.idiom === 'terminal' ? C[TERMINAL_STATE[state]] : mix(fill, C.text, stateAlpha(state));
+/** A selected row: the selected layer and a 1-point ring of ink inside its edge. */
+export const selectedRowStyle = () =>
+  platform.idiom === 'terminal'
+    ? { backgroundColor: C.raised }
+    : {
+        backgroundColor: stateLayer('selected'),
+        boxShadow: `inset 0 0 0 1px ${ink(isDark() ? 0.06 : 0.055)}`,
+      };
+/** The ring keyboard focus draws: the accent at 55%, so it marks without shouting. */
+export const focusRingColor = () => `${C.accent.slice(0, 7)}8c`;
+export const controlHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
+export const controlFocusStyle = () => ({
+  backgroundColor: stateLayer('hover'),
+  borderColor: C.accent,
+});
+/** Focus for a control that rests on a card: the same layer, which reads on any fill. */
+export const cardFocusStyle = controlFocusStyle;
 export const controlDisabledStyle =
-  platform.idiom === 'terminal' ? { backgroundColor: C.background } : { opacity: 0.4 };
+  platform.idiom === 'terminal' ? { backgroundColor: C.background } : { opacity: 0.5 };
 // Focus styles apply to keyboard focus only, so a ring keeps it apart from hover.
 export const quietFocusStyle = () =>
   platform.idiom === 'terminal'
@@ -432,10 +495,10 @@ export const quietFocusStyle = () =>
     : {
         outlineStyle: 'solid' as const,
         outlineWidth: 2,
-        outlineColor: C.accent,
+        outlineColor: focusRingColor(),
         outlineOffset: -2,
       };
-export const quietHoverStyle = () => ({ backgroundColor: C.card });
+export const quietHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
 /** Keyboard focus on an `action` button: a ring outside it in the accent, the fill and its label
  * unchanged, so focus reads apart from hover and never costs the label contrast. */
 export const actionFocusStyle = () =>
@@ -444,14 +507,85 @@ export const actionFocusStyle = () =>
     : {
         outlineStyle: 'solid' as const,
         outlineWidth: 2,
-        outlineColor: C.accent,
+        outlineColor: focusRingColor(),
         outlineOffset: 2,
       };
-/** The one shadow under what floats (menus, popovers, a floating composer): large, soft and
- * pulled in at its edges so it reads as lift, not as a border. */
-export const floatingElevation = () => floatingShadow(`0 12px 32px -6px ${C.shadow}`);
-/** A modal dialog's shadow: the floating one, farther. */
-export const dialogElevation = () => floatingShadow(`0 24px 56px -12px ${C.shadow}`);
+// Elevation. A lifted surface is drawn the same way at every level: a 1-point highlight along its
+// top edge, a ring of ink in place of a border where it has none, and two shadows, a large soft one
+// pulled in at its edges and a small contact one. Dark shadows are several times stronger, since
+// they fall on a dark panel. Level 0 is flat (the panel, a tool's card, a summary): its line alone
+// sets it apart. Level 1 lifts a raised control or a message, level 2 what floats, level 3 a
+// modal dialog. A look with its own shadow keeps it.
+const lift = (big: [number, number, number], small: [number, number, number]) => {
+  const dark = isDark();
+  const shade = (alpha: number) =>
+    dark ? `#000000${alphaHex(Math.min(1, alpha * 6))}` : ink(alpha);
+  const highlight = dark ? '#ffffff11' : '#ffffff';
+  return `inset 0 1px 0 ${highlight}, 0 ${big[0]}px ${big[1]}px ${big[2]}px ${shade(0.06)}, 0 ${small[0]}px ${small[1]}px ${small[2]}px ${shade(0.03)}`;
+};
+const elevationShadow = (level: 1 | 2 | 3) =>
+  level === 1
+    ? lift([14, 34, -10], [2, 6, -1])
+    : level === 2
+      ? lift([14, 36, -4], [4, 12, -2])
+      : lift([24, 56, -12], [6, 16, -4]);
+/** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
+export const floatingElevation = () => floatingShadow(elevationShadow(2));
+/** Level 3, a modal dialog's shadow: the floating one, farther. */
+export const dialogElevation = () => floatingShadow(elevationShadow(3));
+/** Level 1: a look's own raised shadow, else the lift. Terminals draw none. */
+export const sheetElevation = () => {
+  const shadow = raisedShadow();
+  if ('boxShadow' in shadow) return shadow;
+  return platform.idiom === 'terminal' ? {} : { boxShadow: elevationShadow(1) };
+};
+/** A container resting on the content panel: a tool's card, a summary, a settings group. Level 0:
+ * the sheet's fill and a `lineSoft` line; `lifted` raises it to level 1, as a message is. Fills are
+ * kept for state. */
+export const sheetStyle = (corner = 12, lifted = false) => ({
+  backgroundColor: C.sheet,
+  borderWidth: lineWidth(),
+  borderColor: C.lineSoft,
+  borderRadius: radius(corner),
+  ...(lifted ? sheetElevation() : {}),
+});
+/** A raised control on the sidebar (New conversation): the sheet's fill, an ink ring and a small
+ * level-1 lift, a pill a step out of the canvas. */
+export const raisedControlStyle = () =>
+  platform.idiom === 'terminal'
+    ? { backgroundColor: C.raised }
+    : {
+        backgroundColor: C.sheet,
+        boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}, inset 0 0 0 1px ${ink(0.07)}, 0 1px 2px ${isDark() ? '#0000004d' : ink(0.06)}`,
+      };
+/** The radius of anything pressed: buttons, chips, pickers and fields are pills. */
+export const PILL = 999;
+/** The composer's two rings. The tray, a band in the sidebar's fill ringed by `lineSoft`, holds what
+ * the conversation docks above the field (its details, a warning) and frames the field, a lifted
+ * sheet with its own ring. `corner` is the field's radius; the tray's is concentric with it.
+ * Terminals draw their own composer. */
+export const COMPOSER_TRAY_INSET = 4;
+export const composerTrayStyle = (corner: number) =>
+  platform.idiom === 'terminal'
+    ? {}
+    : {
+        backgroundColor: C.chrome,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        borderRadius: radius(corner) + COMPOSER_TRAY_INSET,
+        padding: COMPOSER_TRAY_INSET - lineWidth(),
+        ...sheetElevation(),
+      };
+/** The composer's field. A focused composer darkens its ring (`line`) rather than drawing the accent:
+ * pass `focused`. */
+export const composerFieldStyle = (focused = false) => ({
+  backgroundColor: C.sheet,
+  borderWidth: lineWidth(),
+  borderColor: focused ? C.line : C.lineSoft,
+  ...(platform.idiom === 'terminal'
+    ? {}
+    : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff0d' : '#ffffff'}` }),
+});
 /** The surface every menu, select, context menu and popover shares. Its inset
  * keeps its rows' radius (8) concentric with its own (12). */
 export const floatingStyle = () => ({
@@ -460,7 +594,7 @@ export const floatingStyle = () => ({
   maxWidth: Math.max(0, windowSize().width - 16),
   backgroundColor: C.floating,
   borderWidth: lineWidth(),
-  borderColor: C.line,
+  borderColor: C.lineSoft,
   borderRadius: radius(12),
   ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingElevation() }),
 });
@@ -477,7 +611,7 @@ export const menuRowStyle = () => ({
   gap: 8,
 });
 /** Hover and keyboard focus look alike in a menu: one row is current. */
-export const menuRowHoverStyle = () => ({ backgroundColor: C.floatingRaised });
+export const menuRowHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
 export const menuDetailTextStyle = { fontSize: fontSizes.small, lineHeight: 16 };
 export const menuLabelStyle = () => ({
   ...sectionHeaderTextStyle(),
@@ -491,7 +625,7 @@ export const menuSeparatorStyle = () => ({
   marginVertical: 4,
   marginHorizontal: 8,
 });
-export const quietActiveStyle = () => ({ backgroundColor: C.cardRaised });
+export const quietActiveStyle = () => ({ backgroundColor: stateLayer('press') });
 
 export function IconButton(props: {
   compact?: boolean;

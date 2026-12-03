@@ -45,7 +45,7 @@ import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } fro
 import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
-import { C, lineWidth, radius, fontSizes } from './ui';
+import { C, lineWidth, PILL, radius, stateLayer, fontSizes } from './ui';
 
 const KEY = 'maka.quick-launcher.commands';
 const LAUNCHER_KEY = 'maka.quick-launcher.shortcut';
@@ -166,13 +166,13 @@ function ShortcutRecorder(props: {
           minWidth: 120,
           height: 28,
           paddingHorizontal: 10,
-          borderRadius: radius(6),
+          borderRadius: radius(PILL),
           borderWidth: lineWidth(),
           borderColor: props.recording ? C.accent : C.line,
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={{ backgroundColor: C.cardRaised }}
+        hoverStyle={{ backgroundColor: stateLayer('hover') }}
       >
         <Text
           style={{
@@ -247,7 +247,9 @@ function CommandRow(props: {
         focusable
         ref={(node) => props.list.row(item.key, node, () => aliasInput?.focus())}
         onFocus={() => props.list.select(item.key)}
-        style={{ backgroundColor: props.list.active() === item.key ? C.raised : undefined }}
+        style={{
+          backgroundColor: props.list.active() === item.key ? stateLayer('selected') : undefined,
+        }}
       >
         <SettingsRow
           label={item.entry.title}

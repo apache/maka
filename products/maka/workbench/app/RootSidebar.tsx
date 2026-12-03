@@ -44,15 +44,20 @@ import {
   fontSizes,
   fontWeights,
   IconButton,
+  ink,
   inputBorderRadius,
   inputTextStyle,
   isDark,
   lineWidth,
   menuDetailTextStyle,
+  PILL,
   quietFocusStyle,
   radius,
+  raisedControlStyle,
   sectionHeaderTextStyle,
+  selectedRowStyle,
   SidebarTitleRow,
+  stateLayer,
   titleTextStyle,
 } from './ui';
 
@@ -85,10 +90,11 @@ export function SidebarNavRow(props: {
         alignItems: 'center',
         justifyContent: 'flex-start',
         gap: 8,
-        backgroundColor: props.selected ? C.raised : 'transparent',
+        backgroundColor: 'transparent',
+        ...(props.selected ? selectedRowStyle() : {}),
       }}
-      hoverStyle={{ backgroundColor: C.raised }}
-      activeStyle={{ backgroundColor: C.pressed }}
+      hoverStyle={{ backgroundColor: stateLayer(props.selected ? 'selected' : 'quiet') }}
+      activeStyle={{ backgroundColor: stateLayer('press') }}
       focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
@@ -121,10 +127,8 @@ function FilterSwitch(props: {
   value: 'all' | 'needs_you';
   onChange(value: 'all' | 'needs_you'): void;
 }) {
-  const trackBg = () => (isDark() ? C.surface : C.raised);
-  const hoverBg = () => (isDark() ? C.raised : C.surface);
-  const selectedBg = () => (isDark() ? C.pressed : C.background);
-  const activeBg = () => (isDark() ? C.raised : C.pressed);
+  const trackBg = () =>
+    platform.idiom === 'terminal' ? (isDark() ? C.surface : C.raised) : ink(0.055);
   const options = (): readonly { value: 'all' | 'needs_you'; label: string }[] => [
     { value: 'all', label: tr('All') },
     { value: 'needs_you', label: tr('Needs you') },
@@ -140,14 +144,14 @@ function FilterSwitch(props: {
         minHeight: 24,
         padding: 2,
         gap: 2,
-        borderRadius: radius(8),
+        borderRadius: radius(PILL),
         backgroundColor: trackBg(),
       }}
       indicatorStyle={{
         top: 2,
         bottom: 2,
-        borderRadius: radius(6),
-        backgroundColor: selectedBg(),
+        borderRadius: radius(PILL),
+        ...raisedControlStyle(),
       }}
     >
       <Each of={options()} key={(option) => option.value}>
@@ -161,7 +165,7 @@ function FilterSwitch(props: {
                 minHeight: 20,
                 paddingHorizontal: 8,
                 paddingVertical: 2,
-                borderRadius: radius(6),
+                borderRadius: radius(PILL),
                 flexShrink: 0,
                 justifyContent: 'center',
                 alignItems: 'center',
@@ -169,9 +173,9 @@ function FilterSwitch(props: {
                 transitionDuration: reduceMotion() ? 0 : 120,
                 transitionTimingFunction: 'ease-out',
               }}
-              hoverStyle={{ backgroundColor: selected() ? 'transparent' : hoverBg() }}
+              hoverStyle={{ backgroundColor: selected() ? 'transparent' : stateLayer('hover') }}
               activeStyle={{
-                backgroundColor: selected() ? 'transparent' : activeBg(),
+                backgroundColor: selected() ? 'transparent' : stateLayer('press'),
                 opacity: 0.72,
               }}
               focusVisibleStyle={quietFocusStyle()}
@@ -253,10 +257,11 @@ export function RootSidebar(props: {
           alignItems: 'stretch',
           justifyContent: 'center',
           gap: 2,
-          backgroundColor: isSelected() ? C.raised : 'transparent',
+          backgroundColor: 'transparent',
+          ...(isSelected() ? selectedRowStyle() : {}),
         }}
-        hoverStyle={{ backgroundColor: C.raised }}
-        activeStyle={{ backgroundColor: C.pressed }}
+        hoverStyle={{ backgroundColor: stateLayer(isSelected() ? 'selected' : 'quiet') }}
+        activeStyle={{ backgroundColor: stateLayer('press') }}
         focusStyle={quietFocusStyle()}
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -400,7 +405,12 @@ export function RootSidebar(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       borderRadius: radius(8),
-                      backgroundColor: selected() || hovered() ? C.raised : 'transparent',
+                      backgroundColor: 'transparent',
+                      ...(selected()
+                        ? selectedRowStyle()
+                        : hovered()
+                          ? { backgroundColor: stateLayer('quiet') }
+                          : {}),
                     }}
                   >
                     <Button
@@ -426,7 +436,7 @@ export function RootSidebar(props: {
                         paddingRight: canRooms() ? 4 : 8,
                         borderRadius: radius(8),
                       }}
-                      activeStyle={{ backgroundColor: C.pressed }}
+                      activeStyle={{ backgroundColor: stateLayer('press') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <View
@@ -694,10 +704,15 @@ export function RootSidebar(props: {
                             alignItems: 'center',
                             justifyContent: 'flex-start',
                             gap: 4,
-                            backgroundColor: isSelectedCheckout() ? C.raised : 'transparent',
+                            backgroundColor: 'transparent',
+                            ...(isSelectedCheckout() ? selectedRowStyle() : {}),
                           }}
-                          hoverStyle={{ backgroundColor: C.raised }}
-                          activeStyle={{ backgroundColor: C.pressed }}
+                          hoverStyle={{
+                            backgroundColor: stateLayer(
+                              isSelectedCheckout() ? 'selected' : 'quiet',
+                            ),
+                          }}
+                          activeStyle={{ backgroundColor: stateLayer('press') }}
                           focusStyle={quietFocusStyle()}
                         >
                           <Text
@@ -756,8 +771,8 @@ export function RootSidebar(props: {
                 alignItems: 'flex-start',
                 justifyContent: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.raised }}
-              activeStyle={{ backgroundColor: C.pressed }}
+              hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+              activeStyle={{ backgroundColor: stateLayer('press') }}
               focusStyle={quietFocusStyle()}
             >
               <Text
@@ -777,7 +792,7 @@ export function RootSidebar(props: {
       <View
         style={{
           borderTopWidth: lineWidth(),
-          borderTopColor: C.line,
+          borderTopColor: C.lineSoft,
           paddingTop: 8,
           marginTop: 4,
           gap: 2,

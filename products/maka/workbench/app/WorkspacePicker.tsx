@@ -48,8 +48,9 @@ import {
   compact,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
   controlDisabledStyle,
+  layered,
+  quietFocusStyle,
   shortcut,
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
@@ -427,7 +428,7 @@ export function WorkspacePicker(props: {
                     alignItems: 'center',
                   }}
                   hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="close" color={C.muted} />
@@ -443,7 +444,7 @@ export function WorkspacePicker(props: {
                   onPress={inputAction(back, { location: read.id })}
                   style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
                   hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="back" color={C.secondary} />
@@ -457,7 +458,7 @@ export function WorkspacePicker(props: {
                   onPress={inputAction(back, { location: read.id, roots: true })}
                   style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
                   hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
+                  focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="folder" color={C.secondary} />
@@ -475,7 +476,7 @@ export function WorkspacePicker(props: {
                     }, null)}
                     style={controlStyle()}
                     hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
+                    focusStyle={quietFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
@@ -496,7 +497,7 @@ export function WorkspacePicker(props: {
                       gap: 8,
                     }}
                     hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
+                    focusStyle={quietFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name="folder" color={C.accentText} />
@@ -615,10 +616,12 @@ export function WorkspacePicker(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 12,
-                      backgroundColor: isSelected(entry()) ? C.pressed : C.surface,
+                      backgroundColor: isSelected(entry())
+                        ? layered(C.surface, 'selected')
+                        : C.surface,
                     }}
-                    hoverStyle={{ backgroundColor: C.raised }}
-                    focusStyle={{ backgroundColor: C.raised }}
+                    hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+                    focusStyle={{ backgroundColor: layered(C.surface, 'hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name="folder" color={C.muted} />
@@ -641,7 +644,7 @@ export function WorkspacePicker(props: {
                   paddingHorizontal: 16,
                   paddingVertical: 12,
                   borderTopWidth: 1,
-                  borderTopColor: C.line,
+                  borderTopColor: C.lineSoft,
                 }}
               >
                 <Button
@@ -668,7 +671,7 @@ export function WorkspacePicker(props: {
                   style={{ ...controlStyle(), backgroundColor: C.action }}
                   hoverStyle={{ backgroundColor: C.actionHover }}
                   focusStyle={actionFocusStyle()}
-                  disabledStyle={{ ...controlDisabledStyle, backgroundColor: C.pressed }}
+                  disabledStyle={controlDisabledStyle}
                 >
                   <Text
                     style={{

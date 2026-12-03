@@ -116,6 +116,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  PILL,
   radius,
   textTooltip,
   fontSizes,
@@ -261,7 +262,7 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         padding: 16,
         gap: 10,
         borderLeftWidth: 1,
-        borderColor: C.line,
+        borderColor: C.lineSoft,
       }}
     >
       <If when={props.value !== undefined}>
@@ -280,7 +281,7 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             </Scroll>
           </If>
         </View>
-        <View style={{ gap: 5, paddingTop: 9, borderTopWidth: 1, borderColor: C.line }}>
+        <View style={{ gap: 5, paddingTop: 9, borderTopWidth: 1, borderColor: C.lineSoft }}>
           <Each of={props.value?.fields ?? []} key={(f: QuickPreview['fields'][number]) => f.label}>
             {(field) => (
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
@@ -316,7 +317,7 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
           paddingLeft: 10,
           paddingRight: 16,
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
         }}
       >
         <Button
@@ -354,7 +355,7 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             accessibilityLabel={action()!.label}
             disabled={busy() || action()!.disabled === true}
             onPress={() => action()!.run()}
-            style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(6) }}
+            style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(PILL) }}
             hoverStyle={controlHoverStyle()}
           >
             <Text style={{ fontSize: fontSizes.secondary, lineHeight: 18, color: C.accentText }}>
@@ -1039,7 +1040,7 @@ export function Launcher(props: {
                 )
               : 0,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             flexDirection: previewer() ? 'row' : 'column',
           }}
         >

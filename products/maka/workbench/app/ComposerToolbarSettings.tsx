@@ -40,7 +40,18 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import { C, lineWidth, radius, fontSizes, fontWeights, menuDetailTextStyle } from './ui';
+import {
+  C,
+  layered,
+  lineWidth,
+  PILL,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
+} from './ui';
 
 function widgetLabel(widget: ComposerToolbarWidget): string {
   switch (widget) {
@@ -250,7 +261,9 @@ export function ComposerToolbarSettings() {
                           borderWidth: lineWidth(),
                           borderStyle: 'dashed',
                           borderColor: drag()?.overSpacer ? C.accent : C.line,
-                          backgroundColor: drag()?.overSpacer ? C.cardRaised : 'transparent',
+                          backgroundColor: drag()?.overSpacer
+                            ? stateLayer('selected')
+                            : 'transparent',
                           alignItems: 'center',
                           justifyContent: 'center',
                           paddingHorizontal: 4,
@@ -305,7 +318,7 @@ export function ComposerToolbarSettings() {
                         height: 30,
                         paddingLeft: 6,
                         paddingRight: 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(PILL),
                         backgroundColor: C.card,
                         borderWidth: lineWidth(),
                         borderStyle: isOff(widget) ? 'dashed' : 'solid',
@@ -318,8 +331,8 @@ export function ComposerToolbarSettings() {
                         cursor: drag()?.widget === widget ? 'grabbing' : 'grab',
                         opacity: drag()?.widget === widget ? 0.35 : 1,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      focusStyle={{ borderColor: C.accent, backgroundColor: C.cardRaised }}
+                      hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <GripDots color={C.muted} />
                       <Text

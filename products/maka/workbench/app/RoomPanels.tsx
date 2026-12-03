@@ -51,12 +51,16 @@ import {
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlFocusStyle,
   controlStyle,
   floatingStyle,
   inputTextStyle,
+  layered,
   lineWidth,
+  PILL,
+  quietFocusStyle,
+  quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -196,7 +200,7 @@ export function RoomHeaderControls(props: {
                     justifyContent: 'center',
                   }}
                   hoverStyle={{ borderColor: C.accent }}
-                  focusStyle={controlFocusStyle()}
+                  focusStyle={quietFocusStyle()}
                 >
                   <Text
                     style={{
@@ -232,8 +236,8 @@ export function RoomHeaderControls(props: {
             alignItems: 'center',
             justifyContent: 'center',
           }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={controlFocusStyle()}
+          hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+          focusStyle={quietFocusStyle()}
         >
           <If when={overflowCount() > 0} else={<Icon name="plus" size={11} color={C.secondary} />}>
             <Text
@@ -279,10 +283,10 @@ export function RoomHeaderControls(props: {
                 width: 26,
                 paddingHorizontal: 0,
                 position: 'relative',
-                backgroundColor: pinnedOpen() ? C.surface : 'transparent',
+                backgroundColor: pinnedOpen() ? stateLayer('selected') : 'transparent',
               }}
-              hoverStyle={{ backgroundColor: C.surface }}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={quietHoverStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon
                 name="pin"
@@ -336,7 +340,7 @@ export function RoomHeaderControls(props: {
                       paddingVertical: 4,
                       borderRadius: radius(4),
                     }}
-                    hoverStyle={{ backgroundColor: C.surface }}
+                    hoverStyle={quietHoverStyle()}
                   >
                     <Text style={[{ ...captionTextStyle, color: C.text }, { numberOfLines: 2 }]}>
                       {formatRoomPreviewText(msg().content.text)}
@@ -346,7 +350,7 @@ export function RoomHeaderControls(props: {
                     accessibilityLabel={tr('Unpin message')}
                     onPress={() => props.onUnpin(msg().id)}
                     style={{ ...controlStyle(), minHeight: 22, width: 22, paddingHorizontal: 0 }}
-                    hoverStyle={{ backgroundColor: C.surface }}
+                    hoverStyle={quietHoverStyle()}
                   >
                     <Icon name="close" size={11} color={C.muted} />
                   </Button>
@@ -385,10 +389,10 @@ export function RoomHeaderControls(props: {
               height: 26,
               width: 26,
               paddingHorizontal: 0,
-              backgroundColor: searchOpen() ? C.surface : 'transparent',
+              backgroundColor: searchOpen() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: C.surface }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={quietHoverStyle()}
+            focusStyle={quietFocusStyle()}
           >
             <Icon
               name="search"
@@ -426,8 +430,8 @@ export function RoomHeaderControls(props: {
                 width: 26,
                 paddingHorizontal: 0,
               }}
-              hoverStyle={{ backgroundColor: C.surface }}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={quietHoverStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Icon name="more" size={14} color={C.muted} />
             </Button>
@@ -525,7 +529,7 @@ function RoomSearchPopoverBody(props: {
                   paddingVertical: 5,
                   borderRadius: radius(6),
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={quietHoverStyle()}
               >
                 <Text
                   style={{
@@ -615,7 +619,7 @@ export function RoomDeliveryStrip(props: {
                   backgroundColor: color() + '16',
                 }}
                 hoverStyle={{ backgroundColor: color() + '24' }}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <View
                   style={{
@@ -738,7 +742,7 @@ export function RoomEmptySeating(props: {
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.surface, borderColor: C.accent }}
+                  hoverStyle={{ backgroundColor: stateLayer('hover'), borderColor: C.accent }}
                 >
                   <Icon name="plus" size={14} color={C.muted} />
                 </Button>
@@ -1022,7 +1026,7 @@ export function RoomMembersModal(props: {
                 disabled={busy()}
                 onPress={() => void changeMember('remove', member().sessionId, member().rootId)}
                 style={{ ...controlStyle(), minHeight: 24 }}
-                hoverStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
               >
                 <Icon name="close" size={13} color={C.muted} />
               </Button>
@@ -1030,7 +1034,7 @@ export function RoomMembersModal(props: {
           )}
         </Each>
 
-        <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.line }}>
+        <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
           <Text style={sectionHeaderTextStyle()}>{tr('Add member')}</Text>
           <If when={remoteRoots().length > 0}>
             <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
@@ -1050,7 +1054,8 @@ export function RoomMembersModal(props: {
                       }}
                       style={{
                         ...controlStyle(),
-                        backgroundColor: selectedRoot() === id() ? C.raised : 'transparent',
+                        backgroundColor:
+                          selectedRoot() === id() ? stateLayer('selected') : 'transparent',
                       }}
                     >
                       <Text
@@ -1109,7 +1114,7 @@ export function RoomMembersModal(props: {
                     paddingVertical: 6,
                     borderRadius: radius(8),
                   }}
-                  hoverStyle={{ backgroundColor: C.surface }}
+                  hoverStyle={quietHoverStyle()}
                 >
                   <Icon name="plus" size={13} color={C.accentText} />
                   <Text
@@ -1124,7 +1129,7 @@ export function RoomMembersModal(props: {
         </View>
 
         <If when={roles().length > 0}>
-          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.line }}>
+          <View style={{ gap: 6, paddingTop: 4, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Text
                 style={{
@@ -1143,8 +1148,8 @@ export function RoomMembersModal(props: {
                   gap: 4,
                   paddingHorizontal: 8,
                   paddingVertical: 3,
-                  borderRadius: radius(6),
-                  backgroundColor: useWorktree() ? C.surface : 'transparent',
+                  borderRadius: radius(PILL),
+                  backgroundColor: useWorktree() ? stateLayer('selected') : 'transparent',
                   borderWidth: lineWidth(),
                   borderColor: useWorktree() ? C.accent : C.line,
                 }}
@@ -1191,11 +1196,11 @@ export function RoomMembersModal(props: {
                         gap: 5,
                         paddingHorizontal: 10,
                         paddingVertical: 6,
-                        borderRadius: radius(8),
+                        borderRadius: radius(PILL),
                         backgroundColor: C.raised,
                         opacity: unavailable() ? 0.5 : 1,
                       }}
-                      hoverStyle={{ backgroundColor: C.surface }}
+                      hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
                     >
                       <Icon name="plus" size={12} color={unavailable() ? C.muted : C.accentText} />
                       <Text style={{ ...captionTextStyle, color: C.text }}>{role().name}</Text>
