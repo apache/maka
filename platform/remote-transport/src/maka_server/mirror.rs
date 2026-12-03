@@ -137,11 +137,21 @@ impl Store {
         let (reply, received) = oneshot::channel();
         tokio::spawn(async move {
             let result = async {
-                let (dir_data, pending_op_ids) = directory.transaction(dir_work).await?;
+                let (dir_data, pending_op_ids, min_pending_id) = directory
+                    .transaction(move |db, now| {
+                        let (data, op_ids) = dir_work(db, now)?;
+                        let min_pending = directory::storage::min_pending_op_id(db)?;
+                        Ok((data, op_ids, min_pending))
+                    })
+                    .await?;
                 let ids_for_mirror = pending_op_ids.clone();
                 let (inner_tx, inner_rx) = oneshot::channel();
                 permit.send(Box::new(move |db, path| {
-                    let _ = inner_tx.send(mirror_work(db, path, dir_data, &ids_for_mirror));
+                    let res = (|| {
+                        storage::gc_applied_ops(db, min_pending_id)?;
+                        mirror_work(db, path, dir_data, &ids_for_mirror)
+                    })();
+                    let _ = inner_tx.send(res);
                 }));
                 let mirror_res = inner_rx
                     .await
@@ -177,6 +187,7 @@ impl Store {
     pub(in crate::maka_server) async fn with_mirror_roots_outbox<D, T>(
         &self,
         directory: &directory::Store,
+        token: TokenHash,
         dir_work: impl FnOnce(&Transaction<'_>, u64, Vec<String>) -> DbResult<(D, Vec<i64>)>
         + Send
         + 'static,
@@ -186,6 +197,10 @@ impl Store {
         D: Send + 'static,
         T: Send + 'static,
     {
+        // Authorize Admin BEFORE occupying the mirror worker to enumerate mirror_roots.
+        directory
+            .transaction(move |db, _| directory::storage::require_admin(db, token))
+            .await?;
         let mirror_roots = {
             let permit = self.reserve().await?;
             let (tx, rx) = oneshot::channel();
@@ -220,6 +235,7 @@ impl Store {
             .reserve_owned()
             .await
             .map_err(|_| Error::Internal("mirror worker stopped".into()))?;
+        let mirror_for_gc = self.clone();
         let directory = directory.clone();
         let (reply, received) = oneshot::channel();
         tokio::spawn(async move {
@@ -246,14 +262,23 @@ impl Store {
                     })
                     .await?;
                 if ops.is_empty() {
+                    let (gc_tx, gc_rx) = oneshot::channel();
+                    permit.send(Box::new(move |db, _path| {
+                        let _ = gc_tx.send(storage::gc_applied_ops(db, None));
+                    }));
+                    gc_rx
+                        .await
+                        .map_err(|error| Error::Internal(error.into()))??;
                     return Ok(0usize);
                 }
+                let min_pending_id = ops.first().map(|op| op.id);
                 let completed_ids: Vec<i64> = ops.iter().map(|op| op.id).collect();
                 let count = completed_ids.len();
                 let (inner_tx, inner_rx) = oneshot::channel();
                 permit.send(Box::new(move |db, _path| {
                     let res = (|| -> DbResult<()> {
                         let tx = db.transaction()?;
+                        storage::gc_applied_ops(&tx, min_pending_id)?;
                         for op in &ops {
                             if !storage::claim_pending_op(&tx, op.id)? {
                                 // Already committed on mirror.sqlite; only outbox cleanup had failed.
@@ -300,14 +325,22 @@ impl Store {
                 inner_rx
                     .await
                     .map_err(|error| Error::Internal(error.into()))??;
+                let ids_for_dir = completed_ids.clone();
                 directory
                     .transaction(move |db, _| {
-                        for id in completed_ids {
+                        for id in ids_for_dir {
                             directory::storage::complete_pending_op(db, id)?;
                         }
                         Ok(())
                     })
                     .await?;
+                if let Ok(gc_permit) = mirror_for_gc.jobs.reserve().await {
+                    let (gc_tx, gc_rx) = oneshot::channel();
+                    gc_permit.send(Box::new(move |db, _| {
+                        let _ = gc_tx.send(storage::gc_completed_ops(db, &completed_ids));
+                    }));
+                    let _ = gc_rx.await;
+                }
                 Ok(count)
             }
             .await;
@@ -434,11 +467,17 @@ fn open_database(path: &Path) -> Result<Connection> {
         tx.execute_batch(include_str!("mirror/schema.sql"))?;
         tx.commit()?;
     }
-    // Idempotent table for strictly-once outbox replay without wiping existing mirror databases.
+    // Idempotent tables for strictly-once outbox replay and legacy Host policy-drop tracking
+    // without wiping existing mirror databases.
     db.execute_batch(
         "CREATE TABLE IF NOT EXISTS mirror_applied_ops (
             op_id INTEGER PRIMARY KEY
-        ) STRICT;",
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS mirror_dropped_sessions (
+            root_id TEXT NOT NULL REFERENCES mirror_roots(root_id) ON DELETE CASCADE,
+            session_id TEXT NOT NULL,
+            PRIMARY KEY (root_id, session_id)
+        ) WITHOUT ROWID, STRICT;",
     )?;
     Ok(db)
 }
@@ -568,8 +607,8 @@ pub(in crate::maka_server) fn apply_push(
     if needs_reconcile {
         // Rotate synced_cursor when:
         // (a) an existing mirrored session was deleted under server policy, OR
-        // (b) a session was freshly inserted without history in this delta (e.g. a legacy Host
-        //     unarchived a previously dropped session while still holding a stale HistoryState).
+        // (b) a previously policy-dropped session was re-admitted without history in this delta
+        //     (e.g. a legacy Host unarchived a dropped session while holding a stale HistoryState).
         // On the next mirror_sync the Host resets KnownSession = None and uploads full history.
         storage::rotate_root_cursor(db, root)?;
     }
@@ -608,6 +647,10 @@ fn apply_removals(
             .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
             .execute(params![root, session])?
             != 0;
+        db.prepare_cached(
+            "DELETE FROM mirror_dropped_sessions WHERE root_id=?1 AND session_id=?2",
+        )?
+        .execute(params![root, session])?;
     }
     for project in removed_project_ids {
         list_changed |= db
@@ -683,17 +726,26 @@ fn apply_delta(
                 .prepare_cached("DELETE FROM mirror_sessions WHERE root_id=?1 AND session_id=?2")?
                 .execute(params![root, session.session_id])?
                 != 0;
+            db.prepare_cached(
+                "INSERT OR IGNORE INTO mirror_dropped_sessions (root_id, session_id) VALUES (?1, ?2)",
+            )?
+            .execute(params![root, session.session_id])?;
             list_changed |= deleted;
             needs_reconcile |= deleted;
             continue;
         }
-        if has_filters {
-            let existed_before = session_exists(db, root, &session.session_id)?;
-            let has_history_in_delta =
-                history_session_id.as_deref() == Some(session.session_id.as_str());
-            if !existed_before && !has_history_in_delta {
-                needs_reconcile = true;
-            }
+        let was_dropped = db
+            .prepare_cached(
+                "DELETE FROM mirror_dropped_sessions WHERE root_id=?1 AND session_id=?2",
+            )?
+            .execute(params![root, session.session_id])?
+            != 0;
+        if was_dropped && history_session_id.as_deref() != Some(session.session_id.as_str()) {
+            // This session was previously filtered/dropped by server policy (e.g. archived on a
+            // legacy Host) and is now being re-admitted without history in this delta. Rotate
+            // synced_cursor once so the legacy Host clears its cached HistoryState and re-uploads
+            // the full transcript, without affecting normal 2-step uploads of brand-new sessions.
+            needs_reconcile = true;
         }
         list_changed |= db.prepare_cached(
             "INSERT INTO mirror_sessions (root_id,session_id,project_id,title,kind,activity,archived,pending_approvals_count,updated_at_ms)

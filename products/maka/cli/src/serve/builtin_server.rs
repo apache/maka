@@ -536,16 +536,6 @@ pub(super) async fn start(
         .into());
     }
 
-    if let Some(state_key) = membership.config_sync_key.as_deref()
-        && let Err(error) = super::config_sync::reset_if_different_server(owner, state_key).await
-    {
-        let _ = server.shutdown().await;
-        return Err(format!(
-            "Built-in server started but failed to reset shared configuration state for the selected data directory: {error}"
-        )
-        .into());
-    }
-
     let has_relay_auth_token = config.relay_auth_token.is_some();
     let status = BuiltinServerStatus {
         config,

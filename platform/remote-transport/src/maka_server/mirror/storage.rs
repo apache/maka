@@ -97,13 +97,38 @@ pub(in crate::maka_server) fn claim_pending_op(db: &Transaction<'_>, op_id: i64)
         "INSERT OR IGNORE INTO mirror_applied_ops (op_id) VALUES (?1)",
         [op_id],
     )? != 0;
-    if inserted && op_id > 1024 {
-        db.execute(
-            "DELETE FROM mirror_applied_ops WHERE op_id < ?1",
-            [op_id - 1024],
-        )?;
-    }
     Ok(inserted)
+}
+
+/// Garbage-collect applied op receipts strictly below the lowest still-pending op_id in
+/// directory.sqlite (or all receipts when mirror_pending_ops is completely empty).
+pub(in crate::maka_server) fn gc_applied_ops(
+    db: &Connection,
+    min_pending_op_id: Option<i64>,
+) -> DbResult<()> {
+    match min_pending_op_id {
+        Some(min_id) => {
+            db.execute("DELETE FROM mirror_applied_ops WHERE op_id < ?1", [min_id])?;
+        }
+        None => {
+            db.execute("DELETE FROM mirror_applied_ops", [])?;
+        }
+    }
+    Ok(())
+}
+
+/// Garbage-collect specific op receipts that were just deleted from mirror_pending_ops.
+/// Safe to run after releasing the initial mirror permit because AUTOINCREMENT op_ids
+/// are never reused and no newer concurrent op_id is affected.
+pub(in crate::maka_server) fn gc_completed_ops(
+    db: &Connection,
+    completed_ids: &[i64],
+) -> DbResult<()> {
+    let mut stmt = db.prepare_cached("DELETE FROM mirror_applied_ops WHERE op_id = ?1")?;
+    for id in completed_ids {
+        stmt.execute([id])?;
+    }
+    Ok(())
 }
 
 pub(in crate::maka_server) fn list_mirror_root_ids(db: &Connection) -> DbResult<Vec<String>> {

@@ -518,6 +518,7 @@ async fn prune_orphans(
             .mirror
             .with_mirror_roots_outbox(
                 &api.store,
+                token,
                 move |db, now, mirror_roots| {
                     let active_roots = directory::storage::active_root_ids(db, token)?;
                     directory::storage::clear_orphan_policies_and_exclusions(db)?;

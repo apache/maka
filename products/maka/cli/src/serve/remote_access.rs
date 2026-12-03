@@ -767,6 +767,7 @@ async fn commit_builtin_launch(
     disarm_base: &BuiltinServerConfig,
     save_when_no_tls: bool,
 ) -> Result<builtin_server::StartedBuiltin, CommitLaunchError> {
+    let had_staged_tls = started.staged_tls.is_some();
     let result = commit_builtin_launch_with(
         &mut started.staged_tls,
         target_config,
@@ -781,7 +782,24 @@ async fn commit_builtin_launch(
     )
     .await;
     match result {
-        Ok(()) => Ok(started),
+        Ok(()) => {
+            if let Some(state_key) = started.membership.config_sync_key.as_deref()
+                && let Err(error) = config_sync::reset_if_different_server(&owner, state_key).await
+            {
+                let _ =
+                    builtin_server::into_running(started.server_cancel, started.server_task, None)
+                        .stop()
+                        .await;
+                return Err(CommitLaunchError {
+                    error: format!(
+                        "Built-in server committed but failed to reset shared configuration state for the selected data directory: {error}"
+                    ),
+                    identity_dirty: had_staged_tls,
+                    config_disarmed: false,
+                });
+            }
+            Ok(started)
+        }
         Err(err) => {
             let _ = builtin_server::into_running(started.server_cancel, started.server_task, None)
                 .stop()

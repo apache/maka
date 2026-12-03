@@ -2638,10 +2638,11 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
         )
         .parse()
         .unwrap();
+        let host_identity = DeviceIdentity::generate().unwrap();
         let host_token = client
             .join_host(
                 &invite.token,
-                &DeviceIdentity::generate().unwrap(),
+                &host_identity,
                 root_id.clone(),
                 "Archive Host".into(),
             )
@@ -2682,6 +2683,85 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
         let ov_pol = client.storage_overview(admin).await.unwrap();
         assert_eq!(ov_pol.policy.retention_days, Some(30));
         assert!(ov_pol.policy.exclude_archived);
+
+        // 1b. Normal 2-step push (metadata-only followed immediately by history) of multiple new
+        //     sessions under an active retention/archive policy MUST NOT rotate synced_cursor or
+        //     cause CursorMismatch!
+        let mut norm_cursor = client.mirror_sync(&host_token, None).await.unwrap().cursor;
+        for sid in ["s-norm-1", "s-norm-2"] {
+            let c_meta = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: norm_cursor,
+                            cursor: c_meta,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: sid.into(),
+                                    project_id: None,
+                                    title: sid.into(),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: false,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms,
+                                }],
+                                history: None,
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == c_meta
+            ));
+            let c_hist = uuid::Uuid::new_v4();
+            assert!(
+                matches!(
+                    client
+                        .mirror_push(
+                            &host_token,
+                            &MirrorPush::Update {
+                                previous_cursor: Some(c_meta),
+                                cursor: c_hist,
+                                delta: Box::new(MirrorDelta {
+                                    history: Some(MirrorHistory {
+                                        session_id: sid.into(),
+                                        messages: vec![MirrorMessagePart {
+                                            message: MirrorMessage {
+                                                message_id: format!("m-{sid}"),
+                                                sequence: 0,
+                                                role: "assistant".into(),
+                                                body_text: format!("hello from {sid}"),
+                                                created_at_ms: Some(now_ms),
+                                            },
+                                            offset: 0,
+                                        }],
+                                        truncate_after: Some(0),
+                                    }),
+                                    ..Default::default()
+                                }),
+                            },
+                        )
+                        .await
+                        .unwrap(),
+                    MirrorPushed::Applied { cursor } if cursor == c_hist
+                ),
+                "normal 2-step metadata->history push must NOT trigger CursorMismatch under active policy"
+            );
+            norm_cursor = Some(c_hist);
+        }
+        assert!(
+            client
+                .mirror_sync(&host_token, norm_cursor)
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "normal 2-step pushes must keep synced_cursor stable"
+        );
 
         // 2. Upload normal session with transcript -> archive it -> verify server deletes it AND rotates cursor ->
         //    reconcile drops it from inventory -> unarchive re-uploads full transcript!
@@ -2769,7 +2849,10 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
         let inv = sync_after_arch
             .inventory
             .expect("deleting an existing session by policy must rotate synced_cursor");
-        assert!(inv.session_ids.is_empty());
+        assert!(
+            !inv.session_ids.iter().any(|id| id == "s-arch"),
+            "archived session must be absent from reconciled inventory"
+        );
 
         // 2b. Legacy Host full cycle: WHILE STILL ARCHIVED, a legacy Host (unaware of server_policy)
         //     pushes s-arch(archived=true) + history again and caches HistoryState. Server must drop both
@@ -2861,8 +2944,8 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
             .unwrap();
         let inv_unarch = sync_after_unarch
             .inventory
-            .expect("inserting a session without history must rotate synced_cursor to force full history reconcile");
-        assert_eq!(inv_unarch.session_ids, vec!["s-arch".to_owned()]);
+            .expect("re-admitting a previously dropped session without history must rotate synced_cursor");
+        assert!(inv_unarch.session_ids.iter().any(|id| id == "s-arch"));
 
         // Legacy Host now sees inventory with s-arch -> resets KnownSession=None -> uploads full transcript!
         let c_full = uuid::Uuid::new_v4();
@@ -2922,58 +3005,83 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
         assert_eq!(restored_transcript.messages.len(), 1);
         assert_eq!(restored_transcript.messages[0].body_text, original_body);
 
-        // 3. Outbox strictly-once + exact-target + crash-recovery tests:
-        //    (a) Simulate complete_pending_op failure: an op_id ALREADY recorded in mirror_applied_ops
-        //        remains in mirror_pending_ops, and Host is active & unpaused (or revoked without purge) ->
-        //        reopen MUST NOT re-delete the active host's mirror!
+        // 3. Outbox strictly-once (watermark GC) + paused re-enroll preservation + crash recovery:
+        //    (a) Even while the Host IS paused (so active_unpaused guard would allow purge) AND even
+        //        after a much higher op_id (2000) is claimed, an already-applied op_id=1 in
+        //        mirror_applied_ops MUST NOT be prematurely GC'd or re-executed!
         server.shutdown().await.unwrap();
         {
             let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
             let mir_db = rusqlite::Connection::open(state.path().join("mirror.sqlite")).unwrap();
             dir_db
                 .execute(
+                    "INSERT OR REPLACE INTO mirror_host_policy (root_id, mirror_paused, updated_at_ms)
+                     VALUES (?1, 1, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+            dir_db
+                .execute(
                     "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
-                     VALUES (777, 'delete_root', ?1, NULL, ?2)",
+                     VALUES (1, 'delete_root', ?1, NULL, ?2)",
                     rusqlite::params![root_id.as_str(), now_ms],
                 )
                 .unwrap();
             mir_db
-                .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (777)", [])
+                .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (1)", [])
+                .unwrap();
+            mir_db
+                .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (2000)", [])
                 .unwrap();
         }
         let (reopened_1, ready_1) = bind_server(state.path()).await;
         let client_1 = MakaServerClient::new(&ready_1.server_url, TlsTrust::System).unwrap();
         assert_eq!(
             client_1.storage_overview(admin).await.unwrap().total_sessions,
-            1,
-            "already-applied outbox op in mirror_applied_ops must NEVER re-delete active/resumed data"
+            3,
+            "mirror_applied_ops(1) alone must prevent re-deleting paused root and survive watermark GC"
         );
-        reopened_1.shutdown().await.unwrap();
-
-        //    (b) Simulate crash BEFORE mirror commits: op_id 778 is NOT in mirror_applied_ops and Host is paused ->
-        //        startup replay MUST purge mirror data and clear mirror_pending_ops!
+        //    (b) Re-enrolling a still-paused Host MUST NOT cancel an unapplied pending DeleteRoot!
+        let rejoin_invite = client_1
+            .invite(
+                admin,
+                &InviteRequest {
+                    role: InviteRole::Host,
+                    label: Some("Archive Host Re-enroll".into()),
+                    ttl_secs: 60,
+                    max_uses: 1,
+                    control: false,
+                },
+            )
+            .await
+            .unwrap();
         {
             let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
             dir_db
                 .execute(
-                    "INSERT INTO mirror_host_policy (root_id, mirror_paused, updated_at_ms) VALUES (?1, 1, ?2)",
-                    rusqlite::params![root_id.as_str(), now_ms],
-                )
-                .unwrap();
-            dir_db
-                .execute(
                     "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
-                     VALUES (778, 'delete_root', ?1, NULL, ?2)",
+                     VALUES (2005, 'delete_root', ?1, NULL, ?2)",
                     rusqlite::params![root_id.as_str(), now_ms],
                 )
                 .unwrap();
         }
+        client_1
+            .join_host(
+                &rejoin_invite.token,
+                &host_identity,
+                root_id.clone(),
+                "Archive Host Re-enrolled".into(),
+            )
+            .await
+            .unwrap();
+        reopened_1.shutdown().await.unwrap();
+
         let (reopened_2, ready_2) = bind_server(state.path()).await;
         let client_2 = MakaServerClient::new(&ready_2.server_url, TlsTrust::System).unwrap();
         assert_eq!(
             client_2.storage_overview(admin).await.unwrap().total_sessions,
             0,
-            "unapplied outbox op must execute on startup replay after a crash"
+            "re-enrolling a still-paused Host must preserve its pending DeleteRoot purge across restart"
         );
         {
             let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();

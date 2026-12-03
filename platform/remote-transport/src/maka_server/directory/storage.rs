@@ -167,13 +167,27 @@ pub(in crate::maka_server) fn complete_pending_op(db: &Connection, id: i64) -> D
     Ok(())
 }
 
-/// Cancel any unapplied DeleteRoot outbox entries for a root when it is resumed or re-enrolled.
+pub(in crate::maka_server) fn min_pending_op_id(db: &Connection) -> DbResult<Option<i64>> {
+    Ok(
+        db.query_row("SELECT MIN(id) FROM mirror_pending_ops", [], |row| {
+            row.get(0)
+        })?,
+    )
+}
+
+/// Cancel unapplied DeleteRoot outbox entries for a root ONLY when the root is NOT paused.
+/// Re-enrolling a still-paused Host rotates credentials without cancelling its pending purge.
 pub(in crate::maka_server) fn cancel_pending_delete_root(
     db: &Connection,
     root_id: &str,
 ) -> DbResult<()> {
     db.execute(
-        "DELETE FROM mirror_pending_ops WHERE kind = 'delete_root' AND root_id = ?1",
+        "DELETE FROM mirror_pending_ops
+         WHERE kind = 'delete_root' AND root_id = ?1
+           AND NOT EXISTS (
+               SELECT 1 FROM mirror_host_policy
+               WHERE root_id = ?1 AND mirror_paused = 1
+           )",
         [root_id],
     )?;
     Ok(())
