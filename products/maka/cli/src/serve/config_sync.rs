@@ -75,6 +75,28 @@ struct AdoptionFailure {
     reason: String,
 }
 
+/// Reset persisted `shared-config.json` when switching to a different server or built-in
+/// state_dir so stale shared skills from the previous instance cannot remain discoverable on disk.
+/// Propagates persistence errors to the caller so switching fails closed rather than silently
+/// keeping stale shared skills.
+pub(super) async fn reset_if_different_server(
+    root: &Arc<RootOwner>,
+    state_key: &str,
+) -> Result<(), HostError> {
+    let path = root.canonical_path().join(maka_skills::SHARED_CONFIG_STATE);
+    match read::<AdoptionState>(&path).await? {
+        Some(existing) if existing.server_url != state_key => {
+            let fresh = AdoptionState {
+                server_url: state_key.to_owned(),
+                adopted: None,
+                last_failure: None,
+            };
+            write(root, &path, &fresh).await
+        }
+        _ => Ok(()),
+    }
+}
+
 pub(super) async fn run(
     host: &Arc<Host>,
     root_store: &RootStore,
@@ -91,26 +113,36 @@ pub(super) async fn run(
     let token = membership.host_token.as_str();
     let root = host.root_owner();
     let path = root.canonical_path().join(maka_skills::SHARED_CONFIG_STATE);
-    let mut state = match read::<AdoptionState>(&path).await {
-        Ok(Some(existing)) if existing.server_url == state_key => existing,
-        Ok(previous) => {
-            let fresh = AdoptionState {
-                server_url: state_key.to_owned(),
-                adopted: None,
-                last_failure: None,
-            };
-            // Persist the reset immediately so stale shared skills from a previous server or
-            // built-in state_dir are never discovered if the new server has no published config.
-            if previous.is_some()
-                && let Err(error) = write(root, &path, &fresh).await
-            {
-                log::warn!("Could not reset local shared configuration state: {error}");
+    let mut state = loop {
+        match read::<AdoptionState>(&path).await {
+            Ok(Some(existing)) if existing.server_url == state_key => break existing,
+            Ok(previous) => {
+                let fresh = AdoptionState {
+                    server_url: state_key.to_owned(),
+                    adopted: None,
+                    last_failure: None,
+                };
+                if previous.is_some()
+                    && let Err(error) = write(root, &path, &fresh).await
+                {
+                    log::warn!(
+                        "Could not reset local shared configuration state for new server (will retry): {error}"
+                    );
+                    if stop
+                        .run_until_cancelled(tokio::time::sleep(INTERVAL))
+                        .await
+                        .is_none()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+                break fresh;
             }
-            fresh
-        }
-        Err(error) => {
-            log::warn!("Could not read local shared configuration state: {error}");
-            return;
+            Err(error) => {
+                log::warn!("Could not read local shared configuration state: {error}");
+                return;
+            }
         }
     };
 

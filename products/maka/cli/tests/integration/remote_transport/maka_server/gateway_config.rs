@@ -2057,7 +2057,7 @@ async fn storage_management_enforces_retention_pause_exclusions_orphans_and_comp
                                     MirrorMessagePart {
                                         message: MirrorMessage {
                                             message_id: "m-multi".into(),
-                                            sequence: 0,
+                                            sequence: 1,
                                             role: "assistant".into(),
                                             body_text: "b".repeat(4096),
                                             created_at_ms: Some(now_ms),
@@ -2065,7 +2065,7 @@ async fn storage_management_enforces_retention_pause_exclusions_orphans_and_comp
                                         offset: 4096,
                                     },
                                 ],
-                                truncate_after: Some(0),
+                                truncate_after: Some(1),
                             }),
                             ..Default::default()
                         }),
@@ -2771,15 +2771,108 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
             .expect("deleting an existing session by policy must rotate synced_cursor");
         assert!(inv.session_ids.is_empty());
 
-        // Now unarchive: because inventory cleared s-arch, Host uploads metadata + full transcript again.
-        let c3 = uuid::Uuid::new_v4();
+        // 2b. Legacy Host full cycle: WHILE STILL ARCHIVED, a legacy Host (unaware of server_policy)
+        //     pushes s-arch(archived=true) + history again and caches HistoryState. Server must drop both
+        //     and NOT spin synced_cursor while archived.
+        let c_still_arch = uuid::Uuid::new_v4();
         assert!(matches!(
             client
                 .mirror_push(
                     &host_token,
                     &MirrorPush::Update {
                         previous_cursor: sync_after_arch.cursor,
-                        cursor: c3,
+                        cursor: c_still_arch,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: true,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 1,
+                            }],
+                            history: Some(MirrorHistory {
+                                session_id: "s-arch".into(),
+                                messages: vec![MirrorMessagePart {
+                                    message: MirrorMessage {
+                                        message_id: "m-arch-1".into(),
+                                        sequence: 0,
+                                        role: "assistant".into(),
+                                        body_text: original_body.into(),
+                                        created_at_ms: Some(now_ms),
+                                    },
+                                    offset: 0,
+                                }],
+                                truncate_after: Some(0),
+                            }),
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_still_arch
+        ));
+        let sync_still_arch = client
+            .mirror_sync(&host_token, Some(c_still_arch))
+            .await
+            .unwrap();
+        assert!(
+            sync_still_arch.inventory.is_none(),
+            "repeating an archived push must not spin synced_cursor while still archived"
+        );
+
+        // 2c. Now user unarchives s-arch without modifying messages: legacy Host sends metadata ONLY
+        //     (history: None, because its cached HistoryState reported Unchanged).
+        //     Server inserts s-arch and MUST rotate synced_cursor so legacy Host resets KnownSession = None!
+        let c_unarch_meta = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: Some(c_still_arch),
+                        cursor: c_unarch_meta,
+                        delta: Box::new(MirrorDelta {
+                            sessions: vec![MirrorSession {
+                                session_id: "s-arch".into(),
+                                project_id: None,
+                                title: "Archive Cycle".into(),
+                                kind: MirrorSessionKind::Agent,
+                                activity: MirrorActivity::Idle,
+                                archived: false,
+                                pending_approvals_count: 0,
+                                updated_at_ms: now_ms + 2,
+                            }],
+                            history: None,
+                            ..Default::default()
+                        }),
+                    },
+                )
+                .await
+                .unwrap(),
+            MirrorPushed::Applied { cursor } if cursor == c_unarch_meta
+        ));
+        let sync_after_unarch = client
+            .mirror_sync(&host_token, Some(c_unarch_meta))
+            .await
+            .unwrap();
+        let inv_unarch = sync_after_unarch
+            .inventory
+            .expect("inserting a session without history must rotate synced_cursor to force full history reconcile");
+        assert_eq!(inv_unarch.session_ids, vec!["s-arch".to_owned()]);
+
+        // Legacy Host now sees inventory with s-arch -> resets KnownSession=None -> uploads full transcript!
+        let c_full = uuid::Uuid::new_v4();
+        assert!(matches!(
+            client
+                .mirror_push(
+                    &host_token,
+                    &MirrorPush::Update {
+                        previous_cursor: sync_after_unarch.cursor,
+                        cursor: c_full,
                         delta: Box::new(MirrorDelta {
                             sessions: vec![MirrorSession {
                                 session_id: "s-arch".into(),
@@ -2811,8 +2904,17 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                 )
                 .await
                 .unwrap(),
-            MirrorPushed::Applied { cursor } if cursor == c3
+            MirrorPushed::Applied { cursor } if cursor == c_full
         ));
+        assert!(
+            client
+                .mirror_sync(&host_token, Some(c_full))
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "once full history is uploaded, cursor must converge with no extra rotation"
+        );
         let restored_transcript = client
             .mirror_transcript(admin, &root_id, "s-arch", None, None)
             .await
@@ -2820,10 +2922,36 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
         assert_eq!(restored_transcript.messages.len(), 1);
         assert_eq!(restored_transcript.messages[0].body_text, original_body);
 
-        // 3. Crash recovery outbox test: shut down, inject a persisted mirror_pending_ops delete_root row
-        //    (simulating crash between directory commit and mirror commit on pause --purge), reopen server,
-        //    and verify startup replay purges the root's mirror data and clears the outbox!
+        // 3. Outbox strictly-once + exact-target + crash-recovery tests:
+        //    (a) Simulate complete_pending_op failure: an op_id ALREADY recorded in mirror_applied_ops
+        //        remains in mirror_pending_ops, and Host is active & unpaused (or revoked without purge) ->
+        //        reopen MUST NOT re-delete the active host's mirror!
         server.shutdown().await.unwrap();
+        {
+            let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
+            let mir_db = rusqlite::Connection::open(state.path().join("mirror.sqlite")).unwrap();
+            dir_db
+                .execute(
+                    "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
+                     VALUES (777, 'delete_root', ?1, NULL, ?2)",
+                    rusqlite::params![root_id.as_str(), now_ms],
+                )
+                .unwrap();
+            mir_db
+                .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (777)", [])
+                .unwrap();
+        }
+        let (reopened_1, ready_1) = bind_server(state.path()).await;
+        let client_1 = MakaServerClient::new(&ready_1.server_url, TlsTrust::System).unwrap();
+        assert_eq!(
+            client_1.storage_overview(admin).await.unwrap().total_sessions,
+            1,
+            "already-applied outbox op in mirror_applied_ops must NEVER re-delete active/resumed data"
+        );
+        reopened_1.shutdown().await.unwrap();
+
+        //    (b) Simulate crash BEFORE mirror commits: op_id 778 is NOT in mirror_applied_ops and Host is paused ->
+        //        startup replay MUST purge mirror data and clear mirror_pending_ops!
         {
             let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
             dir_db
@@ -2834,19 +2962,18 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                 .unwrap();
             dir_db
                 .execute(
-                    "INSERT INTO mirror_pending_ops (kind, root_id, session_id, created_at_ms)
-                     VALUES ('delete_root', ?1, NULL, ?2)",
+                    "INSERT INTO mirror_pending_ops (id, kind, root_id, session_id, created_at_ms)
+                     VALUES (778, 'delete_root', ?1, NULL, ?2)",
                     rusqlite::params![root_id.as_str(), now_ms],
                 )
                 .unwrap();
         }
-        let (reopened, reopened_ready) = bind_server(state.path()).await;
-        let reopened_client =
-            MakaServerClient::new(&reopened_ready.server_url, TlsTrust::System).unwrap();
-        let ov_replayed = reopened_client.storage_overview(admin).await.unwrap();
+        let (reopened_2, ready_2) = bind_server(state.path()).await;
+        let client_2 = MakaServerClient::new(&ready_2.server_url, TlsTrust::System).unwrap();
         assert_eq!(
-            ov_replayed.total_sessions, 0,
-            "startup replay of mirror_pending_ops must purge mirror rows after a crash"
+            client_2.storage_overview(admin).await.unwrap().total_sessions,
+            0,
+            "unapplied outbox op must execute on startup replay after a crash"
         );
         {
             let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
@@ -2855,7 +2982,7 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                 .unwrap();
             assert_eq!(remaining, 0, "replayed pending ops must be cleared");
         }
-        reopened.shutdown().await.unwrap();
+        reopened_2.shutdown().await.unwrap();
     })
     .await
     .expect("storage_archive_unarchive_outbox_replay_and_atomic_partial_policy timed out");
@@ -2990,12 +3117,30 @@ body";
         .await
         .expect("switching built-in state_dir to an empty server must clear stale shared skills on disk");
 
-        // 3. Custom PEM with IPv4-only SAN on 0.0.0.0 + advertise_host=127.0.0.1 must pass local health probe.
+        // 3. Custom PEM with a non-127.0.0.1 local IPv4-only SAN on 0.0.0.0 must pass local health probe
+        //    (proves local Host validates against the advertised IP SAN rather than falling back to 127.0.0.1).
         #[cfg(unix)]
         {
+            let non_default_ip = std::net::UdpSocket::bind("0.0.0.0:0")
+                .ok()
+                .and_then(|sock| {
+                    sock.connect("8.8.8.8:80").ok()?;
+                    match sock.local_addr().ok()?.ip() {
+                        std::net::IpAddr::V4(ip) if !ip.is_loopback() && !ip.is_unspecified() => {
+                            Some(ip.to_string())
+                        }
+                        _ => None,
+                    }
+                })
+                .or_else(|| {
+                    std::net::TcpListener::bind("127.0.0.2:0")
+                        .ok()
+                        .map(|_| "127.0.0.2".to_owned())
+                })
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+
             let pem_dir = tempfile::tempdir().unwrap();
-            let cert =
-                rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_owned()]).unwrap();
+            let cert = rcgen::generate_simple_self_signed(vec![non_default_ip.clone()]).unwrap();
             let cert_path = pem_dir.path().join("ip-cert.pem");
             let key_path = pem_dir.path().join("ip-key.pem");
             std::fs::write(&cert_path, cert.cert.pem()).unwrap();
@@ -3009,14 +3154,14 @@ body";
                     api_port,
                     relay_port,
                     bind_mode: BuiltinServerBindMode::Network,
-                    advertise_host: Some("127.0.0.1".into()),
+                    advertise_host: Some(non_default_ip),
                     tls_cert_path: Some(cert_path.display().to_string()),
                     tls_key_path: Some(key_path.display().to_string()),
                     ..Default::default()
                 },
             )
             .await
-            .expect("custom PEM with IPv4-only SAN on 0.0.0.0 must pass local health probe");
+            .expect("custom PEM with non-127.0.0.1 IPv4-only SAN on 0.0.0.0 must pass local health probe");
             assert_eq!(ipv4_pem.state, BuiltinServerState::Running);
         }
 

@@ -23,10 +23,7 @@ use crate::maka_server::{
     wire::*,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::Path,
-};
+use std::{collections::BTreeMap, path::Path};
 use uuid::Uuid;
 
 pub(in crate::maka_server) struct MirrorRootMetrics {
@@ -92,6 +89,31 @@ pub(in crate::maka_server) fn rotate_root_cursor(db: &Connection, root_id: &str)
 
 /// Rotates synced_cursor for every existing mirror root (O(hosts)) so all live
 /// Hosts reconcile when global retention or archive policy changes.
+/// Atomically claim an outbox operation ID inside a mirror.sqlite transaction.
+/// Returns true if this op_id has never been applied on mirror.sqlite; false if it was
+/// already committed previously (making retries strictly exactly-once).
+pub(in crate::maka_server) fn claim_pending_op(db: &Transaction<'_>, op_id: i64) -> DbResult<bool> {
+    let inserted = db.execute(
+        "INSERT OR IGNORE INTO mirror_applied_ops (op_id) VALUES (?1)",
+        [op_id],
+    )? != 0;
+    if inserted && op_id > 1024 {
+        db.execute(
+            "DELETE FROM mirror_applied_ops WHERE op_id < ?1",
+            [op_id - 1024],
+        )?;
+    }
+    Ok(inserted)
+}
+
+pub(in crate::maka_server) fn list_mirror_root_ids(db: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt = db.prepare_cached("SELECT root_id FROM mirror_roots ORDER BY root_id")?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()?;
+    Ok(rows)
+}
+
 pub(in crate::maka_server) fn rotate_all_cursors(db: &Connection) -> DbResult<()> {
     let roots: Vec<String> = {
         let mut stmt = db.prepare_cached("SELECT root_id FROM mirror_roots")?;
@@ -370,31 +392,6 @@ pub(in crate::maka_server) fn purge_root(
     Ok((removed_roots, sessions, messages))
 }
 
-pub(in crate::maka_server) fn purge_orphan_roots(
-    db: &Transaction<'_>,
-    active_root_ids: &BTreeSet<String>,
-) -> DbResult<(u64, u64, u64)> {
-    let all_roots: Vec<String> = {
-        let mut stmt = db.prepare_cached("SELECT root_id FROM mirror_roots")?;
-        stmt.query_map([], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?
-    };
-    let orphans: Vec<String> = all_roots
-        .into_iter()
-        .filter(|root| !active_root_ids.contains(root))
-        .collect();
-    let mut total_roots = 0u64;
-    let mut total_sessions = 0u64;
-    let mut total_messages = 0u64;
-    for root in &orphans {
-        let (r, s, m) = purge_root(db, root)?;
-        total_roots += r;
-        total_sessions += s;
-        total_messages += m;
-    }
-    Ok((total_roots, total_sessions, total_messages))
-}
-
 pub(in crate::maka_server) fn delete_session(
     db: &Transaction<'_>,
     root_id: &str,
@@ -418,8 +415,8 @@ pub(in crate::maka_server) fn delete_session(
     )? as u64;
     if removed != 0 {
         advance_list_revision(db, root_id)?;
+        rotate_root_cursor(db, root_id)?;
     }
-    rotate_root_cursor(db, root_id)?;
     Ok((removed, messages, title))
 }
 

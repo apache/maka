@@ -82,9 +82,9 @@ impl Store {
         Self::submit(self.reserve().await?, work).await
     }
 
-    /// Single global lock order (mirror permit -> directory tx -> mirror op) executed on a
-    /// detached task so HTTP client disconnects/timeouts can never abandon the mirror step
-    /// after directory has committed.
+    /// Read-only / non-outbox cross-DB operation under global lock order
+    /// (mirror permit -> directory tx -> mirror op). Preserves cancellation while waiting
+    /// for admission so timed-out reads never pile up on the mirror worker.
     pub(in crate::maka_server) async fn with_directory_and_connection<D, T>(
         &self,
         directory: &directory::Store,
@@ -95,56 +95,70 @@ impl Store {
         D: Send + 'static,
         T: Send + 'static,
     {
-        self.with_directory_outbox_and_connection(
-            directory,
-            move |db, now| Ok((dir_work(db, now)?, None)),
-            mirror_work,
-        )
-        .await
+        let permit = self.reserve().await?;
+        let dir_data = directory.transaction(dir_work).await?;
+        let (reply, received) = oneshot::channel();
+        permit.send(Box::new(move |db, path| {
+            if reply.is_closed() {
+                return;
+            }
+            let _ = reply.send(mirror_work(db, path, dir_data));
+        }));
+        received
+            .await
+            .map_err(|error| Error::Internal(error.into()))?
     }
 
-    /// Crash-safe cross-DB mutation:
-    /// 1. Runs on a detached task (immune to HTTP future cancellation/timeouts).
-    /// 2. Acquires the mirror permit first (global lock order).
-    /// 3. Commits the directory mutation and optional `mirror_pending_ops` outbox row atomically.
-    /// 4. Executes the idempotent mirror operation on `mirror.sqlite`.
-    /// 5. Clears the outbox row once mirror commits; if the process crashes between steps 3 and 5,
-    ///    `replay_pending_ops` completes the mirror side on startup before serving requests.
+    /// Crash-safe, exactly-once cross-DB mutation:
+    /// 1. Awaits mirror permit in the caller's future (cancellable while queued).
+    /// 2. Once admitted, detaches onto a spawned task so HTTP disconnect/timeout cannot
+    ///    abandon the mirror step after directory commits.
+    /// 3. Commits directory mutation + exact-target `mirror_pending_ops` row(s) atomically.
+    /// 4. Executes `mirror_work`, which claims each op_id in `mirror_applied_ops` inside the
+    ///    same mirror.sqlite transaction (strictly exactly-once on retry).
+    /// 5. Clears completed op_ids from `mirror_pending_ops`.
     pub(in crate::maka_server) async fn with_directory_outbox_and_connection<D, T>(
         &self,
         directory: &directory::Store,
-        dir_work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<(D, Option<i64>)> + Send + 'static,
-        mirror_work: impl FnOnce(&mut Connection, &Path, D) -> DbResult<T> + Send + 'static,
+        dir_work: impl FnOnce(&Transaction<'_>, u64) -> DbResult<(D, Vec<i64>)> + Send + 'static,
+        mirror_work: impl FnOnce(&mut Connection, &Path, D, &[i64]) -> DbResult<T> + Send + 'static,
     ) -> DbResult<T>
     where
         D: Send + 'static,
         T: Send + 'static,
     {
-        let mirror = self.clone();
+        let permit = self
+            .jobs
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| Error::Internal("mirror worker stopped".into()))?;
         let directory = directory.clone();
         let (reply, received) = oneshot::channel();
         tokio::spawn(async move {
             let result = async {
-                let permit = mirror.reserve().await?;
-                let (dir_data, pending_op_id) = directory.transaction(dir_work).await?;
+                let (dir_data, pending_op_ids) = directory.transaction(dir_work).await?;
+                let ids_for_mirror = pending_op_ids.clone();
                 let (inner_tx, inner_rx) = oneshot::channel();
                 permit.send(Box::new(move |db, path| {
-                    let _ = inner_tx.send(mirror_work(db, path, dir_data));
+                    let _ = inner_tx.send(mirror_work(db, path, dir_data, &ids_for_mirror));
                 }));
                 let mirror_res = inner_rx
                     .await
                     .map_err(|error| Error::Internal(error.into()))??;
-                if let Some(op_id) = pending_op_id
+                if !pending_op_ids.is_empty()
                     && let Err(error) = directory
                         .transaction(move |db, _| {
-                            directory::storage::complete_pending_op(db, op_id)
+                            for op_id in pending_op_ids {
+                                directory::storage::complete_pending_op(db, op_id)?;
+                            }
+                            Ok(())
                         })
                         .await
                 {
                     tracing::warn!(
-                        op_id,
                         %error,
-                        "failed to clear completed mirror pending op; startup replay is idempotent"
+                        "failed to clear completed mirror pending ops; mirror_applied_ops prevents double execution"
                     );
                 }
                 Ok(mirror_res)
@@ -157,21 +171,60 @@ impl Store {
             .map_err(|error| Error::Internal(error.into()))?
     }
 
+    /// Snapshot existing mirror root IDs while cancellable, then execute an exact-target
+    /// directory outbox transaction + mirror purge atomically (used by prune_orphans so replay
+    /// never expands its target set to hosts revoked later).
+    pub(in crate::maka_server) async fn with_mirror_roots_outbox<D, T>(
+        &self,
+        directory: &directory::Store,
+        dir_work: impl FnOnce(&Transaction<'_>, u64, Vec<String>) -> DbResult<(D, Vec<i64>)>
+        + Send
+        + 'static,
+        mirror_work: impl FnOnce(&mut Connection, &Path, D, &[i64]) -> DbResult<T> + Send + 'static,
+    ) -> DbResult<T>
+    where
+        D: Send + 'static,
+        T: Send + 'static,
+    {
+        let mirror_roots = {
+            let permit = self.reserve().await?;
+            let (tx, rx) = oneshot::channel();
+            permit.send(Box::new(move |db, _| {
+                if tx.is_closed() {
+                    return;
+                }
+                let _ = tx.send(storage::list_mirror_root_ids(db));
+            }));
+            rx.await.map_err(|error| Error::Internal(error.into()))??
+        };
+        self.with_directory_outbox_and_connection(
+            directory,
+            move |db, now| dir_work(db, now, mirror_roots),
+            mirror_work,
+        )
+        .await
+    }
+
     /// Replays any persisted `mirror_pending_ops` rows left behind by a crash between a
-    /// directory commit and its paired mirror commit. Every op is strictly idempotent.
+    /// directory commit and its paired mirror commit. Strictly exactly-once via
+    /// `mirror_applied_ops` and guarded against superseded active/restored directory state.
     pub(in crate::maka_server) async fn replay_pending_ops(
         &self,
         directory: &directory::Store,
     ) -> DbResult<usize> {
         use directory::storage::PendingMirrorOpKind;
 
-        let mirror = self.clone();
+        let permit = self
+            .jobs
+            .clone()
+            .reserve_owned()
+            .await
+            .map_err(|_| Error::Internal("mirror worker stopped".into()))?;
         let directory = directory.clone();
         let (reply, received) = oneshot::channel();
         tokio::spawn(async move {
             let result = async {
-                let permit = mirror.reserve().await?;
-                let (ops, policy, active_roots, now) = directory
+                let (ops, policy, active_unpaused, excluded_pairs, now) = directory
                     .transaction(|db, now| {
                         let ops = directory::storage::list_pending_ops(db)?;
                         if ops.is_empty() {
@@ -179,12 +232,17 @@ impl Store {
                                 ops,
                                 StoragePolicy::default(),
                                 std::collections::BTreeSet::new(),
+                                std::collections::BTreeSet::new(),
                                 now,
                             ));
                         }
                         let policy = directory::storage::get_global_policy(db)?;
-                        let active_roots = directory::storage::active_root_ids_unchecked(db)?;
-                        Ok((ops, policy, active_roots, now))
+                        let active_unpaused = directory::storage::active_unpaused_root_ids(db)?;
+                        let excluded_pairs: std::collections::BTreeSet<(String, String)> =
+                            directory::storage::list_excluded_pairs(db)?
+                                .into_iter()
+                                .collect();
+                        Ok((ops, policy, active_unpaused, excluded_pairs, now))
                     })
                     .await?;
                 if ops.is_empty() {
@@ -197,18 +255,23 @@ impl Store {
                     let res = (|| -> DbResult<()> {
                         let tx = db.transaction()?;
                         for op in &ops {
+                            if !storage::claim_pending_op(&tx, op.id)? {
+                                // Already committed on mirror.sqlite; only outbox cleanup had failed.
+                                continue;
+                            }
                             match op.kind {
                                 PendingMirrorOpKind::DeleteRoot => {
-                                    if let Some(root_id) = op.root_id.as_deref() {
+                                    if let Some(root_id) = op.root_id.as_deref()
+                                        && !active_unpaused.contains(root_id)
+                                    {
                                         let _ = storage::purge_root(&tx, root_id)?;
                                     }
-                                }
-                                PendingMirrorOpKind::PruneOrphans => {
-                                    let _ = storage::purge_orphan_roots(&tx, &active_roots)?;
                                 }
                                 PendingMirrorOpKind::DeleteSession => {
                                     if let (Some(root_id), Some(session_id)) =
                                         (op.root_id.as_deref(), op.session_id.as_deref())
+                                        && excluded_pairs
+                                            .contains(&(root_id.to_owned(), session_id.to_owned()))
                                     {
                                         let _ = storage::delete_session(&tx, root_id, session_id)?;
                                     }
@@ -371,6 +434,12 @@ fn open_database(path: &Path) -> Result<Connection> {
         tx.execute_batch(include_str!("mirror/schema.sql"))?;
         tx.commit()?;
     }
+    // Idempotent table for strictly-once outbox replay without wiping existing mirror databases.
+    db.execute_batch(
+        "CREATE TABLE IF NOT EXISTS mirror_applied_ops (
+            op_id INTEGER PRIMARY KEY
+        ) STRICT;",
+    )?;
     Ok(db)
 }
 
@@ -495,11 +564,13 @@ pub(in crate::maka_server) fn apply_push(
         )?;
         return Ok(MirrorPushed::Applied { cursor });
     }
-    let filtered_existing = apply_delta(db, root, *delta, policy, now)?;
-    if filtered_existing {
-        // Server deleted an already-mirrored session under retention/archive/exclusion policy.
-        // Rotate synced_cursor so both legacy and new Hosts reconcile inventory and clear any
-        // cached HistoryState checkpoint before the session could later be re-admitted (e.g. unarchived).
+    let needs_reconcile = apply_delta(db, root, *delta, policy, now)?;
+    if needs_reconcile {
+        // Rotate synced_cursor when:
+        // (a) an existing mirrored session was deleted under server policy, OR
+        // (b) a session was freshly inserted without history in this delta (e.g. a legacy Host
+        //     unarchived a previously dropped session while still holding a stale HistoryState).
+        // On the next mirror_sync the Host resets KnownSession = None and uploads full history.
         storage::rotate_root_cursor(db, root)?;
     }
     Ok(MirrorPushed::Applied { cursor })
@@ -578,8 +649,9 @@ fn apply_delta(
         delta.removed_session_ids,
         delta.removed_project_ids,
     )?;
-    let mut filtered_existing = false;
+    let mut needs_reconcile = false;
     let has_filters = policy.has_filters();
+    let history_session_id = delta.history.as_ref().map(|h| h.session_id.clone());
     for project in delta.projects {
         list_changed |=
             db.prepare_cached(
@@ -612,8 +684,16 @@ fn apply_delta(
                 .execute(params![root, session.session_id])?
                 != 0;
             list_changed |= deleted;
-            filtered_existing |= deleted;
+            needs_reconcile |= deleted;
             continue;
+        }
+        if has_filters {
+            let existed_before = session_exists(db, root, &session.session_id)?;
+            let has_history_in_delta =
+                history_session_id.as_deref() == Some(session.session_id.as_str());
+            if !existed_before && !has_history_in_delta {
+                needs_reconcile = true;
+            }
         }
         list_changed |= db.prepare_cached(
             "INSERT INTO mirror_sessions (root_id,session_id,project_id,title,kind,activity,archived,pending_approvals_count,updated_at_ms)
@@ -672,7 +752,7 @@ fn apply_delta(
             if list_changed {
                 advance_list_revision(db, root)?;
             }
-            return Ok(filtered_existing);
+            return Ok(needs_reconcile);
         }
         db.prepare_cached("DELETE FROM mirror_approvals WHERE root_id=?1 AND session_id=?2")?
             .execute(params![root, approvals.session_id])?;
@@ -696,7 +776,7 @@ fn apply_delta(
     if list_changed {
         advance_list_revision(db, root)?;
     }
-    Ok(filtered_existing)
+    Ok(needs_reconcile)
 }
 
 fn coverage(

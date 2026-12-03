@@ -360,7 +360,7 @@
       },
       "platform/remote-transport/migrations/0003_mirror_storage_policy.sql": {
         "version": 3,
-        "sha384": "8da8b6657191e859fc48f2c03fb19e0884f144638386d53e8cfac6b64e554b79b2df0751803b74a8a5230ef57bbf3348"
+        "sha384": "6797e1ac75050885cd519134117110c953972ea088f17cbc4771fbed45fc51d2985aef8077c779b0e84fbed7f6587bad"
       }
     }
   }

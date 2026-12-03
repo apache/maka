@@ -295,26 +295,29 @@ async fn revoke_host(
                 if let Some(gateway) = web {
                     gateway.disconnect_host(&root);
                 }
-                let op_id = if purge_mirror {
+                let op_ids = if purge_mirror {
                     directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
-                    Some(directory::storage::enqueue_pending_op(
+                    vec![directory::storage::enqueue_pending_op(
                         db,
                         directory::storage::PendingMirrorOpKind::DeleteRoot,
                         Some(root.as_str()),
                         None,
                         now,
-                    )?)
+                    )?]
                 } else {
-                    None
+                    Vec::new()
                 };
-                Ok((revoked, op_id))
+                Ok((revoked, op_ids))
             },
-            move |db, path, revoked| {
+            move |db, path, revoked, op_ids| {
                 if !purge_mirror {
                     return Ok(revoked);
                 }
                 let (removed_roots, removed_sessions, _) = {
                     let tx = db.transaction()?;
+                    for &op_id in op_ids {
+                        let _ = super::mirror::storage::claim_pending_op(&tx, op_id)?;
+                    }
                     let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
                     tx.commit()?;
                     purged

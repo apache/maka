@@ -295,12 +295,15 @@ async fn update_policy(
                         None,
                         now,
                     )?;
-                    Ok(((effective, now), Some(op_id)))
+                    Ok(((effective, now), vec![op_id]))
                 },
-                move |db, path, (effective, now)| {
+                move |db, path, (effective, now), op_ids| {
                     let bytes_before = mirror::storage::db_file_size(path);
                     let (removed_sessions, removed_messages) = {
                         let tx = db.transaction()?;
+                        for &op_id in op_ids {
+                            let _ = mirror::storage::claim_pending_op(&tx, op_id)?;
+                        }
                         let pruned = mirror::storage::prune_by_policy(
                             &tx,
                             effective.retention_days,
@@ -359,33 +362,36 @@ async fn pause_host(
                         request.paused,
                         now,
                     )?;
-                    let op_id = if !request.paused {
-                        Some(directory::storage::enqueue_pending_op(
+                    let op_ids = if !request.paused {
+                        vec![directory::storage::enqueue_pending_op(
                             db,
                             directory::storage::PendingMirrorOpKind::RotateRootCursor,
                             Some(root_for_dir.as_str()),
                             None,
                             now,
-                        )?)
+                        )?]
                     } else if request.purge_existing {
-                        Some(directory::storage::enqueue_pending_op(
+                        vec![directory::storage::enqueue_pending_op(
                             db,
                             directory::storage::PendingMirrorOpKind::DeleteRoot,
                             Some(root_for_dir.as_str()),
                             None,
                             now,
-                        )?)
+                        )?]
                     } else {
-                        None
+                        Vec::new()
                     };
-                    Ok(((), op_id))
+                    Ok(((), op_ids))
                 },
-                move |db, path, ()| {
+                move |db, path, (), op_ids| {
                     let bytes_before = mirror::storage::db_file_size(path);
                     if !request.paused {
                         // Rotate cursor on resume so Hosts (including legacy ones whose
                         // pushes were ignored while paused) re-sync full inventory cleanly.
                         let tx = db.transaction()?;
+                        for &op_id in op_ids {
+                            let _ = mirror::storage::claim_pending_op(&tx, op_id)?;
+                        }
                         mirror::storage::rotate_root_cursor(&tx, root_id.as_str())?;
                         tx.commit()?;
                         return Ok(StorageActionResult {
@@ -403,6 +409,9 @@ async fn pause_host(
                     }
                     let (removed_roots, removed_sessions, removed_messages) = {
                         let tx = db.transaction()?;
+                        for &op_id in op_ids {
+                            let _ = mirror::storage::claim_pending_op(&tx, op_id)?;
+                        }
                         let purged = mirror::storage::purge_root(&tx, root_id.as_str())?;
                         tx.commit()?;
                         purged
@@ -452,16 +461,26 @@ async fn delete_host(
         let result = api
             .store
             .mirror
-            .with_directory_and_connection(
+            .with_directory_outbox_and_connection(
                 &api.store,
-                move |db, _| {
+                move |db, now| {
                     directory::storage::verify_host_deletable(db, token, root_for_dir.as_str())?;
-                    Ok(())
+                    let op_id = directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::DeleteRoot,
+                        Some(root_for_dir.as_str()),
+                        None,
+                        now,
+                    )?;
+                    Ok(((), vec![op_id]))
                 },
-                move |db, path, ()| {
+                move |db, path, (), op_ids| {
                     let bytes_before = mirror::storage::db_file_size(path);
                     let (removed_roots, removed_sessions, removed_messages) = {
                         let tx = db.transaction()?;
+                        for &op_id in op_ids {
+                            let _ = mirror::storage::claim_pending_op(&tx, op_id)?;
+                        }
                         let purged = mirror::storage::purge_root(&tx, root_id.as_str())?;
                         tx.commit()?;
                         purged
@@ -497,27 +516,45 @@ async fn prune_orphans(
         let result = api
             .store
             .mirror
-            .with_directory_outbox_and_connection(
+            .with_mirror_roots_outbox(
                 &api.store,
-                move |db, now| {
+                move |db, now, mirror_roots| {
                     let active_roots = directory::storage::active_root_ids(db, token)?;
                     directory::storage::clear_orphan_policies_and_exclusions(db)?;
-                    let op_id = directory::storage::enqueue_pending_op(
-                        db,
-                        directory::storage::PendingMirrorOpKind::PruneOrphans,
-                        None,
-                        None,
-                        now,
-                    )?;
-                    Ok((active_roots, Some(op_id)))
+                    let orphans: Vec<String> = mirror_roots
+                        .into_iter()
+                        .filter(|root| !active_roots.contains(root))
+                        .collect();
+                    let mut op_ids = Vec::with_capacity(orphans.len());
+                    for root in &orphans {
+                        op_ids.push(directory::storage::enqueue_pending_op(
+                            db,
+                            directory::storage::PendingMirrorOpKind::DeleteRoot,
+                            Some(root.as_str()),
+                            None,
+                            now,
+                        )?);
+                    }
+                    Ok((orphans, op_ids))
                 },
-                move |db, path, active_roots| {
+                move |db, path, orphans, op_ids| {
                     let bytes_before = mirror::storage::db_file_size(path);
                     let (removed_roots, removed_sessions, removed_messages) = {
                         let tx = db.transaction()?;
-                        let purged = mirror::storage::purge_orphan_roots(&tx, &active_roots)?;
+                        for &op_id in op_ids {
+                            let _ = mirror::storage::claim_pending_op(&tx, op_id)?;
+                        }
+                        let mut total_roots = 0u64;
+                        let mut total_sessions = 0u64;
+                        let mut total_messages = 0u64;
+                        for root in &orphans {
+                            let (r, s, m) = mirror::storage::purge_root(&tx, root)?;
+                            total_roots += r;
+                            total_sessions += s;
+                            total_messages += m;
+                        }
                         tx.commit()?;
-                        purged
+                        (total_roots, total_sessions, total_messages)
                     };
                     let bytes_after =
                         if request.compact && (removed_roots > 0 || removed_sessions > 0) {
@@ -576,12 +613,15 @@ async fn exclude_session(
                         Some(&session_for_dir),
                         now,
                     )?;
-                    Ok(((), Some(op_id)))
+                    Ok(((), vec![op_id]))
                 },
-                move |db, path, ()| {
+                move |db, path, (), op_ids| {
                     let bytes_before = mirror::storage::db_file_size(path);
                     let (removed_sessions, removed_messages, title) = {
                         let tx = db.transaction()?;
+                        for &op_id in op_ids {
+                            let _ = mirror::storage::claim_pending_op(&tx, op_id)?;
+                        }
                         let deleted = mirror::storage::delete_session(
                             &tx,
                             root_for_mirror.as_str(),
@@ -657,24 +697,27 @@ async fn restore_session(
                         root_for_dir.as_str(),
                         &session_for_dir,
                     )?;
-                    let op_id = if restored {
-                        Some(directory::storage::enqueue_pending_op(
+                    let op_ids = if restored {
+                        vec![directory::storage::enqueue_pending_op(
                             db,
                             directory::storage::PendingMirrorOpKind::RotateRootCursor,
                             Some(root_for_dir.as_str()),
                             None,
                             now,
-                        )?)
+                        )?]
                     } else {
-                        None
+                        Vec::new()
                     };
-                    Ok((restored, op_id))
+                    Ok((restored, op_ids))
                 },
-                move |db, _, restored| {
+                move |db, _, restored, op_ids| {
                     if restored {
                         // Rotate synced_cursor so online Hosts immediately reconcile inventory
                         // and re-upload the restored conversation even after a fast exclude->restore.
                         let tx = db.transaction()?;
+                        for &op_id in op_ids {
+                            let _ = mirror::storage::claim_pending_op(&tx, op_id)?;
+                        }
                         mirror::storage::rotate_root_cursor(&tx, root_for_mirror.as_str())?;
                         tx.commit()?;
                     }

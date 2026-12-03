@@ -82,7 +82,6 @@ pub(in crate::maka_server) fn get_global_policy(db: &Connection) -> DbResult<Sto
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in crate::maka_server) enum PendingMirrorOpKind {
     DeleteRoot,
-    PruneOrphans,
     DeleteSession,
     PrunePolicy,
     RotateRootCursor,
@@ -92,7 +91,6 @@ impl PendingMirrorOpKind {
     fn as_str(self) -> &'static str {
         match self {
             Self::DeleteRoot => "delete_root",
-            Self::PruneOrphans => "prune_orphans",
             Self::DeleteSession => "delete_session",
             Self::PrunePolicy => "prune_policy",
             Self::RotateRootCursor => "rotate_root_cursor",
@@ -102,7 +100,6 @@ impl PendingMirrorOpKind {
     fn from_str(raw: &str) -> Option<Self> {
         match raw {
             "delete_root" => Some(Self::DeleteRoot),
-            "prune_orphans" => Some(Self::PruneOrphans),
             "delete_session" => Some(Self::DeleteSession),
             "prune_policy" => Some(Self::PrunePolicy),
             "rotate_root_cursor" => Some(Self::RotateRootCursor),
@@ -168,6 +165,47 @@ pub(in crate::maka_server) fn list_pending_ops(db: &Connection) -> DbResult<Vec<
 pub(in crate::maka_server) fn complete_pending_op(db: &Connection, id: i64) -> DbResult<()> {
     db.execute("DELETE FROM mirror_pending_ops WHERE id = ?1", [id])?;
     Ok(())
+}
+
+/// Cancel any unapplied DeleteRoot outbox entries for a root when it is resumed or re-enrolled.
+pub(in crate::maka_server) fn cancel_pending_delete_root(
+    db: &Connection,
+    root_id: &str,
+) -> DbResult<()> {
+    db.execute(
+        "DELETE FROM mirror_pending_ops WHERE kind = 'delete_root' AND root_id = ?1",
+        [root_id],
+    )?;
+    Ok(())
+}
+
+/// Cancel any unapplied DeleteSession outbox entries for a session when it is restored.
+pub(in crate::maka_server) fn cancel_pending_delete_session(
+    db: &Connection,
+    root_id: &str,
+    session_id: &str,
+) -> DbResult<()> {
+    db.execute(
+        "DELETE FROM mirror_pending_ops
+         WHERE kind = 'delete_session' AND root_id = ?1 AND session_id = ?2",
+        params![root_id, session_id],
+    )?;
+    Ok(())
+}
+
+pub(in crate::maka_server) fn active_unpaused_root_ids(
+    db: &Connection,
+) -> DbResult<BTreeSet<String>> {
+    let mut stmt = db.prepare_cached(
+        "SELECT h.root_id
+         FROM hosts h
+         LEFT JOIN mirror_host_policy p ON p.root_id = h.root_id
+         WHERE h.revoked_at_ms IS NULL AND COALESCE(p.mirror_paused, 0) = 0",
+    )?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    Ok(rows)
 }
 
 pub(in crate::maka_server) fn resolve_effective_policy_patch(
@@ -364,6 +402,7 @@ pub(in crate::maka_server) fn set_host_paused(
             "DELETE FROM mirror_host_policy WHERE root_id = ?1",
             [root_id],
         )?;
+        cancel_pending_delete_root(db, root_id)?;
     }
     Ok(())
 }
@@ -452,6 +491,7 @@ pub(in crate::maka_server) fn restore_session(
         "DELETE FROM mirror_excluded_sessions WHERE root_id = ?1 AND session_id = ?2",
         params![root_id, session_id],
     )?;
+    cancel_pending_delete_session(db, root_id, session_id)?;
     Ok(removed != 0)
 }
 
@@ -529,20 +569,14 @@ pub(in crate::maka_server) fn snapshot(
     })
 }
 
-pub(in crate::maka_server) fn active_root_ids_unchecked(
-    db: &Connection,
-) -> DbResult<BTreeSet<String>> {
-    let mut stmt = db.prepare_cached("SELECT root_id FROM hosts WHERE revoked_at_ms IS NULL")?;
-    let rows = stmt
-        .query_map([], |row| row.get::<_, String>(0))?
-        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
-    Ok(rows)
-}
-
 pub(in crate::maka_server) fn active_root_ids(
     db: &Connection,
     token: TokenHash,
 ) -> DbResult<BTreeSet<String>> {
     require_admin(db, token)?;
-    active_root_ids_unchecked(db)
+    let mut stmt = db.prepare_cached("SELECT root_id FROM hosts WHERE revoked_at_ms IS NULL")?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<BTreeSet<String>>>()?;
+    Ok(rows)
 }

@@ -476,6 +476,7 @@ pub(super) fn join_host(
          revision = excluded.revision",
         params![root, peer, member.bytes(), request.display_name, serde_json::to_string(relays)?, now, revision],
     )?;
+    storage::cancel_pending_delete_root(db, root)?;
     Ok(())
 }
 
