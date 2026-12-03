@@ -369,6 +369,10 @@
       "platform/remote-transport/migrations/0004_companion_device_host_root.sql": {
         "version": 4,
         "sha384": "d53d4e34bae6732607b5c9635f43e470878c3ce01e2adb0cc467f097ffe1be5ca4a1cde8228c252db7a011427b35a898"
+      },
+      "platform/remote-transport/migrations/0005_host_liveness.sql": {
+        "version": 5,
+        "sha384": "3ffdb874e07f271fb8fedfedfe6bb57b922d32c582ae4b5c5d1f888cc6a350813ed84e1a16f7c2d956d1d68b23810d04"
       }
     }
   }
