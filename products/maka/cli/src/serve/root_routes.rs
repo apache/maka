@@ -41,6 +41,7 @@ struct HostRoute {
     peer: PeerId,
     name: String,
     online: bool,
+    revision: u64,
 }
 
 pub(crate) struct DirectoryRouter {
@@ -85,6 +86,7 @@ impl DirectoryRouter {
                         peer,
                         name: host.display_name,
                         online: host.online,
+                        revision: host.revision,
                     },
                 );
             }
@@ -98,7 +100,10 @@ impl DirectoryRouter {
             let woke = routes
                 .iter()
                 .filter(|(root, next)| {
-                    next.online && !guard.get(*root).is_some_and(|prev| prev.online)
+                    next.online
+                        && !guard
+                            .get(*root)
+                            .is_some_and(|prev| prev.online && prev.revision == next.revision)
                 })
                 .map(|(root, _)| root.clone())
                 .collect();
@@ -280,6 +285,63 @@ mod tests {
     use super::*;
     use maka_remote_pairing::DeviceIdentity;
     use maka_remote_pairing::directory::RegisteredRootId;
+
+    #[tokio::test]
+    async fn replace_hosts_emits_online_on_reconnect_revision_bump_without_spurious_wakes() {
+        let router = DirectoryRouter::default();
+        let mut rx = router.subscribe_online().unwrap();
+        let root_b: RegisteredRootId = "bb".repeat(32).parse().unwrap();
+        let root_c: RegisteredRootId = "cc".repeat(32).parse().unwrap();
+        let key_b = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let key_c = DeviceIdentity::generate().unwrap().public_key().to_string();
+        let entry_b = ServerHostEntry {
+            root_id: root_b.clone(),
+            peer_id: key_b.try_into().unwrap(),
+            display_name: "Host B".into(),
+            relay_urls: Vec::new(),
+            capabilities: Vec::new(),
+            last_heartbeat_at_ms: Some(1),
+            joined_at_ms: 1,
+            revoked_at_ms: None,
+            revision: 1,
+            online: true,
+        };
+        let entry_c = ServerHostEntry {
+            root_id: root_c.clone(),
+            peer_id: key_c.try_into().unwrap(),
+            display_name: "Host C".into(),
+            relay_urls: Vec::new(),
+            capabilities: Vec::new(),
+            last_heartbeat_at_ms: Some(1),
+            joined_at_ms: 1,
+            revoked_at_ms: None,
+            revision: 1,
+            online: true,
+        };
+        router
+            .replace_hosts(
+                "local",
+                vec![entry_b.clone(), entry_c.clone()],
+                &[],
+                &BTreeSet::new(),
+            )
+            .unwrap();
+        let initial: BTreeSet<String> = [rx.try_recv().unwrap(), rx.try_recv().unwrap()].into();
+        assert_eq!(
+            initial,
+            BTreeSet::from([root_b.to_string(), root_c.to_string()])
+        );
+        assert!(rx.try_recv().is_err());
+
+        // Host B flaps offline -> online between Host A's snapshots (online stays true, revision bumps).
+        let mut reconnected_b = entry_b;
+        reconnected_b.revision = 4;
+        router
+            .replace_hosts("local", vec![reconnected_b, entry_c], &[], &BTreeSet::new())
+            .unwrap();
+        assert_eq!(rx.try_recv().unwrap(), root_b.as_str());
+        assert!(rx.try_recv().is_err());
+    }
 
     #[tokio::test]
     async fn revoked_directory_hosts_lose_both_deliver_and_read_routes() {
