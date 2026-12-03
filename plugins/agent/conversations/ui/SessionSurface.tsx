@@ -1013,6 +1013,19 @@ export function createConversationUi(
       });
     await owner.refresh();
   };
+  const automationsView = signal<{ sessionId: string | null } | null>(null);
+  const automationsOpen = () => !side && automationsView() !== null;
+  let automationsLeaveGuard: ((after: () => void) => boolean) | null = null;
+  const closeAutomations = () => {
+    if (automationsView() !== null) automationsView.set(null);
+  };
+  const withAutomationsLeave = (after: () => void): boolean => {
+    if (automationsOpen() && automationsLeaveGuard) {
+      return automationsLeaveGuard(after);
+    }
+    after();
+    return true;
+  };
   const create = async (
     workspace: BrowserWorkspace,
     expectedSessionId = selected(),
@@ -1218,9 +1231,13 @@ export function createConversationUi(
   };
   const newConversation = (sessionId: string | null) => {
     if (!alive || selected() !== sessionId) return;
-    if (sessionId) void create({ kind: 'session', sessionId }, sessionId);
-    else if (pendingWorkspace()) focusComposer();
-    else open({ kind: 'workspaces', sessionId });
+    withAutomationsLeave(() => {
+      if (!alive || selected() !== sessionId) return;
+      closeAutomations();
+      if (sessionId) void create({ kind: 'session', sessionId }, sessionId);
+      else if (pendingWorkspace()) focusComposer();
+      else open({ kind: 'workspaces', sessionId });
+    });
   };
   const removeSelected = async (sessionId: string) => {
     if (alive) {
@@ -1744,24 +1761,28 @@ export function createConversationUi(
   const commandBot = (context: ActionContext) => {
     const sessionId = context.sessionId;
     if (!closeCommand(context)) return;
-    void (async () => {
-      try {
-        error.set('');
-        // The Host decides whether the current Bot is still usable or a new one is needed;
-        // the cached id only serves presentation. It returns an existing Bot unchanged.
-        const result = await control('openBot', {});
-        if (!alive) return;
-        if (result.kind !== 'opened')
-          throw new UiError('Bot could not be opened: {reason}', {
-            reason: result.reason ?? result.kind,
-          });
-        botSession.set(result.sessionId);
-        await switchSession(result.sessionId, { sessionId, instance: null });
-        if (result.created) await browsing.refresh();
-      } catch (reason) {
-        report(reason);
-      }
-    })();
+    withAutomationsLeave(() => {
+      if (!alive) return;
+      closeAutomations();
+      void (async () => {
+        try {
+          error.set('');
+          // The Host decides whether the current Bot is still usable or a new one is needed;
+          // the cached id only serves presentation. It returns an existing Bot unchanged.
+          const result = await control('openBot', {});
+          if (!alive) return;
+          if (result.kind !== 'opened')
+            throw new UiError('Bot could not be opened: {reason}', {
+              reason: result.reason ?? result.kind,
+            });
+          botSession.set(result.sessionId);
+          await switchSession(result.sessionId, { sessionId, instance: null });
+          if (result.created) await browsing.refresh();
+        } catch (reason) {
+          report(reason);
+        }
+      })();
+    });
   };
   // An explicit start over: archives the current Bot and opens a new one. The new Bot starts
   // empty; the old one's conversation stays readable, but its checklist and schedule stay behind.
@@ -2165,18 +2186,20 @@ export function createConversationUi(
         const surface = shell();
         if (!id || !surface || reloading()) return;
         pressed.set(null);
-        untracked(
-          () =>
+        untracked(() => {
+          withAutomationsLeave(() => {
             void surface
               .openSession(id)
               .then((opened) => {
                 if (opened) {
+                  closeAutomations();
                   overlay.set(null);
                   if (resources.fullscreen()) resources.setFullscreen(false);
                 }
               })
-              .catch(report),
-        );
+              .catch(report);
+          });
+        });
       });
       watchNotifications({
         sessions: notificationSessions,
@@ -2460,19 +2483,6 @@ export function createConversationUi(
       if (alive) switching.set(false);
     }
   };
-  const automationsView = signal<{ sessionId: string | null } | null>(null);
-  const automationsOpen = () => !side && automationsView() !== null;
-  let automationsLeaveGuard: ((after: () => void) => boolean) | null = null;
-  const closeAutomations = () => {
-    if (automationsView() !== null) automationsView.set(null);
-  };
-  const withAutomationsLeave = (after: () => void): boolean => {
-    if (automationsOpen() && automationsLeaveGuard) {
-      return automationsLeaveGuard(after);
-    }
-    after();
-    return true;
-  };
   const openAutomations = (sessionFilter: string | null = null) => {
     if (side) return;
     const current = overlay();
@@ -2523,17 +2533,36 @@ export function createConversationUi(
     }
     return commitSelectBrowsed(id, origin);
   };
-  const openRecalled = async (instance: number, origin: string | null, target: RecallTarget) => {
-    if (!alive || overlay()?.instance !== instance || selected() !== origin) return false;
+  const commitOpenRecalled = async (
+    instance: number | null,
+    origin: string | null,
+    target: RecallTarget,
+  ) => {
+    if (!alive || selected() !== origin) return false;
+    if (instance !== null && overlay()?.instance !== instance) return false;
     const opened = await switchSession(
       target.sessionId,
       { sessionId: origin, instance },
       target.anchor,
     );
     if (!opened || !alive || selected() !== target.sessionId) return false;
+    closeAutomations();
     if (!target.anchor) handle()?.jumpLatest(null);
     browserFocus.set(false);
     return true;
+  };
+  const openRecalled = async (instance: number, origin: string | null, target: RecallTarget) => {
+    if (!alive || overlay()?.instance !== instance || selected() !== origin) return false;
+    if (automationsOpen() && automationsLeaveGuard) {
+      let deferred: Promise<boolean> | null = null;
+      const immediate = automationsLeaveGuard(() => {
+        closeOverlay(instance);
+        deferred = commitOpenRecalled(null, origin, target);
+      });
+      if (!immediate) closeOverlay(instance);
+      return immediate && deferred ? await deferred : false;
+    }
+    return commitOpenRecalled(instance, origin, target);
   };
   const connectionLost = () => shell()?.connectionLost() ?? false;
   const expandProjectGroup = (projectId: string) => {
@@ -2629,6 +2658,15 @@ export function createConversationUi(
     collapse: (sessionId) => toggleSidebar({ sessionId, expanded: true }),
     selectSession: selectBrowsed,
     changeSession: async (action, origin) => {
+      if (action.kind === 'fork' && automationsOpen() && automationsLeaveGuard) {
+        let deferred: Promise<boolean> | null = null;
+        const immediate = automationsLeaveGuard(() => {
+          closeAutomations();
+          deferred = changeBrowsedSession(action, origin);
+        });
+        if (immediate && deferred) await deferred;
+        return;
+      }
       await changeBrowsedSession(action, origin);
     },
     create: async (workspace, expectedSessionId, label) => {
@@ -2643,10 +2681,7 @@ export function createConversationUi(
       await create(workspace, expectedSessionId, label);
     },
     newConversation: (sessionId) => {
-      withAutomationsLeave(() => {
-        closeAutomations();
-        invokeCommand({ id: 'new', sessionId });
-      });
+      invokeCommand({ id: 'new', sessionId });
     },
     addProject: projectRegistration.addProject,
     addingProject: projectRegistration.adding,
@@ -2654,10 +2689,7 @@ export function createConversationUi(
     removeProject: startRemoveProject,
     projectActionBusy,
     openBot: (sessionId) => {
-      withAutomationsLeave(() => {
-        closeAutomations();
-        invokeCommand({ id: 'bot', sessionId });
-      });
+      invokeCommand({ id: 'bot', sessionId });
     },
     automationsActive: automationsOpen,
     openAutomations: side ? undefined : () => openAutomations(null),
@@ -3968,8 +4000,18 @@ export function createConversationUi(
                             void projectRegistration.registerPath(workspace.path);
                           return;
                         }
-                        if (current.kind !== 'change-workspace')
+                        if (current.kind !== 'change-workspace') {
+                          if (automationsOpen() && automationsLeaveGuard) {
+                            closeOverlay(current.instance);
+                            automationsLeaveGuard(() => {
+                              closeAutomations();
+                              void create(workspace, current.sessionId, label);
+                            });
+                            return;
+                          }
+                          closeAutomations();
                           return create(workspace, current.sessionId, label);
+                        }
                         if (workspace.kind !== 'directory')
                           throw new Error('Workspace picker must return a directory');
                         return changeSessionWorkspace(current, workspace.path);

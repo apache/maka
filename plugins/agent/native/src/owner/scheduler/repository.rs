@@ -311,6 +311,10 @@ impl Scheduler {
         plan: Option<Plan>,
         receipt: Option<Mutation>,
     ) -> Result<(), String> {
+        let delta = CountDelta {
+            old: PlanCountContribution::of(catalog.plans.get(id).map(|saved| &saved.plan)),
+            new: PlanCountContribution::of(plan.as_ref()),
+        };
         let (mut mutations, ids, ready) = prepare_commit(catalog, id, plan.as_ref())?;
         if let Some(receipt) = receipt {
             mutations.push(receipt);
@@ -320,7 +324,7 @@ impl Scheduler {
         catalog.ids = ids;
         catalog.ready_revision = Some(written[2].revision);
         catalog.ready = ready;
-        self.invalidate_session_counts();
+        self.update_session_counts_delta(written[0].revision, delta);
         self.changed.send_replace(written[0].revision);
         if let Some(plan) = plan {
             catalog.plans.insert(
@@ -472,12 +476,22 @@ impl ScheduleMutation {
         &self,
         connection: &rusqlite::Connection,
         saved: Option<Saved>,
-    ) -> Result<(ScheduleResult, Vec<Mutation>), StoreError> {
+    ) -> Result<(ScheduleResult, Vec<Mutation>, CountDelta), StoreError> {
         let actual = saved.as_ref().map(|saved| saved.plan.edit_revision);
         if expected_revision(&self.input) != actual {
-            return Ok((ScheduleResult::Conflict { actual }, vec![]));
+            return Ok((
+                ScheduleResult::Conflict { actual },
+                vec![],
+                CountDelta::default(),
+            ));
         }
-        let rejected = |reason: String| (ScheduleResult::Rejected { reason }, vec![]);
+        let rejected = |reason: String| {
+            (
+                ScheduleResult::Rejected { reason },
+                vec![],
+                CountDelta::default(),
+            )
+        };
         let mut plan = match schedule_candidate(&self.id, &self.input, saved.as_ref(), now() as i64)
         {
             Ok(plan) => plan,
@@ -514,6 +528,10 @@ impl ScheduleMutation {
         if let Some(plan) = &mut plan {
             plan.edit_revision = revision;
         }
+        let delta = CountDelta {
+            old: PlanCountContribution::of(saved.as_ref().map(|saved| &saved.plan)),
+            new: PlanCountContribution::of(plan.as_ref()),
+        };
         let catalog = self.catalog(connection, saved)?;
         let (mutations, _, _) = prepare_commit(&catalog, &self.id, plan.as_ref())
             .map_err(StoreError::InvalidTransition)?;
@@ -523,6 +541,7 @@ impl ScheduleMutation {
                 revision,
             },
             mutations,
+            delta,
         ))
     }
     fn execute_clear_finished(
@@ -585,6 +604,7 @@ impl ScheduleMutation {
                     },
                     scheduler: self.scheduler.clone(),
                     index_revision: None,
+                    delta: CountDelta::default(),
                 },
                 changed: false,
                 notification: Notification::NONE,
@@ -622,6 +642,8 @@ impl ScheduleMutation {
                 result: ScheduleResult::Cleared { count, revision },
                 scheduler: self.scheduler.clone(),
                 index_revision: Some(revision),
+                // ClearFinished only deletes Completed/Expired tasks, which contribute 0 to active/paused/errored.
+                delta: CountDelta::default(),
             },
             changed: prepared.changed,
             notification: prepared.notification,
@@ -636,6 +658,8 @@ pub(super) struct ScheduleCompletion {
     scheduler: Arc<Scheduler>,
     #[serde(skip)]
     index_revision: Option<u64>,
+    #[serde(skip)]
+    delta: CountDelta,
 }
 impl Statement for ScheduleMutation {
     type Value = ScheduleCompletion;
@@ -651,7 +675,7 @@ impl Statement for ScheduleMutation {
             return self.execute_clear_finished(connection, session_id.as_deref());
         }
         let saved = self.read(connection, &self.id)?;
-        let (result, mutations) = self.apply(connection, saved)?;
+        let (result, mutations, delta) = self.apply(connection, saved)?;
         let (changed, notification, index_revision) = if mutations.is_empty() {
             (false, Notification::NONE, None)
         } else {
@@ -671,6 +695,7 @@ impl Statement for ScheduleMutation {
                 result,
                 scheduler: self.scheduler.clone(),
                 index_revision,
+                delta,
             },
             changed,
             notification,
@@ -678,7 +703,9 @@ impl Statement for ScheduleMutation {
     }
     fn committed(value: ScheduleCompletion) -> ScheduleResult {
         if let Some(revision) = value.index_revision {
-            value.scheduler.invalidate_session_counts();
+            value
+                .scheduler
+                .update_session_counts_delta(revision, value.delta);
             value.scheduler.changed.send_replace(revision);
             value.scheduler.wake.notify_one();
         }
@@ -980,7 +1007,7 @@ mod wake_tests {
     }
 
     #[tokio::test]
-    async fn session_count_cache_tracks_more_than_50_tasks_and_invalidates_on_write() {
+    async fn session_count_cache_tracks_more_than_50_tasks_and_updates_incrementally() {
         let temp = tempfile::tempdir().unwrap();
         let root = maka_event_log::root::RootOwner::create(
             &temp.path().join("root"),
@@ -1031,16 +1058,33 @@ mod wake_tests {
             .await
             .unwrap();
 
-        let loaded = scheduler.load().await.unwrap();
+        let mut loaded = scheduler.load().await.unwrap();
         let (rev, by_session) = scheduler.store_session_counts(&loaded);
         assert!(rev > 0);
         let stats = by_session.get("s1").copied().unwrap();
         assert_eq!(stats.active, 50);
         assert_eq!(stats.paused, 2);
-        assert!(stats.has_error);
+        assert_eq!(stats.errored, 1);
+        assert!(stats.has_error());
         assert_eq!(scheduler.lookup_session_count("s1"), Some((rev, stats)));
 
-        // Commit invalidates the cached session counts.
+        // Script condition check clearing last_error updates cache incrementally without invalidating.
+        let mut fixed = loaded.plans.get("act-00").unwrap().plan.clone();
+        fixed.task.last_error = None;
+        scheduler
+            .commit(&mut loaded, "act-00", Some(fixed), None)
+            .await
+            .unwrap();
+        let (rev2, stats2) = scheduler
+            .lookup_session_count("s1")
+            .expect("cache must stay warm after incremental commit");
+        assert!(rev2 > rev);
+        assert_eq!(stats2.active, 50);
+        assert_eq!(stats2.paused, 2);
+        assert_eq!(stats2.errored, 0);
+        assert!(!stats2.has_error());
+
+        // ClearFinished only removes terminal tasks and keeps cache warm at the new revision.
         let writer = store.data_writer().unwrap();
         let gate = Arc::new(scheduler.gate.clone().lock_owned().await);
         let res = writer
@@ -1057,6 +1101,10 @@ mod wake_tests {
             .await
             .unwrap();
         assert!(matches!(res, ScheduleResult::Cleared { count: 3, .. }));
-        assert!(scheduler.lookup_session_count("s1").is_none());
+        let (rev3, stats3) = scheduler
+            .lookup_session_count("s1")
+            .expect("cache must stay warm after ClearFinished");
+        assert!(rev3 > rev2);
+        assert_eq!(stats3, stats2);
     }
 }

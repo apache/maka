@@ -562,7 +562,10 @@ export function createEditorDraft(
           repeatWeekday = clock.weekday;
           repeatDayOfMonth = clock.day;
         } else {
+          // Sentinel 0 marks foreign-TZ weekday/day unknown locally so editing them cannot be silently dropped.
           repeatTime = '';
+          repeatWeekday = 0;
+          repeatDayOfMonth = 0;
         }
         break;
       }
@@ -709,12 +712,14 @@ export function buildDraftSchedule(
           errors,
         };
       }
-      // Preserve foreign-timezone calendar anchor verbatim when user didn't touch time fields.
+      // Preserve foreign-timezone calendar anchor ONLY when user did not touch time, weekday, or day-of-month.
       if (
         preservedForeignTz &&
         existing?.schedule.kind === 'calendar' &&
         existing.schedule.recurrence === draft.repeatKind &&
-        !draft.repeatTime.trim()
+        !draft.repeatTime.trim() &&
+        draft.repeatWeekday === 0 &&
+        draft.repeatDayOfMonth === 0
       ) {
         return { schedule: existing.schedule, errors };
       }

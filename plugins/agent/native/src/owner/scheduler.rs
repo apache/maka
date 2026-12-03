@@ -214,7 +214,56 @@ pub(super) struct ActiveInvestigation {
 struct SessionAutomationStats {
     active: u32,
     paused: u32,
-    has_error: bool,
+    errored: u32,
+}
+
+impl SessionAutomationStats {
+    fn has_error(self) -> bool {
+        self.errored > 0
+    }
+    fn is_empty(self) -> bool {
+        self.active == 0 && self.paused == 0 && self.errored == 0
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PlanCountContribution {
+    session_id: String,
+    active: u32,
+    paused: u32,
+    errored: u32,
+}
+
+impl PlanCountContribution {
+    pub(super) fn of(plan: Option<&Plan>) -> Option<Self> {
+        let plan = plan?;
+        if matches!(plan.task.effect, ScheduledEffect::Discovery { .. }) {
+            return None;
+        }
+        let errored = u32::from(plan.task.last_error.is_some());
+        let session_id = plan.task.effect.target().session_id.clone();
+        match plan.task.status {
+            Status::Active => Some(Self {
+                session_id,
+                active: 1,
+                paused: 0,
+                errored,
+            }),
+            Status::Paused => Some(Self {
+                session_id,
+                active: 0,
+                paused: 1,
+                errored,
+            }),
+            Status::Completed | Status::Expired => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct CountDelta {
+    pub(super) old: Option<PlanCountContribution>,
+    pub(super) new: Option<PlanCountContribution>,
 }
 
 #[derive(Clone, Debug)]
@@ -246,8 +295,28 @@ impl Scheduler {
     pub(super) fn notify_status_changed(&self) {
         self.changed.send_modify(|_| {});
     }
-    pub(super) fn invalidate_session_counts(&self) {
-        *self.session_counts.write().unwrap() = None;
+    pub(super) fn update_session_counts_delta(&self, revision: u64, delta: CountDelta) {
+        let mut guard = self.session_counts.write().unwrap();
+        let Some(cached) = guard.as_mut() else {
+            return;
+        };
+        if let Some(old) = delta.old
+            && let Some(stats) = cached.by_session.get_mut(&old.session_id)
+        {
+            stats.active = stats.active.saturating_sub(old.active);
+            stats.paused = stats.paused.saturating_sub(old.paused);
+            stats.errored = stats.errored.saturating_sub(old.errored);
+            if stats.is_empty() {
+                cached.by_session.remove(&old.session_id);
+            }
+        }
+        if let Some(new) = delta.new {
+            let stats = cached.by_session.entry(new.session_id).or_default();
+            stats.active = stats.active.saturating_add(new.active);
+            stats.paused = stats.paused.saturating_add(new.paused);
+            stats.errored = stats.errored.saturating_add(new.errored);
+        }
+        cached.revision = revision;
     }
     fn lookup_session_count(&self, session_id: &str) -> Option<(u64, SessionAutomationStats)> {
         let guard = self.session_counts.read().unwrap();
@@ -268,26 +337,11 @@ impl Scheduler {
         let revision = catalog.revision.unwrap_or(0);
         let mut by_session: BTreeMap<String, SessionAutomationStats> = BTreeMap::new();
         for saved in catalog.plans.values() {
-            if matches!(saved.plan.task.effect, ScheduledEffect::Discovery { .. }) {
-                continue;
-            }
-            let session_id = &saved.plan.task.effect.target().session_id;
-            match saved.plan.task.status {
-                Status::Active => {
-                    let stats = by_session.entry(session_id.clone()).or_default();
-                    stats.active = stats.active.saturating_add(1);
-                    if saved.plan.task.last_error.is_some() {
-                        stats.has_error = true;
-                    }
-                }
-                Status::Paused => {
-                    let stats = by_session.entry(session_id.clone()).or_default();
-                    stats.paused = stats.paused.saturating_add(1);
-                    if saved.plan.task.last_error.is_some() {
-                        stats.has_error = true;
-                    }
-                }
-                Status::Completed | Status::Expired => {}
+            if let Some(contrib) = PlanCountContribution::of(Some(&saved.plan)) {
+                let stats = by_session.entry(contrib.session_id).or_default();
+                stats.active = stats.active.saturating_add(contrib.active);
+                stats.paused = stats.paused.saturating_add(contrib.paused);
+                stats.errored = stats.errored.saturating_add(contrib.errored);
             }
         }
         *self.session_counts.write().unwrap() = Some(CachedSessionCounts {
@@ -388,7 +442,7 @@ impl Owner {
                     revision,
                     active: stats.active,
                     paused: stats.paused,
-                    has_error: stats.has_error,
+                    has_error: stats.has_error(),
                 });
             }
             let _gate = scheduler.gate.lock().await;
@@ -397,7 +451,7 @@ impl Owner {
                     revision,
                     active: stats.active,
                     paused: stats.paused,
-                    has_error: stats.has_error,
+                    has_error: stats.has_error(),
                 });
             }
             let catalog = scheduler.load().await?;
@@ -407,7 +461,7 @@ impl Owner {
                 revision,
                 active: stats.active,
                 paused: stats.paused,
-                has_error: stats.has_error,
+                has_error: stats.has_error(),
             });
         }
         if let ScheduleRead::PreviewDiscovery { effect, task_id } = input {

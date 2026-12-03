@@ -344,3 +344,58 @@ test('msToWallClock returns null for unsupported timezones and BUNDLED_TIME_ZONE
   const nshJson = JSON.parse(fs.readFileSync(new URL('../app/nsh.json', import.meta.url), 'utf8'));
   assert.deepEqual(nshJson.timeZones, [...BUNDLED_TIME_ZONES]);
 });
+
+test('foreign unsupported timezone calendar edit preserves anchor on title-only edit and rejects weekday/day changes', () => {
+  const now = Date.UTC(2026, 11, 3, 4, 0, 0);
+  const anchorAt = Date.UTC(2024, 0, 3, 19, 0);
+  const weeklyDetail = {
+    revision: 2,
+    timezone: 'Foreign/Unsupported',
+    misfire: 'skip',
+    approved: true,
+    task: {
+      id: 't-foreign',
+      title: 'Weekly foreign',
+      intent: { kind: 'text', body: 'Run weekly check' },
+      schedule: { kind: 'calendar', recurrence: 'weekly', anchorAt },
+      effect: {
+        kind: 'session',
+        delivery: 'steering',
+        target: {
+          sessionId: 's-1',
+          workspace: modelSession.workspace,
+          permissions: modelSession.permissions,
+          boundaryRevision: 2,
+          binding: {},
+        },
+        model: { connectionId: 'main', modelId: 'gpt-5' },
+        thinkingLevel: null,
+      },
+      status: 'active',
+      fireCount: 0,
+      createdBy: { kind: 'user' },
+      createdAt: now,
+      updatedAt: now,
+      runs: [],
+    },
+  };
+
+  const draft = createEditorDraft(weeklyDetail, 's-1', 'UTC', now, 'edit');
+  assert.equal(draft.repeatTime, '');
+  assert.equal(draft.repeatWeekday, 0);
+  assert.equal(draft.repeatDayOfMonth, 0);
+
+  // Title-only edit preserves original anchor and foreign timezone verbatim.
+  const titleOnly = { ...draft, title: 'Renamed weekly foreign' };
+  const kept = validateAndBuildInput(titleOnly, modelSession, weeklyDetail, now);
+  assert.ok(kept.input !== null, JSON.stringify(kept.errors));
+  assert.equal(kept.input.timezone, 'Foreign/Unsupported');
+  assert.equal(kept.input.task.schedule.kind, 'calendar');
+  assert.equal(kept.input.task.schedule.anchorAt, anchorAt);
+
+  // Changing weekday while timezone is still unsupported MUST fail instead of silently dropping the edit.
+  const changedDay = { ...draft, repeatWeekday: 7 };
+  const rejected = validateAndBuildInput(changedDay, modelSession, weeklyDetail, now);
+  assert.equal(rejected.input, null);
+  assert.equal(rejected.errors.timezone, 'Enter a valid time zone');
+});

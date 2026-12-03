@@ -511,11 +511,17 @@ function fieldInputStyle(error?: boolean, monospace?: boolean) {
   };
 }
 
-function QuickChip(props: { label: string; active?: boolean; onPress(): void }) {
+function QuickChip(props: {
+  label: string;
+  active?: boolean;
+  disabled?: boolean;
+  onPress(): void;
+}) {
   return (
     <Button
       accessibilityLabel={props.label}
       selected={props.active}
+      disabled={props.disabled}
       onPress={props.onPress}
       style={{
         paddingHorizontal: 9,
@@ -527,6 +533,7 @@ function QuickChip(props: { label: string; active?: boolean; onPress(): void }) 
       }}
       hoverStyle={{ backgroundColor: C.raised }}
       focusStyle={{ backgroundColor: C.pressed }}
+      disabledStyle={controlDisabledStyle}
     >
       <Text
         style={{
@@ -546,7 +553,10 @@ function SessionPicker(props: {
   sessions(): readonly AgentSession[];
   hasMore(): boolean;
   loadingMore(): boolean;
+  autoLoadPaused(): boolean;
+  loadError(): string;
   loadMore(): void;
+  retryLoad(): void;
   onOpen?(): void;
   error?: string;
   disabled?: boolean;
@@ -574,7 +584,8 @@ function SessionPicker(props: {
       query().trim() &&
       filtered().length < 8 &&
       props.hasMore() &&
-      !props.loadingMore()
+      !props.loadingMore() &&
+      !props.autoLoadPaused()
     ) {
       props.loadMore();
     }
@@ -589,7 +600,12 @@ function SessionPicker(props: {
           if (!next) query.set('');
           if (next) {
             props.onOpen?.();
-            if (props.hasMore() && choices().length < 25 && !props.loadingMore()) {
+            if (
+              props.hasMore() &&
+              choices().length < 25 &&
+              !props.loadingMore() &&
+              !props.autoLoadPaused()
+            ) {
               props.loadMore();
             }
           }
@@ -652,6 +668,7 @@ function SessionPicker(props: {
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Input
             autoFocus
+            accessibilityLabel={tr('Search conversations…')}
             value={query()}
             placeholder={tr('Search conversations…')}
             onChange={({ value }) => query.set(value)}
@@ -721,6 +738,27 @@ function SessionPicker(props: {
               );
             }}
           </Each>
+          <If when={props.loadError()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'space-between',
+                gap: 8,
+                padding: 8,
+              }}
+            >
+              <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>
+                {props.loadError()}
+              </Text>
+              <ActionButton
+                label={tr('Retry')}
+                tone="quiet"
+                disabled={props.loadingMore()}
+                onPress={props.retryLoad}
+              />
+            </View>
+          </If>
         </Scroll>
       </Popover>
     </FieldLabel>
@@ -956,7 +994,10 @@ function AutomationEditor(props: {
   sessions(): readonly AgentSession[];
   hasMoreSessions(): boolean;
   loadingSessions(): boolean;
+  sessionAutoLoadPaused(): boolean;
+  sessionLoadError(): string;
   loadMoreSessions(): void;
+  retrySessions(): void;
   onOpenSessions(): void;
   pending(): boolean;
   saveError(): string;
@@ -1162,6 +1203,27 @@ function AutomationEditor(props: {
   };
 
   const isExecutor = () => selectedSession()?.backend?.kind === 'executor';
+  const tzUnsupported = () => !isValidTimeZone(draft().timezone);
+  const localTimeReadOnly = () => props.pending() || tzUnsupported();
+  const handleTimeZoneChange = (timezone: string) => {
+    const prevUnsupported = !isValidTimeZone(draft().timezone);
+    const nextSupported = isValidTimeZone(timezone);
+    if (prevUnsupported && nextSupported) {
+      const clock =
+        msToWallClock(Date.now() + 3_600_000, timezone) ??
+        msToWallClock(Date.now() + 3_600_000, 'UTC')!;
+      patch({
+        timezone,
+        ...(!draft().onceDate.trim() ? { onceDate: formatDateValue(clock) } : {}),
+        ...(!draft().onceTime.trim() ? { onceTime: formatTimeValue(clock) } : {}),
+        ...(!draft().repeatTime.trim() ? { repeatTime: '09:00' } : {}),
+        ...(draft().repeatWeekday === 0 ? { repeatWeekday: clock.weekday } : {}),
+        ...(draft().repeatDayOfMonth === 0 ? { repeatDayOfMonth: clock.day } : {}),
+      });
+      return;
+    }
+    patch({ timezone });
+  };
 
   return (
     <View ref={(node) => root.set(node)} style={{ flex: 1, minHeight: 0 }}>
@@ -1313,7 +1375,10 @@ function AutomationEditor(props: {
             sessions={props.sessions}
             hasMore={props.hasMoreSessions}
             loadingMore={props.loadingSessions}
+            autoLoadPaused={props.sessionAutoLoadPaused}
+            loadError={props.sessionLoadError}
             loadMore={props.loadMoreSessions}
+            retryLoad={props.retrySessions}
             onOpen={props.onOpenSessions}
             error={errText('sessionId')}
             disabled={props.pending()}
@@ -1390,7 +1455,10 @@ function AutomationEditor(props: {
                       accessibilityLabel={tr('Date')}
                       value={draft().onceDate}
                       placeholder="2026-12-04"
-                      onChange={({ value }) => patch({ onceDate: value })}
+                      readonly={localTimeReadOnly()}
+                      onChange={({ value }) => {
+                        if (!localTimeReadOnly()) patch({ onceDate: value });
+                      }}
                       autoCapitalize="none"
                       autoCorrect={false}
                       style={fieldInputStyle(Boolean(errText('onceDate')), true)}
@@ -1404,7 +1472,10 @@ function AutomationEditor(props: {
                       accessibilityLabel={tr('Time')}
                       value={draft().onceTime}
                       placeholder="09:00"
-                      onChange={({ value }) => patch({ onceTime: value })}
+                      readonly={localTimeReadOnly()}
+                      onChange={({ value }) => {
+                        if (!localTimeReadOnly()) patch({ onceTime: value });
+                      }}
                       autoCapitalize="none"
                       autoCorrect={false}
                       style={fieldInputStyle(Boolean(errText('onceTime')), true)}
@@ -1416,14 +1487,17 @@ function AutomationEditor(props: {
               <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                 <QuickChip
                   label={tr('In 30 minutes')}
+                  disabled={localTimeReadOnly()}
                   onPress={() => applyOncePreset(Date.now() + 30 * 60_000)}
                 />
                 <QuickChip
                   label={tr('In 1 hour')}
+                  disabled={localTimeReadOnly()}
                   onPress={() => applyOncePreset(Date.now() + 60 * 60_000)}
                 />
                 <QuickChip
                   label={tr('Tomorrow 09:00')}
+                  disabled={localTimeReadOnly()}
                   onPress={() => {
                     const next = tomorrowNine();
                     patch({
@@ -1461,6 +1535,7 @@ function AutomationEditor(props: {
                         <QuickChip
                           label={tr(WEEKDAY_KEYS[day() - 1])}
                           active={draft().repeatWeekday === day()}
+                          disabled={localTimeReadOnly()}
                           onPress={() => patch({ repeatWeekday: day() })}
                         />
                       )}
@@ -1475,9 +1550,11 @@ function AutomationEditor(props: {
                     style={{ flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}
                   >
                     <Input
-                      value={String(draft().repeatDayOfMonth)}
+                      value={draft().repeatDayOfMonth > 0 ? String(draft().repeatDayOfMonth) : ''}
                       placeholder="1"
+                      readonly={localTimeReadOnly()}
                       onChange={({ value }) => {
+                        if (localTimeReadOnly()) return;
                         const n = Number(value.trim());
                         patch({ repeatDayOfMonth: Number.isFinite(n) ? Math.trunc(n) : 0 });
                       }}
@@ -1492,16 +1569,19 @@ function AutomationEditor(props: {
                     <QuickChip
                       label={tr('Day 1')}
                       active={draft().repeatDayOfMonth === 1}
+                      disabled={localTimeReadOnly()}
                       onPress={() => patch({ repeatDayOfMonth: 1 })}
                     />
                     <QuickChip
                       label={tr('Day 15')}
                       active={draft().repeatDayOfMonth === 15}
+                      disabled={localTimeReadOnly()}
                       onPress={() => patch({ repeatDayOfMonth: 15 })}
                     />
                     <QuickChip
                       label={tr('Last day (31)')}
                       active={draft().repeatDayOfMonth === 31}
+                      disabled={localTimeReadOnly()}
                       onPress={() => patch({ repeatDayOfMonth: 31 })}
                     />
                   </View>
@@ -1517,7 +1597,10 @@ function AutomationEditor(props: {
                       accessibilityLabel={tr('Time')}
                       value={draft().repeatTime}
                       placeholder="09:00"
-                      onChange={({ value }) => patch({ repeatTime: value })}
+                      readonly={localTimeReadOnly()}
+                      onChange={({ value }) => {
+                        if (!localTimeReadOnly()) patch({ repeatTime: value });
+                      }}
                       autoCapitalize="none"
                       autoCorrect={false}
                       style={{
@@ -1529,16 +1612,19 @@ function AutomationEditor(props: {
                     <QuickChip
                       label="09:00"
                       active={draft().repeatTime === '09:00'}
+                      disabled={localTimeReadOnly()}
                       onPress={() => patch({ repeatTime: '09:00' })}
                     />
                     <QuickChip
                       label="12:00"
                       active={draft().repeatTime === '12:00'}
+                      disabled={localTimeReadOnly()}
                       onPress={() => patch({ repeatTime: '12:00' })}
                     />
                     <QuickChip
                       label="18:00"
                       active={draft().repeatTime === '18:00'}
+                      disabled={localTimeReadOnly()}
                       onPress={() => patch({ repeatTime: '18:00' })}
                     />
                   </View>
@@ -1780,7 +1866,7 @@ function AutomationEditor(props: {
                 localTz={localTz}
                 error={errText('timezone')}
                 disabled={props.pending()}
-                change={(timezone) => patch({ timezone })}
+                change={handleTimeZoneChange}
               />
 
               <If when={draft().triggerKind === 'repeat' && draft().repeatKind === 'interval'}>
@@ -1829,7 +1915,10 @@ function AutomationEditor(props: {
                       <Input
                         value={draft().expiresDate}
                         placeholder="YYYY-MM-DD"
-                        onChange={({ value }) => patch({ expiresDate: value })}
+                        readonly={localTimeReadOnly()}
+                        onChange={({ value }) => {
+                          if (!localTimeReadOnly()) patch({ expiresDate: value });
+                        }}
                         autoCapitalize="none"
                         autoCorrect={false}
                         style={{
@@ -1842,7 +1931,10 @@ function AutomationEditor(props: {
                         <Input
                           value={draft().expiresTime}
                           placeholder="23:59"
-                          onChange={({ value }) => patch({ expiresTime: value })}
+                          readonly={localTimeReadOnly()}
+                          onChange={({ value }) => {
+                            if (!localTimeReadOnly()) patch({ expiresTime: value });
+                          }}
                           autoCapitalize="none"
                           autoCorrect={false}
                           style={{
@@ -2548,12 +2640,15 @@ export function Automations(props: AutomationsProps) {
   const editor = signal<EditorSession | null>(null);
   const editorDraft = signal<EditorDraft | null>(null);
   const pendingDiscard = signal<{ run: () => void } | null>(null);
-  const confirmClearFinished = signal(false);
+  // Bind confirmation to the exact sessionFilter scope that displayed the prompt.
+  const confirmClearFinished = signal<{ sessionId: string | null } | null>(null);
   const scriptTest = signal<ScriptTestState>({ kind: 'idle' });
 
   const sessions = signal<AgentSession[]>([]);
   const nextSession = signal<{ cursor: string; revision: string } | null>(null);
   const loadingSessions = signal(false);
+  const sessionAutoLoadPaused = signal(false);
+  const sessionLoadError = createText();
   const paneWidth = signal(windowSize().width);
   const split = () => !terminal && paneWidth() >= 760;
 
@@ -2563,8 +2658,15 @@ export function Automations(props: AutomationsProps) {
   let scriptTestReq = 0;
   let activeScriptTestKey = '';
   let sessionsCatalogLoaded = false;
+  let staleSessionRetried = false;
   let listLoadGen = 0;
   let hasCommittedList = false;
+  let pendingContinuation: {
+    rows: AgentScheduledSummary[];
+    cursor: string;
+    revision: number;
+    sessionId: string | null;
+  } | null = null;
 
   const invalidateScriptTest = () => {
     scriptTestReq += 1;
@@ -2608,6 +2710,7 @@ export function Automations(props: AutomationsProps) {
         nextCursor.set(cursor);
       }
       if (!alive || gen !== listLoadGen) return;
+      pendingContinuation = null;
       tasks.set([...merged.values()]);
       hasCommittedList = true;
       listIncomplete.set(false);
@@ -2615,9 +2718,15 @@ export function Automations(props: AutomationsProps) {
       listLoadMoreError.set('');
     } catch (reason) {
       if (!alive || gen !== listLoadGen) return;
-      // Commit whatever pages succeeded without discarding existing selection or pretending the list is complete.
-      tasks.set([...merged.values()]);
-      hasCommittedList = true;
+      pendingContinuation = cursor
+        ? { rows: [...merged.values()], cursor, revision: expected, sessionId: sid }
+        : null;
+      // If we already have a previously complete list, keep it intact so a selected page-2 detail
+      // stays mounted until Retry or the next revision succeeds.
+      if (!hasCommittedList) {
+        tasks.set([...merged.values()]);
+        hasCommittedList = true;
+      }
       listSyncing.set(false);
       listIncomplete.set(true);
       listLoadMoreError.set(errorText(reason, 'Could not load automations.'));
@@ -2625,10 +2734,18 @@ export function Automations(props: AutomationsProps) {
   };
 
   const retryLoadMore = () => {
-    const cursor = nextCursor();
-    if (!cursor || listSyncing()) return;
+    if (listSyncing()) return;
+    const cont = pendingContinuation;
+    const cursor = cont?.cursor ?? nextCursor();
+    if (!cursor) return;
     const gen = ++listLoadGen;
-    void fetchRemainingPages(tasks(), cursor, revision(), props.sessionFilter(), gen);
+    void fetchRemainingPages(
+      cont?.rows ?? tasks(),
+      cursor,
+      cont?.revision ?? revision(),
+      cont ? cont.sessionId : props.sessionFilter(),
+      gen,
+    );
   };
 
   effect(() => {
@@ -2637,6 +2754,12 @@ export function Automations(props: AutomationsProps) {
     let subscription: { close(): Promise<void> } | null = null;
     const subGen = ++listLoadGen;
     hasCommittedList = false;
+    pendingContinuation = null;
+    confirmClearFinished.set(null);
+    tasks.set([]);
+    selectedId.set(null);
+    loadedDetailId = null;
+    detail.set(null);
     loading.set(true);
     listError.set('');
     listLoadMoreError.set('');
@@ -2673,6 +2796,7 @@ export function Automations(props: AutomationsProps) {
             }
             void fetchRemainingPages(page.tasks, page.nextCursor, page.revision, sid, gen);
           } else {
+            pendingContinuation = null;
             tasks.set(page.tasks);
             hasCommittedList = true;
             listSyncing.set(false);
@@ -2699,6 +2823,8 @@ export function Automations(props: AutomationsProps) {
   const loadSessions = async (after: { cursor: string; revision: string } | null) => {
     if (loadingSessions()) return;
     loadingSessions.set(true);
+    sessionLoadError.set('');
+    let restartFromStart = false;
     try {
       const result = await host.query('agent', 'list', {
         filter: 'all',
@@ -2706,14 +2832,37 @@ export function Automations(props: AutomationsProps) {
       });
       if (!alive) return;
       if (after === null) sessionsCatalogLoaded = true;
+      // Only clear the stale-cursor retry guard once a continuation page succeeds
+      // or the full catalog finishes; resetting on page 1 lets a restart loop forever.
+      if (after !== null || !result.after) staleSessionRetried = false;
+      sessionAutoLoadPaused.set(false);
       sessions.set([
         ...new Map([...sessions(), ...result.sessions].map((row) => [row.id, row])).values(),
       ]);
       nextSession.set(result.after ? { cursor: result.after, revision: result.revision } : null);
-    } catch {
-      // Picker still shows already-known target session and retries on next open.
+    } catch (reason) {
+      if (!alive) return;
+      const raw = reason instanceof Error ? reason.message : String(reason);
+      if (after !== null && raw.includes('agent_catalog_changed')) {
+        // Invalidate the expired cursor chain so search effects never replay it.
+        nextSession.set(null);
+        sessionsCatalogLoaded = false;
+        if (!staleSessionRetried) {
+          staleSessionRetried = true;
+          restartFromStart = true;
+        } else {
+          sessionAutoLoadPaused.set(true);
+          sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
+        }
+      } else {
+        sessionAutoLoadPaused.set(true);
+        sessionLoadError.set(errorText(reason, 'Could not load this panel.'));
+      }
     } finally {
       if (alive) loadingSessions.set(false);
+    }
+    if (alive && restartFromStart) {
+      void loadSessions(null);
     }
   };
 
@@ -2783,10 +2932,17 @@ export function Automations(props: AutomationsProps) {
     }
   });
 
-  // Reset clear-finished confirmation when count drops to 0 or tab switches.
+  // Reset clear-finished confirmation whenever scope changes, loading starts, count drops to 0, or tab switches.
   effect(() => {
-    if (counts().clearableFinished === 0 || tab() === 'active') {
-      confirmClearFinished.set(false);
+    const sid = props.sessionFilter();
+    const current = confirmClearFinished();
+    if (
+      loading() ||
+      counts().clearableFinished === 0 ||
+      tab() === 'active' ||
+      (current !== null && current.sessionId !== sid)
+    ) {
+      confirmClearFinished.set(null);
     }
   });
 
@@ -2974,10 +3130,12 @@ export function Automations(props: AutomationsProps) {
   };
 
   const handleClearFinished = async () => {
-    confirmClearFinished.set(false);
+    const confirmed = confirmClearFinished();
+    confirmClearFinished.set(null);
+    if (!confirmed || confirmed.sessionId !== props.sessionFilter() || loading()) return;
     const res = await runChange({
       kind: 'clear_finished',
-      sessionId: props.sessionFilter(),
+      sessionId: confirmed.sessionId,
     });
     if (res?.kind === 'cleared' && res.count > 0) {
       toast.show({
@@ -3145,9 +3303,12 @@ export function Automations(props: AutomationsProps) {
                 </View>
               </If>
 
-              <If when={counts().clearableFinished > 0 && tab() !== 'active'}>
+              <If when={!loading() && counts().clearableFinished > 0 && tab() !== 'active'}>
                 <If
-                  when={confirmClearFinished()}
+                  when={
+                    confirmClearFinished() !== null &&
+                    confirmClearFinished()!.sessionId === props.sessionFilter()
+                  }
                   else={
                     <View
                       style={{
@@ -3170,8 +3331,10 @@ export function Automations(props: AutomationsProps) {
                         label={tr('Clear finished')}
                         icon="trash"
                         tone="danger"
-                        disabled={pending()}
-                        onPress={() => confirmClearFinished.set(true)}
+                        disabled={pending() || loading()}
+                        onPress={() =>
+                          confirmClearFinished.set({ sessionId: props.sessionFilter() })
+                        }
                       />
                     </View>
                   }
@@ -3198,12 +3361,12 @@ export function Automations(props: AutomationsProps) {
                         label={tr('Cancel')}
                         tone="quiet"
                         disabled={pending()}
-                        onPress={() => confirmClearFinished.set(false)}
+                        onPress={() => confirmClearFinished.set(null)}
                       />
                       <ActionButton
                         label={tr('Clear finished')}
                         tone="danger"
-                        disabled={pending()}
+                        disabled={pending() || loading()}
                         onPress={() => void handleClearFinished()}
                       />
                     </View>
@@ -3457,12 +3620,22 @@ export function Automations(props: AutomationsProps) {
                   sessions={sessions}
                   hasMoreSessions={() => nextSession() !== null}
                   loadingSessions={loadingSessions}
+                  sessionAutoLoadPaused={sessionAutoLoadPaused}
+                  sessionLoadError={sessionLoadError}
                   loadMoreSessions={() => {
                     const cursor = nextSession();
                     if (cursor) void loadSessions(cursor);
                   }}
+                  retrySessions={() => {
+                    staleSessionRetried = false;
+                    sessionAutoLoadPaused.set(false);
+                    sessionLoadError.set('');
+                    void loadSessions(nextSession());
+                  }}
                   onOpenSessions={() => {
-                    if (!sessionsCatalogLoaded) void loadSessions(null);
+                    if (!sessionsCatalogLoaded && !sessionAutoLoadPaused()) {
+                      void loadSessions(null);
+                    }
                   }}
                   pending={pending}
                   saveError={actionError}
