@@ -25,7 +25,7 @@ import {
   RECONNECT_GRACE_MS,
 } from '../src/lib/reconnectGrace.ts';
 
-test('reconnectGrace retries transiently disconnected sockets within the 3-5s hard deadline', () => {
+test('reconnectGrace schedules all retries strictly before the hard deadline with handshake lead time', () => {
   assert.ok(
     RECONNECT_GRACE_MS >= 3000 && RECONNECT_GRACE_MS <= 5000,
     `unexpected grace window: ${RECONNECT_GRACE_MS}ms`,
@@ -44,18 +44,29 @@ test('reconnectGrace retries transiently disconnected sockets within the 3-5s ha
     attempt = step.nextAttempt;
   }
 
+  // Final retry fired well before the deadline (~3.2s vs 4.2s), leaving handshake lead time.
+  assert.ok(
+    RECONNECT_GRACE_MS - elapsed >= 800,
+    `final retry must leave handshake window before deadline (elapsed=${elapsed}ms)`,
+  );
+
+  // If the final attempt fails with less than stepDelay + lead time left, wait for the deadline
+  // instead of downgrading early or scheduling a retry that collides with the deadline.
   assert.deepEqual(decideReconnectAction('disconnected', attempt, elapsed), {
-    kind: 'downgrade',
-    code: 'disconnected',
+    kind: 'wait_deadline',
   });
 });
 
-test('reconnectGrace clamps retry delay to remaining deadline and downgrades once elapsed', () => {
-  assert.deepEqual(decideReconnectAction('disconnected', 1, RECONNECT_GRACE_MS - 300), {
+test('reconnectGrace keeps retrying before deadline even after early online-triggered failures', () => {
+  // Even if attempt >= delays.length due to an early online event at 2.3s, do not downgrade early:
+  // schedule another retry if there is still enough room before the 4.2s deadline.
+  assert.deepEqual(decideReconnectAction('disconnected', 3, 2300), {
     kind: 'reconnect',
-    delayMs: 300,
-    nextAttempt: 2,
+    delayMs: RECONNECT_DELAYS_MS[RECONNECT_DELAYS_MS.length - 1],
+    nextAttempt: 4,
   });
+
+  // Once the deadline actually elapses, downgrade immediately.
   assert.deepEqual(decideReconnectAction('disconnected', 0, RECONNECT_GRACE_MS), {
     kind: 'downgrade',
     code: 'disconnected',

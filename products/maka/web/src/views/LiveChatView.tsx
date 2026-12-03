@@ -243,12 +243,15 @@ export function LiveChatView(props: {
       downgradeNow(decision.code);
       return;
     }
-    reconnectAttemptRef.current = decision.nextAttempt;
     setReconnecting(true);
     const current = activeClientRef.current;
     activeClientRef.current = null;
     current?.close();
     setRpc(null);
+    if (decision.kind === 'wait_deadline') {
+      return;
+    }
+    reconnectAttemptRef.current = decision.nextAttempt;
     reconnectTimerRef.current = window.setTimeout(() => {
       reconnectTimerRef.current = null;
       setConnectNonce((n) => n + 1);
@@ -258,9 +261,11 @@ export function LiveChatView(props: {
   useEffect(() => {
     const onOnline = () => {
       if (downgradedRef.current) return;
-      if (reconnectTimerRef.current !== null) {
-        window.clearTimeout(reconnectTimerRef.current);
-        reconnectTimerRef.current = null;
+      if (graceStartedAtRef.current !== null && activeClientRef.current === null) {
+        if (reconnectTimerRef.current !== null) {
+          window.clearTimeout(reconnectTimerRef.current);
+          reconnectTimerRef.current = null;
+        }
         setConnectNonce((n) => n + 1);
       }
     };
@@ -749,9 +754,11 @@ function LiveSessionPane(props: {
   const roomPrefixRefreshInFlightRef = useRef(false);
   const roomLastRevisionRef = useRef<number | null>(null);
 
-  // Coalesce concurrent snapshot refreshes and reject out-of-order writes.
+  // Coalesce concurrent snapshot refreshes per RPC client generation so a stalled
+  // pre-reconnect request can never block or overwrite a newly connected client's snapshot.
   const snapshotSeqRef = useRef(0);
-  const snapshotInFlightRef = useRef(false);
+  const snapshotEpochRef = useRef(0);
+  const snapshotInFlightClientRef = useRef<MakaWebRpcClient | null>(null);
   const snapshotPendingRef = useRef(false);
   const mountedRef = useRef(true);
   const hasLoadedRef = useRef(false);
@@ -896,6 +903,7 @@ function LiveSessionPane(props: {
     async (showSpinner: boolean) => {
       const client = props.rpc;
       if (!client) return;
+      const epoch = snapshotEpochRef.current;
       const seq = ++snapshotSeqRef.current;
       if (showSpinner && mountedRef.current) setLoading(true);
       try {
@@ -910,7 +918,13 @@ function LiveSessionPane(props: {
           includeThinking: true,
           view: 'chat',
         });
-        if (!mountedRef.current || seq !== snapshotSeqRef.current) return;
+        if (
+          !mountedRef.current ||
+          epoch !== snapshotEpochRef.current ||
+          seq !== snapshotSeqRef.current
+        ) {
+          return;
+        }
 
         hasLoadedRef.current = true;
         setObservation(obs);
@@ -1021,14 +1035,16 @@ function LiveSessionPane(props: {
         }
         setError('');
       } catch (cause) {
-        if (!mountedRef.current) return;
+        if (!mountedRef.current || epoch !== snapshotEpochRef.current) return;
         if (cause instanceof HostOfflineError) {
           if (client === rpcRef.current) onOfflineRef.current(cause.code, client);
           return;
         }
         setError(cause instanceof Error ? cause.message : String(cause));
       } finally {
-        if (showSpinner && mountedRef.current) setLoading(false);
+        if (showSpinner && mountedRef.current && epoch === snapshotEpochRef.current) {
+          setLoading(false);
+        }
       }
     },
     [props.rpc, props.sessionId, reconcileVisibleRoomPrefix],
@@ -1038,19 +1054,29 @@ function LiveSessionPane(props: {
   runSnapshotOnceRef.current = runSnapshotOnce;
 
   const requestSnapshotRefresh = useCallback(async (showSpinner = false) => {
-    if (snapshotInFlightRef.current) {
+    const client = rpcRef.current;
+    if (!client) return;
+    if (snapshotInFlightClientRef.current === client) {
       snapshotPendingRef.current = true;
       return;
     }
-    snapshotInFlightRef.current = true;
+    snapshotInFlightClientRef.current = client;
+    snapshotPendingRef.current = false;
     try {
       await runSnapshotOnceRef.current(showSpinner);
-      while (snapshotPendingRef.current && mountedRef.current) {
+      while (
+        snapshotPendingRef.current &&
+        mountedRef.current &&
+        snapshotInFlightClientRef.current === client &&
+        rpcRef.current === client
+      ) {
         snapshotPendingRef.current = false;
         await runSnapshotOnceRef.current(false);
       }
     } finally {
-      snapshotInFlightRef.current = false;
+      if (snapshotInFlightClientRef.current === client) {
+        snapshotInFlightClientRef.current = null;
+      }
     }
   }, []);
 
@@ -1129,6 +1155,11 @@ function LiveSessionPane(props: {
     const client = props.rpc;
     if (!client) return;
     let active = true;
+    // Advance snapshot epoch whenever a fresh RPC client takes over so any stalled
+    // pre-reconnect snapshot cannot block or overwrite this connection's initial observe/history.
+    snapshotEpochRef.current += 1;
+    snapshotInFlightClientRef.current = null;
+    snapshotPendingRef.current = false;
     const isInitialLoad = !hasLoadedRef.current;
     if (isInitialLoad) {
       previewAcc.current.reset();

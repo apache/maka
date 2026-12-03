@@ -256,6 +256,7 @@ export function createRootCatalog(
   let lastTopologyKey = '';
 
   effect(() => {
+    const version = restart();
     const isActive = active();
     const allRoots = isActive ? roots() : [];
     const connected = allRoots.filter((root) => root.connected && root.endpoints.includes('agent'));
@@ -267,6 +268,7 @@ export function createRootCatalog(
           )
         : [];
     const topologyKey = JSON.stringify([
+      version,
       isActive,
       currentFilter,
       connected.map((root) => [root.rootId, root.admission ?? '', root.endpoints]),
@@ -274,7 +276,6 @@ export function createRootCatalog(
     ]);
     if (topologyKey === lastTopologyKey) return;
     lastTopologyKey = topologyKey;
-    restart();
     clear();
     for (const root of connected) {
       const read: RootRead = {
