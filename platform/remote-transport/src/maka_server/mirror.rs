@@ -235,7 +235,6 @@ impl Store {
             .reserve_owned()
             .await
             .map_err(|_| Error::Internal("mirror worker stopped".into()))?;
-        let mirror_for_gc = self.clone();
         let directory = directory.clone();
         let (reply, received) = oneshot::channel();
         tokio::spawn(async move {
@@ -325,22 +324,14 @@ impl Store {
                 inner_rx
                     .await
                     .map_err(|error| Error::Internal(error.into()))??;
-                let ids_for_dir = completed_ids.clone();
                 directory
                     .transaction(move |db, _| {
-                        for id in ids_for_dir {
+                        for id in completed_ids {
                             directory::storage::complete_pending_op(db, id)?;
                         }
                         Ok(())
                     })
                     .await?;
-                if let Ok(gc_permit) = mirror_for_gc.jobs.reserve().await {
-                    let (gc_tx, gc_rx) = oneshot::channel();
-                    gc_permit.send(Box::new(move |db, _| {
-                        let _ = gc_tx.send(storage::gc_completed_ops(db, &completed_ids));
-                    }));
-                    let _ = gc_rx.await;
-                }
                 Ok(count)
             }
             .await;

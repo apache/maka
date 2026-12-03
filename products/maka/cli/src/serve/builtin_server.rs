@@ -43,7 +43,7 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 const CONFIG_FILE: &str = "maka-server-builtin.json";
-const STATE_SUBDIR: &str = "maka-server";
+pub(super) const STATE_SUBDIR: &str = "maka-server";
 const ADMIN_TOKEN_FILE: &str = "builtin-admin.token";
 
 pub(super) struct BuiltinRunning {
@@ -308,6 +308,7 @@ pub(super) struct StartedBuiltin {
     pub(super) server_cancel: CancellationToken,
     pub(super) server_task: JoinHandle<Result<(), HostError>>,
     pub(super) staged_tls: Option<StagedTlsCommit>,
+    pub(super) canonical_state_dir: PathBuf,
 }
 
 /// Starts the built-in Maka Server in-process and enrolls the local Host so
@@ -424,7 +425,7 @@ pub(super) async fn start(
 
     let config_sync_key = format!("builtin:{}", state_dir.display());
     let (server, ready) = MakaServer::bind(MakaServerConfig {
-        state_dir,
+        state_dir: state_dir.clone(),
         relay_http,
         relay_https,
         quic,
@@ -568,6 +569,7 @@ pub(super) async fn start(
         server_cancel,
         server_task,
         staged_tls,
+        canonical_state_dir: state_dir,
     })
 }
 

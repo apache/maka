@@ -695,33 +695,62 @@ struct CommitLaunchError {
     config_disarmed: bool,
 }
 
-/// Unified 3-phase crash-safe persistence for ALL built-in server launch paths
+/// Returns true if the target built-in server shares (or might share) the same canonical
+/// state directory as `previous_config`. When switching from directory A to a distinct
+/// directory B, writing B's staged TLS never mutates A's TLS identity on disk.
+async fn same_canonical_state_dir(
+    owner: &maka_event_log::root::RootOwner,
+    target_canonical_dir: &Path,
+    previous_config: &BuiltinServerConfig,
+) -> bool {
+    let prev_raw = match previous_config.state_dir.as_deref() {
+        Some(custom) => PathBuf::from(custom),
+        None => owner.canonical_path().join(builtin_server::STATE_SUBDIR),
+    };
+    match tokio::fs::canonicalize(&prev_raw).await {
+        Ok(prev_canonical) => prev_canonical == target_canonical_dir,
+        Err(_) => true,
+    }
+}
+
+/// Unified crash-safe persistence for ALL built-in server launch paths
 /// (cold start, interactive Apply, and rollback restore):
 /// 1) When staged TLS is present, persist enabled: false BEFORE touching server-tls.json.
-/// 2) Commit staged TLS. If this fails, config_disarmed is true and identity_dirty mirrors
-///    CommitTlsError::identity_dirty.
+/// 2) Commit staged TLS. If this fails, config_disarmed is true and identity_dirty is set
+///    only when `same_state_dir` is true and `CommitTlsError::identity_dirty` is true.
 /// 3) Persist target_config (enabled: true). Because an atomic rename may have already replaced
 ///    maka-server-builtin.json before a directory sync error, any failure here returns
-///    config_disarmed: false (and identity_dirty: true when TLS was just rotated) so failure
-///    cleanup unconditionally re-disarms disk.
-async fn commit_builtin_launch_with<T, SaveFn, SaveFut, TlsFn, TlsFut>(
-    staged_tls: &mut Option<T>,
-    target_config: &BuiltinServerConfig,
-    disarm_base: &BuiltinServerConfig,
+///    config_disarmed: false (and identity_dirty: same_state_dir when TLS was just rotated)
+///    so failure cleanup unconditionally re-disarms disk or rolls back to an intact previous dir.
+/// 4) Reset `shared-config.json` adoption state when switching to a different server/state_dir;
+///    if that fails, identity_dirty is set only when `same_state_dir && had_staged_tls`.
+struct LaunchCommitPlan<'a> {
+    target_config: &'a BuiltinServerConfig,
+    disarm_base: &'a BuiltinServerConfig,
     save_when_no_tls: bool,
+    same_state_dir: bool,
+}
+
+async fn commit_builtin_launch_with<T, SaveFn, SaveFut, TlsFn, TlsFut, ResetFn, ResetFut>(
+    staged_tls: &mut Option<T>,
+    plan: LaunchCommitPlan<'_>,
     mut save_config: SaveFn,
     commit_tls: TlsFn,
+    reset_adoption: ResetFn,
 ) -> Result<(), CommitLaunchError>
 where
     SaveFn: FnMut(&BuiltinServerConfig) -> SaveFut,
     SaveFut: std::future::Future<Output = Result<(), HostError>>,
     TlsFn: FnOnce(T) -> TlsFut,
     TlsFut: std::future::Future<Output = Result<(), maka_remote_transport::server::CommitTlsError>>,
+    ResetFn: FnOnce() -> ResetFut,
+    ResetFut: std::future::Future<Output = Result<(), HostError>>,
 {
+    let had_staged_tls = staged_tls.is_some();
     if let Some(staged) = staged_tls.take() {
         let disarmed = BuiltinServerConfig {
             enabled: false,
-            ..disarm_base.clone()
+            ..plan.disarm_base.clone()
         };
         if let Err(error) = save_config(&disarmed).await {
             return Err(CommitLaunchError {
@@ -733,31 +762,38 @@ where
         if let Err(error) = commit_tls(staged).await {
             return Err(CommitLaunchError {
                 error: error.to_string(),
-                identity_dirty: error.identity_dirty,
+                identity_dirty: plan.same_state_dir && error.identity_dirty,
                 config_disarmed: true,
             });
         }
-        if let Err(error) = save_config(target_config).await {
+        if let Err(error) = save_config(plan.target_config).await {
             // Phase 3 attempted an enabled write whose rename may have succeeded before dir-sync
             // failed, so disk can NO LONGER be assumed disarmed.
             return Err(CommitLaunchError {
                 error: error.to_string(),
-                identity_dirty: true,
+                identity_dirty: plan.same_state_dir,
                 config_disarmed: false,
             });
         }
-        Ok(())
-    } else if save_when_no_tls {
-        save_config(target_config)
+    } else if plan.save_when_no_tls {
+        save_config(plan.target_config)
             .await
             .map_err(|error| CommitLaunchError {
                 error: error.to_string(),
                 identity_dirty: false,
                 config_disarmed: false,
-            })
-    } else {
-        Ok(())
+            })?;
     }
+    if let Err(error) = reset_adoption().await {
+        return Err(CommitLaunchError {
+            error: format!(
+                "Built-in server committed but failed to reset shared configuration state for the selected data directory: {error}"
+            ),
+            identity_dirty: plan.same_state_dir && had_staged_tls,
+            config_disarmed: false,
+        });
+    }
+    Ok(())
 }
 
 async fn commit_builtin_launch(
@@ -767,39 +803,35 @@ async fn commit_builtin_launch(
     disarm_base: &BuiltinServerConfig,
     save_when_no_tls: bool,
 ) -> Result<builtin_server::StartedBuiltin, CommitLaunchError> {
-    let had_staged_tls = started.staged_tls.is_some();
+    let same_state_dir =
+        same_canonical_state_dir(&owner, &started.canonical_state_dir, disarm_base).await;
+    let state_key = started.membership.config_sync_key.clone();
+    let owner_for_reset = owner.clone();
     let result = commit_builtin_launch_with(
         &mut started.staged_tls,
-        target_config,
-        disarm_base,
-        save_when_no_tls,
+        LaunchCommitPlan {
+            target_config,
+            disarm_base,
+            save_when_no_tls,
+            same_state_dir,
+        },
         |cfg| {
             let owner = owner.clone();
             let cfg = cfg.clone();
             async move { builtin_server::save_config(owner, &cfg).await }
         },
         |staged| async move { staged.commit().await },
+        || async move {
+            if let Some(state_key) = state_key.as_deref() {
+                config_sync::reset_if_different_server(&owner_for_reset, state_key).await
+            } else {
+                Ok(())
+            }
+        },
     )
     .await;
     match result {
-        Ok(()) => {
-            if let Some(state_key) = started.membership.config_sync_key.as_deref()
-                && let Err(error) = config_sync::reset_if_different_server(&owner, state_key).await
-            {
-                let _ =
-                    builtin_server::into_running(started.server_cancel, started.server_task, None)
-                        .stop()
-                        .await;
-                return Err(CommitLaunchError {
-                    error: format!(
-                        "Built-in server committed but failed to reset shared configuration state for the selected data directory: {error}"
-                    ),
-                    identity_dirty: had_staged_tls,
-                    config_disarmed: false,
-                });
-            }
-            Ok(started)
-        }
+        Ok(()) => Ok(started),
         Err(err) => {
             let _ = builtin_server::into_running(started.server_cancel, started.server_task, None)
                 .stop()
@@ -1377,9 +1409,12 @@ mod tests {
         let mut staged = Some(());
         let err = commit_builtin_launch_with(
             &mut staged,
-            &target,
-            &prev,
-            true,
+            LaunchCommitPlan {
+                target_config: &target,
+                disarm_base: &prev,
+                save_when_no_tls: true,
+                same_state_dir: true,
+            },
             |cfg| {
                 let owner = owner.clone();
                 let cfg = cfg.clone();
@@ -1398,6 +1433,7 @@ mod tests {
                 }
             },
             |()| async { Ok(()) },
+            || async { Ok(()) },
         )
         .await
         .unwrap_err();
@@ -1451,9 +1487,12 @@ mod tests {
         let mut staged = Some(());
         let err = commit_builtin_launch_with(
             &mut staged,
-            &config,
-            &config,
-            false,
+            LaunchCommitPlan {
+                target_config: &config,
+                disarm_base: &config,
+                save_when_no_tls: false,
+                same_state_dir: true,
+            },
             |cfg| {
                 let owner = owner.clone();
                 let cfg = cfg.clone();
@@ -1472,6 +1511,7 @@ mod tests {
                     identity_dirty: true,
                 })
             },
+            || async { Ok(()) },
         )
         .await
         .unwrap_err();
@@ -1510,9 +1550,12 @@ mod tests {
         let mut staged: Option<()> = None;
         let err = commit_builtin_launch_with(
             &mut staged,
-            &prev,
-            &prev,
-            true,
+            LaunchCommitPlan {
+                target_config: &prev,
+                disarm_base: &prev,
+                save_when_no_tls: true,
+                same_state_dir: true,
+            },
             |cfg| {
                 let owner = owner.clone();
                 let cfg = cfg.clone();
@@ -1524,6 +1567,7 @@ mod tests {
                 }
             },
             |()| async { Ok(()) },
+            || async { Ok(()) },
         )
         .await
         .unwrap_err();
@@ -1545,6 +1589,200 @@ mod tests {
                 .await
                 .unwrap()
                 .enabled
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_state_dir_adoption_reset_failure_restores_previous_server_intact() {
+        use maka_event_log::root::{RootNamespaces, RootOwner};
+        use maka_host_runtime::application::host::remote_access::BuiltinServerBindMode;
+
+        fn free_port() -> u16 {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        }
+
+        let root_dir = tempfile::tempdir().unwrap();
+        let owner = Arc::new(
+            RootOwner::create(
+                root_dir.path(),
+                &RootNamespaces::for_current_account().unwrap(),
+            )
+            .unwrap(),
+        );
+        let identity = maka_remote_pairing::DeviceIdentity::generate().unwrap();
+        let stop = CancellationToken::new();
+
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let state_a = dir_a.path().join("server-a");
+        let state_b = dir_b.path().join("server-b");
+
+        let config_a = BuiltinServerConfig {
+            enabled: true,
+            bind_mode: BuiltinServerBindMode::Network,
+            advertise_host: Some("127.0.0.1".into()),
+            api_port: free_port(),
+            relay_port: free_port(),
+            state_dir: Some(state_a.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let started_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop)
+            .await
+            .unwrap();
+        let started_a = commit_builtin_launch(owner.clone(), started_a, &config_a, &config_a, true)
+            .await
+            .unwrap();
+        let pin_a = started_a.status.cert_sha256.clone();
+        assert!(
+            pin_a.is_some(),
+            "self-signed Server A must expose a TLS pin"
+        );
+        let key_a = started_a
+            .membership
+            .config_sync_key
+            .clone()
+            .expect("built-in membership must include config_sync_key");
+
+        // Record an adopted shared-config revision for Server A.
+        let shared_config_path = owner
+            .canonical_path()
+            .join(maka_skills::SHARED_CONFIG_STATE);
+        let original_adoption = serde_json::json!({
+            "serverUrl": key_a,
+            "adopted": {
+                "revision": 7,
+                "updatedAtMs": 1_700_000_000_000u64,
+                "config": {
+                    "settings": {},
+                    "presets": [],
+                    "skills": []
+                }
+            }
+        });
+        std::fs::write(
+            &shared_config_path,
+            serde_json::to_vec(&original_adoption).unwrap(),
+        )
+        .unwrap();
+
+        // Stop A (mirroring interactive Apply), start brand-new self-signed Server B in dir_b.
+        builtin_server::into_running(started_a.server_cancel, started_a.server_task, None)
+            .stop()
+            .await
+            .unwrap();
+
+        let config_b = BuiltinServerConfig {
+            enabled: true,
+            bind_mode: BuiltinServerBindMode::Network,
+            advertise_host: Some("127.0.0.1".into()),
+            api_port: free_port(),
+            relay_port: free_port(),
+            state_dir: Some(state_b.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        let mut started_b = builtin_server::start(&owner, &identity, config_b.clone(), &stop)
+            .await
+            .unwrap();
+        assert!(
+            started_b.staged_tls.is_some(),
+            "new self-signed directory B must stage a fresh TLS certificate"
+        );
+        let same_dir =
+            same_canonical_state_dir(&owner, &started_b.canonical_state_dir, &config_a).await;
+        assert!(
+            !same_dir,
+            "distinct canonical state directories A and B must report same_state_dir == false"
+        );
+
+        let err = commit_builtin_launch_with(
+            &mut started_b.staged_tls,
+            LaunchCommitPlan {
+                target_config: &config_b,
+                disarm_base: &config_a,
+                save_when_no_tls: true,
+                same_state_dir: same_dir,
+            },
+            |cfg| {
+                let owner = owner.clone();
+                let cfg = cfg.clone();
+                async move { builtin_server::save_config(owner, &cfg).await }
+            },
+            |staged| async move { staged.commit().await },
+            || async { Err("injected shared-config.json replace failure".into()) },
+        )
+        .await
+        .unwrap_err();
+        builtin_server::into_running(started_b.server_cancel, started_b.server_task, None)
+            .stop()
+            .await
+            .unwrap();
+
+        // Switching to distinct dir B did NOT dirty dir A's TLS identity, so rollback is allowed.
+        assert!(
+            !err.identity_dirty,
+            "committing TLS into distinct directory B must not mark directory A's identity dirty"
+        );
+        assert!(!err.config_disarmed);
+
+        // Rollback starts and commits Server A again.
+        let restored_a = builtin_server::start(&owner, &identity, config_a.clone(), &stop)
+            .await
+            .unwrap();
+        let restored_a =
+            commit_builtin_launch(owner.clone(), restored_a, &config_a, &config_a, true)
+                .await
+                .unwrap();
+        assert_eq!(restored_a.status.state, BuiltinServerState::Running);
+        assert_eq!(
+            restored_a.status.cert_sha256, pin_a,
+            "restored Server A must keep its original TLS pin unchanged"
+        );
+        let persisted_cfg = builtin_server::load_config(owner.canonical_path())
+            .await
+            .unwrap();
+        assert!(persisted_cfg.enabled);
+        assert_eq!(persisted_cfg.state_dir, config_a.state_dir);
+
+        let adoption_after: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&shared_config_path).unwrap()).unwrap();
+        assert_eq!(adoption_after["serverUrl"], key_a);
+        assert_eq!(
+            adoption_after["adopted"]["revision"], 7,
+            "Server A's shared-config.json adoption revision must remain intact after failed switch"
+        );
+
+        builtin_server::into_running(restored_a.server_cancel, restored_a.server_task, None)
+            .stop()
+            .await
+            .unwrap();
+
+        // Same-directory TLS rotation with adoption reset failure must still mark identity_dirty.
+        let mut same_dir_staged = Some(());
+        let same_dir_err = commit_builtin_launch_with(
+            &mut same_dir_staged,
+            LaunchCommitPlan {
+                target_config: &config_a,
+                disarm_base: &config_a,
+                save_when_no_tls: true,
+                same_state_dir: true,
+            },
+            |cfg| {
+                let owner = owner.clone();
+                let cfg = cfg.clone();
+                async move { builtin_server::save_config(owner, &cfg).await }
+            },
+            |()| async { Ok(()) },
+            || async { Err("injected same-dir reset failure".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            same_dir_err.identity_dirty,
+            "in-place TLS rotation in the same state_dir must still guard against re-minting"
         );
     }
 }

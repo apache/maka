@@ -3005,11 +3005,146 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
         assert_eq!(restored_transcript.messages.len(), 1);
         assert_eq!(restored_transcript.messages[0].body_text, original_body);
 
+        // 2b. Batch recovery after relaxing policy: multiple dropped sessions must NOT cause
+        //     per-session CursorMismatch storms once policy change rotates the root cursor.
+        let mut drop_cursor = c_full;
+        for sid in ["s-batch-a", "s-batch-b", "s-batch-c"] {
+            let next = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: Some(drop_cursor),
+                            cursor: next,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: sid.into(),
+                                    project_id: None,
+                                    title: format!("Batch {sid}"),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: true,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms + 3,
+                                }],
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == next
+            ));
+            drop_cursor = next;
+        }
+        // Admin relaxes exclude_archived -> false; rotate_all_cursors must clear stale dropped
+        // markers in the same transaction so one inventory lets the Host upload all 3 sequentially.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        let sync_relaxed = client
+            .mirror_sync(&host_token, Some(drop_cursor))
+            .await
+            .unwrap();
+        assert!(
+            sync_relaxed.inventory.is_some(),
+            "relaxing policy must issue one inventory reconciliation"
+        );
+        let mut batch_cursor = sync_relaxed.cursor;
+        for (idx, sid) in ["s-batch-a", "s-batch-b", "s-batch-c"].iter().enumerate() {
+            let meta_c = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: batch_cursor,
+                            cursor: meta_c,
+                            delta: Box::new(MirrorDelta {
+                                sessions: vec![MirrorSession {
+                                    session_id: (*sid).into(),
+                                    project_id: None,
+                                    title: format!("Batch {sid}"),
+                                    kind: MirrorSessionKind::Agent,
+                                    activity: MirrorActivity::Idle,
+                                    archived: true,
+                                    pending_approvals_count: 0,
+                                    updated_at_ms: now_ms + 4 + idx as u64,
+                                }],
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == meta_c
+            ));
+            let hist_c = uuid::Uuid::new_v4();
+            assert!(matches!(
+                client
+                    .mirror_push(
+                        &host_token,
+                        &MirrorPush::Update {
+                            previous_cursor: Some(meta_c),
+                            cursor: hist_c,
+                            delta: Box::new(MirrorDelta {
+                                history: Some(MirrorHistory {
+                                    session_id: (*sid).into(),
+                                    messages: vec![MirrorMessagePart {
+                                        message: MirrorMessage {
+                                            message_id: format!("m-{sid}"),
+                                            sequence: 0,
+                                            role: "assistant".into(),
+                                            body_text: format!("restored body for {sid}"),
+                                            created_at_ms: Some(now_ms + 4),
+                                        },
+                                        offset: 0,
+                                    }],
+                                    truncate_after: Some(0),
+                                }),
+                                ..Default::default()
+                            }),
+                        },
+                    )
+                    .await
+                    .unwrap(),
+                MirrorPushed::Applied { cursor } if cursor == hist_c
+            ));
+            batch_cursor = Some(hist_c);
+        }
+        assert!(
+            client
+                .mirror_sync(&host_token, batch_cursor)
+                .await
+                .unwrap()
+                .inventory
+                .is_none(),
+            "batch recovery after policy relaxation must complete in one pass with zero CursorMismatch"
+        );
+        for sid in ["s-batch-a", "s-batch-b", "s-batch-c"] {
+            let tr = client
+                .mirror_transcript(admin, &root_id, sid, None, None)
+                .await
+                .unwrap();
+            assert_eq!(tr.messages.len(), 1);
+            assert_eq!(tr.messages[0].body_text, format!("restored body for {sid}"));
+        }
+
         // 3. Outbox strictly-once (watermark GC) + paused re-enroll preservation + crash recovery:
-        //    (a) Even while the Host IS paused (so active_unpaused guard would allow purge) AND even
-        //        after a much higher op_id (2000) is claimed, an already-applied op_id=1 in
-        //        mirror_applied_ops MUST NOT be prematurely GC'd or re-executed!
-        server.shutdown().await.unwrap();
+        //    (a) Even while the Host IS paused (so active_unpaused guard would allow purge) AND
+        //        a real subsequent outbox mutation claims op_id > 2000 via the live API path,
+        //        an already-applied pending op_id=1 in mirror_applied_ops MUST survive watermark
+        //        GC and prevent re-deleting the paused root on restart!
         {
             let dir_db = rusqlite::Connection::open(state.path().join("server.sqlite")).unwrap();
             let mir_db = rusqlite::Connection::open(state.path().join("mirror.sqlite")).unwrap();
@@ -3027,19 +3162,37 @@ async fn storage_archive_unarchive_outbox_replay_and_atomic_partial_policy() {
                     rusqlite::params![root_id.as_str(), now_ms],
                 )
                 .unwrap();
+            dir_db
+                .execute(
+                    "UPDATE sqlite_sequence SET seq = 2000 WHERE name = 'mirror_pending_ops'",
+                    [],
+                )
+                .unwrap();
             mir_db
                 .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (1)", [])
                 .unwrap();
-            mir_db
-                .execute("INSERT INTO mirror_applied_ops (op_id) VALUES (2000)", [])
-                .unwrap();
         }
+        // Trigger a real high-ID (> 2000) outbox claim + watermark GC through the live API.
+        client
+            .storage_update_policy(
+                admin,
+                &StoragePolicyUpdateRequest {
+                    retention_days: Some(30),
+                    preserve_retention: false,
+                    exclude_archived: Some(false),
+                    compact: false,
+                },
+            )
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+
         let (reopened_1, ready_1) = bind_server(state.path()).await;
         let client_1 = MakaServerClient::new(&ready_1.server_url, TlsTrust::System).unwrap();
         assert_eq!(
             client_1.storage_overview(admin).await.unwrap().total_sessions,
-            3,
-            "mirror_applied_ops(1) alone must prevent re-deleting paused root and survive watermark GC"
+            6,
+            "mirror_applied_ops(1) must survive live high-ID outbox claim/GC and prevent re-deleting paused root"
         );
         //    (b) Re-enrolling a still-paused Host MUST NOT cancel an unapplied pending DeleteRoot!
         let rejoin_invite = client_1

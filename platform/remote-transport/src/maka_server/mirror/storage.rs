@@ -79,16 +79,20 @@ pub(in crate::maka_server) fn page_metrics(db: &Connection) -> DbResult<(u64, u6
 
 /// Rotates a root's synced_cursor so online Hosts observe an inventory mismatch
 /// on their next mirror_sync and cleanly reconcile server-side deletions/restores.
+/// Clears prior `mirror_dropped_sessions` markers for that root because the forced
+/// inventory reconciliation resets the Host's entire `KnownSession` checkpoint.
 pub(in crate::maka_server) fn rotate_root_cursor(db: &Connection, root_id: &str) -> DbResult<()> {
     db.execute(
         "UPDATE mirror_roots SET synced_cursor = ?2 WHERE root_id = ?1",
         params![root_id, Uuid::new_v4().to_string()],
     )?;
+    db.execute(
+        "DELETE FROM mirror_dropped_sessions WHERE root_id = ?1",
+        [root_id],
+    )?;
     Ok(())
 }
 
-/// Rotates synced_cursor for every existing mirror root (O(hosts)) so all live
-/// Hosts reconcile when global retention or archive policy changes.
 /// Atomically claim an outbox operation ID inside a mirror.sqlite transaction.
 /// Returns true if this op_id has never been applied on mirror.sqlite; false if it was
 /// already committed previously (making retries strictly exactly-once).
@@ -117,20 +121,6 @@ pub(in crate::maka_server) fn gc_applied_ops(
     Ok(())
 }
 
-/// Garbage-collect specific op receipts that were just deleted from mirror_pending_ops.
-/// Safe to run after releasing the initial mirror permit because AUTOINCREMENT op_ids
-/// are never reused and no newer concurrent op_id is affected.
-pub(in crate::maka_server) fn gc_completed_ops(
-    db: &Connection,
-    completed_ids: &[i64],
-) -> DbResult<()> {
-    let mut stmt = db.prepare_cached("DELETE FROM mirror_applied_ops WHERE op_id = ?1")?;
-    for id in completed_ids {
-        stmt.execute([id])?;
-    }
-    Ok(())
-}
-
 pub(in crate::maka_server) fn list_mirror_root_ids(db: &Connection) -> DbResult<Vec<String>> {
     let mut stmt = db.prepare_cached("SELECT root_id FROM mirror_roots ORDER BY root_id")?;
     let rows = stmt
@@ -139,6 +129,8 @@ pub(in crate::maka_server) fn list_mirror_root_ids(db: &Connection) -> DbResult<
     Ok(rows)
 }
 
+/// Rotates synced_cursor for every existing mirror root (O(hosts)) so all live
+/// Hosts reconcile when global retention or archive policy changes.
 pub(in crate::maka_server) fn rotate_all_cursors(db: &Connection) -> DbResult<()> {
     let roots: Vec<String> = {
         let mut stmt = db.prepare_cached("SELECT root_id FROM mirror_roots")?;
