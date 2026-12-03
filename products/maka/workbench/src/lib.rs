@@ -4523,7 +4523,7 @@ mod tests {
     fn usage_limits_layouts_popover_and_settings_below() {
         let mut app = headless_fixture_in(
             "tests/fixtures/usage-limits.tsx",
-            Size::new(px(640.0), px(480.0)),
+            Size::new(px(640.0), px(960.0)),
             true,
             nsh_core::platform::Idiom::Desktop,
         );
@@ -4531,6 +4531,18 @@ mod tests {
             app.screen().layout(sel).unwrap().unwrap().bounds
         };
         let near = |a: Points, b: Points, tol: f32| (a.0 - b.0).abs() <= tol;
+        let bar_for_pct = |app: &nsh_testing::Headless, pct_sel: &str| {
+            let pct_id = app.screen().id(pct_sel).unwrap();
+            let nodes = app.screen().layout_nodes();
+            let pct_pos = nodes.iter().position(|n| n.id == pct_id).unwrap();
+            let grid_id = nodes[pct_pos].parent;
+            nodes[..pct_pos]
+                .iter()
+                .rev()
+                .find(|n| n.parent == grid_id)
+                .unwrap()
+                .bounds
+        };
         app.wait_for("text:Gemini Models").unwrap();
 
         let (group, five_h, pct_88, reset_2h) = (
@@ -4539,15 +4551,23 @@ mod tests {
             bounds(&app, "text:88%"),
             bounds(&app, "text:2h"),
         );
-        assert!(near(group.origin.y, reset_2h.origin.y, 1.5));
-        assert!(
-            group.origin.x < five_h.origin.x
-                && five_h.origin.x < pct_88.origin.x
-                && pct_88.origin.x < reset_2h.origin.x
-        );
+        let bar = bar_for_pct(&app, "text:88%");
+        assert!(near(bar.size.width, px(180.0), 1.5));
+        assert!(near(reset_2h.size.width, px(72.0), 1.5));
+        assert!(group.origin.y < five_h.origin.y);
+        assert!(near(group.origin.x, five_h.origin.x, 1.5));
+        assert!(near(five_h.origin.y, reset_2h.origin.y, 1.5));
+        assert!(five_h.origin.x < pct_88.origin.x && pct_88.origin.x < reset_2h.origin.x);
         assert!(near(
             bounds(&app, "text:Weekly").origin.x,
             five_h.origin.x,
+            1.5
+        ));
+        let long_label = bounds(&app, "text:/^Enterprise Team/");
+        assert!(long_label.size.width.0 <= 141.0);
+        assert!(near(
+            bounds(&app, "text:75%").origin.x,
+            pct_88.origin.x,
             1.5
         ));
         assert!(near(
@@ -4559,6 +4579,61 @@ mod tests {
             bounds(&app, "text:-$12.5").right(),
             reset_2h.right(),
             2.0
+        ));
+        assert!(near(bounds(&app, "text:$5").right(), reset_2h.right(), 2.0));
+
+        // Summary flex row: unclipped long values and wide label room aligned to the reset column.
+        let long_credits = app
+            .screen()
+            .layout("text:1,234,567.89 credits")
+            .unwrap()
+            .unwrap();
+        assert!(!long_credits.clipped);
+        assert!(long_credits.bounds.size.width.0 > 128.0);
+        assert!(near(long_credits.bounds.right(), reset_2h.right(), 2.0));
+        let long_summary_label = bounds(&app, "text:/^Organizational Prepaid/");
+        assert!(long_summary_label.size.width.0 > 340.0);
+        let nine = app.screen().layout("text:$9").unwrap().unwrap();
+        assert!(!nine.clipped);
+        assert!(near(nine.bounds.right(), reset_2h.right(), 2.0));
+
+        // Skeleton aligns with loaded columns and stays steady when data resolves.
+        let skel_id = app
+            .screen()
+            .id("role:progressbar[Loading usage limits…]")
+            .unwrap();
+        let skel_cells: Vec<_> = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter(|n| n.parent == skel_id)
+            .collect();
+        assert_eq!(skel_cells.len(), 8);
+        assert!(near(skel_cells[1].bounds.origin.x, bar.origin.x, 1.5));
+        assert!(near(skel_cells[1].bounds.size.width, bar.size.width, 1.5));
+        assert!(near(skel_cells[2].bounds.right(), pct_88.right(), 1.5));
+        assert!(near(skel_cells[3].bounds.right(), reset_2h.right(), 1.5));
+
+        app.press("role:button[Resolve usage]").unwrap();
+        app.wait_for("text:60%").unwrap();
+        let loaded_bar = bar_for_pct(&app, "text:60%");
+        let loaded_pct = bounds(&app, "text:60%");
+        let loaded_reset = bounds(&app, "text:4h");
+        assert!(near(
+            loaded_bar.origin.x,
+            skel_cells[1].bounds.origin.x,
+            1.5
+        ));
+        assert!(near(
+            loaded_bar.size.width,
+            skel_cells[1].bounds.size.width,
+            1.5
+        ));
+        assert!(near(loaded_pct.right(), skel_cells[2].bounds.right(), 1.5));
+        assert!(near(
+            loaded_reset.right(),
+            skel_cells[3].bounds.right(),
+            1.5
         ));
 
         // SettingsRow / SettingsSwitch: top-aligned leading, flush no-leading Switch, click-through & preserved controls.
@@ -4593,16 +4668,65 @@ mod tests {
         assert_eq!(app.screen().id("role:switch[Agent]").unwrap(), switch_id);
         assert!(bounds(&app, "id:agent-switch-row").size.height < expanded_switch.size.height);
 
+        // Wide desktop viewport keeps bar capped at 180px and summary rows aligned to the reset column.
+        let mut wide = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(900.0), px(960.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        wide.wait_for("text:Gemini Models").unwrap();
+        assert!(near(
+            bar_for_pct(&wide, "text:88%").size.width,
+            px(180.0),
+            1.5
+        ));
+        let wide_reset = bounds(&wide, "text:2h");
+        assert!(near(
+            bounds(&wide, "text:$5").right(),
+            wide_reset.right(),
+            2.0
+        ));
+        assert!(near(
+            bounds(&wide, "text:$9").right(),
+            wide_reset.right(),
+            2.0
+        ));
+
+        // Narrow desktop viewport shrinks bar gracefully without clipping inside SettingsSection.
+        let mut narrow = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(460.0), px(960.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        narrow.wait_for("text:Gemini Models").unwrap();
+        let narrow_bar = bar_for_pct(&narrow, "text:88%");
+        assert!(narrow_bar.size.width.0 >= 47.5 && narrow_bar.size.width.0 < 179.0);
+        let narrow_section = bounds(&narrow, "id:usage-section");
+        let narrow_pct = narrow.screen().layout("text:88%").unwrap().unwrap();
+        let narrow_reset = narrow.screen().layout("text:2h").unwrap().unwrap();
+        assert!(!narrow_pct.clipped && !narrow_reset.clipped);
+        assert!(narrow_reset.bounds.right().0 <= narrow_section.right().0 + 0.5);
+
         // Real 12-row ComposerUsageLimits in 480px viewport fits inside available room above trigger.
-        app.press("role:button[Popover]").unwrap();
-        app.wait_for("text:7d 30%").unwrap();
-        let trigger = bounds(&app, "text:7d 30%");
-        app.press("text:7d 30%").unwrap();
-        app.wait_for("text:Model Group 1").unwrap();
-        assert!(bounds(&app, "text:Antigravity").origin.y.0 >= 0.0);
-        assert!(bounds(&app, "text:Model Group 1").bottom().0 < trigger.origin.y.0);
+        let mut popover_app = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(640.0), px(480.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        popover_app.wait_for("text:Gemini Models").unwrap();
+        popover_app.press("role:button[Popover]").unwrap();
+        popover_app.wait_for("text:7d 30%").unwrap();
+        let trigger = bounds(&popover_app, "text:7d 30%");
+        popover_app.press("text:7d 30%").unwrap();
+        popover_app.wait_for("text:Model Group 1").unwrap();
+        assert!(bounds(&popover_app, "text:Antigravity").origin.y.0 >= 0.0);
+        assert!(bounds(&popover_app, "text:Model Group 1").bottom().0 < trigger.origin.y.0);
         assert!(
-            app.screen()
+            popover_app
+                .screen()
                 .layout("text:Model Group 6")
                 .unwrap()
                 .unwrap()
