@@ -171,6 +171,7 @@ impl Statement for LocalCopy {
     }
 }
 
+#[derive(Clone)]
 pub(super) enum Write {
     Upload(Upload),
     Produced(SessionArtifactWrite),

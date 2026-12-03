@@ -32,7 +32,7 @@ use maka_agent_facts::{
     room::{PublishedEvidence, RoomActor, RoomAuthor, RoomDelivery, RoomMember, RoomMessage},
 };
 use maka_agent_state::{
-    artifacts::{ArtifactStore, CopyArtifact, CopySource, SessionScope},
+    artifacts::{ArtifactStore, CopyArtifact, CopySource, PreparedUpload, SessionScope},
     cross_root::{Inbox, Outgoing},
     room::{Post, RemoteMemberStatement, RoomContextSnapshot, RoomStore},
 };
@@ -538,7 +538,7 @@ impl Owner {
         mut input: Send,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &maka_capabilities::call::Scope,
-        relay: Option<RoomRelay>,
+        mut relay: Option<RoomRelay>,
     ) -> Result<NativeMutation<SendResult>, String> {
         let session = self.scoped_session(scope, &input.session_id).await?;
         if session.archived {
@@ -596,20 +596,44 @@ impl Owner {
         input.mentions = local;
         let at = now();
         let artifacts = ArtifactStore::new(writer.clone());
-        let (attachment_refs, sources, room_copies) = self
-            .resolve_room_attachments(
-                &input.session_id,
-                &input.attachments,
-                operation,
-                at,
-                scope,
-                &artifacts,
-            )
-            .await?;
+        let relay_uploads = relay
+            .as_mut()
+            .map(|r| std::mem::take(&mut r.uploads))
+            .unwrap_or_default();
+        let relay_refs = relay
+            .as_mut()
+            .map(|r| std::mem::take(&mut r.attachment_refs))
+            .unwrap_or_default();
+        let (attachment_refs, sources, room_copies, attachment_digests) =
+            if !relay_uploads.is_empty() {
+                let digests: Vec<String> = relay_uploads
+                    .iter()
+                    .map(|u| u.digest().to_owned())
+                    .collect();
+                (Some(relay_refs), Vec::new(), Vec::new(), digests)
+            } else {
+                let (refs, sources, copies) = self
+                    .resolve_room_attachments(
+                        &input.session_id,
+                        &input.attachments,
+                        operation,
+                        at,
+                        scope,
+                        &artifacts,
+                    )
+                    .await?;
+                let digests: Vec<String> = sources
+                    .iter()
+                    .map(|s| s.record().payload.digest.clone())
+                    .collect();
+                (refs, sources, copies, digests)
+            };
         let mut published_evidence = Vec::new();
         let mut remote_attachments = Vec::new();
         if let Some(attachments) = &attachment_refs {
-            for (index, (attachment, source)) in attachments.iter().zip(&sources).enumerate() {
+            for (index, (attachment, digest)) in
+                attachments.iter().zip(&attachment_digests).enumerate()
+            {
                 let StorageRef::SessionFile {
                     session_id,
                     relative_path,
@@ -622,7 +646,6 @@ impl Owner {
                     attachment_id: relative_path.clone(),
                 }
                 .format_qualified(local_root)?;
-                let digest = source.record().payload.digest.clone();
                 published_evidence.push(PublishedEvidence {
                     uri,
                     name: attachment.name.clone(),
@@ -635,7 +658,7 @@ impl Owner {
                     name: attachment.name.clone(),
                     mime_type: attachment.mime_type.clone(),
                     bytes: attachment.bytes,
-                    digest,
+                    digest: digest.clone(),
                 });
             }
         }
@@ -669,25 +692,28 @@ impl Owner {
         };
         let hop_limit_exceeded = hop_count.is_some_and(|h| h > MAX_ROOM_AGENT_HOPS);
 
-        // Fetch compact Room context once so every mentioned Agent (local or remote) wakes up already oriented.
-        let context_snapshot = if !input.mentions.is_empty() || !remote.is_empty() {
-            let mut extra = input.mentions.clone();
-            if let Some(exec) = caller_agent {
-                extra.push(exec.session_id.clone());
-            }
-            if let Some(replied) = &replied
-                && let RoomAuthor::Session { execution } = &replied.author
-            {
-                extra.push(execution.session_id.clone());
-            }
-            Some(
-                room.context_snapshot(&input.session_id, RECENT_CONTEXT_MESSAGES, extra)
-                    .await
-                    .map_err(|error| error.to_string())?,
-            )
-        } else {
-            None
-        };
+        // Fetch compact Room context once so every mentioned Agent wakes up already oriented.
+        // Never fetch or export Room history across Roots for incognito Rooms.
+        let is_incognito = session.configuration.incognito;
+        let context_snapshot =
+            if !input.mentions.is_empty() || (!remote.is_empty() && !is_incognito) {
+                let mut extra = input.mentions.clone();
+                if let Some(exec) = caller_agent {
+                    extra.push(exec.session_id.clone());
+                }
+                if let Some(replied) = &replied
+                    && let RoomAuthor::Session { execution } = &replied.author
+                {
+                    extra.push(execution.session_id.clone());
+                }
+                Some(
+                    room.context_snapshot(&input.session_id, RECENT_CONTEXT_MESSAGES, extra)
+                        .await
+                        .map_err(|error| error.to_string())?,
+                )
+            } else {
+                None
+            };
 
         let names: HashMap<&str, &RoomMember> = context_snapshot
             .as_ref()
@@ -805,10 +831,19 @@ impl Owner {
                         )
                     })
                     .collect();
+                let target_uploads: Vec<PreparedUpload> = relay_uploads
+                    .iter()
+                    .map(|upload| {
+                        upload
+                            .clone_for_session(target.clone(), at)
+                            .map_err(|e| e.to_string())
+                    })
+                    .collect::<Result<_, _>>()?;
                 let mut forwarded = base_forwarded.clone();
                 if let Some(snap) = &context_snapshot {
                     let envelope = build_room_context_envelope(
                         &input.session_id,
+                        &message_id,
                         &room_title,
                         &room_workspace,
                         snap,
@@ -822,11 +857,27 @@ impl Owner {
                         forwarded.text = format!("{envelope}\n\n{}", forwarded.text);
                     }
                 }
-                for (attachment, copy) in forwarded.attachments.iter_mut().flatten().zip(&copies) {
-                    attachment.storage_ref = StorageRef::SessionFile {
-                        session_id: target.clone(),
-                        relative_path: copy.artifact().id.clone(),
-                    };
+                if !target_uploads.is_empty() {
+                    for (attachment, upload) in forwarded
+                        .attachments
+                        .iter_mut()
+                        .flatten()
+                        .zip(&target_uploads)
+                    {
+                        attachment.storage_ref = StorageRef::SessionFile {
+                            session_id: target.clone(),
+                            relative_path: upload.artifact().id.clone(),
+                        };
+                    }
+                } else {
+                    for (attachment, copy) in
+                        forwarded.attachments.iter_mut().flatten().zip(&copies)
+                    {
+                        attachment.storage_ref = StorageRef::SessionFile {
+                            session_id: target.clone(),
+                            relative_path: copy.artifact().id.clone(),
+                        };
+                    }
                 }
                 let send_for_target = |delivery| Send {
                     session_id: target.clone(),
@@ -878,7 +929,7 @@ impl Owner {
                         )
                         .await?;
                 }
-                Ok((admission, copies))
+                Ok((admission, copies, target_uploads))
             }
             .await;
             match admission {
@@ -888,6 +939,7 @@ impl Owner {
                         mut statement,
                     },
                     copies,
+                    target_uploads,
                 )) => {
                     // A multi-target post settles under each target's SQL fence. Never
                     // retain one session mutex while preparing another target.
@@ -899,6 +951,7 @@ impl Owner {
                         RoomTarget {
                             admission: *statement,
                             copies,
+                            uploads: target_uploads,
                             artifacts: artifacts.clone(),
                             writer: writer.clone(),
                         },
@@ -908,8 +961,8 @@ impl Owner {
                         message_id,
                     });
                 }
-                Ok((PreparedSend::Returned(SendResult::Rejected { reason, .. }), _)) => deliveries
-                    .push(RoomDelivery::Rejected {
+                Ok((PreparedSend::Returned(SendResult::Rejected { reason, .. }), _, _)) => {
+                    deliveries.push(RoomDelivery::Rejected {
                         session_id: target.clone(),
                         reason: match reason {
                             SendRejection::ModelUnavailable => "agent_model_unavailable",
@@ -921,8 +974,9 @@ impl Owner {
                             }
                         }
                         .into(),
-                    }),
-                Ok((PreparedSend::Returned(SendResult::NotYourWorker { .. }), _)) => deliveries
+                    })
+                }
+                Ok((PreparedSend::Returned(SendResult::NotYourWorker { .. }), _, _)) => deliveries
                     .push(RoomDelivery::Rejected {
                         session_id: target.clone(),
                         reason: "agent_not_your_worker".into(),
@@ -985,22 +1039,31 @@ impl Owner {
                 operation.operation,
                 &["room", &input.session_id, &root, &target],
             );
-            let context_envelope = context_snapshot.as_ref().map(|snap| {
-                build_room_context_envelope(
-                    &input.session_id,
-                    &room_title,
-                    &room_workspace,
-                    snap,
-                    Some(&root),
-                    &target,
-                    &all_mentions_for_remote,
-                    &names,
-                    Some(local_root),
-                )
-            });
-            let wake_message = match &reply_quote_prefix {
-                Some(prefix) => format!("{prefix}{}", input.message),
-                None => input.message.clone(),
+            let context_envelope = if is_incognito {
+                None
+            } else {
+                context_snapshot.as_ref().map(|snap| {
+                    build_room_context_envelope(
+                        &input.session_id,
+                        &message_id,
+                        &room_title,
+                        &room_workspace,
+                        snap,
+                        Some(&root),
+                        &target,
+                        &all_mentions_for_remote,
+                        &names,
+                        Some(local_root),
+                    )
+                })
+            };
+            let wake_message = if is_incognito {
+                input.message.clone()
+            } else {
+                match &reply_quote_prefix {
+                    Some(prefix) => format!("{prefix}{}", input.message),
+                    None => input.message.clone(),
+                }
             };
             let request = outgoing(Operation {
                 op_id,
@@ -1053,6 +1116,7 @@ impl Owner {
                     owner: self.run_owner(),
                     inbox: relay.map(|relay| relay.inbox),
                     outgoing_requests,
+                    relay_uploads,
                     room_copies,
                     artifacts,
                     writer: writer.clone(),
@@ -1195,6 +1259,7 @@ fn truncate_inline(text: &str, max_chars: usize) -> String {
 #[allow(clippy::too_many_arguments)]
 fn build_room_context_envelope(
     room_id: &str,
+    source_message_id: &str,
     room_title: &str,
     room_workspace: &str,
     snap: &RoomContextSnapshot,
@@ -1288,6 +1353,7 @@ fn build_room_context_envelope(
         let reply_hint = serde_json::json!({
             "rootId": qualify_root,
             "sessionId": room_id,
+            "replyTo": source_message_id,
             "message": "...",
         });
         out.push_str(&format!(
@@ -1393,6 +1459,7 @@ struct RoomPost {
     owner: RunOwner,
     inbox: Option<Inbox>,
     outgoing_requests: Vec<(Outgoing, RemoteMemberStatement)>,
+    relay_uploads: Vec<PreparedUpload>,
     room_copies: Vec<CopyArtifact>,
     artifacts: ArtifactStore,
     writer: maka_event_log::root_store::DataWriter,
@@ -1415,6 +1482,9 @@ impl Statement for RoomPost {
             .iter()
             .flat_map(|(_, statement)| statement.retain())
             .collect();
+        for upload in &self.relay_uploads {
+            retained.extend(upload.retain());
+        }
         for copy in &self.room_copies {
             retained.extend(
                 self.artifacts
@@ -1441,6 +1511,11 @@ impl Statement for RoomPost {
         let mut notification = maka_event_log::writeback::Notification::NONE;
         let mut changed = false;
         let mut post = self.post.clone();
+        for upload in &self.relay_uploads {
+            let uploaded = upload.execute(connection)?;
+            changed |= uploaded.changed;
+            notification = notification.combine(uploaded.notification);
+        }
         for copy in &self.room_copies {
             let copied = self
                 .artifacts
@@ -1507,6 +1582,7 @@ impl Statement for RoomPost {
 struct RoomTarget {
     admission: PreparedAgentSend,
     copies: Vec<CopyArtifact>,
+    uploads: Vec<PreparedUpload>,
     artifacts: ArtifactStore,
     writer: maka_event_log::root_store::DataWriter,
 }
@@ -1521,6 +1597,9 @@ impl Statement for RoomTarget {
 
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
         let mut retained = self.admission.retain();
+        for upload in &self.uploads {
+            retained.extend(upload.retain());
+        }
         for copy in &self.copies {
             retained.extend(
                 self.artifacts
@@ -1537,6 +1616,11 @@ impl Statement for RoomTarget {
     ) -> Result<Prepared<Self::Value>, StoreError> {
         let mut changed = false;
         let mut notification = maka_event_log::writeback::Notification::NONE;
+        for upload in &self.uploads {
+            let uploaded = upload.execute(connection)?;
+            changed |= uploaded.changed;
+            notification = notification.combine(uploaded.notification);
+        }
         for copy in &self.copies {
             let copied = self
                 .artifacts

@@ -1813,9 +1813,13 @@ function RoomMembersDialog(props: {
   const [remoteAgents, setRemoteAgents] = useState<
     Array<{ id: string; title: string; workspacePath: string }>
   >([]);
+  const [remoteNextCursor, setRemoteNextCursor] = useState<string | null>(null);
   const [loadingRemote, setLoadingRemote] = useState(false);
+  const [loadingMoreRemote, setLoadingMoreRemote] = useState(false);
+  const [candidateQuery, setCandidateQuery] = useState('');
   const [busyKey, setBusyKey] = useState<string | null>(null);
   const [dialogError, setDialogError] = useState('');
+  const remoteRequestSeqRef = useRef(0);
 
   const availableHosts = useMemo(() => {
     const others = props.hosts.filter(
@@ -1831,29 +1835,35 @@ function RoomMembersDialog(props: {
 
   useEffect(() => {
     if (!props.open) return;
+    const seq = ++remoteRequestSeqRef.current;
     setDialogError('');
+    setRemoteNextCursor(null);
+    setLoadingMoreRemote(false);
     if (selectedRootId === props.host.rootId) {
       setRemoteAgents([]);
+      setLoadingRemote(false);
       return;
     }
-    let cancelled = false;
+    const query = candidateQuery.trim() || null;
     setLoadingRemote(true);
     void props.rpc
       .agentQuery('sessionList', {
         rootId: selectedRootId,
         kind: 'agent',
+        query,
         limit: 50,
       })
       .then((res) => {
-        if (cancelled) return;
+        if (seq !== remoteRequestSeqRef.current) return;
         setRemoteAgents(
           (res.sessions ?? [])
             .filter((s) => !s.archived && s.kind === 'agent')
             .map((s) => ({ id: s.id, title: s.title, workspacePath: s.workspacePath })),
         );
+        setRemoteNextCursor(res.nextCursor ?? null);
       })
       .catch((cause) => {
-        if (cancelled) return;
+        if (seq !== remoteRequestSeqRef.current) return;
         if (cause instanceof HostOfflineError) {
           props.onOffline(cause.code);
           return;
@@ -1862,25 +1872,81 @@ function RoomMembersDialog(props: {
         setDialogError(cause instanceof Error ? cause.message : String(cause));
       })
       .finally(() => {
-        if (!cancelled) setLoadingRemote(false);
+        if (seq === remoteRequestSeqRef.current) setLoadingRemote(false);
       });
     return () => {
-      cancelled = true;
+      remoteRequestSeqRef.current += 1;
     };
-  }, [props.open, selectedRootId, props.host.rootId, props.rpc, props.onOffline]);
+  }, [props.open, selectedRootId, candidateQuery, props.host.rootId, props.rpc, props.onOffline]);
+
+  const loadMoreRemoteAgents = async () => {
+    if (!remoteNextCursor || loadingMoreRemote || selectedRootId === props.host.rootId) return;
+    const seq = remoteRequestSeqRef.current;
+    setLoadingMoreRemote(true);
+    setDialogError('');
+    try {
+      const res = await props.rpc.agentQuery('sessionList', {
+        rootId: selectedRootId,
+        kind: 'agent',
+        query: candidateQuery.trim() || null,
+        cursor: remoteNextCursor,
+        limit: 50,
+      });
+      if (seq !== remoteRequestSeqRef.current) return;
+      const incoming = (res.sessions ?? [])
+        .filter((s) => !s.archived && s.kind === 'agent')
+        .map((s) => ({ id: s.id, title: s.title, workspacePath: s.workspacePath }));
+      setRemoteAgents((prev) => {
+        const seen = new Set(prev.map((item) => item.id));
+        const merged = [...prev];
+        for (const item of incoming) {
+          if (!seen.has(item.id)) {
+            seen.add(item.id);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      setRemoteNextCursor(res.nextCursor ?? null);
+    } catch (cause) {
+      if (seq !== remoteRequestSeqRef.current) return;
+      if (cause instanceof HostOfflineError) {
+        props.onOffline(cause.code);
+        return;
+      }
+      setDialogError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      if (seq === remoteRequestSeqRef.current) setLoadingMoreRemote(false);
+    }
+  };
 
   const candidates = useMemo(() => {
     const isLocal = selectedRootId === props.host.rootId;
+    const queryLower = candidateQuery.trim().toLowerCase();
     const raw = isLocal
       ? props.localSessions
-          .filter((s) => s.kind === 'agent' && !s.archived)
+          .filter((s) => {
+            if (s.kind !== 'agent' || s.archived) return false;
+            if (!queryLower) return true;
+            return (
+              s.title.toLowerCase().includes(queryLower) ||
+              s.workspace.path.toLowerCase().includes(queryLower)
+            );
+          })
           .map((s) => ({ id: s.id, title: s.title, workspacePath: s.workspace.path }))
       : remoteAgents;
     return raw.filter((item) => {
       const key = isLocal ? item.id : `maka://root/${selectedRootId}/session/${item.id}`;
       return !memberKeys.has(key);
     });
-  }, [selectedRootId, props.host.rootId, props.localSessions, remoteAgents, memberKeys]);
+  }, [
+    selectedRootId,
+    candidateQuery,
+    props.host.rootId,
+    props.localSessions,
+    remoteAgents,
+    memberKeys,
+  ]);
 
   const addMember = async (candidate: { id: string; title: string }) => {
     const isLocal = selectedRootId === props.host.rootId;
@@ -2013,7 +2079,16 @@ function RoomMembersDialog(props: {
             )}
           </div>
 
-          {loadingRemote ? (
+          <input
+            type="search"
+            value={candidateQuery}
+            onChange={(e) => setCandidateQuery(e.target.value)}
+            placeholder={props.tr('Search')}
+            aria-label={props.tr('Search')}
+            className="h-8 w-full rounded-[8px] border border-line bg-panel px-2.5 text-xs text-ink placeholder:text-muted outline-none focus-visible:border-accent"
+          />
+
+          {selectedRootId !== props.host.rootId && loadingRemote ? (
             <div className="flex justify-center py-4">
               <Loader2 className="h-4 w-4 animate-spin text-muted" />
             </div>
@@ -2054,6 +2129,18 @@ function RoomMembersDialog(props: {
                   </button>
                 );
               })}
+              {selectedRootId !== props.host.rootId && remoteNextCursor && (
+                <div className="flex justify-center pt-1">
+                  <button
+                    type="button"
+                    disabled={loadingMoreRemote}
+                    onClick={() => void loadMoreRemoteAgents()}
+                    className="h-7 rounded-[7px] bg-card px-3 text-[11px] font-medium text-secondary hover:bg-card-raised hover:text-ink disabled:opacity-40"
+                  >
+                    {loadingMoreRemote ? props.tr('Loading…') : props.tr('Load more')}
+                  </button>
+                </div>
+              )}
             </div>
           )}
         </div>

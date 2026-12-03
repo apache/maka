@@ -58,6 +58,7 @@ pub struct Filter {
     pub needs_you_only: bool,
     pub room: Option<bool>,
     pub side: SideQuestions,
+    pub exclude_incognito: bool,
 }
 /// Which sessions a read keeps with respect to side questions.
 #[derive(Clone, Debug, Serialize)]
@@ -245,6 +246,7 @@ impl SessionCatalog {
                     needs_you_only: false,
                     room: None,
                     side: SideQuestions::Any,
+                    exclude_incognito: false,
                 },
                 1,
             )

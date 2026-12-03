@@ -1510,9 +1510,10 @@ impl maka_host_runtime::application::NativeOwner for Agent {
 pub(crate) async fn catalog_page_for_tool(
     owner: &Owner,
     input: &List,
+    exclude_incognito: bool,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<SessionPage, String> {
-    catalog_page(owner, input, stop).await
+    catalog::catalog_page_filtered(owner, input, exclude_incognito, stop).await
 }
 pub(crate) async fn history_observation_for_tool(
     owner: &Owner,

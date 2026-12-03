@@ -408,6 +408,7 @@ impl Owner {
                     scope: list_scope.clone(),
                     title_query: String::new(),
                 },
+                exclude_incognito,
                 &scope.cancellation,
             )
             .await

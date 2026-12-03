@@ -49,7 +49,7 @@ pub(super) async fn catalog_scope(owner: &Owner, input: &List) -> Result<Catalog
     })
 }
 
-pub(super) fn catalog_filter(input: &List) -> Filter {
+pub(super) fn catalog_filter(input: &List, exclude_incognito: bool) -> Filter {
     Filter {
         base: maka_event_log::sessions::CatalogFilter {
             roots_only: input.roots_only,
@@ -63,13 +63,17 @@ pub(super) fn catalog_filter(input: &List) -> Filter {
             SessionListScope::SideQuestions { session_id } => SideQuestions::Of(session_id.clone()),
             _ => SideQuestions::Hidden,
         },
+        exclude_incognito,
     }
 }
 
 pub(super) async fn catalog_revision(owner: &Owner, input: &List) -> Result<String, String> {
     owner
         .canonical_catalog()?
-        .revision(catalog_scope(owner, input).await?, catalog_filter(input))
+        .revision(
+            catalog_scope(owner, input).await?,
+            catalog_filter(input, false),
+        )
         .await
         .map_err(catalog_error)
 }
@@ -77,6 +81,15 @@ pub(super) async fn catalog_revision(owner: &Owner, input: &List) -> Result<Stri
 pub(super) async fn catalog_page(
     owner: &Owner,
     input: &List,
+    stop: &tokio_util::sync::CancellationToken,
+) -> Result<SessionPage, String> {
+    catalog_page_filtered(owner, input, false, stop).await
+}
+
+pub(super) async fn catalog_page_filtered(
+    owner: &Owner,
+    input: &List,
+    exclude_incognito: bool,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<SessionPage, String> {
     let (revision, position) = match &input.position {
@@ -101,7 +114,7 @@ pub(super) async fn catalog_page(
             catalog_scope(owner, input).await?,
             revision,
             position,
-            catalog_filter(input),
+            catalog_filter(input, exclude_incognito),
             32,
         )
         .await

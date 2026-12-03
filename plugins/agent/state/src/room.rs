@@ -1652,11 +1652,11 @@ fn enrich_messages(
     let mut remote_reply_stmt = c.prepare_cached(
         "SELECT message FROM agent_room_messages
          WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
-           AND (reply_to=?4 OR reply_to IS NULL)
+           AND reply_to=?4
            AND json_extract(body_json, '$.author.kind')='remote'
            AND json_extract(body_json, '$.author.rootId')=?5
            AND json_extract(body_json, '$.author.sessionId')=?6
-         ORDER BY (reply_to=?4) DESC, sequence ASC
+         ORDER BY sequence ASC
          LIMIT 1",
     )?;
     let mut remote_receipt = c.prepare_cached(

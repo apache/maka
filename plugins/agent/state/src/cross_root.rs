@@ -214,14 +214,36 @@ pub struct OutboxBatch {
 pub struct NextOutgoingPerRoot {
     pub owner: RunOwner,
     pub now: i64,
+    pub exclude_roots: Vec<String>,
+    pub limit: usize,
 }
 
 impl Query for NextOutgoingPerRoot {
     type Output = OutboxBatch;
 
     fn execute(self, db: &Connection) -> Result<Self::Output, StoreError> {
+        use rusqlite::{params_from_iter, types::Value as SqlValue};
         let owner = serde_json::to_string(&self.owner)?;
-        let mut ready_stmt = db.prepare_cached(
+        let limit = self.limit.clamp(1, 16);
+        let exclude_clause = if self.exclude_roots.is_empty() {
+            String::new()
+        } else {
+            let slots = (0..self.exclude_roots.len())
+                .map(|i| format!("?{}", i + 3))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                " AND COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'), '') NOT IN ({slots})"
+            )
+        };
+        let mut base_params: Vec<SqlValue> = Vec::with_capacity(self.exclude_roots.len() + 3);
+        base_params.push(owner.into());
+        base_params.push(self.now.into());
+        for root in &self.exclude_roots {
+            base_params.push(root.clone().into());
+        }
+        let limit_param_idx = base_params.len() + 1;
+        let ready_sql = format!(
             "SELECT op_id, COALESCE(target_root, json_extract(request_json, '$.operation.targetRoot'), ''),
                     room, next_attempt, attempts, request_json
              FROM (
@@ -231,37 +253,42 @@ impl Query for NextOutgoingPerRoot {
                             ORDER BY next_attempt ASC, op_id ASC
                         ) AS rn
                  FROM agent_cross_root_outbox
-                 WHERE owner=?1 AND next_attempt IS NOT NULL AND next_attempt <= ?2
+                 WHERE owner=?1 AND next_attempt IS NOT NULL AND next_attempt <= ?2{exclude_clause}
              )
              WHERE rn = 1
              ORDER BY next_attempt ASC, op_id ASC
-             LIMIT 16",
-        )?;
+             LIMIT ?{limit_param_idx}"
+        );
+        let mut ready_params = base_params.clone();
+        ready_params.push((limit as i64).into());
         let mut ready = Vec::new();
-        let mut rows = ready_stmt.query(params![owner, self.now])?;
-        while let Some(row) = rows.next()? {
-            let op_id: String = row.get(0)?;
-            let target_root: String = row.get(1)?;
-            let room: Option<String> = row.get(2)?;
-            let next_attempt: i64 = row.get(3)?;
-            let attempts = u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(u32::MAX);
-            let raw: String = row.get(5)?;
-            ready.push(PendingOutboxEntry {
-                op_id,
-                target_root,
-                room,
-                next_attempt,
-                attempts,
-                request: serde_json::from_str(&raw)?,
-            });
+        {
+            let mut ready_stmt = db.prepare(&ready_sql)?;
+            let mut rows = ready_stmt.query(params_from_iter(ready_params))?;
+            while let Some(row) = rows.next()? {
+                let op_id: String = row.get(0)?;
+                let target_root: String = row.get(1)?;
+                let room: Option<String> = row.get(2)?;
+                let next_attempt: i64 = row.get(3)?;
+                let attempts = u32::try_from(row.get::<_, i64>(4)?.max(0)).unwrap_or(u32::MAX);
+                let raw: String = row.get(5)?;
+                ready.push(PendingOutboxEntry {
+                    op_id,
+                    target_root,
+                    room,
+                    next_attempt,
+                    attempts,
+                    request: serde_json::from_str(&raw)?,
+                });
+            }
         }
+        let wake_sql = format!(
+            "SELECT MIN(next_attempt) FROM agent_cross_root_outbox
+             WHERE owner=?1 AND next_attempt IS NOT NULL AND next_attempt > ?2{exclude_clause}"
+        );
         let next_wake_at: Option<i64> = db
-            .query_row(
-                "SELECT MIN(next_attempt) FROM agent_cross_root_outbox
-                 WHERE owner=?1 AND next_attempt IS NOT NULL AND next_attempt > ?2",
-                params![owner, self.now],
-                |row| row.get(0),
-            )
+            .prepare(&wake_sql)?
+            .query_row(params_from_iter(base_params), |row| row.get(0))
             .optional()?
             .flatten();
         Ok(OutboxBatch {

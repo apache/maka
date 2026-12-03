@@ -33,6 +33,7 @@ const ROOM_MARKER: &str = "Please review the cross-Root evidence.";
 struct Routes {
     peers: StdMutex<BTreeMap<String, HostClient>>,
     online_tx: tokio::sync::broadcast::Sender<String>,
+    slow_root: StdMutex<Option<(String, Arc<tokio::sync::Notify>)>>,
     lost_ack: StdMutex<Option<(Value, Value)>>,
     accepted: tokio::sync::Notify,
     direct_send_ack: StdMutex<Option<tokio::sync::oneshot::Receiver<()>>>,
@@ -45,6 +46,7 @@ impl Default for Routes {
         Self {
             peers: StdMutex::default(),
             online_tx,
+            slow_root: StdMutex::default(),
             lost_ack: StdMutex::default(),
             accepted: tokio::sync::Notify::new(),
             direct_send_ack: StdMutex::default(),
@@ -178,6 +180,16 @@ impl RootRouter for Routes {
         _mutation: Option<Uuid>,
     ) -> BoxFuture<'a, Result<Value, RootCallError>> {
         Box::pin(async move {
+            let slow_gate = self
+                .slow_root
+                .lock()
+                .unwrap()
+                .as_ref()
+                .filter(|(slow, _)| slow == root)
+                .map(|(_, notify)| notify.clone());
+            if let Some(gate) = slow_gate {
+                gate.notified().await;
+            }
             let action = input.pointer("/operation/action");
             let kind = action.and_then(|action| action["kind"].as_str());
             let value = self
@@ -341,6 +353,8 @@ async fn two_hosts_relay_room_work_replay_and_read_published_evidence() -> TestR
             .query(maka_agent_state::cross_root::NextOutgoingPerRoot {
                 owner: owner_a.run_owner(),
                 now: i64::MAX,
+                exclude_roots: Vec::new(),
+                limit: 16,
             }).await?;
         let pending = batch.ready.into_iter().next()
             .ok_or("Room post has no persisted outbox request")?;
@@ -690,8 +704,10 @@ async fn cross_root_attachments_list_read_pagination_and_per_root_outbox() -> Te
             "remote sessionList leaked incognito session: {remote_list}"
         );
 
-        // 3. Per-root outbox concurrency: offline Root C never stalls online Root B.
+        // 3. Per-root outbox concurrency: a HANGING slow Root C never stalls Root B's 1st OR 2nd wake.
         let offline_root_c = "c".repeat(64);
+        let slow_release = Arc::new(tokio::sync::Notify::new());
+        *routes.slow_root.lock().unwrap() = Some((offline_root_c.clone(), slow_release.clone()));
         let offline_uri = format!("maka://root/{offline_root_c}/session/offline_worker");
         let posted = call(
             client_a,
@@ -705,10 +721,13 @@ async fn cross_root_attachments_list_read_pagination_and_per_root_outbox() -> Te
         .await?;
         assert_eq!(posted["kind"], "posted", "{posted}");
 
-        // Worker B receives its wake immediately despite offline_root_c failing in the outbox.
-        let (prompt, reply) = model_b.next().await?;
+        // Worker B receives its 1st wake while Root C's RPC is still actively hanging in-flight.
+        let (prompt, reply) = tokio::time::timeout(Duration::from_secs(10), model_b.next())
+            .await
+            .map_err(|_| "slow Root C blocked Root B's first wake")??;
         assert!(prompt.to_string().contains("<room_context>"), "{prompt}");
         assert!(prompt.to_string().contains("Linux Workstation · GPU Worker"), "{prompt}");
+        assert!(prompt.to_string().contains(posted["messageId"].as_str().unwrap()), "{prompt}");
 
         // 4. Bidirectional streaming attachment (Action::Send from Worker B -> Room A) + SHA-256 dedup.
         const REPORT: &[u8] = b"Remote GPU benchmark: 99.9% pass\n";
@@ -791,13 +810,274 @@ async fn cross_root_attachments_list_read_pagination_and_per_root_outbox() -> Te
             p2["content"]["attachments"][0]["storageRef"]["relativePath"],
             "repeated cross-root attachment should deduplicate to the same local artifact ID"
         );
-        // Verify offline_root_c is still queued while worker_b settled cleanly.
-        let orig = items_a.iter().find(|p| p["id"] == posted["messageId"]).unwrap();
-        let states = orig["deliveryStates"].as_array().unwrap();
+        // Verify B6: Worker B's unrelated posts (replyTo: null) do NOT mark original wake as Replied.
+        loop {
+            let h = call(
+                client_a,
+                "agent",
+                "history",
+                json!({ "sessionId": room, "position": { "kind": "tail" } }),
+            )
+            .await?;
+            let orig = h["page"]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["id"] == posted["messageId"])
+                .unwrap();
+            let states = orig["deliveryStates"].as_array().unwrap();
+            if states.iter().any(|s| s["sessionId"] == worker_b_uri && s["kind"] == "silent") {
+                assert!(
+                    states.iter().any(|s| s["sessionId"] == offline_uri && s["kind"] == "queued"),
+                    "slow offline root should remain queued: {states:?}"
+                );
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        // Verify B5 (second wake to B while slow Root C is STILL hanging) + B6 (explicit replyTo marks Replied).
+        let posted2 = call(
+            client_a,
+            "agent",
+            "send",
+            json!({
+                "sessionId": room,
+                "message": format!("SECOND_WAKE_WHILE_C_HANGS [@GPU]({worker_b_uri})"),
+            }),
+        )
+        .await?;
+        let (prompt2, reply_b2) = tokio::time::timeout(Duration::from_secs(10), model_b.next())
+            .await
+            .map_err(|_| "slow Root C blocked Root B's second wake")??;
+        assert!(prompt2.to_string().contains("SECOND_WAKE_WHILE_C_HANGS"), "{prompt2}");
+        // Reply explicitly with replyTo so deliveryStates transitions to Replied.
+        reply_b2.send_plan(tool_response(
+            "SessionSend",
+            json!({
+                "rootId": root_a,
+                "sessionId": room,
+                "replyTo": posted2["messageId"],
+                "message": "Explicit threaded reply.",
+                "onComplete": "none",
+            }),
+        ));
+        let (_, reply_b2_done) = model_b.next().await?;
+        reply_b2_done.reply_text("Threaded reply sent.");
+        let h_replied = call(
+            client_a,
+            "agent",
+            "history",
+            json!({ "sessionId": room, "position": { "kind": "tail" } }),
+        )
+        .await?;
+        let post2_entry = h_replied["page"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == posted2["messageId"])
+            .unwrap();
         assert!(
-            states.iter().any(|s| s["sessionId"] == offline_uri && s["kind"] == "queued"),
-            "offline root should remain queued: {states:?}"
+            post2_entry["deliveryStates"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["sessionId"] == worker_b_uri && s["kind"] == "replied"),
+            "explicit replyTo must mark deliveryState as replied: {post2_entry}"
         );
+        // Release slow Root C so it fails cleanly into backoff.
+        routes.slow_root.lock().unwrap().take();
+        slow_release.notify_waiters();
+
+        // Verify B4: rejected Action::Send with attachment leaves ZERO orphan UserUpload in Room A.
+        let orphan_bytes = b"orphan-check-payload";
+        let orphan_digest = content_digest(orphan_bytes);
+        let orphan_manifest = maka_agent_api::contract::cross_root::CrossRootAttachment {
+            key: "att_0".into(),
+            source_artifact_id: "src_orphan".into(),
+            name: "orphan.txt".into(),
+            mime_type: "text/plain".into(),
+            bytes: orphan_bytes.len() as u64,
+            digest: orphan_digest.clone(),
+        };
+        let mut orphan_bundle = Vec::new();
+        orphan_bundle.extend_from_slice(&(5u32).to_le_bytes());
+        orphan_bundle.extend_from_slice(b"att_0");
+        orphan_bundle.extend_from_slice(&(orphan_bytes.len() as u64).to_le_bytes());
+        orphan_bundle.extend_from_slice(orphan_bytes);
+        let bad_send_op = maka_agent_api::contract::cross_root::Operation {
+            op_id: Uuid::new_v4(),
+            source_root: root_b.clone(),
+            target_root: root_a.clone(),
+            hop_count: 0,
+            action: maka_agent_api::contract::cross_root::Action::Send {
+                input: Box::new(serde_json::from_value(json!({
+                    "sessionId": room,
+                    "message": "Should fail on missing replyTo",
+                    "replyTo": "missing-message-id",
+                    "onComplete": "none",
+                }))?),
+                caller: None,
+                attachments: vec![orphan_manifest],
+            },
+        };
+        let bad_digest = content_digest(&serde_json::to_vec(&bad_send_op)?);
+        let bad_res = routes
+            .transmit(
+                &root_a,
+                ENDPOINT,
+                DELIVER,
+                serde_json::to_value(DeliveryRequest {
+                    operation: bad_send_op,
+                    request_digest: bad_digest,
+                })?,
+                Attachments::from([(
+                    "attachments".into(),
+                    maka_capabilities::call::immutable_bytes("attachments".into(), orphan_bundle),
+                )]),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_res.to_string().contains("agent_room_reply_unavailable"), "{bad_res}");
+        let owner_a = a.captured.lock().unwrap().clone().unwrap();
+        let dedup_key = serde_json::to_vec(&(&orphan_digest, "orphan.txt"))?;
+        let orphan_logical = format!("cross_root_{}", &content_digest(&dedup_key)[7..39]);
+        let orphan_art_id = maka_agent_facts::artifact::upload_artifact_id(&room, &orphan_logical);
+        let leaked = owner_a
+            .durable
+            .artifacts()
+            .get(
+                maka_agent_state::artifacts::SessionScope {
+                    owner: owner_a.run_owner(),
+                    session: room.clone(),
+                },
+                orphan_art_id,
+            )
+            .await?;
+        assert!(leaked.is_none(), "rejected Action::Send must not commit orphan UserUpload");
+        drop(owner_a);
+
+        // Verify B1: incognito Room Wake omits historical <room_context> and reply quotes.
+        let secret_room = call(
+            client_a,
+            "agent",
+            "create",
+            json!({
+                "kind": "room",
+                "title": "Incognito Secret Room",
+                "labels": [],
+                "incognito": true,
+                "workspace": { "kind": "directory", "path": paths[0].join("workspace") }
+            }),
+        )
+        .await?;
+        let secret_room_id = secret_room["session"]["id"].as_str().unwrap().to_owned();
+        let secret_msg = call(
+            client_a,
+            "agent",
+            "send",
+            json!({
+                "sessionId": secret_room_id,
+                "message": "SECRET_INCOGNITO_HISTORY_LINE",
+            }),
+        )
+        .await?;
+        call(
+            client_a,
+            "agent",
+            "send",
+            json!({
+                "sessionId": secret_room_id,
+                "replyTo": secret_msg["messageId"],
+                "message": format!("EXPLICIT_CURRENT_MSG [@GPU]({worker_b_uri})"),
+            }),
+        )
+        .await?;
+        let (incog_prompt, incog_reply) = model_b.next().await?;
+        let incog_last = incog_prompt["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .ok_or("incognito prompt missing last message")?
+            .to_string();
+        assert!(incog_last.contains("EXPLICIT_CURRENT_MSG"), "{incog_last}");
+        assert!(
+            !incog_last.contains("SECRET_INCOGNITO_HISTORY_LINE"),
+            "incognito Room history leaked into outbound Wake: {incog_last}"
+        );
+        assert!(
+            !incog_last.contains("<room_context>"),
+            "incognito Room must not emit <room_context> envelope across Roots: {incog_last}"
+        );
+        incog_reply.reply_text("Incognito checked.");
+
+        // Verify B2: Action::Wake with total manifests > 64 MiB degrades gracefully to PublishedEvidence URI.
+        let forty_mib = 40u64 * 1024 * 1024;
+        let big_wake = maka_agent_api::contract::cross_root::Operation {
+            op_id: Uuid::new_v4(),
+            source_root: root_a.clone(),
+            target_root: root_b.clone(),
+            hop_count: 0,
+            action: maka_agent_api::contract::cross_root::Action::Wake {
+                source_room_id: room.clone(),
+                source_message_id: posted["messageId"].as_str().unwrap().to_owned(),
+                target_session_id: worker_b_id.clone(),
+                author: maka_agent_facts::room::RoomAuthor::Human,
+                message: "OVERSIZED_WAKE_FALLBACK".into(),
+                evidence: vec![
+                    maka_agent_facts::room::PublishedEvidence {
+                        uri: format!("maka://root/{root_a}/session/{room}/attachments/big1"),
+                        name: "big1.bin".into(),
+                        digest: format!("sha256:{}", "1".repeat(64)),
+                        bytes: forty_mib,
+                    },
+                    maka_agent_facts::room::PublishedEvidence {
+                        uri: format!("maka://root/{root_a}/session/{room}/attachments/big2"),
+                        name: "big2.bin".into(),
+                        digest: format!("sha256:{}", "2".repeat(64)),
+                        bytes: forty_mib,
+                    },
+                ],
+                context_envelope: None,
+                delivery: Some(maka_agent_api::contract::SendDelivery::Queue),
+                attachments: vec![
+                    maka_agent_api::contract::cross_root::CrossRootAttachment {
+                        key: "att_0".into(),
+                        source_artifact_id: "big1".into(),
+                        name: "big1.bin".into(),
+                        mime_type: "application/octet-stream".into(),
+                        bytes: forty_mib,
+                        digest: format!("sha256:{}", "1".repeat(64)),
+                    },
+                    maka_agent_api::contract::cross_root::CrossRootAttachment {
+                        key: "att_1".into(),
+                        source_artifact_id: "big2".into(),
+                        name: "big2.bin".into(),
+                        mime_type: "application/octet-stream".into(),
+                        bytes: forty_mib,
+                        digest: format!("sha256:{}", "2".repeat(64)),
+                    },
+                ],
+            },
+        };
+        let big_digest = content_digest(&serde_json::to_vec(&big_wake)?);
+        let big_receipt = routes
+            .transmit(
+                &root_b,
+                ENDPOINT,
+                DELIVER,
+                serde_json::to_value(DeliveryRequest {
+                    operation: big_wake,
+                    request_digest: big_digest,
+                })?,
+                Attachments::new(),
+            )
+            .await?;
+        assert_eq!(big_receipt["kind"], "queued", "{big_receipt}");
+        let (big_prompt, big_reply) = model_b.next().await?;
+        assert!(big_prompt.to_string().contains("OVERSIZED_WAKE_FALLBACK"), "{big_prompt}");
+        assert!(big_prompt.to_string().contains("attachments/big1"), "{big_prompt}");
+        assert!(big_prompt.to_string().contains("attachments/big2"), "{big_prompt}");
+        big_reply.reply_text("Fallback URIs received.");
 
         // 5. cross_root::READ root-qualified URIs + ?before= pagination.
         let padding = "x".repeat(600);
