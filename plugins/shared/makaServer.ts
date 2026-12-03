@@ -61,7 +61,10 @@ export type ServerEnrollment = {
   deviceName: string;
 };
 
-export type ServerInvite = Omit<ServerEnrollment, 'deviceName'>;
+export type ServerInviteRole = 'host' | 'device' | 'any';
+export type ServerInvite = Omit<ServerEnrollment, 'deviceName'> & {
+  role?: ServerInviteRole;
+};
 
 const invitePrefix = 'maka://server/v1?';
 
@@ -74,10 +77,18 @@ export function parseServerInviteLink(raw: string): ServerInvite {
   const serverUrl = params.get('url')?.trim() ?? '';
   const inviteToken = params.get('invite')?.trim() ?? '';
   const certSha256 = params.get('pin')?.trim() || undefined;
+  const rawRole = params.get('role')?.trim().toLowerCase();
+  const role: ServerInviteRole | undefined =
+    rawRole === 'host' || rawRole === 'device' || rawRole === 'any' ? rawRole : undefined;
   if (!serverUrl || !inviteToken) {
     throw new Error('Invalid Maka Server invitation link.');
   }
-  return certSha256 ? { serverUrl, inviteToken, certSha256 } : { serverUrl, inviteToken };
+  return {
+    serverUrl,
+    inviteToken,
+    ...(certSha256 ? { certSha256 } : {}),
+    ...(role ? { role } : {}),
+  };
 }
 
 export function formatCompactTime(timestampMs: number, nowMs = Date.now()): string {

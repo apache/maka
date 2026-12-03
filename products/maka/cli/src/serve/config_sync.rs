@@ -97,6 +97,26 @@ pub(super) async fn reset_if_different_server(
     }
 }
 
+/// Remove persisted Server-owned shared-config adoption state when leaving a Maka Server so
+/// previously adopted shared skills are no longer discovered on disk.
+pub(super) async fn clear_adopted(root: &Arc<RootOwner>) -> Result<(), HostError> {
+    let owner = root.clone();
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        owner.validate_current()?;
+        let dir = owner.canonical_path();
+        match std::fs::remove_file(dir.join(maka_skills::SHARED_CONFIG_STATE)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        }
+        #[cfg(unix)]
+        std::fs::File::open(dir)?.sync_all()?;
+        Ok(())
+    })
+    .await??;
+    Ok(())
+}
+
 pub(super) async fn run(
     host: &Arc<Host>,
     root_store: &RootStore,

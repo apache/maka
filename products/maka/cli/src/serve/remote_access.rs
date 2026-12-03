@@ -139,11 +139,7 @@ pub(super) async fn supervise(
                             started.membership,
                             router.clone(),
                         );
-                        ActiveRouting::Builtin(builtin_server::into_running(
-                            started.server_cancel,
-                            started.server_task,
-                            sync,
-                        ))
+                        ActiveRouting::Builtin(started.handle.into_running(sync))
                     }
                     Err(launch_err) => {
                         log::warn!(
@@ -219,6 +215,7 @@ pub(super) async fn supervise(
             }
         },
         ReadyRouting::Background(BackgroundRouting::Joined(membership)) => {
+            host.set_external_server_status(Some(membership.external_status()));
             host.set_builtin_server_status(BuiltinServerStatus {
                 config: BuiltinServerConfig {
                     enabled: false,
@@ -455,11 +452,8 @@ pub(super) async fn supervise(
                                         started.membership,
                                         router.clone(),
                                     );
-                                    routing = ActiveRouting::Builtin(builtin_server::into_running(
-                                        started.server_cancel,
-                                        started.server_task,
-                                        sync,
-                                    ));
+                                    routing =
+                                        ActiveRouting::Builtin(started.handle.into_running(sync));
                                     Ok(redacted)
                                 }
                                 Err(commit_err) => {
@@ -545,11 +539,7 @@ pub(super) async fn supervise(
                                                 router.clone(),
                                             );
                                             routing = ActiveRouting::Builtin(
-                                                builtin_server::into_running(
-                                                    restored.server_cancel,
-                                                    restored.server_task,
-                                                    sync,
-                                                ),
+                                                restored.handle.into_running(sync),
                                             );
                                             let _ = reply.send(Err(err_msg));
                                             continue;
@@ -622,9 +612,9 @@ pub(super) async fn supervise(
                     ));
                     continue;
                 }
-                let membership =
+                let (membership, device_token) =
                     match enroll(host.root_owner(), host.device_identity(), request).await {
-                        Ok(membership) => membership,
+                        Ok(enrolled) => enrolled,
                         Err(error) => {
                             let _ = reply.send(Err(error.to_string()));
                             continue;
@@ -662,7 +652,8 @@ pub(super) async fn supervise(
                 let result = membership
                     .disable_mirror_if_requested()
                     .await
-                    .map(|()| membership.receipt());
+                    .map(|()| membership.receipt_with_device_token(device_token));
+                host.set_external_server_status(Some(membership.external_status()));
                 active_builtin_config.enabled = false;
                 host.set_builtin_server_status(BuiltinServerStatus {
                     config: active_builtin_config.clone(),
@@ -679,6 +670,109 @@ pub(super) async fn supervise(
                     router.clone(),
                 ));
                 let _ = reply.send(result.map_err(|error| error.to_string()));
+            }
+            RemoteAccessCommand::LeaveServer { reply } => {
+                if matches!(routing, ActiveRouting::Builtin(_)) {
+                    let _ = reply.send(Err(
+                        "built-in Maka Server is running; turn it off instead of leaving an external server"
+                            .into(),
+                    ));
+                    continue;
+                }
+                if matches!(routing, ActiveRouting::Override(_)) {
+                    let _ = reply.send(Err(
+                        "relay settings are controlled by the Host command line".into(),
+                    ));
+                    continue;
+                }
+                // Keep routing behind SavedBlockedOnRevocation while tearing down so an early
+                // failure can never allow manual saved relays to start with stale server peer grants.
+                let previous =
+                    std::mem::replace(&mut routing, ActiveRouting::SavedBlockedOnRevocation);
+                if let Err(error) = previous.stop().await {
+                    log::warn!("error stopping managed Maka Server routing on leave: {error}");
+                }
+                let existing_membership =
+                    Membership::load(host.root_owner().canonical_path().to_owned())
+                        .await
+                        .ok()
+                        .flatten();
+                if let Some(existing) = existing_membership.as_ref()
+                    && let Ok(client) = existing.client()
+                {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        client.host_offline(&existing.host_token),
+                    )
+                    .await;
+                }
+                // Clear Server-owned shared-config adoption BEFORE deleting maka-server.json so
+                // membership removal is the final commit point: a failure or crash between the
+                // two operations leaves maka-server.json intact for retry and cannot strand stale
+                // shared skills after restart.
+                if let Err(error) = config_sync::clear_adopted(host.root_owner()).await {
+                    if let Some(existing) = existing_membership {
+                        routing = ActiveRouting::Managed(start_sync(
+                            product,
+                            socket,
+                            &ingress,
+                            &stop,
+                            existing,
+                            router.clone(),
+                        ));
+                    }
+                    let _ = reply.send(Err(format!(
+                        "Failed to clear adopted shared server config before leaving: {error}"
+                    )));
+                    continue;
+                }
+                if let Err(error) = Membership::remove(host.root_owner().clone()).await {
+                    if let Some(existing) = existing_membership {
+                        routing = ActiveRouting::Managed(start_sync(
+                            product,
+                            socket,
+                            &ingress,
+                            &stop,
+                            existing,
+                            router.clone(),
+                        ));
+                    }
+                    let _ = reply.send(Err(error.to_string()));
+                    continue;
+                }
+                let (next_routing, clear_err) =
+                    start_saved_after_clearing_server_peers(host, &router, &ingress, &stop).await;
+                routing = next_routing;
+                if let Some(ce) = clear_err {
+                    let msg = format!(
+                        "Left Maka Server, but failed to revoke server peer grants so manual relay stayed off: {ce}"
+                    );
+                    host.set_builtin_server_status(BuiltinServerStatus {
+                        config: active_builtin_config.clone(),
+                        state: BuiltinServerState::Error,
+                        error: Some(msg.clone()),
+                        ..Default::default()
+                    });
+                    let _ = reply.send(Err(msg));
+                    continue;
+                }
+                host.set_external_server_status(None);
+                host.set_builtin_server_status(BuiltinServerStatus {
+                    config: active_builtin_config.clone(),
+                    state: BuiltinServerState::Stopped,
+                    ..Default::default()
+                });
+                let _ = reply.send(Ok(()));
+            }
+            RemoteAccessCommand::BuiltinServerInvite { request, reply } => {
+                let result = match &routing {
+                    ActiveRouting::Builtin(running) => running
+                        .create_invite(request)
+                        .await
+                        .map_err(|error| error.to_string()),
+                    _ => Err("built-in Maka Server is not running".into()),
+                };
+                let _ = reply.send(result);
             }
         }
     }
@@ -839,9 +933,7 @@ async fn commit_builtin_launch(
     match result {
         Ok(()) => Ok(started),
         Err(err) => {
-            let _ = builtin_server::into_running(started.server_cancel, started.server_task, None)
-                .stop()
-                .await;
+            let _ = started.handle.stop().await;
             Err(err)
         }
     }
@@ -1676,10 +1768,7 @@ mod tests {
         .unwrap();
 
         // Stop A (mirroring interactive Apply), start brand-new self-signed Server B in dir_b.
-        builtin_server::into_running(started_a.server_cancel, started_a.server_task, None)
-            .stop()
-            .await
-            .unwrap();
+        started_a.handle.stop().await.unwrap();
 
         let config_b = BuiltinServerConfig {
             enabled: true,
@@ -1722,10 +1811,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        builtin_server::into_running(started_b.server_cancel, started_b.server_task, None)
-            .stop()
-            .await
-            .unwrap();
+        started_b.handle.stop().await.unwrap();
 
         // Switching to distinct dir B did NOT dirty dir A's TLS identity, so rollback is allowed.
         assert!(
@@ -1761,10 +1847,7 @@ mod tests {
             "Server A's shared-config.json adoption revision must remain intact after failed switch"
         );
 
-        builtin_server::into_running(restored_a.server_cancel, restored_a.server_task, None)
-            .stop()
-            .await
-            .unwrap();
+        restored_a.handle.stop().await.unwrap();
 
         // Same-directory TLS rotation (computed via same_state_directory, including aliases with
         // distinct canonical path strings) must still mark identity_dirty on failure.

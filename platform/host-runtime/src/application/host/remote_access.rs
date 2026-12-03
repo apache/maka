@@ -47,6 +47,14 @@ pub enum ServerTrust {
     LeafSha256([u8; 32]),
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CompanionDeviceJoin {
+    pub peer_id: maka_remote_pairing::directory::ServerPeerId,
+    pub display_name: String,
+    pub proof: String,
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct JoinServer {
@@ -60,6 +68,8 @@ pub struct JoinServer {
     pub no_config_sync: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_insecure_http: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub companion_device: Option<CompanionDeviceJoin>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -71,6 +81,72 @@ pub struct JoinedServer {
     pub relay_urls: Vec<maka_remote_pairing::RelayEndpoint>,
     pub mirror_enabled: bool,
     pub config_sync_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_token: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExternalServerStatus {
+    pub server_url: String,
+    pub mirror_enabled: bool,
+    pub config_sync_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert_sha256: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BuiltinServerInviteRole {
+    Host,
+    Device,
+    Any,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BuiltinServerInviteRequest {
+    pub role: BuiltinServerInviteRole,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default = "default_invite_ttl_secs")]
+    pub ttl_secs: u64,
+    #[serde(default = "default_invite_max_uses")]
+    pub max_uses: u32,
+    #[serde(default)]
+    pub control: bool,
+    /// Optional server instance fence: if set, the Host refuses to mint an invite when
+    /// the running Built-in Server has switched to a different instance_id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_instance_id: Option<String>,
+}
+
+fn default_invite_ttl_secs() -> u64 {
+    3600
+}
+
+fn default_invite_max_uses() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BuiltinServerInvite {
+    pub instance_id: String,
+    pub server_url: String,
+    pub local_api_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_web_url: Option<String>,
+    #[serde(default)]
+    pub allow_insecure_http: bool,
+    pub token: String,
+    pub cert_sha256: Option<String>,
+    pub role: BuiltinServerInviteRole,
+    pub control: bool,
+    pub expires_at_ms: u64,
+    pub max_uses: u32,
+    pub invite_uri: String,
+    pub cli_command: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -174,11 +250,17 @@ pub struct BuiltinServerStatus {
     pub has_relay_auth_token: bool,
     pub state: BuiltinServerState,
     pub web_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_web_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_api_url: Option<String>,
     pub server_url: Option<String>,
     pub cert_sha256: Option<String>,
     pub admin_token: Option<String>,
     pub error: Option<String>,
     pub blocked_reason: Option<BuiltinServerBlockedReason>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_id: Option<String>,
 }
 
 impl BuiltinServerStatus {
@@ -201,9 +283,16 @@ pub enum RemoteAccessCommand {
         request: JoinServer,
         reply: oneshot::Sender<Result<JoinedServer>>,
     },
+    LeaveServer {
+        reply: oneshot::Sender<Result<()>>,
+    },
     UpdateBuiltinServer {
         config: BuiltinServerConfig,
         reply: oneshot::Sender<Result<BuiltinServerStatus>>,
+    },
+    BuiltinServerInvite {
+        request: BuiltinServerInviteRequest,
+        reply: oneshot::Sender<Result<BuiltinServerInvite>>,
     },
 }
 
@@ -220,6 +309,7 @@ struct RuntimeState {
     sas_generation: u64,
     sas: Option<SasNotice>,
     builtin_server: BuiltinServerStatus,
+    external_server: Option<ExternalServerStatus>,
 }
 
 #[derive(Default)]
@@ -285,6 +375,8 @@ pub struct RemoteAccessStatus {
     pub invite_state: Option<PairingInviteState>,
     pub error: Option<String>,
     pub cli_override: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_server: Option<ExternalServerStatus>,
 }
 
 impl Host {
@@ -335,6 +427,10 @@ impl Host {
 
     pub fn set_builtin_server_status(&self, status: BuiltinServerStatus) {
         self.remote_access.state.lock().unwrap().builtin_server = status.redacted();
+    }
+
+    pub fn set_external_server_status(&self, status: Option<ExternalServerStatus>) {
+        self.remote_access.state.lock().unwrap().external_server = status;
     }
 
     pub fn builtin_server_status(&self) -> BuiltinServerStatus {
@@ -464,6 +560,22 @@ impl Host {
             .map_err(|_| "remote access transport stopped before completing enrollment")?
     }
 
+    pub(super) async fn request_server_leave(&self) -> Result<()> {
+        let apply = self
+            .remote_access
+            .apply
+            .get()
+            .ok_or("this Host does not accept Maka Server changes")?;
+        let (reply, receive) = oneshot::channel();
+        apply
+            .send(RemoteAccessCommand::LeaveServer { reply })
+            .await
+            .map_err(|_| "remote access transport is stopping")?;
+        receive
+            .await
+            .map_err(|_| "remote access transport stopped before leaving Maka Server")?
+    }
+
     pub(super) async fn request_builtin_server_update(
         &self,
         config: BuiltinServerConfig,
@@ -481,6 +593,25 @@ impl Host {
         receive
             .await
             .map_err(|_| "remote access transport stopped before updating built-in server")?
+    }
+
+    pub(super) async fn request_builtin_server_invite(
+        &self,
+        request: BuiltinServerInviteRequest,
+    ) -> Result<BuiltinServerInvite> {
+        let apply = self
+            .remote_access
+            .apply
+            .get()
+            .ok_or("this Host does not support a built-in Maka Server")?;
+        let (reply, receive) = oneshot::channel();
+        apply
+            .send(RemoteAccessCommand::BuiltinServerInvite { request, reply })
+            .await
+            .map_err(|_| "remote access transport is stopping")?;
+        receive
+            .await
+            .map_err(|_| "remote access transport stopped before creating built-in server invite")?
     }
 
     pub(super) async fn remote_access_status(
@@ -532,6 +663,7 @@ impl Host {
                 .cloned(),
             error,
             cli_override: state.cli_override,
+            external_server: state.external_server.clone(),
         })
     }
 }

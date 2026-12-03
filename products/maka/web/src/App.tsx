@@ -61,6 +61,18 @@ const TOKEN_STORAGE_KEY = 'maka.web.token';
 const THEME_STORAGE_KEY = 'maka.web.theme';
 const DIRECTORY_POLL_MS = 15_000;
 
+function consumeHashInviteToken(): string {
+  const hash = window.location.hash;
+  if (!hash.startsWith('#invite=')) return '';
+  const raw = hash.slice('#invite='.length);
+  window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  try {
+    return decodeURIComponent(raw).trim();
+  } catch {
+    return '';
+  }
+}
+
 function loadStoredToken(): string | null {
   return localStorage.getItem(TOKEN_STORAGE_KEY) || sessionStorage.getItem(TOKEN_STORAGE_KEY);
 }
@@ -86,6 +98,18 @@ function loadTheme(): ThemePreference {
 }
 
 export function App() {
+  // Always consume and strip any #invite=<token> URL fragment at the entrypoint before
+  // auth branching (both on initial load and on same-document hashchange navigations) so
+  // raw invite tokens never linger in the address bar even when already signed in.
+  const [hashInviteToken, setHashInviteToken] = useState<string>(() => consumeHashInviteToken());
+  useEffect(() => {
+    const onHashChange = () => {
+      const next = consumeHashInviteToken();
+      if (next) setHashInviteToken(next);
+    };
+    window.addEventListener('hashchange', onHashChange);
+    return () => window.removeEventListener('hashchange', onHashChange);
+  }, []);
   const [locale, setLocale] = useState<Locale>(() => detectLocale());
   const [theme, setTheme] = useState<ThemePreference>(() => loadTheme());
   const [token, setToken] = useState<string | null>(() => loadStoredToken());
@@ -127,8 +151,6 @@ export function App() {
     document.documentElement.lang = locale;
   }, [locale]);
 
-  const api = useMemo(() => (token ? new MakaServerApi(token) : null), [token]);
-
   const clearOfflineRoot = useCallback((rootId: string) => {
     setOfflineRoots((prev) => {
       if (!(rootId in prev)) return prev;
@@ -137,6 +159,8 @@ export function App() {
       return next;
     });
   }, []);
+
+  const api = useMemo(() => (token ? new MakaServerApi(token) : null), [token]);
 
   const signOut = useCallback(() => {
     clearStoredToken();
@@ -296,6 +320,7 @@ export function App() {
         locale={locale}
         onChangeLocale={setLocale}
         tr={tr}
+        initialInviteToken={hashInviteToken}
         onAuthenticated={(newToken, me, persist) => {
           saveStoredToken(newToken, persist);
           setWhoami(me);
@@ -476,7 +501,7 @@ export function App() {
               title={tr('Language')}
               value={locale}
               onChange={(e) => setLocale(e.target.value as Locale)}
-              className="max-w-[132px] cursor-pointer truncate bg-transparent pr-1 text-xs font-medium text-inherit focus:outline-none"
+              className="max-w-[132px] cursor-pointer truncate rounded bg-transparent pr-1 text-xs font-medium text-inherit outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-accent focus-visible:outline-offset-2"
             >
               {SUPPORTED_LOCALES.map((entry) => (
                 <option key={entry.tag} value={entry.tag} className="bg-canvas text-ink">

@@ -38,7 +38,7 @@ pub use pairing::{PendingPairing, RedeemedPairing, RelayAuthorization};
 pub use root::{InvalidRootId, RootId};
 pub use server_read::{
     MakaServerReadClient, MirrorReadFilter, MirrorRequest, ServerConnection, ServerDirectory,
-    ServerEnrollment, ServerReadError,
+    ServerEnrollment, ServerReadError, sign_device_enrollment_proof,
 };
 pub use store::{HostProfile, SavedHosts};
 

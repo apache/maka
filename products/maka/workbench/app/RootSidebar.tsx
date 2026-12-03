@@ -208,7 +208,7 @@ export function RootSidebar(props: {
   newConversation(): void;
   creating(): boolean;
   retryCreation(): boolean;
-  connect(): void;
+  connect?(): void;
   configureServer(): void;
   searchServer(): void;
   offline(root: RootInfo): void;
@@ -761,7 +761,6 @@ export function RootSidebar(props: {
         }}
       >
         <SidebarNavRow icon="globe" label={tr('Maka Server')} onPress={props.configureServer} />
-        <SidebarNavRow icon="plus" label={tr('Connect computer')} onPress={props.connect} />
       </View>
     </View>
   );
