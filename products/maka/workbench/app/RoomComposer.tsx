@@ -34,12 +34,14 @@ import {
 } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import type {
+  AgentCreated,
   AgentRoomMember,
   AgentRoomMessage,
   AgentSendDelivery,
   AgentSendResult,
   AgentSession,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import {
   useHost,
   loadDraft,
@@ -81,8 +83,11 @@ import { tr } from './locale';
 import {
   buildRoomMentionChoices,
   extractInlineMentionIds,
+  extractInlineRoleMentions,
   formatInlineMention,
+  formatInlineRoleMention,
   formatRoomPreviewText,
+  replaceInlineRoleMention,
   roomAuthorSession,
   roomMemberId,
   roomAvatarColor,
@@ -99,16 +104,18 @@ import { motionEnabled } from './roomMotion';
 
 export type RoomComposerHandle = { flush(): Promise<void>; reply(message: AgentRoomMessage): void };
 
-type MentionSection = 'all' | 'members' | 'rooms' | 'others';
+type MentionSection = 'all' | 'members' | 'roles' | 'rooms' | 'others';
 
 function choiceSection(entry: RoomMentionChoice): MentionSection {
   if (entry.kind === 'all') return 'all';
+  if (entry.kind === 'role') return 'roles';
   if (entry.kind === 'room') return 'rooms';
   return entry.isMember ? 'members' : 'others';
 }
 
 export function RoomComposer(props: {
   sessionId: string;
+  workspacePath?(): string | undefined;
   members(): readonly AgentRoomMember[];
   waitingMembers?(): readonly AgentRoomMember[];
   streamError?(): string;
@@ -137,6 +144,7 @@ export function RoomComposer(props: {
   const choosing = signal(false);
   const query = signal('');
   const choices = signal<AgentSession[]>([]);
+  const roles = signal<RoleSummary[]>([]);
   const choice = signal(0);
   const searching = signal(false);
   const selection = signal({ start: 0, end: 0 });
@@ -299,10 +307,36 @@ export function RoomComposer(props: {
       editor()?.focus();
     },
   };
+  let roleWatch: { close(): Promise<void> } | null = null;
+  void (async () => {
+    try {
+      const stream = await host.subscribe('agent', 'watchRoles', { sessionId: props.sessionId });
+      if (!alive) {
+        await stream.close().catch(() => {});
+        return;
+      }
+      roleWatch = stream;
+      for (;;) {
+        const snapshot = await stream.next();
+        if (!alive || snapshot === null) break;
+        roles.set(snapshot.roles);
+      }
+    } catch {
+      try {
+        const initial = await host.query('agent', 'roles', { sessionId: props.sessionId });
+        if (alive) roles.set(initial.roles);
+      } catch {
+        // Leave role suggestions empty if the roles catalog is unavailable.
+      }
+    }
+  })();
+
   props.attach(handle);
   cleanup(() => {
     alive = false;
     searchGeneration++;
+    void roleWatch?.close().catch(() => {});
+    roleWatch = null;
     props.attach(null);
   });
 
@@ -333,11 +367,96 @@ export function RoomComposer(props: {
     editor()?.focus();
   };
 
+  const pendingRoleSessions = new Map<string, { id: string; title: string }>();
+
+  const materializeRoleMentions = async () => {
+    const slugs = extractInlineRoleMentions(text());
+    if (slugs.length === 0) return;
+    let nextText = text();
+    const commitDraft = () => {
+      if (nextText !== text()) {
+        text.set(nextText);
+        dirty = true;
+      }
+    };
+    const activeBySlug = new Map(
+      props
+        .members()
+        .filter((member) => !member.unavailable && !member.archived && member.roleSlug)
+        .map((member) => [member.roleSlug!, member] as const),
+    );
+    const catalog = roles();
+    for (const slug of slugs) {
+      const existing = activeBySlug.get(slug);
+      if (existing) {
+        pendingRoleSessions.delete(slug);
+        const id = roomMemberId(existing);
+        nextText = replaceInlineRoleMention(
+          nextText,
+          slug,
+          id,
+          existing.rootId ? props.name(id) : existing.title,
+        );
+        commitDraft();
+        continue;
+      }
+      let spawned = pendingRoleSessions.get(slug);
+      if (!spawned) {
+        let role = catalog.find((item) => !item.overridden && item.slug === slug);
+        if (!role) {
+          const detail = await host.query('agent', 'role', { slug, sessionId: props.sessionId });
+          role = detail?.summary;
+        }
+        if (!role) {
+          throw new Error(tr('Role not found: {slug}', { slug }));
+        }
+        const wsPath = props.workspacePath?.();
+        const workspace =
+          role.workspace === 'worktree' && wsPath
+            ? ({ kind: 'isolated_git', path: wsPath } as const)
+            : ({ kind: 'session', sessionId: props.sessionId } as const);
+        const created = roomResult<AgentCreated>(
+          (
+            await host.control('create', {
+              kind: 'agent',
+              title: role.name,
+              labels: [],
+              role: role.slug,
+              roleLocation: role.location,
+              workspace,
+            })
+          ).reply,
+        );
+        if (created.kind !== 'created') {
+          throw new Error(created.reason ?? created.kind);
+        }
+        spawned = { id: created.session.id, title: created.session.title || role.name };
+        pendingRoleSessions.set(slug, spawned);
+      }
+      roomResult(
+        (
+          await host.control('roomManage', {
+            sessionId: props.sessionId,
+            action: {
+              kind: 'add_members',
+              memberSessionIds: [spawned.id],
+            },
+          })
+        ).reply,
+      );
+      pendingRoleSessions.delete(slug);
+      rememberUsedRole(slug);
+      nextText = replaceInlineRoleMention(nextText, slug, spawned.id, spawned.title);
+      commitDraft();
+    }
+  };
+
   const send = async () => {
     if (!canSend()) return;
     busy.set(true);
     error.set('');
     try {
+      await materializeRoleMentions();
       await flush();
       const id = await reserveSend(client, revision, { delivery: delivery() });
       await accept((await confirmSend(client, id)).reply);
@@ -452,7 +571,9 @@ export function RoomComposer(props: {
       members: props.members(),
       name: props.name,
       sessions: choices(),
+      roles: roles(),
       alreadyMentioned: new Set(effectiveMentions()),
+      alreadyMentionedRoles: new Set(extractInlineRoleMentions(text())),
       query: pickerQuery(),
       allLabel: tr('All room members'),
       allKeywords: tr('room.mention_all_keywords')
@@ -492,7 +613,9 @@ export function RoomComposer(props: {
     const inserted =
       entry.kind === 'all'
         ? entry.ids.map((id) => formatInlineMention(id, props.name(id))).join('')
-        : formatInlineMention(entry.id, entry.title, entry.kind);
+        : entry.kind === 'role'
+          ? formatInlineRoleMention(entry.slug, entry.title)
+          : formatInlineMention(entry.id, entry.title, entry.kind);
 
     if (token) {
       const sep = token.start > 0 && !/\s/.test(current[token.start - 1]!) ? ' ' : '';
@@ -727,16 +850,23 @@ export function RoomComposer(props: {
                     const prev = index() > 0 ? visibleChoices()[index() - 1] : undefined;
                     if (prev && choiceSection(prev) === section) return null;
                     if (section === 'members') return tr('Room members');
+                    if (section === 'roles') return tr('Roles');
                     if (section === 'rooms') return tr('Rooms');
                     return tr('Other conversations');
                   };
-                  const presetName = () => {
+                  const roleMeta = () => {
                     const cur = entry();
-                    return cur.kind === 'agent' ? cur.presetName : null;
+                    if (cur.kind === 'agent') return cur.roleName ?? null;
+                    if (cur.kind !== 'role') return null;
+                    const parts: string[] = [];
+                    if (cur.backendLabel) parts.push(cur.backendLabel);
+                    if (cur.permissions === 'read_only') parts.push(tr('Read-only'));
+                    if (cur.workspace === 'worktree') parts.push(tr('Worktree'));
+                    return parts.join(' · ') || cur.description || null;
                   };
                   const duplicateWorkspace = () => {
                     const cur = entry();
-                    if (cur.kind === 'all' || !cur.workspacePath) return '';
+                    if (cur.kind === 'all' || cur.kind === 'role' || !cur.workspacePath) return '';
                     return (duplicateTitles().get(`${cur.kind}:${cur.title}`) ?? 0) > 1
                       ? workspaceTailName(cur.workspacePath)
                       : '';
@@ -786,28 +916,48 @@ export function RoomComposer(props: {
                           when={entry().kind === 'all'}
                           else={
                             <If
-                              when={entry().kind === 'room'}
+                              when={entry().kind === 'role'}
                               else={
-                                <View
-                                  style={{
-                                    width: 22,
-                                    height: 22,
-                                    borderRadius: 11,
-                                    backgroundColor: roomAvatarColor(entry().id),
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                  }}
+                                <If
+                                  when={entry().kind === 'room'}
+                                  else={
+                                    <View
+                                      style={{
+                                        width: 22,
+                                        height: 22,
+                                        borderRadius: 11,
+                                        backgroundColor: roomAvatarColor(entry().id),
+                                        alignItems: 'center',
+                                        justifyContent: 'center',
+                                      }}
+                                    >
+                                      <Text
+                                        style={{
+                                          fontSize: fontSizes.caption,
+                                          fontWeight: fontWeights.semibold,
+                                          color: '#FFFFFF',
+                                        }}
+                                      >
+                                        {roomAvatarInitial(entry().title)}
+                                      </Text>
+                                    </View>
+                                  }
                                 >
-                                  <Text
+                                  <View
                                     style={{
-                                      fontSize: fontSizes.caption,
-                                      fontWeight: fontWeights.semibold,
-                                      color: '#FFFFFF',
+                                      width: 22,
+                                      height: 22,
+                                      borderRadius: radius(6),
+                                      backgroundColor: C.surface,
+                                      borderWidth: lineWidth(),
+                                      borderColor: C.line,
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
                                     }}
                                   >
-                                    {roomAvatarInitial(entry().title)}
-                                  </Text>
-                                </View>
+                                    <Icon name="symbol" size={12} color={C.secondary} />
+                                  </View>
+                                </If>
                               }
                             >
                               <View
@@ -822,7 +972,7 @@ export function RoomComposer(props: {
                                   justifyContent: 'center',
                                 }}
                               >
-                                <Icon name="symbol" size={12} color={C.secondary} />
+                                <Icon name="bot" size={12} color={C.accentText} />
                               </View>
                             </If>
                           }
@@ -847,9 +997,14 @@ export function RoomComposer(props: {
                             >
                               {entry().title}
                             </Text>
-                            <If when={Boolean(presetName())}>
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                                {presetName()!}
+                            <If when={Boolean(roleMeta())}>
+                              <Text
+                                style={[
+                                  { ...captionTextStyle, color: C.muted, flexShrink: 1 },
+                                  { numberOfLines: 1 },
+                                ]}
+                              >
+                                {roleMeta()!}
                               </Text>
                             </If>
                           </View>

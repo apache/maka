@@ -182,7 +182,6 @@
   "Permission request": "Berechtigungsanfrage",
   "Permission requests are disabled.": "Berechtigungsanfragen sind deaktiviert.",
   "Permissions have changed.": "Berechtigungen haben sich geändert.",
-  "Presets": "Voreinstellungen",
   "Publish": "Veröffentlichen",
   "Publish as rev {rev}": "Als Rev. {rev} veröffentlichen",
   "Publishing…": "Wird veröffentlicht…",
@@ -266,5 +265,10 @@
   "Working": "Aktiv",
   "Working…": "Wird bearbeitet…",
   "Workspace": "Arbeitsbereich",
-  "You": "Sie"
+  "You": "Sie",
+  "None": "Keine",
+  "Read-only": "Schreibgeschützt",
+  "Roles": "Rollen",
+  "Workspace write": "Arbeitsbereich-Schreibzugriff",
+  "Worktree": "Worktree"
 }

@@ -403,25 +403,20 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
-            "createPreset" => handler_rpc(&mut args, |owner, input, context| async move {
+            "saveRole" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .create_preset(decode(input)?, context.scope())
-                    .await?
-                    .complete(&context)
+                encode(owner.save_role(decode(input)?, context.scope()).await?)
             }),
-            "updatePreset" => handler_rpc(&mut args, |owner, input, context| async move {
+            "deleteRole" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .update_preset(decode(input)?, context.scope())
-                    .await?
-                    .complete(&context)
+                encode(owner.delete_role(decode(input)?, context.scope()).await?)
             }),
-            "deletePreset" => handler_rpc(&mut args, |owner, input, context| async move {
-                context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .delete_preset(decode(input)?, context.scope())?
-                    .complete(&context)
+            "agentRole" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .agent_role_tool(decode(input)?, context.scope())
+                        .await?,
+                )
             }),
             "project" => handler_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
@@ -521,12 +516,45 @@ impl Handler for Agent {
                 delivery::watch(&owner, decode(input)?, &context).await
             }),
             // sessions
-            "presets" => json_rpc(&mut args, |owner, input, _context| async move {
-                let _: maka_agent_api::preset::PresetsRead = decode(input)?;
-                encode(owner.presets().await?)
+            "roles" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.roles(decode(input)?, context.scope()).await?)
             }),
-            "preset" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.preset(decode(input)?).await?)
+            "watchRoles" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: maka_agent_api::role::RolesRead = decode(input)?;
+                let mut changes = owner.role_changes();
+                let mut control_changes = owner
+                    .store
+                    .subscribe_control_changes()
+                    .map_err(|_| "roles_observation_closed")?;
+                let mut last_fp: Option<String> = None;
+                let mut poll = tokio::time::interval(std::time::Duration::from_millis(3000));
+                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    changes.borrow_and_update();
+                    control_changes.borrow_and_update();
+                    let fp = owner.roles_fingerprint(&input, context.scope()).await?;
+                    if last_fp.as_deref() != Some(fp.as_str()) {
+                        let view = owner.roles(input.clone(), context.scope()).await?;
+                        last_fp = Some(fp);
+                        context.emit(encode(view)?).await?;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = context.scope().cancellation.cancelled() => {
+                            return Err("roles_observation_cancelled".into());
+                        }
+                        result = changes.changed() => {
+                            result.map_err(|_| "roles_observation_closed")?;
+                        }
+                        result = control_changes.changed() => {
+                            result.map_err(|_| "roles_observation_closed")?;
+                        }
+                        _ = poll.tick() => {}
+                    }
+                }
+            }),
+            "role" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.role(decode(input)?, context.scope()).await?)
             }),
             "work" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.work(decode(input)?, context.scope()).await?)

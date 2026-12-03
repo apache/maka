@@ -324,7 +324,7 @@ impl Owner {
             incognito,
             parent_session_id,
             backend: parent.backend,
-            applied_preset: parent.applied_preset,
+            applied_role: parent.applied_role,
             compaction_prompt: parent.compaction_prompt,
             collaboration_mode: CollaborationMode::Agent,
             tools,

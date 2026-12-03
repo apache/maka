@@ -142,9 +142,8 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "selectWorkspace"
                     | "manageMcpServer"
                     | "setProjectMcpDecision"
-                    | "createPreset"
-                    | "updatePreset"
-                    | "deletePreset"
+                    | "saveRole"
+                    | "deleteRole"
                     | "changeMemory"
                     | "reconcileMemories"
                     | "extractMemories"
@@ -2056,17 +2055,16 @@ mod fork_position_tests {
 }
 
 #[cfg(test)]
-mod preset_settings_tests {
+mod role_settings_tests {
     use super::*;
 
     #[tokio::test]
-    async fn pending_preset_settings_survive_reopen_and_fence_repeated_writes() {
+    async fn pending_role_settings_survive_reopen_and_fence_repeated_writes() {
         for method in [
             "manageMcpServer",
             "setProjectMcpDecision",
-            "createPreset",
-            "updatePreset",
-            "deletePreset",
+            "saveRole",
+            "deleteRole",
             "changeMemory",
             "reconcileMemories",
             "extractMemories",

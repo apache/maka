@@ -438,8 +438,8 @@ type ConversationProps = {
     quotes?: readonly QuoteRef[];
   } | null;
   commands(): void;
-  openPreset?(
-    preset: NonNullable<AgentSession['appliedPreset']>,
+  openRole?(
+    role: NonNullable<AgentSession['appliedRole']>,
     backend: AgentSession['backend'] | null | undefined,
   ): void;
   connectionLost(): boolean;
@@ -6164,13 +6164,13 @@ export function Conversation(props: ConversationProps) {
         commands={props.commands}
         browser={props.browser()}
         files={props.files}
-        preset={
-          permissions.snapshot()?.appliedPreset && props.openPreset
+        role={
+          permissions.snapshot()?.appliedRole && props.openRole
             ? {
-                name: permissions.snapshot()!.appliedPreset!.name,
+                name: permissions.snapshot()!.appliedRole!.name,
                 open: () =>
-                  props.openPreset!(
-                    permissions.snapshot()!.appliedPreset!,
+                  props.openRole!(
+                    permissions.snapshot()!.appliedRole!,
                     permissions.snapshot()?.backend,
                   ),
               }

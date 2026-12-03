@@ -22,7 +22,11 @@ import type {
   AgentRoomMessage,
   AgentSession,
   OperationReply,
+  RoleLocation,
+  RolePermissions,
+  RoleWorkspace,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { RoleSummary } from './roleSettingsState';
 
 type RootName = { rootId: string; name: string };
 
@@ -122,6 +126,12 @@ function sessionLink(id: string): string {
   return id.startsWith(qualifiedSessionPrefix) ? id : `maka://session/${id}`;
 }
 
+/** Format an inline clickable Role mention token for Room auto-spawn or delegation. */
+export function formatInlineRoleMention(slug: string, name: string): string {
+  const clean = escapeMentionLabel(name.trim() || slug);
+  return `[@${clean}](maka://role/${slug}) `;
+}
+
 export type RoomMentionChoice =
   | {
       kind: 'all';
@@ -133,10 +143,22 @@ export type RoomMentionChoice =
       kind: 'agent';
       id: string;
       title: string;
-      presetName?: string | null;
+      roleName?: string | null;
+      roleSlug?: string | null;
       workspacePath: string;
       activity: 'idle' | 'working' | 'waiting';
       isMember: boolean;
+    }
+  | {
+      kind: 'role';
+      id: string;
+      slug: string;
+      location: RoleLocation;
+      title: string;
+      description?: string | null;
+      backendLabel?: string | null;
+      permissions: RolePermissions;
+      workspace: RoleWorkspace;
     }
   | {
       kind: 'room';
@@ -145,12 +167,14 @@ export type RoomMentionChoice =
       workspacePath: string;
     };
 
-/** Build grouped @-picker choices for a Room: room members, other rooms, and other conversations. */
+/** Build grouped @-picker choices for a Room: room members, available roles, other rooms, and other conversations. */
 export function buildRoomMentionChoices(options: {
   roomId: string;
   members: readonly AgentRoomMember[];
   sessions: readonly AgentSession[];
+  roles?: readonly RoleSummary[];
   alreadyMentioned: ReadonlySet<string>;
+  alreadyMentionedRoles?: ReadonlySet<string>;
   query: string;
   allLabel: string;
   allKeywords: readonly string[];
@@ -163,6 +187,11 @@ export function buildRoomMentionChoices(options: {
     (member) => !member.unavailable && !member.archived && roomMemberId(member) !== options.roomId,
   );
   const memberIds = new Set(activeMembers.map(roomMemberId));
+  const activeRoleSlugs = new Set(
+    activeMembers
+      .map((member) => member.roleSlug)
+      .filter((slug): slug is string => Boolean(slug)),
+  );
   const unmentionedMembers = activeMembers.filter(
     (m) => !options.alreadyMentioned.has(roomMemberId(m)),
   );
@@ -186,18 +215,53 @@ export function buildRoomMentionChoices(options: {
     if (
       !needle ||
       title.toLowerCase().includes(needle) ||
-      (member.presetName?.toLowerCase().includes(needle) ?? false)
+      (member.roleName?.toLowerCase().includes(needle) ?? false) ||
+      (member.roleSlug?.toLowerCase().includes(needle) ?? false)
     ) {
       rows.push({
         kind: 'agent',
         id,
         title,
-        presetName: member.presetName,
+        roleName: member.roleName,
+        roleSlug: member.roleSlug,
         workspacePath: member.workspacePath,
         activity: member.activity,
         isMember: true,
       });
     }
+  }
+
+  const seenRoles = new Set<string>();
+  let roleCount = 0;
+  for (const role of options.roles ?? []) {
+    if (
+      role.overridden ||
+      role.availability.kind !== 'available' ||
+      activeRoleSlugs.has(role.slug) ||
+      options.alreadyMentionedRoles?.has(role.slug) ||
+      seenRoles.has(role.slug)
+    )
+      continue;
+    if (
+      needle &&
+      !role.name.toLowerCase().includes(needle) &&
+      !role.slug.toLowerCase().includes(needle) &&
+      !(role.description?.toLowerCase().includes(needle) ?? false)
+    )
+      continue;
+    seenRoles.add(role.slug);
+    rows.push({
+      kind: 'role',
+      id: `role:${role.slug}`,
+      slug: role.slug,
+      location: role.location,
+      title: role.name,
+      description: role.description ?? null,
+      backendLabel: role.backendDisplay?.label ?? null,
+      permissions: role.permissions,
+      workspace: role.workspace,
+    });
+    if (++roleCount >= limit) break;
   }
 
   const seenRooms = new Set<string>();
@@ -237,7 +301,8 @@ export function buildRoomMentionChoices(options: {
       kind: 'agent',
       id: session.id,
       title: session.title,
-      presetName: session.appliedPreset?.name ?? null,
+      roleName: session.appliedRole?.name ?? null,
+      roleSlug: session.appliedRole?.slug ?? null,
       workspacePath: session.workspace.path,
       activity: session.activity,
       isMember: false,
@@ -251,6 +316,9 @@ export function buildRoomMentionChoices(options: {
 const INLINE_MENTION_RE =
   /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\((?:maka:\/\/session\/([A-Za-z0-9_-]+)|(maka:\/\/root\/[a-f0-9]{64}\/session\/[A-Za-z0-9_-]+))\)/g;
 
+const INLINE_ROLE_MENTION_RE =
+  /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka:\/\/role\/([a-z0-9][a-z0-9_-]*)\)/g;
+
 /** Extract deduplicated Agent session IDs referenced via inline [@Title](maka://session/<id>) tokens. */
 export function extractInlineMentionIds(text: string): string[] {
   const ids: string[] = [];
@@ -263,6 +331,36 @@ export function extractInlineMentionIds(text: string): string[] {
     }
   }
   return ids;
+}
+
+/** Extract deduplicated Role slugs referenced via inline [@Role](maka://role/<slug>) tokens. */
+export function extractInlineRoleMentions(text: string): string[] {
+  const slugs: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(INLINE_ROLE_MENTION_RE)) {
+    const slug = match[1];
+    if (slug && !seen.has(slug)) {
+      seen.add(slug);
+      slugs.push(slug);
+    }
+  }
+  return slugs;
+}
+
+/** Replace inline [@...](maka://role/<slug>) tokens with concrete [@Title](maka://session/<id>) links. */
+export function replaceInlineRoleMention(
+  text: string,
+  slug: string,
+  sessionId: string,
+  title: string,
+): string {
+  const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(
+    '\\[@(?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka:\\/\\/role\\/' + escapedSlug + '\\)',
+    'g',
+  );
+  const replacement = formatInlineMention(sessionId, title, 'agent').trimEnd();
+  return text.replace(re, replacement);
 }
 
 /** Remove all inline mention tokens targeting a given sessionId from draft text. */

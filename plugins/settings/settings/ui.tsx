@@ -85,14 +85,14 @@ import { createHost, HostProvider } from '../../../products/maka/workbench/app/h
 
 import { createPendingRecovery } from '../../../products/maka/workbench/app/pendingRecovery';
 
-import { SubagentSettings } from '../../../products/maka/workbench/app/SubagentSettings';
+import { RoleSettings } from '../../../products/maka/workbench/app/RoleSettings';
 import {
-  createPresetSettings,
-  type PresetSettingsSnapshot,
-} from '../../../products/maka/workbench/app/presetSettingsState';
+  createRoleSettings,
+  type RoleSettingsSnapshot,
+} from '../../../products/maka/workbench/app/roleSettingsState';
 
 type Snapshot = {
-  presets?: PresetSettingsSnapshot;
+  roles?: RoleSettingsSnapshot;
   route: SettingsRoute | null;
   connections: ModelSettingsSnapshot;
   general: GeneralSettingsSnapshot;
@@ -198,8 +198,8 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       externalAgents.refresh();
     },
   };
-  const presets = createPresetSettings(host, operations, restored?.presets);
   const configurationWorkspace = createConfigurationWorkspace(operations);
+  const roles = createRoleSettings(host, operations, configurationWorkspace, restored?.roles);
   const skills = createSkillSettings(host, operations, configurationWorkspace);
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
   initializeAppearance();
@@ -251,9 +251,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         await general.recovered(value);
       else if (
         original.endpoint === 'agent' &&
-        ['createPreset', 'updatePreset', 'deletePreset'].includes(original.method)
+        ['saveRole', 'deleteRole'].includes(original.method)
       )
-        await presets.recovered(value);
+        await roles.recovered(value);
       else if (original.endpoint === 'web') await webSearch.load();
       else if (original.endpoint === 'skills') skills.recovered();
       else if (
@@ -372,7 +372,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             )
               return platform.os === 'macos' && platform.idiom !== 'terminal';
             if (['appearance', 'theme', 'text-size'].includes(item.id)) return appearance.supported;
-            if (['context-usage', 'usage-limits', 'composer'].includes(item.id))
+            if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
               return composerToolbar.supported;
             return true;
           }),
@@ -574,40 +574,51 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           );
         },
       },
-      subagents: {
+      roles: {
         kind: 'settings',
         search: () => [
-          ...settingsItems('subagents'),
-          ...(presets.rows() ?? []).map((preset) => ({
-            id: `preset/${preset.id}`,
-            title: preset.name,
-            keywords: [preset.description, preset.model.modelId, 'subagent', '子代理'],
+          ...settingsItems('roles'),
+          ...(roles.rows() ?? []).map((role) => ({
+            id: `role/${role.location}/${role.slug}`,
+            title: role.name,
+            keywords: [
+              role.slug,
+              role.description,
+              role.backendDisplay?.label ?? '',
+              'role',
+              '角色',
+            ].filter(Boolean),
           })),
         ],
         render: (props) =>
           mountPage(
-            'subagents',
-            presets,
+            'roles',
+            roles,
             props,
             {
-              title: () => tr('Subagents'),
+              title: () =>
+                roles.editor()
+                  ? roles.editor()!.original
+                    ? roles.editor()!.original!.summary.name
+                    : tr('Add role')
+                  : tr('Roles'),
               action: () =>
-                !presets.editor()
+                !roles.editor()
                   ? {
-                      label: tr('Add subagent'),
-                      run: () => void presets.open(null),
-                      disabled: presets.loading() || presets.busy(),
+                      label: tr('Add role'),
+                      run: () => void roles.open(null),
+                      disabled: roles.loading() || roles.busy(),
                     }
                   : null,
-              nested: () => !!presets.editor(),
-              navigation: presets.navigation,
-              back: presets.back,
-              returnToRoot: () => presets.cancel(),
-              leave: presets.leave,
-              busy: presets.busy,
-              ownsError: () => !!presets.deleting(),
+              nested: () => !!roles.editor(),
+              navigation: roles.navigation,
+              back: roles.back,
+              returnToRoot: () => roles.cancel(),
+              leave: roles.leave,
+              busy: roles.busy,
+              ownsError: () => !!roles.deleting(),
             },
-            () => <SubagentSettings owner={presets} />,
+            () => <RoleSettings owner={roles} />,
           ),
       },
       skills: {
@@ -825,7 +836,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       );
       return {
         route: route(),
-        presets: presets.snapshot(),
+        roles: roles.snapshot(),
         connections: connections.snapshot(),
         general: general.snapshot(),
         network: network.snapshotState(),

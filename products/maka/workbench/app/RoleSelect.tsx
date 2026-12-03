@@ -1,0 +1,388 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { cleanup, effect, Scroll, signal, Text, View, windowSize } from 'nsh';
+import { Button, Popover } from 'nsh/base';
+import type { AgentWorkspaceSelection } from '../../../../packages/plugin-sdk/src/index.js';
+import { useHost } from './host';
+import { Icon } from './Icon';
+import { tr } from './locale';
+import {
+  recentRoleSlugs,
+  type RoleSummary,
+} from './roleSettingsState';
+import { useToolbarCompact } from './composerToolbar';
+import {
+  C,
+  captionTextStyle,
+  composerToolbarChevronSize,
+  composerToolbarControlStyle,
+  controlDisabledStyle,
+  floatingStyle,
+  lineWidth,
+  menuDetailTextStyle,
+  menuRowHoverStyle,
+  menuRowStyle,
+  menuSeparatorStyle,
+  radius,
+  textTooltip,
+} from './ui';
+
+function roleReason(role: RoleSummary): string | null {
+  switch (role.availability.kind) {
+    case 'disabled':
+      return tr('Disabled');
+    case 'backendUnavailable':
+      return tr('Model or runtime unavailable');
+    case 'thinkingLevelUnavailable':
+      return tr('Reasoning effort unavailable');
+    case 'invalidFile':
+      return role.availability.message;
+    default:
+      return null;
+  }
+}
+
+function backendSummary(role: RoleSummary): string {
+  if (!role.backendDisplay) return tr('Follow default');
+  return [
+    role.backendDisplay.label,
+    role.backendDisplay.sourceName,
+    role.backendDisplay.thinkingLevel,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+}
+
+function permissionSummary(role: RoleSummary): string {
+  switch (role.permissions) {
+    case 'read_only':
+      return tr('Read-only');
+    case 'workspace_write':
+      return tr('Workspace write');
+    default:
+      return tr('Inherit');
+  }
+}
+
+export function RoleSelect(props: {
+  workspace(): AgentWorkspaceSelection | null;
+  selected(): RoleSummary | null;
+  disabled?(): boolean;
+  select(role: RoleSummary): void;
+  clear(): void;
+  createFromCurrent(): void;
+}) {
+  const host = useHost();
+  const compact = useToolbarCompact();
+  const open = signal(false);
+  const roles = signal<RoleSummary[]>([]);
+  const hovered = signal<RoleSummary | null>(null);
+  let alive = true;
+  let watchHandle: { close(): Promise<void> } | null = null;
+  let watchGen = 0;
+
+  const stopWatch = () => {
+    ++watchGen;
+    const handle = watchHandle;
+    watchHandle = null;
+    if (handle) void handle.close().catch(() => {});
+  };
+
+  cleanup(() => {
+    alive = false;
+    stopWatch();
+  });
+
+  effect(() => {
+    const ws = props.workspace();
+    const isOpen = open();
+    stopWatch();
+    if (!isOpen) return;
+    const gen = ++watchGen;
+    const input = ws ? { workspace: ws } : {};
+    if (typeof host.subscribe === 'function') {
+      void host
+        .subscribe('agent', 'watchRoles', input)
+        .then((sub) => {
+          if (!alive || gen !== watchGen) {
+            void sub.close().catch(() => {});
+            return;
+          }
+          watchHandle = sub;
+          const pump = async () => {
+            try {
+              while (alive && gen === watchGen) {
+                const next = await sub.next();
+                if (next === null || !alive || gen !== watchGen) break;
+                roles.set(next.roles.filter((r) => !r.overridden));
+              }
+            } catch {
+              // ignore transient watch closure
+            }
+          };
+          void pump();
+        })
+        .catch(() => {
+          void host
+            .query('agent', 'roles', input)
+            .then((view) => {
+              if (alive && gen === watchGen) roles.set(view.roles.filter((r) => !r.overridden));
+            })
+            .catch(() => {});
+        });
+    } else {
+      void host
+        .query('agent', 'roles', input)
+        .then((view) => {
+          if (alive && gen === watchGen) roles.set(view.roles.filter((r) => !r.overridden));
+        })
+        .catch(() => {});
+    }
+  });
+
+  const visibleRoles = () => roles().filter((r) => r.availability.kind !== 'disabled');
+  const recentRoles = () => {
+    const order = recentRoleSlugs();
+    const map = new Map(visibleRoles().map((r) => [r.slug, r]));
+    return order
+      .map((slug) => map.get(slug))
+      .filter((r): r is RoleSummary => Boolean(r && r.availability.kind === 'available'));
+  };
+  const recentSet = () => new Set(recentRoles().map((r) => r.slug));
+  const otherRoles = () => visibleRoles().filter((r) => !recentSet().has(r.slug));
+  const previewRole = () => hovered() ?? props.selected() ?? visibleRoles()[0] ?? null;
+  const widePreview = () => windowSize().width >= 680;
+  const current = () => props.selected();
+
+  const renderRoleRow = (role: RoleSummary) => {
+    const unavailable = role.availability.kind !== 'available';
+    const isSelected = current()?.slug === role.slug && current()?.location === role.location;
+    const reason = roleReason(role);
+    return (
+      <Button
+        accessibilityLabel={role.name}
+        disabled={unavailable}
+        selected={isSelected}
+        onMouseEnter={() => hovered.set(role)}
+        onPress={() => {
+          props.select(role);
+          open.set(false);
+        }}
+        style={{
+          ...menuRowStyle(),
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+        }}
+        hoverStyle={menuRowHoverStyle()}
+        focusStyle={menuRowHoverStyle()}
+        disabledStyle={controlDisabledStyle}
+      >
+        <Icon name="bot" size={14} color={unavailable ? C.muted : C.secondary} />
+        <View style={{ flex: 1, minWidth: 0 }}>
+          <Text
+            style={[
+              { ...captionTextStyle, color: unavailable ? C.muted : C.text },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {role.name}
+          </Text>
+          <If when={!!reason}>
+            <Text style={[{ ...menuDetailTextStyle, color: C.warning }, { numberOfLines: 1 }]}>
+              {reason!}
+            </Text>
+          </If>
+        </View>
+        <If when={isSelected}>
+          <Icon name="check" size={14} color={C.accentText} />
+        </If>
+      </Button>
+    );
+  };
+
+  return (
+    <Popover
+      open={open() && !props.disabled?.()}
+      onOpenChange={({ open: next }) => {
+        if (!props.disabled?.()) {
+          open.set(next);
+          if (!next) hovered.set(null);
+        }
+      }}
+      placement="top"
+      align="start"
+      offset={6}
+      margin={8}
+      popupStyle={{
+        ...floatingStyle(),
+        width: Math.min(widePreview() ? 520 : 280, Math.max(0, windowSize().width - 16)),
+        maxHeight: Math.min(380, Math.max(0, windowSize().height - 32)),
+      }}
+      trigger={
+        <Button
+          accessibilityLabel={current() ? `${tr('Role')}: ${current()!.name}` : tr('Role')}
+          tooltip={textTooltip(() =>
+            current()
+              ? `${tr('Role')}: ${current()!.name} · ${backendSummary(current()!)}`
+              : tr('Choose a role'),
+          )}
+          disabled={props.disabled?.()}
+          style={{
+            ...composerToolbarControlStyle(),
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 5,
+            maxWidth: 180,
+          }}
+          hoverStyle={{ backgroundColor: C.pressed }}
+          focusStyle={{ backgroundColor: C.pressed }}
+          disabledStyle={controlDisabledStyle}
+        >
+          <Icon name="bot" size={14} color={current() ? C.accentText : C.muted} />
+          <Text
+            style={[
+              {
+                ...captionTextStyle,
+                color: current() ? C.text : C.muted,
+                flexShrink: 1,
+                minWidth: 0,
+              },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {current() ? current()!.name : tr('Role')}
+          </Text>
+          <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
+        </Button>
+      }
+    >
+      <View style={{ flexDirection: 'row', minHeight: 0, flexShrink: 1 }}>
+        <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
+          <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
+            <View style={{ padding: 4, gap: 2 }}>
+              <If when={!!current()}>
+                <Button
+                  accessibilityLabel={tr('No role')}
+                  onPress={() => {
+                    props.clear();
+                    open.set(false);
+                  }}
+                  style={menuRowStyle()}
+                  hoverStyle={menuRowHoverStyle()}
+                  focusStyle={menuRowHoverStyle()}
+                >
+                  <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
+                    {tr('None (keep settings)')}
+                  </Text>
+                </Button>
+                <View style={menuSeparatorStyle()} />
+              </If>
+
+              <If when={recentRoles().length > 0}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted, paddingHorizontal: 8, paddingTop: 4 }}>
+                  {tr('Recently used')}
+                </Text>
+                <Each of={recentRoles()} key={(r) => `recent:${r.location}:${r.slug}`}>
+                  {(r) => renderRoleRow(r())}
+                </Each>
+                <If when={otherRoles().length > 0}>
+                  <View style={menuSeparatorStyle()} />
+                </If>
+              </If>
+
+              <Each of={otherRoles()} key={(r) => `${r.location}:${r.slug}`}>
+                {(r) => renderRoleRow(r())}
+              </Each>
+
+              <If when={visibleRoles().length === 0}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted, padding: 10 }}>
+                  {tr('No roles yet.')}
+                </Text>
+              </If>
+            </View>
+          </Scroll>
+          <View style={menuSeparatorStyle()} />
+          <View style={{ padding: 4 }}>
+            <Button
+              accessibilityLabel={tr('New role from current settings')}
+              onPress={() => {
+                open.set(false);
+                props.createFromCurrent();
+              }}
+              style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 6 }}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Icon name="plus" size={13} color={C.accentText} />
+              <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+                {tr('New role from current settings')}
+              </Text>
+            </Button>
+          </View>
+        </View>
+
+        <If when={widePreview() && !!previewRole()}>
+          <View
+            style={{
+              width: 220,
+              borderLeftWidth: lineWidth(),
+              borderLeftColor: C.line,
+              padding: 12,
+              gap: 6,
+              backgroundColor: C.surface,
+              borderTopRightRadius: radius(10),
+              borderBottomRightRadius: radius(10),
+            }}
+          >
+            <Text style={{ ...captionTextStyle, color: C.text }}>
+              {previewRole()!.name}
+            </Text>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+              @{previewRole()!.slug} · {previewRole()!.scope === 'project' ? tr('Project') : tr('Personal')}
+            </Text>
+            <If when={!!previewRole()!.description}>
+              <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
+                {previewRole()!.description}
+              </Text>
+            </If>
+            <View style={{ gap: 3, paddingTop: 4 }}>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                {tr('Model')}: {backendSummary(previewRole()!)}
+              </Text>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                {tr('Permissions')}: {permissionSummary(previewRole()!)}
+              </Text>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                {tr('Workspace')}:{' '}
+                {previewRole()!.workspace === 'worktree' ? tr('Worktree') : tr('Same directory')}
+              </Text>
+              <If when={(previewRole()!.skills?.length ?? 0) > 0}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
+                  {tr('Skills')}: {(previewRole()!.skills ?? []).join(', ')}
+                </Text>
+              </If>
+            </View>
+          </View>
+        </If>
+      </View>
+    </Popover>
+  );
+}

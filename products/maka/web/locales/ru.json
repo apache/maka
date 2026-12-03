@@ -182,7 +182,6 @@
   "Permission request": "Запрос разрешения",
   "Permission requests are disabled.": "Запросы разрешений отключены.",
   "Permissions have changed.": "Разрешения изменились.",
-  "Presets": "Пресеты",
   "Publish": "Опубликовать",
   "Publish as rev {rev}": "Опубликовать как рев. {rev}",
   "Publishing…": "Публикация…",
@@ -266,5 +265,10 @@
   "Working": "В работе",
   "Working…": "Выполняется…",
   "Workspace": "Рабочая область",
-  "You": "Вы"
+  "You": "Вы",
+  "None": "Нет",
+  "Read-only": "Только чтение",
+  "Roles": "Роли",
+  "Workspace write": "Запись в рабочую область",
+  "Worktree": "Worktree"
 }

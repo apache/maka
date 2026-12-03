@@ -77,8 +77,8 @@ mod notifications;
 mod patches;
 mod predictions;
 mod preferences;
-mod presets;
-pub use presets::{preset_model_availability, restore_shared_preset};
+mod roles;
+pub use roles::role_model_availability;
 mod projects;
 mod queue;
 mod quick_question;
@@ -274,6 +274,9 @@ pub(crate) struct Owner {
     native_language: Language,
     pub workspace_roots: Vec<workspace::Root>,
     instruction_home: Option<Arc<cap_std::fs::Dir>>,
+    roles_tx: tokio::sync::watch::Sender<u64>,
+    role_write_lock: tokio::sync::Mutex<()>,
+    legacy_presets_migrated: tokio::sync::OnceCell<()>,
     pub import_roots: Vec<workspace::Root>,
     pub(crate) managed_worktrees: std::path::PathBuf,
     /// The user's home directory, which a leading `~` in a caller's path
@@ -748,6 +751,9 @@ impl Owner {
             configured_locale,
             native_language,
             instruction_home,
+            roles_tx: tokio::sync::watch::channel(0).0,
+            role_write_lock: tokio::sync::Mutex::new(()),
+            legacy_presets_migrated: tokio::sync::OnceCell::new(),
             settings,
             configuration,
             catalog,
@@ -1037,7 +1043,7 @@ impl Owner {
         purpose: creation::Purpose,
     ) -> Result<creation::PreparedCreation, String> {
         if self.store.checkpoint_execution().is_some()
-            && (input.preset_id.is_some()
+            && (input.role.is_some()
                 || input.automatic_title
                 || !matches!(input.workspace, WorkspaceSelection::Directory { .. }))
         {
@@ -1047,64 +1053,8 @@ impl Owner {
             return Ok(creation::PreparedCreation::Rejected(reason));
         }
         let is_room = purpose.is_room();
-        if is_room && (input.preset_id.is_some() || input.backend.is_some()) {
+        if is_room && (input.role.is_some() || input.backend.is_some()) {
             return Err("agent_room_has_no_backend".into());
-        }
-        let applied_preset = if let Some(id) = input.preset_id {
-            if input.backend.is_some() {
-                return Ok(creation::PreparedCreation::Rejected(
-                    Rejection::PresetBackendConflict,
-                ));
-            }
-            let Some(detail) = self
-                .preset(maka_agent_api::preset::PresetRead { id })
-                .await?
-            else {
-                return Ok(creation::PreparedCreation::Rejected(
-                    Rejection::PresetNotFound,
-                ));
-            };
-            use maka_agent_api::preset::{AppliedPreset, PresetAvailability};
-            let reason = match detail.availability {
-                PresetAvailability::Available => None,
-                PresetAvailability::Disabled => Some(Rejection::PresetDisabled),
-                PresetAvailability::ModelUnavailable => Some(Rejection::PresetModelUnavailable),
-                PresetAvailability::ThinkingLevelUnavailable => {
-                    Some(Rejection::PresetThinkingLevelUnavailable)
-                }
-            };
-            if let Some(reason) = reason {
-                return Ok(creation::PreparedCreation::Rejected(reason));
-            }
-            let p = detail.preset;
-            Some(AppliedPreset {
-                id: p.id,
-                revision: p.revision,
-                name: p.name,
-                instruction: p.instruction,
-                model: p.model,
-                thinking_level: p.thinking_level,
-            })
-        } else {
-            None
-        };
-        let backend = if is_room {
-            None
-        } else if let Some(p) = &applied_preset {
-            Some(BackendPreference::model(p.model.clone(), p.thinking_level))
-        } else {
-            self.use_bot_model(scope, input.backend).await?
-        };
-        if let Some(backend) = &backend
-            && !self.backend_available(backend).await?
-        {
-            return Ok(creation::PreparedCreation::Rejected(
-                if applied_preset.is_some() {
-                    Rejection::PresetModelUnavailable
-                } else {
-                    Rejection::ToolsUnavailable
-                },
-            ));
         }
         let managed = self.store.checkpoint_execution();
         let id = if let Some(execution) = managed {
@@ -1134,7 +1084,7 @@ impl Owner {
         if admission.state().await.closing {
             return Ok(creation::PreparedCreation::Rejected(Rejection::Closed));
         }
-        let (incognito, parent_session_id, permissions, tool_ceiling, caller_fence) =
+        let (incognito, parent_session_id, mut permissions, tool_ceiling, caller_fence) =
             match self.agent_caller(scope).await? {
                 None => {
                     let defaults = self
@@ -1185,8 +1135,42 @@ impl Owner {
                 ));
             }
         }
+        // For IsolatedGit worktrees, resolve role files from the origin workspace rather
+        // than the freshly checked-out worktree (which excludes gitignored .agents/ or
+        // uncommitted .maka/agents/ edits) and reject invalid roles before allocating a worktree.
+        let mut isolated_role_source: Option<Workspace> = None;
         let (selected, project) = match input.workspace {
             WorkspaceSelection::IsolatedGit { path } => {
+                let Some(located) = workspace::selected(
+                    self.workspace_roots.clone(),
+                    &path,
+                    self.home.as_deref(),
+                    self.managed_worktrees.clone(),
+                )
+                .await?
+                else {
+                    return Ok(creation::PreparedCreation::Rejected(
+                        Rejection::WorkspaceUnavailable,
+                    ));
+                };
+                let source_ws = Workspace {
+                    path: located.path,
+                    project_id: None,
+                    worktree: None,
+                };
+                if let Some(slug) = &input.role
+                    && let Err(reason) = self
+                        .resolve_role_for_creation(
+                            slug,
+                            input.role_location,
+                            Some(&source_ws),
+                            input.backend.is_some(),
+                        )
+                        .await?
+                {
+                    return Ok(creation::PreparedCreation::Rejected(reason));
+                }
+                isolated_role_source = Some(source_ws);
                 let Some(workspace) = self.isolated_workspace(&path, operation, scope).await?
                 else {
                     return Ok(creation::PreparedCreation::Rejected(
@@ -1297,6 +1281,54 @@ impl Owner {
                 ));
             }
         }
+        let mut role_backend = None;
+        let applied_role = if let Some(slug) = &input.role {
+            let role_ws = isolated_role_source.as_ref().unwrap_or(&selected);
+            match self
+                .resolve_role_for_creation(
+                    slug,
+                    input.role_location,
+                    Some(role_ws),
+                    input.backend.is_some(),
+                )
+                .await?
+            {
+                Ok(resolved) => {
+                    permissions.access = resolved.permissions.clip(permissions.access);
+                    role_backend = resolved.backend;
+                    Some(resolved.applied)
+                }
+                Err(reason) => return Ok(creation::PreparedCreation::Rejected(reason)),
+            }
+        } else {
+            None
+        };
+        let backend_from_role = input.backend.is_none() && role_backend.is_some();
+        let backend = if is_room {
+            None
+        } else if let Some(explicit) = input.backend {
+            Some(explicit)
+        } else if let Some(rb) = role_backend {
+            Some(rb)
+        } else if let Some(caller) = scope.identity.agent()
+            && !self.bot.is(&caller.session_id)
+        {
+            self.return_route(caller)
+                .await
+                .ok()
+                .map(|route| route.backend.preference())
+        } else {
+            self.use_bot_model(scope, None).await?
+        };
+        if let Some(backend) = &backend
+            && !self.backend_available(backend).await?
+        {
+            return Ok(creation::PreparedCreation::Rejected(if backend_from_role {
+                Rejection::RoleBackendUnavailable
+            } else {
+                Rejection::ToolsUnavailable
+            }));
+        }
         self.prepare_created_session(
             &id,
             operation,
@@ -1305,16 +1337,11 @@ impl Owner {
             scope,
             caller_fence,
             purpose,
-            applied_preset.as_ref().map(|p| presets::CreationFence {
-                scope: self.prefix.clone(),
-                id: p.id.clone(),
-                revision: p.revision,
-            }),
             move |binding| StoredSessionConfiguration {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
                 backend: backend.clone(),
-                applied_preset: applied_preset.clone(),
+                applied_role: applied_role.clone(),
                 compaction_prompt: None,
                 collaboration_mode: CollaborationMode::Agent,
                 tools: tools.clone(),

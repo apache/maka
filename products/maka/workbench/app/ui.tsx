@@ -777,7 +777,7 @@ export function Header(props: {
   files?(): void;
   filesOpener?(node: ViewRef): void;
   changes?(): void;
-  preset?: { name: string; open(): void };
+  role?: { name: string; open(): void };
   /** Toggles the right-hand session context inspector card (left of Chat / Trajectory). */
   inspector?: { open: boolean; toggle(): void };
   /** Proactively opens or closes the right-hand workspace stage pane. */
@@ -919,11 +919,11 @@ export function Header(props: {
           </Text>
         </Button>
       </If>
-      <If when={props.preset}>
+      <If when={props.role}>
         <Button
-          accessibilityLabel={tr('Applied subagent')}
-          tooltip={textTooltip(() => `${tr('Applied subagent')}: ${props.preset!.name}`)}
-          onPress={() => props.preset?.open()}
+          accessibilityLabel={tr('Applied role')}
+          tooltip={textTooltip(() => `${tr('Applied role')}: ${props.role!.name}`)}
+          onPress={() => props.role?.open()}
           style={{
             ...toolbarControlStyle(),
             ...(desktop ? { minHeight: 28, height: 28, paddingVertical: 0 } : {}),
@@ -950,7 +950,7 @@ export function Header(props: {
               { numberOfLines: 1 },
             ]}
           >
-            {props.preset!.name}
+            {props.role!.name}
           </Text>
         </Button>
       </If>

@@ -682,11 +682,12 @@ impl Rig {
                 "extractMemories",
                 "rememberConversation",
                 "pendingMemories",
-                "presets",
-                "preset",
-                "createPreset",
-                "updatePreset",
-                "deletePreset",
+                "roles",
+                "watchRoles",
+                "role",
+                "saveRole",
+                "deleteRole",
+                "agentRole",
                 "fork",
                 "list",
                 "metadata",
@@ -4677,7 +4678,7 @@ mod model_recovery {
     mod memory;
     mod predictions;
     mod preset_acceptance;
-    mod presets;
+    mod roles;
     mod work_groups;
     mod workspace_change;
 

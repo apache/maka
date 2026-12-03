@@ -182,7 +182,6 @@
   "Permission request": "권한 요청",
   "Permission requests are disabled.": "권한 요청이 비활성화되어 있습니다.",
   "Permissions have changed.": "권한이 변경되었습니다.",
-  "Presets": "프리셋",
   "Publish": "게시",
   "Publish as rev {rev}": "리비전 {rev}(으)로 게시",
   "Publishing…": "게시 중…",
@@ -266,5 +265,10 @@
   "Working": "작업 중",
   "Working…": "작업 중…",
   "Workspace": "워크스페이스",
-  "You": "나"
+  "You": "나",
+  "None": "없음",
+  "Read-only": "읽기 전용",
+  "Roles": "역할",
+  "Workspace write": "워크스페이스 쓰기",
+  "Worktree": "Worktree"
 }

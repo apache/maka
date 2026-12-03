@@ -20,6 +20,183 @@
 // Generated from Rust runtime schemas. Run npm run schema:generate -w @maka-agent/plugin-sdk.
 import type * as Runtime from './runtime.js';
 
+export type AgentAgentRoleInput_AgentRoleToolAction = 'list' | 'read' | 'save' | 'delete';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentAgentRoleInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentAgentRoleInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentAgentRoleInput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentAgentRoleInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentAgentRoleInput_AgentExecutorSelection;
+    };
+export type AgentAgentRoleInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentAgentRoleInput_ExecutorEffort = string;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentAgentRoleInput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentAgentRoleInput_RoleWorkspace = 'same' | 'worktree';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentAgentRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentAgentRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentAgentRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentAgentRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentAgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentAgentRoleOutput_AgentExecutorSelection;
+    };
+export type AgentAgentRoleOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentAgentRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentAgentRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentAgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentAgentRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentAgentRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentAgentRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentAgentRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+export type AgentAgentRoleOutput_RoleResult =
+  | {
+      kind: 'saved';
+      role: AgentAgentRoleOutput_RoleDetail;
+    }
+  | {
+      kind: 'deleted';
+      slug: AgentAgentRoleOutput_RoleSlug;
+      location: AgentAgentRoleOutput_RoleLocation;
+    }
+  | {
+      kind: 'notFound';
+    }
+  | {
+      kind: 'conflict';
+      actualDigest: string;
+    }
+  | {
+      kind: 'slugConflict';
+    }
+  | {
+      kind: 'invalidInput';
+      field: string;
+    }
+  | {
+      kind: 'locationUnavailable';
+    }
+  | {
+      kind: 'permissionDenied';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    };
 export type AgentChangeMemoryInput_MemoryScope =
   | {
       kind: 'personal';
@@ -384,24 +561,45 @@ export type AgentCompactOutput_AgentCompactRejection =
   | 'archived'
   | 'backend_unavailable'
   | 'workspace_changed';
-export type AgentCreatePresetOutput_PresetRevision = number;
-export type AgentCreatePresetOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
 export type AgentDeleteGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
   | 'env'
   | 'hosts_file'
   | 'netrc'
   | 'gh_cli';
-export type AgentDeletePresetOutput_PresetRevision = number;
-export type AgentDeletePresetOutput_ThinkingLevel =
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentDeleteRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentDeleteRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentDeleteRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentDeleteRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentDeleteRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentDeleteRoleOutput_AgentExecutorSelection;
+    };
+export type AgentDeleteRoleOutput_ThinkingLevel =
   | 'off'
   | 'minimal'
   | 'low'
@@ -410,6 +608,52 @@ export type AgentDeletePresetOutput_ThinkingLevel =
   | 'xhigh'
   | 'max'
   | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentDeleteRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentDeleteRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentDeleteRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentDeleteRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentDeleteRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentDeleteRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentDeleteRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
 export type AgentDeliverRootOperationInput_Action =
   | {
       kind: 'create';
@@ -464,6 +708,18 @@ export type AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget =
       projectId: string;
       path: string;
     };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentDeliverRootOperationInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentDeliverRootOperationInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
 /**
  * The next turn's choice, independent of an already admitted execution.
  * Model revisions are resolved afresh; preferences never grant execution authority.
@@ -1184,52 +1440,6 @@ export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceConsistency =
   | 'unverified';
 export type AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
-export type AgentPresetOutput_PresetRevision = number;
-export type AgentPresetOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
-export type AgentPresetOutput_PresetAvailability =
-  | {
-      kind: 'available';
-    }
-  | {
-      kind: 'disabled';
-    }
-  | {
-      kind: 'modelUnavailable';
-    }
-  | {
-      kind: 'thinkingLevelUnavailable';
-    };
-export type AgentPresetsOutput_PresetRevision = number;
-export type AgentPresetsOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
-export type AgentPresetsOutput_PresetAvailability =
-  | {
-      kind: 'available';
-    }
-  | {
-      kind: 'disabled';
-    }
-  | {
-      kind: 'modelUnavailable';
-    }
-  | {
-      kind: 'thinkingLevelUnavailable';
-    };
 export type AgentPublishCheckpointInput_AgentCheckpointWorkspaceConsistency =
   | 'caller_confirmed_quiescent'
   | 'unverified';
@@ -1593,6 +1803,180 @@ export type AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceConsiste
   | 'unverified';
 export type AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceWarning =
   'external_writers_not_fenced';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRoleOutput_AgentExecutorSelection;
+    };
+export type AgentRoleOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentRolesOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentRolesOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentRolesOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentRolesOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRolesOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRolesOutput_AgentExecutorSelection;
+    };
+export type AgentRolesOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentRolesOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentRolesOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentRolesOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentRolesOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentRolesOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentRolesOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentRolesOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
 export type AgentRoomManageInput_AgentRoomManageAction =
   | {
       kind: 'set_topic';
@@ -1744,6 +2128,164 @@ export type AgentSaveGitHubTokenOutput_AgentGitHubTokenSource =
   | 'netrc'
   | 'gh_cli';
 /**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentSaveRoleInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentSaveRoleInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentSaveRoleInput_AgentWorkspaceSelection =
+  | {
+      kind: 'isolated_git';
+      path: string;
+    }
+  | {
+      kind: 'project';
+      projectId: string;
+      path: string;
+    }
+  | {
+      kind: 'directory';
+      path: string;
+    }
+  | {
+      kind: 'session';
+      sessionId: string;
+    };
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentSaveRoleInput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentSaveRoleInput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentSaveRoleInput_AgentExecutorSelection;
+    };
+export type AgentSaveRoleInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentSaveRoleInput_ExecutorEffort = string;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentSaveRoleInput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentSaveRoleInput_RoleWorkspace = 'same' | 'worktree';
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentSaveRoleOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentSaveRoleOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentSaveRoleOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentSaveRoleOutput_RoleBackend =
+  | {
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentSaveRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentSaveRoleOutput_AgentExecutorSelection;
+    };
+export type AgentSaveRoleOutput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentSaveRoleOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentSaveRoleOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentSaveRoleOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentSaveRoleOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentSaveRoleOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentSaveRoleOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentSaveRoleOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
+/**
  * Hierarchical, stable source keys. Display aliases never become data identities.
  */
 export type AgentSessionCheckpointRestoreReceiptInput_InstanceId = string[];
@@ -1869,6 +2411,18 @@ export type AgentSessionCreateInput_AgentSessionWorkspaceTarget =
       projectId: string;
       path: string;
     };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type AgentSessionCreateInput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentSessionCreateInput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
 /**
  * The next turn's choice, independent of an already admitted execution.
  * Model revisions are resolved afresh; preferences never grant execution authority.
@@ -2378,12 +2932,11 @@ export type AgentSessionManageOutput_AgentRoomDeliveryState =
       reason: string;
     };
 export type AgentSessionManageOutput_AgentRejection =
-  | 'preset_not_found'
-  | 'preset_disabled'
-  | 'preset_conflict'
-  | 'preset_model_unavailable'
-  | 'preset_thinking_level_unavailable'
-  | 'preset_backend_conflict'
+  | 'role_not_found'
+  | 'role_disabled'
+  | 'role_invalid'
+  | 'role_backend_unavailable'
+  | 'role_thinking_level_unavailable'
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
@@ -2941,19 +3494,39 @@ export type AgentSystemPermissionStatusOutput_ClosureReason =
 export type AgentSystemPermissionStatusOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
-export type AgentUpdatePresetInput_PresetRevision = number;
 /**
- * Omission preserves the setting; Default explicitly clears it.
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
  */
-export type AgentUpdatePresetInput_PresetThinkingChange =
+export type AgentWatchRolesOutput_RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type AgentWatchRolesOutput_RoleLocation =
+  | 'project:maka'
+  | 'project:agents'
+  | 'user:maka'
+  | 'user:agents';
+export type AgentWatchRolesOutput_RoleScope = 'project' | 'user';
+/**
+ * Optional execution target declared in a role file.
+ * Supports both native models (portable connection slug or ID) and external executors.
+ */
+export type AgentWatchRolesOutput_RoleBackend =
   | {
-      kind: 'default';
+      kind: 'model';
+      /**
+       * Connection slug (preferred for portability) or connection ID.
+       */
+      connection: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentWatchRolesOutput_ThinkingLevel | null;
     }
   | {
-      kind: 'set';
-      value: AgentUpdatePresetInput_ThinkingLevel;
+      kind: 'executor';
+      selection: AgentWatchRolesOutput_AgentExecutorSelection;
     };
-export type AgentUpdatePresetInput_ThinkingLevel =
+export type AgentWatchRolesOutput_ThinkingLevel =
   | 'off'
   | 'minimal'
   | 'low'
@@ -2962,16 +3535,52 @@ export type AgentUpdatePresetInput_ThinkingLevel =
   | 'xhigh'
   | 'max'
   | 'ultra';
-export type AgentUpdatePresetOutput_PresetRevision = number;
-export type AgentUpdatePresetOutput_ThinkingLevel =
-  | 'off'
-  | 'minimal'
-  | 'low'
-  | 'medium'
-  | 'high'
-  | 'xhigh'
-  | 'max'
-  | 'ultra';
+/**
+ * Runtime-native effort, not a Host model's closed reasoning enum.
+ */
+export type AgentWatchRolesOutput_ExecutorEffort = string;
+/**
+ * The next turn's choice, independent of an already admitted execution.
+ * Model revisions are resolved afresh; preferences never grant execution authority.
+ */
+export type AgentWatchRolesOutput_AgentBackendPreference =
+  | {
+      kind: 'model';
+      connectionId: string;
+      modelId: string;
+      serviceTier?: string | null;
+      thinkingLevel?: AgentWatchRolesOutput_ThinkingLevel | null;
+    }
+  | {
+      kind: 'executor';
+      selection: AgentWatchRolesOutput_AgentExecutorSelection;
+    };
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type AgentWatchRolesOutput_RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type AgentWatchRolesOutput_RoleWorkspace = 'same' | 'worktree';
+export type AgentWatchRolesOutput_RoleAvailability =
+  | {
+      kind: 'available';
+    }
+  | {
+      kind: 'disabled';
+    }
+  | {
+      kind: 'backendUnavailable';
+    }
+  | {
+      kind: 'thinkingLevelUnavailable';
+    }
+  | {
+      kind: 'invalidFile';
+      message: string;
+    };
 /**
  * Language preference: "auto" or a canonical BCP 47 locale tag.
  */
@@ -3299,6 +3908,7 @@ export interface ServiceMethods {
          * Explicit target capabilities; source tool bindings and credentials are never adopted.
          */
         tools: string[];
+        appliedRole?: Runtime.AppliedRole | null;
         acceptExternalWritersRisk: boolean;
       };
       output: {
@@ -3306,6 +3916,41 @@ export interface ServiceMethods {
         logicalSessionId: string;
         activation: string;
       };
+    };
+    agentRole: {
+      mode: 'mutation';
+      /**
+       * Lean agent-facing tool input for reading or managing file-driven Agent Roles.
+       */
+      input: {
+        action: AgentAgentRoleInput_AgentRoleToolAction;
+        slug?: AgentAgentRoleInput_RoleSlug | null;
+        location?: AgentAgentRoleInput_RoleLocation | null;
+        expectedDigest?: string | null;
+        renameFrom?: AgentAgentRoleInput_RoleSlug | null;
+        name?: string | null;
+        description?: string;
+        instruction?: string;
+        backend?: AgentAgentRoleInput_RoleBackend | null;
+        permissions?: AgentAgentRoleInput_RolePermissions & string;
+        workspaceMode?: AgentAgentRoleInput_RoleWorkspace & string;
+        skills?: string[];
+        enabled?: boolean;
+      };
+      output:
+        | {
+            kind: 'listed';
+            roles: AgentAgentRoleOutput_RoleSummary[];
+            writableLocations: AgentAgentRoleOutput_RoleLocation[];
+          }
+        | {
+            kind: 'read';
+            role?: AgentAgentRoleOutput_RoleDetail | null;
+          }
+        | {
+            kind: 'result';
+            result: AgentAgentRoleOutput_RoleResult;
+          };
     };
     askQuickQuestion: {
       mode: 'mutation';
@@ -3609,46 +4254,6 @@ export interface ServiceMethods {
       input: Runtime.AgentCreate;
       output: Runtime.AgentCreated;
     };
-    createPreset: {
-      mode: 'mutation';
-      input: {
-        name: string;
-        description: string;
-        instruction?: string;
-        model: Runtime.ModelSelection;
-        thinkingLevel?: Runtime.ThinkingLevel | null;
-        enabled?: boolean;
-      };
-      output:
-        | {
-            kind: 'saved';
-            preset: AgentCreatePresetOutput_Preset;
-          }
-        | {
-            kind: 'deleted';
-            id: string;
-          }
-        | {
-            kind: 'notFound';
-          }
-        | {
-            kind: 'conflict';
-            actual: AgentCreatePresetOutput_PresetRevision;
-          }
-        | {
-            kind: 'nameConflict';
-          }
-        | {
-            kind: 'invalidInput';
-            field: string;
-          }
-        | {
-            kind: 'modelUnavailable';
-          }
-        | {
-            kind: 'thinkingLevelUnavailable';
-          };
-    };
     declineProjectMcp: {
       mode: 'mutation';
       input: {
@@ -3677,37 +4282,47 @@ export interface ServiceMethods {
             kind: 'invalid_token';
           };
     };
-    deletePreset: {
+    deleteRole: {
       mode: 'mutation';
       input: {
-        id: string;
-        expectedRevision: Runtime.PresetRevision;
+        slug: Runtime.RoleSlug;
+        location: Runtime.RoleLocation;
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+        expectedDigest?: string | null;
       };
       output:
         | {
             kind: 'saved';
-            preset: AgentDeletePresetOutput_Preset;
+            role: AgentDeleteRoleOutput_RoleDetail;
           }
         | {
             kind: 'deleted';
-            id: string;
+            slug: AgentDeleteRoleOutput_RoleSlug;
+            location: AgentDeleteRoleOutput_RoleLocation;
           }
         | {
             kind: 'notFound';
           }
         | {
             kind: 'conflict';
-            actual: AgentDeletePresetOutput_PresetRevision;
+            actualDigest: string;
           }
         | {
-            kind: 'nameConflict';
+            kind: 'slugConflict';
           }
         | {
             kind: 'invalidInput';
             field: string;
           }
         | {
-            kind: 'modelUnavailable';
+            kind: 'locationUnavailable';
+          }
+        | {
+            kind: 'permissionDenied';
+          }
+        | {
+            kind: 'backendUnavailable';
           }
         | {
             kind: 'thinkingLevelUnavailable';
@@ -4537,18 +5152,6 @@ export interface ServiceMethods {
         workspace: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceSnapshot | null;
       };
     };
-    preset: {
-      mode: 'query';
-      input: {
-        id: string;
-      };
-      output: AgentPresetOutput_PresetDetail | null;
-    };
-    presets: {
-      mode: 'query';
-      input: {};
-      output: AgentPresetsOutput_PresetSummary[];
-    };
     previewHistoryCheckpoint: {
       mode: 'query';
       input: Runtime.AgentSessionRead;
@@ -4782,6 +5385,28 @@ export interface ServiceMethods {
         path: string;
       };
     };
+    role: {
+      mode: 'query';
+      input: {
+        slug: Runtime.RoleSlug;
+        location?: Runtime.RoleLocation | null;
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+      };
+      output: AgentRoleOutput_RoleDetail | null;
+    };
+    roles: {
+      mode: 'query';
+      input: {
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+      };
+      output: {
+        revision: number;
+        roles: AgentRolesOutput_RoleSummary[];
+        writableLocations: AgentRolesOutput_RoleLocation[];
+      };
+    };
     roomManage: {
       mode: 'mutation';
       input: {
@@ -4870,6 +5495,61 @@ export interface ServiceMethods {
             kind: 'invalid_token';
           };
     };
+    saveRole: {
+      mode: 'mutation';
+      input: {
+        slug: AgentSaveRoleInput_RoleSlug;
+        location: AgentSaveRoleInput_RoleLocation;
+        sessionId?: string | null;
+        workspace?: AgentSaveRoleInput_AgentWorkspaceSelection | null;
+        expectedDigest?: string | null;
+        renameFrom?: AgentSaveRoleInput_RoleSlug | null;
+        name: string;
+        description?: string;
+        instruction?: string;
+        backend?: AgentSaveRoleInput_RoleBackend | null;
+        permissions?: AgentSaveRoleInput_RolePermissions & string;
+        workspaceMode?: AgentSaveRoleInput_RoleWorkspace & string;
+        skills?: string[];
+        enabled?: boolean;
+      };
+      output:
+        | {
+            kind: 'saved';
+            role: AgentSaveRoleOutput_RoleDetail;
+          }
+        | {
+            kind: 'deleted';
+            slug: AgentSaveRoleOutput_RoleSlug;
+            location: AgentSaveRoleOutput_RoleLocation;
+          }
+        | {
+            kind: 'notFound';
+          }
+        | {
+            kind: 'conflict';
+            actualDigest: string;
+          }
+        | {
+            kind: 'slugConflict';
+          }
+        | {
+            kind: 'invalidInput';
+            field: string;
+          }
+        | {
+            kind: 'locationUnavailable';
+          }
+        | {
+            kind: 'permissionDenied';
+          }
+        | {
+            kind: 'backendUnavailable';
+          }
+        | {
+            kind: 'thinkingLevelUnavailable';
+          };
+    };
     schedule: {
       mode: 'mutation';
       input: Runtime.AgentScheduleChange;
@@ -4936,7 +5616,8 @@ export interface ServiceMethods {
         kind?: AgentSessionCreateInput_AgentSessionKind | null;
         labels?: string[];
         workspace?: AgentSessionCreateInput_AgentSessionWorkspaceTarget | null;
-        presetId?: string | null;
+        role?: AgentSessionCreateInput_RoleSlug | null;
+        roleLocation?: AgentSessionCreateInput_RoleLocation | null;
         backend?: AgentSessionCreateInput_AgentBackendPreference | null;
         automaticTitle?: boolean | null;
         tools?: string[] | null;
@@ -5288,48 +5969,6 @@ export interface ServiceMethods {
       input: Runtime.AgentGlobalInstructionsUpdate;
       output: Runtime.AgentGlobalInstructionsUpdated;
     };
-    updatePreset: {
-      mode: 'mutation';
-      input: {
-        id: string;
-        expectedRevision: AgentUpdatePresetInput_PresetRevision;
-        name?: string | null;
-        description?: string | null;
-        instruction?: string | null;
-        model?: AgentUpdatePresetInput_ModelSelection | null;
-        thinkingLevel?: AgentUpdatePresetInput_PresetThinkingChange | null;
-        enabled?: boolean | null;
-      };
-      output:
-        | {
-            kind: 'saved';
-            preset: AgentUpdatePresetOutput_Preset;
-          }
-        | {
-            kind: 'deleted';
-            id: string;
-          }
-        | {
-            kind: 'notFound';
-          }
-        | {
-            kind: 'conflict';
-            actual: AgentUpdatePresetOutput_PresetRevision;
-          }
-        | {
-            kind: 'nameConflict';
-          }
-        | {
-            kind: 'invalidInput';
-            field: string;
-          }
-        | {
-            kind: 'modelUnavailable';
-          }
-        | {
-            kind: 'thinkingLevelUnavailable';
-          };
-    };
     uploadAttachment: {
       mode: 'mutation';
       input: Runtime.AgentUploadAttachment;
@@ -5421,6 +6060,18 @@ export interface ServiceMethods {
         query?: string;
       };
       output: Runtime.AgentModelsPage;
+    };
+    watchRoles: {
+      mode: 'subscription';
+      input: {
+        sessionId?: string | null;
+        workspace?: Runtime.AgentWorkspaceSelection | null;
+      };
+      output: {
+        revision: number;
+        roles: AgentWatchRolesOutput_RoleSummary[];
+        writableLocations: AgentWatchRolesOutput_RoleLocation[];
+      };
     };
     watchSchedules: {
       mode: 'subscription';
@@ -6296,6 +6947,61 @@ export interface ServiceMethods {
     };
   };
 }
+export interface AgentAgentRoleInput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentAgentRoleInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentAgentRoleInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentAgentRoleInput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentAgentRoleOutput_RoleSummary {
+  slug: AgentAgentRoleOutput_RoleSlug;
+  location: AgentAgentRoleOutput_RoleLocation;
+  scope: AgentAgentRoleOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentAgentRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentAgentRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentAgentRoleOutput_RolePermissions;
+  workspace: AgentAgentRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentAgentRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentAgentRoleOutput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentAgentRoleOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentAgentRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentAgentRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentAgentRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentAgentRoleOutput_AgentBackendPreference | null;
+}
+export interface AgentAgentRoleOutput_RoleDetail {
+  summary: AgentAgentRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
 /**
  * Most recent discovery association added after a Bot message was published.
  */
@@ -6599,48 +7305,53 @@ export interface AgentCompactOutput_ContentRef {
   digest: string;
   bytes: number;
 }
-export interface AgentCreatePresetOutput_Preset {
-  id: string;
-  revision: AgentCreatePresetOutput_PresetRevision;
-  name: string;
-  description: string;
-  instruction: string;
-  model: AgentCreatePresetOutput_ModelSelection;
-  thinkingLevel?: AgentCreatePresetOutput_ThinkingLevel | null;
-  enabled: boolean;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentCreatePresetOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
 export interface AgentDeleteGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;
   authenticated: boolean;
   tokenSource: AgentDeleteGitHubTokenOutput_AgentGitHubTokenSource | null;
 }
-export interface AgentDeletePresetOutput_Preset {
-  id: string;
-  revision: AgentDeletePresetOutput_PresetRevision;
+export interface AgentDeleteRoleOutput_RoleDetail {
+  summary: AgentDeleteRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
+export interface AgentDeleteRoleOutput_RoleSummary {
+  slug: AgentDeleteRoleOutput_RoleSlug;
+  location: AgentDeleteRoleOutput_RoleLocation;
+  scope: AgentDeleteRoleOutput_RoleScope;
+  path: string;
   name: string;
   description: string;
-  instruction: string;
-  model: AgentDeletePresetOutput_ModelSelection;
-  thinkingLevel?: AgentDeletePresetOutput_ThinkingLevel | null;
   enabled: boolean;
+  backend?: AgentDeleteRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentDeleteRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentDeleteRoleOutput_RolePermissions;
+  workspace: AgentDeleteRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentDeleteRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentDeleteRoleOutput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentDeleteRoleOutput_ExecutorSettings;
 }
 /**
- * Selected model and optional service tier, resolved from the connection at admission.
+ * Executor-owned model selection, independent of Host model connections.
  */
-export interface AgentDeletePresetOutput_ModelSelection {
+export interface AgentDeleteRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentDeleteRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentDeleteRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
   serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
+  backend?: AgentDeleteRoleOutput_AgentBackendPreference | null;
 }
 export interface AgentDeliverRootOperationInput_Operation {
   opId: string;
@@ -6666,7 +7377,8 @@ export interface AgentDeliverRootOperationInput_AgentSessionCreateInput {
   kind?: AgentDeliverRootOperationInput_AgentSessionKind | null;
   labels?: string[];
   workspace?: AgentDeliverRootOperationInput_AgentSessionWorkspaceTarget | null;
-  presetId?: string | null;
+  role?: AgentDeliverRootOperationInput_RoleSlug | null;
+  roleLocation?: AgentDeliverRootOperationInput_RoleLocation | null;
   backend?: AgentDeliverRootOperationInput_AgentBackendPreference | null;
   automaticTitle?: boolean | null;
   tools?: string[] | null;
@@ -7128,7 +7840,8 @@ export interface AgentListRootSessionsOutput_AgentSessionSummary {
   workspacePath: string;
   worktreeDirectory?: string | null;
   parentSessionId?: string | null;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   backend?: AgentListRootSessionsOutput_AgentBackendPreference | null;
   permissions: AgentListRootSessionsOutput_AgentWorkspacePermissions;
   labels?: string[];
@@ -7385,48 +8098,6 @@ export interface AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceSnapshot {
   warning: AgentPrepareCheckpointOutput_AgentCheckpointWorkspaceWarning;
   inventory: AgentPrepareCheckpointOutput_AgentHistoryCheckpointObject;
 }
-export interface AgentPresetOutput_PresetDetail {
-  preset: AgentPresetOutput_Preset;
-  availability: AgentPresetOutput_PresetAvailability;
-}
-export interface AgentPresetOutput_Preset {
-  id: string;
-  revision: AgentPresetOutput_PresetRevision;
-  name: string;
-  description: string;
-  instruction: string;
-  model: AgentPresetOutput_ModelSelection;
-  thinkingLevel?: AgentPresetOutput_ThinkingLevel | null;
-  enabled: boolean;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentPresetOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
-export interface AgentPresetsOutput_PresetSummary {
-  id: string;
-  revision: AgentPresetsOutput_PresetRevision;
-  name: string;
-  description: string;
-  model: AgentPresetsOutput_ModelSelection;
-  thinkingLevel?: AgentPresetsOutput_ThinkingLevel | null;
-  enabled: boolean;
-  availability: AgentPresetsOutput_PresetAvailability;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentPresetsOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
 export interface AgentPreviewHistoryCheckpointOutput_AgentHistoryCheckpointSession {
   id: string;
   revision: number;
@@ -7567,6 +8238,87 @@ export interface AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceSna
   warning: AgentRestoreSessionCheckpointOutput_AgentCheckpointWorkspaceWarning;
   inventory: AgentRestoreSessionCheckpointOutput_AgentHistoryCheckpointObject;
 }
+export interface AgentRoleOutput_RoleDetail {
+  summary: AgentRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
+export interface AgentRoleOutput_RoleSummary {
+  slug: AgentRoleOutput_RoleSlug;
+  location: AgentRoleOutput_RoleLocation;
+  scope: AgentRoleOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentRoleOutput_RolePermissions;
+  workspace: AgentRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentRoleOutput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentRoleOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentRoleOutput_AgentBackendPreference | null;
+}
+export interface AgentRolesOutput_RoleSummary {
+  slug: AgentRolesOutput_RoleSlug;
+  location: AgentRolesOutput_RoleLocation;
+  scope: AgentRolesOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentRolesOutput_RoleBackend | null;
+  backendDisplay?: AgentRolesOutput_RoleBackendDisplay | null;
+  permissions: AgentRolesOutput_RolePermissions;
+  workspace: AgentRolesOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentRolesOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentRolesOutput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentRolesOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentRolesOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentRolesOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentRolesOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentRolesOutput_AgentBackendPreference | null;
+}
 export interface AgentRoomSearchOutput_AgentRoomSearchMatch {
   message: AgentRoomSearchOutput_AgentRoomMessage;
   snippet: string;
@@ -7616,6 +8368,61 @@ export interface AgentSaveGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;
   authenticated: boolean;
   tokenSource: AgentSaveGitHubTokenOutput_AgentGitHubTokenSource | null;
+}
+export interface AgentSaveRoleInput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentSaveRoleInput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentSaveRoleInput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentSaveRoleInput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+export interface AgentSaveRoleOutput_RoleDetail {
+  summary: AgentSaveRoleOutput_RoleSummary;
+  instruction: string;
+  digest: string;
+}
+export interface AgentSaveRoleOutput_RoleSummary {
+  slug: AgentSaveRoleOutput_RoleSlug;
+  location: AgentSaveRoleOutput_RoleLocation;
+  scope: AgentSaveRoleOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentSaveRoleOutput_RoleBackend | null;
+  backendDisplay?: AgentSaveRoleOutput_RoleBackendDisplay | null;
+  permissions: AgentSaveRoleOutput_RolePermissions;
+  workspace: AgentSaveRoleOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentSaveRoleOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentSaveRoleOutput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentSaveRoleOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentSaveRoleOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentSaveRoleOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentSaveRoleOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentSaveRoleOutput_AgentBackendPreference | null;
 }
 export interface AgentSessionCheckpointRestoreReceiptInput_RecoveryRef {
   source: AgentSessionCheckpointRestoreReceiptInput_DeploymentRef;
@@ -7758,7 +8565,8 @@ export interface AgentSessionListOutput_AgentSessionSummary {
   workspacePath: string;
   worktreeDirectory?: string | null;
   parentSessionId?: string | null;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   backend?: AgentSessionListOutput_AgentBackendPreference | null;
   permissions: AgentSessionListOutput_AgentWorkspacePermissions;
   labels?: string[];
@@ -7805,7 +8613,8 @@ export interface AgentSessionManageOutput_AgentSessionSummary {
   workspacePath: string;
   worktreeDirectory?: string | null;
   parentSessionId?: string | null;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   backend?: AgentSessionManageOutput_AgentBackendPreference | null;
   permissions: AgentSessionManageOutput_AgentWorkspacePermissions;
   labels?: string[];
@@ -7934,7 +8743,8 @@ export interface AgentSessionReadOutput_AgentSessionSummary {
   workspacePath: string;
   worktreeDirectory?: string | null;
   parentSessionId?: string | null;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   backend?: AgentSessionReadOutput_AgentBackendPreference | null;
   permissions: AgentSessionReadOutput_AgentWorkspacePermissions;
   labels?: string[];
@@ -8090,7 +8900,8 @@ export interface AgentSessionReadOutput_AgentRoomMember {
   rootName?: string | null;
   sessionId: string;
   title: string;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   workspacePath: string;
   activity: AgentSessionReadOutput_AgentRoomParticipantActivity;
   pendingInteractions?: number;
@@ -8202,34 +9013,6 @@ export interface AgentSystemPermissionStatusOutput_AgentSystemPermissionState {
   effective: boolean;
 }
 /**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentUpdatePresetInput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
-export interface AgentUpdatePresetOutput_Preset {
-  id: string;
-  revision: AgentUpdatePresetOutput_PresetRevision;
-  name: string;
-  description: string;
-  instruction: string;
-  model: AgentUpdatePresetOutput_ModelSelection;
-  thinkingLevel?: AgentUpdatePresetOutput_ThinkingLevel | null;
-  enabled: boolean;
-}
-/**
- * Selected model and optional service tier, resolved from the connection at admission.
- */
-export interface AgentUpdatePresetOutput_ModelSelection {
-  serviceTier?: string | null;
-  connectionId: string;
-  modelId: string;
-  [k: string]: unknown | undefined;
-}
-/**
  * Most recent discovery association added after a Bot message was published.
  */
 export interface AgentWatchBotOutboxOutput_AgentBotDiscoveryLink {
@@ -8273,6 +9056,44 @@ export interface AgentWatchBotOutboxOutput_AgentBotMessage {
    * Turn's reply.
    */
   turnId?: string | null;
+}
+export interface AgentWatchRolesOutput_RoleSummary {
+  slug: AgentWatchRolesOutput_RoleSlug;
+  location: AgentWatchRolesOutput_RoleLocation;
+  scope: AgentWatchRolesOutput_RoleScope;
+  path: string;
+  name: string;
+  description: string;
+  enabled: boolean;
+  backend?: AgentWatchRolesOutput_RoleBackend | null;
+  backendDisplay?: AgentWatchRolesOutput_RoleBackendDisplay | null;
+  permissions: AgentWatchRolesOutput_RolePermissions;
+  workspace: AgentWatchRolesOutput_RoleWorkspace;
+  skills?: string[];
+  availability: AgentWatchRolesOutput_RoleAvailability;
+  overridden?: boolean;
+}
+export interface AgentWatchRolesOutput_AgentExecutorSelection {
+  executor: string;
+  settings: AgentWatchRolesOutput_ExecutorSettings;
+}
+/**
+ * Executor-owned model selection, independent of Host model connections.
+ */
+export interface AgentWatchRolesOutput_ExecutorSettings {
+  model?: string | null;
+  thinkingLevel?: AgentWatchRolesOutput_ExecutorEffort | null;
+  runtime?: string | null;
+}
+/**
+ * Human-readable resolution of a role's optional backend for UIs and prompts.
+ */
+export interface AgentWatchRolesOutput_RoleBackendDisplay {
+  label: string;
+  sourceName: string;
+  thinkingLevel?: string | null;
+  serviceTier?: string | null;
+  backend?: AgentWatchRolesOutput_AgentBackendPreference | null;
 }
 export interface SettingsAssistantPreferencesOutput_MessagePredictionSettings {
   enabled: boolean;

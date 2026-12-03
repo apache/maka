@@ -44,6 +44,7 @@ import type {
   AgentSession,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { roomResult } from './roomMessage';
 import { createQuickQuestion, type QuickThread } from './quickQuestion';
 import { inputEditor } from './ComposerEditor';
@@ -1386,17 +1387,34 @@ export function QuickLauncher(
       if (request === loadingLibrary) libraryStatus.set(String(reason));
     }
   };
-  const createSession = async (sessionId: string, quickQuestion: boolean) => {
-    const bot = await quickHost.query('agent', 'observe', { sessionId });
+  const createSession = async (
+    sessionId: string,
+    quickQuestion: boolean,
+    role?: RoleSummary,
+  ) => {
+    const source = await quickHost.query('agent', 'observe', { sessionId });
+    const workspace =
+      role?.workspace === 'worktree' && source.session.workspace.path
+        ? ({ kind: 'isolated_git', path: source.session.workspace.path } as const)
+        : ({ kind: 'session', sessionId } as const);
     const receipt = await quickHost.control('create', {
-      title: quickQuestion ? tr('New quick question') : tr('New conversation'),
+      title: role ? role.name : quickQuestion ? tr('New quick question') : tr('New conversation'),
       automaticTitle: true,
       labels: quickQuestion ? ['quick-question'] : [],
-      workspace: { kind: 'session', sessionId },
-      backend: bot.session.backend ?? bot.rememberedBackend,
+      workspace,
+      ...(role
+        ? {
+            role: role.slug,
+            roleLocation: role.location,
+            ...(!role.backendDisplay
+              ? { backend: source.session.backend ?? source.rememberedBackend }
+              : {}),
+          }
+        : { backend: source.session.backend ?? source.rememberedBackend }),
     });
     const result = roomResult<AgentCreated>(receipt.reply);
     if (result.kind !== 'created') throw Error(result.reason);
+    if (role) rememberUsedRole(role.slug);
     return result.session.id;
   };
   const askQuestion = async (text: string) => {
@@ -1520,13 +1538,13 @@ export function QuickLauncher(
       running = false;
     }
   };
-  const openOrdinarySession = async (id: string | null) => {
+  const openOrdinarySession = async (id: string | null, role?: RoleSummary) => {
     if (creating) return;
     creating = true;
     try {
       if (id === null) {
         const source = props.currentSession() ?? (await questionBot());
-        id = await createSession(source, false);
+        id = await createSession(source, false, role);
       }
       if (props.opened() && (await props.vacate(id)) && props.opened()) props.open(id);
     } catch (reason) {
@@ -1565,13 +1583,14 @@ export function QuickLauncher(
             conversations: {
               visible: props.opened,
               home: () => scope() === null && !query().trim(),
+              currentSession: props.currentSession,
               askQuestion: (text) => void askQuestion(text),
               sessionQuery: () =>
                 props.opened() && scope()?.tool.key === tool.key && scope()?.entry.id === 'sessions'
                   ? query()
                   : null,
               openBot: () => void askBot(''),
-              openSession: (id) => void openOrdinarySession(id),
+              openSession: (id, role) => void openOrdinarySession(id, role),
               historyItems: () => {
                 if (!inQuickHistory() || scope()?.tool.key !== tool.key) return [];
                 const text = query().trim();

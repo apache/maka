@@ -220,14 +220,14 @@ impl PreparedTool {
                 .await
                 .map_err(|error| failed(error.to_string()))?;
             let thinking = super::compaction::model_thinking_level(&configuration);
-            use maka_agent_api::preset::PresetAvailability;
+            use maka_agent_api::role::RoleAvailability;
             match owner
                 .model_availability(&model, thinking)
                 .await
                 .map_err(failed)?
             {
-                PresetAvailability::Available => {}
-                PresetAvailability::ThinkingLevelUnavailable => return Err(failed(
+                RoleAvailability::Available => {}
+                RoleAvailability::ThinkingLevelUnavailable => return Err(failed(
                     "The requested resume model does not support this session's thinking level."
                         .into(),
                 )),

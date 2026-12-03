@@ -38,9 +38,10 @@ import { ComputerSettingsScreen } from './screens/settings/ComputerSettingsScree
 import { DeviceDetailScreen } from './screens/settings/DeviceDetailScreen';
 import type { HostSettingDomain } from './screens/settings/hostSettingDomains';
 import {
-  SubagentsSettingsScreen,
-  SubagentEditor,
-} from './screens/settings/SubagentsSettingsScreen';
+  RolesSettingsScreen,
+  RoleEditor,
+  type RoleTarget,
+} from './screens/settings/RolesSettingsScreen';
 import {
   PluginsSettingsScreen,
   PluginDetailScreen,
@@ -114,7 +115,7 @@ type InboxRoute = { name: 'list' } | { name: 'review'; item: InboxItem };
 type SettingsRoute =
   | { name: 'server'; invitation?: ServerInvite }
   | { name: 'scan'; purpose: 'server' }
-  | { name: 'preset'; rootId: string; presetId: string | null }
+  | { name: 'role'; rootId: string; target: RoleTarget }
   | { name: 'plugin'; rootId: string; instance: string[] }
   | { name: 'mcpServer'; rootId: string; target: McpTarget }
   | { name: 'skill'; rootId: string; target: SkillTarget }
@@ -690,13 +691,13 @@ function MainTabShell() {
                 />
               );
             }
-            if (route.name === 'preset')
+            if (route.name === 'role')
               return (
-                <SubagentEditor
+                <RoleEditor
                   rootId={route.rootId}
                   active={active}
                   onBack={back}
-                  presetId={route.presetId}
+                  target={route.target}
                 />
               );
             if (route.name === 'plugin')
@@ -729,15 +730,15 @@ function MainTabShell() {
             if (route.name === 'hostSetting') {
               const backLabel = route.backLabel ?? tr('Settings');
               switch (route.domain) {
-                case 'subagents':
+                case 'roles':
                   return (
-                    <SubagentsSettingsScreen
+                    <RolesSettingsScreen
                       rootId={route.rootId}
                       active={active}
                       onBack={back}
                       backLabel={backLabel}
-                      open={(presetId) =>
-                        settingsNav.push({ name: 'preset', rootId: route.rootId, presetId })
+                      open={(target) =>
+                        settingsNav.push({ name: 'role', rootId: route.rootId, target })
                       }
                     />
                   );

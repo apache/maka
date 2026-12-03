@@ -164,7 +164,7 @@ function FamilyPopover(props: {
                 const isCurrent = () => props.currentId?.() === child().id;
                 const diffWorkspace = () =>
                   workspaceDifferenceLabel(child().workspace.path, props.parentWorkspacePath());
-                const presetName = () => child().appliedPreset?.name ?? '';
+                const roleName = () => child().appliedRole?.name ?? '';
                 const isWaiting = () => child().activity === 'waiting';
                 const isWorking = () => child().activity === 'working';
                 const hovered = signal(false);
@@ -178,7 +178,7 @@ function FamilyPopover(props: {
                   hasActions() && (hovered() || focusedWithin() || menuOpen());
                 const title = () => child().title || tr('Untitled conversation');
                 const rowAccessibilityLabel = () =>
-                  [title(), statusWord(child().activity), presetName(), diffWorkspace()]
+                  [title(), statusWord(child().activity), roleName(), diffWorkspace()]
                     .filter(Boolean)
                     .join(', ');
                 const menuItems = () => (
@@ -290,14 +290,14 @@ function FamilyPopover(props: {
                                 minWidth: 0,
                               }}
                             >
-                              <If when={Boolean(presetName())}>
+                              <If when={Boolean(roleName())}>
                                 <Text
                                   style={[
                                     { ...menuDetailTextStyle, color: C.muted, flexShrink: 1 },
                                     { numberOfLines: 1 },
                                   ]}
                                 >
-                                  {`${presetName()} ·`}
+                                  {`${roleName()} ·`}
                                 </Text>
                               </If>
                               <Text

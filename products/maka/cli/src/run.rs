@@ -1288,12 +1288,11 @@ impl Subscription {
 
 fn format_rejection(reason: &Rejection) -> &'static str {
     match reason {
-        Rejection::PresetNotFound => "preset not found",
-        Rejection::PresetDisabled => "preset disabled",
-        Rejection::PresetConflict => "preset conflict",
-        Rejection::PresetModelUnavailable => "preset model unavailable",
-        Rejection::PresetThinkingLevelUnavailable => "preset thinking level unavailable",
-        Rejection::PresetBackendConflict => "preset backend conflict",
+        Rejection::RoleNotFound => "role not found",
+        Rejection::RoleDisabled => "role disabled",
+        Rejection::RoleInvalid => "role file is invalid",
+        Rejection::RoleBackendUnavailable => "role backend unavailable",
+        Rejection::RoleThinkingLevelUnavailable => "role thinking level unavailable",
         Rejection::PermissionChangeRequiresUser => "permission change requires user approval",
         Rejection::TitleInvalid => "title is invalid",
         Rejection::LabelsInvalid => "labels are invalid",
