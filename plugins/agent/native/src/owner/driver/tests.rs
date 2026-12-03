@@ -5946,12 +5946,13 @@ mod model_recovery {
                 .await??;
                 // A miss rebuilds and retains a fresh prefix for the next continuation, so
                 // whether the predecessor's prefix was extended shows in the reuse counter.
-                // Resident pressure only limits retaining the grown prefix afterwards; the
-                // retained predecessor is still extended. A changed control version is not.
+                // Resident pressure still extends the retained predecessor, but non-evicting
+                // try_promote declines retaining the grown prefix afterwards.
                 assert_eq!(
                     model.prefix_reuse_stats().wire_hits - before.wire_hits,
                     usize::from(!changed_control)
                 );
+                assert_eq!(model.has_wire_prefix(), !resident_pressure);
                 drop(pressure);
                 assert_eq!(hot.request.source_capture, oracle.request.source_capture);
                 assert_eq!(
