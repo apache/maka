@@ -26,6 +26,7 @@ import {
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { UiError } from '../../../products/maka/workbench/app/text';
 import { createScopes, ScopeSettings, statusLabel } from './settings';
 import { afterKeyword } from '../../shared/quick-search';
 
@@ -89,7 +90,14 @@ function FileSearch(props: {
               {
                 icon: 'copy',
                 title: tr('Copy path'),
-                run: () => void Clipboard.writeText(path),
+                run: () =>
+                  void Clipboard.writeText(path).then(
+                    (result) =>
+                      result === 'failed'
+                        ? input.report(new UiError('Could not copy to the clipboard.'))
+                        : input.close(),
+                    input.report,
+                  ),
               },
             ]),
         };
