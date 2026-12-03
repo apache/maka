@@ -1,0 +1,116 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { host as nshHost } from 'nsh';
+
+export interface PickedBrowserFile {
+  name: string;
+  mimeType: string;
+  bytes: number;
+  dataBase64: string;
+}
+
+function canCall(): boolean {
+  try {
+    return typeof nshHost?.call === 'function' && nshHost.available();
+  } catch {
+    return false;
+  }
+}
+
+export async function pickBrowserFiles(options?: {
+  multiple?: boolean;
+  accept?: string;
+}): Promise<PickedBrowserFile[]> {
+  if (!canCall()) return [];
+  const files = await nshHost.call('pickFiles', options ?? {});
+  return Array.isArray(files) ? (files as PickedBrowserFile[]) : [];
+}
+
+export async function openBrowserUrl(url: string): Promise<void> {
+  if (!canCall()) return;
+  await nshHost.call('openBrowser', { url });
+}
+
+export async function browserStorageGet(key: string, session = false): Promise<string | null> {
+  if (!canCall()) return null;
+  const val = await nshHost.call('storageGet', { key, session });
+  return typeof val === 'string' ? val : null;
+}
+
+export async function browserStorageSet(
+  key: string,
+  value: string,
+  session = false,
+): Promise<void> {
+  if (!canCall()) return;
+  await nshHost.call('storageSet', { key, value, session });
+}
+
+export async function browserStorageRemove(key: string, session = false): Promise<void> {
+  if (!canCall()) return;
+  await nshHost.call('storageRemove', { key, session });
+}
+
+export async function copyBrowserText(text: string): Promise<boolean> {
+  if (!canCall()) return false;
+  return Boolean(await nshHost.call('copyText', { text }));
+}
+
+export async function getServerOrigin(): Promise<string> {
+  if (!canCall()) return '';
+  const origin = await nshHost.call('serverOrigin', {});
+  return typeof origin === 'string' ? origin : '';
+}
+
+export async function getBrowserLocale(): Promise<string> {
+  if (!canCall()) return 'en';
+  const locale = await nshHost.call('systemLocale', {});
+  return typeof locale === 'string' && locale ? locale : 'en';
+}
+
+export async function getBrowserHash(): Promise<string> {
+  if (!canCall()) return '';
+  const hash = await nshHost.call('hashGet', {});
+  return typeof hash === 'string' ? hash : '';
+}
+
+export async function setBrowserHash(hash: string): Promise<void> {
+  if (!canCall()) return;
+  await nshHost.call('hashSet', { hash });
+}
+
+export async function createBrowserBlobUrl(
+  mimeType: string,
+  dataBase64: string,
+): Promise<string | null> {
+  if (!canCall()) return null;
+  const url = await nshHost.call('createBlobUrl', { mimeType, dataBase64 });
+  return typeof url === 'string' ? url : null;
+}
+
+export async function revokeBrowserBlobUrl(url: string): Promise<void> {
+  if (!canCall()) return;
+  await nshHost.call('revokeBlobUrl', { url });
+}
+
+export function onBrowserEvent(event: string, listener: (payload: unknown) => void): () => void {
+  if (!canCall()) return () => {};
+  return nshHost.on(event, listener);
+}

@@ -369,7 +369,14 @@ export function createPlugins(application = nativeHost) {
     const id = `maka-ui-${entry.instance.package.revision.replace(/^sha256-/, '')}.js`;
     // A pending import may finish after its instance leaves the catalog.
     importedPackages.add(entry.instance.package.revision);
-    void importModule<Loaded>(id)
+    const customLoader = (
+      application as { loadUiModule?: (moduleId: string, packageId: string) => Promise<Loaded> }
+    ).loadUiModule;
+    const loaded =
+      typeof customLoader === 'function'
+        ? customLoader(id, entry.instance.package.id)
+        : importModule<Loaded>(id);
+    void loaded
       .then(async (module) => {
         if (!entry.live) return;
         const bindings = await application.bindUi(

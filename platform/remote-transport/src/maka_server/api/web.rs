@@ -359,7 +359,7 @@ impl Drop for OfferGuard<'_> {
     }
 }
 
-const WEB_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
+const WEB_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'";
 
 pub(super) fn router(
     router: Router<Api>,
@@ -408,6 +408,61 @@ fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
     let Some(asset) = asset else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    let accept = request
+        .headers()
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or("");
+    let encoding_weight = |enc: &str| -> f32 {
+        let mut best: Option<f32> = None;
+        for part in accept.split(',') {
+            let mut segs = part.trim().split(';');
+            let token = segs.next().unwrap_or("").trim();
+            if !token.eq_ignore_ascii_case(enc) {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            let mut valid = true;
+            for param in segs {
+                let Some((k, v)) = param.trim().split_once('=') else {
+                    continue;
+                };
+                if k.trim().eq_ignore_ascii_case("q") {
+                    match v.trim().parse::<f32>() {
+                        Ok(val) if val.is_finite() && (0.0..=1.0).contains(&val) => q = val,
+                        _ => valid = false,
+                    }
+                }
+            }
+            if valid {
+                best = Some(best.map_or(q, |prev| prev.max(q)));
+            }
+        }
+        best.unwrap_or(0.0)
+    };
+    let br_path = format!("{}.br", asset.path);
+    let gz_path = format!("{}.gz", asset.path);
+    let br_asset = assets.iter().find(|item| item.path == br_path);
+    let gz_asset = assets.iter().find(|item| item.path == gz_path);
+    let negotiable = br_asset.is_some() || gz_asset.is_some();
+    let br_q = if br_asset.is_some() {
+        encoding_weight("br")
+    } else {
+        0.0
+    };
+    let gz_q = if gz_asset.is_some() {
+        encoding_weight("gzip")
+    } else {
+        0.0
+    };
+    let (served_bytes, encoding): (&'static [u8], Option<&'static str>) =
+        if br_q > 0.0 && br_q >= gz_q {
+            (br_asset.unwrap().bytes, Some("br"))
+        } else if gz_q > 0.0 {
+            (gz_asset.unwrap().bytes, Some("gzip"))
+        } else {
+            (asset.bytes, None)
+        };
     let cache = if asset.immutable {
         "public, max-age=31536000, immutable"
     } else {
@@ -416,9 +471,9 @@ fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
     let body = if request.method() == Method::HEAD {
         Body::empty()
     } else {
-        Body::from(asset.bytes)
+        Body::from(served_bytes)
     };
-    (
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, asset.content_type),
@@ -429,7 +484,18 @@ fn serve_asset(assets: &'static [WebAsset], request: Request) -> Response {
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    if negotiable {
+        response
+            .headers_mut()
+            .append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if let Some(enc) = encoding {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static(enc));
+    }
+    response
 }
 
 async fn cors(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
@@ -760,12 +826,60 @@ mod tests {
     use maka_remote_pairing::DeviceIdentity;
     use std::num::NonZeroUsize;
 
-    const TEST_WEB_UI: &[WebAsset] = &[WebAsset {
-        path: "index.html",
-        content_type: "text/html; charset=utf-8",
-        bytes: b"<!doctype html><html></html>",
-        immutable: false,
-    }];
+    const TEST_WEB_UI: &[WebAsset] = &[
+        WebAsset {
+            path: "/index.html",
+            content_type: "text/html; charset=utf-8",
+            bytes: b"<!doctype html><html></html>",
+            immutable: false,
+        },
+        WebAsset {
+            path: "/nsh.test.wasm",
+            content_type: "application/wasm",
+            bytes: b"raw-wasm",
+            immutable: true,
+        },
+        WebAsset {
+            path: "/nsh.test.wasm.br",
+            content_type: "application/octet-stream",
+            bytes: b"br-wasm",
+            immutable: true,
+        },
+        WebAsset {
+            path: "/nsh.test.wasm.gz",
+            content_type: "application/octet-stream",
+            bytes: b"gz-wasm",
+            immutable: true,
+        },
+    ];
+
+    #[test]
+    fn serve_asset_negotiates_precompressed_br_and_gzip_with_wasm_csp() {
+        let req = |path: &str, accept: Option<&str>| {
+            let mut builder = Request::builder().method(Method::GET).uri(path);
+            if let Some(value) = accept {
+                builder = builder.header(header::ACCEPT_ENCODING, value);
+            }
+            serve_asset(TEST_WEB_UI, builder.body(Body::empty()).unwrap())
+        };
+
+        let br = req("/nsh.test.wasm", Some("gzip, deflate, br"));
+        assert_eq!(br.status(), StatusCode::OK);
+        assert_eq!(br.headers()[header::CONTENT_TYPE], "application/wasm");
+        assert_eq!(br.headers()[header::CONTENT_ENCODING], "br");
+        assert!(
+            br.headers()[header::CONTENT_SECURITY_POLICY]
+                .to_str()
+                .unwrap()
+                .contains("'wasm-unsafe-eval'")
+        );
+
+        let gz = req("/nsh.test.wasm", Some("gzip, br;q=0"));
+        assert_eq!(gz.headers()[header::CONTENT_ENCODING], "gzip");
+
+        let raw = req("/nsh.test.wasm", None);
+        assert!(raw.headers().get(header::CONTENT_ENCODING).is_none());
+    }
 
     #[test]
     fn cors_origin_matches_only_single_explicit_allowlist_entry() {
