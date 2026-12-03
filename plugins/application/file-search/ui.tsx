@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, signal, type JSX } from 'nsh';
+import { Clipboard, cleanup, effect, platform, signal, type JSX } from 'nsh';
 import type { ApplicationHost } from 'maka/host';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
@@ -26,6 +26,7 @@ import {
   type QuickToolInput,
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
+import { UiError } from '../../../products/maka/workbench/app/text';
 import { createScopes, ScopeSettings, statusLabel } from './settings';
 import { afterKeyword } from '../../shared/quick-search';
 
@@ -84,6 +85,21 @@ function FileSearch(props: {
           action: tr('Open'),
           match: 0,
           run: () => void host.openLocalPath(path).then(input.close, input.report),
+          actions: () =>
+            Promise.resolve([
+              {
+                icon: 'copy',
+                title: tr('Copy path'),
+                run: () =>
+                  void Clipboard.writeText(path).then(
+                    (result) =>
+                      result === 'failed'
+                        ? input.report(new UiError('Could not copy to the clipboard.'))
+                        : input.close(),
+                    input.report,
+                  ),
+              },
+            ]),
         };
       }),
     entries: () => [
