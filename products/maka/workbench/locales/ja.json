@@ -1303,7 +1303,7 @@
   "Maka is shutting down. Continue after it restarts.": "Maka は終了処理中です。再起動後に続行してください。",
   "Maka plugins": "Maka プラグイン",
   "Maka uses the other source when the preferred one is unavailable.": "優先ソースが利用できない場合、Maka はもう一方のソースを使用します。",
-  "Make something remarkable.": "素晴らしいものを創り出しましょう。",
+  "Make something remarkable": "素晴らしいものを創り出しましょう",
   "Manage conversation": "会話を管理",
   "Manage locations": "場所を管理",
   "Manage models": "モデルを管理",

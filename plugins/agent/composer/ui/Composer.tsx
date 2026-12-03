@@ -650,7 +650,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     }
               }
             >
-              {tr('Make something remarkable.')}
+              {tr('Make something remarkable')}
             </Text>
           </View>
           {/* The desktop keeps the workspace in the toolbar and asks only for a missing connection. */}

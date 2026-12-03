@@ -114,11 +114,11 @@ fn desktop_composer_hero_centers_mark_greeting_and_connection_prompt() {
             }
         }
     });
-    app.wait_for("text:Make something remarkable.").unwrap();
+    app.wait_for("text:Make something remarkable").unwrap();
 
     let hero = bounds(&app, "id:composer-hero");
     let mark = bounds(&app, "id:composer-hero-mark");
-    let greeting = bounds(&app, "text:Make something remarkable.");
+    let greeting = bounds(&app, "text:Make something remarkable");
 
     assert!(
         hero.size.width > greeting.size.width + 100.0.into(),
@@ -142,7 +142,7 @@ fn desktop_composer_hero_centers_mark_greeting_and_connection_prompt() {
 
     let hero = bounds(&app, "id:composer-hero");
     let mark = bounds(&app, "id:composer-hero-mark");
-    let greeting = bounds(&app, "text:Make something remarkable.");
+    let greeting = bounds(&app, "text:Make something remarkable");
     let hint = bounds(
         &app,
         "text:Conversations need a model. Add a connection with your API key or account first.",
@@ -215,10 +215,10 @@ fn desktop_composer_hero_centers_mark_greeting_and_connection_prompt() {
 #[test]
 fn terminal_composer_hero_keeps_horizontal_centered_greeting() {
     let mut app = start(Idiom::Terminal);
-    app.wait_for("text:Make something remarkable.").unwrap();
+    app.wait_for("text:Make something remarkable").unwrap();
 
     let hero = bounds(&app, "id:composer-hero");
-    let greeting = bounds(&app, "text:Make something remarkable.");
+    let greeting = bounds(&app, "text:Make something remarkable");
     assert!(
         greeting.origin.x > hero.origin.x + 100.0.into(),
         "terminal hero greeting should stay centered rather than flush left (greeting={greeting:?}, hero={hero:?})"
