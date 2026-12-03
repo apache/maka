@@ -11975,7 +11975,7 @@ DEALINGS IN THE SOFTWARE.
 
 clipboard-rs@0.3.5 (MIT); authors declared by package: ChurchTao <swkzymlyy@gmail.com>
 
-git+https://github.com/maka-agent/cua?rev=c3f103af090c05cef723efe6c63cb010ff4c14d9#c3f103af090c05cef723efe6c63cb010ff4c14d9 :: LICENSE
+git+https://github.com/maka-agent/cua?rev=3867de72a8b8d8a0a5945a2dd31597774aca9a3e#3867de72a8b8d8a0a5945a2dd31597774aca9a3e :: LICENSE
 https://crates.io/api/v1/crates/clipboard-rs/0.3.5/download :: LICENSE
 
 MIT License
@@ -12014,7 +12014,7 @@ platform-macos@0.54.0 (MIT)
 platform-windows@0.54.0 (MIT)
 zbus@5.19.0 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 
-git+https://github.com/maka-agent/cua?rev=c3f103af090c05cef723efe6c63cb010ff4c14d9#c3f103af090c05cef723efe6c63cb010ff4c14d9
+git+https://github.com/maka-agent/cua?rev=3867de72a8b8d8a0a5945a2dd31597774aca9a3e#3867de72a8b8d8a0a5945a2dd31597774aca9a3e
 
 Cua Driver Rust SDK and its workspace crates
 Source: https://github.com/trycua/cua
@@ -15277,7 +15277,7 @@ DEALINGS IN THE SOFTWARE.
 
 cua-cursor-motion@0.54.0 (MIT); authors declared by package: trycua
 
-git+https://github.com/maka-agent/cua?rev=c3f103af090c05cef723efe6c63cb010ff4c14d9#c3f103af090c05cef723efe6c63cb010ff4c14d9 :: LICENSE
+git+https://github.com/maka-agent/cua?rev=3867de72a8b8d8a0a5945a2dd31597774aca9a3e#3867de72a8b8d8a0a5945a2dd31597774aca9a3e :: LICENSE
 
 MIT License
 
@@ -15305,7 +15305,7 @@ SOFTWARE.
 
 cua-driver-core@0.54.0 (MIT AND Apache-2.0)
 
-git+https://github.com/maka-agent/cua?rev=c3f103af090c05cef723efe6c63cb010ff4c14d9#c3f103af090c05cef723efe6c63cb010ff4c14d9 :: src/browser/extension_assets/maka-ui/LICENSE
+git+https://github.com/maka-agent/cua?rev=3867de72a8b8d8a0a5945a2dd31597774aca9a3e#3867de72a8b8d8a0a5945a2dd31597774aca9a3e :: src/browser/extension_assets/maka-ui/LICENSE
 
 Apache License
                            Version 2.0, January 2004
@@ -15679,7 +15679,7 @@ third-party/gix-discover/{LICENSE-APACHE,LICENSE-MIT,upstream.json,SOURCE.md}.
 
 cua-driver-core@0.54.0 (MIT AND Apache-2.0)
 
-git+https://github.com/maka-agent/cua?rev=c3f103af090c05cef723efe6c63cb010ff4c14d9#c3f103af090c05cef723efe6c63cb010ff4c14d9 :: src/browser/extension_assets/maka-ui/NOTICE
+git+https://github.com/maka-agent/cua?rev=3867de72a8b8d8a0a5945a2dd31597774aca9a3e#3867de72a8b8d8a0a5945a2dd31597774aca9a3e :: src/browser/extension_assets/maka-ui/NOTICE
 
 Apache Maka (incubating)
 Copyright 2026 The Apache Software Foundation
@@ -30938,7 +30938,7 @@ CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 nom@1.2.4 (MIT); authors declared by package: contact@geoffroycouprie.com
 
-git+https://github.com/maka-agent/cua?rev=c3f103af090c05cef723efe6c63cb010ff4c14d9#c3f103af090c05cef723efe6c63cb010ff4c14d9 :: LICENSE
+git+https://github.com/maka-agent/cua?rev=3867de72a8b8d8a0a5945a2dd31597774aca9a3e#3867de72a8b8d8a0a5945a2dd31597774aca9a3e :: LICENSE
 
 Copyright (c) 2015 Geoffroy Couprie
 
@@ -56245,7 +56245,7 @@ zbus_xml@5.2.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@g
 zvariant@5.15.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 zvariant_derive@5.15.1 (MIT); authors declared by package: Zeeshan Ali Khan <zeeshanak@gnome.org>
 
-git+https://github.com/maka-agent/cua?rev=c3f103af090c05cef723efe6c63cb010ff4c14d9#c3f103af090c05cef723efe6c63cb010ff4c14d9 :: LICENSE
+git+https://github.com/maka-agent/cua?rev=3867de72a8b8d8a0a5945a2dd31597774aca9a3e#3867de72a8b8d8a0a5945a2dd31597774aca9a3e :: LICENSE
 https://crates.io/api/v1/crates/zbus_macros/5.19.0/download :: LICENSE
 https://crates.io/api/v1/crates/zbus_names/4.3.5/download :: LICENSE
 https://crates.io/api/v1/crates/zbus_xml/5.2.1/download :: LICENSE
