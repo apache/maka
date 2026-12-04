@@ -141,7 +141,13 @@ class MockWebSocket {
     this.sent.push(bytes);
     if (bytes.byteLength >= 4) {
       const len = new DataView(bytes.buffer, bytes.byteOffset, 4).getUint32(0, false);
-      const msg = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + len)));
+      const body = bytes.subarray(4, 4 + len);
+      let msg;
+      try {
+        msg = JSON.parse(new TextDecoder().decode(body));
+      } catch {
+        msg = { kind: 'binary_resource', bytes: body };
+      }
       this.handler(msg, this);
     }
   }
@@ -1504,28 +1510,109 @@ test('beginIntake and stageWebIntake/beginStagedUpload upload pasted images and 
   assert.equal(await uriStream.next(), null);
 });
 
-test('pre-dispatch getRpc failure marks upload abandoned instead of wedging in unknown, while post-dispatch error stays unsettled', async () => {
+test('real MakaWebRpcClient ticket failure abandons upload, while post-confirm drop retains reference for recoverUpload', async () => {
+  let ticketMode = 'ok';
+  let activeMethod = null;
+  let recoveredReceiptQueried = false;
+  const client = await MakaWebRpcClient.connect(
+    {
+      async requestWebTicket() {
+        if (ticketMode === 'host-offline') {
+          return { status: 'host_offline' };
+        }
+        return { status: 'ready', websocketPath: '/ws?ticket=tok-upload' };
+      },
+    },
+    'root-upload-race',
+    {
+      origin: 'http://127.0.0.1:3341',
+      createWebSocket: () =>
+        new MockWebSocket((msg, sock) => {
+          if (msg.request?.kind === 'connect') {
+            sock.deliver({
+              kind: 'connected',
+              value: {
+                version: msg.version,
+                epoch: 1,
+                session: 'rpc-sess-1',
+                source: { stateDomain: 'web', deployment: 'd1', revision: 1 },
+                consumers: { agent: 'c-agent', receipts: 'c-receipts' },
+                catalogue: {
+                  endpoints: {
+                    agent: { registration_epoch: 1 },
+                    receipts: { registration_epoch: 1 },
+                  },
+                },
+              },
+            });
+            return;
+          }
+          if (msg.request?.kind === 'call') {
+            sock.deliver({ kind: 'accepted' });
+            return;
+          }
+          if ('endpoint' in msg) {
+            activeMethod = msg.method;
+            return;
+          }
+          if (typeof msg === 'object' && !('kind' in msg) && !('endpoint' in msg)) {
+            if (activeMethod === 'read') {
+              recoveredReceiptQueried = true;
+              sock.deliver({ kind: 'ready' });
+              sock.deliver({
+                kind: 'finished',
+                result: {
+                  Ok: {
+                    reference: { op: 'ref-confirmed-1' },
+                    receipt: {
+                      kind: 'recorded',
+                      outcome: {
+                        kind: 'returned',
+                        result: {
+                          kind: 'success',
+                          value: {
+                            kind: 'uploaded',
+                            attachment: {
+                              id: 'att-recovered',
+                              sessionId: 'sess-upload-race',
+                              name: 'inflight.png',
+                              mimeType: 'image/png',
+                              bytes: 3,
+                            },
+                          },
+                        },
+                      },
+                      cleanup: { kind: 'confirmed' },
+                    },
+                  },
+                },
+                cleanup: { Ok: null },
+              });
+              return;
+            }
+            sock.deliver({ kind: 'ready' });
+            sock.deliver({ kind: 'prepared', reference: { op: 'ref-confirmed-1' } });
+            return;
+          }
+          if (msg.kind === 'confirm') {
+            // Simulate socket drop right after confirm was sent on the wire.
+            sock.drop();
+          }
+        }),
+    },
+  );
+  ticketMode = 'host-offline';
+
   const store = new SessionOperationStore();
-  let mode = 'connect-fail';
   const scope = store.createSessionScope({
     authScope: 'user-a',
     authEpoch: 1,
-    rootId: 'root-1',
-    sessionId: 'sess-conn-fail',
-    getRpc: async () => {
-      if (mode === 'connect-fail') throw new Error('Host disconnected before send');
-      return {
-        async mutateWithReceipt() {
-          throw new Error('socket dropped mid-flight');
-        },
-        async readReceipt() {
-          return null;
-        },
-      };
-    },
+    rootId: 'root-upload-race',
+    sessionId: 'sess-upload-race',
+    getRpc: async () => client,
   });
 
-  // 1. Pre-dispatch connect failure -> op must be abandoned (removable 'failed', not 'unknown')
+  // 1. Existing connected client, but upload call ticket fails with host_offline -> never confirmed -> abandoned=true
   const stream1 = scope.beginIntake({
     kind: 'paste',
     uris: [],
@@ -1540,10 +1627,10 @@ test('pre-dispatch getRpc failure marks upload abandoned instead of wedging in u
   assert.ok(failedOpId);
   const op1 = await scope.findUpload(failedOpId);
   assert.equal(op1?.abandoned, true);
-  assert.equal(op1?.receipt, null);
+  assert.equal(op1?.reference, undefined);
 
-  // 2. Post-dispatch transport drop -> op must remain non-abandoned (unsettled 'unknown')
-  mode = 'midflight-drop';
+  // 2. Upload reaches prepared -> confirm -> socket drops -> must remain unsettled with reference and recover via readReceipt
+  ticketMode = 'drop-after-confirm';
   const stream2 = scope.beginIntake({
     kind: 'paste',
     uris: [],
@@ -1558,6 +1645,83 @@ test('pre-dispatch getRpc failure marks upload abandoned instead of wedging in u
   assert.ok(droppedOpId);
   const op2 = await scope.findUpload(droppedOpId);
   assert.equal(op2?.abandoned, false);
+  assert.deepEqual(op2?.reference, { op: 'ref-confirmed-1' });
+
+  ticketMode = 'recover';
+  const recovered = await scope.recoverUpload(droppedOpId);
+  assert.equal(recoveredReceiptQueried, true);
+  assert.equal(recovered.receipt?.kind, 'recorded');
+  client.close();
+});
+
+test('beginIntake mixed batch uploads readable files and emits tooLarge notice after reading', async () => {
+  const store = new SessionOperationStore();
+  const scope = store.createSessionScope({
+    authScope: 'user-a',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-mixed',
+    getRpc: async () => ({
+      async mutateWithReceipt(_ep, _m, input, options) {
+        return {
+          reference: { op: options?.requestId },
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: {
+                kind: 'success',
+                value: {
+                  kind: 'uploaded',
+                  attachment: {
+                    id: 'att-ok',
+                    sessionId: 'sess-mixed',
+                    name: input.name,
+                    mimeType: 'image/png',
+                    bytes: input.bytes,
+                  },
+                },
+              },
+            },
+            cleanup: { kind: 'confirmed' },
+          },
+        };
+      },
+      async readReceipt() {
+        return null;
+      },
+    }),
+  });
+
+  const stream = scope.beginIntake({
+    kind: 'paste',
+    uris: [],
+    files: [{ name: 'ok.png', mime: 'image/png', data: new Uint8Array([1, 2]) }],
+    tooLarge: [{ name: 'huge.zip' }],
+  });
+  const events = [];
+  for (;;) {
+    const ev = await stream.next();
+    if (ev === null) break;
+    events.push(ev);
+  }
+  assert.deepEqual(
+    events.map((e) => e.kind),
+    ['reading', 'uploading', 'complete', 'notice'],
+  );
+  assert.match(events[3].error, /huge.zip/);
+
+  // Standalone tooLarge without readable files emits notice immediately
+  const solo = scope.beginIntake({
+    kind: 'paste',
+    uris: [],
+    files: [],
+    tooLarge: [{ name: 'only-big.bin' }],
+  });
+  const first = await solo.next();
+  assert.equal(first?.kind, 'notice');
+  assert.match(first?.error ?? '', /only-big.bin/);
+  assert.equal(await solo.next(), null);
 });
 
 test('preserveLineEndings keeps CRLF intact when textarea normalizes edits to LF', () => {

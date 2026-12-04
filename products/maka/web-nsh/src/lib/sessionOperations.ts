@@ -115,6 +115,7 @@ export type WebIntakeInput =
       kind: 'paste';
       uris: string[];
       files: { name: string; mime: string; data: Uint8Array }[];
+      tooLarge?: { name: string }[];
     }
   | { kind: 'files'; paths: string[] };
 
@@ -625,11 +626,9 @@ export class SessionOperationStore {
         this.notifyUploads(state, skey);
         onStatus?.({ kind: 'reading', operationId: opId, name: file.name });
         onStatus?.({ kind: 'uploading', operationId: opId, name: file.name });
-        let dispatched = false;
         try {
           const rpc = await getLiveRpc();
           assertLiveScope();
-          dispatched = true;
           const reply = await rpc.mutateWithReceipt(
             'agent',
             'uploadAttachment',
@@ -652,13 +651,12 @@ export class SessionOperationStore {
         } catch (cause) {
           if (state.disposed) throw cause;
           const msg = cause instanceof Error ? cause.message : String(cause);
-          // If the mutation was never sent (connection setup failed) or was rejected before
-          // preparation, mark it abandoned so attachmentDraft classifies it as removable 'failed'
-          // instead of permanently wedging send behind an unrecoverable 'unknown' row.
-          if (
-            !dispatched ||
-            (cause instanceof HostMutationRejectedError && op.reference === undefined)
-          ) {
+          // executeMutation sends `confirm` only after onPrepared sets op.reference. Any failure
+          // while op.reference is still undefined (connect failure, upload ticket host_offline,
+          // call socket error, or pre-prepare abort) means the upload never executed on Host, so
+          // mark it abandoned (removable 'failed') rather than wedging send in 'unknown'.
+          // Failures after op.reference is recorded stay unsettled for recoverUpload/readReceipt.
+          if (op.reference === undefined) {
             op.abandoned = true;
           }
           this.notifyUploads(state, skey);
@@ -1384,6 +1382,15 @@ export class SessionOperationStore {
       beginIntake: (input: WebIntakeInput): UploadIntakeStream => {
         const q = createAsyncQueueStream();
         if (input.kind === 'paste') {
+          const unreadNames = (input.tooLarge ?? []).map((entry) => entry.name || 'attachment');
+          const pushUnreadNotice = () => {
+            if (unreadNames.length > 0) {
+              q.push({
+                kind: 'notice',
+                error: `${unreadNames.join(', ')} (exceeds the browser size limit)`,
+              });
+            }
+          };
           if (input.files.length > 0) {
             const deferred: DeferredByteUploadFile[] = input.files.map((file) => ({
               name: file.name || 'attachment',
@@ -1391,13 +1398,20 @@ export class SessionOperationStore {
               readBytes: () =>
                 file.data instanceof Uint8Array ? file.data : new Uint8Array(file.data),
             }));
+            // Emit any unread/tooLarge notice AFTER uploadByteFiles emits `reading` so
+            // attachmentDraft.status('reading') does not clear the notice.
             void uploadByteFiles(deferred, (status) => q.push(status))
               .catch(() => {})
-              .finally(() => q.finish());
+              .finally(() => {
+                pushUnreadNotice();
+                q.finish();
+              });
           } else if (input.uris.length > 0) {
             q.push({ kind: 'text', text: input.uris.join('\n') });
+            pushUnreadNotice();
             q.finish();
           } else {
+            pushUnreadNotice();
             q.finish();
           }
         } else {
