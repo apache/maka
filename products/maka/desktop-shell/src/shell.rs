@@ -49,6 +49,8 @@ pub(crate) struct Shell {
     text_size: tokio::sync::mpsc::UnboundedSender<f32>,
     /// The loaded workbench's host channel for shell events.
     pub(crate) events: Arc<Mutex<Option<HostChannel>>>,
+    #[cfg(windows)]
+    pub(crate) launcher_ctrl: Arc<std::sync::atomic::AtomicBool>,
     updater: Option<Arc<crate::updater::Controller>>,
 }
 
@@ -63,6 +65,8 @@ impl Shell {
             folder,
             text_size,
             events: Arc::default(),
+            #[cfg(windows)]
+            launcher_ctrl: Arc::default(),
             updater: None,
         };
         let requests = Requests {
@@ -138,6 +142,16 @@ impl Shell {
                 objc2_app_kit::NSEvent::modifierFlags_class(),
             )));
         });
+        #[cfg(windows)]
+        let held = self.launcher_ctrl.clone();
+        #[cfg(windows)]
+        config
+            .host
+            .handle("quickLauncher.commandHeld", move |call| {
+                call.resolve(JsonValue::Bool(
+                    held.load(std::sync::atomic::Ordering::Acquire),
+                ));
+            });
         #[cfg(windows)]
         config
             .host

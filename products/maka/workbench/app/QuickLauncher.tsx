@@ -47,6 +47,7 @@ import type {
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { roomResult } from './roomMessage';
 import { createQuickQuestion, type QuickThread } from './quickQuestion';
+import { watchLauncherCommand } from './launcherCommand';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences } from './dictationPreferences';
@@ -415,21 +416,12 @@ export function Launcher(props: {
     });
   }
   const commandHeld = signal(false);
-  if (platform.os === 'macos') {
-    let awaitingInitial = true;
-    const off = shell.on('quickLauncher.commandChanged', (held: boolean) => {
-      awaitingInitial = false;
-      commandHeld.set(held);
-    });
-    void shell
-      .call<boolean>('quickLauncher.commandHeld', {})
-      .then((held) => {
-        if (awaitingInitial) commandHeld.set(held);
-      })
-      .catch(() => {});
-    cleanup(() => {
-      awaitingInitial = false;
-      off();
+  const watchCommand = () => cleanup(watchLauncherCommand(shell, (held) => commandHeld.set(held)));
+  if (platform.os === 'macos') watchCommand();
+  if (platform.os === 'windows') {
+    effect(() => {
+      if (props.focused()) watchCommand();
+      else commandHeld.set(false);
     });
   }
   const shortcut = (index: number) =>
@@ -667,7 +659,7 @@ export function Launcher(props: {
     if (row) executeRow(row);
     refocus();
   };
-  /** Cmd+1 to Cmd+9 run the row with that number, counting from the top. */
+  /** Mod+1 to Mod+9 run the row with that number, counting from the top. */
   const runNumbered = (index: number) => {
     const row = rows()[index];
     if (!row) return;
