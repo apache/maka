@@ -121,7 +121,7 @@ const plate = () =>
     flexDirection: 'row',
     alignItems: 'center',
     gap: 2,
-    padding: 4,
+    padding: PLATE_PADDING,
     borderRadius: radius(12),
     borderWidth: lineWidth(),
     borderColor: C.lineSoft,
@@ -300,8 +300,8 @@ function Toolbar(props: {
                     command('ink', { size: name });
                   }}
                   style={{
-                    width: 24,
-                    height: 24,
+                    width: SIZE_BUTTON,
+                    height: SIZE_BUTTON,
                     borderRadius: radius(PILL),
                     alignItems: 'center',
                     justifyContent: 'center',
