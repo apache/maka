@@ -25,9 +25,19 @@ import {
   type ServerHostEntry,
   type WhoAmI,
 } from './lib/api';
-import { base64ToBytes, bytesToBase64, contentDigest } from './lib/contentDigest';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  contentDigest,
+  decodeWorkspacePathLabel,
+  svgToDataUri,
+} from './lib/contentDigest';
 import { collectCapturedFile } from './lib/fileCapture';
-import { SessionOperationStore } from './lib/sessionOperations';
+import {
+  SessionOperationStore,
+  stageWebIntake,
+  type WebIntakeInput,
+} from './lib/sessionOperations';
 import {
   HostMutationRejectedError,
   HostOfflineError,
@@ -970,8 +980,9 @@ class WebHostRuntime {
       },
       markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
-      diagramImage: async () => null,
-      pathLabel: (p: string) => p,
+      loadDiagramSvg: () => import('../../workbench/app/mermaid'),
+      diagramImage: async (svg: string) => svgToDataUri(svg),
+      pathLabel: (path: unknown) => decodeWorkspacePathLabel(path),
       recentModel: async () => this.recentModelCache,
       setRecentModel: async (value: unknown) => {
         this.recentModelCache = value;
@@ -1223,7 +1234,7 @@ class WebHostRuntime {
       joinMakaServer: async () => null,
       leaveMakaServer: async () => null,
       normalizeRemoteRelayUrl: (url: string) => url,
-      stageIntake: async () => null,
+      stageIntake: async (input: WebIntakeInput) => stageWebIntake(input),
       uploadBrowserFiles: async (sessionId: string, files: PickedBrowserFile[]) => {
         const id = resolveRoot();
         const uploaded = [];
