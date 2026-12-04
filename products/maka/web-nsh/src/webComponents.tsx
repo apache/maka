@@ -18,7 +18,6 @@
  */
 
 import {
-  cleanup,
   effect,
   Image,
   keymap,
@@ -36,10 +35,10 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Button, Input } from 'nsh/base';
+import { preserveLineEndings } from './lib/contentDigest';
 import { randomUuid } from './lib/webRpc';
 import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
 
-const MAX_PASTE_FILE_BYTES = 20 * 1024 * 1024;
 const MAX_COMPOSER_HEIGHT = 176;
 
 export type ComposerInputState = {
@@ -60,6 +59,7 @@ export type ComposerReplacement = {
 export type ComposerPastePayload = {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
+  tooLarge?: { name: string }[];
 };
 
 export type ComposerInputRef = {
@@ -108,25 +108,6 @@ export type ComposerInputProps = {
   onBlur?(): void;
 };
 
-function estimateComposerHeight(
-  value: string,
-  lineHeight: number,
-  width: number,
-  fontSize: number,
-): number {
-  const lines = value.split('\n');
-  if (width <= 0) {
-    return Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight, lines.length * lineHeight));
-  }
-  // Approximate average glyph width conservatively so long wrapped paragraphs grow cleanly.
-  const charsPerLine = Math.max(8, Math.floor(width / Math.max(6, fontSize * 0.58)));
-  let visualLines = 0;
-  for (const line of lines) {
-    visualLines += Math.max(1, Math.ceil(line.length / charsPerLine));
-  }
-  return Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight, visualLines * lineHeight));
-}
-
 export function ComposerInput(props: ComposerInputProps) {
   let inputRef: InputRef | undefined;
   let containerRef: ViewRef | undefined;
@@ -134,12 +115,12 @@ export function ComposerInput(props: ComposerInputProps) {
   let currentValue = props.value;
   let selection = { start: props.value.length, end: props.value.length };
   let composing = false;
-  let containerWidth = 0;
+  let measuredContentHeight = 0;
   let lastLocalCaret: Bounds | null = null;
   let lastPageCaret: Bounds | null = null;
+  const focused = signal(false);
 
   const lineHeight = () => props.styles?.root?.lineHeight ?? 20;
-  const fontSize = () => props.styles?.root?.fontSize ?? 14;
 
   // Keep internal shadow in sync when the parent resets or restores the controlled draft.
   effect(() => {
@@ -151,6 +132,30 @@ export function ComposerInput(props: ComposerInputProps) {
         selection = { start: len, end: len };
       }
     }
+  });
+
+  // Web Input.onKeyPress only emits printable chars, Backspace, Enter, and Escape — never arrow
+  // keys. Bind navigation captureKeys (up/down) via keymap ONLY while this input holds focus so
+  // completion menus can be navigated by keyboard without hijacking arrow keys elsewhere.
+  effect(() => {
+    const keys = (props.captureKeys ?? [])
+      .map((entry) => entry.key)
+      .filter((key) => key === 'up' || key === 'down');
+    if (!focused() || keys.length === 0) return;
+    const unbinds = keys.map((key) =>
+      keymap.bind(
+        key,
+        () => {
+          if (!composing && focused()) {
+            props.onKey?.({ key });
+          }
+        },
+        { when: 'always', repeat: true },
+      ),
+    );
+    return () => {
+      for (const unbind of unbinds) unbind();
+    };
   });
 
   const liveState: ComposerInputState = {
@@ -220,7 +225,8 @@ export function ComposerInput(props: ComposerInputProps) {
       applyEdit(selection.start, selection.end, text);
     },
     async contentHeight() {
-      return estimateComposerHeight(currentValue, lineHeight(), containerWidth, fontSize());
+      const base = measuredContentHeight > 0 ? measuredContentHeight : lineHeight();
+      return Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight(), base));
     },
     async caretBounds(): Promise<Bounds | null> {
       if (lastPageCaret && lastPageCaret.size.height > 0) {
@@ -255,9 +261,6 @@ export function ComposerInput(props: ComposerInputProps) {
         containerRef = node;
         publishRef();
       }}
-      onLayout={({ bounds }) => {
-        if (bounds.size.width > 0) containerWidth = bounds.size.width;
-      }}
       style={[{ flex: 1, minHeight: lineHeight() }, props.style]}
     >
       <Input
@@ -270,7 +273,6 @@ export function ComposerInput(props: ComposerInputProps) {
         multiline
         submitBehavior="submit"
         pasteBehavior="insert"
-        pasteMaxSize={MAX_PASTE_FILE_BYTES}
         readonly={Boolean(props.readOnly)}
         value={props.value}
         placeholder={props.placeholder}
@@ -285,6 +287,11 @@ export function ComposerInput(props: ComposerInputProps) {
           },
           props.styles?.root,
         ]}
+        onContentSizeChange={({ size }) => {
+          if (size.height > 0) {
+            measuredContentHeight = size.height;
+          }
+        }}
         onChange={({ value }) => {
           const prev = currentValue;
           currentValue = value;
@@ -317,7 +324,10 @@ export function ComposerInput(props: ComposerInputProps) {
         onPaste={(event) => {
           const rawFiles = event?.files ?? [];
           const uris = event?.uris ?? [];
-          if (rawFiles.length === 0 && uris.length === 0) return;
+          const tooLarge = (event?.tooLarge ?? []).map((entry) => ({
+            name: entry.name || 'attachment',
+          }));
+          if (rawFiles.length === 0 && uris.length === 0 && tooLarge.length === 0) return;
           void Promise.all(
             rawFiles.map(async (file) => ({
               name: file.name || 'attachment',
@@ -325,7 +335,11 @@ export function ComposerInput(props: ComposerInputProps) {
               data: new Uint8Array(await file.arrayBuffer()),
             })),
           ).then((files) => {
-            props.onPasteFiles?.({ uris, files });
+            props.onPasteFiles?.({
+              uris,
+              files,
+              ...(tooLarge.length > 0 ? { tooLarge } : {}),
+            });
           });
         }}
         onSubmit={(event) => {
@@ -342,15 +356,20 @@ export function ComposerInput(props: ComposerInputProps) {
         onKeyPress={(event) => {
           if (composing) return;
           const key = String(event.key ?? '').toLowerCase();
-          if (key === 'escape' || key === 'arrowup' || key === 'arrowdown' || key === 'tab') {
-            const mapped = key === 'arrowup' ? 'up' : key === 'arrowdown' ? 'down' : key;
-            if (props.captureKeys?.some((entry) => entry.key === mapped)) {
-              props.onKey?.({ key: mapped });
+          if (key === 'escape') {
+            if (props.captureKeys?.some((entry) => entry.key === 'escape')) {
+              props.onKey?.({ key: 'escape' });
             }
           }
         }}
-        onFocus={props.onFocus}
-        onBlur={props.onBlur}
+        onFocus={() => {
+          focused.set(true);
+          props.onFocus?.();
+        }}
+        onBlur={() => {
+          focused.set(false);
+          props.onBlur?.();
+        }}
       />
     </View>
   );
@@ -436,7 +455,7 @@ export function AttachmentPicker(props: {
   );
 }
 
-const MERMAID_FENCE_RE = /```mermaid\s*\n([\s\S]*?)\n```/g;
+const MERMAID_FENCE_RE = /```mermaid\s*\r?\n([\s\S]*?)\r?\n```/g;
 
 function extractMermaidBlocks(markdown: string): string[] {
   const blocks: string[] = [];
@@ -465,43 +484,22 @@ export function MarkdownFileEditor(props: {
   onSave?(): void;
   onFind?(): void;
 }) {
-  const text = signal(props.initialValue ?? props.value ?? '');
-  let rootRef: ViewRef | undefined;
-  let unbinds: (() => void)[] = [];
-
-  cleanup(() => {
-    for (const unbind of unbinds) unbind();
-    unbinds = [];
-  });
+  // Retain the original line endings (e.g. CRLF) separately so <textarea>'s LF normalization
+  // does not rewrite untouched lines across the whole file when saving a small edit.
+  let sourceWithEndings = props.initialValue ?? props.value ?? '';
+  const text = signal(sourceWithEndings);
 
   effect(() => {
-    if (props.value !== undefined && props.value !== text()) {
+    if (props.value !== undefined && props.value !== sourceWithEndings) {
+      sourceWithEndings = props.value;
       text.set(props.value);
     }
   });
 
-  const bindShortcuts = (node: ViewRef | undefined) => {
-    for (const unbind of unbinds) unbind();
-    unbinds = [];
-    rootRef = node;
-    if (!node) return;
-    if (props.onSave) {
-      unbinds.push(keymap.bind('mod+s', () => props.onSave?.(), { within: node }));
-    }
-    if (props.onFind) {
-      unbinds.push(keymap.bind('mod+f', () => props.onFind?.(), { within: node }));
-    }
-  };
-
   const diagrams = () => (props.renderDiagram ? extractMermaidBlocks(text()) : []);
 
   return (
-    <View
-      ref={(node) => {
-        if (node !== rootRef) bindShortcuts(node);
-      }}
-      style={[{ flex: 1, minHeight: 0 }, props.style]}
-    >
+    <View style={[{ flex: 1, minHeight: 0 }, props.style]}>
       <Scroll style={{ flex: 1, minHeight: 0 }}>
         <View style={[{ gap: 12 }, props.styles?.content]}>
           <Input
@@ -510,8 +508,10 @@ export function MarkdownFileEditor(props: {
             readonly={Boolean(props.readOnly)}
             value={text()}
             onChange={({ value }) => {
-              text.set(value);
-              props.onChange?.({ value });
+              const preserved = preserveLineEndings(sourceWithEndings, value);
+              sourceWithEndings = preserved;
+              text.set(preserved);
+              props.onChange?.({ value: preserved });
             }}
             style={[
               {
@@ -524,7 +524,7 @@ export function MarkdownFileEditor(props: {
               props.styles?.root,
             ]}
           />
-          <Each of={diagrams()} key={(source, index) => `${index}:${source.length}`}>
+          <Each of={diagrams()} key={(source, index) => `${index}:${source}`}>
             {(source) => props.renderDiagram!(source())}
           </Each>
         </View>

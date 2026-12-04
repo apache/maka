@@ -94,6 +94,12 @@ export type ByteUploadFile = {
   bytes: Uint8Array;
 };
 
+type DeferredByteUploadFile = {
+  name: string;
+  mime?: string;
+  readBytes(): Uint8Array;
+};
+
 export interface WebStagedFile {
   readonly id: string;
   metadata(): { name: string; bytes: number };
@@ -582,7 +588,7 @@ export class SessionOperationStore {
     };
 
     const uploadByteFiles = async (
-      files: ByteUploadFile[],
+      files: DeferredByteUploadFile[],
       onStatus?: UploadStatusCallback,
     ): Promise<MutationOperationReply[]> => {
       assertLiveScope();
@@ -596,7 +602,15 @@ export class SessionOperationStore {
       for (const file of files) {
         assertLiveScope();
         const opId = randomUuid();
-        const bytes = file.bytes;
+        let bytes: Uint8Array;
+        try {
+          bytes = file.readBytes();
+        } catch (cause) {
+          const msg = cause instanceof Error ? cause.message : String(cause);
+          onStatus?.({ kind: 'failed', operationId: opId, name: file.name, error: msg });
+          if (firstError === null) firstError = cause;
+          continue;
+        }
         const digest = contentDigest(bytes);
         const op: TrackedUploadOperation = {
           id: opId,
@@ -611,8 +625,11 @@ export class SessionOperationStore {
         this.notifyUploads(state, skey);
         onStatus?.({ kind: 'reading', operationId: opId, name: file.name });
         onStatus?.({ kind: 'uploading', operationId: opId, name: file.name });
+        let dispatched = false;
         try {
           const rpc = await getLiveRpc();
+          assertLiveScope();
+          dispatched = true;
           const reply = await rpc.mutateWithReceipt(
             'agent',
             'uploadAttachment',
@@ -635,7 +652,13 @@ export class SessionOperationStore {
         } catch (cause) {
           if (state.disposed) throw cause;
           const msg = cause instanceof Error ? cause.message : String(cause);
-          if (cause instanceof HostMutationRejectedError && op.reference === undefined) {
+          // If the mutation was never sent (connection setup failed) or was rejected before
+          // preparation, mark it abandoned so attachmentDraft classifies it as removable 'failed'
+          // instead of permanently wedging send behind an unrecoverable 'unknown' row.
+          if (
+            !dispatched ||
+            (cause instanceof HostMutationRejectedError && op.reference === undefined)
+          ) {
             op.abandoned = true;
           }
           this.notifyUploads(state, skey);
@@ -1351,23 +1374,24 @@ export class SessionOperationStore {
         };
       },
       uploadBrowserFiles: async (files: PickedBrowserFile[], onStatus?: UploadStatusCallback) => {
-        const byteFiles: ByteUploadFile[] = files.map((file) => ({
+        const deferred: DeferredByteUploadFile[] = files.map((file) => ({
           name: file.name,
           mime: file.mimeType,
-          bytes: base64ToBytes(file.dataBase64),
+          readBytes: () => base64ToBytes(file.dataBase64),
         }));
-        return uploadByteFiles(byteFiles, onStatus);
+        return uploadByteFiles(deferred, onStatus);
       },
       beginIntake: (input: WebIntakeInput): UploadIntakeStream => {
         const q = createAsyncQueueStream();
         if (input.kind === 'paste') {
           if (input.files.length > 0) {
-            const byteFiles: ByteUploadFile[] = input.files.map((file) => ({
+            const deferred: DeferredByteUploadFile[] = input.files.map((file) => ({
               name: file.name || 'attachment',
               mime: file.mime || 'application/octet-stream',
-              bytes: file.data instanceof Uint8Array ? file.data : new Uint8Array(file.data),
+              readBytes: () =>
+                file.data instanceof Uint8Array ? file.data : new Uint8Array(file.data),
             }));
-            void uploadByteFiles(byteFiles, (status) => q.push(status))
+            void uploadByteFiles(deferred, (status) => q.push(status))
               .catch(() => {})
               .finally(() => q.finish());
           } else if (input.uris.length > 0) {
@@ -1386,7 +1410,10 @@ export class SessionOperationStore {
         // Capture bytes synchronously before the caller's finally block disposes the staged file.
         const captured = typeof file?.snapshot === 'function' ? file.snapshot() : null;
         if (captured) {
-          void uploadByteFiles([captured], (status) => q.push(status))
+          void uploadByteFiles(
+            [{ name: captured.name, mime: captured.mime, readBytes: () => captured.bytes }],
+            (status) => q.push(status),
+          )
             .catch(() => {})
             .finally(() => q.finish());
         } else {

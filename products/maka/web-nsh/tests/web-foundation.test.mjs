@@ -24,6 +24,7 @@ import {
   bytesToBase64,
   contentDigest,
   decodeWorkspacePathLabel,
+  preserveLineEndings,
   svgToDataUri,
 } from '../src/lib/contentDigest.ts';
 import { collectCapturedFile } from '../src/lib/fileCapture.ts';
@@ -1501,4 +1502,66 @@ test('beginIntake and stageWebIntake/beginStagedUpload upload pasted images and 
   const uriStream = scope.beginIntake({ kind: 'paste', uris: ['file:///tmp/a.txt'], files: [] });
   assert.deepEqual(await uriStream.next(), { kind: 'text', text: 'file:///tmp/a.txt' });
   assert.equal(await uriStream.next(), null);
+});
+
+test('pre-dispatch getRpc failure marks upload abandoned instead of wedging in unknown, while post-dispatch error stays unsettled', async () => {
+  const store = new SessionOperationStore();
+  let mode = 'connect-fail';
+  const scope = store.createSessionScope({
+    authScope: 'user-a',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-conn-fail',
+    getRpc: async () => {
+      if (mode === 'connect-fail') throw new Error('Host disconnected before send');
+      return {
+        async mutateWithReceipt() {
+          throw new Error('socket dropped mid-flight');
+        },
+        async readReceipt() {
+          return null;
+        },
+      };
+    },
+  });
+
+  // 1. Pre-dispatch connect failure -> op must be abandoned (removable 'failed', not 'unknown')
+  const stream1 = scope.beginIntake({
+    kind: 'paste',
+    uris: [],
+    files: [{ name: 'offline.png', mime: 'image/png', data: new Uint8Array([1, 2, 3]) }],
+  });
+  let failedOpId = null;
+  for (;;) {
+    const ev = await stream1.next();
+    if (ev === null) break;
+    if (ev.kind === 'failed') failedOpId = ev.operationId;
+  }
+  assert.ok(failedOpId);
+  const op1 = await scope.findUpload(failedOpId);
+  assert.equal(op1?.abandoned, true);
+  assert.equal(op1?.receipt, null);
+
+  // 2. Post-dispatch transport drop -> op must remain non-abandoned (unsettled 'unknown')
+  mode = 'midflight-drop';
+  const stream2 = scope.beginIntake({
+    kind: 'paste',
+    uris: [],
+    files: [{ name: 'inflight.png', mime: 'image/png', data: new Uint8Array([4, 5, 6]) }],
+  });
+  let droppedOpId = null;
+  for (;;) {
+    const ev = await stream2.next();
+    if (ev === null) break;
+    if (ev.kind === 'failed') droppedOpId = ev.operationId;
+  }
+  assert.ok(droppedOpId);
+  const op2 = await scope.findUpload(droppedOpId);
+  assert.equal(op2?.abandoned, false);
+});
+
+test('preserveLineEndings keeps CRLF intact when textarea normalizes edits to LF', () => {
+  assert.equal(preserveLineEndings('a\r\nb\r\nc', 'A\nb\nc'), 'A\r\nb\r\nc');
+  assert.equal(preserveLineEndings('a\r\nb\r\nc', 'a\nb\nx\nc'), 'a\r\nb\r\nx\r\nc');
+  assert.equal(preserveLineEndings('a\nb\nc', 'A\nb\nc'), 'A\nb\nc');
 });

@@ -166,10 +166,28 @@ export function createComposerPaste<Owner extends PasteOwner>(options: {
         target.node.focus();
       });
     };
+    const notifyUnread = (names: string[]) => {
+      if (!names.length) return;
+      const reason = new UiError(
+        'Could not read {files} because it exceeds the browser size limit.',
+        {
+          files: names.join(', '),
+        },
+      );
+      if ('sessionId' in target.owner) target.owner.attachments.notify(reason);
+      else target.owner.reportError(reason);
+    };
     const droppedFiles = (event.files ?? []).filter(
       (entry): entry is typeof entry & { file: File } => entry.file !== null,
     );
-    if (event.uris.length === 0 && droppedFiles.length > 0) {
+    const unreadNames = (event.files ?? [])
+      .filter((entry) => entry.file === null || entry.status === 'tooLarge')
+      .map((entry) => entry.name || 'attachment');
+    if (event.uris.length === 0 && (droppedFiles.length > 0 || unreadNames.length > 0)) {
+      if (droppedFiles.length === 0) {
+        notifyUnread(unreadNames);
+        return;
+      }
       void Promise.all(
         droppedFiles.map(async (entry) => ({
           name: entry.name || entry.file.name || 'attachment',
@@ -177,7 +195,10 @@ export function createComposerPaste<Owner extends PasteOwner>(options: {
           data: new Uint8Array(await entry.file.arrayBuffer()),
         })),
       )
-        .then((files) => dispatch({ kind: 'paste', uris: [], files }))
+        .then((files) => {
+          dispatch({ kind: 'paste', uris: [], files });
+          notifyUnread(unreadNames);
+        })
         .catch((reason) => report(target.owner, reason));
       return;
     }
@@ -188,7 +209,19 @@ export function createComposerPaste<Owner extends PasteOwner>(options: {
     drop,
     paste(owner: Owner, event: ComposerPaste) {
       const target = capture(owner);
-      if (target) intake(target, { kind: 'paste', uris: event.uris, files: event.files });
+      if (!target) return;
+      const unreadNames = (event.tooLarge ?? []).map((entry) => entry.name || 'attachment');
+      if (event.uris.length > 0 || event.files.length > 0) {
+        intake(target, { kind: 'paste', uris: event.uris, files: event.files });
+      }
+      if (unreadNames.length > 0) {
+        const reason = new UiError(
+          'Could not read {files} because it exceeds the browser size limit.',
+          { files: unreadNames.join(', ') },
+        );
+        if ('sessionId' in target.owner) target.owner.attachments.notify(reason);
+        else target.owner.reportError(reason);
+      }
     },
     focus(owner: Owner) {
       if (options.owner() !== owner) return;

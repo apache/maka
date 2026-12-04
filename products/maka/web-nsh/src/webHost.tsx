@@ -980,6 +980,7 @@ class WebHostRuntime {
       },
       markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
+      loadDiagramSvg: () => import('../../workbench/app/mermaid'),
       diagramImage: async (svg: string) => svgToDataUri(svg),
       pathLabel: (path: unknown) => decodeWorkspacePathLabel(path),
       recentModel: async () => this.recentModelCache,

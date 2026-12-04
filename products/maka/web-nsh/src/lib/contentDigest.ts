@@ -74,3 +74,31 @@ export function svgToDataUri(svg: string): string {
   const bytes = new TextEncoder().encode(svg);
   return `data:image/svg+xml;base64,${bytesToBase64(bytes)}`;
 }
+
+/**
+ * Restore the original line-ending convention (`\r\n` / `\r` / `\n`) after a browser
+ * `<textarea>` normalizes line breaks to `\n`, matching `CurrentFile.tsx::sourceLineEndings`.
+ */
+export function preserveLineEndings(previous: string, edited: string): string {
+  if (!previous.includes('\r')) return edited;
+  const endings = previous.match(/\r\n|[\r\n]/g);
+  if (!endings) return edited;
+  const before = previous.split(/\r\n|[\r\n]/);
+  const after = edited.split('\n');
+  let tail = 0;
+  while (
+    tail < Math.min(before.length, after.length) &&
+    before[before.length - 1 - tail] === after[after.length - 1 - tail]
+  ) {
+    tail += 1;
+  }
+  const delta = after.length - before.length;
+  const changedEnd = after.length - tail;
+  return after
+    .map((line, i) => {
+      if (i === after.length - 1) return line;
+      const old = i >= changedEnd - 1 ? i - delta : i;
+      return line + (endings[old] ?? endings[Math.max(0, changedEnd - delta - 1)] ?? endings[0]);
+    })
+    .join('');
+}
