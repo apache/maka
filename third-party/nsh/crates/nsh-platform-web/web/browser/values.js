@@ -244,7 +244,7 @@ export class Values {
   imports(memory) {
     const encoder = new TextEncoder();
     const decoder = new TextDecoder();
-    const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+    const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length);
     const text = (ptr, length) => decoder.decode(bytes(ptr, length));
     // Op 49 packs an array's items (or an object's fields) into `scratch`
     // for one copy into Rust's buffer (`unpack` in values.rs reads it); a

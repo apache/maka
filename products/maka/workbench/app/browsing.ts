@@ -153,7 +153,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
   });
 
   const restart = (clear: boolean): Promise<void> => {
-    const extent = clear ? null : (current?.extent ?? sessions().at(-1)?.id ?? null);
+    const extent = clear ? null : (current?.extent ?? null);
     const extend = !clear && (current?.extend ?? false);
     close(current);
     let ready!: () => void;
@@ -225,8 +225,10 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
               for (;;) {
                 const reached = boundary === null || rows.has(boundary);
                 const extended =
-                  boundary !== through ||
-                  (through !== null && rows.has(through) && tail.sessions.at(-1)?.id !== through);
+                  through === null
+                    ? tail !== next
+                    : boundary !== through ||
+                      (rows.has(through) && tail.sessions.at(-1)?.id !== through);
                 if ((reached && (!read.extend || extended)) || !tail.after) break;
                 tail = await after(read, tail);
                 if (!owns(read)) return;
@@ -242,7 +244,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
             const snapshot = [...rows.values()];
             page = tail;
             continuation = null;
-            read.extent = snapshot.at(-1)?.id ?? null;
+            read.extent = tail !== next ? (snapshot.at(-1)?.id ?? null) : null;
             read.extend = false;
             batch(() => {
               sessions.set(snapshot);
