@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { split } from 'nsh';
+import { split, token } from 'nsh';
 import { Button as BaseButton } from 'nsh/base';
 
 type BaseButtonProps = Parameters<typeof BaseButton>[0];
@@ -29,16 +29,14 @@ export type ButtonProps = BaseButtonProps & {
 
 /**
  * Touch button primitive over `nsh/base` `Button`.
- * Changes the control's fill on press without dimming its label (per DESIGN.md)
- * and applies disabled opacity by default.
+ * Changes the control's fill on press via `activeStyle` (so inline `style.backgroundColor`
+ * never masks press feedback, per DESIGN.md) and applies disabled opacity by default.
  */
 export function Button(props: ButtonProps) {
-  const [own, rest] = split(props, ['bare', 'class', 'children']);
+  const [own, rest] = split(props, ['bare', 'class', 'activeStyle', 'children']);
 
-  const hasExplicitActive = () =>
-    Boolean(own.bare) ||
-    props.activeStyle !== undefined ||
-    (typeof own.class === 'string' && own.class.includes('active:'));
+  const hasExplicitClassActive = () =>
+    typeof own.class === 'string' && own.class.includes('active:');
   const hasExplicitDisabled = () =>
     props.disabledStyle !== undefined ||
     (typeof own.class === 'string' && own.class.includes('disabled:'));
@@ -46,13 +44,18 @@ export function Button(props: ButtonProps) {
   const resolvedClass = () => {
     const parts: string[] = [];
     if (typeof own.class === 'string' && own.class.trim()) parts.push(own.class.trim());
-    if (!hasExplicitActive()) parts.push('active:bg-row-pressed');
     if (!hasExplicitDisabled()) parts.push('disabled:opacity-45');
     return parts.length > 0 ? parts.join(' ') : undefined;
   };
 
+  const resolvedActiveStyle = () => {
+    if ('activeStyle' in own) return own.activeStyle;
+    if (own.bare || hasExplicitClassActive()) return undefined;
+    return { backgroundColor: token('row-pressed') };
+  };
+
   return (
-    <BaseButton {...rest} class={resolvedClass()}>
+    <BaseButton {...rest} class={resolvedClass()} activeStyle={resolvedActiveStyle()}>
       {own.children}
     </BaseButton>
   );

@@ -52,81 +52,145 @@ function walk(dir, files = []) {
 }
 
 /**
- * Strip JS/TS comments while preserving quoted strings (single/double) and
- * masking template-literal text so commented or quoted snippets never look like imports.
+ * Lightweight JS/TS lexer that yields identifier, string, and punctuation tokens
+ * while skipping comments and template literal bodies.
  */
-function stripCommentsAndTemplates(source) {
-  let out = '';
-  let i = 0;
+function tokenize(source) {
+  const tokens = [];
   const n = source.length;
+  let i = 0;
+
+  function skipQuoted(quote) {
+    const start = i + 1;
+    i++;
+    while (i < n) {
+      if (source[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (source[i] === '\n') {
+        return source.slice(start, i);
+      }
+      if (source[i] === quote) {
+        const value = source.slice(start, i);
+        i++;
+        return value;
+      }
+      i++;
+    }
+    return source.slice(start);
+  }
+
+  function skipTemplate() {
+    i++;
+    while (i < n) {
+      if (source[i] === '\\') {
+        i += 2;
+        continue;
+      }
+      if (source[i] === '`') {
+        i++;
+        return;
+      }
+      i++;
+    }
+  }
+
   while (i < n) {
     const c = source[i];
+    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
+      i++;
+      continue;
+    }
     if (c === '/' && source[i + 1] === '/') {
       i += 2;
       while (i < n && source[i] !== '\n') i++;
-      out += ' ';
       continue;
     }
     if (c === '/' && source[i + 1] === '*') {
       i += 2;
       while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
       i += 2;
-      out += ' ';
       continue;
     }
     if (c === "'" || c === '"') {
-      const start = i;
-      i++;
-      while (i < n) {
-        if (source[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (source[i] === c) {
-          i++;
-          break;
-        }
-        i++;
-      }
-      out += source.slice(start, i);
+      tokens.push({ kind: 'string', value: skipQuoted(c) });
       continue;
     }
     if (c === '`') {
-      i++;
-      out += '""';
-      while (i < n) {
-        if (source[i] === '\\') {
-          i += 2;
-          continue;
-        }
-        if (source[i] === '`') {
-          i++;
-          break;
-        }
-        i++;
-      }
+      skipTemplate();
+      tokens.push({ kind: 'template', value: '' });
       continue;
     }
-    out += c;
+    if (/[A-Za-z_$]/u.test(c)) {
+      const start = i;
+      i++;
+      while (i < n && /[\w$]/u.test(source[i])) i++;
+      tokens.push({ kind: 'ident', value: source.slice(start, i) });
+      continue;
+    }
+    tokens.push({ kind: 'punct', value: c });
     i++;
   }
-  return out;
+  return tokens;
 }
 
-const IMPORT_RE =
-  /\bimport\s*(?!type\b)(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*['"]nsh\/base['"]/gu;
-
-/** Returns true if the source imports value binding `Button` directly from `nsh/base`. */
+/** Returns true if the source has a value `import` declaration pulling `Button` from `nsh/base`. */
 export function hasBareButtonImport(source) {
-  const cleaned = stripCommentsAndTemplates(source);
-  IMPORT_RE.lastIndex = 0;
-  for (const match of cleaned.matchAll(IMPORT_RE)) {
-    const specifiers = match[1].split(',');
-    for (const raw of specifiers) {
-      const trimmed = raw.trim();
-      if (!trimmed || /^type\s+/u.test(trimmed)) continue;
-      const imported = trimmed.split(/\s+as\s+/u)[0]?.trim();
-      if (imported === 'Button') return true;
+  const tokens = tokenize(source);
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok.kind !== 'ident' || tok.value !== 'import') continue;
+    // Ignore member access like `foo.import`.
+    if (i > 0 && tokens[i - 1].kind === 'punct' && tokens[i - 1].value === '.') continue;
+
+    let j = i + 1;
+    // Skip `import type { ... }`
+    if (tokens[j]?.kind === 'ident' && tokens[j].value === 'type') continue;
+    // Optional default import before named clause: `import Default, { ... }`
+    if (
+      tokens[j]?.kind === 'ident' &&
+      tokens[j + 1]?.kind === 'punct' &&
+      tokens[j + 1].value === ','
+    ) {
+      j += 2;
+    }
+    if (tokens[j]?.kind !== 'punct' || tokens[j].value !== '{') continue;
+    j++;
+
+    let importsButton = false;
+    while (j < tokens.length && !(tokens[j].kind === 'punct' && tokens[j].value === '}')) {
+      // Skip `type Foo` specifier
+      if (
+        tokens[j].kind === 'ident' &&
+        tokens[j].value === 'type' &&
+        tokens[j + 1]?.kind === 'ident' &&
+        tokens[j + 1].value !== 'as'
+      ) {
+        j += 2;
+      } else if (tokens[j].kind === 'ident') {
+        if (tokens[j].value === 'Button') importsButton = true;
+        j++;
+      } else {
+        j++;
+        continue;
+      }
+      // Optional `as Alias`
+      if (
+        tokens[j]?.kind === 'ident' &&
+        tokens[j].value === 'as' &&
+        tokens[j + 1]?.kind === 'ident'
+      ) {
+        j += 2;
+      }
+      if (tokens[j]?.kind === 'punct' && tokens[j].value === ',') j++;
+    }
+    if (tokens[j]?.kind !== 'punct' || tokens[j].value !== '}') continue;
+    j++;
+    if (tokens[j]?.kind !== 'ident' || tokens[j].value !== 'from') continue;
+    j++;
+    if (tokens[j]?.kind === 'string' && tokens[j].value === 'nsh/base' && importsButton) {
+      return true;
     }
   }
   return false;
