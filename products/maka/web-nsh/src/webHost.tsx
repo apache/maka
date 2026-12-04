@@ -27,6 +27,7 @@ import {
 } from './lib/api';
 import { base64ToBytes, bytesToBase64, contentDigest } from './lib/contentDigest';
 import { collectCapturedFile } from './lib/fileCapture';
+import { SessionOperationStore } from './lib/sessionOperations';
 import {
   HostMutationRejectedError,
   HostOfflineError,
@@ -46,6 +47,7 @@ import {
 export {
   AttachmentPicker,
   ComposerInput,
+  LiveImage,
   MarkdownFileEditor,
   TerminalGrid,
   type ComposerInputProps,
@@ -186,6 +188,24 @@ class WebHostRuntime {
   private readonly liveClients = new Map<string, MakaWebRpcClient>();
   private readonly admissionCounter = new Map<string, number>();
   private readonly rootWrites = new Map<string, TrackedRootWrite>();
+  private readonly sessionOps = new SessionOperationStore({
+    get: (key) => browserStorageGet(key, true),
+    set: (key, value) => browserStorageSet(key, value, true),
+    remove: (key) => browserStorageRemove(key, true),
+  });
+  private authScope = 'anon';
+  private serverConsoleOpener: ((section?: 'fleet' | 'config' | 'storage') => void) | null = null;
+  private readonly rootSelectionListeners = new Set<(rootId: string) => void>();
+
+  selectComputer(rootId: string) {
+    this.activeRootId.set(rootId);
+    for (const listener of this.rootSelectionListeners) listener(rootId);
+  }
+
+  onSelectComputer(listener: (rootId: string) => void): () => void {
+    this.rootSelectionListeners.add(listener);
+    return () => this.rootSelectionListeners.delete(listener);
+  }
   private readonly blobCache = new Map<string, string>();
   private readonly uiModuleLoaders = new Map<string, () => Promise<unknown>>();
   private uiCatalogProvider: (() => unknown) | null = null;
@@ -238,12 +258,14 @@ class WebHostRuntime {
     const epoch = ++this.authEpoch;
     this.closeAllRpc();
     this.rootWrites.clear();
-    const client = new MakaServerApi(this.origin, clean);
+    this.sessionOps.clearAll();
+    const client = new MakaServerApi(clean);
     const info = await client.whoami();
     if (epoch !== this.authEpoch) {
       throw new HostOfflineError('disconnected', 'Authentication session changed.');
     }
     this.token = clean;
+    this.authScope = contentDigest(new TextEncoder().encode(clean)).slice(7, 23);
     this.api = client;
     this.whoami.set(info);
     await this.refreshDirectory();
@@ -263,10 +285,22 @@ class WebHostRuntime {
     return info;
   }
 
+  setServerConsoleOpener(opener: ((section?: 'fleet' | 'config' | 'storage') => void) | null) {
+    this.serverConsoleOpener = opener;
+  }
+
+  openServerConsole(section?: 'fleet' | 'config' | 'storage'): boolean {
+    if (!this.serverConsoleOpener) return false;
+    this.serverConsoleOpener(section);
+    return true;
+  }
+
   async signOut(): Promise<void> {
     this.authEpoch += 1;
     this.closeAllRpc();
     this.rootWrites.clear();
+    this.sessionOps.clearAll();
+    this.authScope = 'anon';
     this.token = '';
     this.api = null;
     this.whoami.set(null);
@@ -345,12 +379,11 @@ class WebHostRuntime {
   listRoots(): RootInfo[] {
     const dir = this.directory();
     if (!dir) return [];
-    const active = this.activeRootId();
     return dir.hosts
       .filter((h) => h.revokedAtMs === null)
       .map((h: ServerHostEntry) => ({
         rootId: h.rootId,
-        kind: h.rootId === active ? 'local' : 'remote',
+        kind: 'remote' as const,
         connected: h.online,
         connecting: this.rpcPool.has(h.rootId),
         state: h.online ? 'connected' : 'offline',
@@ -360,7 +393,18 @@ class WebHostRuntime {
         name: h.displayName || h.rootId.slice(0, 12),
         hostFs: false,
         mirrored: true,
-        endpoints: h.online ? ['agent', 'settings'] : [],
+        endpoints: h.online
+          ? [
+              'agent',
+              'settings',
+              'authentication',
+              'setup',
+              'skills',
+              'terminal',
+              'web',
+              'receipts',
+            ]
+          : [],
       }));
   }
 
@@ -368,7 +412,7 @@ class WebHostRuntime {
     if (!this.api) {
       return { kind: 'unavailable', reason: 'Not signed in.' } as unknown as MirrorReply;
     }
-    return this.api.readMirror(request);
+    return this.api.mirrorReader()(request);
   }
 
   async uploadFileAttachment(rootId: string, sessionId: string, file: PickedBrowserFile) {
@@ -428,6 +472,9 @@ class WebHostRuntime {
     };
 
     const subscribe = async (endpoint: string, method: string, input: unknown) => {
+      if (endpoint === 'management' && method === 'watch') {
+        return createPullSubscription(() => () => {});
+      }
       const rpc = await this.getRpc(resolveRoot());
       return createPullSubscription((onItem, onError) =>
         rpc.subscribe(endpoint, method, input, onItem, onError),
@@ -437,43 +484,49 @@ class WebHostRuntime {
     const runOneShotMutation = (endpoint: string, method: string, input: unknown) => {
       const operationId = crypto.randomUUID();
       let done = false;
-      const promise = mutate(endpoint, method, input);
+      const promise = (async () => {
+        const rpc = await this.getRpc(resolveRoot());
+        return rpc.mutateWithReceipt(endpoint, method, input, { requestId: operationId });
+      })();
       return {
         operationId,
         async next() {
           if (done) return null;
           done = true;
           try {
-            const value = await promise;
-            return {
-              kind: 'finished',
-              reply: {
-                reference: operationId,
-                receipt: {
-                  kind: 'recorded',
-                  outcome: { kind: 'returned', result: { kind: 'success', value } },
-                },
-              },
-              cleanupError: null,
-            };
+            const reply = await promise;
+            return { kind: 'finished', reply, cleanupError: null };
           } catch (cause) {
-            return {
-              kind: 'finished',
-              reply: {
-                reference: operationId,
-                receipt: {
-                  kind: 'recorded',
-                  outcome: {
-                    kind: 'returned',
-                    result: {
-                      kind: 'error',
-                      diagnostic: cause instanceof Error ? cause.message : String(cause),
+            if (cause instanceof HostMutationRejectedError) {
+              return {
+                kind: 'finished',
+                reply: {
+                  reference: cause.reference ?? operationId,
+                  receipt: {
+                    kind: 'recorded',
+                    outcome: {
+                      kind: 'returned',
+                      result: { kind: 'failure', diagnostic: cause.message },
                     },
                   },
                 },
-              },
-              cleanupError: null,
-            };
+                cleanupError: null,
+              };
+            }
+            if (cause instanceof MutationUnsettledError) {
+              return {
+                kind: 'finished',
+                reply: {
+                  reference: cause.reference ?? operationId,
+                  receipt: {
+                    kind: 'recorded',
+                    outcome: { kind: 'unknown', diagnostic: cause.message },
+                  },
+                },
+                cleanupError: null,
+              };
+            }
+            return { kind: 'not_dispatched' };
           }
         },
         cancel() {
@@ -482,10 +535,36 @@ class WebHostRuntime {
       };
     };
 
+    const recordedMutation = async (
+      endpoint: string,
+      method: string,
+      input: unknown,
+      utf8Attachments?: Record<string, string>,
+    ) => {
+      const operationId = crypto.randomUUID();
+      const rpc = await this.getRpc(resolveRoot());
+      const reply = await rpc.mutateWithReceipt(endpoint, method, input, {
+        requestId: operationId,
+        utf8Attachments,
+      });
+      return { operationId, reply };
+    };
+
+    const getOrCreateSessionScope = (sessionId: string) => {
+      const rootId = resolveRoot();
+      return this.sessionOps.createSessionScope({
+        authScope: this.authScope,
+        authEpoch: this.authEpoch,
+        rootId,
+        sessionId,
+        getRpc: () => this.getRpc(rootId),
+      });
+    };
+
     const runtime = this;
     const scoped: Record<string, unknown> = {
       get rootId() {
-        return targetRootId ?? runtime.activeRootId() ?? 'web';
+        return targetRootId ?? '__web__';
       },
       restored: null,
       localFolderPicker: false,
@@ -494,42 +573,40 @@ class WebHostRuntime {
       get systemLocale() {
         return runtime.locale();
       },
-      initialSession: () => null,
-      hasService: (name: string) => name === 'agent' || name === 'settings',
+      initialSession: null,
+      hasService: (name: string) =>
+        [
+          'agent',
+          'settings',
+          'authentication',
+          'setup',
+          'skills',
+          'terminal',
+          'web',
+          'receipts',
+        ].includes(name),
       refresh: async () => {},
       query,
       mutate,
       subscribe,
-      mutation: async (endpoint: string, method: string, input: unknown) => ({
-        operationId: crypto.randomUUID(),
-        reply: await mutate(endpoint, method, input),
-      }),
+      mutation: (endpoint: string, method: string, input: unknown) =>
+        recordedMutation(endpoint, method, input),
       beginMutation: async (endpoint: string, method: string, input: unknown) =>
         runOneShotMutation(endpoint, method, input),
-      settingsMutation: async (endpoint: string, method: string, input: unknown) => {
-        const operationId = crypto.randomUUID();
-        const rpc = await this.getRpc(resolveRoot());
-        const reply = await rpc.mutateWithReceipt(endpoint, method, input, {
-          requestId: operationId,
-        });
-        return { operationId, reply };
-      },
+      settingsMutation: (endpoint: string, method: string, input: unknown) =>
+        recordedMutation(endpoint, method, input),
       beginSetting: async (endpoint: string, method: string, input: unknown) =>
         runOneShotMutation(endpoint, method, input),
       recoverSetting: async () => null,
       abandonSetting: async () => {},
       pendingSettings: async () => [],
-      control: async (method: string, input: unknown, content?: string) => {
-        const operationId = crypto.randomUUID();
-        const rpc = await this.getRpc(resolveRoot());
-        const utf8Attachments =
-          method === 'saveFile' && typeof content === 'string' ? { content } : undefined;
-        const reply = await rpc.mutateWithReceipt('agent', method, input, {
-          requestId: operationId,
-          utf8Attachments,
-        });
-        return { operationId, reply };
-      },
+      control: (method: string, input: unknown, content?: string) =>
+        recordedMutation(
+          'agent',
+          method,
+          input,
+          method === 'saveFile' && typeof content === 'string' ? { content } : undefined,
+        ),
       beginControl: async (method: string, input: unknown) =>
         runOneShotMutation('agent', method, input),
       recoverControl: async () => null,
@@ -554,39 +631,43 @@ class WebHostRuntime {
           close: () => sub.close(),
         };
       },
-      saveFile: async (input: unknown, content?: string) => {
-        const operationId = crypto.randomUUID();
-        const rpc = await this.getRpc(resolveRoot());
-        const reply = await rpc.mutateWithReceipt('agent', 'saveFile', input, {
-          requestId: operationId,
-          utf8Attachments: typeof content === 'string' ? { content } : undefined,
-        });
-        return { operationId, reply };
-      },
+      saveFile: (input: unknown, content?: string) =>
+        recordedMutation(
+          'agent',
+          'saveFile',
+          input,
+          typeof content === 'string' ? { content } : undefined,
+        ),
       assetUri: (uri: string) => uri,
       markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
       diagramImage: async () => null,
       pathLabel: (p: string) => p,
-      recentModel: () => this.recentModelCache,
-      setRecentModel: (value: unknown) => {
+      recentModel: async () => this.recentModelCache,
+      setRecentModel: async (value: unknown) => {
         this.recentModelCache = value;
-        void browserStorageSet(STORAGE_RECENT_MODEL_KEY, JSON.stringify(value));
+        await browserStorageSet(STORAGE_RECENT_MODEL_KEY, JSON.stringify(value));
+        return value;
       },
-      recentWorkspaces: () => this.recentWorkspacesCache,
-      setRecentWorkspace: (value: unknown) => {
+      recentWorkspaces: async () => this.recentWorkspacesCache,
+      setRecentWorkspace: async (value: unknown) => {
         this.recentWorkspacesCache = [
           value,
           ...this.recentWorkspacesCache.filter(
             (item) => JSON.stringify(item) !== JSON.stringify(value),
           ),
         ].slice(0, 12);
-        void browserStorageSet(
+        await browserStorageSet(
           STORAGE_RECENT_WORKSPACES_KEY,
           JSON.stringify(this.recentWorkspacesCache),
         );
+        return this.recentWorkspacesCache;
       },
       listRoots: async () => this.listRoots(),
+      preferredRootId: () => this.activeRootId(),
+      onSelectRoot: (listener: (rootId: string) => void) => this.onSelectComputer(listener),
+      openServerConsole: (section?: 'fleet' | 'config' | 'storage') =>
+        this.openServerConsole(section),
       scopeRoot: async (rootId: string) => this.createScopedHost(rootId),
       rootQuery: async (rootId: string, endpoint: string, method: string, input: unknown) => {
         const rpc = await this.getRpc(rootId);
@@ -734,27 +815,43 @@ class WebHostRuntime {
       },
       readUi: async () => this.readUiCatalog(),
       loadUiModule: (moduleId: string, packageId: string) => this.loadUiModule(moduleId, packageId),
-      bindUi: async () => ({
-        imports: {},
-        application: () => scoped,
-        query,
-        subscribe,
-        mutation: async (endpoint: string, method: string, input: unknown) => ({
-          operationId: crypto.randomUUID(),
-          reply: await mutate(endpoint, method, input),
-        }),
-        beginMutation: async (endpoint: string, method: string, input: unknown) =>
-          runOneShotMutation(endpoint, method, input),
-        pending: async () => [],
-        recover: async () => null,
-        abandon: async () => {},
-        close: async () => {},
-      }),
+      bindUi: async (_source: unknown, instanceId: unknown) => {
+        const catalog = this.readUiCatalog() as {
+          instances?: Array<{ instance?: unknown; imports?: Record<string, number> }>;
+        };
+        const key = JSON.stringify(instanceId);
+        const match = catalog.instances?.find((item) => JSON.stringify(item.instance) === key);
+        const imports: Record<string, string[]> = {};
+        for (const [name, count] of Object.entries(match?.imports ?? {})) {
+          if (typeof count === 'number' && count > 0) imports[name] = [name];
+        }
+        return {
+          imports,
+          application: () => scoped,
+          query,
+          subscribe,
+          mutation: async (endpoint: string, method: string, input: unknown) => ({
+            operationId: crypto.randomUUID(),
+            reply: await mutate(endpoint, method, input),
+          }),
+          beginMutation: async (endpoint: string, method: string, input: unknown) =>
+            runOneShotMutation(endpoint, method, input),
+          pending: async () => [],
+          recover: async () => null,
+          abandon: async () => {},
+          close: async () => {},
+        };
+      },
       beginUiReload: async () => {},
       reloadUi: () => {},
       cancelUiReload: () => {},
-      foreground: () => true,
-      watchForeground: () => () => {},
+      foreground: true,
+      watchForeground: (cb?: () => void) => {
+        cb?.();
+        return () => {};
+      },
+      on: () => () => {},
+      session: (sessionId: string) => getOrCreateSessionScope(sessionId),
       previewUiScale: () => {},
       listAppIcons: async () => [],
       applyAppIcon: async () => {},

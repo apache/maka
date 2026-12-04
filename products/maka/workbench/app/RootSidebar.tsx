@@ -20,6 +20,7 @@
 import { cleanup, effect, Scroll, Text, View, platform, reduceMotion, signal, type JSX } from 'nsh';
 import { Button, ContextMenu, Input, Menu, Tab, Tabs } from 'nsh/base';
 import { inlineTitleBar, topChromeBar } from './chrome';
+import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createHost, HostProvider, type Host } from './host';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
@@ -303,7 +304,7 @@ export function RootSidebar(props: {
     void Promise.resolve(scopeRoot(row.ref.rootId))
       .then((scopedApplication) => {
         if (!alive || intent !== actionIntent || !isRootConnected(row.ref.rootId)) return;
-        const scoped = createHost(scopedApplication);
+        const scoped = createHost(scopedApplication as unknown as UiHost);
         actions.set({
           ref: row.ref,
           session: sessionActionTarget(row.session),
@@ -621,19 +622,28 @@ export function RootSidebar(props: {
       </If>
 
       <View style={{ gap: 2 }}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-          <View style={{ flex: 1, minWidth: 0 }}>
-            <SidebarNavRow icon="back" label={tr('This computer')} onPress={props.local} />
+        <If
+          when={
+            props.roots().some((root) => root.kind === 'local') ||
+            (platform.idiom === 'terminal' && !props.dialog)
+          }
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <If when={props.roots().some((root) => root.kind === 'local')}>
+              <View style={{ flex: 1, minWidth: 0 }}>
+                <SidebarNavRow icon="back" label={tr('This computer')} onPress={props.local} />
+              </View>
+            </If>
+            <If when={platform.idiom === 'terminal' && !props.dialog}>
+              <IconButton
+                compact
+                icon="sidebarCollapse"
+                label={tr('Hide sidebar')}
+                onPress={props.toggle}
+              />
+            </If>
           </View>
-          <If when={platform.idiom === 'terminal' && !props.dialog}>
-            <IconButton
-              compact
-              icon="sidebarCollapse"
-              label={tr('Hide sidebar')}
-              onPress={props.toggle}
-            />
-          </If>
-        </View>
+        </If>
         <SidebarNavRow
           icon="squarePen"
           label={props.retryCreation() ? tr('Retry') : tr('New conversation')}

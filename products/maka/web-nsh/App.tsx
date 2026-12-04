@@ -17,177 +17,435 @@
  * under the License.
  */
 
-import { mount, platform, safeArea, signal, Text, View, windowSize } from 'nsh';
-import { Button, Input } from 'nsh/base';
-import { installWorkbenchLocaleCatalog } from '../workbench/app/localeCatalog';
-import { tr } from '../workbench/app/locale';
+import { cleanup, mount, Scroll, signal, Text, View } from 'nsh';
+import { Button } from 'nsh/base';
 import { initializeAppearance } from '../workbench/app/appearance';
-import { C, fontSizes, fontWeights, lineWidth, radius } from '../workbench/app/ui';
-import { AttachmentPicker, ComposerInput, webHostRuntime } from './src/webHost';
-import { getServerOrigin } from './src/webBridge';
+import { PANEL_INSET } from '../workbench/app/chrome';
+import { initializeComposerToolbar } from '../workbench/app/composerToolbar';
+import { Icon } from '../workbench/app/Icon';
+import { tr } from '../workbench/app/locale';
+import { installWorkbenchLocaleCatalog } from '../workbench/app/localeCatalog';
+import { createPlugins } from '../workbench/app/plugins/registry';
+import { PluginInstances, renderContribution } from '../workbench/app/plugins/RuntimeView';
+import { SidebarNavRow } from '../workbench/app/RootSidebar';
+import { SettingsButton } from '../workbench/app/SettingsPage';
+import { initializeSidebarPreferences } from '../workbench/app/sidebarPreferences';
+import {
+  C,
+  captionTextStyle,
+  fontSizes,
+  fontWeights,
+  lineWidth,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+} from '../workbench/app/ui';
+import { installWebWorkbenchModules } from './src/webCatalog';
+import {
+  getBrowserHash,
+  getServerOrigin,
+  onBrowserEvent,
+  replaceBrowserHash,
+} from './src/webBridge';
+import { webHostRuntime } from './src/webHost';
+import { ConfigView } from './src/views/ConfigView';
+import { FleetView } from './src/views/FleetView';
+import { SignInView } from './src/views/SignInView';
+import { StorageView } from './src/views/StorageView';
 
-function MakaWebFoundation() {
-  installWorkbenchLocaleCatalog();
-  void initializeAppearance();
-
-  const token = signal('');
-  const status = signal('');
-  const draft = signal('');
-  const picked = signal<string[]>([]);
-  const busy = signal(false);
-
-  void getServerOrigin().then((origin) => webHostRuntime.initialize(origin));
-
-  const connect = () => {
-    if (!token().trim() || busy()) return;
-    busy.set(true);
-    status.set('');
-    void webHostRuntime
-      .signIn(token(), true)
-      .then((info) => {
-        const count = webHostRuntime.listRoots().length;
-        status.set(info.role + ' · ' + String(count) + ' computers');
-      })
-      .catch((err: unknown) => {
-        status.set(err instanceof Error ? err.message : String(err));
-      })
-      .finally(() => busy.set(false));
-  };
-
-  const insets = safeArea();
-  const isNarrow = () => windowSize().width < 768;
-
+function WorkbenchSurface() {
+  const plugins = createPlugins();
   return (
-    <View
-      style={{
-        flex: 1,
-        backgroundColor: C.background,
-        paddingTop: insets.top,
-        paddingBottom: insets.bottom,
-        paddingHorizontal: isNarrow() ? 16 : 32,
-        justifyContent: 'center',
-        alignItems: 'center',
-      }}
-    >
-      <View
-        style={{
-          width: '100%',
-          maxWidth: 480,
-          backgroundColor: C.card,
-          borderRadius: radius(16),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          padding: 20,
-          gap: 14,
-        }}
+    <View style={{ flex: 1, minHeight: 0 }}>
+      <PluginInstances plugins={plugins} />
+      <Each
+        of={plugins.rootContribution() ? [plugins.rootContribution()!] : []}
+        key={(item) => item.key}
       >
-        <View style={{ gap: 4 }}>
-          <Text
-            style={{ fontSize: fontSizes.title, fontWeight: fontWeights.semibold, color: C.text }}
-          >
-            {'Maka · NSH Web (' + platform.os + ')'}
-          </Text>
-          <Text style={{ fontSize: fontSizes.secondary, color: C.muted }}>
-            {tr('Maka Server') +
-              ' · ' +
-              (isNarrow() ? 'Mobile' : 'Desktop') +
-              ' (' +
-              Math.round(windowSize().width) +
-              '×' +
-              Math.round(windowSize().height) +
-              ')'}
-          </Text>
-        </View>
-
-        <View style={{ gap: 8 }}>
-          <Input
-            placeholder="Bearer token"
-            value={token()}
-            onChange={(value) => token.set(value)}
-            style={{
-              height: 40,
-              paddingHorizontal: 12,
-              borderRadius: radius(10),
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              backgroundColor: C.background,
-              color: C.text,
-              fontSize: fontSizes.body,
-            }}
-          />
-          <Button
-            disabled={busy() || !token().trim()}
-            onPress={connect}
-            style={{
-              height: 40,
-              borderRadius: radius(10),
-              backgroundColor: C.action,
-              alignItems: 'center',
-              justifyContent: 'center',
-            }}
-          >
-            <Text
-              style={{
-                color: C.onAction,
-                fontWeight: fontWeights.medium,
-                fontSize: fontSizes.body,
-              }}
-            >
-              {busy() ? tr('Connecting…') : 'Connect'}
-            </Text>
-          </Button>
-          <If when={Boolean(status())}>
-            <Text style={{ fontSize: fontSizes.small, color: C.accentText }}>{status()}</Text>
-          </If>
-        </View>
-
-        <View
-          style={{
-            borderTopWidth: lineWidth(),
-            borderTopColor: C.line,
-            paddingTop: 12,
-            gap: 8,
-          }}
-        >
-          <View
-            style={{
-              borderRadius: radius(12),
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              backgroundColor: C.background,
-              padding: 10,
-              gap: 8,
-            }}
-          >
-            <ComposerInput
-              accessibilityLabel="Composer"
-              value={draft()}
-              placeholder="Web ComposerInput adapter…"
-              styles={{ root: { fontSize: fontSizes.body, color: C.text } }}
-              onChange={({ value }) => draft.set(value)}
-            />
-            <View
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-              }}
-            >
-              <AttachmentPicker
-                label="+ Attach"
-                borderColor={C.line}
-                textStyle={{ color: C.secondary }}
-                onPick={(files) => picked.set(files.map((f) => f.name))}
-              />
-              <Text style={{ fontSize: fontSizes.small, color: C.muted }}>
-                {picked().length > 0 ? picked().join(', ') : String(draft().length) + ' chars'}
-              </Text>
-            </View>
-          </View>
-        </View>
-      </View>
+        {(item) => renderContribution(plugins, item(), { sessionId: null })}
+      </Each>
     </View>
   );
 }
 
-mount(MakaWebFoundation);
+type ConsoleSection = 'fleet' | 'config' | 'storage';
+type AppSurface = 'chat' | ConsoleSection;
+
+const COMPACT_BREAKPOINT = 768;
+
+function parseHashFragment(rawHash: string): {
+  surface: AppSurface;
+  token?: string;
+  invite?: string;
+  hadSensitiveParams: boolean;
+} {
+  const hash = rawHash.replace(/^#/, '');
+  if (!hash) return { surface: 'chat', hadSensitiveParams: false };
+
+  const params = new URLSearchParams(hash);
+  const token = params.get('token')?.trim() || undefined;
+  const invite = params.get('invite')?.trim() || undefined;
+  const hadSensitiveParams = Boolean(token || invite);
+  const lower = hash.toLowerCase();
+
+  let surface: AppSurface = 'chat';
+  if (lower === 'fleet' || lower.startsWith('fleet?') || params.get('view') === 'fleet') {
+    surface = 'fleet';
+  } else if (lower === 'config' || lower.startsWith('config?') || params.get('view') === 'config') {
+    surface = 'config';
+  } else if (
+    lower === 'storage' ||
+    lower.startsWith('storage?') ||
+    params.get('view') === 'storage'
+  ) {
+    surface = 'storage';
+  }
+  return { surface, token, invite, hadSensitiveParams };
+}
+
+function cleanHashForSurface(surface: AppSurface): string {
+  return surface === 'chat' ? '' : `#${surface}`;
+}
+
+export default function App() {
+  installWorkbenchLocaleCatalog();
+  installWebWorkbenchModules();
+  void initializeAppearance();
+  initializeComposerToolbar();
+  initializeSidebarPreferences();
+
+  const ready = signal(false);
+  const surface = signal<AppSurface>('chat');
+  const initialInvite = signal('');
+  const authError = signal('');
+  const viewportWidth = signal(1280);
+
+  let alive = true;
+  const isCompact = () => viewportWidth() < COMPACT_BREAKPOINT;
+
+  const isAdmin = () => webHostRuntime.whoami()?.role === 'admin';
+  const signedIn = () => webHostRuntime.whoami() !== null;
+
+  const navigate = (next: AppSurface) => {
+    const resolved: AppSurface =
+      (next === 'config' || next === 'storage') && !isAdmin() ? 'fleet' : next;
+    surface.set(resolved);
+    void replaceBrowserHash(cleanHashForSurface(resolved));
+  };
+
+  webHostRuntime.setServerConsoleOpener((section) => {
+    navigate(section ?? 'fleet');
+  });
+  cleanup(() => {
+    alive = false;
+    webHostRuntime.setServerConsoleOpener(null);
+  });
+
+  const consumeHash = async (rawHash: string) => {
+    const parsed = parseHashFragment(rawHash);
+    // Scrub sensitive credentials (#token= / #invite=) from URL and history BEFORE auth.
+    if (parsed.hadSensitiveParams) {
+      await replaceBrowserHash(cleanHashForSurface(parsed.surface));
+    }
+    if (parsed.invite) {
+      initialInvite.set(parsed.invite);
+    }
+    if (parsed.token) {
+      try {
+        await webHostRuntime.signIn(parsed.token, false);
+        if (!alive) return;
+        authError.set('');
+      } catch (cause) {
+        if (!alive) return;
+        authError.set(
+          cause instanceof Error ? cause.message : tr('Invalid token or unauthorized.'),
+        );
+      }
+    }
+    if (!alive) return;
+    if (signedIn()) {
+      navigate(parsed.surface);
+    }
+  };
+
+  void (async () => {
+    const origin = await getServerOrigin();
+    await webHostRuntime.initialize(origin);
+    const hash = await getBrowserHash();
+    await consumeHash(hash);
+    if (alive) ready.set(true);
+  })();
+
+  const unsubHash = onBrowserEvent('hashChanged', (payload) => {
+    const nextHash =
+      payload && typeof payload === 'object' && 'hash' in payload
+        ? String((payload as { hash?: unknown }).hash ?? '')
+        : '';
+    void consumeHash(nextHash);
+  });
+  cleanup(unsubHash);
+
+  const openComputer = (rootId: string) => {
+    webHostRuntime.selectComputer(rootId);
+    navigate('chat');
+  };
+
+  const handleSignOut = () => {
+    void webHostRuntime.signOut().then(() => {
+      if (!alive) return;
+      authError.set('');
+      surface.set('chat');
+      void replaceBrowserHash('');
+    });
+  };
+
+  const consoleSections = (): {
+    id: ConsoleSection;
+    label: string;
+    icon: 'globe' | 'settings' | 'archive';
+  }[] => {
+    const list: { id: ConsoleSection; label: string; icon: 'globe' | 'settings' | 'archive' }[] = [
+      { id: 'fleet', label: tr('Fleet'), icon: 'globe' },
+    ];
+    if (isAdmin()) {
+      list.push(
+        { id: 'config', label: tr('Shared config'), icon: 'settings' },
+        { id: 'storage', label: tr('Storage'), icon: 'archive' },
+      );
+    }
+    return list;
+  };
+
+  const currentConsoleTitle = () => {
+    const current = surface();
+    if (current === 'config') return tr('Shared config');
+    if (current === 'storage') return tr('Storage');
+    return tr('Fleet');
+  };
+
+  const onlineHostCount = () =>
+    (webHostRuntime.directory()?.hosts ?? []).filter((h) => h.online && h.revokedAtMs === null)
+      .length;
+
+  const accountCaption = () => {
+    const role = webHostRuntime.whoami()?.role ?? '';
+    const roleLabel =
+      role === 'admin' ? tr('Admin') : role === 'control' ? tr('Control') : tr('Device');
+    return `${roleLabel} · ${onlineHostCount()} ${tr('Online')}`;
+  };
+
+  return (
+    <View
+      onLayout={({ bounds }) => {
+        if (bounds.size.width > 0) viewportWidth.set(bounds.size.width);
+      }}
+      style={{ flex: 1, minHeight: 0, backgroundColor: C.chrome }}
+    >
+      <If
+        when={ready()}
+        else={
+          <View style={{ flex: 1, alignItems: 'center', justifyContent: 'center' }}>
+            <Text style={{ fontSize: fontSizes.body, color: C.muted }}>{tr('Connecting…')}</Text>
+          </View>
+        }
+      >
+        <If
+          when={signedIn()}
+          else={
+            <SignInView
+              initialInvite={initialInvite()}
+              initialError={authError()}
+              onSignedIn={() => {
+                authError.set('');
+                navigate('chat');
+              }}
+            />
+          }
+        >
+          {/* Chat mode: 100% native Maka Workbench with zero extra outer top or bottom bars. */}
+          <If
+            when={surface() === 'chat'}
+            else={
+              /* Server Console: mirrors ModelSettings.tsx inverted-L two-column shell. */
+              <View
+                style={{
+                  flex: 1,
+                  minHeight: 0,
+                  flexDirection: isCompact() ? 'column' : 'row',
+                  backgroundColor: C.chrome,
+                }}
+              >
+                <If
+                  when={!isCompact()}
+                  else={
+                    <View
+                      style={{
+                        flexShrink: 0,
+                        backgroundColor: C.chrome,
+                        paddingHorizontal: 12,
+                        paddingTop: 8,
+                        paddingBottom: 8,
+                        gap: 8,
+                      }}
+                    >
+                      <View
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                        }}
+                      >
+                        <Button
+                          accessibilityLabel={tr('Back to app')}
+                          onPress={() => navigate('chat')}
+                          style={{
+                            height: 32,
+                            paddingHorizontal: 8,
+                            borderRadius: radius(8),
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            gap: 6,
+                          }}
+                          hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                          activeStyle={{ backgroundColor: stateLayer('press') }}
+                          focusStyle={quietFocusStyle()}
+                        >
+                          <Icon name="back" size={16} color={C.secondary} />
+                          <Text
+                            style={{
+                              fontSize: fontSizes.body,
+                              lineHeight: 20,
+                              fontWeight: fontWeights.regular,
+                              color: C.text,
+                            }}
+                          >
+                            {tr('Back to app')}
+                          </Text>
+                        </Button>
+                        <SettingsButton
+                          label={tr('Sign out')}
+                          tone="quiet"
+                          onPress={handleSignOut}
+                        />
+                      </View>
+                      <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 4 }}>
+                        <Each of={consoleSections()} key={(item) => item.id}>
+                          {(item) => (
+                            <SettingsButton
+                              label={item().label}
+                              selected={surface() === item().id}
+                              tone={surface() === item().id ? undefined : 'quiet'}
+                              onPress={() => navigate(item().id)}
+                            />
+                          )}
+                        </Each>
+                      </View>
+                    </View>
+                  }
+                >
+                  <View
+                    style={{
+                      width: 224,
+                      flexShrink: 0,
+                      backgroundColor: C.chrome,
+                      paddingTop: 12,
+                      paddingBottom: 12,
+                      paddingHorizontal: 12,
+                      gap: 8,
+                    }}
+                  >
+                    <SidebarNavRow
+                      icon="back"
+                      label={tr('Back to app')}
+                      onPress={() => navigate('chat')}
+                    />
+                    <Scroll
+                      style={{ flex: 1, minHeight: 0 }}
+                      contentStyle={{ gap: 2, paddingTop: 4 }}
+                    >
+                      <Each of={consoleSections()} key={(item) => item.id}>
+                        {(item) => (
+                          <SidebarNavRow
+                            icon={item().icon}
+                            label={item().label}
+                            selected={surface() === item().id}
+                            onPress={() => navigate(item().id)}
+                          />
+                        )}
+                      </Each>
+                    </Scroll>
+                    <View style={{ gap: 6, paddingTop: 8 }}>
+                      <Text
+                        style={[
+                          { ...captionTextStyle, color: C.muted, paddingHorizontal: 8 },
+                          { numberOfLines: 1, textOverflow: 'ellipsis' },
+                        ]}
+                      >
+                        {accountCaption()}
+                      </Text>
+                      <SidebarNavRow icon="close" label={tr('Sign out')} onPress={handleSignOut} />
+                    </View>
+                  </View>
+                </If>
+
+                <View
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    minHeight: 0,
+                    margin: PANEL_INSET,
+                    marginLeft: isCompact() ? PANEL_INSET : 0,
+                    marginTop: isCompact() ? 0 : PANEL_INSET,
+                    backgroundColor: C.panel,
+                    borderRadius: radius(12),
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                    overflow: 'hidden',
+                  }}
+                >
+                  <View
+                    style={{
+                      width: '100%',
+                      maxWidth: 728,
+                      alignSelf: 'center',
+                      paddingHorizontal: 24,
+                      paddingTop: 20,
+                      paddingBottom: 8,
+                    }}
+                  >
+                    <Text
+                      style={{
+                        fontSize: fontSizes.title,
+                        lineHeight: 24,
+                        fontWeight: fontWeights.semibold,
+                        color: C.text,
+                      }}
+                    >
+                      {currentConsoleTitle()}
+                    </Text>
+                  </View>
+                  <If when={surface() === 'fleet'}>
+                    <FleetView onOpenComputer={openComputer} />
+                  </If>
+                  <If when={surface() === 'config' && isAdmin()}>
+                    <ConfigView />
+                  </If>
+                  <If when={surface() === 'storage' && isAdmin()}>
+                    <StorageView />
+                  </If>
+                </View>
+              </View>
+            }
+          >
+            <View style={{ flex: 1, minHeight: 0 }}>
+              <WorkbenchSurface />
+            </View>
+          </If>
+        </If>
+      </If>
+    </View>
+  );
+}
+
+mount(App);

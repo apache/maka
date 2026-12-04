@@ -31,45 +31,55 @@ fn main() {
         .and_then(Path::parent)
         .and_then(Path::parent)
         .expect("repo root");
+    let web_nsh_dir = repo_root.join("products/maka/web-nsh");
 
     println!("cargo:rerun-if-env-changed=MAKA_JS_DEPS");
-    let deps_root = env::var_os("MAKA_JS_DEPS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo_root.to_owned());
+    println!("cargo:rerun-if-env-changed=NSH_BIN");
 
     watch_path(&repo_root.join("package.json"));
     watch_path(&repo_root.join("package-lock.json"));
-    watch_path(&deps_root.join("node_modules/.package-lock.json"));
-    watch_path(&crate_dir.join("index.html"));
-    watch_path(&crate_dir.join("package.json"));
-    watch_path(&crate_dir.join("tsconfig.json"));
-    watch_path(&crate_dir.join("vite.config.ts"));
-    watch_path(&crate_dir.join("scripts/build.mjs"));
-    watch_tree(&crate_dir.join("src"));
-    watch_tree(&crate_dir.join("locales"));
-    watch_path(&repo_root.join("plugins/shared/makaServer.ts"));
-    watch_path(&repo_root.join("packages/plugin-sdk/src/i18n.ts"));
-
-    let vite_bin = deps_root.join("node_modules/vite/bin/vite.js");
-    assert!(
-        vite_bin.exists(),
-        "missing {}; run `npm install` at the repository root (or set MAKA_JS_DEPS)",
-        vite_bin.display()
-    );
+    watch_path(&web_nsh_dir.join("nsh.json"));
+    watch_path(&web_nsh_dir.join("App.tsx"));
+    watch_path(&web_nsh_dir.join("host.js"));
+    watch_path(&web_nsh_dir.join("scripts/build.mjs"));
+    watch_tree(&repo_root.join("products/maka/workbench/app/assets"));
+    watch_tree(&repo_root.join("third-party/nsh/crates/nsh-platform-web/web"));
+    watch_tree(&repo_root.join("third-party/nsh/crates/nsh-cli/src"));
 
     let dist_dir = out_dir.join("dist");
+    let watch_out = out_dir.join("bundle-watch-files.txt");
     let status = Command::new("node")
         .stdin(Stdio::null())
-        .arg(crate_dir.join("scripts/build.mjs"))
+        .arg(web_nsh_dir.join("scripts/build.mjs"))
         .arg("--outDir")
         .arg(&dist_dir)
-        .current_dir(&crate_dir)
+        .arg("--watchOut")
+        .arg(&watch_out)
+        .current_dir(&web_nsh_dir)
         .status()
-        .expect("run web build for maka-server-web");
-    assert!(status.success(), "web build failed with status {status}");
+        .expect("run NSH Web build for maka-server-web");
+    assert!(
+        status.success(),
+        "NSH Web build failed with status {status}"
+    );
+    if let Ok(contents) = fs::read_to_string(&watch_out) {
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                println!("cargo:rerun-if-changed={trimmed}");
+            }
+        }
+    }
+
+    let bundle_dir = dist_dir.join("Maka");
+    let asset_root = if bundle_dir.is_dir() {
+        bundle_dir
+    } else {
+        dist_dir
+    };
 
     let mut files = Vec::new();
-    collect_files(&dist_dir, &dist_dir, &mut files);
+    collect_files(&asset_root, &asset_root, &mut files);
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut generated = String::from(
@@ -78,7 +88,8 @@ fn main() {
     );
     for (route, file_path) in files {
         let content_type = content_type_for(&file_path);
-        let immutable = route.starts_with("/assets/");
+        let immutable =
+            route != "/index.html" && route != "/index.html.br" && route != "/index.html.gz";
         let abs = file_path
             .canonicalize()
             .expect("canonicalize built web asset");
@@ -146,10 +157,20 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) {
 }
 
 fn content_type_for(path: &Path) -> &'static str {
-    match path.extension().and_then(|ext| ext.to_str()) {
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let base = name
+        .strip_suffix(".br")
+        .or_else(|| name.strip_suffix(".gz"))
+        .unwrap_or(name);
+    let ext = base.rsplit_once('.').map(|(_, ext)| ext);
+    match ext {
         Some("html") => "text/html; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
+        Some("wasm") => "application/wasm",
         Some("svg") => "image/svg+xml",
         Some("png") => "image/png",
         Some("ico") => "image/x-icon",

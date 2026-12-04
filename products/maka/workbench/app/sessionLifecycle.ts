@@ -32,13 +32,16 @@ export type SessionActionTarget = Pick<
   backend?: AgentSession['backend'];
 };
 // Catalog activity is presentation data; it must not rebind a metadata action.
-export function sessionActionTarget(session: AgentSession): SessionActionTarget {
+export function sessionActionTarget(
+  session: Pick<AgentSession, 'id' | 'title' | 'pinned' | 'workspace'> &
+    Partial<Pick<AgentSession, 'revision' | 'labels' | 'archived' | 'appliedRole' | 'backend'>>,
+): SessionActionTarget {
   return {
     id: session.id,
-    revision: session.revision,
+    revision: session.revision ?? 0,
     title: session.title,
-    labels: [...session.labels],
-    archived: session.archived,
+    labels: [...(session.labels ?? [])],
+    archived: Boolean(session.archived),
     pinned: session.pinned,
     workspace: { path: session.workspace.path },
     appliedRole: session.appliedRole ?? null,
@@ -100,7 +103,7 @@ export function unwrapControlReceipt(method: string, reply: unknown): any {
     throw new Error(`Conversation control ${method} did not run`);
   }
   if (receipt?.kind !== 'recorded' || receipt.outcome?.kind !== 'returned') {
-    throw new UiError('Another conversation action is still in progress.');
+    throw new UiError('Confirmation is still unknown. Recover the original action below.');
   }
   const result = receipt.outcome.result;
   if (result?.kind === 'failure') {

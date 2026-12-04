@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { base64ToBytes, bytesToBase64, contentDigest } from '../src/lib/contentDigest.ts';
 import { collectCapturedFile } from '../src/lib/fileCapture.ts';
+import { SessionOperationStore } from '../src/lib/sessionOperations.ts';
 import {
   encodeFrame,
   HostMutationRejectedError,
@@ -246,4 +247,138 @@ test('MakaWebRpcClient throws MutationUnsettledError with prepared reference on 
     (err) => err instanceof HostMutationRejectedError && err.message === 'invalid revision',
   );
   client.close();
+});
+
+test('SessionOperationStore preserves draft & unsettled send across drop, reconciles via readReceipt without duplicate send, and sends attachment IDs', async () => {
+  const kv = new Map();
+  const storage = {
+    get: async (k) => kv.get(k) ?? null,
+    set: async (k, v) => {
+      kv.set(k, v);
+    },
+    remove: async (k) => {
+      kv.delete(k);
+    },
+  };
+
+  let sendCalls = 0;
+  let lastSendPayload = null;
+  let receiptQueries = 0;
+  const preparedRef = { op: 'send-ref-1' };
+  const rpc = {
+    async mutateWithReceipt(_endpoint, method, input, options) {
+      if (method === 'uploadAttachment') {
+        return {
+          reference: { op: 'upload-1' },
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: {
+                kind: 'success',
+                value: {
+                  kind: 'uploaded',
+                  attachment: {
+                    sessionId: 'sess-1',
+                    id: 'att-42',
+                    name: 'note.txt',
+                    mimeType: 'text/plain',
+                    bytes: 4,
+                  },
+                },
+              },
+            },
+          },
+        };
+      }
+      sendCalls += 1;
+      lastSendPayload = input;
+      options?.onPrepared?.(preparedRef);
+      throw new MutationUnsettledError('connection dropped after confirm', preparedRef);
+    },
+    async readReceipt(ref) {
+      receiptQueries += 1;
+      assert.deepEqual(ref, preparedRef);
+      return {
+        reference: preparedRef,
+        receipt: {
+          kind: 'recorded',
+          outcome: {
+            kind: 'returned',
+            result: { kind: 'success', value: { kind: 'accepted', runId: 'run-1' } },
+          },
+        },
+      };
+    },
+  };
+
+  const store = new SessionOperationStore(storage);
+  const scope = store.createSessionScope({
+    authScope: 'user-a',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-1',
+    getRpc: async () => rpc,
+  });
+
+  // 1. Upload file -> watchUploads receives recorded uploaded attachment & onStatus reports complete
+  const watch = scope.watchUploads();
+  assert.deepEqual(await watch.next(), []);
+  const statuses = [];
+  await scope.uploadBrowserFiles(
+    [
+      {
+        name: 'note.txt',
+        mimeType: 'text/plain',
+        bytes: 4,
+        dataBase64: bytesToBase64(new TextEncoder().encode('test')),
+      },
+    ],
+    (s) => statuses.push(s.kind),
+  );
+  assert.deepEqual(statuses, ['reading', 'uploading', 'complete']);
+  await watch.next(); // pending entry
+  const uploadedOps = await watch.next(); // terminal entry
+  assert.equal(uploadedOps.length, 1);
+  assert.equal(uploadedOps[0].receipt.outcome.result.value.attachment.id, 'att-42');
+  watch.close();
+
+  // 2. Save draft with attachment object + enforce CAS revision
+  const d1 = await scope.saveDraft(0, {
+    text: 'hello with file',
+    attachments: [{ id: 'att-42', name: 'note.txt', mimeType: 'text/plain', bytes: 4 }],
+    quotes: [],
+  });
+  assert.equal(d1.revision, 1);
+  await assert.rejects(scope.saveDraft(0, { text: 'stale' }), /revision conflict/);
+
+  // 3. Reserve send & confirm -> drops after prepare -> stays unsettled in pending(), sends attachment ID string
+  const opId = await scope.reserveSend(1, { mode: 'workspace_write' });
+  await assert.rejects(scope.confirmSend(opId), (e) => e instanceof MutationUnsettledError);
+  assert.equal(sendCalls, 1);
+  assert.deepEqual(lastSendPayload.attachments, ['att-42']);
+
+  // 4. Unknown opId must never dispatch
+  await assert.rejects(scope.confirmSend('nonexistent-op'), /Unknown send operation/);
+  assert.equal(sendCalls, 1);
+
+  // 5. Reopen session from persisted storage -> pending() retains unsettled send, confirmSend reconciles via readReceipt without duplicate send!
+  const storeAfterReload = new SessionOperationStore(storage);
+  const reopened = storeAfterReload.createSessionScope({
+    authScope: 'user-a',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-1',
+    getRpc: async () => rpc,
+  });
+  const pending = await reopened.pending();
+  assert.equal(pending.length, 1);
+  assert.equal(pending[0].id, opId);
+  assert.equal(pending[0].draft.text, 'hello with file');
+
+  const reconciled = await reopened.confirmSend(opId);
+  assert.equal(sendCalls, 1, 'must NOT dispatch a duplicate send');
+  assert.equal(receiptQueries, 1, 'must observe original receipt');
+  assert.equal(reconciled.reply.receipt.outcome.result.value.runId, 'run-1');
+  assert.deepEqual(await reopened.pending(), []);
 });

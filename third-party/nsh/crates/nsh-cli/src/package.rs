@@ -1591,6 +1591,21 @@ pub(crate) fn package(mut options: PackageOptions<'_>) -> anyhow::Result<()> {
         ui::done(format!("built {} {}", ui::path(&entry), built.summary("")));
         built
     };
+    if let Ok(inputs_out) = std::env::var("NSH_BUNDLE_INPUTS_OUT") {
+        let out_path = PathBuf::from(&inputs_out);
+        if let Some(parent) = out_path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+        }
+        let mut inputs: Vec<String> = built
+            .watch_files
+            .iter()
+            .map(|path| path.to_string_lossy().into_owned())
+            .collect();
+        inputs.sort();
+        inputs.dedup();
+        let json = serde_json::to_string_pretty(&inputs)?;
+        fs::write(&out_path, json).with_context(|| format!("write {}", out_path.display()))?;
+    }
     if options.target != PackageTarget::Web {
         crate::updater::add_config(config, &id, options.out, &mut built)?;
     }
