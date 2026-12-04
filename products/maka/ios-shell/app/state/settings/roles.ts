@@ -45,7 +45,7 @@ export type RoleDraft = {
   backend: RoleBackend | null;
   permissions: RolePermissions;
   workspaceMode: RoleWorkspace;
-  skillsText: string;
+  skills: string[];
   enabled: boolean;
 };
 
@@ -156,13 +156,6 @@ export function backendPreferenceMatchesRole(
   return false;
 }
 
-export function parseSkillsList(text: string): string[] {
-  return text
-    .split(/[,\n]/)
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
 function roleResultError(result: ServiceMethods['agent']['saveRole']['output']): Error {
   switch (result.kind) {
     case 'invalidInput':
@@ -207,7 +200,7 @@ export async function saveRole(
     backend: draft.backend,
     permissions: draft.permissions,
     workspaceMode: draft.workspaceMode,
-    skills: parseSkillsList(draft.skillsText),
+    skills: draft.skills,
     instruction: draft.instruction,
   });
   if (result.kind !== 'saved') throw roleResultError(result);

@@ -11811,12 +11811,17 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
     );
     app.choose_menu_item("Fixture model · Work").unwrap();
     app.type_text("label:Name", "New reviewer").unwrap();
+    app.press("label:Skills").unwrap();
+    app.wait_for("label:Release checklist").unwrap();
+    app.press("label:Release checklist").unwrap();
+    app.press("label:Done").unwrap();
     app.press("label:Save").unwrap();
     let write = writes.try_recv().unwrap();
     assert_eq!(write["method"], "saveRole");
     assert_eq!(write["input"]["slug"], "new-reviewer");
     assert_eq!(write["input"]["backend"]["modelId"], "test-model");
     assert_eq!(write["input"]["backend"]["connection"], "work");
+    assert_eq!(write["input"]["skills"], json!(["Release checklist"]));
     app.press("label:Build reviewer").unwrap();
     app.wait_for("label:Instructions").unwrap();
     app.press("label:Model").unwrap();

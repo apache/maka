@@ -486,9 +486,26 @@ async function roles() {
   const writes = [];
   let outcome = null;
   const host = {
-    async query(_, method) {
+    async query(endpoint, method) {
+      if (endpoint === 'skills' && method === 'list') {
+        return {
+          kind: 'page',
+          writable: true,
+          targets: [],
+          preferencesWritable: true,
+          preferenceRevision: 1,
+          revision: 'skills-1',
+          entries: [],
+          after: null,
+          diagnostics: [],
+        };
+      }
       if (method === 'roles') {
-        return { revision, roles: [structuredClone(saved.summary)], writableLocations: ['user:maka'] };
+        return {
+          revision,
+          roles: [structuredClone(saved.summary)],
+          writableLocations: ['user:maka'],
+        };
       }
       if (method === 'role') return structuredClone(saved);
       if (method === 'model') return { kind: 'unavailable', message: 'Disconnected' };
@@ -617,7 +634,10 @@ test('role draft survives UI reload and conflict recovery preserves unsaved chan
   restored.back();
   assert.equal(restored.discarding.asking(), true);
   assert.equal(writes.length, 0);
-  await restored.recovered({ kind: 'saved', role: { summary: { slug: 'reviewer' }, instruction: '', digest: 'digest-3' } });
+  await restored.recovered({
+    kind: 'saved',
+    role: { summary: { slug: 'reviewer' }, instruction: '', digest: 'digest-3' },
+  });
   assert.equal(restored.editor(), null);
 });
 
@@ -691,4 +711,185 @@ test('obsolete model search failures do not overwrite current settings errors', 
   pending.at(-1).reject(new Error('current failure'));
   await settled();
   assert.notEqual(operations.error(), '');
+});
+
+test('role skill picker loads scoped skills, hides shadowed duplicates, supports custom names, and flags out-of-scope skills', async () => {
+  const skillQueries = [];
+  const projectSkill = {
+    bundled: false,
+    location: 'project:maka',
+    path: '/repo/.maka/skills/repo-lint/SKILL.md',
+    installation: null,
+    preference: { enabled: true, pinned: false },
+    reference: 'project:1:maka:repo-lint',
+    source: 'project',
+    name: 'repo-lint',
+    description: 'Check repo rules',
+    valid: true,
+    shadowedBy: null,
+    issues: [],
+  };
+  const userSkill = {
+    bundled: false,
+    location: 'user:agents',
+    path: '/home/.agents/skills/deep-code-review/SKILL.md',
+    installation: null,
+    preference: { enabled: false, pinned: false },
+    reference: 'user:agents:deep-code-review',
+    source: 'user',
+    name: 'deep-code-review',
+    description: 'Deep review',
+    valid: true,
+    shadowedBy: null,
+    issues: [],
+  };
+  const bundledSkill = {
+    bundled: true,
+    location: null,
+    path: 'bundled/maka-theme/SKILL.md',
+    installation: null,
+    preference: { enabled: true, pinned: false },
+    reference: 'bundled:maka-theme',
+    source: 'bundled',
+    name: 'maka-theme',
+    description: 'Make a theme',
+    valid: true,
+    shadowedBy: null,
+    issues: [],
+  };
+  const shadowedDuplicate = {
+    ...userSkill,
+    bundled: true,
+    location: null,
+    reference: 'bundled:deep-code-review',
+    shadowedBy: 'user:agents:deep-code-review',
+  };
+  const writes = [];
+  const host = {
+    async query(endpoint, method, input) {
+      if (endpoint === 'skills' && method === 'list') {
+        skillQueries.push(input.workspace);
+        const entries = input.workspace
+          ? [bundledSkill, userSkill, projectSkill, shadowedDuplicate]
+          : [bundledSkill, userSkill, shadowedDuplicate];
+        return {
+          kind: 'page',
+          writable: true,
+          targets: [],
+          preferencesWritable: true,
+          preferenceRevision: 1,
+          revision: 'skills-1',
+          entries,
+          after: null,
+          diagnostics: [],
+        };
+      }
+      if (method === 'roles') {
+        return { revision: 1, roles: [], writableLocations: ['project:maka', 'user:maka'] };
+      }
+      if (method === 'models') {
+        return { kind: 'ready', revision: 'catalog', next: null, choices: [] };
+      }
+      throw Error(endpoint + ':' + method);
+    },
+    async settingsMutation(endpoint, method, input) {
+      writes.push({ endpoint, method, input });
+      return {
+        reply: {
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: {
+                kind: 'success',
+                value: {
+                  kind: 'saved',
+                  role: {
+                    summary: {
+                      slug: input.slug,
+                      location: input.location,
+                      scope: input.location.startsWith('project:') ? 'project' : 'user',
+                      path: '/tmp/role.md',
+                      name: input.name,
+                      description: input.description,
+                      enabled: input.enabled,
+                      backend: null,
+                      backendDisplay: null,
+                      permissions: input.permissions,
+                      workspace: input.workspaceMode,
+                      skills: input.skills,
+                      availability: { kind: 'available' },
+                      overridden: false,
+                    },
+                    instruction: input.instruction,
+                    digest: 'd1',
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+    },
+  };
+  const scope = { workspace: () => ({ path: '/repo', name: 'repo' }) };
+  const operations = operationsFor(host);
+  const owner = createRoleSettings(host, operations, scope);
+  owner.activate();
+  await settled();
+  await owner.open(null);
+  assert.deepEqual(skillQueries, [{ kind: 'directory', path: '/repo' }]);
+  assert.deepEqual(
+    owner.availableSkills().map((entry) => entry.name),
+    ['repo-lint', 'deep-code-review', 'maka-theme'],
+  );
+
+  owner.toggleSkill(projectSkill);
+  owner.toggleSkill(userSkill);
+  owner.skillQuery.set('team-playbook');
+  assert.equal(owner.canAddCustomSkill(), 'team-playbook');
+  owner.submitSkillQuery();
+  assert.equal(owner.skillQuery(), '');
+  assert.deepEqual(owner.editor().values.skills, [
+    'repo-lint',
+    'deep-code-review',
+    'team-playbook',
+  ]);
+  assert.equal(owner.skillStatus('repo-lint'), 'active');
+  assert.equal(owner.skillStatus('deep-code-review'), 'disabled');
+  assert.equal(owner.skillStatus('team-playbook'), 'missing');
+
+  // Switching to personal scope reloads with workspace=null and flags the project skill unavailable without dropping it.
+  owner.change('location', 'user:maka');
+  await settled();
+  assert.deepEqual(skillQueries, [{ kind: 'directory', path: '/repo' }, null]);
+  assert.deepEqual(
+    owner.availableSkills().map((entry) => entry.name),
+    ['deep-code-review', 'maka-theme'],
+  );
+  assert.equal(owner.skillStatus('repo-lint'), 'missing');
+  owner.removeSkill('repo-lint');
+  owner.change('name', 'Reviewer');
+  await owner.save();
+  assert.deepEqual(writes[0].input.skills, ['deep-code-review', 'team-playbook']);
+});
+
+test('skill catalog load failures do not block role saving or falsely flag existing skills missing', async () => {
+  const { owner, operations, host, writes } = await roles();
+  const baseQuery = host.query;
+  host.query = (endpoint, method, input) => {
+    if (endpoint === 'skills' && method === 'list') {
+      return Promise.reject(new Error('skills offline'));
+    }
+    return baseQuery(endpoint, method, input);
+  };
+  await owner.open({ slug: 'reviewer', location: 'user:maka' });
+  owner.addCustomSkill('custom-skill');
+  assert.equal(operations.error(), '');
+  assert.notEqual(owner.skillsError(), '');
+  assert.equal(owner.skillsLoaded(), false);
+  assert.equal(owner.skillStatus('deep-code-review'), null);
+  assert.equal(owner.skillStatus('custom-skill'), null);
+  await owner.save();
+  assert.deepEqual(writes[0].input.skills, ['deep-code-review', 'custom-skill']);
 });
