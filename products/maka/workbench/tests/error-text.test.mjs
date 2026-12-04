@@ -54,6 +54,10 @@ test('an unrecognized error keeps the action and adds the reason', () => {
 
 test('known errors keep their own text, without the raw reason', () => {
   assert.equal(
+    renderText(errorText(new Error('agent_reveal_missing'), 'Could not reveal this item.')),
+    'This file no longer exists.',
+  );
+  assert.equal(
     renderText(errorText(new Error('agent_closed'), 'Could not send the message.')),
     'Connection interrupted. Your draft is kept.',
   );

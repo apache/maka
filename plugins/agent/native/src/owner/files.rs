@@ -183,6 +183,42 @@ impl Owner {
         .await
     }
 
+    pub async fn resolve_reveal_target(
+        &self,
+        input: WorkspaceFileReveal,
+        scope: &Scope,
+    ) -> Result<String, String> {
+        if !matches!(
+            scope.identity,
+            maka_capabilities::call::Identity::Native
+                | maka_capabilities::call::Identity::Remote { .. }
+        ) {
+            return Err("Only the workspace client may reveal a file.".into());
+        }
+        let (original, directory) = self.file_directory(&input.session_id, None, scope).await?;
+        let sandbox = self
+            .capture_sandbox(&original, scope.sandbox_floor())
+            .await?;
+        let selected = worktrees::blocking(scope, &self.stop, move |cancel| {
+            directory
+                .reveal_target(&input.path, read_policy(&sandbox)?.as_ref(), &cancel)
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        "agent_reveal_missing".to_owned()
+                    } else {
+                        file_failure(e)
+                    }
+                })?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "agent_files_invalid_path".to_owned())
+        })
+        .await?;
+        self.check_file_session(&input.session_id, &original, scope)
+            .await?;
+        Ok(selected)
+    }
+
     pub async fn resolve_file_link(
         &self,
         input: FileLinkRead,

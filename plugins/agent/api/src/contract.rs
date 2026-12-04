@@ -2674,6 +2674,10 @@ pub fn contract() -> Contract {
                     },
                 ),
                 (
+                    "resolveRevealTarget".into(),
+                    method::<WorkspaceFileReveal, String>(MethodMode::Query),
+                ),
+                (
                     "resolveFileLink".into(),
                     method::<FileLinkRead, FileReadPath>(MethodMode::Query),
                 ),

@@ -75,6 +75,14 @@ pub struct FileLinkRead {
     pub path_bytes: String,
 }
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "AgentWorkspaceFileReveal")]
+pub struct WorkspaceFileReveal {
+    pub session_id: String,
+    pub path: WorkspacePath,
+}
+
 /// One bounded current-file capture. A version is a precondition, never read authority.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

@@ -587,6 +587,32 @@ mod tests {
     }
 
     #[test]
+    fn current_file_reveals_only_local_targets_and_keeps_the_preview_on_failure() {
+        let mut app = headless_fixture_in(
+            "tests/fixtures/current-file-reveal.tsx",
+            Size::new(px(620.0), px(460.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        let button = "role:button[Reveal in Finder]";
+        app.wait_for("text:/Binary file/").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 2);
+        app.press("role:button[Reveal in Finder] >> nth=1").unwrap();
+        app.wait_for("text:original:YS53YXY=").unwrap();
+        app.wait_for("text:This directory cannot be previewed.")
+            .unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 2);
+        app.press("role:button[Reveal in Finder] >> nth=0").unwrap();
+        app.wait_for("text:This file no longer exists.").unwrap();
+        app.press("id:code").unwrap();
+        app.wait_for("role:button[Find in file]").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 1);
+        app.press("id:remote").unwrap();
+        app.wait_for("role:button[Find in file]").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 0);
+    }
+
+    #[test]
     fn permission_settings_show_only_local_actions_for_a_remote_host() {
         let mut app = headless_fixture(
             "tests/fixtures/permission-settings.tsx",

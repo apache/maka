@@ -1255,6 +1255,13 @@ impl Handler for Agent {
             "watchFiles" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.watch_files(decode(input)?, context).await
             }),
+            "resolveRevealTarget" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .resolve_reveal_target(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "resolveFileLink" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner
