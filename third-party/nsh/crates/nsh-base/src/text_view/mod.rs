@@ -18,13 +18,12 @@ mod selection;
 mod tex_text;
 mod view;
 
-pub(crate) use self::parts::merge_styles;
-
 /// Makes formulas typeset in a web runtime: the gate of its side module
 /// (`nsh_feature_math`), which holds what this reaches and nothing else does.
 #[cfg(all(feature = "math", target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use self::formula::install as install_math;
+pub(crate) use self::parts::{merge_styles, state_part_style};
 pub use self::{
     document::{
         Alert, Block, CodeBlock, ColumnAlign, CustomNode, Document, Footnote, Image, ImageLength,
@@ -34,15 +33,16 @@ pub use self::{
         ConversionId, MarkdownExtension, MarkdownOptions, MarkdownPlugin, MarkdownPlugins,
         ParseContext, Parser, mdast,
     },
+    markdown::MarkdownStream,
     marks::{TextViewMark, TextViewMarkPressEvent, TextViewMarksMatchEvent},
     parts::{PartStyle, TextViewClasses, TextViewPart, TextViewParts, TextViewStyles},
     selection::{TextSelectionFormat, TextSelectionOptions},
     view::{
         CodeHighlighter, TextView, TextViewApi, TextViewCodeAction, TextViewCodeActionEvent,
-        TextViewElement, TextViewEvent, TextViewHeading, TextViewHeadingsEvent,
-        TextViewImageContext, TextViewImageFlow, TextViewImageLink, TextViewLabels,
-        TextViewLinkPressEvent, TextViewLinkTarget, TextViewLinks, TextViewMath, TextViewProps,
-        TextViewScrollToBlockOptions, TextViewSelectionEvent, TextViewTaskPressEvent,
-        TextViewVisibleBlocksEvent, text_view,
+        TextViewContextMenuSelectEvent, TextViewElement, TextViewEvent, TextViewHeading,
+        TextViewHeadingsEvent, TextViewImageContext, TextViewImageFlow, TextViewImageLink,
+        TextViewLabels, TextViewLinkPressEvent, TextViewLinkTarget, TextViewLinks, TextViewMath,
+        TextViewMenuItem, TextViewProps, TextViewScrollToBlockOptions, TextViewSelectionEvent,
+        TextViewTaskPressEvent, TextViewVisibleBlocksEvent, text_view,
     },
 };

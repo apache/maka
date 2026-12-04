@@ -31,7 +31,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
+            Dwm::{
+                DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmGetWindowAttribute,
+                DwmSetWindowAttribute,
+            },
             Gdi::{
                 BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
                 GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -99,6 +102,10 @@ pub(crate) const WM_NSH_PAINT: u32 = WM_APP + 11;
 pub(crate) const WM_NSH_KEYDOWN: u32 = WM_APP + 12;
 /// A captured `WM_SYSKEYDOWN`, as [`WM_NSH_KEYDOWN`].
 pub(crate) const WM_NSH_SYSKEYDOWN: u32 = WM_APP + 13;
+/// A press on the frame of an embedded surface's root window (its title
+/// bar, its borders), which [`root_proc`] passes on: beyond the surface's
+/// view, where its overlays' popups show ([`crate::popup`]).
+const WM_NSH_ROOT_PRESS: u32 = WM_APP + 14;
 
 /// How often the ticker asks for the compositor again while nothing
 /// composes ([`Ticker`]): frames resume within this once it does.
@@ -109,6 +116,9 @@ const DISPATCH_CLASS: PCWSTR = w!("NshDispatcher");
 
 /// What a window's `GWLP_USERDATA` points to.
 struct WindowData {
+    /// True once `WM_NCCREATE` stored this `Rc<WindowData>` in `GWLP_USERDATA`
+    /// so `CreateWindowExW` failure knows whether `WM_NCDESTROY` owns the ref.
+    attached: Cell<bool>,
     modifier_observer: std::cell::OnceCell<crate::WindowModifiers>,
     surface: Weak<Surface>,
     /// Closing it ends the message loop when it is the last one.
@@ -244,7 +254,8 @@ pub(crate) fn create(
     transparent: bool,
 ) -> windows::core::Result<HWND> {
     register_classes();
-    let data = Box::new(WindowData {
+    let data = Rc::new(WindowData {
+        attached: Cell::new(false),
         modifier_observer: Default::default(),
         surface: Rc::downgrade(surface),
         top_level: parent.is_none(),
@@ -274,9 +285,10 @@ pub(crate) fn create(
         None => (WS_OVERLAPPEDWINDOW, WINDOW_EX_STYLE(0)),
         Some(_) => (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS, WINDOW_EX_STYLE(0)),
     };
-    // SAFETY: the class is registered; `data` is handed to the window
-    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` frees it).
-    let hwnd = unsafe {
+    let raw = Rc::into_raw(data.clone());
+    // SAFETY: the class is registered; `raw` hands one `Rc` ref to the window
+    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` releases it).
+    let hwnd = match unsafe {
         CreateWindowExW(
             ex_style,
             CLASS,
@@ -289,8 +301,17 @@ pub(crate) fn create(
             parent,
             None,
             Some(instance()),
-            Some(Box::into_raw(data) as *const _),
-        )?
+            Some(raw as *const _),
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            if !data.attached.get() {
+                // SAFETY: `WM_NCCREATE` did not run, so reclaim our `Rc` ref.
+                unsafe { drop(Rc::from_raw(raw)) };
+            }
+            return Err(err);
+        }
     };
     surface.set_hwnd(hwnd);
     if transparent && parent.is_none() {
@@ -354,7 +375,8 @@ pub(crate) fn create_app_window(
     if composed {
         ex |= WS_EX_NOREDIRECTIONBITMAP.0;
     }
-    let data = Box::new(WindowData {
+    let data = Rc::new(WindowData {
+        attached: Cell::new(false),
         modifier_observer: Default::default(),
         surface: Rc::downgrade(surface),
         top_level: false,
@@ -375,9 +397,10 @@ pub(crate) fn create_app_window(
     });
     let title = attributes.title.clone().unwrap_or_default();
     let title: Vec<u16> = title.encode_utf16().chain(Some(0)).collect();
-    // SAFETY: the class is registered; `data` is handed to the window
-    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` frees it).
-    let hwnd = unsafe {
+    let raw = Rc::into_raw(data.clone());
+    // SAFETY: the class is registered; `raw` hands one `Rc` ref to the window
+    // (`WM_NCCREATE` stores it, `WM_NCDESTROY` releases it).
+    let hwnd = match unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(ex),
             CLASS,
@@ -390,8 +413,17 @@ pub(crate) fn create_app_window(
             owner,
             None,
             Some(instance()),
-            Some(Box::into_raw(data) as *const _),
-        )?
+            Some(raw as *const _),
+        )
+    } {
+        Ok(hwnd) => hwnd,
+        Err(err) => {
+            if !data.attached.get() {
+                // SAFETY: `WM_NCCREATE` did not run, so reclaim our `Rc` ref.
+                unsafe { drop(Rc::from_raw(raw)) };
+            }
+            return Err(err);
+        }
     };
     if ex & WS_EX_LAYERED.0 != 0 {
         crate::shell::opaque_layer(hwnd);
@@ -436,11 +468,14 @@ pub(crate) fn frame_extents(hwnd: HWND) -> (i32, i32, i32, i32) {
             || GetClientRect(hwnd, &mut client).is_err()
             || !windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin).as_bool()
         {
-            return data.and_then(|d| d.extents.get()).unwrap_or((0, 0, 0, 0));
+            return data
+                .as_deref()
+                .and_then(|d| d.extents.get())
+                .unwrap_or((0, 0, 0, 0));
         }
     }
     let collapsed = client.right <= client.left || client.bottom <= client.top;
-    if collapsed && let Some(extents) = data.and_then(|d| d.extents.get()) {
+    if collapsed && let Some(extents) = data.as_deref().and_then(|d| d.extents.get()) {
         return extents;
     }
     let extents = (
@@ -458,9 +493,32 @@ pub(crate) fn frame_extents(hwnd: HWND) -> (i32, i32, i32, i32) {
     extents
 }
 
+/// Ref-counted borrow of a window's [`Shell`](crate::shell::Shell), keeping
+/// [`WindowData`] alive even if `WM_NCDESTROY` runs while the caller holds it.
+pub(crate) struct ShellRef(Rc<WindowData>);
+
+impl std::ops::Deref for ShellRef {
+    type Target = crate::shell::Shell;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.shell
+    }
+}
+
+/// Ref-counted borrow of a window's mouse-leave [`Tracking`](crate::chrome::Tracking) cell.
+pub(crate) struct TrackingRef(Rc<WindowData>);
+
+impl std::ops::Deref for TrackingRef {
+    type Target = Cell<crate::chrome::Tracking>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0.tracking
+    }
+}
+
 /// What `hwnd` holds of the app's window API.
-pub(crate) fn shell(hwnd: HWND) -> Option<&'static crate::shell::Shell> {
-    data(hwnd).map(|d| &d.shell)
+pub(crate) fn shell(hwnd: HWND) -> Option<ShellRef> {
+    data(hwnd).map(ShellRef)
 }
 
 /// The mode hidden window `hwnd` takes when it shows, if another than the
@@ -699,6 +757,14 @@ pub(crate) fn in_background() -> bool {
     BACKGROUND.get()
 }
 
+/// The window last focused by `set_foreground` in background mode, without
+/// filtering on `IsWindowVisible` (which returns `false` under non-interactive
+/// Windows test sessions even when `WS_VISIBLE` is set).
+#[cfg(test)]
+pub(crate) fn background_key() -> Option<HWND> {
+    BACKGROUND_KEY.get()
+}
+
 /// The window with the keyboard: the foreground window, or in a background
 /// app the one that would be (none while it is hidden or gone).
 pub(crate) fn foreground() -> HWND {
@@ -920,6 +986,22 @@ pub(crate) fn invalidate(hwnd: HWND) {
     }
 }
 
+/// True when `hwnd` is visible and neither it nor its root window is minimized.
+pub(crate) fn is_paintable(hwnd: HWND) -> bool {
+    if hwnd.is_invalid() {
+        return false;
+    }
+    // SAFETY: plain window state queries on a handle.
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(hwnd, GA_ROOT);
+        let check = if root.is_invalid() { hwnd } else { root };
+        !IsIconic(check).as_bool()
+    }
+}
+
 /// A UI thread that runs closures posted from other threads: its
 /// message-only dispatcher window. Capture it on the UI thread where the
 /// work starts and carry it to wherever the work finishes.
@@ -997,18 +1079,40 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     };
 }
 
-/// Darkens (or not) a top-level window's title bar.
+/// Darkens (or not) a top-level window's title bar. A shown window's
+/// frame is redrawn when it changes: DWM keeps the caption it painted
+/// until the frame changes, while its text and buttons already follow.
 pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     let value: i32 = dark.into();
-    // SAFETY: a BOOL-sized attribute value.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
+    let mut current: i32 = 0;
+    // SAFETY: BOOL-sized attribute values; plain calls on a live window.
+    unsafe {
+        let known = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &mut current as *mut i32 as *mut _,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok();
+        let set = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &value as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         )
-    };
+        .is_ok();
+        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 /// Runs the message loop until the last top-level window closes.
@@ -1102,29 +1206,39 @@ fn observed_modifiers(
     })
 }
 
-/// The [`WindowData`] of `hwnd`, when it is one of this process's windows
-/// of [`CLASS`]: callers pass windows they did not make too (the foreground
-/// window, which may be another app's), whose `GWLP_USERDATA` is theirs,
-/// not a `WindowData`.
-fn data(hwnd: HWND) -> Option<&'static WindowData> {
+/// The [`WindowData`] of `hwnd`, when it is one of this thread's windows of
+/// [`CLASS`]: callers pass windows they did not make too (the foreground
+/// window, which may be another app's), whose `GWLP_USERDATA` is theirs, not a
+/// `WindowData`. Returning `None` off the window's creating UI thread is
+/// required because `Rc<WindowData>` is `!Send`/`!Sync`.
+fn data(hwnd: HWND) -> Option<Rc<WindowData>> {
     use windows::Win32::{
-        System::Threading::GetCurrentProcessId,
+        System::Threading::{GetCurrentProcessId, GetCurrentThreadId},
         UI::WindowsAndMessaging::{GCLP_WNDPROC, GetClassLongPtrW, GetWindowThreadProcessId},
     };
     let mut process = 0;
     // SAFETY: plain queries; an out value for the process id.
     let ours = unsafe {
-        GetWindowThreadProcessId(hwnd, Some(&mut process)) != 0
+        let tid = GetWindowThreadProcessId(hwnd, Some(&mut process));
+        tid != 0
+            && tid == GetCurrentThreadId()
             && process == GetCurrentProcessId()
             && GetClassLongPtrW(hwnd, GCLP_WNDPROC) == window_proc as *const () as usize
     };
     if !ours {
         return None;
     }
-    // SAFETY: a window of `CLASS` in this process: the pointer was stored by
-    // `WM_NCCREATE` and is freed only in `WM_NCDESTROY`, after which the
-    // slot is cleared.
-    unsafe { (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData).as_ref() }
+    // SAFETY: a window of `CLASS` on this thread: the `Rc<WindowData>` raw
+    // pointer was stored by `WM_NCCREATE` and is cleared before `WM_NCDESTROY`
+    // drops the window's own ref, so cloning it here is sound.
+    unsafe {
+        let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const WindowData;
+        if ptr.is_null() {
+            return None;
+        }
+        Rc::increment_strong_count(ptr);
+        Some(Rc::from_raw(ptr))
+    }
 }
 
 fn lo(l: isize) -> i32 {
@@ -1188,6 +1302,9 @@ unsafe extern "system" fn root_proc(
             WM_WINDOWPOSCHANGED => {
                 SendMessageW(child, WM_NSH_ROOT, None, None);
             }
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+                SendMessageW(child, WM_NSH_ROOT_PRESS, None, None);
+            }
             // The session may end, unless the root refused it: the
             // embedded app leaves too ([`crate::session`]).
             WM_QUERYENDSESSION if result.0 != 0 => {
@@ -1228,10 +1345,14 @@ unsafe extern "system" fn window_proc(
 ) -> LRESULT {
     if msg == WM_NCCREATE {
         // SAFETY: `lparam` is the CREATESTRUCTW of this window; its
-        // `lpCreateParams` is the `WindowData` box `create` leaked.
+        // `lpCreateParams` is the `Rc<WindowData>` pointer `create` handed off.
         unsafe {
             let cs = &*(lparam.0 as *const CREATESTRUCTW);
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, cs.lpCreateParams as isize);
+            let ptr = cs.lpCreateParams as *const WindowData;
+            if let Some(d) = ptr.as_ref() {
+                d.attached.set(true);
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         }
     }
     let Some(data) = data(hwnd) else {
@@ -1240,10 +1361,15 @@ unsafe extern "system" fn window_proc(
     };
     if msg == WM_NCDESTROY {
         crate::window_icons::closed(hwnd);
-        // SAFETY: frees the box stored at `WM_NCCREATE`, once.
+        // SAFETY: clears `GWLP_USERDATA` before releasing the window's own `Rc`
+        // ref stored at `WM_NCCREATE`. Any live `Rc<WindowData>` (`ShellRef`,
+        // `TrackingRef`, or an outer `window_proc` frame) keeps the allocation
+        // alive until it drops.
         unsafe {
-            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(data as *const WindowData as *mut WindowData));
+            let ptr = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) as *const WindowData;
+            if !ptr.is_null() {
+                drop(Rc::from_raw(ptr));
+            }
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
     }
@@ -1259,10 +1385,18 @@ unsafe extern "system" fn window_proc(
     {
         lost_key(hwnd, surface.hwnd());
     }
-    if let Some(surface) = surface
-        && let Some(result) = handle(&surface, data, hwnd, msg, wparam, lparam)
-    {
-        return result;
+    if let Some(surface) = surface {
+        let result = handle(&surface, &data, hwnd, msg, wparam, lparam);
+        // Its new scale and size are taken by now: the popups of its overlays
+        // ([`crate::popup`]) are placed at them, in its new display's room.
+        if matches!(msg, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE)
+            && (data.top_level || data.window.is_some())
+        {
+            crate::popup::window_moved(&surface);
+        }
+        if let Some(result) = result {
+            return result;
+        }
     }
     if msg == WM_DESTROY
         && let Some(root) = data.root.take()
@@ -1400,6 +1534,37 @@ fn handle(
     if msg == WM_DESTROY {
         crate::chrome::window_destroyed(surface, hwnd);
     }
+    // A window whose overlays may show in popup windows of their own
+    // ([`crate::popup`]): they follow it. An embedded surface's window hears
+    // its host's root window through `root_proc`.
+    if data.top_level || data.window.is_some() || hwnd == surface.hwnd() {
+        match msg {
+            // The host's root window moved, or a press on its frame.
+            WM_NSH_ROOT => crate::popup::window_moved(surface),
+            WM_NSH_ROOT_PRESS => crate::popup::press_beyond(surface, hwnd),
+            // It moved, was shown or hidden: they follow it, and their room
+            // its display. (A new scale is taken once the message is
+            // handled: `window_proc`.)
+            WM_WINDOWPOSCHANGED => crate::popup::window_moved(surface),
+            // The user drags or sizes it: the room is told once it settles
+            // (a press on its frame closed its overlays already).
+            WM_ENTERSIZEMOVE => crate::popup::size_move(surface, true),
+            WM_EXITSIZEMOVE => {
+                crate::popup::size_move(surface, false);
+                crate::popup::window_moved(surface);
+            }
+            // A press on its frame, or another app took the foreground (a
+            // press on it, Alt+Tab): beyond its root view and the popups,
+            // as the system's menus close.
+            WM_NCLBUTTONDOWN | WM_NCRBUTTONDOWN | WM_NCLBUTTONDBLCLK => {
+                crate::popup::press_beyond(surface, hwnd)
+            }
+            WM_ACTIVATEAPP if wparam.0 == 0 => crate::popup::press_beyond(surface, hwnd),
+            // Its popups are owned by it and go with it.
+            WM_DESTROY => crate::popup::clear(surface, hwnd),
+            _ => {}
+        }
+    }
     // What the app's window API asks of a top-level window: its limits,
     // policies and state.
     if (data.top_level || data.window.is_some())
@@ -1436,7 +1601,7 @@ fn handle(
     // The session ends (signing out, shutting down, the Restart Manager):
     // the surface's window, or an embedded one's root ([`observe_root`]).
     if data.window.is_none()
-        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam)
+        && let Some(result) = crate::session::message(surface, data.top_level, msg, wparam, lparam)
     {
         return Some(LRESULT(result));
     }
@@ -1487,14 +1652,18 @@ fn handle(
             // the same frame again.
             // SAFETY: a plain call on this window.
             let _ = unsafe { ValidateRect(Some(hwnd), None) };
-            surface.paint();
+            if is_paintable(hwnd) {
+                surface.paint();
+            }
             return Some(LRESULT(0));
         }
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();
             // SAFETY: paired Begin / EndPaint on this window.
             unsafe { BeginPaint(hwnd, &mut ps) };
-            surface.paint();
+            if is_paintable(hwnd) {
+                surface.paint();
+            }
             // SAFETY: as above.
             let _ = unsafe { EndPaint(hwnd, &ps) };
             // Handled: `DefWindowProcW` would validate the window again and
@@ -1504,17 +1673,25 @@ fn handle(
         }
         WM_ERASEBKGND => return Some(LRESULT(1)),
         WM_SIZE if surface.terminal_active.get().is_none() => {
+            let minimized = wparam.0 == SIZE_MINIMIZED as usize;
             // SAFETY: querying the foreground window does not retain its handle.
-            surface.activation_changed(
-                wparam.0 != SIZE_MINIMIZED as usize && unsafe { GetForegroundWindow() } == hwnd,
-            );
-            fill_background(surface, hwnd);
+            surface.activation_changed(!minimized && unsafe { GetForegroundWindow() } == hwnd);
+            let paintable = !minimized && is_paintable(hwnd);
+            if paintable {
+                fill_background(surface, hwnd);
+            }
             sync_size(surface, hwnd);
             // The frame's material follows the zoom state.
             crate::shell::zoom_changed(hwnd);
-            // Drawn now, so that the window never shows stretched or
-            // stale pixels while it is resized.
-            surface.paint();
+            if minimized {
+                surface.release_surface();
+                surface.visibility_changed();
+            } else if paintable {
+                // Drawn now, so that the window never shows stretched or
+                // stale pixels while it is resized or restored from minimize.
+                surface.paint();
+                surface.visibility_changed();
+            }
         }
         WM_DPICHANGED if surface.terminal_active.get().is_none() => {
             // In full screen it keeps covering its monitor.
@@ -1558,6 +1735,10 @@ fn handle(
         }
         WM_MOUSELEAVE => {
             crate::chrome::track(surface, hwnd, Mouse::ClientLeave);
+            // Left for one of its overlays' popups ([`crate::popup`]):
+            // the leave may come after the popup's first move, so the popup
+            // tells the views where the pointer is again.
+            crate::popup::pointer_left_for_popup(surface, hwnd);
         }
         WM_TIMER if crate::chrome::recheck_timer(surface, hwnd, wparam.0) => {
             return Some(LRESULT(0));
@@ -1653,48 +1834,7 @@ fn handle(
             return Some(LRESULT(0));
         }
         WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
-            let id = (wparam.0 & 0xFFFF) as u32;
-            let mut info = POINTER_INFO::default();
-            // SAFETY: a local out value; fails for ids that are gone.
-            if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
-                return None;
-            }
-            // PT_MOUSE (4) comes as mouse messages.
-            if info.pointerType.0 == 4 {
-                return None;
-            }
-            let mut p = info.ptPixelLocation;
-            // SAFETY: plain call.
-            let _ = unsafe { ScreenToClient(hwnd, &mut p) };
-            let kind = match msg {
-                WM_POINTERDOWN => PointerKind::Down,
-                WM_POINTERUP => PointerKind::Up,
-                WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
-                _ => PointerKind::Move,
-            };
-            let time = surface.clock();
-            let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
-            crate::input::set_pen_sample(id + 2, Some(sample));
-            crate::input::pointer(
-                surface,
-                PointerEvent {
-                    kind,
-                    x: p.x as f32 / scale,
-                    y: p.y as f32 / scale,
-                    button: 0,
-                    buttons: 0,
-                    pointer: id + 2,
-                    touch: info.pointerType.0 == 2,
-                    pen: info.pointerType.0 == 3,
-                    time,
-                    modifiers: modifiers(),
-                    clicks: 1,
-                },
-            );
-            if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
-                crate::input::set_pen_sample(id + 2, None);
-            }
-            return Some(LRESULT(0));
+            return touch_or_pen(surface, hwnd, scale, msg, wparam);
         }
         WM_SETCURSOR if lo(lparam.0) == HTCLIENT as i32 => {
             update_cursor(surface, hwnd, scale);
@@ -1761,10 +1901,12 @@ fn handle(
             }
         }
         WM_ACTIVATEAPP => crate::system::app_activated(surface, wparam.0 != 0),
-        // Shown, hidden, minimized or restored (before default handling
-        // sends `WM_SIZE`).
-        WM_WINDOWPOSCHANGED if data.top_level => {
-            crate::window_state::report_main(surface);
+        // Shown, hidden, minimized or restored (after `WS_VISIBLE` / `WS_MINIMIZE`
+        // have been committed, before default handling sends `WM_SIZE`).
+        WM_WINDOWPOSCHANGED => {
+            if data.top_level {
+                crate::window_state::report_main(surface);
+            }
             crate::system::lifecycle_changed(surface);
             crate::box_none::shown_or_hidden(hwnd);
         }
@@ -2010,6 +2152,61 @@ fn sys_close(hwnd: HWND, lparam: LPARAM) -> crate::shell::SysClose {
             SysClose::Menu
         }
     }
+}
+
+/// A touch's or a pen's `WM_POINTER*` message: its point is in `hwnd`'s
+/// client area at `scale` (the window whose root view picks it: an
+/// overlay's popup passes its overlay's window, [`popup_message`]). The
+/// mouse's come as mouse messages: `None`.
+fn touch_or_pen(
+    surface: &Rc<Surface>,
+    hwnd: HWND,
+    scale: f32,
+    msg: u32,
+    wparam: WPARAM,
+) -> Option<LRESULT> {
+    let id = (wparam.0 & 0xFFFF) as u32;
+    let mut info = POINTER_INFO::default();
+    // SAFETY: a local out value; fails for ids that are gone.
+    if unsafe { GetPointerInfo(id, &mut info) }.is_err() {
+        return None;
+    }
+    // PT_MOUSE (4) comes as mouse messages.
+    if info.pointerType.0 == 4 {
+        return None;
+    }
+    let mut p = info.ptPixelLocation;
+    // SAFETY: plain call.
+    let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+    let kind = match msg {
+        WM_POINTERDOWN => PointerKind::Down,
+        WM_POINTERUP => PointerKind::Up,
+        WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
+        _ => PointerKind::Move,
+    };
+    let time = surface.clock();
+    let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
+    crate::input::set_pen_sample(id + 2, Some(sample));
+    crate::input::pointer(
+        surface,
+        PointerEvent {
+            kind,
+            x: p.x as f32 / scale,
+            y: p.y as f32 / scale,
+            button: 0,
+            buttons: 0,
+            pointer: id + 2,
+            touch: info.pointerType.0 == 2,
+            pen: info.pointerType.0 == 3,
+            time,
+            modifiers: modifiers(),
+            clicks: 1,
+        },
+    );
+    if matches!(kind, PointerKind::Up | PointerKind::Cancel) {
+        crate::input::set_pen_sample(id + 2, None);
+    }
+    Some(LRESULT(0))
 }
 
 /// The pressure and tilt contact `id` reports (`pen`: a pen, else a
@@ -2275,8 +2472,8 @@ fn region_pointer(at: Option<(f32, f32)>, held: u8) -> (PointerKind, f32, f32, u
 }
 
 /// Window `hwnd`'s mouse leave tracking.
-pub(crate) fn tracking(hwnd: HWND) -> Option<&'static Cell<crate::chrome::Tracking>> {
-    data(hwnd).map(|d| &d.tracking)
+pub(crate) fn tracking(hwnd: HWND) -> Option<TrackingRef> {
+    data(hwnd).map(TrackingRef)
 }
 
 /// The buttons held now, numbered as [`held_buttons`] numbers a client
@@ -2360,6 +2557,191 @@ pub(crate) fn lines_per_notch() -> f32 {
     l
 }
 
+/// The popup window of an overlay shown beyond its window ([`crate::popup`]) and the window its
+/// overlay belongs to.
+pub(crate) struct PopupInput<'a> {
+    /// The popup window.
+    pub(crate) hwnd: HWND,
+    /// Its overlay's window, and that window's root view.
+    pub(crate) owner: HWND,
+    pub(crate) root: NodeId,
+    /// A mouse button went down in the popup and has not come up: losing
+    /// the capture cancels the press.
+    pub(crate) pressed: &'a Cell<bool>,
+}
+
+/// Mouse, touch and pen input of the popup window of an overlay shown beyond its window
+/// ([`crate::popup`]): its window's, at the same point of the root view,
+/// where the overlay's views are. The popup holds the capture of its own
+/// presses; the wheel and the cursor are its window's, which find the
+/// pointer on the screen.
+pub(crate) fn popup_message(
+    surface: &Rc<Surface>,
+    float: PopupInput<'_>,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Option<LRESULT> {
+    use windows::Win32::{
+        Graphics::Gdi::MapWindowPoints,
+        UI::Input::KeyboardAndMouse::{GetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent},
+    };
+    if surface.testing() && users_pointer(msg) {
+        return None;
+    }
+    let PopupInput {
+        hwnd,
+        owner: main,
+        root,
+        pressed,
+    } = float;
+    // A window of the app's own: its input is picked in its root view.
+    let _root = (root != ROOT_ID)
+        .then(|| crate::app_window::enter(surface, root))
+        .flatten();
+    let scale = match root {
+        ROOT_ID => surface.scale(),
+        _ => dpi(main) as f32 / 96.0,
+    };
+    let at = |l: LPARAM| {
+        let mut p = [POINT {
+            x: lo(l.0),
+            y: hi(l.0),
+        }];
+        // SAFETY: a plain call with a local buffer.
+        unsafe { MapWindowPoints(Some(hwnd), Some(main), &mut p) };
+        (p[0].x as f32 / scale, p[0].y as f32 / scale)
+    };
+    // SAFETY: a plain query.
+    let captured = || unsafe { GetCapture() } == hwnd;
+    match msg {
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT {
+                cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE,
+                hwndTrack: hwnd,
+                dwHoverTime: 0,
+            };
+            // SAFETY: a local structure of the right size.
+            let _ = unsafe { TrackMouseEvent(&mut track) };
+            let (x, y) = at(lparam);
+            crate::input::pointer(
+                surface,
+                mouse_event(PointerKind::Move, x, y, 0, held_buttons(wparam), 1, surface),
+            );
+            Some(LRESULT(0))
+        }
+        WM_MOUSELEAVE => {
+            // Gone to its window, whose own moves tell the views from now
+            // on; or to another popup of its window (a submenu's), which
+            // reports where the pointer is after this leave; or past them
+            // all: the hover ends.
+            let mut p = POINT::default();
+            // SAFETY: plain calls with a local out value.
+            let under = unsafe {
+                let _ = GetCursorPos(&mut p);
+                WindowFromPoint(p)
+            };
+            // Still over this popup: the leave tracking a move it reported
+            // itself (`popup::report_pointer`) armed while the system's last
+            // move went to another window. Reporting again would leave again
+            // at once, a loop of posted messages that keeps frames from
+            // drawing; the next real move arms the tracking anew.
+            if under == hwnd {
+                return Some(LRESULT(0));
+            }
+            let over_main = under == main;
+            let over_popup = !over_main && crate::popup::pointer_left_for_popup(surface, main);
+            if !over_main && !over_popup && !captured() {
+                crate::input::pointer(
+                    surface,
+                    mouse_event(PointerKind::Leave, -1.0, -1.0, 0, 0, 0, surface),
+                );
+            }
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
+            if !captured() {
+                // SAFETY: a plain call on this window.
+                unsafe { SetCapture(hwnd) };
+            }
+            pressed.set(true);
+            let (x, y) = at(lparam);
+            crate::input::pointer(
+                surface,
+                mouse_event(
+                    PointerKind::Down,
+                    x,
+                    y,
+                    button_of(msg, wparam),
+                    held_buttons(wparam),
+                    1,
+                    surface,
+                ),
+            );
+            Some(LRESULT(0))
+        }
+        WM_LBUTTONUP | WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP => {
+            if from_touch() {
+                return Some(LRESULT(0));
+            }
+            let (x, y) = at(lparam);
+            let held = held_buttons(wparam);
+            crate::input::pointer(
+                surface,
+                mouse_event(
+                    PointerKind::Up,
+                    x,
+                    y,
+                    button_of(msg, wparam),
+                    held,
+                    1,
+                    surface,
+                ),
+            );
+            if held == 0 {
+                // Released here: the capture change it brings cancels
+                // nothing.
+                pressed.set(false);
+                if captured() {
+                    // SAFETY: a plain call.
+                    let _ = unsafe { ReleaseCapture() };
+                }
+            }
+            // X buttons must return TRUE.
+            Some(LRESULT(1))
+        }
+        // The capture went with a button still down (Alt+Tab, another
+        // window took it): the press is cancelled, as in a window.
+        WM_CAPTURECHANGED => {
+            if pressed.replace(false) {
+                crate::input::pointer(
+                    surface,
+                    mouse_event(PointerKind::Cancel, -1.0, -1.0, 0, 0, 0, surface),
+                );
+            }
+            Some(LRESULT(0))
+        }
+        // Touches and pens: at the same point of its window's client area.
+        WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERCAPTURECHANGED => {
+            touch_or_pen(surface, main, scale, msg, wparam)
+        }
+        // SAFETY: its window, of this thread, handles it as its own: a
+        // wheel's position is on the screen.
+        WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
+            Some(unsafe { SendMessageW(main, msg, Some(wparam), Some(lparam)) })
+        }
+        WM_SETCURSOR => {
+            update_cursor(surface, main, scale);
+            Some(LRESULT(1))
+        }
+        _ => None,
+    }
+}
+
 /// Sets the cursor of what is under the mouse in the client area.
 fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
     let mut p = POINT::default();
@@ -2378,24 +2760,54 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
 /// resting mouse, keeping other windows and non-client cursors intact.
 pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
-    let hwnd = surface.hwnd();
     let mut p = POINT::default();
+    // SAFETY: plain calls with a local out value.
+    let hwnd = unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        WindowFromPoint(p)
+    };
+    // An overlay's popup ([`crate::popup`]): its window's cursor, at
+    // the same point (`popup_message`). A popup is all client area.
+    if crate::popup::is_popup_of(surface, hwnd) {
+        // SAFETY: a window of this thread, with plain values.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(HTCLIENT as isize)),
+            );
+        }
+        return;
+    }
+    // The window may show its own dialog root rather than the host surface.
+    if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
+        return;
+    }
     // SAFETY: plain calls with a local value; the hit test is the window's
     // own (a custom title bar's caption is not the client area).
     let over = unsafe {
-        GetCursorPos(&mut p).is_ok()
-            && WindowFromPoint(p) == hwnd
-            && SendMessageW(
-                hwnd,
-                WM_NCHITTEST,
-                None,
-                Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
-            )
-            .0 as u32
-                == HTCLIENT
+        SendMessageW(
+            hwnd,
+            WM_NCHITTEST,
+            None,
+            Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
+        )
+        .0 as u32
+            == HTCLIENT
     };
     if over {
-        update_cursor(surface, hwnd, surface.scale());
+        // SAFETY: the owned window chooses its input root and scale.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(HTCLIENT as isize)),
+            );
+        }
     }
 }
 
@@ -2527,6 +2939,12 @@ impl Ticker {
     #[cfg(test)]
     pub(crate) fn pending_for_test(&self) -> bool {
         self.shared.pending.load(Ordering::Acquire)
+    }
+
+    /// Whether the ticker is currently active (not paused), for tests.
+    #[cfg(test)]
+    pub(crate) fn running_for_test(&self) -> bool {
+        self.shared.running.load(Ordering::Acquire)
     }
 
     /// No frames are wanted until [`Ticker::resume`].
@@ -3309,5 +3727,20 @@ mod tests {
             DestroyWindow(hwnd).unwrap();
         }
         assert!(surface_of(HWND::default()).is_none());
+    }
+
+    #[test]
+    fn shell_and_tracking_refs_survive_window_destroy() {
+        let surface = Surface::new(Default::default());
+        let hwnd = create(&surface, "NSH shell ref", (160, 120), None, false).unwrap();
+        let shell_ref = shell(hwnd).expect("shell ref before destroy");
+        let tracking_ref = tracking(hwnd).expect("tracking ref before destroy");
+        // SAFETY: destroys the test's own window synchronously (`WM_NCDESTROY`).
+        unsafe { DestroyWindow(hwnd).unwrap() };
+        assert!(shell(hwnd).is_none());
+        assert!(tracking(hwnd).is_none());
+        // Both ref-counted guards keep `WindowData` alive safely after destroy.
+        let _ = shell_ref.attrs();
+        let _ = tracking_ref.get();
     }
 }

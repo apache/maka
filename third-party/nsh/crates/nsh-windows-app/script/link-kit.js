@@ -2,7 +2,7 @@
 // libraries its link reads, rustc's metadata taken out of each rlib, and
 // `link.rsp`, the `ld.lld` arguments with `${KIT}` for the kit's directory,
 // so that `nsh package` links the runner again with `rust-lld -flavor gnu`
-// alone (crates/nsh-cli/src/windows_link.rs).
+// alone (crates/nsh-cli/src/runner_link.rs).
 //
 //   cargo rustc --release -p nsh-windows-app --bin nsh-windows-app \
 //     --target x86_64-pc-windows-gnullvm -- -C save-temps --print link-args > linkargs.txt

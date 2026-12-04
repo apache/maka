@@ -217,7 +217,8 @@ fn flips(
 /// past it without one (a surface not on screen), as a toast does.
 const FIRST_FRAME_MS: u64 = 50;
 /// The longest a popup stays mounted through its exit, whatever its
-/// transitions say.
+/// transitions say, and the longest a sheet's motion counts as running
+/// when the platform reports no end for it ([`SheetMotion`]).
 const EXIT_CAP: Duration = Duration::from_secs(2);
 
 /// `class` with every utility important (`opacity-0` is `opacity-0!`): a
@@ -437,11 +438,13 @@ impl PopupPresence {
     /// trigger) at once, not once the popup is gone: on its way out the
     /// popup takes no keys, as it takes no presses, so a key pressed
     /// during its exit cannot act in it again. `open` is tracked; `back`
-    /// runs as it turns false while the focus is inside.
+    /// runs as it turns false, told whether the focus is inside: a close
+    /// that says where the focus goes next (a menu's Tab) moves it from
+    /// outside as well.
     pub(crate) fn focus_back_on_close(
         self,
         open: impl Fn() -> bool + 'static,
-        back: impl Fn() + 'static,
+        back: impl Fn(bool) + 'static,
     ) {
         let inside = stored(false);
         self.popup.on_focus_in(move || {
@@ -455,8 +458,9 @@ impl PopupPresence {
             let now = open();
             // Not cleared here: the focus watch says when the focus leaves,
             // the popup part's removal on close included.
-            if was.replace(now) && !now && inside.get() {
-                untracked(&back);
+            if was.replace(now) && !now {
+                let inside = inside.get();
+                untracked(|| back(inside));
             }
         });
     }
@@ -548,7 +552,7 @@ pub(crate) struct SheetMotion {
     entering: Stored<bool>,
     /// The panel's size as last laid out, where it goes back to.
     panel: Stored<Option<Size<Points>>>,
-    /// Going: it leaves the view once its motion's time is over.
+    /// Going: it leaves the view once its motion ends.
     closing: Stored<bool>,
     /// The panel stays mounted while closed ([`Self::keeping_panel`]).
     kept: Stored<bool>,
@@ -653,24 +657,23 @@ impl SheetMotion {
             }
             let end = self.fade.timing(0.0, SHEET_OUT_MS, Easing::EaseIn);
             let (shown, closing) = (self.shown, self.closing);
-            // Gone when the motion ends: the platform runs it and reports
-            // its end, whatever clock the app's timers follow (a test's
-            // manual one moves only as the test says).
-            spawn(async move {
-                if end.await && self.generation.get() == generation && closing.replace(false) {
+            let gone = move || {
+                if self.generation.get() == generation && closing.replace(false) {
                     shown.set(false);
                 }
+            };
+            // Gone when the motion ends, or is stopped: the platform runs it
+            // and reports that, whatever clock the app's timers follow (a
+            // test's manual one moves only as the test says).
+            spawn(async move {
+                end.await;
+                gone();
             });
-            // Or after the motion's time, whether or not its end is
-            // reported (a platform that stops it, one that runs none).
-            set_timeout(
-                std::time::Duration::from_millis(SHEET_OUT_MS as u64),
-                move || {
-                    if self.generation.get() == generation && closing.replace(false) {
-                        shown.set(false);
-                    }
-                },
-            );
+            // Or at the latest after the cap, for a platform that reports no
+            // end. Not after the motion's own time: the platform starts it
+            // from a display frame after the batch that asks for it, so a
+            // timer started here would cut its last frames.
+            set_timeout(EXIT_CAP, gone);
         }
     }
 
@@ -718,20 +721,18 @@ impl SheetMotion {
         self.drag_y.timing(rest, SHEET_IN_MS, Easing::EaseOut);
         let end = self.fade.timing(1.0, SHEET_IN_MS, Easing::EaseOut);
         let (settled, closing) = (self.settled, self.closing);
-        // There when the motion ends, or after its time (as it goes).
-        spawn(async move {
-            if end.await && self.generation.get() == generation && !closing.with(|c| *c) {
+        let settle = move || {
+            if self.generation.get() == generation && !closing.with(|c| *c) {
                 settled.set(true);
             }
+        };
+        // There when the motion ends or is stopped, or at the latest after
+        // the cap, as it goes.
+        spawn(async move {
+            end.await;
+            settle();
         });
-        set_timeout(
-            std::time::Duration::from_millis(SHEET_IN_MS as u64),
-            move || {
-                if self.generation.get() == generation && !closing.with(|c| *c) {
-                    settled.set(true);
-                }
-            },
-        );
+        set_timeout(EXIT_CAP, settle);
     }
 
     fn next_motion(self) -> u64 {

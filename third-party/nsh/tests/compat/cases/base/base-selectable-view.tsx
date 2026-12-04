@@ -15,12 +15,18 @@ function App() {
   const read = signal("none");
   let doc: TextViewRef | undefined;
   const end = (e: TextSelectionEndpoint | undefined) => (e ? `${e.key}@${e.offset}` : "none");
+  const dragTag = (dragging: boolean) =>
+    dragging === true ? " (dragging)" : dragging === false ? "" : ` (dragging=${String(dragging)})`;
   return (
     <View style={{ flex: 1, paddingTop: 20, gap: 4 }}>
       <Text>{`Area selected: ${area()}`}</Text>
       <Text>{`Own selected: ${own()}`}</Text>
       <View selectable testID="area" onSelectionChange={(e) =>
-          area.set(e.text ? (e.anchor || e.focus ? `${e.text} from ${end(e.anchor)} to ${end(e.focus)}` : e.text) : "nothing")
+          area.set(
+            e.text
+              ? `${e.anchor || e.focus ? `${e.text} from ${end(e.anchor)} to ${end(e.focus)}` : e.text}${dragTag(e.dragging)}`
+              : "nothing",
+          )
         } style={{ gap: 4 }}>
         <Text>Area first text</Text>
         <TextView testID="area-doc" markdown={"Area **document**\n\n- Area item"} />
@@ -36,7 +42,7 @@ function App() {
         selectable
         markdown="**Own** selection"
         onSelectionChange={async (e) => {
-          own.set(e.text || "nothing");
+          own.set(e.text ? `${e.text}${dragTag(e.dragging)}` : "nothing");
           const md = await doc?.selectedText({ format: "markdown" });
           const html = await doc?.selectedText({ format: "html" });
           const plain = await doc?.selectedText();

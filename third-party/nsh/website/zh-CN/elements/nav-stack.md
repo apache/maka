@@ -220,6 +220,7 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 | `headerTitleAlign` | `.header_title_align(..)` | `"left" \| "center"` | `"left"` | Android：标题在系统标题栏起始边，或在两侧按钮之间居中。iOS：系统导航栏总是居中，忽略此值。 |
 | `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS：配合 `headerTransparent`，内容停在顶端时系统标题栏是透明的，内容滚到标题栏下面后显示标题栏的背景，同 UIKit 自带的标题栏。标题栏跟随从页面顶端开始、露出最多的那个可见滚动视图。其他平台忽略。 |
 | `hidesBottomBarWhenPushed` | `.hides_bottom_bar_when_pushed(..)` | `boolean` | `false` | iOS 和 Android：此页面位于顶部时系统标签栏离开，随转场移动并在页面弹出时回来。在 iOS 上动画跟随侧滑手势，标签栏不会被重建。 |
+| `contentBackground` | `.content_background(..)` | `boolean` | `true` | 桌面端（macOS、Windows、Linux、GPUI）：页面内容下面那层窗口颜色的不透明背景，用来遮住下面的页面。设为 `false` 则不画，导航栈下面的东西（窗口的玻璃或 `backdrop` 材质）会透过页面显示出来，转场时下面那一页也会透出来。 |
 | `headerLargeTitle` | `.header_large_title(..)` | `boolean` | `false` | iOS：大标题，随内容滚动收进标题栏；内容在标题栏之下滚动。 |
 | `headerBackTitle` | `.header_back_title(..)` | `string` | 无 | iOS 和 Android：返回到这个页面的返回按钮的文字（在 Android 上是它给屏幕阅读器的描述）。 |
 | `headerBackVisible` | `.header_back_visible(..)` | `boolean` | `true` | iOS 和 Android：显示返回按钮。 |
@@ -268,7 +269,7 @@ TSX 的子函数接收路由值本身，以及一个表示它在栈中位置的 
 use nsh_base::nav_page;
 use nsh_core::prelude::*;
 
-fn profile(edit: impl Fn() + 'static) -> Screen {
+fn profile(edit: impl Fn() + 'static) -> NavPage {
     nav_page()
         .title("Profile")
         .header(profile_bar())
@@ -331,7 +332,7 @@ function EditNote() {
 use nsh_base::{alert_dialog, nav_page};
 use nsh_core::prelude::*;
 
-fn edit_note(routes: Signal<Vec<u32>>) -> Screen {
+fn edit_note(routes: Signal<Vec<u32>>) -> NavPage {
     let note = signal(String::new());
     let confirm = move || {
         spawn(async move {

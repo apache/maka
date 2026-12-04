@@ -1,6 +1,6 @@
 ---
 title: DataTable
-description: DataTable 组件：向两个方向滚动、行数和列数不限的表格，列可以固定、调整宽度、移动和排序，支持按行、列、单元格选择，行由应用分页提供，带分组标签、键盘导航和由应用绘制的单元格。
+description: DataTable 组件：向两个方向滚动、行数和列数不限的表格，列可以隐藏、固定、调整宽度、移动和排序，支持按行、列、单元格选择，行由应用分页提供，带分组标签、键盘导航和由应用绘制的单元格。
 group: base
 demo: el-data-table
 ---
@@ -78,7 +78,8 @@ fn table() -> impl IntoElement {
 | `sortable` | 标题末端有一个排序按钮，按下会请求排序（见[排序](#sorting)）。 |
 | `fixed` | 其他列在它下面滚动时它固定在哪一侧：`true` 或 `"left"` 固定在左侧，排在其他列之前；`"right"` 固定在右侧，排在其他列之后（滚动列放得下时紧跟在它们后面，放不下时贴住表格右边缘）。固定列保持各自的顺序。 |
 | `resizable`、`movable` | 拖动它的边缘是否调整宽度，拖动它的标题是否移动。默认取表格的 `resizableColumns` 和 `movableColumns`。 |
-| `selectable` | 是否参与选择。按钮或复选框所在的列设为 `false`。默认 `true`。 |
+| `selectable` | 能否通过点击或按键选中该列或其中的单元格。按钮或复选框所在的列设为 `false`。默认 `true`。 |
+| `hidden` | 不显示该列：没有标题、单元格和宽度，也不参与选择。它的宽度和位置会保留，再次显示时恢复（`columnWidths()` 仍会给出它的宽度）；分组 `span` 按显示的列计算。默认 `false`。 |
 | `cellClass` | 该列单元格的 classes，排在 `cell` 部件之后：单列的内边距或对齐。 |
 | `headerClass` | 该列标题的 classes，排在 `headerCell` 部件之后。 |
 | `positiveClass` | 该列中表示上涨的单元格的 classes：大于零的数字，或以 `+` 开头的文本。 |
@@ -88,7 +89,7 @@ fn table() -> impl IntoElement {
 
 ### 分组标签
 
-`groups` 在列的上方放置标签，从最低一层开始。每一层是一个 `{ label, span }` 列表，各 `span` 之和等于列数（或下一层的项数）。
+`groups` 在列的上方放置标签，从最低一层开始。每一层是一个 `{ label, span }` 列表，各 `span` 之和等于列数（或下一层的项数）。隐藏的列不占 `span`：`span` 按显示的列计算。
 
 ```tsx
 <DataTable
@@ -146,7 +147,7 @@ const page = signal({ start: 0, rows: load(0) });
 
 开启 `cellSelectable` 并隐藏行号列（`rowHeader={false}`）时，再次按下已选中的单元格会选中它所在的行。`selectOnModifierPress` 为真（默认）时，按住 Shift 或平台的命令键按下会像没有按住那样选中行、单元格或标题。应用自己保存多行、多个单元格或多列的选择时把它设为 false：表格保留已有的选择，并报告这次按下。`onRowPress` 报告表体的每一次按下，带有所在行、指针下的列、连续点击次数和按住的修饰键。`onColumnPress` 以同样的方式报告标题被按下（`{ column, clicks, shift, control, alt, platform }`），`selectable` 为 false 的列也包括在内。排序按钮报告 `onSortChange`，拖动标题并完成移动则报告 `onColumnMove`。
 
-`cellClasses` 按数据行号和列在 `columns` 中的下标（与 `onRowPress` 报告的数字相同）给单个单元格附加类名，画在部件类和该列 `cellClass` 之后。单元格的文字仍由表格绘制。应用选中的列用该列的 `headerClass` 和 `cellClass` 上色。`selectable` 为 false 的列，它本身和它的单元格都不会被选中；按下它的标题仍会报告。
+`cellClasses` 按数据行号和列在 `columns` 中的下标（与 `onRowPress` 报告的数字相同）给单个单元格附加类名，画在部件类和该列 `cellClass` 之后。单元格的文字仍由表格绘制。应用选中的列用该列的 `headerClass` 和 `cellClass` 上色。点击和键盘导航会跳过 `selectable: false` 的列。按下这类列的标题仍会触发 `onColumnPress`，选中整行时也包含这些列。
 
 ```tsx
 <DataTable
@@ -175,9 +176,11 @@ const page = signal({ start: 0, rows: load(0) });
 
 ### 拖选单元格区域
 
-同时开启 `cellSelectable` 和 `cellRangeSelectable` 后，可以用鼠标拖选矩形区域。按住 Shift 可从原起点扩选，拖到视图边缘时表格会自动滚动。`selectOnModifierPress={false}` 时，带修饰键的按下仍交给应用处理。
+同时开启 `cellSelectable` 和 `cellRangeSelectable` 后，可以用鼠标拖选矩形区域。按住 Shift 再按下单元格，或按方向键、Page Up、Page Down、Home、End，可从原起点扩选，拖到视图边缘时表格会自动滚动。`selectOnModifierPress={false}` 时，带修饰键的按下仍交给应用处理。
 
-`onSelectionChange` 和表格引用的 `selection()` 都会返回 `{ row, column, range: { start, end, active? } }`。区域包含起点和终点，每个坐标包含零起始的行索引和列定义索引，区间内的列按屏幕上的顺序计算。`active` 缺省时使用 `start`，外层的 `row` 和 `column` 指向活动单元格。应用也可以通过 `selection` 或 `select()` 设置该区域。方向键从活动单元格移动，复制快捷键复制该单元格。
+`onSelectionChange` 和表格引用的 `selection()` 都会返回 `{ row, column, range: { start, end, active? } }`。区域包含起点和终点，每个坐标包含零起始的行索引和列定义索引，区间内的列按屏幕上的顺序计算，包含夹在中间的 `selectable: false` 列。鼠标框选的起点和终点都在可选列上。`active` 缺省时使用 `start`，外层的 `row` 和 `column` 指向活动单元格。应用也可以通过 `selection` 或 `select()` 设置该区域。方向键从活动单元格移动。
+
+复制快捷键和 `copy()` 从选区顶部开始，最多复制前 100,000 行。每行都按显示顺序复制选中的全部列。单元格以制表符分隔，行以换行分隔。选中多个单元格时，包含制表符、换行或引号的文本加引号，便于粘贴到电子表格。复制使用表格收到的 `data`，包括视口以外的单元格。缺少的值留空。
 
 用 `selectionFill` 和 `selectionOutline` 设置选区样式。表格自动为选区内的行号应用 `rowHeaderHighlighted`，为列标题应用 `headerCellSelected`。
 
@@ -185,16 +188,17 @@ const page = signal({ start: 0, rows: load(0) });
 
 ## 键盘
 
-按下表格，或用 Tab 移到表格上（macOS、Web），会让它获得键盘，直到再次按下别处、焦点移走或调用 `blur()`；应用可以用 `focus()` 让它获得键盘。整张表格是 Tab 的一个停靠点：在表格里 Tab 移动选择，Escape 交出键盘。列的调整宽度手柄只接受指针，在终端里也是如此；在终端里，指针移到手柄上时它才显示分隔线，标题的排序用一个字符表示（`▲`、`▼`，未排序时为 `↕`）。
+按下表格，或用 Tab 移到表格上（macOS、Web），会让它获得键盘，直到再次按下别处、焦点移走或调用 `blur()`；应用可以用 `focus()` 让它获得键盘。整张表格是 Tab 的一个停靠点：可以选择单元格时，Tab 在单元格之间移动，过了最后一格就离开表格（Shift+Tab 在第一格之前离开）；否则 Tab 直接移出表格。Escape 交出键盘和焦点。列的调整宽度手柄只接受指针，在终端里也是如此；在终端里，指针移到手柄上时它才显示分隔线，标题的排序用一个字符表示（`▲`、`▼`，未排序时为 `↕`）。
 
 | 按键 | 作用 |
 |---|---|
 | 方向键 | 按行、列或单元格移动选择，并滚动到视野中。 |
-| Tab、Shift+Tab | 移动到下一列或上一列。 |
+| Tab、Shift+Tab | 可以选择单元格时，移到下一格或上一格，行尾接到下一行、行首接到上一行；到了两端以及其他情况下，焦点移出表格。 |
 | Page Up、Page Down | 按页移动行。 |
 | Home、End | 移动到第一个或最后一个。 |
+| Shift 加上述按键 | 开启 `cellRangeSelectable` 时，移动单元格区域的终点并保留起点，同时把终点滚动到可见处；终点停在表格边缘。 |
 | Enter、Return | 激活获得焦点的行（`onRowActivate({ row })`），除非表格内的输入框或控件先接住了按键。 |
-| Escape | 先清除选择，再交出键盘。 |
+| Escape | 先清除选择，再交出键盘和焦点。 |
 | 复制快捷键 | 把选中内容的文字放到剪贴板（`copy()`）。 |
 
 `loopSelection`（默认 `true`）让方向键在两端循环。
@@ -267,7 +271,7 @@ const columns: DataTableColumn[] = [
 
 ## 绘制单元格和标题
 
-当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（表格原本会显示的文字）和 `selected`。应用按 `row` 查找自己的数据。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
+当某一列不只是文字时（徽标、按钮），用 `renderCell` 绘制应用自己的单元格。它只为视野中的单元格调用，参数是 `DataTableCell`：`row`、`column`、`key`、`text`（表格原本会显示的文字）和 `selected`。应用按 `row` 查找自己的数据：所在行的任一字段（包括没有列显示的字段）变化时，视野中的单元格会重新绘制。它绘制的视图和表格外的视图一样响应按下和指针：`onPress`、`hover:` 类、`onMouseEnter` / `onMouseMove` / `onMouseLeave`；`classes.row` 设为 `"group"` 时，指针所在行的 `group-hover:` 类也会生效。`renderHeaderCell` 绘制铺满单元格的标题，参数是 `DataTableHeaderCell`：`column`、`key`、`title`、`sort`（方向，或无）和 `selected`。
 
 ```tsx
 <DataTable
@@ -307,7 +311,7 @@ const columns: DataTableColumn[] = [
 | `setColumnWidth(key, width)` | 在限制范围内设置列宽。 |
 | `fitColumn(key)` | 把列设为其最宽文字和标题所需的宽度，范围是视野中的行及其周围最多一千行。返回宽度。 |
 | `dump(start?, end?)` | 给定行（默认全部已持有的行）和标题的文字，与显示一致：`{ headers, rows }`，用于导出。 |
-| `copy()` | 把选中内容的文字放到剪贴板：一行的单元格以制表符分隔，一列的以换行分隔，一个单元格就是它的文字。 |
+| `copy()` | 把选中内容的文字放到剪贴板，列以制表符分隔，行以换行分隔。 |
 | `focus()`、`blur()` | 让表格获得或交出键盘。 |
 | `menuTarget()`、`clearMenuTarget()` | 上一次请求上下文菜单的位置（`{ row?, column? }`，由 `cellActive` / `rowActive` 标记），以及在应用的菜单关闭时清除该标记。 |
 
@@ -388,7 +392,7 @@ const columns: DataTableColumn[] = [
 | `rowSelectable` | `.row_selectable(..)` | `boolean` | `true` | 按下和按键可以选择行。 |
 | `columnSelectable` | `.column_selectable(..)` | `boolean` | `true` | 按下标题会选中该列，左右键在列之间移动。 |
 | `cellSelectable` | `.cell_selectable(..)` | `boolean` | `false` | 按下和按键可以选择单元格。 |
-| `cellRangeSelectable` | `.cell_range_selectable(..)` | `boolean` | `false` | 与 `cellSelectable` 一起启用鼠标拖选和 Shift 扩选。 |
+| `cellRangeSelectable` | `.cell_range_selectable(..)` | `boolean` | `false` | 与 `cellSelectable` 一起启用鼠标拖选，以及 Shift 加按下或按键扩选。 |
 | `selectOnModifierPress` | `.select_on_modifier_press(..)` | `boolean` | `true` | 按住 Shift 或命令键按下时选中行、单元格或标题。 |
 | `selection` | `.selection(..)` | `DataTableSelection` | | 当前选择，由应用设置。 |
 | `loopSelection` | `.loop_selection(..)` | `boolean` | `true` | 方向键在两端循环。 |

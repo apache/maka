@@ -152,25 +152,35 @@ fn pointer_and_keyboard_ownership() {
     use std::sync::{Arc, Mutex};
 
     const SOURCE: &str = r#"
-        import { View, host, keymap, mount, signal } from "nsh";
+        import { View, effect, host, keymap, mount, signal } from "nsh";
         import { Input } from "nsh/base";
         import { Window } from "nsh/desktop";
         function App() {
-            let popup;
             const shifted = signal(false);
-            const report = name => host.post("report", [name, keymap.focusedWithin(popup)]);
-            const launcher = Window.open(() => <View ref={v => popup = v} style={{flex: 1}}
-                onMouseEnter={() => {
-                    shifted.set(true);
-                    report("popup enter");
-                }}
-                onMouseLeave={() => report("popup leave")}>
-                <Input autoFocus style={{marginTop: shifted() ? 1 : 0}} ref={input => {
-                    keymap.bind("escape", () => report("popup escape"), {when: "always"});
-                    keymap.bind("backspace", () => report("popup backspace"),
-                        {when: "always", within: input, passThrough: true});
-                }} />
-            </View>, {
+            const popupFocused = signal(false);
+            const inputFocused = signal(false);
+            const report = name => host.post("report", [name, popupFocused()]);
+            const launcher = Window.open(() => {
+                effect(() => {
+                    if (inputFocused()) {
+                        return keymap.bind("backspace", () => report("popup backspace"),
+                            {when: "always", passThrough: true});
+                    }
+                });
+                keymap.bind("escape", () => report("popup escape"), {when: "always"});
+                return <View style={{flex: 1}}
+                    onFocusIn={() => popupFocused.set(true)}
+                    onFocusOut={() => popupFocused.set(false)}
+                    onMouseEnter={() => {
+                        shifted.set(true);
+                        report("popup enter");
+                    }}
+                    onMouseLeave={() => report("popup leave")}>
+                    <Input autoFocus style={{marginTop: shifted() ? 1 : 0}}
+                        onFocus={() => inputFocused.set(true)}
+                        onBlur={() => inputFocused.set(false)} />
+                </View>;
+            }, {
                 id: "pointer-probe", title: "NSH pointer probe", kind: "popup", activate: false,
                 defaultSize: {width: 300, height: 200}
             });

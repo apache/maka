@@ -295,6 +295,7 @@ function controller(id: string, open: () => Recording) {
           const localized = localizeDictationError(reason);
           error.set(typeof localized === 'string' ? localized : errorMessage(localized));
           phase.set('retry');
+          view?.editor()?.focus();
         }
       }
     },

@@ -82,7 +82,8 @@ nsh package App.tsx --target windows [--run]   # TSX 应用
 JRSoftware.InnoSetup`）会把它编译成 `.nsh\out\<Name>-setup.exe`。安装程序不需要管理员权限：它为当前用户安装到
 `%LOCALAPPDATA%\Programs\<Name>`，添加开始菜单快捷方式（带应用 id，任务栏和通知都用它），并在“已安装的应用”中添加可卸载它的条目。
 它的 AppId 就是应用 id，所以新版本的安装程序会先关闭应用，再原地升级已安装的版本；升级和卸载都不会动应用的数据。卸载程序会删除
-应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。`nsh.json`
+应用的[登录项](../modules/nsh-desktop.md#登录时打开)，前提是它启动的正是被卸载的这个副本。卸载程序还会删除应用的通知注册（AppUserModelID，以及点通知时启动应用的类），设置里不再列出应用，点旧通知也不会去启动已删除的
+可执行文件。用其他安装器（Velopack、MSIX 工具或自己的安装器）时，在卸载步骤里用 `--nsh-unregister` 运行应用：它会删除同样的注册，然后退出，不打开窗口。`nsh.json`
 中的图标会直接嵌入可执行文件（资源管理器和任务栏都会显示它），不需要额外的工具；在其他系统上打包则保留默认图标。应用 id
 用于在任务栏中归组应用的窗口。`--run` 会在打包后启动应用。可执行文件没有签名：要分发，请用你自己的证书签名（`signtool`）。
 
@@ -145,6 +146,8 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
 
+应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的弹出窗口里，和系统菜单一样。弹出窗口属于你的顶层窗口并跟随它移动。
+
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
 
 `AppView::set_theme_overrides(Some(json))` 把你的应用的品牌加在应用的[主题](./tailwind.md#主题-token)之上：格式与 `nsh.json` 的 `"theme"` 相同的主题文件，其中的 token 在浅色和深色模式下都覆盖应用的同名 token，应用的其他 token 保持不变；`bg-primary` 等类名立即更新样式，之后加载的应用一开始就使用它（`None` 恢复应用自己的主题；无法解析的文件返回错误，不做任何改动）。
@@ -168,7 +171,9 @@ QuickJS 字节码是受信任的输入，只能从你自己应用的文件中加
 减少动态效果跟随“动画效果”设置，区域设置跟随用户的区域格式。见[设备与环境](./device-and-environment.md)。
 
 鼠标停在视图上时，`cursor` 样式也会跟随更新。批次改变光标后，Windows 会在整个批次应用完成时，
-根据指针下方的视图显示新形状或应用 `"none"`。标题栏和调整窗口大小的边框使用系统光标。
+根据应用窗口客户区内指针下方的视图显示新形状或应用 `"none"`，包括应用拥有的独立窗口。
+移除设置了 `cursor: "grab"` 或 `"grabbing"` 的视图（例如拖动预览）也会刷新指针光标。
+标题栏和调整窗口大小的边框使用系统光标。
 
 应用用 [`<Window>` 和 `Window.open`](../modules/nsh-desktop.md#窗口) 声明自己的窗口：每个都是顶层窗口，
 由应用的引擎绘制，并运行在应用唯一的 JS 运行时中，因此直接共享应用的 signal 和模块。普通窗口在任务栏有自己的按钮；

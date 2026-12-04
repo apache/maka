@@ -207,7 +207,7 @@ impl Shaders {
             return false;
         };
         view.start_transition(duration, Instant::now());
-        true
+        view.has_transition()
     }
 
     /// A page or a dialog comes or goes (`reverse`) through `page`'s
@@ -286,13 +286,16 @@ impl Shaders {
     /// (Java reports it before the layer arrives, so this may come first).
     pub(crate) fn resized(&mut self, id: u32, width: i32, height: i32, density: f32) {
         let density = density.max(f32::MIN_POSITIVE);
-        self.views.entry(id).or_default().set_size(
+        let change = self.views.entry(id).or_default().update_size(
             size(
                 Points(width.max(0) as f32 / density),
                 Points(height.max(0) as f32 / density),
             ),
             density,
         );
+        if matches!(change, nsh_engine::shader::SizeChange::Collapsed) {
+            self.told.remove(&id);
+        }
     }
 
     /// View `id` is gone.
@@ -588,5 +591,33 @@ mod tests {
         shaders.navs.insert(key, run);
         shaders.clear();
         assert!(shaders.navs.is_empty() && !shaders.contains(key));
+    }
+
+    #[test]
+    fn lone_idle_transition_starts_even_when_from_input_wants_no_frame() {
+        let mut shaders = Shaders::default();
+        if shaders.renderer().is_none() {
+            return;
+        }
+        let Some(crossfade) = nsh_core::shader::crossfade() else {
+            return;
+        };
+        let layer = Arc::new(
+            ShaderLayer::new(crossfade, &[], &mut Vec::new()).with_role(ShaderRole::Transition),
+        );
+        shaders.set(1, Some(layer));
+        shaders.resized(1, 32, 32, 1.0);
+        // Uploading From to the lone idle transition does not schedule a frame
+        // until start_transition runs; Box.java must not treat that as a failed capture.
+        let px = [255u8, 0, 0, 255];
+        shaders.input(1, ShaderInput::From, Some((&px, 1, 1, 4)));
+        assert!(!shaders.wants_frame());
+        assert!(shaders.start_transition(1, Duration::from_secs(1)));
+        assert!(shaders.wants_frame());
+
+        // Collapsing retires the running transition and refuses new starts.
+        shaders.resized(1, 0, 32, 1.0);
+        assert!(!shaders.wants_frame());
+        assert!(!shaders.start_transition(1, Duration::from_secs(1)));
     }
 }

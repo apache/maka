@@ -1,0 +1,63 @@
+name: Runners
+description: >
+  Decides whether the release's builds run on the organization's self-hosted
+  runners (`public`, `Linux` or `Windows`, `X64`) or on GitHub's, one answer
+  per operating system (docs/dev/tooling.md "Runners"). The self-hosted ones
+  come first; GitHub's take over when `github` is true, or when `token` can
+  list the organization's runners and none of that system is online. Without
+  a token the self-hosted runners are taken to be there, and a build that
+  fails on one is built again on GitHub's (`release.yml`, `release-crate.yml`).
+
+inputs:
+  github:
+    description: Run everything on GitHub's runners ("true"), as the variable `RELEASE_RUNNERS=github` or a run's input asks.
+    required: false
+    default: "false"
+  token:
+    description: >
+      A token that may read the organization's self-hosted runners (a
+      fine-grained token with the organization permission "Self-hosted
+      runners: Read"). Empty: their status is not checked.
+    required: false
+    default: ""
+
+outputs:
+  linux:
+    description: '"true" when the Linux builds run on a self-hosted runner.'
+    value: ${{ steps.pick.outputs.linux }}
+  windows:
+    description: '"true" when the Windows builds run on a self-hosted runner.'
+    value: ${{ steps.pick.outputs.windows }}
+
+runs:
+  using: composite
+  steps:
+    - id: pick
+      shell: bash
+      env:
+        GITHUB_ONLY: ${{ inputs.github }}
+        GH_TOKEN: ${{ inputs.token }}
+        ORG: ${{ github.repository_owner }}
+      run: |
+        linux=true
+        windows=true
+        if [[ "$GITHUB_ONLY" == true ]]; then
+          echo "GitHub's runners were asked for."
+          linux=false
+          windows=false
+        elif [[ -n "$GH_TOKEN" ]]; then
+          # Online, idle or busy: a busy runner takes the build when it is free.
+          # curl and jq: a self-hosted runner need not have gh.
+          online=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
+            "$GITHUB_API_URL/orgs/$ORG/actions/runners?per_page=100" |
+            jq -r '.runners[] | select(.status == "online") | [.labels[].name] | select(index("public")) | join(",")') || {
+            echo "::warning::the organization's runners could not be listed; taking the self-hosted runners to be there"
+            online="public,Linux,X64"$'\n'"public,Windows,X64"
+          }
+          has() { grep -q "$1" <<< "$online"; }
+          has Linux || { echo "No self-hosted Linux runner is online."; linux=false; }
+          has Windows || { echo "No self-hosted Windows runner is online."; windows=false; }
+        fi
+        echo "Self-hosted: Linux $linux, Windows $windows"
+        echo "linux=$linux" >> "$GITHUB_OUTPUT"
+        echo "windows=$windows" >> "$GITHUB_OUTPUT"

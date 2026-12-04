@@ -154,7 +154,7 @@ chevron turns with a transition.
 | `onSelectedChange` | `.on_selected_change(..)` | `{ selected: string }` | The user selected another item (a press, the arrow keys, Home, End, typeahead). |
 | `onExpand` | `.on_expand(..)` | `{ id: string }` | The user expanded the item of `id`, after `onExpandedChange`. |
 | `onCollapse` | `.on_collapse(..)` | `{ id: string }` | The user collapsed the item of `id`, after `onExpandedChange`. |
-| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on the selected item when it has no children, or a double click or double tap on any item, after the press's own events. Disabled items and a disabled tree never report it. |
+| `onAction` | `.on_action(..)` | `{ id: string }` | The user acted on the item of `id`: Return on a selected leaf (not a folder, including empty `expandable` folders), or a double click or double tap on any item, after the press's own events. Disabled items and a disabled tree never report it. |
 
 The selection follows the arrow keys, so a file explorer opens a file in `onAction`, not in `onSelectedChange`:
 moving through the files previews them one by one, Return or a double click opens the one the user wants.
@@ -227,8 +227,8 @@ On the desktops and the web, where Tab reaches the views that take presses, a `T
 | Right | Expands a collapsed folder; on an expanded one, selects its first enabled child. |
 | Left | Collapses an expanded folder; on anything else, selects its parent. |
 | Home, End | Selects the first or the last row. |
-| Return | Expands or collapses the selected folder; on an item without children, acts on it (`onAction`). |
-| Space | Expands or collapses the selected folder. |
+| Return | Expands or collapses the selected folder (including empty `expandable` folders); on a leaf, acts on it (`onAction`). |
+| Space | Expands or collapses the selected folder; while letters are being typed, goes on them instead. |
 | Letters, digits | Selects the next row whose label starts with what was typed. |
 
 While the selection is hidden under a collapsed item (the app collapsed it), the keys act on that item's row: Right

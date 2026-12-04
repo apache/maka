@@ -7,15 +7,16 @@
 //!
 //! nsh finds the browser installed on this machine ([`find`]) and never
 //! fetches one. The protocol's calls go over one WebSocket, one at a time,
-//! each waiting for its answer; the few events the browser sends without
-//! being asked are skipped.
+//! each waiting for its answer (a wheel event's but the last of a gesture
+//! do not: [`Page::send`]); the few events the browser sends without being
+//! asked, and the answers nobody waits for, are skipped.
 
 use std::{
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
@@ -25,6 +26,9 @@ use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, stream::MaybeTlsStream};
 
 use crate::ui;
+
+/// The connection to the browser's DevTools.
+type Socket = WebSocket<MaybeTlsStream<TcpStream>>;
 
 /// How long the browser may take to start.
 const START: Duration = Duration::from_secs(30);
@@ -117,7 +121,7 @@ fn candidates() -> Vec<PathBuf> {
 /// ([`Browser::close`]) or dropped.
 pub(crate) struct Browser {
     child: Mutex<Child>,
-    socket: Mutex<WebSocket<MaybeTlsStream<TcpStream>>>,
+    socket: Mutex<Socket>,
     next: AtomicU64,
     /// Its profile, removed after it.
     profile: PathBuf,
@@ -268,9 +272,15 @@ impl Browser {
         Ok(page)
     }
 
-    /// Calls `method` with `params`, on the page of `session` or the
-    /// browser: its result, or the browser's error.
-    fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+    /// Sends `method` with `params` to the page of `session` or the
+    /// browser without waiting for its answer, which a later call skips:
+    /// the id it went with, and the socket, still locked.
+    fn send(
+        &self,
+        session: Option<&str>,
+        method: &str,
+        params: Value,
+    ) -> Result<(u64, MutexGuard<'_, Socket>), String> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let mut message = json!({ "id": id, "method": method, "params": params });
         if let Some(session) = session {
@@ -280,6 +290,13 @@ impl Browser {
         socket
             .send(Message::text(message.to_string()))
             .map_err(|e| format!("the browser is gone: {e}"))?;
+        Ok((id, socket))
+    }
+
+    /// Calls `method` with `params`, on the page of `session` or the
+    /// browser: its result, or the browser's error.
+    fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value, String> {
+        let (id, mut socket) = self.send(session, method, params)?;
         let deadline = Instant::now() + CALL;
         loop {
             match socket.read() {
@@ -367,6 +384,14 @@ impl Page {
     /// Calls `method` with `params` on this page.
     pub(crate) fn call(&self, method: &str, params: Value) -> Result<Value, String> {
         self.browser.call(Some(&self.session), method, params)
+    }
+
+    /// Sends `method` with `params` to this page without waiting for its
+    /// answer, or its error: a later [`Page::call`] skips it.
+    pub(crate) fn send(&self, method: &str, params: Value) -> Result<(), String> {
+        self.browser
+            .send(Some(&self.session), method, params)
+            .map(drop)
     }
 
     /// The browser it is in.

@@ -148,11 +148,15 @@ final class SystemUi {
             }
         });
         AlertDialog shown = b.create();
+        // A text field keeps the focus it has as the alert shows. The buttons exist once it shows.
+        if (field == null && !sheet) shown.setOnShowListener(d -> focusByDefault(shown, styles));
         if (field != null && shown.getWindow() != null) {
             // The field has the focus as it shows: bring the keyboard up with it.
             shown.getWindow().setSoftInputMode(
                     android.view.WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE);
         }
+        // The alert takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+        if (shown.getWindow() != null) AppFocus.watch(shown.getWindow().getDecorView());
         shown.show();
         TestAgent.shownDialog = shown;
         mounter.dialogs.put(dialogId, shown);
@@ -183,6 +187,39 @@ final class SystemUi {
             }
         }
         if (field != null) followTextField(shown, field, styles, required);
+    }
+
+    /**
+     * The button a remote's OK presses first: the last default button, else a cancel button, rather than the positive
+     * one, which may be destructive. Android would focus the positive button, whatever its style: as the
+     * alert's window takes focus with keys (a focus requested before it shows is lost then), and on the first key
+     * after touches. In touch mode the button takes no focus.
+     */
+    private static void focusByDefault(AlertDialog shown, int[] styles) {
+        android.widget.Button chosen = shownButton(shown, styles, 0);
+        if (chosen == null) chosen = shownButton(shown, styles, 1);
+        if (chosen == null) return;
+        android.widget.Button button = chosen;
+        button.setFocusedByDefault(true);
+        button.requestFocus();
+        // The first key after touches focuses the default focus from Android 9. Android 8 searches down from the top
+        // instead: focus the button once that search has run. The listener runs just before it.
+        shown.getWindow().getDecorView().getViewTreeObserver().addOnTouchModeChangeListener(inTouchMode -> {
+            if (!inTouchMode) button.post(button::requestFocus);
+        });
+    }
+
+    /** The last shown button of {@code style}: the last three actions' (an empty label's is hidden). */
+    private static android.widget.Button shownButton(AlertDialog shown, int[] styles, int style) {
+        int n = styles.length;
+        // The last button is positive, the one before negative, the one before that neutral.
+        int[] which = {AlertDialog.BUTTON_POSITIVE, AlertDialog.BUTTON_NEGATIVE, AlertDialog.BUTTON_NEUTRAL};
+        for (int i = n - 1; i >= Math.max(0, n - 3); i--) {
+            if (styles[i] != style) continue;
+            android.widget.Button button = shown.getButton(which[n - 1 - i]);
+            if (button != null && button.getVisibility() == View.VISIBLE) return button;
+        }
+        return null;
     }
 
     /**

@@ -136,10 +136,9 @@ mod tests {
     }
 
     fn diagram_app_with_environment(
-        mut environment: nsh_core::platform::Environment,
+        environment: nsh_core::platform::Environment,
         pending: Option<std::sync::mpsc::Sender<PendingImage>>,
     ) -> nsh_testing::Headless {
-        environment.native_focus_scopes = true;
         use nsh_core::{Size, element::Instance, prelude::px};
         let mut registry = crate::bindings::ui_registry();
         registry.value("host", move || {

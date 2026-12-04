@@ -86,3 +86,72 @@ test("waitUntil moves a manual clock between its looks", async () => {
   });
   expect(app.shows("Ticks: 4")).toBe(true);
 });
+
+test("pause leaves the clock still under steps", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  await app.press("Move");
+  // The 1.5 s animation holds still: no frame moved the clock.
+  expect(app.shows("Moved: still")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Today: 2026-01-01T09:00:00.000Z")).toBe(true);
+  expect(app.shows("Ticks: 0")).toBe(true);
+  // An explicit step moves it, frame by frame, and it stays paused after.
+  await app.clock!.runFor(1600);
+  expect(app.shows("Moved: done")).toBe(true);
+  expect(app.shows("Ticks: 1")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Today: 2026-01-01T09:00:01.600Z")).toBe(true);
+});
+
+test("a frame asked for while paused waits for the next move", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  await app.press("Frame");
+  expect(app.shows("Frames: 0")).toBe(true);
+  // One display frame of the move runs one frame; the clock stays paused
+  // after it, so the frame the first one asked for waits again.
+  await app.clock!.runFor(16);
+  expect(app.shows("Frames: 1")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Frames: 1")).toBe(true);
+  await app.clock!.fastForward(1);
+  expect(app.shows("Frames: 2")).toBe(true);
+});
+
+test("a paused waitUntil looks again while it waits", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  const started = Date.now();
+  await app.waitUntil(() => Date.now() - started >= 200, { timeout: 2000 });
+  expect(Date.now() - started).toBeLessThan(1000);
+});
+
+test("waits on a paused clock wait in real time only", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  // Unpaused, each would move the clock past the first tick.
+  let started = Date.now();
+  await app.wait(1100);
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+  expect(app.shows("Ticks: 0")).toBe(true);
+  started = Date.now();
+  await expect(() => app.waitFor("Ticks: 1", { timeout: 1100 })).rejects.toThrow("Ticks: 1");
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+  started = Date.now();
+  await expect(() => app.waitUntil(() => app.shows("Ticks: 1"), { timeout: 1100 })).rejects.toThrow("never held");
+  expect(Date.now() - started).toBeGreaterThanOrEqual(1000);
+  expect(app.shows("Ticks: 0")).toBe(true);
+  await app.press("Now");
+  expect(app.shows("Today: 2026-01-01T09:00:00.000Z")).toBe(true);
+});
+
+test("resume lets steps move the clock again", async () => {
+  const app = await open("./App.tsx", { clock: { time: START } });
+  app.clock!.pause();
+  await app.press("Move");
+  expect(app.shows("Moved: still")).toBe(true);
+  app.clock!.resume();
+  await app.press("Now");
+  expect(app.shows("Moved: done")).toBe(true);
+});

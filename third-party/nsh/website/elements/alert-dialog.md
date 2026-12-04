@@ -181,7 +181,9 @@ fn share() {
   cancel actions, and an action sheet shows it separately at its bottom. On iPad and Mac Catalyst the action sheet is
   a popover, with an untitled cancel action: a tap outside it closes it, and `action` is `null`.
 - **Android**: an `AlertDialog` shows up to three actions, mapped by position: the last action is the positive
-  button, the one before it the negative button, and the one before that the neutral button. An action sheet is a
+  button, the one before it the negative button, and the one before that the neutral button. With a remote, a D-pad or
+  a keyboard, the focus starts on the last `"default"` action, or on the `"cancel"` action when there is none,
+  rather than on the positive button. An alert with a text field starts on the field. An action sheet is a
   list of the actions in a dialog, with a tap outside or the back button in place of its cancel action (`action` is
   then `null`). The list dialog shows the `title`, or the `description` when the sheet has no title.
 - **macOS**: an `NSAlert`, a sheet of the window the user is in. While that window is out of sight (a tray app's

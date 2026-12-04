@@ -46,8 +46,9 @@ view()
 ```
 
 An asset knows its size: without a width or height the image takes it, and with one of them the other follows the
-asset's aspect ratio. A URL's size is known once it loads, so give remote images a width and a height (or an aspect
-ratio with one of them).
+asset's aspect ratio. So does an image from bytes in hand (a `data:` URI, a `blob:` URL), one pixel a point, and a
+maximum or minimum size keeps the ratio. A URL's size is known once it loads, so give remote images a width and a
+height (or an aspect ratio with one of them).
 
 ## Sources
 

@@ -468,10 +468,6 @@ pub struct Environment {
     pub reads_active_descendants: bool,
     /// The operating system.
     pub os: Os,
-    /// The backend matches key bindings against native focus paths.
-    pub native_focus_scopes: bool,
-    /// The backend matches fallback bindings after native input handling.
-    pub fallback_key_bindings: bool,
     /// The platform's name where it is not the OS's: a platform built
     /// outside NSH, on NSH's engine (`docs/dev/platforms.md`), names itself
     /// here (`Some("miniprogram")`) and reports the OS it runs on in
@@ -580,8 +576,8 @@ pub struct Environment {
     /// "Layout in a terminal").
     pub cell: Option<Size<Points>>,
     /// The platform gives web views trusted input
-    /// ([`crate::Command::SendInput`], macOS); without it, the command
-    /// does nothing.
+    /// ([`crate::Command::SendInput`], macOS and Windows); without it, the
+    /// command does nothing.
     pub web_input: bool,
     /// The platform answers awaitable WebView evaluations
     /// ([`crate::Command::Evaluate`]); false rejects as unavailable.
@@ -670,8 +666,6 @@ impl Default for Environment {
             screen_reader: false,
             reads_active_descendants: false,
             os: Os::default(),
-            native_focus_scopes: false,
-            fallback_key_bindings: false,
             platform: None,
             os_version: (0, 0),
             idiom: Idiom::Phone,

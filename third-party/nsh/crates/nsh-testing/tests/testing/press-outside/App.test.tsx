@@ -11,3 +11,10 @@ test("a press at a position tells it that point", async () => {
   await app.press("id:button", { position: { x: 4, y: 6 } });
   expect(app.shows("Outside: 260 22")).toBe(true);
 });
+
+test("a secondary click outside an overlay only closes it: no menu opens", async () => {
+  const app = await open("./App.tsx", { platform: "macos" });
+  await app.rightClick("id:row");
+  expect(app.shows("Outside: 60 154")).toBe(true);
+  expect(app.shows("Menus: 0")).toBe(true);
+});

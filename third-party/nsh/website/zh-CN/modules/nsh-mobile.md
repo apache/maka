@@ -50,7 +50,7 @@ const isAvailable: boolean;
 
 ## TabBar
 
-标签栏在应用的几个顶层部分之间切换：记录和统计、收件箱和设置。`TabBar` 就是系统自己的标签栏，所以它的外观和行为与系统应用一致：iOS 和 iPadOS 上是 `UITabBar`（iOS 26 上是 Liquid Glass 及其选中效果），Android 上是 Material 3 的导航栏，使用系统的颜色，浅色和深色都一样。应用提供标签（`items`），指明选中哪一个（`selectedIndex`），接收用户的选择（`onChange`），用 `class` 和 `style` 摆放标签栏，并自己显示选中部分的内容。页面内的标签，以及在所有平台上，请使用 `nsh/base` 的 [Tabs](../elements/tabs.md)。
+标签栏在应用的几个顶层部分之间切换：记录和统计、收件箱和设置。`TabBar` 就是系统自己的标签栏，所以它的外观和行为与系统应用一致：iOS 和 iPadOS 上是 `UITabBar`（iOS 26 上是 Liquid Glass 及其选中效果），Android 上是 Material 3 Expressive 的导航栏，浅色和深色都一样。应用提供标签（`items`），指明选中哪一个（`selectedIndex`），接收用户的选择（`onChange`），用 `class` 和 `style` 摆放标签栏，并自己显示选中部分的内容。页面内的标签，以及在所有平台上，请使用 `nsh/base` 的 [Tabs](../elements/tabs.md)。
 
 ```tsx tabs
 import { mount, signal, Text, View } from "nsh";
@@ -122,7 +122,7 @@ fn sections() -> impl IntoElement {
 | `items` | `.items(..)` | `TabBarItem[]` | `[]` | 各个标签，按顺序。 |
 | `selectedIndex` | `.selected_index(..)` | `number` | `0` | 选中的标签的索引；超出标签数量的索引不选中任何标签。 |
 | `hidden` | `.hidden(..)` | `boolean` | `false` | iOS 和 Android：立即隐藏标签栏。应用在页面推入和弹出期间持有这个值；在 iOS 上当它和当前可见导航栈的 `hidesBottomBarWhenPushed` 请求都为 false 时，标签栏显示。不在视野中时它不接收触摸。 |
-| `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 标签栏的位置和尺寸。外观是系统的，选中的标签使用主题的 `primary`。 |
+| `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 标签栏的位置和尺寸。外观是系统的，选中的标签使用主题的 `primary`。在 Android 上，背景色（`bg-*`、`backgroundColor`）就是标签栏的颜色：设成当前显示页面的颜色，它会随之变化。 |
 | `testID` | `.test_id(..)` | `string` | 无 | 在测试和 `nsh test --trace` 中找到标签栏。 |
 
 #### TabBarItem
@@ -130,8 +130,37 @@ fn sections() -> impl IntoElement {
 | 字段 | Rust | 类型 | 说明 |
 |---|---|---|---|
 | `title` | `TabBarItem::new(title)` | `string` | 标签的标题，屏幕阅读器会读出它。 |
-| `icon` | `.icon(name)` | `string` | 标签的图标，用平台对它的称呼：iOS 上是 [SF Symbol](https://developer.apple.com/sf-symbols/)（`"house"`），Android 上是应用的 drawable（`nsh.json` 旁的 `android/res/drawable/home.xml` 写作 `"home"`，`"android:ic_menu_search"` 是系统的）。`nsh package --target android` 会把 `android/res/` 编译进 APK，目录结构与 Gradle 模块的 `src/main/res/` 相同（矢量 drawable、按密度放置的 PNG）；`nsh run` 的开发宿主只有系统的。用 `platform.select` 按平台选择。 |
+| `icon` | `.icon(name)`、`.icon(TabIcon::svg(markup))` | `string \| TabIcon` | 标签的图标。字符串是平台对它的称呼：iOS 上是 [SF Symbol](https://developer.apple.com/sf-symbols/)（`"house"`），Android 上是应用的 drawable（`nsh.json` 旁的 `android/res/drawable/home.xml` 写作 `"home"`，`"android:ic_menu_search"` 是系统的）。`nsh package --target android` 会把 `android/res/` 编译进 APK，目录结构与 Gradle 模块的 `src/main/res/` 相同（矢量 drawable、按密度放置的 PNG）；`nsh run` 的开发宿主只有系统的。用 `platform.select` 按平台选择。`<Icon svg={markup} />` 是一份 SVG 文档，在两个平台上相同（见下文）；`<Icon symbol="house" />` 与 `"house"` 相同。 |
 | `badge` | `.badge(text)` | `string` | 标签的角标：一段文字，例如 `"3"` 或 `"New"`，或者 `""` 表示没有文字的角标；不设置（默认）则不显示。采用系统的角标外观，屏幕阅读器会随标签的标题读出它：它的文字；`""` 则读出系统对没有文字的角标的说法（VoiceOver 的；在 Android 上是系统的“新通知”，使用设备的语言）。 |
+
+`Icon` 描述标签的图标：平台符号（`symbol`）或 SVG 文档（`svg`）。标签栏按屏幕像素密度把 SVG 绘制到图标区域（iOS 为 24 pt，Android 为 24 dp），并像对待符号一样，根据选中状态和当前外观按图标的透明度着色。`Icon` 不接受尺寸或颜色，两者都由标签栏决定。它只用作标签的图标，在其他位置不渲染任何内容。
+
+同时传入 `svg` 和 `symbol` 时，标签栏在 SVG 加载期间或绘制失败时显示该平台图标。Rust 使用 `TabIcon::svg_with_fallback(markup, symbol)`。
+
+```tsx
+import { Icon, TabBar } from "nsh/mobile";
+
+const library =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 4h4v16h-4z"/></svg>';
+
+<TabBar items={[
+  { title: "图书馆", icon: <Icon svg={library} /> },
+  { title: "搜索", icon: "magnifyingglass" },
+]} />
+```
+
+在 Rust 中，`TabIcon::svg(include_str!("library.svg"))` 是 SVG 图标，名称（`.icon("house")` 或 `TabIcon::symbol("house")`）是符号：
+
+```rust
+use nsh_core::mobile::{TabBarItem, TabIcon};
+
+let items = vec![
+    TabBarItem::new("图书馆").icon(TabIcon::svg(include_str!("library.svg"))),
+    TabBarItem::new("搜索").icon("magnifyingglass"),
+];
+```
+
+标签变化时，标签栏会保留已经绘制好的 SVG 图标，所以更新角标或标题不会重新绘制它们。
 
 ### 事件
 
@@ -141,8 +170,8 @@ fn sections() -> impl IntoElement {
 
 ### 平台说明
 
-- **iOS 和 Mac Catalyst**：`UITabBar`，采用当前 iOS 版本的系统外观：iOS 26 上是悬浮的 Liquid Glass 标签栏及其选中效果。图标是 SF Symbols。主题的 `primary` 是标签栏的 `tintColor`，即选中标签的颜色；其他标签保持系统的颜色。角标是标签项的 `badgeValue`：文字完整显示，`""` 是系统没有文字的角标，大小与一位数字的角标相同。
-- **Android**：Material 3 的导航栏，由平台的 View 组成：每个标签的文字上方是放在激活指示器中的图标，按压时有水波纹；Android 12 及以上使用系统的动态颜色，更早的版本使用 Material 的基准颜色；浅色或深色跟随应用的外观。位于窗口底部时，它延伸到导航栏下方，高度增加导航栏的 inset，与 Material 的一致。图标是应用的 drawable（由标签栏着色）。选中标签的图标和文字使用主题的 `primary`，激活指示器是这个颜色的 12% 不透明度；其他标签保持系统的颜色。角标采用 Material 3 的样式：`""` 是位于图标角上的小角标（圆点），文字是从图标中部开始的大角标，使用它的 error 颜色，超出激活指示器的部分以省略号结尾。大角标与 Material 的一样只容纳简短的文字，即一个数字或不超过四个字符的词：更长的文字会被截断（`"Updated"` 显示为“Up…”），而 iOS 会完整显示。TalkBack 把 `""` 读作系统的“新通知”。
+- **iOS 和 Mac Catalyst**：`UITabBar`，采用当前 iOS 版本的系统外观：iOS 26 上是悬浮的 Liquid Glass 标签栏及其选中效果。主题的 `primary` 是标签栏的 `tintColor`，即选中标签的颜色；其他标签保持系统的颜色。角标是标签项的 `badgeValue`：文字完整显示，`""` 是系统没有文字的角标，大小与一位数字的角标相同。标签栏保持系统的材质；元素上的背景色与其他元素一样绘制在它后面，所以给 Android 标签栏的颜色请放在 `android:` 下（`android:bg-…`）。
+- **Android**：Material 3 Expressive 的短导航栏（64 dp，较大的文字需要时会更高），由平台的 View 组成：每个标签的文字上方是放在激活指示器中的图标，按压时有水波纹；浅色或深色跟随应用的外观。标签栏的颜色是元素的背景色（`class`、`style`），应用把它设成当前显示页面的颜色：页面变化时它立即跟着变，浅色和深色都一样。没有设置时使用主题的 `background`，再没有时 Android 12 及以上使用系统的动态颜色，更早的版本使用 Material 的基准颜色。标签栏始终不透明：半透明的颜色叠加在它所替代的颜色上显示，完全透明的主题 `background` 则显示系统颜色。位于窗口底部时，它延伸到导航栏下方，高度增加导航栏的 inset，与 Material 的一致；无论是三键导航还是手势导航，导航栏区域都显示标签栏的颜色。标签栏根据 SVG 和 drawable 的透明度为图标着色。选中标签的图标和文字使用主题的 `primary`，激活指示器是这个颜色的 12% 不透明度；其他标签保持系统的颜色。角标采用 Material 3 的样式：`""` 是位于图标角上的小角标（圆点），文字是从图标中部开始的大角标，使用它的 error 颜色，超出激活指示器的部分以省略号结尾。大角标与 Material 的一样只容纳简短的文字，即一个数字或不超过四个字符的词：更长的文字会被截断（`"Updated"` 显示为“Up…”），而 iOS 会完整显示。TalkBack 把 `""` 读作系统的“新通知”。
 - **桌面（macOS、Windows、Linux、GPUI）和 Web**：各个部分用 [Tabs](../elements/tabs.md) 显示，外观由应用决定。`TabBar` 在这些平台上不占空间，所以一个布局可以同时包含两者，用 `platform.os`（[`nsh` 的设备 API](./nsh.md#device)）来选择。
 
 ## InputAccessoryView

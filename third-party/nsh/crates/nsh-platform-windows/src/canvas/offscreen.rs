@@ -23,7 +23,7 @@
 //! [`RenderFailure::TooLarge`] (`ERR_NSH_QUOTA_EXCEEDED`).
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
@@ -77,6 +77,44 @@ use crate::{gfx, image::CanvasBitmap, render::color_f, surface::Surface};
 
 type Images = FxHashMap<Arc<str>, Option<CanvasBitmap>>;
 
+thread_local! {
+    /// Active readback poll timers by owning surface key so teardown cancels
+    /// and synchronously drops pending GPU readbacks without touching sibling
+    /// surfaces.
+    static READBACK_TIMERS: RefCell<FxHashMap<u64, Vec<usize>>> = RefCell::default();
+}
+
+fn register_timer(surface_key: u64, id: usize) {
+    let _ = READBACK_TIMERS.try_with(|t| {
+        t.borrow_mut().entry(surface_key).or_default().push(id);
+    });
+}
+
+fn unregister_timer(surface_key: u64, id: usize) {
+    let _ = READBACK_TIMERS.try_with(|t| {
+        let mut timers = t.borrow_mut();
+        if let Some(ids) = timers.get_mut(&surface_key) {
+            ids.retain(|&existing| existing != id);
+            if ids.is_empty() {
+                timers.remove(&surface_key);
+            }
+        }
+    });
+}
+
+/// Cancels any pending GPU readback timers owned by `surface_key`, dropping
+/// their D2D/D3D handles immediately without affecting sibling surfaces.
+pub(crate) fn cancel_surface(surface_key: u64) {
+    let timers = READBACK_TIMERS
+        .try_with(|t| t.borrow_mut().remove(&surface_key))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    for id in timers {
+        crate::image::cancel(id);
+    }
+}
+
 /// Renders `drawing` into a `width` × `height` pixel image at `scale`
 /// pixels per point and answers request `id`.
 pub(crate) fn render(
@@ -93,6 +131,9 @@ pub(crate) fn render(
     uris.sort_unstable();
     uris.dedup();
     let job = move |images: Images| {
+        if Surface::by_key(key).is_none() {
+            return;
+        }
         let job = Job {
             drawing,
             images,
@@ -112,7 +153,7 @@ pub(crate) fn render(
             });
         };
         match job.paint() {
-            Ok(pending) => pending.when_done(move |read| match read {
+            Ok(pending) => pending.when_done(key, move |read| match read {
                 Ok(pixels) => encode_off_thread(pixels, (width, height), format, answer),
                 Err(e) => answer(Err(e)),
             }),
@@ -447,29 +488,50 @@ impl Pending {
     /// Calls `f` with the pixels once the GPU is done, from this thread's
     /// message loop: polled on a thread timer every [`POLL`], so nothing
     /// waits; mapped anyway after [`POLL_LIMIT`].
-    fn when_done(self, f: impl FnOnce(Result<Vec<u8>, RenderFailure>) + 'static) {
-        self.poll(Instant::now() + POLL_LIMIT, Box::new(f));
+    fn when_done(self, surface_key: u64, f: impl FnOnce(Result<Vec<u8>, RenderFailure>) + 'static) {
+        self.poll(surface_key, Instant::now() + POLL_LIMIT, Box::new(f));
     }
 
-    fn poll(self, limit: Instant, f: Box<dyn FnOnce(Result<Vec<u8>, RenderFailure>)>) {
+    fn poll(
+        self,
+        surface_key: u64,
+        limit: Instant,
+        f: Box<dyn FnOnce(Result<Vec<u8>, RenderFailure>)>,
+    ) {
+        if Surface::by_key(surface_key).is_none() {
+            return;
+        }
         match self.done() {
-            Ok(false) if Instant::now() < limit => {
-                let state = Rc::new(RefCell::new(Some((self, f))));
-                let theirs = state.clone();
-                let started = crate::image::after(POLL, move || {
-                    if let Some((pending, f)) = theirs.borrow_mut().take() {
-                        pending.poll(limit, f);
-                    }
-                });
-                if started.is_none() {
-                    // No timer: map now, waiting for the GPU.
-                    if let Some((pending, f)) = state.borrow_mut().take() {
-                        f(pending.read());
-                    }
-                }
-            }
+            Ok(false) if Instant::now() < limit => self.arm_poll(surface_key, limit, f),
             Ok(_) => f(self.read()),
             Err(e) => f(Err(e)),
+        }
+    }
+
+    fn arm_poll(
+        self,
+        surface_key: u64,
+        limit: Instant,
+        f: Box<dyn FnOnce(Result<Vec<u8>, RenderFailure>)>,
+    ) {
+        let state = Rc::new(RefCell::new(Some((self, f))));
+        let theirs = state.clone();
+        let timer_slot = Rc::new(Cell::new(None));
+        let slot_cb = timer_slot.clone();
+        let started = crate::image::after(POLL, move || {
+            if let Some(id) = slot_cb.take() {
+                unregister_timer(surface_key, id);
+            }
+            if let Some((pending, f)) = theirs.borrow_mut().take() {
+                pending.poll(surface_key, limit, f);
+            }
+        });
+        if let Some(id) = started {
+            timer_slot.set(Some(id));
+            register_timer(surface_key, id);
+        } else if let Some((pending, f)) = state.borrow_mut().take() {
+            // No timer: map now, waiting for the GPU.
+            f(pending.read());
         }
     }
 
@@ -767,5 +829,138 @@ mod tests {
         let mut pixels = vec![0, 0, 128, 128, 10, 20, 30, 255, 0, 0, 0, 0];
         unpremultiply(&mut pixels);
         assert_eq!(pixels, [0, 0, 255, 128, 10, 20, 30, 255, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn late_image_callback_after_surface_drop_does_not_recreate_gfx() {
+        use nsh_core::canvas::CanvasImage;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+        };
+
+        std::thread::spawn(|| {
+            let surface = Surface::new(Default::default());
+            // Unique nonexistent file URI forces an async image load failure
+            // delivered back on this thread's dispatcher after Surface drop.
+            let uri: Arc<str> = format!(
+                "file:///C:/nsh-pr24-nonexistent-{}.png",
+                std::process::id()
+            )
+            .into();
+            let drawing = Arc::new(Drawing {
+                ops: vec![CanvasOp::DrawImage {
+                    image: CanvasImage { uri: uri.clone() },
+                    source: None,
+                    dest: [
+                        Num::Const(0.0),
+                        Num::Const(0.0),
+                        Num::Const(8.0),
+                        Num::Const(8.0),
+                    ],
+                }],
+                ..Drawing::default()
+            });
+
+            let delivered = Rc::new(Cell::new(false));
+            let delivered_cb = delivered.clone();
+
+            // Prime gfx on this thread so dropping `surface` releases it.
+            let _ = gfx::get().expect("initialize thread gfx");
+            assert!(gfx::is_cached());
+
+            render(&surface, 1, drawing, (8, 8), 1.0, ImageFormat::Png);
+            crate::image::load_bitmap(&surface, &uri, 1.0, move |_| {
+                delivered_cb.set(true);
+            });
+
+            // Drop the last surface while the image load is still in flight.
+            drop(surface);
+            assert!(
+                !gfx::is_cached(),
+                "dropping last surface must release thread gfx"
+            );
+
+            // Pump this thread's message loop until the late image load
+            // callbacks run.
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !delivered.get() && Instant::now() < deadline {
+                let mut msg = MSG::default();
+                // SAFETY: pumping messages for this test thread's queue.
+                unsafe {
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+                if !delivered.get() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            assert!(
+                delivered.get(),
+                "expected late image callback to arrive on UI thread"
+            );
+            assert!(
+                !gfx::is_cached(),
+                "late offscreen image callback for a dropped Surface must not re-initialize thread Gfx"
+            );
+        })
+        .join()
+        .expect("isolated late-callback offscreen thread panicked");
+    }
+
+    #[test]
+    fn dropping_surface_cancels_pending_readback_timer_without_touching_siblings() {
+        std::thread::spawn(|| {
+            if gfx::get().is_err() {
+                return;
+            }
+            let s1 = Surface::new(Default::default());
+            let s2 = Surface::new(Default::default());
+            let weak_gfx = {
+                let gfx = gfx::get().expect("thread gfx");
+                Rc::downgrade(&gfx)
+            };
+            assert_eq!(weak_gfx.strong_count(), 1);
+
+            let make_pending = || {
+                let ops = vec![
+                    CanvasOp::FillStyle(Paint::Color(Color(0xff00_00ff))),
+                    CanvasOp::FillRect([
+                        Num::Const(0.0),
+                        Num::Const(0.0),
+                        Num::Const(8.0),
+                        Num::Const(8.0),
+                    ]),
+                ];
+                job(ops, (8, 8), 1.0).paint().expect("paint offscreen job")
+            };
+
+            let p1 = make_pending();
+            let p2 = make_pending();
+            let limit = Instant::now() + POLL_LIMIT;
+            p1.arm_poll(s1.key(), limit, Box::new(|_| {}));
+            p2.arm_poll(s2.key(), limit, Box::new(|_| {}));
+
+            assert_eq!(crate::image::pending_timer_count(), 2);
+            assert_eq!(READBACK_TIMERS.with(|t| t.borrow().len()), 2);
+
+            // Dropping s1 cancels only s1's readback timer; s2's timer and
+            // cached Gfx remain intact.
+            drop(s1);
+            assert_eq!(crate::image::pending_timer_count(), 1);
+            assert_eq!(READBACK_TIMERS.with(|t| t.borrow().len()), 1);
+            assert!(READBACK_TIMERS.with(|t| t.borrow().contains_key(&s2.key())));
+            assert_eq!(weak_gfx.strong_count(), 1);
+
+            // Dropping s2 without pumping any messages synchronously cancels
+            // its timer, drops Pending's GPU handles, and releases Gfx.
+            drop(s2);
+            assert_eq!(crate::image::pending_timer_count(), 0);
+            assert_eq!(READBACK_TIMERS.with(|t| t.borrow().len()), 0);
+            assert_eq!(weak_gfx.strong_count(), 0);
+        })
+        .join()
+        .expect("isolated readback timer teardown thread panicked");
     }
 }

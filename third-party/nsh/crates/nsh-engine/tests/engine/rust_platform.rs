@@ -27,7 +27,8 @@ use nsh_core::{
     element::{AssetFile, AssetKind, Registry, Root, desktop::window},
     geometry::{Bounds, point, size},
     platform::{
-        Idiom, Languages, Lifecycle, Locale, LocaleSettings, Os, TemperatureUnit, TimeZone,
+        Idiom, InputModality, Languages, Lifecycle, Locale, LocaleSettings, Os, TemperatureUnit,
+        TimeZone,
     },
     prelude::*,
 };
@@ -154,12 +155,12 @@ impl TextEngine for Fonts {
 static FILES: &[AssetFile] = &[
     AssetFile {
         uri: "asset:/@app/fonts/Script.ttf",
-        source: "/nowhere/fonts/Script.ttf",
+        source: Some("/nowhere/fonts/Script.ttf"),
         kind: AssetKind::Font,
     },
     AssetFile {
         uri: "asset:/@app/logo.png",
-        source: "/nowhere/logo.png",
+        source: Some("/nowhere/logo.png"),
         kind: AssetKind::Image,
     },
 ];
@@ -1043,6 +1044,64 @@ fn components_turn_the_performance_monitor_on_and_follow_it() {
     engine.control().set_perf_monitor(None);
     let (texts, ..) = until(&rx, "fps false");
     assert_eq!(texts.last().map(String::as_str), Some("fps false"));
+}
+
+/// The input the user last gave, and the one that pressed `Choose`, read
+/// in its handler.
+#[component]
+fn Modality() -> impl IntoElement {
+    let pressed = signal(String::from("none"));
+    let name = |modality: Option<InputModality>| match modality {
+        Some(InputModality::Keyboard) => "keyboard",
+        Some(InputModality::Pointer) => "pointer",
+        None => "none",
+    };
+    view()
+        .child(text(move || format!("last {}", name(input_modality()))))
+        .child(text(move || format!("pressed {}", pressed.get())))
+        .child(
+            text("Choose").on_press(move |_: &()| pressed.set(name(input_modality()).to_owned())),
+        )
+}
+
+#[test]
+fn components_read_the_input_that_caused_an_event() {
+    let (engine, rx, _) = start::<Modality>(Environment::default());
+    let (mut choose, mut shown) = (None, Vec::new());
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while choose.is_none() {
+        let batch = rx.recv_deadline(deadline).expect("the first render");
+        for item in batch.items {
+            if let MountItem::Text { id, text, .. } = item {
+                if text.text == "Choose" {
+                    choose = Some(id);
+                }
+                shown.push(text.text.clone());
+            }
+        }
+    }
+    let choose = choose.unwrap();
+    // No input yet.
+    assert!(shown.iter().any(|t| t == "last none"), "{shown:?}");
+    // A pointer presses it: the platform reports the pointer before the
+    // press, so the handler reads it.
+    engine.control().set_input_modality(InputModality::Pointer);
+    engine
+        .control()
+        .dispatch_event(choose, EventKind::Press, EventPayload::None);
+    let (texts, ..) = until(&rx, "pressed pointer");
+    for want in ["last pointer", "pressed pointer"] {
+        assert!(texts.iter().any(|t| t == want), "{texts:?}");
+    }
+    // A key presses it: the keyboard's.
+    engine.control().set_input_modality(InputModality::Keyboard);
+    engine
+        .control()
+        .dispatch_event(choose, EventKind::Press, EventPayload::None);
+    let (texts, ..) = until(&rx, "pressed keyboard");
+    for want in ["last keyboard", "pressed keyboard"] {
+        assert!(texts.iter().any(|t| t == want), "{texts:?}");
+    }
 }
 
 /// A Rust app's `nsh.json` `"window"` (its root's, as the generated code

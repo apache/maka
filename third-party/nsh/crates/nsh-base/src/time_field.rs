@@ -422,6 +422,10 @@ pub struct TimeFieldProps {
     pub disabled: Prop<bool>,
     /// What screen readers call the field.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// The classes of each segment: `focus:` on the selected one while the
     /// field has the focus, `disabled:` with the field; with `group`, its
     /// content follows them (`group-focus:`, `group-disabled:`).
@@ -460,6 +464,7 @@ pub(crate) struct FieldConfig {
     pub(crate) hour_cycle: Prop<HourCycle>,
     pub(crate) disabled: Prop<bool>,
     pub(crate) accessibility_label: Prop<Option<SharedString>>,
+    pub(crate) accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     pub(crate) segment_class: Prop<Option<SharedString>>,
     pub(crate) segment_style: Prop<TextPartStyle>,
     pub(crate) separator_class: Prop<Option<SharedString>>,
@@ -671,6 +676,7 @@ pub(crate) fn field(
         .auto_capitalize(AutoCapitalize::None)
         .disabled(config.disabled)
         .optional_label(config.accessibility_label)
+        .accessibility_described_by_target(config.accessibility_described_by)
         .value(move || text_now.get())
         .on_change(move |text: &str| typed(text))
         .on_selection_change(move |selection: &Selection| {
@@ -815,6 +821,7 @@ pub fn TimeField(props: TimeFieldProps, cx: Scope<TimeFieldEvent>) -> impl IntoE
         hour_cycle: props.hour_cycle,
         disabled: props.disabled,
         accessibility_label: props.accessibility_label,
+        accessibility_described_by: props.accessibility_described_by,
         segment_class: props.segment_class,
         segment_style: props.segment_style,
         separator_class: props.separator_class,

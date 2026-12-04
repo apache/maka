@@ -19,7 +19,8 @@ there is no layering problem, it clips, scrolls and receives touches like a `<Vi
 > [!NOTE]
 > Native components are registered by the app that embeds NSH ([iOS](./ios.md), [Android](./android.md),
 > [macOS](./macos.md#embedding-in-a-mac-app), [Linux](./linux.md#embedding-in-a-gtk-app),
-> [Windows](./windows.md#embedding-in-a-win32-app)), or on Windows, macOS, Linux, iOS and Android by the app's own Rust crate,
+> [Windows](./windows.md#embedding-in-a-win32-app), and web pages:
+> [Registering on the web](#registering-on-the-web-javascript)), or on Windows, macOS, Linux, iOS and Android by the app's own Rust crate,
 > whose components the development host and the packaged app (`nsh package`) register
 > ([Registering from the app's crate](#registering-from-the-apps-crate)). A name nothing registered renders an empty
 > view (the name is logged once as unknown).
@@ -182,7 +183,7 @@ The component receives numbers with `setAnimatedNumber(name, value)` and colors 
 (`0xAARRGGBB`); by default both call `setProp` with the number, so a component that does not implement them still
 gets the value. Rust components implement `set_animated_number` and `set_animated_color`, and Rust code binds a prop
 with `native(name).bind_animated_prop("progress", &value)`. Giving the prop a plain value again unbinds it and sends that
-value. The web has no registered components.
+value. Components on the web get no animated props.
 
 ## Events
 
@@ -399,6 +400,58 @@ nsh.registerComponent("embed.badge") { context -> Badge(context) }
 | `NshComponentContext.getContext()` | The context of the `NshView` the component is in (its activity's), for the component's views, resources and system services; keep its `getApplicationContext()` in what outlives the component. In Native Shell's own activities it wraps the activity (`ContextWrapper`) and moves to the activity Android makes again for a configuration change while the app keeps running: reach the `Activity` through `getBaseContext()` when needed, and keep none. Any thread. |
 | `NshComponentContext.emit(String event, Object data)` | Emits an event; `data` as the same Java types, or `null`. Any thread. |
 | `NshComponentContext.setSize(float width, float height)` | Reports the component's own size in dp. Any thread. |
+
+## Registering on the web (JavaScript)
+
+The web backend has no native view layer: the page registers components by name on the player with
+`player.registerComponent(name, factory)` before the app runs, as a native app registers them on its view. A factory
+gets `ctx` and returns an object whose `element` (a DOM element) NSH puts in the container and fills it with (it gets
+`nsh-fill`).
+
+```js
+const player = await createPlayer(container);
+player.registerComponent("embed.badge", (ctx) => {
+  const element = document.createElement("button");
+  let count = 0;
+  element.onclick = () => ctx.emit("tap", { count: ++count });
+  return {
+    element,
+    setProp(name, value) {
+      if (name === "text") element.textContent = value ?? "";
+      if (name === "color") element.style.background = value ?? "";
+    },
+    command(name, args) {
+      if (name === "reset") count = 0;
+    },
+    destroy() {},
+  };
+});
+await player.runModule("app.js");
+```
+
+A published app's page has no `createPlayer` of its own: its [host module](./web.md#the-hosts-functions) registers its
+components on the player it gets, before the app starts. `nsh run --target web` runs the same module; headless
+`nsh test` runs take the registration and leave the view empty.
+
+```js
+// host.js (`web.host` in nsh.json)
+export function createHost(player) {
+  player.registerComponent("embed.badge", (ctx) => makeBadge(ctx));
+  return { call: (name, args) => callHost(name, args) };
+}
+```
+
+| API | |
+|---|---|
+| `player.registerComponent(name, factory)` | Registers `factory` for elements created from then on, replacing one of that name; throws for a name starting with `nsh/` or a factory that is not a function. |
+| `factory(ctx)` | Called as the element is created; returns `{ element, setProp, command?, destroy? }`. When it throws or returns no `element`, the view stays empty and an error is logged. |
+| `setProp(name, value)` | Gets every prop once created, then each one that changes; values are JSON values, `undefined` when removed. |
+| `command(name, args)` | What the app's `ref.command(name, args)` calls. |
+| `destroy()` | Called when the element is removed or the app stops; NSH then removes `element`. |
+| `ctx.emit(name, data)` | Emits an event: the app's `on<Name>` gets `data`. Does nothing after `destroy`. |
+| `ctx.setSize(width, height)` | Reports the component's own size in CSS pixels. |
+
+Web components get no animated props (`setAnimatedNumber` / `setAnimatedColor`), and a page cannot register `nsh/` names.
 
 ## Registering from Rust
 

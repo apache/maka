@@ -64,7 +64,7 @@ pub(crate) const MAC_CATALYST_TRIPLE: &str = if cfg!(target_arch = "x86_64") {
 };
 
 /// A runtime platform directory and its cargo target triple.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Platform {
     /// iOS devices.
     IphoneOs,

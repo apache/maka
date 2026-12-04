@@ -5,6 +5,7 @@
 import { type JSX, View, mount, signal } from "nsh";
 import { Window } from "nsh/desktop";
 import BaseAccessibilityHints from "./base-accessibility-hints";
+import BaseComboboxDesktop from "./base-combobox-desktop";
 import BaseDropdownLooks from "./base-dropdown-looks";
 import BaseHoverCardDesktop from "./base-hover-card-desktop";
 import BasePopupAnchorsDesktop from "./base-popup-anchors-desktop";
@@ -28,6 +29,7 @@ const cases: Record<string, () => JSX.Element> = {
   "props-media-webview-desktop": PropsMediaWebviewDesktop,
   "base-popups-desktop": BasePopupsDesktop,
   "base-popup-looks": BasePopupLooks,
+  "base-combobox-desktop": BaseComboboxDesktop,
   "base-select-desktop": BaseSelectDesktop,
   "base-dropdown-looks": BaseDropdownLooks,
   "base-hover-card-desktop": BaseHoverCardDesktop,

@@ -131,6 +131,10 @@ unsafe impl r::Host for Js {
 
     fn call(self, f: &JsValue, prev: JsValue) -> Option<JsValue> {
         let cx = self.0;
+        // Capture the calling computation's identity before `JS_Call` so an
+        // exception still routes to its live error boundary even if a
+        // re-entrant rerun downgraded the current owner to `DISPOSED`.
+        let owner = owner_handle(cx);
         let mut args = [prev];
         // SAFETY: short borrows of the graph around the call.
         unsafe { graph(cx) }.data.running += 1;
@@ -141,10 +145,8 @@ unsafe impl r::Host for Js {
         self.free(args[0]);
         // SAFETY: inline tag check.
         if unsafe { qjs::JS_IsException(r) } {
-            // The computation is still the current owner: what fails under
-            // an error boundary goes to it.
             let exception = unsafe { qjs::JS_GetException(cx) };
-            match lookup(cx, unsafe { graph(cx) }.data.boundary_key) {
+            match boundary_of(cx, owner) {
                 Some(boundary) => catch(cx, boundary, exception),
                 None => keep_error(cx, exception),
             }
@@ -1063,6 +1065,39 @@ pub(crate) unsafe extern "C" fn signal(
     object(cx, class, id)
 }
 
+/// A signal object holding `value` (taken) for a value Rust owns
+/// (`JsHost::new_signal`), and its handle for [`write_live`], which does
+/// not keep it.
+pub(crate) fn rust_signal(cx: *mut JsContext, value: JsValue) -> (JsValue, (u32, u32)) {
+    let g = unsafe { graph(cx) };
+    let id = g.signal(value, Equals::Default);
+    let class = g.data.classes.signal;
+    let obj = object(cx, class, id);
+    // As the object's opaque has it.
+    let handle = unpack(unsafe { qjs::JS_GetOpaque(obj, class) });
+    (obj, handle)
+}
+
+/// Writes `value` (borrowed) to the signal `handle` names, if JS still has
+/// it: whether it did; `Err` when an effect it ran threw.
+pub(crate) fn write_live(
+    cx: *mut JsContext,
+    (id, generation): (u32, u32),
+    value: JsValue,
+) -> Result<bool, ()> {
+    if !unsafe { graph(cx) }.live(id, generation, GENERATION_MASK) {
+        return Ok(false);
+    }
+    let value = unsafe { qjs::JS_DupValue(cx, value) };
+    r::write(Js(cx), id, value);
+    let r = finish(cx, UNDEFINED);
+    if unsafe { qjs::JS_IsException(r) } {
+        Err(())
+    } else {
+        Ok(true)
+    }
+}
+
 /// Whether `v` (borrowed) is a signal object (`signal()`), and whether
 /// it is a memo's (`memo()`, read-only).
 pub(crate) fn signal_kind(cx: *mut JsContext, v: JsValue) -> (bool, bool) {
@@ -1609,6 +1644,311 @@ mod tests {
                 return log;
             "#),
             r#"["value 1","caught memo boom","read memo boom","value 5"]"#
+        );
+    }
+
+    #[test]
+    fn a_throwing_memo_retries_on_read_and_recovers_on_write() {
+        assert_eq!(
+            run(r#"
+                const [a, setA] = R.createSignal(0);
+                const log = [];
+                let value;
+                R.createRoot(() => {
+                    value = R.createMemo(() => {
+                        const n = a();
+                        if (n === 1) throw new Error("memo boom");
+                        return n * 2;
+                    });
+                    const derived = R.createMemo(() => value() + 1);
+                    R.createRenderEffect(() => log.push(`value ${derived()}`));
+                });
+                try { setA(1); } catch (e) { log.push(`caught ${e.message}`); }
+                // A lazy read of the unchanged failing memo still throws;
+                // it must not silently return its last successful value.
+                try { value(); } catch (e) { log.push(`read ${e.message}`); }
+                setA(2);
+                return log;
+            "#),
+            r#"["value 1","caught memo boom","read memo boom","value 5"]"#
+        );
+        // A transient error commits and caches its recovered value on direct read
+        // without needing another signal write.
+        assert_eq!(
+            run(r#"
+                const [a, setA] = R.createSignal(0);
+                let failOnce = true;
+                let m;
+                R.createRoot(() => {
+                    m = R.createMemo(() => {
+                        const n = a();
+                        if (n === 1 && failOnce) {
+                            failOnce = false;
+                            throw new Error("transient");
+                        }
+                        return n;
+                    });
+                    m();
+                });
+                try { setA(1); } catch (_) {}
+                return [m(), m()];
+            "#),
+            "[1,1]"
+        );
+        // A PENDING + failed memo whose upstream memo stayed equal still retries on direct read.
+        assert_eq!(
+            run(r#"
+                const [x, setX] = R.createSignal(0);
+                let failOnce = true;
+                let m;
+                R.createRoot(() => {
+                    const p = R.createMemo(() => x() % 2);
+                    m = R.createMemo(() => {
+                        const v = p();
+                        if (v === 1 && failOnce) {
+                            failOnce = false;
+                            throw new Error("pending boom");
+                        }
+                        return v;
+                    });
+                    m();
+                });
+                try { setX(1); } catch (_) {}
+                const log = [];
+                R.batch(() => {
+                    setX(3);
+                    log.push(m(), m());
+                });
+                return log;
+            "#),
+            "[1,1]"
+        );
+        // A child cleanup reading its failing parent memo during rollback must not
+        // re-enter the memo before rollback finishes.
+        assert_eq!(
+            run(r#"
+                const [s, setS] = R.createSignal(0);
+                const log = [];
+                R.createRoot(() => {
+                    const m = R.createMemo(() => {
+                        const n = s();
+                        log.push("run");
+                        if (n === 1) {
+                            R.createRenderEffect(() => {
+                                R.onCleanup(() => {
+                                    log.push("cleanup");
+                                    m();
+                                });
+                            });
+                            throw new Error("boom");
+                        }
+                        return n;
+                    });
+                    m();
+                });
+                try { setS(1); } catch (e) { log.push(e.message); }
+                return log;
+            "#),
+            r#"["run","run","cleanup","boom"]"#
+        );
+        // A single explicit read of a PENDING memo whose upstream changed and fails
+        // must run once (not implicitly retry on the freshly set failed flag in the same read).
+        assert_eq!(
+            run(r#"
+                const [x, setX] = R.createSignal(0);
+                let failOnce = true;
+                const log = [];
+                let m;
+                R.createRoot(() => {
+                    const p = R.createMemo(() => x());
+                    m = R.createMemo(() => {
+                        const v = p();
+                        log.push(`run ${v}`);
+                        if (v === 1 && failOnce) {
+                            failOnce = false;
+                            throw new Error("once");
+                        }
+                        return v;
+                    });
+                    R.createRenderEffect(() => log.push(`effect ${m()}`));
+                });
+                try {
+                    R.batch(() => {
+                        setX(1);
+                        log.push(`read ${m()}`);
+                    });
+                } catch (e) {
+                    log.push(`batch ${e.message}`);
+                }
+                // A subsequent explicit read retries and recovers.
+                log.push(`retry ${m()}`);
+                return log;
+            "#),
+            r#"["run 0","effect 0","run 1","read 0","batch once","run 1","effect 1","retry 1"]"#
+        );
+        // If a child cleanup during failure rollback writes a valid signal and
+        // reads the memo to recover it, the outer failure must not mark it failed again.
+        assert_eq!(
+            run(r#"
+                const [s, setS] = R.createSignal(0);
+                const log = [];
+                let m;
+                R.createRoot(() => {
+                    m = R.createMemo((prev) => {
+                        const n = s();
+                        if (n === 1) {
+                            R.createRenderEffect(() => {
+                                R.onCleanup(() => {
+                                    setS(2);
+                                    log.push(m());
+                                });
+                            });
+                            throw new Error("boom");
+                        }
+                        return (prev ?? 0) + n;
+                    });
+                    m();
+                });
+                try { setS(1); } catch (_) {}
+                return [log, m(), m()];
+            "#),
+            "[[2],2,2]"
+        );
+        // Re-entrant runs within the same round: a superseded outer run must not
+        // overwrite an inner failure (inner fails, outer succeeds) or tear down an
+        // inner success's owned effects (inner succeeds, outer fails).
+        assert_eq!(
+            run(r#"
+                const [s, setS] = R.createSignal(0);
+                let m;
+                R.createRoot(() => {
+                    m = R.createMemo(() => {
+                        const v = s();
+                        if (v === 1) {
+                            setS(2);
+                            R.untrack(m);
+                            return 1;
+                        }
+                        if (v === 2) throw new Error("inner");
+                        return v;
+                    });
+                    m();
+                });
+                const log = [];
+                try { setS(1); } catch (e) { log.push("set:" + e.message); }
+                try { log.push("read:" + m()); } catch (e) { log.push("read:" + e.message); }
+                return log;
+            "#),
+            r#"["set:inner","read:inner"]"#
+        );
+        assert_eq!(
+            run(r#"
+                const [s, setS] = R.createSignal(0);
+                const [tick, setTick] = R.createSignal(0);
+                const log = [];
+                let m;
+                R.createRoot(() => {
+                    m = R.createMemo(() => {
+                        const v = s();
+                        if (v === 1) {
+                            setS(2);
+                            R.untrack(m);
+                            // Superseded outer run creating an effect before throwing
+                            // must run under DISPOSED so the obsolete effect does not
+                            // stay attached to the inner run.
+                            R.createRenderEffect(() => log.push("obsolete:" + tick()));
+                            throw new Error("outer");
+                        }
+                        if (v === 2) {
+                            R.createRenderEffect(() => log.push("live:" + tick()));
+                        }
+                        return v;
+                    });
+                    m();
+                });
+                try { setS(1); } catch (e) { log.push("set:" + e.message); }
+                setTick(1);
+                log.push("val:" + m());
+                return log;
+            "#),
+            r#"["live:0","set:outer","live:1","val:2"]"#
+        );
+        // Writing an unrelated signal whose derived memo did not change must not
+        // re-run or rethrow a previously failed memo.
+        assert_eq!(
+            run(r#"
+                const [b, setB] = R.createSignal(0);
+                const [c, setC] = R.createSignal(0);
+                const log = [];
+                R.createRoot(() => {
+                    const failed = R.createMemo(() => {
+                        const n = b();
+                        if (n === 1) throw new Error("boom");
+                        return n;
+                    });
+                    const parity = R.createMemo(() => c() % 2);
+                    R.createRenderEffect(() => {
+                        log.push(`${failed()}:${parity()}`);
+                    });
+                });
+                try { setB(1); } catch (e) { log.push(`caught ${e.message}`); }
+                // c: 0 -> 2 keeps parity 0, so the effect does not re-run and setC must not throw.
+                setC(2);
+                setB(2);
+                return log;
+            "#),
+            r#"["0:0","caught boom","2:0"]"#
+        );
+        // Failing inside a batch and writing a valid value in the same batch
+        // must commit the recovered value.
+        assert_eq!(
+            run(r#"
+                const [s, setS] = R.createSignal(0);
+                let m;
+                R.createRoot(() => {
+                    m = R.createMemo(() => {
+                        const n = s();
+                        if (n === 1) throw new Error("batch boom");
+                        return n;
+                    });
+                    m();
+                });
+                try {
+                    R.batch(() => {
+                        setS(1);
+                        try { m(); } catch (_) {}
+                        setS(2);
+                    });
+                } catch (_) {}
+                return [s(), m()];
+            "#),
+            "[2,2]"
+        );
+        // A previously failed memo must not block indirect upstream invalidation
+        // from propagating to downstream memos inside a batch.
+        assert_eq!(
+            run(r#"
+                const [x, setX] = R.createSignal(0);
+                let c;
+                R.createRoot(() => {
+                    const a = R.createMemo(() => x());
+                    const b = R.createMemo(() => {
+                        const n = a();
+                        if (n === 1) throw new Error("chain boom");
+                        return n;
+                    });
+                    c = R.createMemo(() => b() + 10);
+                    c();
+                });
+                try { setX(1); } catch (_) {}
+                let readInside;
+                R.batch(() => {
+                    setX(2);
+                    readInside = c();
+                });
+                return [readInside, c()];
+            "#),
+            "[12,12]"
         );
     }
 

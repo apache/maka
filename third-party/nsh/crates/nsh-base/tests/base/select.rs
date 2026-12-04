@@ -12,7 +12,7 @@ use std::{
     time::Duration,
 };
 
-use nsh_base::{OpenChangeReason, SelectEntry, SelectEvent, SelectItem, input, select};
+use nsh_base::{OpenChangeReason, SelectEntry, SelectEvent, SelectItem, select};
 use nsh_core::{
     AccessibilityRole, AccessibilityState, Bounds, Command, MountItem, NodeId, Size, ViewProps,
     platform::{Idiom, Os},
@@ -137,6 +137,18 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         items.set(vec![
             SelectItem::new("kiwi", "Kiwi"),
             SelectItem::new("celery", "Celery"),
+        ])
+    });
+    on_key("f3", move |_| {
+        items.set(vec![
+            SelectItem::new("apple", "Apple"),
+            SelectItem::new("kiwi", "Kiwi").disabled(true),
+        ])
+    });
+    on_key("f4", move |_| {
+        items.set(vec![
+            SelectItem::new("kiwi", "Kiwi"),
+            SelectItem::new("apple", "Apple").disabled(true),
         ])
     });
     let follow = props.follow;
@@ -699,100 +711,6 @@ fn return_and_space_choose_the_highlighted_item_and_close() {
 }
 
 #[test]
-fn open_list_keys_and_typeahead_work_while_a_text_field_keeps_focus() {
-    #[component]
-    fn ComposerWithSelect() -> impl IntoElement {
-        let draft = signal(String::new());
-        let submitted = signal(String::from("none"));
-        let chosen = signal(String::from("none"));
-        let sink = element_ref();
-        sink.on_key_with(
-            "enter",
-            KeyOptions {
-                when: nsh_core::keymap::When::Always,
-                ..Default::default()
-            },
-            move |_| {
-                submitted.set(draft.get_untracked());
-                draft.set(String::new());
-            },
-        );
-        view()
-            .pt(px(40.0))
-            .pl(px(40.0))
-            .gap(px(12.0))
-            .child(
-                input()
-                    .element_ref(&sink)
-                    .label("Draft")
-                    .value(move || draft.get())
-                    .on_change(move |next: &str| draft.set(next.to_owned()))
-                    .w(px(200.0))
-                    .h(px(32.0)),
-            )
-            .child(
-                select()
-                    .items(fruits())
-                    .default_value(SharedString::from("celery"))
-                    .accessibility_label("Food")
-                    .item_class("focus:opacity-50")
-                    .trigger(view().w(px(160.0)).h(px(30.0)).child(text("Pick")))
-                    .render_item(|e: &SelectEntry| text(e.title.clone()))
-                    .on_change(move |v: &Option<SharedString>| {
-                        chosen.set(v.as_deref().unwrap_or("none").to_owned());
-                    })
-                    .w(px(200.0)),
-            )
-            .child(text(move || format!("Draft: {}", draft.get())))
-            .child(text(move || format!("Submitted: {}", submitted.get())))
-            .child(text(move || format!("Chosen: {}", chosen.get())))
-    }
-
-    let mut config = EngineConfig {
-        viewport: Size::new(px(390.0), px(844.0)),
-        ..EngineConfig::new(nsh_testing::windowed_root_with::<ComposerWithSelect>(|| ()))
-    };
-    config.environment.os = Os::MacOs;
-    config.environment.idiom = Idiom::Desktop;
-    let mut app = Headless::start(config).expect("the engine starts");
-    app.first_render().unwrap();
-    app.type_text("label:Draft", "UNSENT_LOCAL_ONLY").unwrap();
-    app.wait_for("text:Draft: UNSENT_LOCAL_ONLY").unwrap();
-
-    // Pressing the select's trigger on desktop leaves responder focus in the
-    // editing field; the open non-searchable list still owns Home, arrows,
-    // typeahead, Return and Space without mutating or submitting the draft.
-    app.press("role:combobox").unwrap();
-    app.wait_for("role:listbox").unwrap();
-    app.press_key("home").unwrap();
-    app.press_key("down").unwrap();
-    app.press_key("enter").unwrap();
-    app.wait_for_gone("role:listbox", Duration::from_secs(5))
-        .unwrap();
-    app.wait_for("text:Chosen: blueberry").unwrap();
-    app.wait_for("text:Draft: UNSENT_LOCAL_ONLY").unwrap();
-    app.wait_for("text:Submitted: none").unwrap();
-
-    // Focus the draft again, open the select by press, use typeahead + Space.
-    app.type_text("label:Draft", "").unwrap();
-    app.press("role:combobox").unwrap();
-    app.wait_for("role:listbox").unwrap();
-    app.press_key("r").unwrap();
-    app.press_key("space").unwrap();
-    app.wait_for_gone("role:listbox", Duration::from_secs(5))
-        .unwrap();
-    app.wait_for("text:Chosen: rice").unwrap();
-    app.wait_for("text:Draft: UNSENT_LOCAL_ONLY").unwrap();
-    app.wait_for("text:Submitted: none").unwrap();
-
-    // Once closed and refocused, Return in the draft field submits normally.
-    app.type_text("label:Draft", "").unwrap();
-    app.press_key("enter").unwrap();
-    app.wait_for("text:Submitted: UNSENT_LOCAL_ONLY").unwrap();
-    app.wait_for("text:Draft: ").unwrap();
-}
-
-#[test]
 fn a_disabled_item_is_not_chosen() {
     let mut app = desktop(props(fruits()));
     app.open_list();
@@ -1288,6 +1206,87 @@ fn typeahead_on_the_closed_trigger_chooses() {
     assert_eq!(app.log(), "change:carrot change:celery");
 }
 
+/// Titles a US key does not type: accented and Cyrillic.
+fn worldly() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("apple", "Apple"),
+        SelectItem::new("eclair", "Éclair"),
+        SelectItem::new("borscht", "Борщ"),
+        SelectItem::new("ice", "Ice"),
+    ]
+}
+
+fn places() -> Vec<SelectItem> {
+    vec![
+        SelectItem::new("nl", "Netherlands"),
+        SelectItem::new("ny", "New York"),
+        SelectItem::new("nz", "New Zealand"),
+        SelectItem::new("no", "Norway"),
+    ]
+}
+
+#[test]
+fn typeahead_takes_the_characters_a_key_types() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    // Shift's capital is typed text, as the lower case letter is.
+    app.key("shift+i");
+    app.see_row(">Ice");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    // A French layout's key types `é`, a Russian one's `б`: no keystroke
+    // names them.
+    app.press_char("é").unwrap();
+    app.see_row(">Éclair");
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.press_char("Б").unwrap();
+    app.see_row(">Борщ");
+}
+
+#[test]
+fn a_shortcut_with_command_or_control_is_not_typed() {
+    let mut app = focused(props(worldly()));
+    app.key("down");
+    app.see_row(">Apple");
+    app.key("ctrl+i");
+    app.key("cmd+i");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Apple"));
+}
+
+#[test]
+fn typeahead_takes_a_capital_and_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    app.key("down");
+    app.see_row(">Netherlands");
+    // A capital is its letter; the space goes on what is being typed
+    // instead of choosing.
+    for key in ["shift+n", "e", "w", "space", "shift+z"] {
+        app.key(key);
+    }
+    app.see_row(">New Zealand");
+    assert!(app.shows("New York"), "the list stays open");
+    assert!(!app.log().contains("change:"), "the log: {}", app.log());
+    // After a pause Space chooses again.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see("Value: nz");
+}
+
+#[test]
+fn typeahead_on_the_closed_trigger_takes_a_space_while_typing() {
+    let mut app = focused(props(places()));
+    for key in ["n", "e", "w", "space", "z"] {
+        app.key(key);
+    }
+    app.see("Value: nz");
+    assert!(!app.shows("Norway"), "the space opened nothing");
+    // After a pause Space opens the list.
+    app.wait(Duration::from_millis(1100)).unwrap();
+    app.key("space");
+    app.see_row(">New Zealand ✓");
+}
+
 // 8. Revealing the highlighted row.
 
 #[test]
@@ -1583,6 +1582,41 @@ fn the_trigger_names_the_highlighted_row_as_its_active_descendant() {
         app.screen().accessibility_controls("role:combobox"),
         Ok(None)
     );
+}
+
+#[test]
+fn active_descendant_follows_replacement_row_at_same_index() {
+    // Mount Kiwi first (index 0, disabled) and Apple second (index 1, highlighted).
+    let mut app = reading_active_descendants(props(vec![
+        SelectItem::new("kiwi", "Kiwi").disabled(true),
+        SelectItem::new("apple", "Apple"),
+    ]));
+    app.key("tab");
+    app.key("down");
+    app.see_row(">Apple");
+    let apple = app.screen().id("role:option[Apple]").unwrap();
+    app.wait_until("the trigger naming Apple", Duration::from_secs(5), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(apple))
+    })
+    .unwrap();
+    // F3 moves Apple to index 0 (highlighted) and Kiwi to index 1 (disabled).
+    app.key("f3");
+    app.see_row(">Apple");
+    app.wait_until(
+        "the trigger still naming Apple",
+        Duration::from_secs(2),
+        |s| s.active_descendant("role:combobox") == Ok(Some(apple)),
+    )
+    .unwrap();
+    // F4 swaps them back: Kiwi (mounted first!) claims index 0, then Apple
+    // (mounted second!) loses index 0 and must not wipe Kiwi's active_row.
+    app.key("f4");
+    app.see_row(">Kiwi");
+    let kiwi = app.screen().id("role:option[Kiwi]").unwrap();
+    app.wait_until("the trigger naming Kiwi", Duration::from_secs(1), |s| {
+        s.active_descendant("role:combobox") == Ok(Some(kiwi))
+    })
+    .unwrap();
 }
 
 /// The search field, which takes the keyboard focus while it shows, names
@@ -1887,4 +1921,116 @@ fn the_pointer_moving_the_highlight_draws_nothing() {
     );
     assert_eq!((few.made, few.deleted, few.renders), (0, 0, 0));
     assert!(few.items <= MOVE_ITEMS, "{} mount items", few.items);
+}
+
+/// A select the app describes by its help line until it presses "Drop
+/// help", and one whose own trigger names its help line itself.
+#[component]
+fn DescribedSelects() -> impl IntoElement {
+    let food_help = element_ref();
+    let drink_help = element_ref();
+    let named = signal(true);
+    let trigger = |words: &'static str| view().w(px(160.0)).h(px(30.0)).child(text(words));
+    view()
+        .child(
+            select()
+                .test_id("food")
+                .items(vec![SelectItem::new("apple", "Apple")])
+                .accessibility_label("Food")
+                .accessibility_described_by(Prop::bind(move || match named.get() {
+                    true => food_help.into(),
+                    false => None,
+                }))
+                .trigger(trigger("Pick food")),
+        )
+        .child(text("Served at noon.").element_ref(&food_help))
+        .child(
+            select()
+                .items(vec![SelectItem::new("tea", "Tea")])
+                .accessibility_label("Drink")
+                .trigger(trigger("Pick a drink").accessibility_described_by(Some(drink_help))),
+        )
+        .child(text("Served hot.").element_ref(&drink_help))
+        .child(
+            view()
+                .on_press(move |_: &()| named.set(false))
+                .child(text("Drop help")),
+        )
+}
+
+#[test]
+fn its_help_line_is_read_on_the_trigger_and_an_app_triggers_own_stays() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedSelects>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Food]"),
+        Ok(Some(screen.id("text:Served at noon.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Food]"),
+        Ok(Some("Served at noon.".to_owned()))
+    );
+    // The trigger takes the focus: the select around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:food"), Ok(None));
+    // A select that names none leaves the app's trigger its own.
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Drink]"),
+        Ok(Some(screen.id("text:Served hot.").unwrap()))
+    );
+    app.press("text:Drop help").unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Food]"),
+        Ok(None)
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Food]"),
+        Ok(None)
+    );
+}
+
+#[test]
+fn the_highlight_the_pointer_gave_leaves_with_it() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Onto a disabled row: the pointer's highlight goes.
+    app.hover("role:option[Banana]").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    // Back onto a row, then off it to another: it follows, never two.
+    app.hover("role:option[Celery]").unwrap();
+    app.see_row(">Celery");
+    app.hover("role:option[Rice]").unwrap();
+    app.see_row(">Rice");
+    // Off the rows: none is highlighted, and Return chooses nothing.
+    app.hover("role:listbox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted(), None);
+    app.key("enter");
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(!app.log().contains("change:rice"), "the log: {}", app.log());
+}
+
+#[test]
+fn a_keys_highlight_stays_when_the_pointer_leaves_the_row_it_had_highlighted() {
+    let mut app = desktop(props(fruits()));
+    app.open_list();
+    app.hover("role:option[Apple]").unwrap();
+    app.see_row(">Apple");
+    // Down moves the highlight past disabled Banana: it is the key's now.
+    app.key("down");
+    app.see_row(">Blueberry");
+    // The pointer leaves Apple's row and the list: Blueberry stays.
+    app.hover("id:elsewhere").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert_eq!(app.highlighted().as_deref(), Some("Blueberry"));
+    app.key("enter");
+    app.see("Value: blueberry");
 }

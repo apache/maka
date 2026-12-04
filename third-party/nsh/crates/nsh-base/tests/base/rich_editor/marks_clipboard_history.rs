@@ -89,10 +89,12 @@ fn LimitedFilePaste() -> impl IntoElement {
                         .collect();
                     let state = document.state();
                     result.set(format!(
-                        "doc={:?} caret={} read={read:?} over={over:?} uris={:?}",
+                        "doc={:?} caret={} read={read:?} over={over:?} uris={:?} text={:?} html={:?}",
                         doc_text(state.doc()),
                         state.selection().from(),
-                        files.uris
+                        files.uris,
+                        files.text,
+                        files.html
                     ));
                 }),
         )
@@ -115,7 +117,7 @@ fn files_over_the_paste_limit_are_reported_without_inserting_their_text() {
     app.wait_for("original").unwrap();
     app.paste("id:editor", &paste).unwrap();
     app.wait_for(
-        r#"doc="original" caret=1 read=[] over=[("large.pdf", "application/pdf", 3)] uris=[]"#,
+        r#"doc="original" caret=1 read=[] over=[("large.pdf", "application/pdf", 3)] uris=[] text="large.pdf" html="""#,
     )
     .unwrap();
     paste
@@ -124,7 +126,27 @@ fn files_over_the_paste_limit_are_reported_without_inserting_their_text() {
     paste.uris.push("file:///note".into());
     app.paste("id:editor", &paste).unwrap();
     app.wait_for(
-        r#"doc="original" caret=1 read=[("ok", [4, 5])] over=[("large.pdf", "application/pdf", 3)] uris=["file:///note"]"#,
+        r#"doc="original" caret=1 read=[("ok", [4, 5])] over=[("large.pdf", "application/pdf", 3)] uris=["file:///note"] text="large.pdf" html="""#,
+    )
+    .unwrap();
+}
+
+#[test]
+fn text_pasted_with_files_reaches_the_app() {
+    use nsh_core::PastedFile;
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        LimitedFilePaste,
+    >()))
+    .unwrap();
+    let mut paste = PasteEvent::new("A1\tB1");
+    paste.html = "<table><tr><td>A1</td><td>B1</td></tr></table>".into();
+    paste
+        .files
+        .push(PastedFile::new("image.png", "image/png", vec![7]));
+    app.wait_for("original").unwrap();
+    app.paste("id:editor", &paste).unwrap();
+    app.wait_for(
+        r#"doc="original" caret=1 read=[("image.png", [7])] over=[] uris=[] text="A1\tB1" html="<table><tr><td>A1</td><td>B1</td></tr></table>""#,
     )
     .unwrap();
 }

@@ -59,5 +59,54 @@
       "weekdaysShort": ["Paz", "Pzt", "Sal", "Çar", "Per", "Cum", "Cmt"]
     },
     "cjk": false
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} ve {1}", "pair": "{0} ve {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} ve {1}", "pair": "{0} ve {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} veya {1}", "pair": "{0} veya {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} veya {1}", "pair": "{0} veya {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} veya {1}", "pair": "{0} veya {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"},
+      "short": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"},
+      "narrow": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"other": "{0} saniye önce"}, "future": {"other": "{0} saniye sonra"}, "relative": {"0": "şimdi"}},
+      "minute": {"past": {"other": "{0} dakika önce"}, "future": {"other": "{0} dakika sonra"}, "relative": {"0": "bu dakika"}},
+      "hour": {"past": {"other": "{0} saat önce"}, "future": {"other": "{0} saat sonra"}, "relative": {"0": "bu saat"}},
+      "day": {"past": {"other": "{0} gün önce"}, "future": {"other": "{0} gün sonra"}, "relative": {"0": "bugün", "1": "yarın", "2": "öbür gün", "-2": "evvelsi gün", "-1": "dün"}},
+      "week": {"past": {"other": "{0} hafta önce"}, "future": {"other": "{0} hafta sonra"}, "relative": {"0": "bu hafta", "1": "gelecek hafta", "-1": "geçen hafta"}},
+      "month": {"past": {"other": "{0} ay önce"}, "future": {"other": "{0} ay sonra"}, "relative": {"0": "bu ay", "1": "gelecek ay", "-1": "geçen ay"}},
+      "quarter": {"past": {"other": "{0} çeyrek önce"}, "future": {"other": "{0} çeyrek sonra"}, "relative": {"0": "bu çeyrek", "1": "gelecek çeyrek", "-1": "geçen çeyrek"}},
+      "year": {"past": {"other": "{0} yıl önce"}, "future": {"other": "{0} yıl sonra"}, "relative": {"0": "bu yıl", "1": "gelecek yıl", "-1": "geçen yıl"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0} sn. önce"}, "future": {"other": "{0} sn. sonra"}, "relative": {"0": "şimdi"}},
+      "minute": {"past": {"other": "{0} dk. önce"}, "future": {"other": "{0} dk. sonra"}, "relative": {"0": "bu dakika"}},
+      "hour": {"past": {"other": "{0} sa. önce"}, "future": {"other": "{0} sa. sonra"}, "relative": {"0": "bu saat"}},
+      "day": {"past": {"other": "{0} gün önce"}, "future": {"other": "{0} gün sonra"}, "relative": {"0": "bugün", "1": "yarın", "2": "öbür gün", "-2": "evvelsi gün", "-1": "dün"}},
+      "week": {"past": {"other": "{0} hf. önce"}, "future": {"other": "{0} hf. sonra"}, "relative": {"0": "bu hf.", "1": "gelecek hf.", "-1": "geçen hf."}},
+      "month": {"past": {"other": "{0} ay önce"}, "future": {"other": "{0} ay sonra"}, "relative": {"0": "bu ay", "1": "gelecek ay", "-1": "geçen ay"}},
+      "quarter": {"past": {"other": "{0} çyr. önce"}, "future": {"other": "{0} çyr. sonra"}, "relative": {"0": "bu çyr.", "1": "gelecek çyr.", "-1": "geçen çyr."}},
+      "year": {"past": {"other": "{0} yıl önce"}, "future": {"other": "{0} yıl sonra"}, "relative": {"0": "bu yıl", "1": "gelecek yıl", "-1": "geçen yıl"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0} sn. önce"}, "future": {"other": "{0} sn. sonra"}, "relative": {"0": "şimdi"}},
+      "minute": {"past": {"other": "{0} dk. önce"}, "future": {"other": "{0} dk. sonra"}, "relative": {"0": "bu dakika"}},
+      "hour": {"past": {"other": "{0} sa. önce"}, "future": {"other": "{0} sa. sonra"}, "relative": {"0": "bu saat"}},
+      "day": {"past": {"other": "{0} gün önce"}, "future": {"other": "{0} gün sonra"}, "relative": {"0": "bugün", "1": "yarın", "2": "öbür gün", "-2": "evvelsi gün", "-1": "dün"}},
+      "week": {"past": {"other": "{0} hf. önce"}, "future": {"other": "{0} hf. sonra"}, "relative": {"0": "bu hf.", "1": "gelecek hf.", "-1": "geçen hf."}},
+      "month": {"past": {"other": "{0} ay önce"}, "future": {"other": "{0} ay sonra"}, "relative": {"0": "bu ay", "1": "gelecek ay", "-1": "geçen ay"}},
+      "quarter": {"past": {"other": "{0} çyr. önce"}, "future": {"other": "{0} çyr. sonra"}, "relative": {"0": "bu çyr.", "1": "gelecek çyr.", "-1": "geçen çyr."}},
+      "year": {"past": {"other": "{0} yıl önce"}, "future": {"other": "{0} yıl sonra"}, "relative": {"0": "bu yıl", "1": "gelecek yıl", "-1": "geçen yıl"}}
+    }
   }
 }

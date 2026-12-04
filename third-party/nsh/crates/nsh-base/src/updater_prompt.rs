@@ -182,7 +182,12 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                             .value(value.unwrap_or(0.0))
                             .indeterminate(value.is_none())
                             .track_style(|s| s.h(px(6.0)).rounded_full().overflow_hidden())
-                            .indicator_style(|s| s.h_full().rounded_full())
+                            // Unknown size (before the first response): an empty track, not
+                            // Progress's full-width indicator.
+                            .indicator_style(move |s| match value {
+                                Some(_) => s.h_full().rounded_full(),
+                                None => s.h_full().rounded_full().w(px(0.0)),
+                            })
                             .track_class("bg-muted")
                             .indicator_class("bg-primary"),
                     )
@@ -193,6 +198,8 @@ fn prompt_view(prompt: UpdatePrompt) -> impl IntoElement {
                             .child(
                                 text(progress_label(received, total))
                                     .flex_1()
+                                    // Digits of one width: the label does not jitter as bytes arrive.
+                                    .tabular_nums()
                                     .text_xs()
                                     .text_color(move || theme().muted_foreground),
                             )

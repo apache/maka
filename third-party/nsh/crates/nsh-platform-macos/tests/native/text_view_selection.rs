@@ -45,6 +45,7 @@ const QUOTE_NEEDLE: &str = "安全感";
 
 static SELECTED: Mutex<String> = Mutex::new(String::new());
 static MARKDOWN: Mutex<String> = Mutex::new(String::new());
+static DRAG_LOG: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 #[component]
 fn Page() -> impl IntoElement {
@@ -61,6 +62,10 @@ fn Page() -> impl IntoElement {
             ])
             .on_selection_change(move |e: &TextViewSelectionEvent| {
                 *SELECTED.lock().unwrap() = e.text.to_string();
+                DRAG_LOG
+                    .lock()
+                    .unwrap()
+                    .push((e.text.to_string(), e.dragging));
                 let md = doc_ref
                     .api::<TextViewApi>()
                     .map(|r| {
@@ -203,6 +208,7 @@ fn send_cmd_c(window: &NSWindow, app: &NSApplication) {
 pub(super) fn run() {
     *SELECTED.lock().unwrap() = String::new();
     *MARKDOWN.lock().unwrap() = String::new();
+    DRAG_LOG.lock().unwrap().clear();
 
     let mtm = MainThreadMarker::new().unwrap();
     let app = NSApplication::sharedApplication(mtm);
@@ -348,11 +354,22 @@ pub(super) fn run() {
         c.origin.y + c.size.height * 0.5,
     );
     let c_end = NSPoint::new(c.origin.x + c.size.width + 20.0, c.origin.y - 12.0);
+    DRAG_LOG.lock().unwrap().clear();
     drag_window_points(&window, &app, c_start, c_end);
     let code_sel = SELECTED.lock().unwrap().clone();
     assert!(
         code_sel.contains("answer") && !code_sel.contains("RunAction"),
         "code block overshoot drag leaked floating action label: {code_sel:?}"
+    );
+    let drag_events = DRAG_LOG.lock().unwrap().clone();
+    assert!(
+        drag_events.iter().any(|(t, d)| !t.is_empty() && *d),
+        "expected dragging=true during macOS AppKit drag, got {drag_events:?}"
+    );
+    assert_eq!(
+        drag_events.last(),
+        Some(&(code_sel.clone(), false)),
+        "expected dragging=false after macOS LeftMouseUp, got {drag_events:?}"
     );
 
     surface.stop();

@@ -136,6 +136,7 @@ export function createComposerCompletion(options: Options) {
   const queryInput = signal<ComposerEditor | null>(null);
   const querySelection = signal<Selection>({ start: 0, end: 0 });
   const queryComposing = signal(false);
+  const queryFocused = signal(false);
   const opened = signal<Read | null>(null);
   const rows = signal<Row[]>([]);
   const selected = signal(0);
@@ -946,11 +947,13 @@ export function createComposerCompletion(options: Options) {
           selection: querySelection,
           setSelection: (selection) => querySelection.set(selection),
           composing: queryComposing,
+          focused: queryFocused,
         }),
       );
       querySelection.set({ start: 0, end: 0 });
       node.focus();
     },
+    queryFocused,
     querySelection(event: Selection) {
       querySelection.set({ ...event });
     },
@@ -1004,6 +1007,7 @@ export type ComposerCompletionView = Pick<
   | 'list'
   | 'query'
   | 'queryComposition'
+  | 'queryFocused'
   | 'queryInput'
   | 'queryPlaceholder'
   | 'querySelection'
@@ -1046,6 +1050,8 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
             <Icon name="search" color={C.muted} />
             <Input
               ref={state.queryInput}
+              onFocus={() => state.queryFocused.set(true)}
+              onBlur={() => state.queryFocused.set(false)}
               value={state.query()}
               onChange={({ value: text }) => state.query.set(text)}
               onSelectionChange={state.querySelection}

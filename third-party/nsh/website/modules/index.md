@@ -41,6 +41,7 @@ Types are generated from the runtime: `nsh init`, `nsh build`, `nsh dev` and `ns
 | `nsh/web` | `Head` (the page's title, description and metadata, for search engines and link previews) | [nsh/web](./nsh-web.md) |
 | `nsh/i18n` | `t`, `setLocale`, `availableLocales`, `addTranslations` (the app's translations and the language it shows) | [nsh/i18n](./nsh-i18n.md) |
 | `nsh/updater` | `checkForUpdate`, `downloadUpdate`, `installAndRestart`, `installOnQuit` (a packaged app updates itself) | [nsh/updater](./nsh-updater.md) |
+| `nsh/test` | `test`, `describe`, `beforeEach`, `afterEach`, `beforeAll`, `afterAll`, `expect`, `open`, the `App` type (an app a test opens and drives); imported by test files only, which `nsh test` runs | [Testing](../docs/testing-and-trace.md#tests-with-nsh-test) |
 | Standard modules | `buffer`, `console`, `crypto`, `fs/promises`, `net`, `os`, `path`, `process`, `url`, `websocket`, `zlib` | [Standard modules](./standard-modules.md) |
 | Globals | `fetch`, `URL`, `TextEncoder`, `Blob`, `FormData`, `AbortController`, `Intl`, timers, `console`, `requestAnimationFrame`, ... (no import) | [Global APIs](./globals.md) |
 

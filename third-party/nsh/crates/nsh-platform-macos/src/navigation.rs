@@ -18,7 +18,9 @@
 //! with the content laid out below it; it is kept above the content. The
 //! other header items (the native header's slots on iOS and Android) stay
 //! hidden. Under the app's content each screen has an opaque backdrop in
-//! the window's color, so a screen sliding over another hides it.
+//! the window's color, so a screen sliding over another hides it; a page
+//! with `contentBackground={false}` has none (its backdrop is laid out empty), and
+//! what is under the stack shows through it.
 //!
 //! Going back (Escape, Option+Left, Command+[, the mouse's back button;
 //! Escape in a focused text field or web view only leaves it unless its
@@ -445,16 +447,18 @@ fn report(
 /// detached (a text field of a screen that is gone would keep typing),
 /// giving it to the root of its window.
 pub(crate) fn drop_focus(surface: &Surface, view: &NSView) {
-    let Some(window) = view.window() else { return };
-    let Some(responder) = window.firstResponder() else {
+    let Some(window) = view.window().map(crate::popup::key_window) else {
+        return;
+    };
+    let Some(responder) = crate::popup::focus_window(&window).firstResponder() else {
         return;
     };
     if responder
         .downcast_ref::<NSView>()
-        .is_some_and(|r| r.isDescendantOf(view))
+        .is_some_and(|r| crate::view::is_descendant(r, view))
     {
         let root = crate::window::root_in(surface, &window).unwrap_or_else(|| surface.root.clone());
-        window.makeFirstResponder(Some(root.ns()));
+        crate::popup::make_first_responder(&window, Some(root.ns()));
     }
 }
 
@@ -478,9 +482,9 @@ fn modal_host(surface: &Surface, id: NodeId, config: &ModalConfig) -> NshView {
 /// responder's nearest view of ours.
 fn focused(root: &NshView) -> Option<objc2::rc::Weak<ViewObj>> {
     let root = root.ns();
-    let responder = root.window()?.firstResponder()?;
+    let responder = crate::popup::focus_window(&*root.window()?).firstResponder()?;
     let mut at = responder.downcast::<NSView>().ok()?;
-    if !at.isDescendantOf(root) {
+    if !crate::view::is_descendant(&at, root) {
         return None;
     }
     while &*at != root {
@@ -514,10 +518,10 @@ fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak
     let root = crate::window::root_in(surface, &window).unwrap_or_else(|| surface.root.clone());
     // Nothing else took it meanwhile: the root, or the window itself,
     // holds it.
-    let at_root = window
+    let at_root = crate::popup::focus_window(&window)
         .firstResponder()
         .is_none_or(|r| r.downcast_ref::<NSView>().is_none_or(|v| v == root.ns()));
-    if !at_root || view.ns().window().is_none() || !view.ns().isDescendantOf(scope) {
+    if !at_root || view.ns().window().is_none() || !view.is_within(scope) {
         return;
     }
     if view.kind() == ViewKind::Input {
@@ -530,7 +534,7 @@ fn restore_focus(surface: &Surface, scope: &NSView, view: Option<objc2::rc::Weak
             crate::text_input::focus(&view);
         }
     } else if crate::input::is_key_stop(&view) {
-        window.makeFirstResponder(Some(view.ns()));
+        crate::popup::make_first_responder(&window, Some(view.ns()));
     }
 }
 
@@ -711,6 +715,12 @@ impl ScreenNav {
         let (w, h) = {
             let f = self.view.state().frame;
             (f.size.width.0, f.size.height.0)
+        };
+        // `contentBackground={false}`: none, so what is under the stack shows through.
+        let (w, h) = if self.config.content_background {
+            (w, h)
+        } else {
+            (0.0, 0.0)
         };
         if self.backdrop_size != (w, h) {
             self.backdrop_size = (w, h);
@@ -1278,7 +1288,7 @@ impl Nav {
                 && n.focus_before
                     .as_ref()
                     .and_then(|w| w.load())
-                    .is_some_and(|v| v.isDescendantOf(view.ns()))
+                    .is_some_and(|v| crate::view::is_descendant(&v, view.ns()))
             {
                 n.focus_before = focus_before.clone();
             }
@@ -1550,7 +1560,7 @@ pub(crate) fn default_back(surface: &Rc<Surface>) {
 fn focused_field(root: &NshView) -> bool {
     root.ns()
         .window()
-        .and_then(|w| w.firstResponder())
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
         .is_some_and(|r| r.downcast_ref::<NSText>().is_some())
 }
 
@@ -1595,7 +1605,7 @@ pub(crate) fn key_pressed(surface: &Rc<Surface>, event: &NSEvent) -> bool {
             return true;
         }
         if let Some(window) = root.ns().window() {
-            window.makeFirstResponder(Some(root.ns()));
+            crate::popup::make_first_responder(&window, Some(root.ns()));
         }
         return true;
     }

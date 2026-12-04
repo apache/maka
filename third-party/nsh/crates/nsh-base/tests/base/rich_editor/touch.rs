@@ -149,4 +149,374 @@ fn typed_selection_handle_styles_merge_in_order_the_later_winning() {
         .collect();
     assert!(sizes.contains(&(23.0, 17.0)), "the start's knob: {sizes:?}");
     assert!(sizes.contains(&(17.0, 17.0)), "the end's knob: {sizes:?}");
+    // The stems take the knobs' paint, not their size: each is still the
+    // line's height.
+    let plain = {
+        let mut app = phone(paragraphs(&[LINE]));
+        let at = char_point(&app, LINE, 7);
+        app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+        stems(&app)
+    };
+    let stems = stems(&app);
+    assert_eq!(stems.len(), 2, "{stems:?}");
+    assert_eq!(
+        stems.iter().map(|b| b.size).collect::<Vec<_>>(),
+        plain.iter().map(|b| b.size).collect::<Vec<_>>()
+    );
+}
+
+/// The stems of the selection handles on screen (their clipping boxes, 2
+/// points wide), from left to right.
+fn stems(app: &Headless) -> Vec<Bounds<Points>> {
+    let mut stems: Vec<_> = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .filter(|n| n.clips && n.bounds.size.width == px(2.0))
+        .map(|n| n.bounds)
+        .collect();
+    stems.sort_by(|a, b| a.origin.x.0.total_cmp(&b.origin.x.0));
+    stems
+}
+
+#[test]
+fn a_selection_handle_on_ios_has_a_stem_along_the_end_s_line() {
+    let mut app = phone(paragraphs(&[LINE]));
+    assert!(stems(&app).is_empty());
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    assert_eq!(selection(&app), (7, 11));
+    let stems = stems(&app);
+    assert_eq!(stems.len(), 2, "a stem at each end: {stems:?}");
+    let (start, end) = (stems[0], stems[1]);
+    // Both along the one line, the line's height, the start's before the
+    // word and the end's after it.
+    assert_eq!(start.origin.y, end.origin.y);
+    assert_eq!(start.size.height, end.size.height);
+    assert!(start.size.height > px(10.0), "{start:?}");
+    assert!(
+        start.origin.x < at.x && at.x < end.origin.x,
+        "{stems:?} {at:?}"
+    );
+}
+
+#[test]
+fn a_selection_handle_on_android_is_a_knob_alone() {
+    let mut app = start_with(paragraphs(&[LINE]), Os::Android, false, Idiom::Phone);
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    assert_eq!(selection(&app), (7, 11));
+    assert_eq!(stems(&app), []);
+}
+
+/// The issue's editor (#4251): a phone's editor whose root has a little
+/// padding (and a border), in a padded view.
+#[component]
+fn PaddedRoot(props: HarnessProps) -> impl IntoElement {
+    use nsh_base::{rich_editor::view::RichEditorStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let mut styles = RichEditorStyles::default();
+    styles.root = Some(PartStyle(
+        StyleRefinement::default()
+            .min_h(px(96.0))
+            .px(px(12.0))
+            .py(px(8.0))
+            .border_2()
+            .into(),
+    ));
+    let session = props.session.clone().expect("a session");
+    let sel = {
+        let session = session.clone();
+        move || {
+            let state = session.state();
+            let s = state.selection();
+            format!("{}-{}", s.from(), s.to())
+        }
+    };
+    let shown = signal(sel());
+    view()
+        .p(px(16.0))
+        .child(
+            view().test_id("editor").w(px(360.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .styles(styles)
+                    .w_full()
+                    .on_selection_change(move |_: &_| shown.set(sel())),
+            ),
+        )
+        .child(text(move || format!("Sel {}", shown.get())))
+        .child(text("Ready"))
+}
+
+fn padded_phone(doc: Value) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<PaddedRoot>(move || {
+            HarnessProps {
+                session: Some(session(doc.clone())),
+            }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    config.environment.apple_keyboard = true;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+/// The knobs of the selection handles on screen (10 points square), from
+/// top to bottom, each with the part of it that shows: its box cut by the
+/// views around it that clip (`overflow: hidden`, scroll views).
+fn knobs(app: &Headless) -> Vec<(Bounds<Points>, Option<Bounds<Points>>)> {
+    let nodes = app.screen().layout_nodes();
+    let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|n| (n.id, n)).collect();
+    let mut knobs: Vec<_> = nodes
+        .iter()
+        .filter(|n| n.bounds.size == Size::new(px(10.0), px(10.0)))
+        .map(|n| {
+            let mut shown = Some(n.bounds);
+            let mut at = by_id.get(&n.parent);
+            while let Some(p) = at {
+                if p.clips || p.scroll.is_some() {
+                    shown = shown.and_then(|s| {
+                        let i = s.intersect(&p.bounds);
+                        (i.size.width > px(0.0) && i.size.height > px(0.0)).then_some(i)
+                    });
+                }
+                at = by_id.get(&p.parent);
+            }
+            (n.bounds, shown)
+        })
+        .collect();
+    knobs.sort_by(|a, b| a.0.origin.y.0.total_cmp(&b.0.origin.y.0));
+    knobs
+}
+
+/// A word on the first and only line selected: the start's knob above the
+/// line and the end's below it show whole, past the content box (#4251).
+#[test]
+fn the_knobs_of_a_selection_on_the_first_and_last_lines_show_whole() {
+    let mut app = padded_phone(paragraphs(&[LINE]));
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    let knobs = knobs(&app);
+    assert_eq!(knobs.len(), 2, "{knobs:?}");
+    let line = app
+        .screen()
+        .layout_nodes()
+        .into_iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == LINE))
+        .unwrap()
+        .bounds;
+    let (start, end) = (knobs[0], knobs[1]);
+    // Above the line and below it.
+    assert!(
+        start.0.origin.y + start.0.size.height <= line.origin.y + px(0.5),
+        "{start:?} {line:?}"
+    );
+    assert!(
+        end.0.origin.y >= line.origin.y + line.size.height - px(0.5),
+        "{end:?} {line:?}"
+    );
+    for (knob, shown) in knobs {
+        assert_eq!(shown, Some(knob), "the knob shows whole");
+    }
+    // The stems along the line, past the root's border and padding.
+    for stem in stems(&app) {
+        assert!(
+            (stem.origin.y - line.origin.y).0.abs() < 0.5,
+            "{stem:?} {line:?}"
+        );
+        assert!(
+            (stem.size.height - line.size.height).0.abs() < 0.5,
+            "{stem:?} {line:?}"
+        );
+    }
+    let stems = stems(&app);
+    assert!(
+        stems[0].origin.x < at.x + line.origin.x && at.x + line.origin.x < stems[1].origin.x,
+        "{stems:?}"
+    );
+}
+
+/// The same with lines above and below: the start's knob on the second
+/// line and the end's on the one before last show whole too, and over a
+/// multi-line selection the two are on different lines.
+#[test]
+fn the_knobs_of_a_selection_across_lines_show_whole() {
+    let lines = ["first line", LINE, "third line"];
+    let mut app = padded_phone(paragraphs(&lines));
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    app.choose_menu_item("Select All").unwrap();
+    let knobs = knobs(&app);
+    assert_eq!(knobs.len(), 2, "{knobs:?}");
+    assert!(
+        knobs[1].0.origin.y - knobs[0].0.origin.y > px(30.0),
+        "{knobs:?}"
+    );
+    for (knob, shown) in knobs {
+        assert_eq!(shown, Some(knob), "the knob shows whole");
+    }
+}
+
+/// A finger on the start's knob, hanging above the first line outside the
+/// content box, takes the handle: dragging it to the line's start grows the
+/// selection to the start of the text.
+#[test]
+fn the_start_s_knob_above_the_first_line_drags_its_end() {
+    use nsh_testing::{TouchAction, TouchPointer};
+
+    let mut app = padded_phone(paragraphs(&[LINE]));
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    assert_eq!(selection(&app), (7, 11));
+    let nodes = app.screen().layout_nodes();
+    let knob = knobs(&app)[0].0;
+    let knob = nodes.iter().find(|n| n.bounds == knob).unwrap();
+    // The knob's slot, in the handle: the view the finger lands on.
+    let slot = nodes.iter().find(|n| n.id == knob.parent).unwrap();
+    let handle = nodes.iter().find(|n| n.id == slot.parent).unwrap();
+    let down = Point::new(
+        knob.bounds.origin.x - handle.bounds.origin.x + knob.bounds.size.width / 2.0,
+        knob.bounds.origin.y - handle.bounds.origin.y + knob.bounds.size.height / 2.0,
+    );
+    let to = |dx: f32| Point::new(down.x + px(dx), down.y);
+    app.touch(&[TouchPointer::new(
+        1,
+        vec![
+            TouchAction::Down {
+                target: format!("view:{}", handle.id),
+                position: Some(down),
+            },
+            TouchAction::Move {
+                position: to(-10.0),
+            },
+            TouchAction::Move {
+                position: to(-30.0),
+            },
+            TouchAction::Move {
+                position: to(-60.0),
+            },
+            TouchAction::Move {
+                position: to(-200.0),
+            },
+            TouchAction::Up,
+        ],
+    )])
+    .unwrap();
+    assert_eq!(selection(&app), (1, 11));
+}
+
+/// A handle whose line scrolled out of the editor goes with it rather than
+/// being drawn over what is around the editor.
+#[test]
+fn a_handle_goes_when_its_line_scrolls_out_of_view() {
+    let mut lines = vec![LINE];
+    let filler: Vec<String> = (0..60).map(|i| format!("line {i}")).collect();
+    lines.extend(filler.iter().map(String::as_str));
+    let mut app = phone(paragraphs(&lines));
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    assert_eq!(selection(&app), (7, 11));
+    let tall = |app: &Headless| {
+        stems(app)
+            .into_iter()
+            .filter(|b| b.size.height > px(0.0))
+            .count()
+    };
+    assert_eq!(tall(&app), 2);
+    app.scroll("editor", px(200.0)).unwrap();
+    assert_eq!(selection(&app), (7, 11));
+    assert_eq!(tall(&app), 0, "{:?}", stems(&app));
+}
+
+/// A phone's editor whose root is rounded and bordered, with no padding:
+/// the root does not clip on a touch screen (the knobs hang out of it).
+#[component]
+fn RoundRoot(props: HarnessProps) -> impl IntoElement {
+    use nsh_base::{rich_editor::view::RichEditorStyles, text_view::PartStyle};
+    use nsh_core::element::StyleRefinement;
+
+    let mut styles = RichEditorStyles::default();
+    styles.root = Some(PartStyle(
+        StyleRefinement::default()
+            .min_h(px(96.0))
+            .rounded(px(24.0))
+            .border_1()
+            .into(),
+    ));
+    let session = props.session.clone().expect("a session");
+    let sel = {
+        let session = session.clone();
+        move || {
+            let state = session.state();
+            let s = state.selection();
+            format!("{}-{}", s.from(), s.to())
+        }
+    };
+    let shown = signal(sel());
+    view()
+        .p(px(16.0))
+        .child(
+            view().test_id("editor").w(px(360.0)).child(
+                rich_editor()
+                    .editor(session)
+                    .styles(styles)
+                    .w_full()
+                    .on_selection_change(move |_: &_| shown.set(sel())),
+            ),
+        )
+        .child(text(move || format!("Sel {}", shown.get())))
+        .child(text("Ready"))
+}
+
+/// A rounded root with no padding: the text clips to the root's rounded
+/// corners inside its border, as a root that clipped did, and the knobs
+/// of a selection on the first line still show whole (#4258).
+#[test]
+fn a_rounded_root_clips_the_text_to_its_corners() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<RoundRoot>(move || {
+            HarnessProps {
+                session: Some(session(paragraphs(&[LINE]))),
+            }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    config.environment.apple_keyboard = true;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    let nodes = app.screen().layout_nodes();
+    let by_id: std::collections::HashMap<_, _> = nodes.iter().map(|n| (n.id, n)).collect();
+    let line = nodes
+        .iter()
+        .find(|n| n.text.as_ref().is_some_and(|t| t.text.text == LINE))
+        .unwrap();
+    // The views around the text that clip: the innermost of them that is
+    // not a scroll view (the viewport) has the root's corners less its
+    // border.
+    let mut clipping = Vec::new();
+    let mut at = by_id.get(&line.parent);
+    while let Some(p) = at {
+        if p.clips && p.scroll.is_none() {
+            clipping.push(*p);
+        }
+        at = by_id.get(&p.parent);
+    }
+    let viewport = clipping.first().expect("a view clipping the text");
+    assert_eq!(viewport.corners, [px(23.0); 4], "{viewport:?}");
+
+    let at = char_point(&app, LINE, 7);
+    app.long_press_at(&format!("text:{LINE}"), at).unwrap();
+    let knobs = knobs(&app);
+    assert_eq!(knobs.len(), 2, "{knobs:?}");
+    for (knob, shown) in knobs {
+        assert_eq!(shown, Some(knob), "the knob shows whole");
+    }
 }

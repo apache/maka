@@ -201,6 +201,7 @@ text("Made with ")
 | `lineHeight` | 点 | `.line_height(px(..))` |
 | `letterSpacing` | 点 | `.letter_spacing(px(..))` |
 | `textAlign` | `"auto"`、`"left"`、`"center"`、`"right"`、`"justify"`、`"start"`、`"end"`：`left` 和 `right` 在从右到左时保持各自的一侧，`start` 和 `end` 跟随方向 | `.text_left()`、`.text_center()`、`.text_right()`、`.text_justify()` |
+| `textIndent` | 点，或相对字号的 `em`（`"2em"`）：每个段落第一行从起始边缩进的距离；负值按 0 处理（首行不向外悬挂） | `.text_indent(px(..))` |
 | `textAlignVertical` | `"auto"`、`"top"`、`"center"`、`"bottom"`：文字比所在框矮时的位置 | |
 | `textTransform` | `"none"`、`"uppercase"`、`"lowercase"`、`"capitalize"` | `.normal_case()`、`.uppercase()`、`.lowercase()`、`.capitalize()` |
 | `textDecorationLine` | `"none"`、`"underline"`、`"line-through"`、`"underline line-through"` | `.no_underline()`、`.underline()`、`.line_through()` |
@@ -272,7 +273,7 @@ text(move || total.get())
 
 Tailwind 类 `line-clamp-*`、`text-ellipsis` 和 `text-clip` 设置同样的键，`truncate`（`.truncate()`）是单行并以省略号截断；作为样式键，它们也能用在状态样式和变体中。
 
-`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
+`whitespace-nowrap`（`.whitespace_nowrap()`）让文本保持一行；加上 `overflow-hidden text-ellipsis` 时，这一行末尾显示省略号，与 `truncate` 相同。`text-pretty`（`.text_pretty()`）换行时不让末行只剩一两个字：末行短于宽度四分之一时，在不增加行数的前提下从上面几行挪字过来。`whitespace-normal`（`.whitespace_normal()`）按常规换行。设在视图上时，它们会像 CSS 的 `white-space` 一样作用到其中的文本：
 
 ```tsx tabs
 <Text class="text-pretty">{description}</Text>
@@ -317,7 +318,7 @@ text("Tab label").max_font_size_multiplier(1.3).text_size(px(13.0))
 text(order_number).select_text().selection_color(rgb(0x7c3aed))
 ```
 
-要在代码中复制（比如“复制”按钮），在 Rust 中使用 `set_clipboard(..)`，在 TSX 中使用 [`Clipboard`](../modules/nsh.md#clipboard)。
+要在代码中复制（比如“复制”按钮），在 Rust 中使用 `set_clipboard_text(..)`，在 TSX 中使用 [`Clipboard`](../modules/nsh.md#clipboard)。
 
 在终端宿主中，拖过可选择的 View 或 Text 即可按完整字素选择文本，双击选择一个词，三击选择其段落，双击或三击后继续拖动则按词或段落扩展选区，选中的 Cell 以反色显示。
 用 Ctrl+C、Ctrl+Shift+C、Ctrl+Insert、Alt+W 或 Cmd+C 复制，宿主通过 OSC 52 把文本发送到终端剪贴板。

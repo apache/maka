@@ -51,6 +51,17 @@ macro_rules! parts {
                     $( TextViewPart::$variant => self.$field.as_ref().map(|s| &s.0), )*
                 }
             }
+
+            /// A pending list run can stand in for its paragraphs only when no
+            /// part style hides content or changes what selection copies.
+            pub(crate) fn changes_copy(&self) -> bool {
+                use nsh_core::{StyleDecl, StyleKey};
+                [$( self.$field.as_ref(), )*].into_iter().flatten().any(|style|
+                    style.0.decls().iter().any(|decl| matches!(decl,
+                        StyleDecl::Set(StyleKey::UserSelect | StyleKey::Display | StyleKey::Visibility, _)
+                    ))
+                )
+            }
         }
     };
 }
@@ -314,6 +325,26 @@ where
         return Style::default();
     }
     Style::from_decls(decls.cloned())
+}
+
+/// `el` with `style`, the merged style of parts the component picks by
+/// its own state (a selected row's, a focused block's). A bound style
+/// follows typed styles only when it has some as the element is made
+/// ([`Element::inline_style`]), so a typed style of a part the state adds
+/// later would never apply: with `typed` (the app's part styles have typed
+/// styles), it is bound to follow them whenever they come
+/// ([`Element::state_inline_style`]). Without (a TSX app's), it binds as
+/// before, at no extra cost.
+pub(crate) fn state_part_style<E: Element>(
+    el: E,
+    typed: bool,
+    style: impl Fn() -> Style + 'static,
+) -> E {
+    if typed {
+        el.state_inline_style(style)
+    } else {
+        el.inline_style(style)
+    }
 }
 
 #[cfg(test)]

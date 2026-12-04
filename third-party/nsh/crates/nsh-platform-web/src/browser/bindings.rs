@@ -518,6 +518,19 @@ impl JsHost for Bindings {
         }
         made
     }
+    fn new_signal(&self, value: JsRaw) -> Result<(JsRaw, JsRaw), PropError> {
+        let value = Value(id(value));
+        let runtime = self
+            .reactive
+            .borrow()
+            .upgrade()
+            .ok_or_else(|| PropError("the app was disposed".into()))?;
+        let handle = runtime.rust_signal(value)?;
+        // JS makes the accessor and a writer holding only the handle
+        // (`false` once JS let the accessor go), as nsh-js's.
+        let pair = Value::checked(invoke(52, handle.0, 0, 0, 0.0))?;
+        Ok((owned(pair.index(0)?), owned(pair.index(1)?)))
+    }
     fn wrap(&self, instance: Rc<dyn ClassInstance>) -> Result<JsRaw, PropError> {
         let class = self.class_id(instance.def());
         let index = self.keep_instance(instance);

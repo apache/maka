@@ -177,8 +177,10 @@ export function DiffScreen(props: {
               </View>
             </View>
           )}
-          scrollPaddingTop={insets().top}
-          scrollPaddingBottom={props.canQuote ? quoteBarHeight() + bottom() + 8 : insets().bottom}
+          contentInset={{
+            top: insets().top,
+            bottom: props.canQuote ? quoteBarHeight() + bottom() + 8 : insets().bottom,
+          }}
           style={{ flex: 1, marginLeft: insets().left, marginRight: insets().right }}
         />
 

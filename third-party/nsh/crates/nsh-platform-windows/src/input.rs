@@ -83,22 +83,6 @@ use crate::{
 
 type Press = input::Press<NshView>;
 
-#[derive(Clone, Copy, PartialEq)]
-enum ActivationKey {
-    Enter,
-    Space,
-}
-
-impl ActivationKey {
-    fn from_vk(vk: u16) -> Option<Self> {
-        match vk {
-            0x0D => Some(Self::Enter),
-            0x20 => Some(Self::Space),
-            _ => None,
-        }
-    }
-}
-
 /// A pinch / rotation in progress.
 #[derive(Clone)]
 struct Transform {
@@ -329,7 +313,6 @@ pub(crate) struct Input {
     /// ([`PointerEvent::buttons`]): presses of the right, middle and side
     /// buttons hold no pointer.
     mouse_buttons: Cell<u8>,
-    keyboard_press: RefCell<Option<(ActivationKey, Press)>>,
     /// Two fingers pinching / rotating on the touchscreen.
     two: RefCell<Option<TwoFinger>>,
     /// A pinch by Ctrl + wheel (or a precision touchpad's pinch), with the
@@ -584,16 +567,18 @@ thread_local! {
 
 /// Runs `f` on this (main) thread after `ms` milliseconds, from the
 /// message loop (a thread timer: no window and no frames needed).
-pub(crate) fn after_ms(ms: u64, f: impl FnOnce() + 'static) {
+/// Returns `false` if `SetTimer` fails.
+pub(crate) fn after_ms(ms: u64, f: impl FnOnce() + 'static) -> bool {
     use windows::Win32::UI::WindowsAndMessaging::SetTimer;
     // SAFETY: a thread timer with a callback; `on_timer` only touches this
     // thread's table.
     let id = unsafe { SetTimer(None, 0, ms.min(u32::MAX as u64) as u32, Some(on_timer)) };
     if id == 0 {
         log::warn!(target: "nsh::input", "SetTimer failed");
-        return;
+        return false;
     }
     TIMERS.with(|t| t.borrow_mut().insert(id, Box::new(f)));
+    true
 }
 
 unsafe extern "system" fn on_timer(
@@ -634,182 +619,6 @@ pub(crate) fn reset(surface: &Surface) {
     input.raw.borrow_mut().clear();
     input.gestures.borrow_mut().clear();
     input.js_block.set(false);
-}
-
-/// Ends a removed subtree's pointer captures before its node ids can be reused.
-pub(crate) fn removing(surface: &Rc<Surface>, cell: &NshView) {
-    let inside = |view: &NshView| {
-        let mut current = Some(view.clone());
-        while let Some(view) = current {
-            if view == *cell {
-                return true;
-            }
-            current = view.parent_view();
-        }
-        false
-    };
-    let input = &surface.input;
-    let mut ids = FxHashSet::default();
-    let mut pending = vec![cell.clone()];
-    while let Some(view) = pending.pop() {
-        ids.insert(view.id());
-        crate::file_drop::invalidate(surface, view.id());
-        pending.extend(view.child_views());
-    }
-    let keys: Vec<_> = input
-        .pointers
-        .borrow()
-        .iter()
-        .filter(|p| {
-            inside(&p.target)
-                || p.press
-                    .as_ref()
-                    .is_some_and(|press| inside(&press.view) || ids.contains(&press.node))
-                || p.item.as_ref().is_some_and(|item| {
-                    inside(item.view()) || matches!(item, Item::Area(_, target) if inside(target))
-                })
-                || p.candidates.iter().any(|(view, _)| inside(view))
-                || p.pressed.iter().any(&inside)
-                || p.pinch.as_ref().is_some_and(inside)
-                || (p.reporting && p.path.iter().any(|id| ids.contains(id)))
-                || match &p.mode {
-                    Mode::Pan(view) | Mode::Scroll(view, _) | Mode::Thumb(view, _) => inside(view),
-                    Mode::TwoFinger => input
-                        .two
-                        .borrow()
-                        .as_ref()
-                        .is_some_and(|two| inside(&two.transform.view)),
-                    Mode::Idle | Mode::Free => false,
-                }
-        })
-        .map(|p| p.key)
-        .collect();
-    for key in keys {
-        let Some(mut p) = take(surface, key) else {
-            continue;
-        };
-        let active = match &p.mode {
-            Mode::Pan(view) | Mode::Scroll(view, _) | Mode::Thumb(view, _) => Some(view.clone()),
-            Mode::TwoFinger => input
-                .two
-                .borrow()
-                .as_ref()
-                .map(|two| two.transform.view.clone()),
-            Mode::Idle | Mode::Free => None,
-        };
-        if let Some(owner) = active.filter(|owner| !inside(owner)) {
-            // The surrounding scroll/pan already owns this gesture. The
-            // original row may disappear without stopping that live owner.
-            if p.reporting {
-                report(surface, TouchPhase::Cancel, &p, None);
-                p.reporting = false;
-            }
-            cancel_press(surface, &mut p);
-            if let Some(item) = p.item.take() {
-                item.send(surface, PointerKind::Cancel, (p.x, p.y), 0, p.modifiers);
-            }
-            release_pressed(surface, &mut p);
-            p.target = owner;
-            p.path.clear();
-            p.candidates.clear();
-            p.gate = None;
-            p.pinch = None;
-            put(surface, p);
-        } else {
-            if let Mode::Pan(view) = &p.mode {
-                pan_end(surface, view, &p, false);
-                p.mode = Mode::Free;
-            }
-            finish(surface, p, true);
-        }
-    }
-    let raw: Vec<_> = input
-        .raw
-        .borrow()
-        .iter()
-        .filter(|(_, item, _)| inside(item.view()))
-        .map(|(key, _, _)| *key)
-        .collect();
-    let at = input.last.get().unwrap_or((0.0, 0.0));
-    for key in raw {
-        raw_pointer(
-            surface,
-            key,
-            &PointerEvent {
-                kind: PointerKind::Cancel,
-                x: at.0,
-                y: at.1,
-                button: 0,
-                buttons: input.mouse_buttons.get(),
-                pointer: match key {
-                    Key::Mouse => 1,
-                    Key::Touch(id) => id,
-                },
-                touch: matches!(key, Key::Touch(_)),
-                pen: false,
-                time: surface.clock(),
-                modifiers: Modifiers::default(),
-                clicks: 0,
-            },
-        );
-    }
-    if input
-        .two
-        .borrow()
-        .as_ref()
-        .is_some_and(|two| inside(&two.transform.view))
-    {
-        end_two_finger(surface);
-    }
-    let zoom = {
-        let mut zoom = input.zoom.borrow_mut();
-        if zoom.as_ref().is_some_and(|(t, _)| inside(&t.view)) {
-            zoom.take()
-        } else {
-            None
-        }
-    };
-    if let Some((transform, _)) = zoom {
-        transform_end(surface, &transform);
-    }
-    if input
-        .wheel
-        .borrow()
-        .as_ref()
-        .is_some_and(|wheel| inside(&wheel.view))
-    {
-        input.wheel.borrow_mut().take();
-    }
-    if input
-        .latch
-        .borrow()
-        .as_ref()
-        .is_some_and(|(view, _, _)| inside(view))
-    {
-        input.latch.borrow_mut().take();
-    }
-    let hovered = input
-        .hovered
-        .borrow()
-        .iter()
-        .filter(|view| !inside(view))
-        .cloned()
-        .collect();
-    set_hovered(
-        surface,
-        hovered,
-        at,
-        Modifiers::default(),
-        pressed_button(input.mouse_buttons.get()),
-    );
-    if input
-        .hover_item
-        .borrow()
-        .as_ref()
-        .is_some_and(|item| inside(item.view()))
-    {
-        set_hover_item(surface, None, at, Modifiers::default());
-    }
 }
 
 /// `TrackStates`.
@@ -853,13 +662,22 @@ fn update_hover_tracking(surface: &Surface, view: &NshView) {
     }
 }
 
-/// `view` was removed or deleted: it and the views in it leave the hover
-/// and the focus at once (a removal animation keeps them in the tree),
-/// their states cleared without a leave or blur, as a removed DOM element.
-/// A JS cycle through a ref can keep a removed view, and its gone
-/// component's handlers, alive until a collection.
-pub(crate) fn removed(surface: &Surface, view: &NshView) {
+/// `view` was removed or deleted: it and the views in it leave the hover,
+/// active pointer/gesture captures, and the focus at once (a removal
+/// animation keeps them in the tree), with hover/focus states cleared
+/// without a leave or blur, as a removed DOM element. A JS cycle through a
+/// ref can keep a removed view, and its gone component's handlers, alive
+/// until a collection.
+pub(crate) fn removed(surface: &Rc<Surface>, view: &NshView) {
     let input = &surface.input;
+    if matches!(
+        view.state().style.cursor,
+        nsh_core::Cursor::Grab | nsh_core::Cursor::Grabbing
+    ) {
+        input.cursor_changed.set(true);
+    }
+    crate::file_drop::invalidate_subtree(surface, view);
+    clear_removed_captures(surface, view);
     let mut left = Vec::new();
     input.hovered.borrow_mut().retain(|v| {
         let inside = holds(view, v);
@@ -880,6 +698,291 @@ pub(crate) fn removed(surface: &Surface, view: &NshView) {
         input.link_hovered.borrow_mut().take();
     }
     crate::text_input::removed(surface, view);
+}
+
+/// Whether node `id` is `root` or a mounted descendant of `root`.
+fn id_inside(surface: &Surface, root: &NshView, id: NodeId) -> bool {
+    id == root.id() || surface.view(id).is_some_and(|target| holds(root, &target))
+}
+
+/// Cancels a removed view's transform gesture without starting a zoom spring on
+/// a removed scroll view, clamping any rubber-banded zoom back within limits.
+fn abort_removed_transform(surface: &Rc<Surface>, transform: &Transform) {
+    if transform.zoom {
+        crate::scroll::cancel_input(surface, &transform.view);
+    } else {
+        transform_end(surface, transform);
+    }
+}
+
+/// A text view's inline content changed: cancel any active press or link hover
+/// whose inline span `NodeId` is no longer present.
+pub(crate) fn text_changed(surface: &Rc<Surface>, view: &NshView) {
+    let input = &surface.input;
+    let link_still_pressable = |node: NodeId| {
+        view.state().text.as_ref().is_some_and(|t| {
+            t.text
+                .links
+                .iter()
+                .any(|link| link.node == node && has_press(link.events))
+        })
+    };
+    if !input.pointers.borrow().is_empty() {
+        let keys: Vec<_> = input
+            .pointers
+            .borrow()
+            .iter()
+            .filter(|p| {
+                p.press.as_ref().is_some_and(|press| {
+                    press.view == *view
+                        && press.node != view.id()
+                        && !link_still_pressable(press.node)
+                })
+            })
+            .map(|p| p.key)
+            .collect();
+        for key in keys {
+            let Some(mut p) = take(surface, key) else {
+                continue;
+            };
+            cancel_press(surface, &mut p);
+            // The text view itself is still mounted and the pointer is still
+            // down (e.g. a second finger may still start a two-finger pinch).
+            put(surface, p);
+        }
+    }
+    let link_gone = input
+        .link_hovered
+        .borrow()
+        .as_ref()
+        .is_some_and(|(v, link)| {
+            v == view
+                && !view
+                    .state()
+                    .text
+                    .as_ref()
+                    .is_some_and(|t| t.text.links.iter().any(|cur| cur.node == link.node))
+        });
+    if link_gone {
+        input.link_hovered.borrow_mut().take();
+    }
+}
+
+/// Cancels or reparents active pointer and gesture captures targeting a
+/// removed subtree before its node ids can be reused.
+fn clear_removed_captures(surface: &Rc<Surface>, view: &NshView) {
+    let input = &surface.input;
+    let inside = |candidate: &NshView| holds(view, candidate);
+    let item_inside = |item: &Item| {
+        inside(item.view()) || matches!(item, Item::Area(_, target) if inside(target))
+    };
+    let removed_id = view.id();
+
+    // Break a two-finger gesture whose owner is being removed once up front,
+    // releasing both fingers to `Mode::Free` so each finger's own target/path
+    // is evaluated independently of `pointers` iteration order.
+    let removed_two = {
+        let mut two = input.two.borrow_mut();
+        if two.as_ref().is_some_and(|t| inside(&t.transform.view)) {
+            two.take()
+        } else {
+            None
+        }
+    };
+    if let Some(two) = removed_two {
+        for p in input.pointers.borrow_mut().iter_mut() {
+            if two.keys.contains(&p.key) {
+                p.mode = Mode::Free;
+            }
+        }
+        abort_removed_transform(surface, &two.transform);
+    }
+
+    if !input.pointers.borrow().is_empty() {
+        let keys: Vec<_> = input
+            .pointers
+            .borrow()
+            .iter()
+            .filter(|p| {
+                inside(&p.target)
+                    || p.press.as_ref().is_some_and(|press| {
+                        inside(&press.view)
+                            || press
+                                .long_node
+                                .is_some_and(|long_id| id_inside(surface, view, long_id))
+                    })
+                    || p.item.as_ref().is_some_and(item_inside)
+                    || p.candidates.iter().any(|(v, _)| inside(v))
+                    || p.pressed.iter().any(&inside)
+                    || p.pinch.as_ref().is_some_and(&inside)
+                    || (p.reporting && p.path.contains(&removed_id))
+                    || match &p.mode {
+                        Mode::Pan(v) | Mode::Scroll(v, _) | Mode::Thumb(v, _) => inside(v),
+                        Mode::TwoFinger | Mode::Idle | Mode::Free => false,
+                    }
+            })
+            .map(|p| p.key)
+            .collect();
+
+        for key in keys {
+            let Some(mut p) = take(surface, key) else {
+                continue;
+            };
+            let mode_removed = match &p.mode {
+                Mode::Pan(v) | Mode::Scroll(v, _) | Mode::Thumb(v, _) => inside(v),
+                Mode::TwoFinger | Mode::Idle | Mode::Free => false,
+            };
+            if mode_removed {
+                // `removed` runs while the mounter applies a batch: end Pan
+                // without `write_animations()` (which re-borrows the mounter)
+                // and cancel Scroll/Thumb via `scroll::cancel_input` so
+                // unloading a pulled list never fires `Refresh` or starts a
+                // glide while clamping rubber-banded state back to limits.
+                match std::mem::replace(&mut p.mode, Mode::Free) {
+                    Mode::Pan(pan_view) => pan_end(surface, &pan_view, &p, false),
+                    Mode::Scroll(scroll_view, _) | Mode::Thumb(scroll_view, _) => {
+                        crate::scroll::cancel_input(surface, &scroll_view);
+                    }
+                    Mode::TwoFinger | Mode::Idle | Mode::Free => {}
+                }
+                finish(surface, p, true);
+                continue;
+            }
+            let target_removed = inside(&p.target);
+            if p.reporting && (target_removed || p.path.contains(&removed_id)) {
+                report(surface, TouchPhase::Cancel, &p, None);
+                p.reporting = false;
+                p.path.clear();
+            }
+            if p.press.as_ref().is_some_and(|press| inside(&press.view)) {
+                cancel_press(surface, &mut p);
+            } else if let Some(press) = &mut p.press
+                && press
+                    .long_node
+                    .is_some_and(|long_id| id_inside(surface, view, long_id))
+            {
+                press.long_node = None;
+                press.events.set(EventKind::LongPress, false);
+            }
+            if p.item.as_ref().is_some_and(item_inside)
+                && let Some(item) = p.item.take()
+            {
+                item.send(surface, PointerKind::Cancel, (p.x, p.y), 0, p.modifiers);
+            }
+            let mut released = Vec::new();
+            p.pressed.retain(|v| {
+                if inside(v) {
+                    released.push(v.clone());
+                    false
+                } else {
+                    true
+                }
+            });
+            for v in &released {
+                set_state(surface, v, PRESSED, false);
+            }
+            let before = p.candidates.len();
+            p.candidates.retain(|(v, _)| !inside(v));
+            if p.candidates.len() != before || target_removed {
+                p.gate = None;
+            }
+            if p.pinch.as_ref().is_some_and(&inside) {
+                p.pinch = None;
+            }
+            let active_owner = match &p.mode {
+                Mode::Pan(v) | Mode::Scroll(v, _) | Mode::Thumb(v, _) => Some(v.clone()),
+                Mode::TwoFinger => input
+                    .two
+                    .borrow()
+                    .as_ref()
+                    .map(|two| two.transform.view.clone()),
+                Mode::Idle | Mode::Free => None,
+            };
+            let live_owner = active_owner
+                .or_else(|| p.press.as_ref().map(|press| press.view.clone()))
+                .or_else(|| p.item.as_ref().map(|item| item.view().clone()))
+                .or_else(|| p.candidates.first().map(|(v, _)| v.clone()))
+                .or_else(|| p.pressed.first().cloned())
+                .or_else(|| p.pinch.clone())
+                .or_else(|| p.reporting.then(|| p.target.clone()));
+            if let Some(owner) = live_owner {
+                if target_removed {
+                    p.target = owner;
+                }
+                put(surface, p);
+            }
+        }
+    }
+
+    if !input.raw.borrow().is_empty() {
+        let raw_keys: Vec<_> = input
+            .raw
+            .borrow()
+            .iter()
+            .filter(|(_, item, _)| item_inside(item))
+            .map(|(key, _, _)| *key)
+            .collect();
+        let at = input.last.get().unwrap_or((0.0, 0.0));
+        for key in raw_keys {
+            raw_pointer(
+                surface,
+                key,
+                &PointerEvent {
+                    kind: PointerKind::Cancel,
+                    x: at.0,
+                    y: at.1,
+                    button: 0,
+                    buttons: input.mouse_buttons.get(),
+                    pointer: match key {
+                        Key::Mouse => 1,
+                        Key::Touch(id) => id,
+                    },
+                    touch: matches!(key, Key::Touch(_)),
+                    pen: false,
+                    time: surface.clock(),
+                    modifiers: Modifiers::default(),
+                    clicks: 0,
+                },
+            );
+        }
+    }
+    let zoom = {
+        let mut zoom = input.zoom.borrow_mut();
+        if zoom.as_ref().is_some_and(|(t, _)| inside(&t.view)) {
+            zoom.take()
+        } else {
+            None
+        }
+    };
+    if let Some((transform, _)) = zoom {
+        abort_removed_transform(surface, &transform);
+    }
+    let wheel = {
+        let mut wheel = input.wheel.borrow_mut();
+        if wheel.as_ref().is_some_and(|w| inside(&w.view)) {
+            wheel.take()
+        } else {
+            None
+        }
+    };
+    if let Some(wheel) = wheel {
+        crate::scroll::cancel_input(surface, &wheel.view);
+    }
+    if input
+        .latch
+        .borrow()
+        .as_ref()
+        .is_some_and(|(v, _, _)| inside(v))
+    {
+        input.latch.borrow_mut().take();
+    }
+    if input.wheel_listener.borrow().taker().is_some_and(&inside) {
+        input.wheel_listener.borrow_mut().clear();
+    }
+    if input.hover_item.borrow().as_ref().is_some_and(item_inside) {
+        let at = input.last.get().unwrap_or((0.0, 0.0));
+        set_hover_item(surface, None, at, Modifiers::default());
+    }
 }
 
 /// Whether `inner` is `outer` or inside it.
@@ -1229,6 +1332,7 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 field: s.kind == ViewKind::Input,
                 selectable_text: crate::text::selectable(&s),
                 selectable_view: s.props.selectable_view,
+                press_outside: s.events.contains(EventKind::PressOutside),
             }
         })
         .collect();
@@ -1244,6 +1348,18 @@ fn context_menu(surface: &Rc<Surface>, x: f32, y: f32, modifiers: Modifiers) {
                 Some(nsh_core::PointerType::Mouse),
             );
             let id = v.state().id;
+            surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
+        }
+        Some(nsh_core::input::ContextMenuTarget::Dismiss(i)) => {
+            // Outside the open overlays: it only closes them.
+            let at = point(Points(x), Points(y));
+            let event = nsh_core::ContextMenuEvent::new(
+                at,
+                at,
+                modifiers.core(),
+                Some(nsh_core::PointerType::Mouse),
+            );
+            let id = views[i].state().id;
             surface.event(id, EventKind::ContextMenu, EventPayload::ContextMenu(event));
         }
         Some(nsh_core::input::ContextMenuTarget::Field(i)) => {
@@ -1613,9 +1729,6 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         // The view with the focus hears the release, whichever view (or
         // none) heard the press.
         crate::keyboard::release(surface, &event);
-        if release_keyboard_press(surface, &event) {
-            return true;
-        }
         // `DefWindowProc` opens the window menu when Alt is released after
         // it saw no other key: swallow the release once Alt + key was ours.
         return event.vk == VK_MENU && input.alt_combo.replace(false);
@@ -1634,7 +1747,7 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
             && !m.shift
             && !m.meta
             && !crate::text_input::composing_focused(surface);
-        if is_copy && crate::keymap::scoped_copy(surface, &event) {
+        if is_copy && crate::keymap::for_focus_copy(surface, &event) {
             return true;
         }
         if is_copy || is_escape {
@@ -1664,7 +1777,6 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
         // take a key before the menu's shortcuts and the defaults.
         || crate::keyboard::press(surface, &event)
         || crate::keyboard::activate(surface, &event)
-        || keyboard_press(surface, &event)
         || {
             let opened = crate::keyboard::context_menu(surface, &event);
             if opened {
@@ -1682,96 +1794,11 @@ pub(crate) fn key_now(surface: &Rc<Surface>, event: KeyEvent) -> bool {
             let (x, y) = input.last.get().unwrap_or((-1.0, -1.0));
             crate::scroll::key(surface, &event, x, y)
         }
-        || tab(surface, &event)
-        || crate::keymap::fallback_key(surface, &event);
+        || tab(surface, &event);
     if handled && event.modifiers.alt {
         input.alt_combo.set(true);
     }
     handled
-}
-
-/// The focused pressable control, as both keymap precedence and native
-/// keyboard activation see it.
-pub(crate) fn focused_control(surface: &Surface) -> Option<NshView> {
-    let view = crate::text_input::focused_view(surface)?;
-    let state = view.state();
-    if view.kind() == ViewKind::Input
-        || state.props.accessibility.state.disabled
-        || !state.events.contains(EventKind::Press)
-        || surface.focus_path().is_empty()
-    {
-        return None;
-    }
-    drop(state);
-    Some(view)
-}
-
-fn keyboard_press(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
-    let Some(key) = ActivationKey::from_vk(event.vk) else {
-        return false;
-    };
-    if event.modifiers.ctrl || event.modifiers.alt || event.modifiers.meta {
-        return false;
-    }
-    let Some(view) = focused_control(surface) else {
-        return false;
-    };
-    let state = view.state();
-    if event.repeat {
-        crate::keymap::drop_char(surface);
-        return true;
-    }
-    let mut press = Press::new(view.clone(), view.id(), state.events, None, 0);
-    drop(state);
-    cancel_keyboard_press(surface);
-    set_state(surface, &view, PRESSED, true);
-    if let Some(kind) = press.press_in() {
-        surface.event(press.node, kind, EventPayload::None);
-    }
-    if key == ActivationKey::Enter {
-        finish_keyboard_press(surface, &mut press, true);
-    }
-    *surface.input.keyboard_press.borrow_mut() = Some((key, press));
-    crate::keymap::drop_char(surface);
-    true
-}
-
-fn release_keyboard_press(surface: &Surface, event: &KeyEvent) -> bool {
-    let Some(key) = ActivationKey::from_vk(event.vk) else {
-        return false;
-    };
-    if surface
-        .input
-        .keyboard_press
-        .borrow()
-        .as_ref()
-        .is_none_or(|(held, _)| *held != key)
-    {
-        return false;
-    }
-    let (_, mut press) = surface.input.keyboard_press.borrow_mut().take().unwrap();
-    let fire = key == ActivationKey::Space
-        && !event.modifiers.ctrl
-        && !event.modifiers.alt
-        && !event.modifiers.meta
-        && surface.focus_path().first() == Some(&press.node)
-        && !press.view.state().props.accessibility.state.disabled;
-    finish_keyboard_press(surface, &mut press, fire);
-    true
-}
-
-pub(crate) fn cancel_keyboard_press(surface: &Surface) {
-    let held = surface.input.keyboard_press.borrow_mut().take();
-    if let Some((_, mut press)) = held {
-        finish_keyboard_press(surface, &mut press, false);
-    }
-}
-
-fn finish_keyboard_press(surface: &Surface, press: &mut Press, fire: bool) {
-    set_state(surface, &press.view, PRESSED, false);
-    for kind in press.press_out(fire) {
-        surface.event(press.node, kind, EventPayload::None);
-    }
 }
 
 /// Whether a key (the Menu key or Shift+F10) opened a context menu since
@@ -2030,17 +2057,8 @@ fn down(
         return;
     };
     let touch = key != Key::Mouse;
-    let mut focus_target = chain(&hit.view)
-        .into_iter()
-        .find(|view| focusable(&view.state()));
-    let mut focus_hit = || {
-        if let Some(view) = focus_target.take() {
-            crate::text_input::focus_view(surface, &view);
-        }
-    };
     let mut item = None;
     if let Some(native) = hit.item.take() {
-        focus_hit();
         let hosted = Item::Hosted(hit.view.clone(), native);
         if hosted.send(surface, PointerKind::Down, (x, y), clicks, modifiers) {
             item = Some(hosted);
@@ -2063,7 +2081,6 @@ fn down(
         })
         .flatten();
     if let Some(view) = thumb {
-        focus_hit();
         let input = &surface.input;
         if input.pointers.borrow().is_empty() {
             input.js_block.set(false);
@@ -2111,7 +2128,6 @@ fn down(
             None
         };
         if let Some(c) = candidate {
-            focus_hit();
             c.send(surface, PointerKind::Down, (x, y), clicks, modifiers);
             item = Some(c);
         }
@@ -2202,23 +2218,30 @@ fn down(
         .as_ref()
         .filter(|press| !touch && p.item.is_none() && press.events.contains(EventKind::PressDown));
     let focus_after_press = mouse_down.is_some();
-    // Pressing an explicitly non-focusable control is not a click on blank space.
-    let press_keeps_field =
-        mouse_down.is_some_and(|press| press.view.state().props.focusable == Some(false));
-    let mut focus = |p: &Pointer| {
-        focus_hit();
+    let focus = |p: &Pointer| {
+        // The press gives the keyboard focus to the stop it is on (the view or
+        // its nearest focusable ancestor), as a click does on a desktop; a
+        // hosted item (a video's controls, a component's window) or a field
+        // keeps the keys for itself.
         match &p.item {
             Some(Item::Input(_)) => {}
             Some(Item::Hosted(..)) => crate::keyboard::blur_window(
                 surface,
                 crate::app_window::window_of(surface, &p.target),
             ),
+            // A press in a `focusable(false)` view (a completion list, a format
+            // toolbar, a field's clear button) leaves the focus where it is, as
+            // on macOS and Linux: the field keeps its caret and selection.
+            _ if chain(&p.target)
+                .iter()
+                .any(|v| v.state().props.focusable == Some(false)) => {}
             _ => {
                 if let Some(target) = crate::keyboard::focus_target(surface, &p.target) {
                     crate::keyboard::focus_pointer(surface, &target);
-                } else if !press_keeps_field
-                    && !matches!(p.item, Some(Item::Text(_) | Item::Area(..)))
+                } else if !matches!(p.item, Some(Item::Text(_) | Item::Area(..)))
                     && let Some(field) = crate::text_input::focused(surface)
+                    && crate::app_window::window_of(surface, &field)
+                        == crate::app_window::window_of(surface, &p.target)
                 {
                     // A press on no stop (blank space) leaves the field of its
                     // window, as one on a stop does: the field is drawn here,
@@ -2266,6 +2289,9 @@ fn down(
             let delay = press.long_delay.max(0.0) as u64;
             after(surface, key, generation, delay, |surface, p| {
                 let Some(press) = &mut p.press else { return };
+                if !press.events.contains(EventKind::LongPress) {
+                    return;
+                }
                 press_in(surface, press, (p.x, p.y));
                 press.long = true;
                 press_event(surface, press, EventKind::LongPress, (p.x, p.y));
@@ -3035,13 +3061,27 @@ fn hover_link(
     let input = &surface.input;
     let same = input.link_hovered.borrow().as_ref().map(|(_, l)| l.node)
         == link.as_ref().map(|(_, l)| l.node);
-    if same {
-        return;
-    }
-    let old = input.link_hovered.replace(link.clone());
-    for (kind, hovered) in [(EventKind::MouseLeave, old), (EventKind::MouseEnter, link)] {
+    let moved = same.then_some(EventKind::MouseMove);
+    let old = if same {
+        None
+    } else {
+        input.link_hovered.replace(link.clone())
+    };
+    for (kind, hovered) in [
+        (EventKind::MouseLeave, old),
+        (moved.unwrap_or(EventKind::MouseEnter), link),
+    ] {
+        // A move tells a link that hears the pointer coming (its hint
+        // follows the pointer while it waits).
+        let listens = |l: &nsh_core::TextLink| {
+            l.events.contains(if kind == EventKind::MouseMove {
+                EventKind::MouseEnter
+            } else {
+                kind
+            })
+        };
         if let Some((view, l)) = hovered
-            && l.events.contains(kind)
+            && listens(&l)
         {
             surface.event(l.node, kind, mouse_payload(&view, at, modifiers, button));
         }
@@ -3420,7 +3460,7 @@ mod tests {
     fn root() -> NshView {
         let root = NshView::new(ROOT_ID, ViewKind::View);
         root.state_mut().frame = crate::geom::rect(0.0, 0.0, 400.0, 400.0);
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         root
     }
 
@@ -3567,50 +3607,23 @@ mod tests {
         // Ctrl+C copies the selection around it.
         click(200.0, 350.0);
         assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
-        // The rich editor's content takes the press; its sibling input owns the keys.
-        let content = view(
+        // A press in a `focusable(false)` row, on a button in it or on the
+        // row itself, keeps the field focused (#4001).
+        let row = view(
             &surface.root,
             6,
             ViewKind::View,
-            rect(0.0, 50.0, 200.0, 40.0),
+            rect(200.0, 0.0, 200.0, 40.0),
         );
-        content.state_mut().props.focusable = Some(false);
-        content.state_mut().events.set(EventKind::PressDown, true);
-        content.state_mut().events.set(EventKind::Touch, true);
-        drag_text(&surface, 60.0);
-        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
-
-        content.state_mut().events.set(EventKind::Touch, false);
-        click(10.0, 60.0);
-        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
-
-        // The Quote button reads the selection on mouse-down before taking focus.
-        let button = view(
-            &surface.root,
-            7,
-            ViewKind::View,
-            rect(220.0, 50.0, 100.0, 40.0),
-        );
+        row.state_mut().props.focusable = Some(false);
+        let button = view(&row, 7, ViewKind::View, rect(0.0, 0.0, 100.0, 40.0));
         button.state_mut().events.set(EventKind::Press, true);
-        button.state_mut().events.set(EventKind::PressDown, true);
-        field.state_mut().events.set(EventKind::Blur, true);
-        surface.record_events();
-        click(230.0, 60.0);
-        let order: Vec<_> = surface
-            .take_events()
-            .into_iter()
-            .filter_map(|(_, kind, _)| {
-                matches!(kind, EventKind::PressDown | EventKind::Blur).then_some(kind)
-            })
-            .collect();
-        assert_eq!(order, [EventKind::PressDown, EventKind::Blur]);
-        assert_eq!(
-            crate::keyboard::focused_in(&surface, surface.root.id()),
-            Some(button)
-        );
-
         click(10.0, 10.0);
-        assert_eq!(crate::text_input::focused(&surface), Some(field));
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        click(250.0, 20.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
+        click(350.0, 20.0);
+        assert_eq!(crate::text_input::focused(&surface), Some(field.clone()));
         click(200.0, 200.0);
         assert_eq!(crate::text_input::focused(&surface), None);
     }
@@ -4051,18 +4064,23 @@ mod tests {
                 ..Default::default()
             },
         );
+        let focused_id = || {
+            crate::text_input::focused_view(&surface)
+                .or_else(|| crate::keyboard::focused_in(&surface, ROOT_ID))
+                .map(|v| v.id())
+        };
         let mut event = KeyEvent::synthetic(0x09, true, false, Modifiers::default());
         assert!(tab(&surface, &event));
-        assert_eq!(surface.focus_path(), vec![first.id(), ROOT_ID]);
+        assert_eq!(focused_id(), Some(first.id()));
         assert!(tab(&surface, &event));
-        assert_eq!(surface.focus_path(), vec![second.id(), ROOT_ID]);
+        assert_eq!(focused_id(), Some(second.id()));
         assert!(tab(&surface, &event));
-        assert_eq!(surface.focus_path(), vec![editable_sink.id(), ROOT_ID]);
+        assert_eq!(focused_id(), Some(editable_sink.id()));
         event.modifiers.shift = true;
         assert!(tab(&surface, &event));
-        assert_eq!(surface.focus_path(), vec![second.id(), ROOT_ID]);
+        assert_eq!(focused_id(), Some(second.id()));
         assert!(tab(&surface, &event));
-        assert_eq!(surface.focus_path(), vec![first.id(), ROOT_ID]);
+        assert_eq!(focused_id(), Some(first.id()));
         crate::text_input::blur_all(&surface);
         surface.stop();
     }
@@ -4472,5 +4490,644 @@ mod tests {
         assert_eq!(drag_view(&surface, 80.0, 15.0), None);
         assert_eq!(window_part(&surface, 140.0, 15.0), None);
         assert_eq!(drag_view(&surface, 140.0, 15.0), None);
+    }
+
+    #[test]
+    fn removing_pressed_view_clears_capture_and_pressed_state() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        let button = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 80.0, 40.0),
+        );
+        button.state_mut().events.set(EventKind::Press, true);
+        button.state_mut().tracked = PRESSED;
+
+        down(
+            &surface,
+            Key::Mouse,
+            20.0,
+            20.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        assert_eq!(surface.input.pointers.borrow().len(), 1);
+        assert_ne!(button.state().states & PRESSED, 0);
+
+        removed(&surface, &button);
+        assert!(surface.input.pointers.borrow().is_empty());
+        assert_eq!(button.state().states & PRESSED, 0);
+    }
+
+    #[test]
+    fn removing_child_inside_pressed_view_keeps_outer_press() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        let button = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(10.0, 10.0, 80.0, 40.0),
+        );
+        button.state_mut().events.set(EventKind::Press, true);
+        button.state_mut().tracked = PRESSED;
+        let label = view(&button, 3, ViewKind::View, rect(0.0, 0.0, 80.0, 40.0));
+
+        down(
+            &surface,
+            Key::Mouse,
+            20.0,
+            20.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        assert_eq!(surface.input.pointers.borrow()[0].target, label);
+
+        removed(&surface, &label);
+        let pointers = surface.input.pointers.borrow();
+        assert_eq!(pointers.len(), 1);
+        assert_eq!(pointers[0].target, button);
+        assert!(pointers[0].press.is_some());
+        assert_ne!(button.state().states & PRESSED, 0);
+    }
+
+    #[test]
+    fn removing_row_inside_scrolling_view_keeps_scroll_alive() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let scroll = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        let row = view(&scroll, 3, ViewKind::View, rect(0.0, 0.0, 200.0, 60.0));
+        let btn = view(&row, 4, ViewKind::View, rect(0.0, 0.0, 200.0, 60.0));
+        btn.state_mut().events.set(EventKind::Press, true);
+        btn.state_mut().events.set(EventKind::Touch, true);
+
+        down(
+            &surface,
+            Key::Touch(1),
+            20.0,
+            20.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        assert!(surface.input.pointers.borrow()[0].reporting);
+        surface.input.pointers.borrow_mut()[0].mode = Mode::Scroll(scroll.clone(), (20.0, 20.0));
+
+        removed(&surface, &row);
+        let pointers = surface.input.pointers.borrow();
+        assert_eq!(pointers.len(), 1);
+        assert_eq!(pointers[0].target, scroll);
+        assert!(matches!(pointers[0].mode, Mode::Scroll(ref v, _) if *v == scroll));
+        assert!(pointers[0].press.is_none());
+        assert!(!pointers[0].reporting);
+    }
+
+    #[test]
+    fn removing_active_pan_view_through_mounter_does_not_reborrow_mounter() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 10,
+                    kind: ViewKind::View,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 10,
+                    before: None,
+                },
+            );
+        }
+        let pan = surface.view(10).expect("mounted pan view");
+        pan.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        pan.state_mut().events.set(EventKind::PanEnd, true);
+
+        down(
+            &surface,
+            Key::Mouse,
+            20.0,
+            20.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        surface.input.pointers.borrow_mut()[0].mode = Mode::Pan(pan);
+
+        // Removing inside Mounter::apply holds a mutable borrow of surface.mounter.
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(&surface, &nsh_core::MountItem::Remove { id: 10 });
+        assert!(surface.input.pointers.borrow().is_empty());
+    }
+
+    #[test]
+    fn removing_long_press_child_cancels_long_press_and_preserves_parent_tap() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, WM_TIMER,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            for id in [2, 4, 3] {
+                mounter.apply(
+                    &surface,
+                    &nsh_core::MountItem::Create {
+                        id,
+                        kind: ViewKind::View,
+                    },
+                );
+            }
+            for (parent, child) in [(ROOT_ID, 2), (2, 4), (4, 3)] {
+                mounter.apply(
+                    &surface,
+                    &nsh_core::MountItem::Insert {
+                        parent,
+                        child,
+                        before: None,
+                    },
+                );
+            }
+        }
+        let parent = surface.view(2).expect("mounted parent");
+        parent.state_mut().frame = rect(10.0, 10.0, 100.0, 40.0);
+        parent.state_mut().events.set(EventKind::Press, true);
+        parent.state_mut().events.set(EventKind::PressDown, true);
+        parent.state_mut().events.set(EventKind::PressUp, true);
+        let wrapper = surface.view(4).expect("mounted wrapper");
+        wrapper.state_mut().frame = rect(0.0, 0.0, 100.0, 40.0);
+        let child = surface.view(3).expect("mounted child");
+        child.state_mut().frame = rect(0.0, 0.0, 100.0, 40.0);
+        child.state_mut().events.set(EventKind::LongPress, true);
+        child.state_mut().props.long_press_delay = Some(15.0);
+
+        down(
+            &surface,
+            Key::Mouse,
+            20.0,
+            20.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        assert_eq!(
+            surface.input.pointers.borrow()[0]
+                .press
+                .as_ref()
+                .and_then(|p| p.long_node),
+            Some(3)
+        );
+
+        // Removing the ancestor wrapper must clear the descendant long-press
+        // target via O(depth) surface lookup while preserving the parent tap.
+        surface
+            .mounter
+            .borrow_mut()
+            .apply(&surface, &nsh_core::MountItem::Remove { id: 4 });
+
+        // Pump Win32 thread timers past the 15 ms long-press deadline.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+        while TIMERS.with(|t| !t.borrow().is_empty()) && std::time::Instant::now() < deadline {
+            let mut msg = MSG::default();
+            // SAFETY: pumps WM_TIMER messages for this test thread.
+            while unsafe { PeekMessageW(&mut msg, None, WM_TIMER, WM_TIMER, PM_REMOVE) }.as_bool() {
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            TIMERS.with(|t| t.borrow().is_empty()),
+            "timer must have fired"
+        );
+
+        up(&surface, Key::Mouse, Some((20.0, 20.0)), 0.05, false);
+        let events = surface.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::LongPress),
+            "removed child must not fire LongPress: {events:?}"
+        );
+        let parent_presses = events
+            .iter()
+            .filter(|(id, kind, _)| *id == 2 && *kind == EventKind::Press)
+            .count();
+        assert_eq!(
+            parent_presses, 1,
+            "parent tap must still fire once: {events:?}"
+        );
+    }
+
+    #[test]
+    fn updating_text_cancels_pressed_inline_link_span() {
+        use std::sync::Arc;
+
+        use nsh_core::{AttributedText, EventMask, TextLayout, TextLink};
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 100.0);
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 20,
+                    kind: ViewKind::Text,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 20,
+                    before: None,
+                },
+            );
+        }
+        let text_view = surface.view(20).expect("mounted text view");
+        text_view.state_mut().frame = rect(0.0, 0.0, 200.0, 40.0);
+
+        let mut link_events = EventMask::default();
+        link_events.set(EventKind::Press, true);
+        link_events.set(EventKind::PressDown, true);
+        link_events.set(EventKind::PressUp, true);
+
+        let with_link = AttributedText {
+            text: "click".into(),
+            links: vec![TextLink {
+                start: 0,
+                end: 5,
+                node: 99,
+                events: link_events,
+                focus_stop: true,
+            }],
+            ..AttributedText::default()
+        };
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Text {
+                id: 20,
+                text: Arc::new(with_link),
+                layout: TextLayout(Arc::new(())),
+                content: rect(0.0, 0.0, 200.0, 40.0),
+            },
+        );
+
+        let pinch_sibling = view(
+            &surface.root,
+            21,
+            ViewKind::View,
+            rect(0.0, 50.0, 200.0, 50.0),
+        );
+        pinch_sibling
+            .state_mut()
+            .events
+            .set(EventKind::PinchStart, true);
+
+        let mut press = Press::new(text_view.clone(), 99, link_events, None, 1);
+        press.pressed = true;
+        put(
+            &surface,
+            Pointer {
+                key: Key::Touch(1),
+                id: 1,
+                touch: true,
+                x: 10.0,
+                y: 10.0,
+                start: (10.0, 10.0),
+                time: 0.0,
+                velocity: VelocityTracker::default(),
+                target: text_view.clone(),
+                path: Vec::new(),
+                reporting: false,
+                press: Some(press),
+                item: None,
+                modifiers: Modifiers::default(),
+                candidates: Vec::new(),
+                gate: None,
+                pinch: None,
+                pressed: Vec::new(),
+                mode: Mode::Idle,
+                moved: false,
+            },
+        );
+
+        let without_link = AttributedText {
+            text: "plain".into(),
+            ..AttributedText::default()
+        };
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &nsh_core::MountItem::Text {
+                id: 20,
+                text: Arc::new(without_link),
+                layout: TextLayout(Arc::new(())),
+                content: rect(0.0, 0.0, 200.0, 40.0),
+            },
+        );
+        {
+            let pointers = surface.input.pointers.borrow();
+            assert_eq!(
+                pointers.len(),
+                1,
+                "first finger stays tracked while the text view remains mounted"
+            );
+            assert!(pointers[0].press.is_none());
+        }
+
+        // A second finger landing on a pinchable view still pairs with the held
+        // first finger to start a two-finger pinch.
+        down(
+            &surface,
+            Key::Touch(2),
+            100.0,
+            70.0,
+            0.01,
+            1,
+            Modifiers::default(),
+        );
+        assert!(
+            surface.input.two.borrow().is_some(),
+            "held first finger must still participate in two-finger pinch"
+        );
+
+        up(&surface, Key::Touch(1), Some((10.0, 10.0)), 0.02, false);
+        up(&surface, Key::Touch(2), Some((100.0, 70.0)), 0.02, false);
+        let events = surface.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|(id, kind, _)| *id == 99 && *kind == EventKind::Press),
+            "removed inline span must not fire Press: {events:?}"
+        );
+    }
+
+    #[test]
+    fn removing_pulled_scroll_view_aborts_without_refresh_and_clears_wheel_phase() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let scroll = view(
+            &surface.root,
+            2,
+            ViewKind::Scroll,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        scroll.state_mut().scroll.as_mut().unwrap().content =
+            nsh_core::geometry::size(Points(200.0), Points(600.0));
+        scroll.state_mut().events.set(EventKind::Refresh, true);
+
+        // Part A: removing a pulled scroll view must not trigger pull-to-refresh.
+        down(
+            &surface,
+            Key::Touch(1),
+            20.0,
+            20.0,
+            0.0,
+            1,
+            Modifiers::default(),
+        );
+        crate::scroll::drag_begin(&surface, &scroll);
+        crate::scroll::drag_move(&surface, &scroll, 0.0, 180.0);
+        surface.input.pointers.borrow_mut()[0].mode = Mode::Scroll(scroll.clone(), (20.0, 200.0));
+
+        removed(&surface, &scroll);
+        assert!(surface.input.pointers.borrow().is_empty());
+        let events = surface.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|(_, kind, _)| *kind == EventKind::Refresh),
+            "unmounting a pulled scroll view must not trigger Refresh: {events:?}"
+        );
+
+        // Part B: removing a scroll view during a touchpad gesture clears
+        // Phase::Wheel { gesture: true } so later mouse wheel steps still work.
+        scroll.state_mut().scroll.as_mut().unwrap().y = Points(0.0);
+        crate::scroll::wheel_begin(&surface, &scroll);
+        *surface.input.wheel.borrow_mut() = Some(Wheel {
+            view: scroll.clone(),
+            last: 0.0,
+        });
+        removed(&surface, &scroll);
+        assert!(surface.input.wheel.borrow().is_none());
+
+        crate::scroll::wheel_step(&surface, &scroll, 0.0, 40.0);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        surface.tick();
+        assert!(
+            scroll.state().scroll.as_ref().unwrap().y.0 > 0.0,
+            "Phase::Wheel must be cleared so subsequent wheel_step scrolls"
+        );
+    }
+
+    #[test]
+    fn removing_wheel_listener_clears_wheel_latch() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        let container = view(
+            &surface.root,
+            2,
+            ViewKind::View,
+            rect(0.0, 0.0, 200.0, 200.0),
+        );
+        let child = view(&container, 3, ViewKind::View, rect(0.0, 0.0, 200.0, 200.0));
+
+        let latched = surface.input.wheel_listener.borrow_mut().route(
+            WheelStep::Begin,
+            true,
+            false,
+            |_| true,
+            || Some((child.clone(), true)),
+        );
+        assert!(latched.is_some());
+        assert_eq!(surface.input.wheel_listener.borrow().taker(), Some(&child));
+
+        removed(&surface, &container);
+        assert!(surface.input.wheel_listener.borrow().taker().is_none());
+    }
+
+    #[test]
+    fn removing_two_finger_pinch_view_is_order_independent() {
+        for reverse in [false, true] {
+            let surface = Surface::new(Default::default());
+            surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+            let live_view = view(
+                &surface.root,
+                2,
+                ViewKind::View,
+                rect(0.0, 0.0, 100.0, 200.0),
+            );
+            live_view.state_mut().events.set(EventKind::Touch, true);
+            let pinch_view = view(
+                &surface.root,
+                3,
+                ViewKind::View,
+                rect(100.0, 0.0, 100.0, 200.0),
+            );
+            pinch_view.state_mut().events.set(EventKind::Touch, true);
+            pinch_view.state_mut().events.set(EventKind::PinchEnd, true);
+
+            let make = |key: Key, id: u32, target: NshView| Pointer {
+                key,
+                id,
+                touch: true,
+                x: 20.0,
+                y: 20.0,
+                start: (20.0, 20.0),
+                time: 0.0,
+                velocity: VelocityTracker::default(),
+                path: vec![target.id()],
+                target,
+                reporting: true,
+                press: None,
+                item: None,
+                modifiers: Modifiers::default(),
+                candidates: Vec::new(),
+                gate: None,
+                pinch: None,
+                pressed: Vec::new(),
+                mode: Mode::TwoFinger,
+                moved: false,
+            };
+
+            let finger_a = make(Key::Touch(1), 1, live_view.clone());
+            let finger_b = make(Key::Touch(2), 2, pinch_view.clone());
+            if reverse {
+                put(&surface, finger_b);
+                put(&surface, finger_a);
+            } else {
+                put(&surface, finger_a);
+                put(&surface, finger_b);
+            }
+            *surface.input.two.borrow_mut() = Some(TwoFinger {
+                keys: [Key::Touch(1), Key::Touch(2)],
+                pinch: Pinch::new(
+                    point(Points(20.0), Points(20.0)),
+                    point(Points(120.0), Points(20.0)),
+                ),
+                transform: Transform {
+                    view: pinch_view.clone(),
+                    pinch: true,
+                    rotation: false,
+                    zoom: false,
+                    scale: 1.0,
+                    degrees: 0.0,
+                    at: (70.0, 20.0),
+                },
+            });
+
+            removed(&surface, &pinch_view);
+            assert!(surface.input.two.borrow().is_none());
+            let pointers = surface.input.pointers.borrow();
+            assert_eq!(pointers.len(), 1, "reverse={reverse}");
+            assert_eq!(pointers[0].key, Key::Touch(1), "reverse={reverse}");
+            assert!(
+                pointers[0].reporting,
+                "surviving finger must keep reporting (reverse={reverse})"
+            );
+            assert_eq!(pointers[0].mode, Mode::Free, "reverse={reverse}");
+        }
+    }
+
+    #[test]
+    fn removing_and_reinserting_overzoomed_scroll_clamps_zoom_to_max() {
+        let surface = Surface::new(Default::default());
+        surface.root.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Create {
+                    id: 30,
+                    kind: ViewKind::Scroll,
+                },
+            );
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 30,
+                    before: None,
+                },
+            );
+        }
+        let scroll = surface.view(30).expect("mounted scroll view");
+        scroll.state_mut().frame = rect(0.0, 0.0, 200.0, 200.0);
+        crate::scroll::content(
+            &surface,
+            &scroll,
+            nsh_core::Size::new(Points(400.0), Points(400.0)),
+        );
+        let behavior = nsh_core::ScrollBehavior {
+            min_zoom: 1.0,
+            max_zoom: 2.0,
+            bounces_zoom: true,
+            pinch: true,
+            ..Default::default()
+        };
+        crate::scroll::behavior(&surface, &scroll, &behavior);
+
+        crate::scroll::pinch_begin(&surface, &scroll);
+        crate::scroll::pinch(&surface, &scroll, 3.0, 100.0, 100.0);
+        assert!(
+            scroll.state().scroll.as_ref().unwrap().zoom > 2.0,
+            "bounces_zoom must allow rubber-banding past max_zoom"
+        );
+        *surface.input.zoom.borrow_mut() = Some((
+            Transform {
+                view: scroll.clone(),
+                pinch: false,
+                rotation: false,
+                zoom: true,
+                scale: 3.0,
+                degrees: 0.0,
+                at: (100.0, 100.0),
+            },
+            1,
+        ));
+
+        {
+            let mut mounter = surface.mounter.borrow_mut();
+            mounter.apply(&surface, &nsh_core::MountItem::Remove { id: 30 });
+            mounter.apply(
+                &surface,
+                &nsh_core::MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 30,
+                    before: None,
+                },
+            );
+        }
+        assert!(surface.input.zoom.borrow().is_none());
+        assert_eq!(
+            scroll.state().scroll.as_ref().unwrap().zoom,
+            2.0,
+            "Remove -> Insert must clamp over-zoomed scroll back to max_zoom"
+        );
+        surface.tick();
+        assert_eq!(scroll.state().scroll.as_ref().unwrap().zoom, 2.0);
     }
 }

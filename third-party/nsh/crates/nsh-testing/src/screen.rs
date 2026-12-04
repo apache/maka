@@ -13,9 +13,9 @@ use std::{
 };
 
 use nsh_core::{
-    AccessibilityRole, AccessibilityState, Bounds, Command, Dialog, EventKind, EventMask,
-    GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch, MountItem,
-    NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
+    AccessibilityRole, AccessibilityState, AlertDialogRequest, Bounds, Command, EventKind,
+    EventMask, GestureValues, InputConfig, KeyCapture, ModalConfig, ModalPresentation, MountBatch,
+    MountItem, NodeId, PanActivation, Point, PointerEvents, Points, SheetDetent, Size, ViewKind,
     element::{ClipboardItem, PropEnum},
     keymap::Keystroke,
 };
@@ -175,7 +175,7 @@ pub struct Screen {
     /// Modals presented since the last call (`onShow`).
     presented: Vec<NodeId>,
     /// The dialogs shown, in order, and how many were answered.
-    dialogs: Vec<Dialog>,
+    dialogs: Vec<AlertDialogRequest>,
     answered: usize,
     /// The dialogs the app closed itself (`DialogCloser::close`), by id.
     closed_dialogs: HashSet<u32>,
@@ -289,6 +289,9 @@ struct ScreenHeader {
     /// How many trailing system buttons (`ios.headerRightItems`) stand at
     /// the bar's end.
     right_items: usize,
+    /// How many leading system buttons (`ios.headerLeftItems`) stand at
+    /// the bar's start.
+    left_items: usize,
 }
 
 #[derive(Debug, Default)]
@@ -364,6 +367,9 @@ struct View {
     hidden: bool,
     /// It clips what it holds to its bounds (`overflow: hidden`).
     clips: bool,
+    /// The radii of its corners (top left, top right, bottom right,
+    /// bottom left).
+    corners: [Points; 4],
     /// `clipPath`: outside it, neither it nor what it holds is hit.
     clip_path: Option<nsh_core::ClipInset>,
     /// Its own `opacity`, `None` until its style arrives (fully opaque).
@@ -387,6 +393,9 @@ struct View {
     /// Its children are read in screen order along this axis (a list in
     /// its parent's viewport, `ViewProps::screen_order`).
     screen_order: Option<nsh_core::geometry::Axis>,
+    /// An overlay the platform shows beyond its root view
+    /// (`ViewProps::beyond_root`): its window's bounds do not hide it.
+    beyond_root: bool,
     /// A node of a canvas's drawing, not a view of its own.
     canvas_node: bool,
 }
@@ -443,6 +452,9 @@ pub struct AccessibilityNode {
     pub busy: bool,
     /// Its `accessibilityValue.text`.
     pub value: Option<String>,
+    /// It is a multi-line text field (an input's `multiline`); `false` for
+    /// other views.
+    pub multiline: bool,
     /// Its `accessibilityLevel`.
     pub level: Option<u32>,
     /// Its `accessibilityDescription`.
@@ -514,6 +526,9 @@ pub struct LayoutNode {
     pub hidden: bool,
     /// It clips what it holds (`overflow: hidden`).
     pub clips: bool,
+    /// The radii of its corners, which a view that clips clips to: top
+    /// left, top right, bottom right, bottom left.
+    pub corners: [Points; 4],
     /// Its scrolling, for a scroll view.
     pub scroll: Option<LayoutScroll>,
     /// Its text, for a text view.
@@ -530,6 +545,7 @@ impl Default for LayoutNode {
             bounds: Bounds::default(),
             hidden: false,
             clips: false,
+            corners: [Points::ZERO; 4],
             scroll: None,
             text: None,
         }
@@ -751,6 +767,7 @@ impl Screen {
                             large_title: config.large_title,
                             back_visible: config.back_visible,
                             right_items: config.right_items.len(),
+                            left_items: config.left_items.len(),
                         },
                     );
                 }
@@ -768,6 +785,9 @@ impl Screen {
                 let view = self.nodes.entry(*id).or_default();
                 view.hidden = style.hidden;
                 view.clips = style.overflow_hidden;
+                let c = style.corner_radius;
+                view.corners = [c.top_left, c.top_right, c.bottom_right, c.bottom_left]
+                    .map(|r| r.unwrap_or(style.border_radius));
                 view.clip_path = style.clip_path().copied();
                 view.opacity = Some(style.opacity);
                 view.background = style.background_color.0;
@@ -807,6 +827,7 @@ impl Screen {
                 view.pan_activation = props.pan_activation;
                 view.pointer_events = props.pointer_events;
                 view.screen_order = props.screen_order;
+                view.beyond_root = props.beyond_root;
             }
             MountItem::Keymap(keymap) => self.keymap = Some(keymap.clone()),
             MountItem::TrackStates { id, states } => {
@@ -1286,6 +1307,7 @@ impl Screen {
                 pressed: v.accessibility_state.pressed,
                 busy: v.accessibility_state.busy,
                 value: v.value_text.as_deref().map(str::to_owned),
+                multiline: v.input.as_ref().is_some_and(|i| i.config.multiline),
                 level: v.level,
                 description: v.description.as_deref().map(str::to_owned),
                 children: Vec::new(),
@@ -1432,6 +1454,7 @@ impl Screen {
                     bounds,
                     hidden,
                     clips: view.clips,
+                    corners: view.corners,
                     scroll: view.scroll.as_ref().map(|s| LayoutScroll {
                         horizontal: s.horizontal,
                         content_size: s.content,
@@ -1695,8 +1718,10 @@ impl Screen {
                     places.push((id, INSET, size));
                     INSET + size.width.0 + INSET
                 }
-                None if back => INSET + BACK,
-                None => INSET,
+                None => {
+                    let start = if back { INSET + BACK } else { INSET };
+                    start + header.left_items as f32 * BUTTON
+                }
             };
             let trailing = match right {
                 Some((id, size)) => {
@@ -1933,6 +1958,25 @@ impl Screen {
         }
     }
 
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    #[cfg_attr(not(feature = "agent"), allow(dead_code))]
+    pub(crate) fn beyond_root(&self, mut id: NodeId) -> bool {
+        loop {
+            let Some(view) = self.nodes.get(&id) else {
+                return false;
+            };
+            if view.beyond_root {
+                return true;
+            }
+            match view.parent {
+                Some(parent) => id = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// Where the window that view `id` is in lies, in the root's points: the
     /// edges an edge pan starts at. `None` before the window has a size.
     pub(crate) fn window_area(&self, id: NodeId) -> Option<Bounds<Points>> {
@@ -1988,7 +2032,7 @@ impl Screen {
     }
 
     /// The dialogs shown so far, in order (`AlertDialog.show`, action sheets).
-    pub fn dialogs(&self) -> &[Dialog] {
+    pub fn dialogs(&self) -> &[AlertDialogRequest] {
         &self.dialogs
     }
 
@@ -2005,7 +2049,7 @@ impl Screen {
     }
 
     /// The oldest dialog neither answered nor closed yet.
-    pub(crate) fn pending_dialog(&self) -> Option<&Dialog> {
+    pub(crate) fn pending_dialog(&self) -> Option<&AlertDialogRequest> {
         self.pending_dialog_at().map(|at| &self.dialogs[at])
     }
 
@@ -2266,6 +2310,18 @@ impl Screen {
         }
     }
 
+    /// The text the input `selector` names holds in its native field, even
+    /// when [`Screen::input_text`] reads an accessibility value in its
+    /// place (a composed editor's sink); an error when it names several.
+    pub fn input_field_text(&self, selector: &str) -> Result<Option<&str>, String> {
+        let parsed = Selector::parse(selector)?;
+        match self.input_view(&parsed) {
+            Pick::One(id) => Ok(self.input(id).map(|input| input.text.as_str())),
+            Pick::Many(n) => Err(format!("`{selector}` matches {n} inputs")),
+            Pick::None | Pick::Disabled => Ok(None),
+        }
+    }
+
     /// The input `selector` names, as [`Screen::input_text`] finds it.
     #[cfg(feature = "agent")]
     pub(crate) fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
@@ -2336,6 +2392,18 @@ impl Screen {
             at = view.parent;
         }
         found
+    }
+
+    /// True if view `id` is an `Input` or sits inside one.
+    pub(crate) fn in_input(&self, id: NodeId) -> bool {
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id)) {
+            if view.kind == Some(ViewKind::Input) {
+                return true;
+            }
+            at = view.parent;
+        }
+        false
     }
 
     /// The texts of selectable view `area` that take part in its selection,
@@ -3164,7 +3232,23 @@ impl Screen {
 
     /// The view a right click on `id` asks for a context menu: it, or the
     /// nearest around it listening to `onContextMenu`.
+    ///
+    /// Outside the overlays watching presses shown in its root view, the
+    /// root hears it, which only closes them
+    /// ([`nsh_core::input::ContextMenuTarget::Dismiss`], as the desktops
+    /// pick it).
     pub(crate) fn context_menu_target(&self, id: NodeId) -> Option<NodeId> {
+        let mut chain = Vec::new();
+        let mut at = Some(id);
+        while let Some(view) = at.and_then(|id| self.nodes.get(&id).map(|v| (id, v))) {
+            chain.push((view.0, view.1.events.contains(EventKind::PressOutside)));
+            at = view.1.parent;
+        }
+        if let Some(((root, true), inner)) = chain.split_last()
+            && !inner.iter().any(|&(_, p)| p)
+        {
+            return Some(*root);
+        }
         self.up_to(id, |v| v.events.contains(EventKind::ContextMenu))
     }
 
@@ -3471,6 +3555,16 @@ impl Screen {
                 && self
                     .bounds_in_root(*stop)
                     .is_some_and(|bounds| bounds.contains(&point))
+        })
+    }
+
+    /// Whether `id` or a view it is in is `focusable={false}`: a press
+    /// there leaves the focus where it is (a completion list, a toolbar).
+    pub(crate) fn keeps_focus(&self, id: NodeId) -> bool {
+        self.window_chain(id).iter().any(|id| {
+            self.nodes
+                .get(id)
+                .is_some_and(|v| v.focusable == Some(false))
         })
     }
 

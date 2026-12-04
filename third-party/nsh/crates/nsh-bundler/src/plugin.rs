@@ -29,6 +29,9 @@ pub(crate) struct NshPlugin {
     /// What `asset:/` URLs and the bundle's assets are named relative to:
     /// the app's directory (`Bundle::asset_root`), canonical.
     pub(crate) asset_root: PathBuf,
+    /// `asset_root` in the path spelling Rolldown emits (may strip verbatim
+    /// UNC on Windows so symlinked variants like `@2x` keep their own name).
+    pub(crate) bundler_asset_root: PathBuf,
     /// The first compile error, already formatted. Rolldown wraps plugin
     /// errors in its own report; the bundler shows this one instead.
     pub(crate) error: Arc<Mutex<Option<String>>>,
@@ -39,8 +42,11 @@ pub(crate) struct NshPlugin {
     pub(crate) hot: bool,
     /// The app's themes (`nsh.json`).
     pub(crate) tailwind: Arc<ThemeSetup>,
-    /// The entry module (it sets up the themes).
+    /// The entry module (it sets up the themes), canonical.
     pub(crate) entry: PathBuf,
+    /// Entry spelling given to Rolldown's `InputItem.import` (may differ from
+    /// `entry` on Windows UNC shares where verbatim UNC is stripped for Rolldown).
+    pub(crate) entry_import: PathBuf,
     /// The native modules the app imports.
     pub(crate) natives: Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// Static native imports whose namespaces hot factories require immediately.
@@ -82,6 +88,10 @@ pub(crate) struct ThemeSetup {
 /// imported first by the entry, before the modules that may read it.
 pub(crate) const APP_MODULE: &str = "virtual:nsh-app";
 const APP_ID: &str = "\0nsh-app";
+
+/// The release apps are built for: this NSH's. The app module hands it to the
+/// runtime (`target` of `nsh:rt`), which applies the behavior of that release.
+pub(crate) const TARGET: &str = env!("CARGO_PKG_VERSION");
 
 /// The module that hands the runtime the app's translations and language
 /// data, imported first by the entry so that it runs before any other
@@ -262,21 +272,29 @@ fn has_density(path: &Path) -> bool {
 
 /// `path` from `base` (`../shared/logo.png`), `/`-separated, for messages;
 /// `path` itself when they share no root (another drive).
-fn relative(path: &Path, base: &Path) -> String {
+fn relative_if_common(path: &Path, base: &Path) -> Option<String> {
     let parts: Vec<_> = path.components().collect();
     let from: Vec<_> = base.components().collect();
     let common = parts.iter().zip(&from).take_while(|(a, b)| a == b).count();
     if common == 0 {
-        return path.to_string_lossy().replace('\\', "/");
+        return None;
     }
-    std::iter::repeat_n(Cow::Borrowed(".."), from.len() - common)
-        .chain(
-            parts[common..]
-                .iter()
-                .map(|c| c.as_os_str().to_string_lossy()),
-        )
-        .collect::<Vec<_>>()
-        .join("/")
+    Some(
+        std::iter::repeat_n(Cow::Borrowed(".."), from.len() - common)
+            .chain(
+                parts[common..]
+                    .iter()
+                    .map(|c| c.as_os_str().to_string_lossy()),
+            )
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn relative(path: &Path, base: &Path, alt_base: &Path) -> String {
+    relative_if_common(path, base)
+        .or_else(|| relative_if_common(path, alt_base))
+        .unwrap_or_else(|| path.to_string_lossy().replace('\\', "/"))
 }
 
 /// The pixel-density variants of image `path` (a file without a density
@@ -394,6 +412,12 @@ impl NshPlugin {
     /// [`NshPlugin::ship`]).
     fn rel(&self, path: &Path) -> String {
         path.strip_prefix(&self.root)
+            .or_else(|_| {
+                self.entry_import
+                    .parent()
+                    .ok_or(())
+                    .and_then(|root| path.strip_prefix(root).map_err(|_| ()))
+            })
             .unwrap_or(path)
             .to_string_lossy()
             .replace('\\', "/")
@@ -410,13 +434,19 @@ impl NshPlugin {
         // CLI's `asset_in_root` refuses links out too.
         let real = dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let Ok(real_rel) = real.strip_prefix(&self.asset_root) else {
-            let shown = match path.strip_prefix(&self.asset_root) {
+            let shown = match path
+                .strip_prefix(&self.asset_root)
+                .or_else(|_| path.strip_prefix(&self.bundler_asset_root))
+            {
                 Ok(rel) => format!(
                     "`{}` links to {}, which",
                     rel.to_string_lossy().replace('\\', "/"),
                     real.display()
                 ),
-                Err(_) => format!("`{}`", relative(path, &self.asset_root)),
+                Err(_) => format!(
+                    "`{}`",
+                    relative(path, &self.asset_root, &self.bundler_asset_root)
+                ),
             };
             return Err(self.refuse(format!(
                 "{shown} is outside the app's directory {}: the files an app imports ship with it, so move it inside",
@@ -429,6 +459,7 @@ impl NshPlugin {
         // real (the resolver's own spelling, a drive letter's case).
         let rel = path
             .strip_prefix(&self.asset_root)
+            .or_else(|_| path.strip_prefix(&self.bundler_asset_root))
             .ok()
             .filter(|rel| {
                 rel.components()
@@ -626,9 +657,16 @@ impl Plugin for NshPlugin {
             }));
         }
         if args.id == APP_ID && !self.tailwind.app.is_empty() {
-            // `setup`'s fifth argument; a runtime that predates it ignores it.
+            // The release the app is built for (`target`) comes first, before
+            // any module of the app runs; `setup`'s fifth argument hands over
+            // the app's information. A runtime that predates either ignores it.
+            // `target` is called without the namespace as its receiver and
+            // `setup` is a named import, so the bundler still sees which
+            // exports of `nsh:rt` the app uses and links its modules on demand:
+            // a namespace receiver takes `nsh:rt` whole (#4085).
             let code = format!(
-                "import {{ setup }} from \"nsh:rt\";\nsetup(null, null, null, null, {});",
+                "import * as rt from \"nsh:rt\";\nimport {{ setup }} from \"nsh:rt\";\n(0, rt.target)?.({:?});\nsetup(null, null, null, null, {});",
+                TARGET,
                 serde_json::Value::String(self.tailwind.app.clone())
             );
             return Ok(Some(HookLoadOutput {
@@ -724,12 +762,22 @@ impl Plugin for NshPlugin {
             return Ok(None);
         }
         let path = Path::new(args.id);
-        let entry = path == self.entry;
+        let entry = path == self.entry || path == self.entry_import;
         let script = matches!(args.module_type, ModuleType::Ts | ModuleType::Js);
         // A module that reads `import.meta` gets its own URL (`metaUrl`).
         // (JSON, text and CSS modules are not code, whatever they say.)
         let meta = script && args.code.contains("import.meta");
         if !(jsx_module || entry || self.hot && script || meta) {
+            // Rolldown compiles it; its imports and re-exports of native
+            // modules are checked all the same.
+            if script {
+                let source_type = match args.module_type {
+                    ModuleType::Ts => SourceType::ts(),
+                    _ => SourceType::mjs(),
+                };
+                crate::compile::check_module(source_type, args.code, &self.modules)
+                    .map_err(|detail| self.fail(path, &detail))?;
+            }
             return Ok(None);
         }
         let hot_key = self.hot.then(|| self.rel(path));
@@ -899,6 +947,26 @@ mod tests {
             ..Default::default()
         };
         let development = info(&bundle(&options(true)).unwrap().code);
+        // The release the app is built for comes before anything else.
+        for development in [true, false] {
+            let code = bundle(&options(development)).unwrap().code;
+            // Quoted as the minifier quotes it (`"…"` or `` `…` ``).
+            let target = code.find(".target)?.(").expect(&code);
+            assert_eq!(&code[target + 12..][..TARGET.len()], TARGET, "{code}");
+            let setup = code.find("(null,").or_else(|| code.find("(null, "));
+            assert!(target < setup.expect(&code), "{code}");
+            // Only the exports called are used: `nsh:rt` taken whole would
+            // need a looser CSP on the web (#4085).
+            let mut uses = crate::natives::NativeUse::default();
+            uses.add(&code, |s| s == "nsh:rt");
+            assert!(
+                matches!(
+                    uses.imports.get("nsh:rt"),
+                    Some(crate::natives::Imported::Names(_))
+                ),
+                "{code}"
+            );
+        }
         assert_eq!(
             development,
             serde_json::json!({

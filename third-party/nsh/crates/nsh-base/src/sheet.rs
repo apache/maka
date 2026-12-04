@@ -51,6 +51,12 @@ pub struct SheetProps {
     /// On iOS, a scroll inside it hands the same drag over at its top.
     #[prop(default)]
     pub close_on_swipe: Prop<bool>,
+    /// Opening it gives the keyboard focus to the first control in its
+    /// panel (default true; desktops and the web). With `false` no control
+    /// in it has the focus until Tab moves it in; Tab still goes round the
+    /// panel, and closing gives the focus back as before.
+    #[prop(default = true)]
+    pub auto_focus: Prop<bool>,
     /// The heights a bottom sheet rests at (none by default: as tall as
     /// its content). The panel is as tall as the largest and stands lower
     /// for a smaller one; a drag moves it between them, following the
@@ -203,7 +209,8 @@ fn action(name: &str) -> AccessibilityActionDef {
 ///
 /// It is a modal dialog, as [`crate::dialog`] is, on every platform: screen
 /// readers hear a dialog named by `accessibilityLabel` and keep to it, the
-/// keyboard focus leaves what is under it and Tab goes round its stops
+/// keyboard focus goes to the first control in its panel on the desktops
+/// and the web (unless `autoFocus` is false), Tab goes round its stops
 /// (where the keyboard moves between views), and the focus goes back where
 /// it was as it goes.
 #[component]
@@ -416,6 +423,7 @@ pub fn Sheet(props: SheetProps, cx: Scope<SheetEvent>) -> impl IntoElement {
                 .animation(nsh_core::ModalAnimation::None)
                 .close_on_escape(false)
                 .close_on_swipe(false)
+                .auto_focus(props.auto_focus)
                 .on_cancel(move || {
                     cx.emit(SheetEvent::Cancel);
                     if props.close_on_escape.get_untracked() {

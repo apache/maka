@@ -219,7 +219,8 @@ panel where it was, and the app persists one layout.
   when every panel has one), and when the group is too small the panels shrink (`fixed` ones aside) and come back to
   their sizes when room returns. A drag gives the panels it moved the user's sizes until the app passes a new `size`;
   only drag ends and screen readers' steps report (`onResize`), never a resize of the group or a panel shown or
-  hidden.
+  hidden on its own (a main-axis resize of the group during an active drag ends the drag and reports its last applied
+  sizes).
 - `ResizeHandle` (Rust only) is the same band on a container's edge (`HandleEdge::Leading` / `Trailing` hug it from
   inside, as a clipping dock frame needs), reporting `on_drag_start`, `on_drag_move(offset)` and
   `on_drag_end(offset)`; the dock's edges use it.

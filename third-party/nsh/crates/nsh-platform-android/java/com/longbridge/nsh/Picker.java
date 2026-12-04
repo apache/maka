@@ -29,9 +29,11 @@ import java.util.List;
  * a document picker for images ({@code ACTION_GET_CONTENT}). It needs no
  * permission: the system hands over only what the user picks. The result
  * comes back to a headless fragment the picker adds to the view's activity,
- * so the embedding app forwards nothing. The picked images are read and
- * prepared (scaled down, HEIC as JPEG; {@code nsh_core::picker}) on a thread
- * of their own, then go to the engine at once ({@link Native#picked}).
+ * so the embedding app forwards nothing. The picked images are read on a
+ * thread of their own and go to the engine at once ({@link Native#picked}),
+ * which prepares them (scaled down, HEIC as JPEG; {@code
+ * nsh_core::picker::prepare_image}) with what this class decodes and encodes
+ * ({@link #probe}, {@link #encode}).
  *
  * <p>{@code Picker.pickFiles}: the system's document picker ({@code
  * ACTION_OPEN_DOCUMENT}), which needs no permission either. The files are read
@@ -286,7 +288,7 @@ final class Picker {
         List<Picked> files = new ArrayList<>();
         for (Uri uri : uris) {
             try {
-                Picked file = request.files ? readFile(resolver, uri, request) : prepare(resolver, uri, request);
+                Picked file = request.files ? readFile(resolver, uri, request) : readImage(resolver, uri);
                 if (file != null) files.add(file);
             } catch (Exception | OutOfMemoryError e) {
                 Log.w(TAG, "cannot read a picked image", e);
@@ -316,7 +318,10 @@ final class Picker {
             sizes[i * 2 + 1] = f.height;
         }
         long handle = request.view.handle;
-        if (handle != 0) Native.picked(handle, request.id, names, types, data, sizes, lengths);
+        if (handle != 0) {
+            Native.picked(handle, request.id, names, types, data, sizes, lengths, !request.files,
+                    request.maxDimension, request.quality, request.current);
+        }
     }
 
     /** A picked file as it is ({@link #readFile(ContentResolver, Uri, int)} with the request's limit). */
@@ -397,81 +402,71 @@ final class Picker {
         }
     }
 
-    /**
-     * {@code nsh::picker::prepare_image}: the image file at {@code path} prepared as a pick prepares the photos
-     * picked ({@code maxDimension} 0: none; {@code quality} negative: none), named {@code name}, as {@code [name,
-     * type, bytes, int[] {width, height}]}; {@code null} when it is no image or before any {@code NshView} was
-     * made. Any thread but the UI thread's work is better kept off it.
-     */
-    static Object[] prepareFile(String path, String name, int maxDimension, float quality, boolean current) {
-        Context context = Permissions.application();
-        if (context == null) return null;
-        Request request = new Request();
-        request.limit = 1;
-        request.maxDimension = maxDimension;
-        request.quality = quality;
-        request.current = current;
-        try {
-            Picked file = prepare(context.getContentResolver(), Uri.fromFile(new java.io.File(path)), request);
-            // An empty file or one no image decodes from (a camera app that answered without writing) is no image.
-            if (file == null || file.bytes == null || file.bytes.length == 0) return null;
-            if (file.width <= 0 || file.height <= 0) return null;
-            return new Object[] {name, file.type, file.bytes, new int[] {file.width, file.height}};
-        } catch (Exception | OutOfMemoryError e) {
-            Log.w(TAG, "cannot prepare the image", e);
-            return null;
-        }
-    }
-
-    private static Picked prepare(ContentResolver resolver, Uri uri, Request request) throws Exception {
+    /** A picked image as it is, its type what its provider says; {@link Native#picked} prepares it. */
+    private static Picked readImage(ContentResolver resolver, Uri uri) throws Exception {
         byte[] bytes = readAll(resolver, uri);
         if (bytes == null) return null;
         Picked file = new Picked();
         file.name = displayName(resolver, uri);
+        String type = resolver.getType(uri);
+        file.type = type != null ? type : "";
+        file.bytes = bytes;
+        return file;
+    }
+
+    /**
+     * {@code nsh_core::picker::prepare_image}'s reading of the image in {@code bytes} ({@code picker.rs}): {@code
+     * [type, int[] {width, height, orientation}]}, its type {@code null} and its size zero when it is no image
+     * Android decodes, its size with its EXIF orientation applied. Any thread.
+     */
+    static Object[] probe(byte[] bytes) {
         BitmapFactory.Options bounds = new BitmapFactory.Options();
         bounds.inJustDecodeBounds = true;
         BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
-        String type = bounds.outMimeType != null ? bounds.outMimeType : resolver.getType(uri);
-        file.type = type != null ? type.toLowerCase(java.util.Locale.ROOT) : "";
         int orientation = orientation(bytes);
         boolean turned = orientation >= 5 && orientation <= 8;
-        int width = turned ? bounds.outHeight : bounds.outWidth;
-        int height = turned ? bounds.outWidth : bounds.outHeight;
-        file.width = Math.max(0, width);
-        file.height = Math.max(0, height);
-        int encoding = encoding(file.type, width, height, request);
-        if (encoding == KEEP || width <= 0 || height <= 0) {
-            file.bytes = bytes;
-            return file;
+        int width = Math.max(0, turned ? bounds.outHeight : bounds.outWidth);
+        int height = Math.max(0, turned ? bounds.outWidth : bounds.outHeight);
+        return new Object[] {bounds.outMimeType, new int[] {width, height, orientation}};
+    }
+
+    /**
+     * {@code nsh_core::picker::prepare_image}'s encoding ({@code picker.rs}): the image in {@code bytes} stored with
+     * EXIF {@code orientation}, decoded upright, scaled to {@code width} × {@code height} and encoded as a PNG
+     * ({@code png}) or a JPEG of {@code quality} (0 to 1), as {@code [bytes, int[] {width, height}]}; {@code null}
+     * when it cannot be. Any thread but the UI thread's work is better kept off it.
+     */
+    static Object[] encode(byte[] bytes, int orientation, int width, int height, boolean png, float quality) {
+        try {
+            boolean turned = orientation >= 5 && orientation <= 8;
+            BitmapFactory.Options bounds = new BitmapFactory.Options();
+            bounds.inJustDecodeBounds = true;
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.length, bounds);
+            int longer = Math.max(bounds.outWidth, bounds.outHeight);
+            int targetW = Math.max(1, width);
+            int targetH = Math.max(1, height);
+            BitmapFactory.Options decode = new BitmapFactory.Options();
+            int sample = 1;
+            while (longer / (sample * 2) >= Math.max(targetW, targetH)) sample *= 2;
+            decode.inSampleSize = sample;
+            Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decode);
+            if (bitmap == null) return null;
+            Matrix matrix = orientationMatrix(orientation);
+            int bw = turned ? bitmap.getHeight() : bitmap.getWidth();
+            int bh = turned ? bitmap.getWidth() : bitmap.getHeight();
+            matrix.postScale((float) targetW / bw, (float) targetH / bh);
+            Bitmap scaled = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
+            if (scaled != bitmap) bitmap.recycle();
+            ByteArrayOutputStream out = new ByteArrayOutputStream();
+            scaled.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
+                    Math.round(Math.max(0f, Math.min(1f, quality)) * 100), out);
+            int[] size = {scaled.getWidth(), scaled.getHeight()};
+            scaled.recycle();
+            return new Object[] {out.toByteArray(), size};
+        } catch (Exception | OutOfMemoryError e) {
+            Log.w(TAG, "cannot encode the image", e);
+            return null;
         }
-        // The size to scale to, the aspect ratio kept.
-        int longer = Math.max(width, height);
-        float scale = request.maxDimension > 0 && longer > request.maxDimension ? (float) request.maxDimension / longer : 1f;
-        int targetW = Math.max(1, Math.round(width * scale));
-        int targetH = Math.max(1, Math.round(height * scale));
-        BitmapFactory.Options decode = new BitmapFactory.Options();
-        int sample = 1;
-        while (longer / (sample * 2) >= Math.max(targetW, targetH)) sample *= 2;
-        decode.inSampleSize = sample;
-        Bitmap bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.length, decode);
-        if (bitmap == null) return null;
-        Matrix matrix = orientationMatrix(orientation);
-        int bw = turned ? bitmap.getHeight() : bitmap.getWidth();
-        int bh = turned ? bitmap.getWidth() : bitmap.getHeight();
-        matrix.postScale((float) targetW / bw, (float) targetH / bh);
-        Bitmap scaled = Bitmap.createBitmap(bitmap, 0, 0, bitmap.getWidth(), bitmap.getHeight(), matrix, true);
-        if (scaled != bitmap) bitmap.recycle();
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        boolean png = encoding == PNG;
-        float quality = request.quality >= 0 ? request.quality : 0.9f;
-        scaled.compress(png ? Bitmap.CompressFormat.PNG : Bitmap.CompressFormat.JPEG,
-                Math.round(Math.max(0f, Math.min(1f, quality)) * 100), out);
-        file.width = scaled.getWidth();
-        file.height = scaled.getHeight();
-        scaled.recycle();
-        file.bytes = out.toByteArray();
-        file.type = png ? "image/png" : "image/jpeg";
-        return file;
     }
 
     /** The bytes at {@code uri}, read into one array of their length when the provider tells it. */
@@ -500,20 +495,6 @@ final class Picker {
             for (int n; (n = in.read(buffer)) > 0; ) out.write(buffer, 0, n);
             return out.toByteArray();
         }
-    }
-
-    private static final int KEEP = 0, PNG = 1, JPEG = 2;
-
-    /** What {@code nsh_core::picker::PickRequest::needs_encoding} says. */
-    private static int encoding(String type, int width, int height, Request request) {
-        boolean png = type.equals("image/png");
-        boolean scale = request.maxDimension > 0 && Math.max(width, height) > request.maxDimension;
-        boolean foreign = !(type.equals("image/jpeg") || png || type.equals("image/gif") || type.equals("image/webp"));
-        boolean convert = !request.current && foreign;
-        boolean requality = request.quality >= 0 && type.equals("image/jpeg");
-        if (png && scale) return PNG;
-        if (scale || convert || requality) return JPEG;
-        return KEEP;
     }
 
     private static int orientation(byte[] bytes) {

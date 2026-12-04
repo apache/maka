@@ -17,12 +17,12 @@ and fades in and out natively. The look and the timing are the app's: a `Scrollb
 its own, and its fades take no time until the app gives them some.
 
 ```tsx tabs
-import { mount, Scroll, Text, View, type YNode } from "nsh";
+import { mount, Scroll, Text, View, type ScrollRef } from "nsh";
 import { Scrollbar } from "nsh/base";
 import { Window } from "nsh/desktop";
 
 function App() {
-  let list: YNode | undefined;
+  let list: ScrollRef | undefined;
   return (
     <View class="relative flex-1">
       <Scroll ref={list} scrollbar={false} class="flex-1">
@@ -208,7 +208,7 @@ track clips what slides. The thumb's own motion, such as a width that grows on `
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `scroll` | `.scroll(..)` | `YNode` | none | The scroll view or list the bar follows and moves (its `ref`). |
+| `scroll` | `.scroll(..)` | `ViewRef` | none | The scroll view or list the bar follows and moves (its `ref`). |
 | `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"vertical"` | The axis of the scroll view: the track runs along it. Read when the bar is made. |
 | `mode` | `.mode(..)` | `"scrolling" \| "hover" \| "always"` | `"scrolling"` | When the bar shows. |
 | `motion` | `.motion(..)` | `ScrollbarMotion` | snaps, `idle` `2000` | How it shows and hides: [Motion](#motion). |

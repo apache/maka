@@ -359,7 +359,7 @@ define_class!(
             let current = field.text().unwrap_or_default();
             let fits = input::fits(&current, range, replacement, input::max_length(field));
             if fits && let Some(key) = input::key_of(range, replacement) {
-                self.key_press(field.tag() as NodeId, key);
+                self.key_press_in(field.tag() as NodeId, key, range);
             }
             fits
         }
@@ -405,7 +405,7 @@ define_class!(
             } else {
                 let fits = input::fits(&view.text(), range, replacement, input::max_length(view));
                 if fits && let Some(key) = input::key_of(range, replacement) {
-                    self.key_press(view.tag() as NodeId, key);
+                    self.key_press_in(view.tag() as NodeId, key, range);
                 }
                 fits
             }
@@ -967,6 +967,26 @@ impl EventTarget {
                 id,
                 EventKind::KeyPress,
                 EventPayload::Map(vec![("key", nsh_core::PayloadValue::Str(key))]),
+            )
+        });
+    }
+
+    /// [`Self::key_press`] for an edit UIKit is about to make: with `start`
+    /// and `end`, the range of the input's text it replaces (UTF-16), so a
+    /// reader of the text after it need not guess where the edit was (a
+    /// deletion in "hello" reads "helo" whichever "l" went).
+    fn key_press_in(&self, id: NodeId, key: String, range: NSRange) {
+        let start = range.location as f64;
+        let end = (range.location + range.length) as f64;
+        self.with_mounter(move |m| {
+            m.input_event(
+                id,
+                EventKind::KeyPress,
+                EventPayload::Map(vec![
+                    ("key", nsh_core::PayloadValue::Str(key)),
+                    ("start", nsh_core::PayloadValue::Number(start)),
+                    ("end", nsh_core::PayloadValue::Number(end)),
+                ]),
             )
         });
     }

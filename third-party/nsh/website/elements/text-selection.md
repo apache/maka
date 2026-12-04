@@ -92,10 +92,10 @@ fn transcript(replies: Signal<Vec<SharedString>>) -> impl IntoElement {
 ## Reading the selection
 
 `onSelectionChange` on a selectable view (`.on_text_selection_change(..)` in Rust) hears the selected text each
-time the selection changes: `{ text, start, bounds, pageBounds, anchor, focus }`, what Copy would take, where it starts in the view's whole text
-and the box around it in the view and in the root view it is in (on macOS and Windows; an `Overlay` anchored at
-`pageBounds` is a bar of actions above the selection), the list items its ends are in (below), and `""` once nothing is selected (a press elsewhere,
-Escape, another view selecting). It reports only changes, of the text, of its box or of its ends. In a selectable view inside another, the outer view
+time the selection changes: `{ text, start, bounds, pageBounds, anchor, focus, dragging }`, what Copy would take, where it starts in the view's whole text,
+the box around it in the view and in the root view it is in (on macOS and Windows; an `Overlay` anchored at
+`pageBounds` is a bar of actions above the selection), the list items its ends are in (below), whether a pointer or handle drag is still extending the selection (`dragging`, flipping to `false` once the drag ends so an action bar can open without flickering mid-drag), and `""` once nothing is selected (a press elsewhere,
+Escape, another view selecting). It reports only changes, of the text, of its box, of its ends, or of `dragging`. In a selectable view inside another, the outer view
 reports, as it holds the one selection. A `selectable` [`TextView`](./text-view.md) reports its own the same way
 (`onSelectionChange`, `.on_selection_change(..)`). A chat uses it to quote the part of a reply the reader selected:
 
@@ -145,7 +145,7 @@ part of each message it spans:
 ```
 
 In Rust the same ends are `TextSelectionEvent::anchor` and `focus` (`TextSelectionEndpoint { key, offset }`). A Rust
-`virtual_list`'s rows go by their index (`"3"`) when no TSX list around names the item, as its `.keys(..)` are any
+`list`'s rows go by their index (`"3"`) when no TSX list around names the item, as its `.keys(..)` are any
 hashable value. The web reports no ends
 yet.
 

@@ -241,6 +241,14 @@ pub(crate) trait RowLayout {
     /// The text display row `row` shows, without its line break: byte
     /// offsets of the text.
     fn row_range(&self, row: usize) -> Range<usize>;
+
+    /// The display row a page of `rows` rows (negative: up) moves `row`
+    /// to: below 0 above the first row, the row count past the last. By
+    /// default `row + rows`; a layout whose rows take different heights
+    /// moves by their height.
+    fn paged(&self, row: usize, rows: isize) -> isize {
+        row as isize + rows
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,8 @@
 //! A hidden title bar of the app's height: no toolbar on the window, the
 //! traffic lights centered in the bar after the window resizes, and given
-//! back to AppKit with the system's title bar.
+//! back to AppKit with the system's title bar. A host toolbar attached to
+//! the window afterwards keeps the title bar's container as tall as its
+//! items, so clicks at their lower part reach them.
 
 use std::{
     sync::atomic::{AtomicU32, Ordering},
@@ -14,14 +16,52 @@ use nsh_core::{
 };
 use nsh_platform_macos as platform;
 use platform::{
-    objc2::{MainThreadMarker, MainThreadOnly, msg_send, rc::Retained, sel},
-    objc2_app_kit::{
-        NSApplication, NSBackingStoreType, NSScreen, NSWindow, NSWindowButton, NSWindowStyleMask,
+    objc2::{
+        MainThreadMarker, MainThreadOnly, define_class, msg_send,
+        rc::{Allocated, Retained},
+        runtime::AnyObject,
+        sel,
     },
-    objc2_foundation::{NSDate, NSPoint, NSRect, NSSize, NSString},
+    objc2_app_kit::{
+        NSApplication, NSBackingStoreType, NSScreen, NSToolbar, NSView, NSWindow, NSWindowButton,
+        NSWindowStyleMask,
+    },
+    objc2_foundation::{NSArray, NSDate, NSObject, NSPoint, NSRect, NSSize, NSString},
 };
 
 const TITLE: &str = "NSH title bar";
+/// The host toolbar's one item.
+const ITEM: &str = "nsh.test.item";
+
+define_class!(
+    /// A host's toolbar delegate: one bordered item.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "NshTestTitleBarToolbarDelegate"]
+    struct ToolbarDelegate;
+
+    impl ToolbarDelegate {
+        #[unsafe(method_id(toolbar:itemForItemIdentifier:willBeInsertedIntoToolbar:))]
+        fn item(
+            &self,
+            _toolbar: &NSToolbar,
+            identifier: &NSString,
+            _inserted: bool,
+        ) -> Option<Retained<AnyObject>> {
+            toolbar_item(identifier)
+        }
+
+        #[unsafe(method_id(toolbarDefaultItemIdentifiers:))]
+        fn default_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            NSArray::from_retained_slice(&[NSString::from_str(ITEM)])
+        }
+
+        #[unsafe(method_id(toolbarAllowedItemIdentifiers:))]
+        fn allowed_items(&self, _toolbar: &NSToolbar) -> Retained<NSArray<NSString>> {
+            NSArray::from_retained_slice(&[NSString::from_str(ITEM)])
+        }
+    }
+);
 
 /// The bar the app asks for: 0 the system's, else its height.
 static WANT: AtomicU32 = AtomicU32::new(0);
@@ -330,6 +370,7 @@ pub(super) fn run() {
             );
         }
     }
+    toolbar_keeps_its_height(mtm, &window);
     println!("title bar: centered and offset buttons survive resize and key changes");
     surface.stop();
     window.close();
@@ -362,4 +403,107 @@ fn assert_offset(window: &NSWindow, system: &[(f64, f64)], when: &str) {
         let top = window.frame().size.height - rect.origin.y - rect.size.height;
         assert!((top - 19.0).abs() <= 0.5, "{when}: top={top}, expected 19");
     }
+}
+
+/// A bordered `NSToolbarItem` named `identifier`, as a host makes one.
+fn toolbar_item(identifier: &NSString) -> Option<Retained<AnyObject>> {
+    let class = objc2::runtime::AnyClass::get(c"NSToolbarItem")?;
+    // SAFETY: `NSToolbarItem`'s designated initializer, on the main thread,
+    // then its documented setters.
+    unsafe {
+        let item: Allocated<AnyObject> = msg_send![class, alloc];
+        let item: Retained<AnyObject> = msg_send![item, initWithItemIdentifier: identifier];
+        let label = NSString::from_str("Item");
+        let _: () = msg_send![&*item, setLabel: &*label];
+        let _: () = msg_send![&*item, setTitle: &*label];
+        let _: () = msg_send![&*item, setBordered: true];
+        Some(item)
+    }
+}
+
+/// The first view in `view`'s tree whose AppKit class is `class` (or
+/// AppKit's key-value observing subclass of it).
+fn find_class(view: &NSView, class: &str) -> Option<Retained<NSView>> {
+    view.subviews().iter().find_map(|child| {
+        if child
+            .class()
+            .name()
+            .to_str()
+            .is_ok_and(|name| name.trim_start_matches("NSKVONotifying_") == class)
+        {
+            Some(child)
+        } else {
+            find_class(&child, class)
+        }
+    })
+}
+
+/// A host's toolbar attached after launch to a hidden title bar of the
+/// app's height: the toolbar owns the container's height from then on, so
+/// giving the traffic lights back to AppKit must not shrink the container
+/// to the system's title bar under the toolbar's items (they still draw,
+/// as the container does not clip, but clicks at their lower part fall
+/// through to the content).
+fn toolbar_keeps_its_height(mtm: MainThreadMarker, window: &NSWindow) {
+    set_bar(50, 50);
+    let close = window
+        .standardWindowButton(NSWindowButton::CloseButton)
+        .unwrap();
+    // SAFETY: read on the main thread; the button is in the window, in
+    // the title bar view, in its container, in the theme frame.
+    let (container, frame_view) = unsafe {
+        let container = close
+            .superview()
+            .and_then(|bar| bar.superview())
+            .expect("the title bar's container");
+        let frame_view = container.superview().expect("the window's theme frame");
+        (container, frame_view)
+    };
+    let delegate: Retained<ToolbarDelegate> =
+        // SAFETY: `NSObject`'s `init` on the main thread.
+        unsafe { msg_send![ToolbarDelegate::alloc(mtm), init] };
+    let toolbar =
+        NSToolbar::initWithIdentifier(NSToolbar::alloc(mtm), &NSString::from_str("nsh.test"));
+    // SAFETY: the delegate outlives the toolbar's use (removed below), and
+    // `setToolbarStyle:` takes `NSWindowToolbarStyleUnified` (3).
+    unsafe {
+        let _: () = msg_send![&*toolbar, setDelegate: &*delegate];
+        let _: () = msg_send![window, setToolbarStyle: 3isize];
+    }
+    window.setToolbar(Some(&toolbar));
+    pump(300);
+    let viewer = find_class(&frame_view, "NSToolbarItemViewer").expect("the toolbar item's view");
+    let item = viewer.convertRect_toView(viewer.bounds(), None);
+    let held = container.convertRect_toView(container.bounds(), None);
+    let top = window.frame().size.height;
+    println!(
+        "toolbar: item {:.1}..{:.1} from the top, container {:.1} tall",
+        top - item.origin.y - item.size.height,
+        top - item.origin.y,
+        held.size.height
+    );
+    assert!(
+        held.origin.y <= item.origin.y + 0.5,
+        "the title bar's container ({:.1} tall) holds the toolbar item down to its bottom ({:.1} from the top)",
+        held.size.height,
+        top - item.origin.y
+    );
+    // The lower part of the item, where the container cut it off.
+    let low = NSPoint::new(
+        item.origin.x + item.size.width / 2.0,
+        item.origin.y + item.size.height * 0.15,
+    );
+    let hit = frame_view.hitTest(low);
+    assert!(
+        hit.as_ref()
+            .is_some_and(|view| view.isDescendantOf(&viewer)),
+        "a click at the toolbar item's lower part reaches it, not {:?}",
+        hit.map(|view| view.class().name().to_string_lossy().into_owned())
+    );
+    window.setToolbar(None);
+    // SAFETY: the toolbar is off the window; clear its unretained delegate.
+    unsafe {
+        let _: () = msg_send![&*toolbar, setDelegate: Option::<&AnyObject>::None];
+    }
+    set_bar(0, 0);
 }

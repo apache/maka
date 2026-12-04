@@ -35,14 +35,16 @@ pub(crate) fn build(out: &Path) -> anyhow::Result<()> {
     let root = android::root();
     // Relative to the workspace, wherever `cargo xtask` runs from.
     let out = root.join(out);
+    let target = crate::cargo::target_dir()?;
     // The playground: the browser runtime plus the TSX compiler, in its own
-    // target directory: switching the feature would rebuild the
-    // other one every time. huacnlee/cargo ignores `--target-dir` (its
-    // builds are kept apart by their features anyway) and puts the file in
-    // `target/`, where the embedded runtime below lands too: the file is
-    // taken from whichever of the two the build wrote, before that build
+    // target directory, the checkout's `target/web-playground` wherever the
+    // other builds go: switching the feature would rebuild the other one
+    // every time. huacnlee/cargo ignores `--target-dir` (its builds are kept
+    // apart by their features anyway) and puts the file in the workspace's
+    // target directory, where the embedded runtime below lands too: the file
+    // is taken from whichever of the two the build wrote, before that build
     // replaces it.
-    let playground = [root.join("target/web-playground"), root.join("target")]
+    let playground = [root.join("target/web-playground"), target.to_owned()]
         .map(|dir| dir.join(WASM).join("web/nsh_platform_web.wasm"));
     for file in &playground {
         remove(file)?;
@@ -90,7 +92,7 @@ pub(crate) fn build(out: &Path) -> anyhow::Result<()> {
         ],
         "the embedded web runtime",
     )?;
-    let embedded = root.join("target").join(WASM).join("web");
+    let embedded = target.join(WASM).join("web");
     copy(
         &embedded.join("nsh_platform_web.wasm"),
         &embedded.join("nsh.wasm"),
@@ -107,11 +109,11 @@ pub(crate) fn build(out: &Path) -> anyhow::Result<()> {
         }
     }
 
-    let nsh = root.join(format!(
-        "target/release/nsh{}",
-        std::env::consts::EXE_SUFFIX
-    ));
+    let nsh = target
+        .join("release")
+        .join(format!("nsh{}", std::env::consts::EXE_SUFFIX));
     let demos = root.join("website/demos");
+    // The demos' `nsh build` output, not a cargo build's: in the checkout.
     let tmp = root.join("target/web-demos");
     let step = term::Step::start("bundling the website's demos");
     let mut demos_built = 0;

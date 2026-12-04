@@ -55,7 +55,8 @@ use windows::{
                 DXGI_PRESENT_PARAMETERS, DXGI_SCALING_NONE, DXGI_SWAP_CHAIN_DESC1,
                 DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
                 DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice,
-                IDXGIDevice1, IDXGIFactory2, IDXGISurface, IDXGISwapChain1, IDXGISwapChain2,
+                IDXGIDevice1, IDXGIDevice3, IDXGIFactory2, IDXGISurface, IDXGISwapChain1,
+                IDXGISwapChain2,
             },
         },
         System::Threading::{
@@ -82,10 +83,15 @@ pub(crate) struct Gfx {
 thread_local! {
     static GFX: RefCell<Option<std::rc::Rc<Gfx>>> = const { RefCell::new(None) };
     static GENERATION: Cell<u64> = const { Cell::new(1) };
+    /// True once [`trim`] ran while no window on this thread is paintable;
+    /// cleared on the next graphics use so repeated visibility notifications
+    /// while hidden do not re-flush the device.
+    static TRIMMED: Cell<bool> = const { Cell::new(false) };
 }
 
 /// The thread's devices, made on first use.
 pub(crate) fn get() -> Result<std::rc::Rc<Gfx>> {
+    TRIMMED.with(|t| t.set(false));
     if let Some(g) = GFX.with(|g| g.borrow().clone()) {
         return Ok(g);
     }
@@ -94,13 +100,59 @@ pub(crate) fn get() -> Result<std::rc::Rc<Gfx>> {
     Ok(g)
 }
 
+/// Releases transient Direct2D/Direct3D caches and trims driver-managed GPU
+/// memory when no window on this thread is visible and unminimized.
+pub(crate) fn trim() {
+    if TRIMMED.with(|t| t.replace(true)) {
+        return;
+    }
+    crate::decor::clear_caches();
+    let gfx = GFX.with(|g| g.borrow().clone());
+    let Some(gfx) = gfx else { return };
+    // SAFETY: COM calls on the live single-threaded graphics devices; flushing
+    // the immediate context drops deferred references to released swap chains
+    // before Direct2D/DXGI trim their internal pools.
+    unsafe {
+        gfx.dc.SetTarget(None);
+        if let Ok(ctx) = gfx.d3d.GetImmediateContext() {
+            ctx.ClearState();
+            ctx.Flush();
+        }
+        gfx.device.ClearResources(0);
+        if let Ok(dxgi3) = gfx.d3d.cast::<IDXGIDevice3>() {
+            dxgi3.Trim();
+        }
+    }
+}
+
+fn clear_device_caches() {
+    crate::canvas::clear_thread_cache();
+    crate::decor::clear_thread_cache();
+    crate::render::clear_geometry_cache();
+    crate::text::clear_thread_cache();
+    crate::image::clear_thread_cache();
+    crate::shader::clear_thread_cache();
+}
+
 /// The device was lost: drops it (the next [`get`] makes a new one) and
 /// invalidates device resources made so far.
 pub(crate) fn lost() {
     log::warn!("the graphics device was lost; recreating it");
-    crate::text::invalidate_rendering_params();
-    GFX.with(|g| g.borrow_mut().take());
-    GENERATION.with(|g| g.set(g.get() + 1));
+    clear_device_caches();
+    let _ = GFX.try_with(|g| g.borrow_mut().take());
+    let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
+    let _ = TRIMMED.try_with(|t| t.set(false));
+}
+
+/// Drops this UI thread's cached Direct2D / Direct3D resources once its last
+/// surface closes, so main-thread callers never release COM devices inside
+/// `ExitProcess` TLS destructors or after `OleUninitialize`.
+pub(crate) fn release_thread_resources() {
+    clear_device_caches();
+    crate::native::clear_thread_cache();
+    let _ = GFX.try_with(|g| g.borrow_mut().take());
+    let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
+    let _ = TRIMMED.try_with(|t| t.set(false));
 }
 
 /// Bumped whenever the device is replaced: device resources made in an
@@ -109,16 +161,14 @@ pub(crate) fn generation() -> u64 {
     GENERATION.with(Cell::get)
 }
 
-/// Drops this UI thread's cached Direct2D / Direct3D resources once its last
-/// surface closes, so main-thread callers never release COM devices inside
-/// `ExitProcess` TLS destructors or after `OleUninitialize`.
-pub(crate) fn release_thread_resources() {
-    crate::canvas::clear_thread_cache();
-    crate::decor::clear_thread_cache();
-    crate::text::clear_thread_cache();
-    crate::image::clear_thread_cache();
-    let _ = GFX.try_with(|g| g.borrow_mut().take());
-    let _ = GENERATION.try_with(|g| g.set(g.get() + 1));
+#[cfg(test)]
+pub(crate) fn is_trimmed() -> bool {
+    TRIMMED.with(Cell::get)
+}
+
+#[cfg(test)]
+pub(crate) fn is_cached() -> bool {
+    GFX.with(|g| g.borrow().is_some())
 }
 
 impl Gfx {
@@ -206,18 +256,15 @@ fn create_d3d(driver: D3D_DRIVER_TYPE) -> Result<ID3D11Device> {
 
 /// DirectWrite's shared factory (free-threaded: any thread may use it).
 pub(crate) fn dwrite() -> IDWriteFactory2 {
-    static DWRITE: std::sync::OnceLock<crate::text::Shared<IDWriteFactory2>> =
-        std::sync::OnceLock::new();
+    static DWRITE: std::sync::OnceLock<IDWriteFactory2> = std::sync::OnceLock::new();
     DWRITE
         .get_or_init(|| {
-            // SAFETY: plain factory creation; the shared factory exists for
-            // the life of the process.
-            crate::text::Shared(
-                unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
-                    .expect("DirectWrite is part of every supported Windows"),
-            )
+            // SAFETY: plain factory creation; the shared factory is free-threaded
+            // and lives for the process, avoiding COM release inside thread-exit
+            // TLS destructors or after `OleUninitialize`.
+            unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
+                .expect("DirectWrite is part of every supported Windows")
         })
-        .0
         .clone()
 }
 
@@ -530,6 +577,13 @@ impl SwapChain {
     /// The window shows a frame of these buffers, which stays until the next.
     pub(crate) fn shows_a_frame(&self) -> bool {
         self.shown
+    }
+
+    /// Underlying swap-chain COM pointer identity, for tests verifying that a
+    /// pre-painted swap chain is preserved across first show.
+    #[cfg(test)]
+    pub(crate) fn raw_ptr(&self) -> usize {
+        self.swap.as_raw() as usize
     }
 
     /// True when it was made on a device that is gone.

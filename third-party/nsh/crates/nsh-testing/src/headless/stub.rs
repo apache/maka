@@ -101,6 +101,61 @@ pub struct StubNetwork {
     requests: Mutex<Vec<HttpRequest>>,
     /// What responses' `delay`s are on: the app's clock.
     clock: Clock,
+    /// Its answers still to come, for a headless driver to settle by.
+    pub(crate) awaited: Arc<Awaited>,
+}
+
+/// The answers a [`StubNetwork`] still owes, by what they wait for: a
+/// manual clock settles a step at once when every one waits for the clock
+/// to move, and wakes when a route's function answers.
+#[derive(Debug, Default)]
+pub(crate) struct Awaited {
+    /// Responses waiting for their `delay` to pass on the clock.
+    on_clock: std::sync::atomic::AtomicUsize,
+    /// Requests whose route function has not answered yet.
+    elsewhere: std::sync::atomic::AtomicUsize,
+    /// Told when a route function answers.
+    wake: Mutex<Option<crossbeam_channel::Sender<()>>>,
+}
+
+impl Awaited {
+    /// Whether some answers wait for the clock and none for anything else.
+    pub(crate) fn only_on_clock(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        self.elsewhere.load(Ordering::SeqCst) == 0 && self.on_clock.load(Ordering::SeqCst) > 0
+    }
+
+    /// Hears each answer of a route's function on the returned receiver.
+    #[cfg(any(feature = "js", test))]
+    pub(crate) fn subscribe(&self) -> crossbeam_channel::Receiver<()> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        *self.wake.lock().expect("wake") = Some(tx);
+        rx
+    }
+}
+
+/// A route function's answer still to come: counted until it is given or
+/// dropped unanswered.
+struct Elsewhere(Arc<Awaited>);
+
+impl Elsewhere {
+    fn new(awaited: &Arc<Awaited>) -> Self {
+        awaited
+            .elsewhere
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(awaited.clone())
+    }
+}
+
+impl Drop for Elsewhere {
+    fn drop(&mut self) {
+        self.0
+            .elsewhere
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(wake) = self.0.wake.lock().expect("wake").as_ref() {
+            let _ = wake.send(());
+        }
+    }
 }
 
 impl StubNetwork {
@@ -128,6 +183,7 @@ impl StubNetwork {
             routes,
             requests: Mutex::new(Vec::new()),
             clock: Clock::system(),
+            awaited: Arc::default(),
         }
     }
 
@@ -173,6 +229,7 @@ impl Network for StubNetwork {
             request,
             events: task.events.clone(),
             clock: self.clock.clone(),
+            awaited: self.awaited.clone(),
         };
         let mut task = task;
         if streamed {
@@ -191,6 +248,7 @@ struct Pending {
     /// Taken by the answer (or a cancel).
     events: Arc<Mutex<Option<FetchEvents>>>,
     clock: Clock,
+    awaited: Arc<Awaited>,
 }
 
 impl Pending {
@@ -198,10 +256,23 @@ impl Pending {
         let url = self.request.url.clone();
         let events = self.events;
         let clock = self.clock;
-        let send = move |response: StubResponse| deliver(&events, url, response, &clock);
+        let awaited = self.awaited;
+        let send = {
+            let awaited = awaited.clone();
+            move |response: StubResponse| deliver(&events, url, response, &clock, &awaited)
+        };
         match self.route {
             Some(StubRoute::Response(response)) => send(response),
-            Some(StubRoute::Handler(handler)) => handler(self.request, StubReply(Box::new(send))),
+            Some(StubRoute::Handler(handler)) => {
+                // Counted until the answer is given (after it is, so the
+                // engine has it by then), or the reply dropped.
+                let away = Elsewhere::new(&awaited);
+                let reply = move |response: StubResponse| {
+                    send(response);
+                    drop(away);
+                };
+                handler(self.request, StubReply(Box::new(reply)))
+            }
             None => {
                 let message = format!(
                     "{} {}: no response is listed for it",
@@ -223,16 +294,21 @@ fn deliver(
     url: String,
     response: StubResponse,
     clock: &Clock,
+    awaited: &Arc<Awaited>,
 ) {
+    use std::sync::atomic::Ordering;
     if !response.delay.is_zero() {
         let events = events.clone();
         let later = clock.clone();
+        let awaited = awaited.clone();
+        awaited.on_clock.fetch_add(1, Ordering::SeqCst);
         clock.at(clock.now() + response.delay, move || {
             let response = StubResponse {
                 delay: Duration::ZERO,
                 ..response
             };
-            deliver(&events, url, response, &later);
+            deliver(&events, url, response, &later, &awaited);
+            awaited.on_clock.fetch_sub(1, Ordering::SeqCst);
         });
         return;
     }

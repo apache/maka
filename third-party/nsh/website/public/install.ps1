@@ -79,16 +79,24 @@ try {
     }
 
     # Replace the whole directory: runtimes of an older release must not stay.
+    # What NSH keeps in its home and no release ships stays, should
+    # NSH_INSTALL_DIR be the home (%USERPROFILE%\.nsh): installed nshm and
+    # the builds they share.
+    $kept = 'nshms', 'builds', 'source'
     $parent = Split-Path -Parent $dir
     if (-not (Test-Path $parent)) { New-Item -ItemType Directory -Path $parent | Out-Null }
     if (Test-Path $dir) {
         try {
-            Remove-Item -Recurse -Force $dir
+            Get-ChildItem -Force -Path $dir |
+                Where-Object { $kept -notcontains $_.Name } |
+                Remove-Item -Recurse -Force
         } catch {
             throw "nsh: cannot replace $dir (is nsh or one of its hosts running?): $_"
         }
+        Get-ChildItem -Force -Path $extracted | Move-Item -Destination $dir
+    } else {
+        Move-Item -Path $extracted -Destination $dir
     }
-    Move-Item -Path $extracted -Destination $dir
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }

@@ -72,8 +72,6 @@ fn start(idiom: Idiom) -> Headless {
         environment: Environment {
             os: Os::MacOs,
             idiom,
-            native_focus_scopes: true,
-            fallback_key_bindings: true,
             ..Environment::default()
         },
         ui_sets: sets,

@@ -551,6 +551,55 @@ impl Node {
         Ok(())
     }
 
+    /// [`Node::check`] of a node made from `valid`, a valid node: the
+    /// nodes it shares with `valid` are not checked again. An edit's
+    /// document is checked at the cost of what it changed (and of its
+    /// ancestors' content), not of the whole document.
+    pub(crate) fn check_changed(&self, valid: &Node) -> Result<(), SchemaError> {
+        if self.ptr_eq(valid) {
+            return Ok(());
+        }
+        if self.is_text() || self.0.content.child_count() == 0 {
+            return self.check();
+        }
+        self.ty().check_content(&self.0.content)?;
+        self.ty().check_attrs(&self.0.attrs)?;
+        let mut copy: Vec<Mark> = Vec::new();
+        for mark in &self.0.marks {
+            mark.ty.check_attrs(&mark.attrs)?;
+            copy = mark.add_to_set(&copy);
+        }
+        if !Mark::same_set(&copy, &self.0.marks) {
+            // The full check words the error.
+            return self.check();
+        }
+        // The children kept at the start and the end were checked in
+        // `valid`; those between them are checked against the old ones
+        // between, index by index.
+        let (new, old) = (&self.0.content, &valid.0.content);
+        let (new_len, old_len) = (new.child_count(), old.child_count());
+        let mut head = 0;
+        while head < new_len.min(old_len) && new.child(head).ptr_eq(old.child(head)) {
+            head += 1;
+        }
+        let mut tail = 0;
+        while tail < (new_len - head).min(old_len - head)
+            && new
+                .child(new_len - 1 - tail)
+                .ptr_eq(old.child(old_len - 1 - tail))
+        {
+            tail += 1;
+        }
+        for i in head..new_len - tail {
+            let child = new.child(i);
+            match (i < old_len - tail).then(|| old.child(i)) {
+                Some(before) if before.ty() == child.ty() => child.check_changed(before)?,
+                _ => child.check()?,
+            }
+        }
+        Ok(())
+    }
+
     /// ProseMirror's JSON: `{type, attrs?, content?, marks?, text?}`.
     pub fn to_json(&self) -> Value {
         let mut obj = Map::new();
@@ -822,6 +871,36 @@ mod tests {
 
     fn bq(s: &Schema, c: Vec<Node>) -> Node {
         n(s, "blockquote", c)
+    }
+
+    #[test]
+    fn check_changed_checks_what_an_edit_made() {
+        let s = schema();
+        let para = |text: &str| p(&s, vec![t(&s, text)]);
+        let valid = doc(&s, vec![para("a"), bq(&s, vec![para("b")]), para("c")]);
+        valid.check().unwrap();
+        let kept = |middle: Node| {
+            doc(
+                &s,
+                vec![valid.child(0).clone(), middle, valid.child(2).clone()],
+            )
+        };
+        // A changed block, valid: fine; the same node: fine.
+        assert!(kept(bq(&s, vec![para("b!")])).check_changed(&valid).is_ok());
+        assert!(valid.check_changed(&valid).is_ok());
+        // An empty quote, a quote holding one, a block added at the end:
+        // each caught, however deep, as the full check does.
+        for bad in [
+            kept(bq(&s, vec![])),
+            kept(bq(&s, vec![para("b"), bq(&s, vec![])])),
+            doc(
+                &s,
+                vec![para("a"), valid.child(1).clone(), para("c"), bq(&s, vec![])],
+            ),
+        ] {
+            assert!(bad.check().is_err());
+            assert!(bad.check_changed(&valid).is_err(), "{bad}");
+        }
     }
 
     #[test]

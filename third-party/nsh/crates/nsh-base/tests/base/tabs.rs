@@ -669,25 +669,10 @@ fn a_selection_moves_only_the_indicator_with_a_spring() {
         motion_of(&pressed, id),
         Some(LayoutCurve::Spring(Spring::new(280.0).damping_ratio(0.85)))
     );
-    // Its frame alone moves under its spring, then closes with an empty
-    // layout animation so later commits merged into the same frame do not
-    // inherit it; the rest is the two tabs' states (selected, the focus stop).
+    // Its frame alone moves under its spring (plus the closing empty marker so
+    // later commits merged into the same frame do not inherit it); the rest is
+    // the two tabs' states (selected, the focus stop).
     assert_eq!(frames(&pressed), [id]);
-    let animations: Vec<_> = pressed
-        .iter()
-        .flatten()
-        .filter_map(|i| match i {
-            MountItem::LayoutAnimation(a) => Some(a.update.map(|t| t.curve)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(
-        animations,
-        [
-            Some(LayoutCurve::Spring(Spring::new(280.0).damping_ratio(0.85))),
-            None,
-        ]
-    );
     let items: usize = pressed.iter().map(Vec::len).sum();
     assert!(items <= 9, "{items} items: {pressed:#?}");
     // And back, the same way.

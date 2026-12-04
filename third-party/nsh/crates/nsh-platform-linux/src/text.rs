@@ -751,6 +751,25 @@ impl TextEngine for PangoTextEngine {
         self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
     }
 
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        let prepared = self.prepare_aligned(text, alignments);
+        // CSS's `text-indent`: Pango starts the first line of each paragraph
+        // (each line break of the text) `indent` in from the layout's edge.
+        // `TextOptions` has dropped a value that is not positive: Pango's
+        // negative indent is the opposite, a hanging indent of the lines
+        // after the first (its documentation), not CSS's first line
+        // outdented into the margin.
+        if let Some(indent) = options.indent {
+            prepared.layout.set_indent(to_pango(indent.0));
+        }
+        prepared
+    }
+
     fn prepare_aligned(
         &self,
         text: &AttributedText,
@@ -1222,12 +1241,8 @@ impl TextEngine for PangoTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let has_family = face.names().into_iter().any(|n| {
-            (n.name_id == ttf_parser::name_id::TYPOGRAPHIC_FAMILY
-                || n.name_id == ttf_parser::name_id::FAMILY)
-                && n.to_string().is_some_and(|s| !s.is_empty())
-        });
+        let font = parse_font(data)?;
+        let has_family = family_names(&font).next().is_some();
         if !has_family {
             return Err("the font has no family name".to_owned());
         }
@@ -1274,6 +1289,11 @@ mod fontconfig {
         pub(super) fn FcConfigDestroy(config: *mut c_void);
         pub(super) fn FcConfigAppFontAddFile(config: *mut c_void, file: *const c_char) -> c_int;
         pub(super) fn FcConfigCreate() -> *mut c_void;
+        pub(super) fn FcConfigParseAndLoadFromMemory(
+            config: *mut c_void,
+            buffer: *const u8,
+            complain: c_int,
+        ) -> c_int;
         pub(super) fn FcPatternGetString(
             pattern: *mut c_void,
             object: *const c_char,
@@ -1366,9 +1386,28 @@ fn font_file_of(font: &pango::Font) -> Option<String> {
     }
 }
 
+/// Fontconfig's `10-scale-bitmap-fonts.conf`, which every system config
+/// includes: a bitmap face (color emoji) is scaled from its strike to the
+/// size asked for. Without it, cairo draws the strike as is (Noto Color
+/// Emoji's is 109px), far bigger than the space the text was laid out in.
+const SCALE_BITMAP_FONTS: &std::ffi::CStr = cr#"<?xml version="1.0"?><fontconfig>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<edit name="pixelsizefixupfactor" mode="assign"><divide>
+<name target="pattern">pixelsize</name><name target="font">pixelsize</name>
+</divide></edit></match>
+<match target="font"><test name="outline" compare="eq"><bool>false</bool></test>
+<test name="pixelsizefixupfactor" compare="not_eq"><double>1.0</double></test>
+<edit name="matrix" mode="assign"><times><name>matrix</name><matrix>
+<name>pixelsizefixupfactor</name><double>0</double>
+<double>0</double><name>pixelsizefixupfactor</name>
+</matrix></times></edit>
+<edit name="size" mode="assign"><divide><name>size</name><name>pixelsizefixupfactor</name></divide></edit>
+</match></fontconfig>"#;
+
 /// A font map whose Fontconfig configuration holds only `file`, without
 /// the user's rules: a description resolves to a face of that file, never
-/// to another font a `<match>` rule prefers (#3583).
+/// to another font a `<match>` rule prefers (#3583). Bitmap faces are still
+/// scaled to the size asked for ([`SCALE_BITMAP_FONTS`]).
 fn single_file_font_map(file: &str) -> Option<pango::FontMap> {
     struct Config(*mut c_void);
     impl Drop for Config {
@@ -1384,6 +1423,14 @@ fn single_file_font_map(file: &str) -> Option<pango::FontMap> {
         return None;
     }
     let config = Config(config);
+    // SAFETY: the config is ours alone; the rules are a NUL-terminated
+    // string that outlives the call.
+    if unsafe {
+        fontconfig::FcConfigParseAndLoadFromMemory(config.0, SCALE_BITMAP_FONTS.as_ptr().cast(), 1)
+    } == 0
+    {
+        log::warn!("cannot load the bitmap font scaling rules");
+    }
     // SAFETY: the config is ours alone; the path outlives the call.
     if unsafe { fontconfig::FcConfigAppFontAddFile(config.0, path.as_ptr()) } == 0 {
         return None;
@@ -2636,6 +2683,34 @@ impl LinuxLayout {
     }
 }
 
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's non-empty family names in Unicode encodings (the Unicode
+/// platform, or Windows' symbol or BMP encoding): typographic (name 16)
+/// and family (name 1).
+fn family_names<'a>(font: &skrifa::FontRef<'a>) -> impl Iterator<Item = String> + 'a {
+    use skrifa::raw::{TableProvider as _, types::NameId};
+    let name = font.name().ok();
+    let data = name.as_ref().map(|n| n.string_data());
+    name.into_iter()
+        .flat_map(|n| n.name_record().iter())
+        .filter(|r| {
+            matches!(
+                r.name_id(),
+                NameId::TYPOGRAPHIC_FAMILY_NAME | NameId::FAMILY_NAME
+            ) && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .filter_map(move |r| r.string(data?).ok())
+        .map(|s| s.chars().collect::<String>())
+        .filter(|s| !s.is_empty())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3347,6 +3422,33 @@ mod tests {
         let (_, shaped) = desc.split_once('\n').expect("the shaped face's file");
         let drawn = main_font(desc).expect("a font");
         assert_eq!(font_file_of(&drawn).as_deref(), Some(shaped));
+    }
+
+    /// A color emoji is drawn at the size it was laid out at, not at its
+    /// bitmap strike's (109px for Noto Color Emoji): the main thread's
+    /// single-file font map keeps Fontconfig's bitmap scaling.
+    #[test]
+    fn color_emoji_are_drawn_at_the_laid_out_size() {
+        let engine = PangoTextEngine::new("sans-serif".into());
+        let style = ResolvedTextStyle::default();
+        let size = style.font_size.0;
+        let t = text(&[("\u{1F4A1}", style)]);
+        let prepared = engine.prepare(&t);
+        let layout = engine.layout(&prepared, engine.measure(&prepared, None));
+        let l = layout.downcast::<LinuxLayout>().unwrap();
+        let run = &l.runs[0];
+        if !run.font.desc.contains('\n') {
+            eprintln!("skipped: no font file for {}", run.font.desc);
+            return;
+        }
+        let drawn = main_font(&run.font.desc).expect("a font");
+        let (ink, _) = drawn.glyph_extents(run.glyphs[0].id);
+        let height = from_pango(ink.height());
+        assert!(
+            height > 0.0 && height < size * 2.0,
+            "{} drawn {height}pt tall at {size}pt",
+            run.font.desc
+        );
     }
 
     #[test]

@@ -1,7 +1,8 @@
 //! Menus of views ([`super::desktop::set_application_menu`],
 //! [`super::desktop::popup_menu`]; TS: `Menu.setApplicationMenu`,
-//! `Menu.popup`) and trailing iOS header bar buttons
-//! ([`super::host::Screen::header_right_items`]).
+//! `Menu.popup`) and iOS header bar buttons
+//! ([`super::host::Screen::header_left_items`],
+//! [`super::host::Screen::header_right_items`]).
 //!
 //! A view's menu is decoded into [`crate::desktop::MenuItem`]s with an id
 //! per item that has a handler, the handlers kept here by id. The platform
@@ -40,8 +41,9 @@ pub(crate) struct ViewMenus {
     pub(crate) popup: Vec<(u32, MenuHandler)>,
     /// Counts the context menus shown, as `app_generation`.
     pub(crate) popup_generation: u64,
-    /// Trailing header bar button handlers: (generation, handlers). Each
-    /// page's binding of `header_right_items` holds one generation.
+    /// Header bar button handlers: (generation, handlers). Each page's
+    /// binding of `header_left_items` / `header_right_items` holds one
+    /// generation.
     pub(crate) header: Vec<(u64, Vec<(u32, MenuHandler)>)>,
     /// Counts header bindings, as `app_generation`.
     pub(crate) header_generation: u64,
@@ -55,6 +57,16 @@ pub(crate) struct ViewMenus {
     pub(crate) tray_generation: u64,
     /// The global shortcuts registered.
     pub(crate) globals: Vec<Global>,
+    /// The application menu, made on first use (under the core's runtime).
+    pub(crate) app_menu: Option<super::Signal<AppMenu>>,
+}
+
+/// The application menu as the core last sent it, with the labels of the
+/// menus NSH adds: what [`super::desktop::application_menu`] reads.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct AppMenu {
+    pub(crate) items: Option<std::sync::Arc<[crate::desktop::MenuItem]>>,
+    pub(crate) labels: crate::desktop::MenuLabels,
 }
 
 /// The tray click's handler, given the icon's frame on the screen.
@@ -137,4 +149,14 @@ impl ViewMenus {
             slot.borrow_mut().deliver(());
         }
     }
+}
+
+/// The application menu's signal, made on first use.
+pub(crate) fn app_menu(menus: &std::cell::RefCell<ViewMenus>) -> super::Signal<AppMenu> {
+    if let Some(signal) = menus.borrow().app_menu {
+        return signal;
+    }
+    let signal = super::Owner::detached().run(|| super::signal(AppMenu::default()));
+    menus.borrow_mut().app_menu = Some(signal);
+    signal
 }

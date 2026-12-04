@@ -13,7 +13,8 @@
   and Android synthesize it: on macOS and iOS a shear in the font's matrix, which `nsh_platform_apple::core_text`'s
   `slant_fallbacks` also sets on the upright fonts CoreText falls back to, such as CJK in the system font's italic),
   `letterSpacing`, `textDecorationLine` + `textDecorationColor`, `textTransform`, `lineHeight`, `textAlign`,
-  `textAlignVertical` (the core moves the content box down). `adjustsFontSizeToFit` shrinks the fonts (down to
+  `textIndent` (CSS's `text-indent`: the first line of every paragraph starts in from the leading edge, by points or
+  `em` of the node's font size; see below), `textAlignVertical` (the core moves the content box down). `adjustsFontSizeToFit` shrinks the fonts (down to
   `minimumFontScale`, at least 0.1) until the text fits its box and lines (`Paragraph::fit`, a binary search in the core).
   On iOS and macOS, a positive fixed-height box keeps its first line even when that line is taller than the box
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
@@ -44,6 +45,26 @@
   Span updates of metadata only (a test id, a link's `href`) remount the text metadata with its cached final layout
   (`LaidText`), retaining fitted font sizes. They preserve prepared state and measurement caches and raise no
   `onTextLayout`.
+- **Paragraph indents**: `textIndent` is resolved with the text's other paragraph options (`TextOptions::indent`,
+  `em` at the node whose font size it is set with) and reaches the engines through `TextEngine::prepare_with`, with a
+  default that calls `prepare_aligned`: `AttributedText` stays what it was, so engines outside this repository compile
+  and lay out as before. Each engine starts the first line of every paragraph (the text's first line, and each line
+  after a newline) in from the paragraph's leading edge, and the line breaks with the width that leaves: CoreText's
+  `FirstLineHeadIndent` on macOS and iOS (whose suggested frame size counts it in), Pango's `pango_layout_set_indent`
+  (which ignores it for centered alignment, as Pango documents), Android's `LeadingMarginSpan.Standard` over each
+  paragraph's first line (an ordinary paragraph span, so `StaticLayout` breaks the first line at the remaining width
+  and `getLineWidth` counts the margin), and the line breakers the web and GPUI own (`wrap::Line::indent` and GPUI's
+  `Broken`/`Row`, whose `measure` adds the indent to the first line's width and whose `layout` places its runs,
+  backgrounds and attachments from it). DirectWrite has no first-line indent, so the Windows engine lays the text out
+  with a zero-height inline object (a U+FFFC margin) at the start of each non-empty paragraph: DirectWrite breaks,
+  justifies, orders and aligns around it, and the engine maps the offset it added back to the original text for
+  `measure`, `lines`, paragraph cuts, hit tests and selection, so nothing reports a synthetic character. The terminal
+  engine (`Cells`) has no fractional position: it starts a paragraph's first row the nearest whole Cell in and has no
+  margin to hang into, and the headless engine, whose model is one line, adds the indent to a paragraph's first line
+  in its size only. A value that is not positive is no indent on every engine: CSS's negative `text-indent` hangs the
+  first line into the margin, which the engines cannot do the same way (Windows has no inline object width to give it,
+  Android's `LeadingMarginSpan` has no negative margin, Pango's negative indent hangs the lines after the first, and a
+  terminal has no margin), so `TextOptions` drops it.
 - A text laid out gives Taffy its first line's baseline, below its top through its padding and border
   (`TextEngine::first_baseline`: every built-in engine, CoreText on macOS and iOS, Android, Pango, DirectWrite, GPUI,
   the web, Cells and the headless one; `measure_leaf`, cached per width in `TextContext::baseline`), so a flex row
@@ -74,6 +95,8 @@
   (non-editable: no keyboard, `inputView` is empty) and a `UITextInteraction` (`NonEditable`) attached only while the text
   is selectable gives UIKit's long press, loupe, handles, highlight (the view's tint, which `selectionColor` sets) and edit
   menu (Copy, Select All, and the system's Look Up / Translate / Share); positions are UTF-16 offsets on the CTLines.
+  The interaction plays no haptic for a custom `UITextInput`, so the view plays the selectable view's medium impact when
+  UIKit sets a selection where there was none (the long press, a double tap), prepared as the finger lands.
   Resigning first responder (a tap elsewhere, another input focusing) ends the selection. Android (`TextBox`): a long press
   selects the word (`BreakIterator`) and the rest of the gesture extends it; handles are the theme's
   `textSelectHandleLeft/Right` in popup windows (so they escape clipping and take their own touches), the highlight is
@@ -232,7 +255,8 @@
   font variant and resolved line height count): a smaller nested span never lowers the paragraph or moves its baseline.
   The core always sets it; a directly constructed text without one keeps the engines' historic first-span fallback
   (`AttributedText::paragraph_strut_or_first`). Windows, Linux and GPUI put that box into every custom line;
-  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline. CSS's
+  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline; Android gives
+  a line with no larger run or attachment the strut's box (`TextLayouts.Strut`). CSS's
   `top` / `bottom` (the line box's) and `sub` / `super` / lengths are not offered: the engines size placeholders
   before lines exist. The headless engine's natural font is 1.2 em (ascent 1.2 em, descent 0, x height 0.5 em), with explicit `lineHeight` spread around that ascent by half-leading. After the final layout the core places its native view, a child of the text view (Android's
   `TextBox` is a ViewGroup for this), on the placeholder (`TextEngine::attachments`); attachments cut off by the line limit or

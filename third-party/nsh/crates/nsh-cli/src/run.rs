@@ -233,6 +233,9 @@ pub(crate) fn run(
         );
     }
     window.check(target, crate::rust_app::is_root(entry))?;
+    if let Some(size) = window.size {
+        crate::package::set_window_size(size);
+    }
     validate_listen(listen, target)?;
     if matches!(
         target,
@@ -290,7 +293,7 @@ pub(crate) fn run(
         | Target::Tui => None,
     };
     // The host it starts connects by itself: no addresses to show.
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let session = DevSession::start(entry, listen, release, limits, None)?;
     let host = crate::runtime::file(target.platform(), false)?;
     let mut args = vec!["--dev-server".to_owned(), session.local_url()];
     if trace {
@@ -416,7 +419,7 @@ fn run_web(
 ) -> anyhow::Result<()> {
     // Built first in a checkout: the session serves the runtime it finds.
     crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let session = DevSession::start(entry, listen, release, limits, None)?;
     session.print_web_url();
     session.watch(|| Ok(false))
 }
@@ -592,6 +595,7 @@ fn run_rust_app(
         }
         Target::Android => {
             use crate::android;
+            let id = android::derive_application_id(&id)?;
             let sdk = android::Sdk::find()?;
             let serial = android::device(&sdk, device)?;
             let env = android_app_env(&config);
@@ -620,7 +624,7 @@ fn run_rust_app(
         }
         Target::Web => {
             crate::runtime::web(crate::runtime::WebKind::Dev, true)?.context("no web runtime")?;
-            let session = DevSession::start(&entry, listen, false, None)?;
+            let session = DevSession::start(&entry, listen, false, None, None)?;
             session.print_web_url();
             session.watch(|| Ok(false))
         }
@@ -642,8 +646,10 @@ fn package_for_run(
         target,
         out,
         config,
+        id: None,
         sign: None,
         profiles: &[],
+        installer_sign: None,
         keystore: None,
         abis,
         format: crate::android::Format::Apk,
@@ -718,7 +724,7 @@ fn run_tui(
     fs::create_dir_all(work)?;
     let path = work.join("tui.log");
     let building = ui::Step::start(format!("building {}", ui::path(entry)));
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let session = DevSession::start(entry, listen, release, limits, None)?;
     building.finish();
     // A Rust root also uses the development host, which receives the Root event.
     let host = crate::runtime::test_host(Platform::Tui)?;
@@ -894,47 +900,57 @@ fn run_android(
     device: Option<&str>,
 ) -> anyhow::Result<()> {
     use crate::android;
+    let config = crate::package::read_config(entry)?;
+    let app_id = config
+        .id
+        .as_deref()
+        .map(android::derive_application_id)
+        .transpose()?;
+    let package = app_id.as_deref().unwrap_or(BUNDLE_ID);
     let sdk = android::Sdk::find()?;
     let serial = android::device(&sdk, device)?;
     // As on iOS: the host of a previous session must not connect first.
-    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", BUNDLE_ID]);
-    let session = DevSession::start(entry, listen, release, limits)?;
+    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", package]);
+    let session = DevSession::start(entry, listen, release, limits, app_id.as_deref())?;
     let abis = android::dev_abis(&sdk, &serial)?;
     let runtime = crate::runtime::android(true, &abis)?;
-    let config = crate::package::read_config(entry)?.android;
     install_android_host(
         &sdk,
         &serial,
         work,
         &runtime,
         &abis,
-        Some(&AppLibraries {
-            libraries: &config.libraries,
-            placeholders: &config.manifest_placeholders,
-            target_sdk: config.target_sdk()?,
+        Some(&AndroidHostConfig {
+            package,
+            libraries: &config.android.libraries,
+            placeholders: &config.android.manifest_placeholders,
+            target_sdk: config.android.target_sdk()?,
         }),
     )?;
     // The device reaches the dev server on its own 127.0.0.1 through
     // `adb reverse`, until the run ends.
     let _reverse = android::Reverse::add(&sdk, &serial, session.port())?;
     let url = session.loopback_url();
-    let mut start = android::dev_start("com.longbridge.nsh.host/com.longbridge.nsh.DevActivity");
+    let activity = format!("{package}/com.longbridge.nsh.DevActivity");
+    let mut start = android::dev_start(&activity);
     start.extend(["--es", "url", &url]);
     if trace {
         start.extend(["--ez", "trace", "true"]);
     }
-    let env = android_app_env(&crate::package::read_config(entry)?);
+    let env = android_app_env(&config);
     start.extend(env.iter().map(String::as_str));
     let step = ui::Step::start("launching the development host");
     android::adb(&sdk, &serial, &start)?;
     step.finish();
     let result = session.watch(|| Ok(false));
-    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", BUNDLE_ID]);
+    let _ = android::adb(&sdk, &serial, &["shell", "am", "force-stop", package]);
     result
 }
 
 /// What one app gives the Android development host it runs in.
-pub(crate) struct AppLibraries<'a> {
+pub(crate) struct AndroidHostConfig<'a> {
+    /// The package the host is installed as.
+    package: &'a str,
     /// `nsh.json` `android.libraries`, which go before its crates'.
     pub(crate) libraries: &'a [crate::android::Library],
     /// `nsh.json` `android.manifestPlaceholders`.
@@ -956,15 +972,14 @@ pub(crate) fn install_android_host(
     work: &Path,
     runtime: &Path,
     abis: &[String],
-    app: Option<&AppLibraries<'_>>,
+    app: Option<&AndroidHostConfig<'_>>,
 ) -> anyhow::Result<()> {
     use crate::android::{self, Apk, Signing};
     let apk_path = work.join("android/NshDev.apk");
     fs::create_dir_all(apk_path.parent().context("apk dir")?)?;
     let stamp = work.join("android/runtime.stamp");
-    // Every app's development host is the same package: another app's run
-    // (an app with its own Rust crate has its own runtime) or another
-    // device replaces what this app installed. The device's install time
+    let package = app.map_or(BUNDLE_ID, |app| app.package);
+    // Apps can share the same host package on a device. Its install time
     // tells whether the host there is still the one this app installed.
     let installed = work.join("android/installed");
     // What the app's crates declare for the manifest (the apps they start,
@@ -975,6 +990,9 @@ pub(crate) fn install_android_host(
         crate::module_meta::Platform::Android,
     );
     let mut version = runtime_version(runtime, abis)?;
+    if package != BUNDLE_ID {
+        version.push_str(&format!("\npackage {package}"));
+    }
     for line in meta
         .android_permissions
         .iter()
@@ -1019,7 +1037,7 @@ pub(crate) fn install_android_host(
         android::build_apk(
             sdk,
             &Apk {
-                package: BUNDLE_ID,
+                package,
                 label: APP_NAME,
                 version_name: "0.1.0",
                 version_code: 1,
@@ -1027,6 +1045,7 @@ pub(crate) fn install_android_host(
                 activity: "com.longbridge.nsh.DevActivity",
                 dev: true,
                 cleartext: true,
+                backup: true,
                 notifications: true,
                 // The host runs any app: its pages may capture media.
                 microphone: true,
@@ -1059,21 +1078,19 @@ pub(crate) fn install_android_host(
         let _ = fs::remove_file(&installed);
         fs::write(&stamp, &version)?;
     }
-    let on_device =
-        |sdk: &android::Sdk| installed_host(sdk, serial).map(|time| format!("{serial} {time}"));
+    let on_device = |sdk: &android::Sdk| {
+        installed_host(sdk, serial, package).map(|time| format!("{serial} {time}"))
+    };
     let current = fs::read_to_string(&installed).ok();
     if current.is_none() || current != on_device(sdk) {
         let step = ui::Step::start(format!("installing it on {serial}"));
-        // The host keeps only what apps under test and in development
-        // write, which they start without again.
-        android::install(
-            sdk,
-            serial,
-            &apk_path,
-            BUNDLE_ID,
-            &["-r", "-t"],
-            android::AppData::Disposable,
-        )?;
+        // An app's package can already hold its data.
+        let data = if package == BUNDLE_ID {
+            android::AppData::Disposable
+        } else {
+            android::AppData::Kept
+        };
+        android::install(sdk, serial, &apk_path, package, &["-r", "-t"], data)?;
         step.done(format!(
             "installed the Android development host on {serial}"
         ));
@@ -1089,9 +1106,8 @@ pub(crate) fn install_android_host(
 
 /// When the development host on device `serial` was installed or last
 /// updated (`dumpsys package`), if it is there.
-fn installed_host(sdk: &crate::android::Sdk, serial: &str) -> Option<String> {
-    let text =
-        crate::android::adb(sdk, serial, &["shell", "dumpsys", "package", BUNDLE_ID]).ok()?;
+fn installed_host(sdk: &crate::android::Sdk, serial: &str, package: &str) -> Option<String> {
+    let text = crate::android::adb(sdk, serial, &["shell", "dumpsys", "package", package]).ok()?;
     text.lines()
         .find_map(|line| line.trim().strip_prefix("lastUpdateTime="))
         .map(str::to_owned)

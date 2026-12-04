@@ -89,7 +89,7 @@ Imported from `nsh` in TSX, from `nsh_core::prelude` in Rust.
 | `<Text>` | `text(content)` | CoreText view / StaticLayout view | [Text](./text.md) |
 | `<Image>` | `image(src)` | a view with an image layer / an image view | [Image](./image.md) |
 | `<Scroll>` | `scroll()` | UIScrollView / ScrollView | [Scroll](./scroll.md) |
-| `<List>` | `virtual_list(count, \|at\| row)` | UIScrollView / ScrollView with recycled cells | [List](./list.md) |
+| `<List>` | `list(count, \|at\| row)` | UIScrollView / ScrollView with recycled cells | [List](./list.md) |
 | `<Canvas>` | `canvas(painter)` | a view replaying a 2D drawing | [Canvas](./canvas.md) |
 | `<Shader>` | `shader(program)` | a view whose box a WGSL program draws on the GPU, under its children | [Shader](./shader.md) |
 | `<WebView>` | `web_view(url)`, `web_view_html(html, base)` | WKWebView / android.webkit.WebView | [WebView](./web-view.md) |
@@ -385,9 +385,9 @@ touch's. In Rust `delta` is a `Percentage` and `phase` a `PinchPhase`.
 `tooltip` gives any element a hint, shown above it on the desktops (macOS, Windows, Linux, the GPUI backend and
 desktop browsers) once the pointer has rested on it for half a second, until the pointer leaves or presses it (at
 once when the pointer comes from another element whose hint it showed, within 300 ms of leaving it), and on
-every device once the keyboard moves the focus to it, until the focus leaves or Escape is pressed (a click or a tap
-that focuses it leaves the hint to the pointer). The hint never takes the pointer or presses, so the element works
-exactly as it does without it.
+every device once the keyboard moves the focus to it, until the focus leaves (a click or a tap that focuses it leaves
+the hint to the pointer). The hint never takes the pointer, presses or keys, so the element works exactly as it does
+without it.
 
 | Prop | Rust | Type | Description |
 |---|---|---|---|
@@ -488,7 +488,8 @@ its selection with the arrow keys) sets `focusable` and binds its keys while foc
 opens a page.
 
 A ref's `focus()` moves the keyboard focus to a stop as Tab does (its focus styles show and `onFocus` fires), say to
-give it back to the trigger of a popup that closed, and `blur()` takes it off.
+give it back to the trigger of a popup that closed, and `blur()` takes it off. A view that does not have the focus
+keeps it where it is on `blur()`: an input editing elsewhere goes on editing. `Keyboard.dismiss()` ends any editing.
 
 A view around the focus styles itself with `focus-within:` (`focusWithinStyle`, `.focus_within(..)`) while the focus
 is on it or on any view inside it: a field's frame around the input that edits, a toolbar while one of its buttons has
@@ -498,7 +499,7 @@ its ref's `on_focus_in(..)` and `on_focus_out(..)`: moving between views inside 
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `focusable` | `.focusable(..)` | `boolean` | `true` for views that take presses | Whether the view is a stop of Tab. `true` makes any view one, whether it takes presses or leaves them to the views around it; `false` leaves a pressable to the pointer (a backdrop that closes a popover, rows the arrow keys move between). |
+| `focusable` | `.focusable(..)` | `boolean` | `true` for views that take presses | Whether the view is a stop of Tab. `true` makes any view one, whether it takes presses or leaves them to the views around it; `false` leaves a pressable to the pointer (a backdrop that closes a popover, rows the arrow keys move between). On a component (`<Button focusable={false}>`, `button().focusable(false)`) it goes on the view the component draws as its root. |
 | `onFocus` | `.on_focus(..)` | `() => void` | | Tab (or `focus()`) gave the view the keyboard focus. |
 | `onBlur` | `.on_blur(..)` | `() => void` | | The keyboard focus left the view. |
 | `onKeyDown` / `onKeyUp` | `.on_key_down(..)` / `.on_key_up(..)` | `(e: KeyEvent) => void` | | A hardware key went down on the focused view or inside it / came up on it. `KeyEvent` is `{ key, code, modifiers, repeat, defaultPrevented }`; one event bubbles to the enabled listening ancestors within the native window ([hardware keys](./keyboard.md#hardware-keys-on-custom-views)). |

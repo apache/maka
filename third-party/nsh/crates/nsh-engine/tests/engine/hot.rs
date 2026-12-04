@@ -560,3 +560,118 @@ fn nested_hot_components_render_the_stacks_screen() {
     assert!(errors.try_recv().is_err(), "no errors");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+const AWAITING_APP: &str = r#"
+import { mount, signal, Text, View } from "nsh";
+import { word } from "./store";
+
+const label = await Promise.resolve("app");
+const n = signal(0);
+
+function App() {
+  return (
+    <View>
+      <Text onPress={() => n.set(n() + 1)}>{label} {n()}</Text>
+      <Text>{word}</Text>
+    </View>
+  );
+}
+
+mount(App);
+"#;
+
+const AWAITING_STORE: &str = r#"
+await new Promise((done) => setTimeout(done, 5));
+export const word = (await Promise.resolve({ word: "store" })).word;
+"#;
+
+/// Modules that await at their top level (as stores reading Rust exports
+/// do) start, and edits of them and of what imports them apply in place.
+#[test]
+fn modules_awaiting_at_the_top_level_start_and_update() {
+    let dir = std::env::temp_dir().join(format!("nsh-hot-await-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("App.tsx"), AWAITING_APP).unwrap();
+    std::fs::write(dir.join("store.ts"), AWAITING_STORE).unwrap();
+    let mut bundle =
+        nsh_bundler::bundle_hot(&dir.join("App.tsx"), &[nsh_base::registry().into()]).unwrap();
+    let (code, map) = bundle.script();
+    // As `nsh dev` compiles it.
+    let bytecode =
+        nsh_js::compile_bytecode_with(&code, nsh_js::Strip::Source, &[nsh_base::registry().into()])
+            .unwrap();
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let (failed_tx, failed) = crossbeam_channel::unbounded();
+    let (errors_tx, errors) = crossbeam_channel::unbounded();
+    let config = EngineConfig {
+        // SAFETY: compiled just now by this runtime.
+        app: nsh_engine::App::Js(
+            unsafe { Bundle::bytecode(bytecode) }.with_source_map(map.unwrap()),
+        ),
+        viewport: Size::new(px(390.0), px(844.0)),
+        trace: false,
+        content_culling: false,
+        network: None,
+        websocket: None,
+        refuse_connections: None,
+        filesystem: None,
+        assets: None,
+        environment: Default::default(),
+        header_heights: (nsh_core::Points(44.0), nsh_core::Points(96.0)),
+        limits: nsh_engine::Limits::default(),
+        ui_sets: Vec::new(),
+        runtime: None,
+        support_dir: None,
+        cache: nsh_engine::CacheOptions::off(),
+        storage: None,
+        clock: Default::default(),
+        context: Default::default(),
+        pinned: Default::default(),
+        clipboard: None,
+        host: Default::default(),
+        picker: None,
+        chunk_loader: None,
+        audio: None,
+        windows: None,
+        login_item: None,
+        data_dir: None,
+    };
+    let engine = Engine::start(
+        config,
+        || ApproxTextEngine,
+        ChannelSink(tx, failed_tx, errors_tx),
+    )
+    .unwrap();
+    let control = engine.control();
+    let mut screen = Screen::default();
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app 0", "store"]);
+    control.dispatch_event(
+        screen.find("app").unwrap(),
+        EventKind::Press,
+        EventPayload::None,
+    );
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app 1", "store"]);
+
+    // An edit of the entry, which awaits: the tree and its signal stay.
+    let app = AWAITING_APP.replace("{label} {n()}", "{label}! {n()}");
+    std::fs::write(dir.join("App.tsx"), &app).unwrap();
+    control.hot_update(update(&dir, &mut bundle, 1).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app! 1", "store"]);
+
+    // An edit of the store, which awaits: it runs again, then the entry.
+    std::fs::write(
+        dir.join("store.ts"),
+        AWAITING_STORE.replace("\"store\"", "\"second\""),
+    )
+    .unwrap();
+    control.hot_update(update(&dir, &mut bundle, 2).unwrap());
+    drain(&rx, &mut screen);
+    assert_eq!(screen.texts(), ["app! 1", "second"]);
+    assert!(failed.try_recv().is_err(), "no update needed a reload");
+    assert!(errors.try_recv().is_err(), "no errors");
+    let _ = std::fs::remove_dir_all(&dir);
+}

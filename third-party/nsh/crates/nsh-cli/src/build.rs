@@ -221,14 +221,20 @@ impl BuildError {
 /// Bundles `entry` and compiles it to bytecode: one bundle, holding what
 /// `import()` loads too (native packages).
 pub(crate) fn compile(entry: &Path, release: bool) -> Result<Built, BuildError> {
-    compile_with(
-        entry,
-        release,
-        false,
-        false,
-        release.into(),
-        AppInfo::default(),
-    )
+    compile_with_id(entry, release, None)
+}
+
+/// [`compile`] with a platform's ID for `appInfo()`.
+pub(crate) fn compile_with_id(
+    entry: &Path,
+    release: bool,
+    id: Option<&str>,
+) -> Result<Built, BuildError> {
+    let mut info = AppInfo::default();
+    if let Some(id) = id {
+        info.id = Some(id.to_owned());
+    }
+    compile_with(entry, release, false, false, release.into(), info)
 }
 
 /// [`compile`] in release mode for a package of `config`'s app (`split`:
@@ -584,6 +590,32 @@ mod tests {
         assert_eq!(paths(Some(Os::Web)), ["all.png", "web.json"]);
         assert_eq!(paths(Some(Os::MacOs)), ["all.png"]);
         assert_eq!(paths(Some(Os::Ios)), ["all.png", "phones.json"]);
+    }
+
+    #[test]
+    fn a_targeted_build_passes_the_platform_id_to_app_info() {
+        let dir = std::env::temp_dir().join(format!("nsh-cli-build-app-id-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("App.tsx");
+        std::fs::write(
+            &entry,
+            "import { appInfo } from 'nsh'; console.log(appInfo().id);",
+        )
+        .unwrap();
+        std::fs::write(dir.join("nsh.json"), r#"{ "id": "com.acme.notes-app.2x" }"#).unwrap();
+        let config = crate::package::read_config(&entry).unwrap();
+        let id = config.id.as_deref().unwrap();
+        let android_id = crate::android::derive_application_id(id).unwrap();
+        let plain = super::compile(&entry, true).unwrap();
+        assert!(plain.code.contains(id), "{}", plain.code);
+        let built = super::compile_with_id(&entry, true, Some(&android_id)).unwrap();
+        assert!(
+            built.code.contains("com.acme.notes_app.a2x"),
+            "{}",
+            built.code
+        );
+        assert!(!built.code.contains(id), "{}", built.code);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     /// An entry below its app (`tests/SubApp.tsx`, which a test opens)

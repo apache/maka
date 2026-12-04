@@ -254,6 +254,19 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                 resize_mode,
                 options,
             } => {
+                let image_flags = i32::from(
+                    source
+                        .as_ref()
+                        .and_then(|s| s.data.as_ref())
+                        .is_some_and(|d| d.rgba().is_some()),
+                ) | (i32::from(
+                    options
+                        .placeholder
+                        .as_ref()
+                        .and_then(|s| s.data.as_ref())
+                        .is_some_and(|d| d.rgba().is_some()),
+                ) << 1)
+                    | (i32::from(options.retain_previous) << 2);
                 e.int(IMAGE);
                 e.int(id as i32);
                 match source {
@@ -281,6 +294,7 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                     e.int(i32::from(axis.from_end) | fraction);
                     e.float(value);
                 }
+                e.int(image_flags);
             }
             MountItem::ScrollConfig {
                 id,
@@ -2524,5 +2538,36 @@ mod tests {
         let reset_ints = ints_for(reset);
         assert_eq!(reset_ints[7], 0.0f32.to_bits() as i32);
         assert_eq!(*reset_ints.last().unwrap(), 0);
+    }
+
+    #[test]
+    fn image_flags_pack_transient_bits_and_retain_previous() {
+        let flags_for = |retain_previous: bool| {
+            let batch = MountBatch {
+                items: vec![MountItem::Image {
+                    id: 9,
+                    source: Some(nsh_core::ImageSource {
+                        uri: "https://example.test/a.png".into(),
+                        ..Default::default()
+                    }),
+                    resize_mode: ResizeMode::Cover,
+                    options: nsh_core::ImageOptions {
+                        retain_previous,
+                        ..Default::default()
+                    },
+                }],
+            };
+            let encoded = encode(batch, 0);
+            let ints: Vec<i32> = encoded
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|chunk| i32::from_le_bytes(*chunk))
+                .collect();
+            *ints.last().unwrap()
+        };
+        assert_eq!(flags_for(false), 0);
+        assert_eq!(flags_for(true), 4);
     }
 }

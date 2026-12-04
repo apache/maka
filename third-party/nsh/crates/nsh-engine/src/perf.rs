@@ -258,7 +258,8 @@ pub struct PerfSnapshot {
     /// The process' resource use, as last given to [`PerfMonitor::set_process`].
     pub process: ProcessSample,
     /// What the app holds, as last given to [`PerfMonitor::set_memory`]:
-    /// none before the engine's first idle collection.
+    /// read after each idle collection, and every few seconds without
+    /// one; none before the first.
     pub memory: Option<MemorySample>,
     /// The engine's idle collections over the last few seconds.
     pub gc: GcSample,

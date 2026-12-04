@@ -183,6 +183,23 @@ const paused = signal(false);
 
 A shader that does not read `nsh.time` draws when its size or its uniforms change, and holds its picture in between.
 
+## Render scale
+
+`renderScale` renders the shader's frames at a fraction of the screen's pixels and stretches them over the box with
+linear filtering. A soft, full-screen background (a gradient, clouds, an aurora) looks the same at half the pixels and
+costs the GPU about a quarter of the work. `nsh.size` stays the box in points and `nsh.scale` reports the pixels per
+point it renders at, so the shader needs no change.
+
+```tsx
+<Shader source={CLOUDS} renderScale={0.5} style={{ flex: 1 }}>
+  <Text style={{ fontSize: 48 }}>21°</Text>
+</Shader>
+```
+
+Only the shader's own frames get fewer pixels: layout, presses and the children (which draw at full resolution over
+it) are as they are, and the rounded corners clip it sharply. Keep it at 1 for fine detail such as thin lines or text
+drawn by the shader.
+
 ## Children and clipping
 
 A shader is a container: it takes every prop of a [view](./view.md) (styles, padding and layout of its children,
@@ -294,6 +311,7 @@ A shader takes the props of a [view](./view.md) plus:
 | `source` | `.source(program)` | `string` | The WGSL source defining `fn shade(uv: vec2f) -> vec4f`. Rust compiles it with `Shader::compile(source)`. |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | The values of the members of `struct Uniforms`, by name: numbers, colors, animated values and lists of them. |
 | `paused` | `.paused(bool)` | `boolean` | Stops the clock of `nsh.time`. Default `false`. |
+| `renderScale` | `.render_scale(n)` | `number` | The fraction of the screen's pixels per point its frames are rendered at, above 0 and at most 1, stretched over the box (`Shader` only). Default 1. |
 
 `ShaderEffect` and `ScreenEffect` take those (`source` optional) plus:
 
@@ -336,7 +354,7 @@ Each source compiles once: views that share a source, and a source set again, us
   constants, structs and `var<private>` variables; NSH supplies the entry points and the bindings.
 - The source is at most 64 KiB.
 - `struct Uniforms` takes at most 4096 bytes, with members of the types in the table above.
-- A frame is at most 4096 pixels a side: a larger view draws its shader at a lower scale.
+- A frame is at most 4096 pixels a side: a larger view draws its shader at a lower scale, as `renderScale` does.
 
 For noise, hash the integer cell a point is in (`bitcast<vec2u>(vec2i(floor(p)))` mixed with multiplies and
 xor-shifts) rather than `fract(sin(…) * 43758.5)`: integer hashes give the same value for a cell everywhere it is

@@ -41,6 +41,14 @@ others and registered them all under its specifier.
   (`nsh-app-charts-ef5aa537-describe`), so they do not clash with the crates' own binaries in the app's `target/`, and
   their names stay short however many crates an app lists (Windows' linker cannot open paths over 260 characters).
 
+## App files
+
+Native module functions and Rust components read the engine's per-app directories with `nsh_core::data_dir()`
+and `nsh_core::cache_dir()`. The paths are available even in synchronous calls before reactive evaluation.
+The data path agrees with `process.dataDir` and `nsh_core::prelude::data_dir()` in components. Read the paths
+on the engine thread and move the owned paths into background work. See [embedding](embedding.md) for how
+hosts supply the roots.
+
 ## Why a list of crates
 
 The alternative, several `#[native_module]` entries in one crate, needs a collection of entries the generated code

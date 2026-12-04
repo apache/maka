@@ -1155,6 +1155,7 @@ mod tests {
             activity: "com.example.Main",
             dev: false,
             cleartext: false,
+            backup: true,
             notifications: false,
             microphone: false,
             camera: false,

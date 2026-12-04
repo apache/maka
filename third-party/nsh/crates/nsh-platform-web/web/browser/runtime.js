@@ -34,6 +34,41 @@ function facadeURL(specifier, names, late) {
   return URL.createObjectURL(new Blob([source], { type: "text/javascript" }));
 }
 
+// The app realm is a hidden `about:blank` frame that takes its creator's
+// origin. Where another origin embeds the page, a browser stops the rendering
+// of a frame that is hidden and does not share the top page's origin, and the
+// realm's own `requestAnimationFrame` never runs (its timers do). The page's
+// window renders, so the realm asks that one for frames: same origin, so the
+// app's callbacks run unchanged; `time` is moved to the realm's time origin
+// as its own frames' is; a throw goes to the realm's `error` event as it
+// would there. The returned function cancels what is still waiting, for a
+// realm that is gone.
+function delegateFrames(realm, host) {
+  const pending = new Map();
+  const origin = host.performance.timeOrigin - realm.performance.timeOrigin;
+  let last = 0;
+  Object.defineProperty(realm, "requestAnimationFrame", { configurable: true, writable: true, value: function requestAnimationFrame(callback) {
+    if (typeof callback !== "function") throw new TypeError("requestAnimationFrame: the callback is not a function");
+    const id = ++last;
+    pending.set(id, host.requestAnimationFrame(time => {
+      pending.delete(id);
+      try { callback(time + origin); } catch (error) {
+        if (realm.reportError) realm.reportError(error); else realm.setTimeout(() => { throw error; });
+      }
+    }));
+    return id;
+  } });
+  Object.defineProperty(realm, "cancelAnimationFrame", { configurable: true, writable: true, value: function cancelAnimationFrame(id) {
+    if (!pending.has(id)) return;
+    host.cancelAnimationFrame(pending.get(id));
+    pending.delete(id);
+  } });
+  return () => {
+    for (const handle of pending.values()) host.cancelAnimationFrame(handle);
+    pending.clear();
+  };
+}
+
 function addImportMap(doc, map) {
   const importMap = doc.createElement("script");
   importMap.type = "importmap";
@@ -132,6 +167,7 @@ export function createBrowserHost(player) {
           realm = window;
           doc = document;
         }
+        if (frame) stopped.push(delegateFrames(realm, window));
         // An `about:blank` frame resolves against its creator's base
         // already; a `<base>` only when that has moved. A page that names
         // the site's base (`baseURL`, a published app's) has none, as a
@@ -245,6 +281,7 @@ export function createBrowserHost(player) {
             case "render": components.render(...args); break;
             case "unrender": components.unrender(...args); break;
             case "environment": env.update(args[0]); break;
+            case "inputModality": env.setInputModality(args[0]); break;
             case "tokens": env.changedTokens(); break;
             case "animationsFinished": animation?.finished(args[0]); break;
             // A gate ran after the start (`nsh_after_gate`).

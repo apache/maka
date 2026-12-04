@@ -4,10 +4,13 @@
 //! showed one, the next trigger it comes to within 300 ms shows its
 //! tooltip at once (the core's grace period, `gpui-base`'s
 //! `TooltipDefaults` grace period), so moving along a toolbar reads each
-//! tool; one whose `delay` never ends still waits. The core shows it for
-//! the focus the keyboard moves to its trigger too (Tab, an arrow, a
-//! shortcut, the app's `focus()` after a key), in every idiom, and hides it
-//! on Escape (WAI-ARIA's tooltip pattern). A press, a tap or a click that
+//! tool; one whose `delay` never ends still waits. Except on macOS and
+//! iOS outside a terminal, whose tooltips follow only the pointer
+//! (AppKit's `toolTip`), the
+//! core shows it for the focus the keyboard moves to its trigger too (Tab,
+//! an arrow, a shortcut, the app's `focus()` after a key) until the focus
+//! leaves (WinUI's `ToolTipService`, WAI-ARIA's tooltip pattern); a focus
+//! before any input (`autoFocus` at launch) shows none. A press, a tap or a click that
 //! focuses the trigger leaves it to the pointer, as `focus-visible:` and
 //! Radix's tooltips do, so it never stays up after the pointer left. In a
 //! terminal it shows at once, in a framed box next to its trigger, while
@@ -80,7 +83,7 @@ pub struct TooltipProps {
 pub enum TooltipEvent {
     /// The pointer rested on the trigger, or left or pressed it (`reason`
     /// `"hover"`), the keyboard moved the focus to it or the focus left it
-    /// (`"focus"`), or Escape was pressed while it was shown (`"cancel"`):
+    /// (`"focus"`):
     /// set `open` to follow it.
     #[args(open, reason)]
     OpenChange(bool, OpenChangeReason),
@@ -113,9 +116,11 @@ fn delay(ms: f64) -> Option<Duration> {
 /// of everything next to the element on the desktops while the pointer
 /// rests on it (after `delay`; at once within 300 ms after the pointer
 /// left an element whose tooltip it showed, unless `delay` never ends), until the pointer
-/// leaves or presses it, and in every idiom at once when the keyboard
-/// moves the focus to it (Tab, an arrow, a shortcut, the app's `focus()`
-/// after a key), until the focus leaves; Escape hides it. A press that focuses the element (a click, a
+/// leaves or presses it, and, except on macOS and iOS outside a terminal
+/// (whose tooltips follow only the pointer), at once when the keyboard moves the focus to
+/// it (Tab, an arrow, a shortcut, the app's `focus()` after a key), until
+/// the focus leaves. It takes no key: Escape does with it shown what it
+/// does without it. A press that focuses the element (a click, a
 /// tap) leaves it to the pointer. Touch screens show it otherwise only when
 /// the app opens it (`open`). It never
 /// takes the pointer or presses, so the element works as it does without

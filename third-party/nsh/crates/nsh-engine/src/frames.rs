@@ -553,9 +553,8 @@ fn target(device: &wgpu::Device, format: PixelFormat, width: u32, height: u32) -
 pub(crate) mod tests {
     use std::cell::Cell;
 
-    use crate::shader::Renderer;
-
     use super::*;
+    use crate::shader::Renderer;
 
     pub(crate) fn clear(
         device: &wgpu::Device,

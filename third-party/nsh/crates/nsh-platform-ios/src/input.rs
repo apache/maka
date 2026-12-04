@@ -26,9 +26,11 @@ use objc2::{
     sel,
 };
 use objc2_core_foundation::{CGFloat, CGPoint, CGRect, CGSize};
+#[cfg(feature = "dev")]
+use objc2_foundation::NSDictionary;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSAttributedStringKey, NSDictionary, NSObject, NSRange, NSSet,
-    NSString,
+    NSArray, NSAttributedString, NSAttributedStringKey, NSMutableAttributedString,
+    NSMutableDictionary, NSObject, NSRange, NSSet, NSString,
 };
 use objc2_ui_kit::{
     NSFontAttributeName, NSForegroundColorAttributeName, NSObjectUIAccessibility, NSTextAlignment,
@@ -89,6 +91,9 @@ pub(crate) struct InputIvars {
     /// The whole text is selected when the input takes the focus
     /// (`selectTextOnFocus`).
     select_on_focus: Cell<bool>,
+    /// `autoFocus` was asked for while the view had no window, where UIKit
+    /// answers `false` to `becomeFirstResponder`: taken once it is in one.
+    focus_when_shown: Cell<bool>,
 }
 
 impl Default for InputIvars {
@@ -115,6 +120,7 @@ impl Default for InputIvars {
             edit_menu: RefCell::new(None),
             edit_interaction: RefCell::new(None),
             select_on_focus: Cell::new(false),
+            focus_when_shown: Cell::new(false),
         }
     }
 }
@@ -269,6 +275,13 @@ define_class!(
                 // SAFETY: calling the superclass implementation.
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
+        }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
         }
     }
 );
@@ -525,6 +538,13 @@ define_class!(
                 let _: () = unsafe { msg_send![super(self), pressesCancelled: presses, withEvent: event] };
             }
         }
+
+        #[unsafe(method(didMoveToWindow))]
+        fn did_move_to_window(&self) {
+            // SAFETY: UIView's `didMoveToWindow`, on the main thread.
+            let _: () = unsafe { msg_send![super(self), didMoveToWindow] };
+            take_owed_focus(self.as_ref());
+        }
     }
 );
 
@@ -756,6 +776,32 @@ fn ivars_of(view: &UIView) -> Option<&InputIvars> {
     view.downcast_ref::<Field>()
         .map(|f| f.ivars())
         .or_else(|| view.downcast_ref::<Area>().map(|a| a.ivars()))
+}
+
+/// Takes the focus `autoFocus` asks for. UIKit answers `false` to
+/// `becomeFirstResponder` for a view that has no window yet, and that answer
+/// used to be dropped: an input mounted together with the container it arrives
+/// in (a field made with the panel it sits in) got no keyboard at all, and
+/// nothing tried again, since configuration runs once. What UIKit refuses is
+/// kept on the input and taken in `didMoveToWindow`.
+fn auto_focus_now(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    } else {
+        ivars.focus_when_shown.set(true);
+    }
+}
+
+/// Takes a focus UIKit refused while the input had no window, now that it has
+/// one (`didMoveToWindow`).
+fn take_owed_focus(view: &UIView) {
+    let Some(ivars) = ivars_of(view) else { return };
+    if ivars.focus_when_shown.get() && view.window().is_some() {
+        ivars.focus_when_shown.set(false);
+        view.becomeFirstResponder();
+    }
 }
 
 /// What a component's edit menu offers of `action`, while it has one open
@@ -1188,6 +1234,11 @@ pub(crate) struct Input {
     /// progress: setting it then would end the input method's session and
     /// commit what it composes, so it waits for the composition to end.
     pending: Option<(String, u32)>,
+    /// Last locale applied to the active editor (`None` until applied once).
+    applied_locale: Option<Option<nsh_core::platform::Locale>>,
+    /// A locale update arrived during an IME composition and waits until the
+    /// composition ends before touching editor attributes or text storage.
+    pending_locale: bool,
     config: Option<InputConfig>,
     content: Bounds<Points>,
     /// The app listens to pastes (`onPaste`).
@@ -1207,6 +1258,8 @@ impl Input {
             known: String::new(),
             composition: None,
             pending: None,
+            applied_locale: None,
+            pending_locale: false,
             config: None,
             content: Bounds::default(),
             paste_listens: false,
@@ -1329,6 +1382,8 @@ impl Input {
             } else {
                 Editor::Line(Field::new(mtm))
             };
+            self.applied_locale = None;
+            self.pending_locale = false;
             self.attach(target);
             self.editor_view()
                 .setAccessibilityLabel(label.as_deref(), mtm);
@@ -1365,7 +1420,7 @@ impl Input {
                 field.setEnabled(config.editable);
                 // SAFETY: a plain setter; `None` restores the default.
                 unsafe { field.setTintColor(tint.as_deref()) };
-                field.setAttributedPlaceholder(Some(&placeholder(&config, &font)));
+                field.setAttributedPlaceholder(Some(&placeholder_attributed(&config, &font)));
                 traits(field.as_ref(), &config);
                 field.ivars().max_length.set(config.max_length);
                 field.ivars().caret_hidden.set(config.caret_hidden);
@@ -1387,9 +1442,9 @@ impl Input {
                             .unwrap_or_else(UIColor::placeholderTextColor),
                     ));
                 }
-                placeholder.setTextAlignment(align);
                 placeholder.setNumberOfLines(0);
-                placeholder.setText(Some(&NSString::from_str(&config.placeholder)));
+                placeholder.setAttributedText(Some(&placeholder_attributed(&config, &font)));
+                placeholder.setTextAlignment(align);
                 traits(view.as_ref(), &config);
                 view.ivars().max_length.set(config.max_length);
                 view.ivars().caret_hidden.set(config.caret_hidden);
@@ -1417,12 +1472,13 @@ impl Input {
         let auto_focus = config.auto_focus;
         let reports = config.report_scroll;
         self.config = Some(config);
+        self.sync_locale(false);
         self.update_placeholder();
         if reports {
             target.input_scrolled(self.editor_view());
         }
         if first && auto_focus {
-            self.editor_view().becomeFirstResponder();
+            auto_focus_now(self.editor_view());
         }
     }
 
@@ -1470,16 +1526,19 @@ impl Input {
     }
 
     /// Sets the text from JS unless the user typed since JS saw `count`;
-    /// during a composition the value waits for it to end.
-    pub(crate) fn set_value(&mut self, text: &str, count: u32) {
+    /// during a composition the value waits for it to end. True when it is
+    /// dropped as stale now: a selection JS set with it is stale too.
+    pub(crate) fn set_value(&mut self, text: &str, count: u32) -> bool {
         // The marked text is read too: the callback reporting a composition
         // that just started may still be queued behind this batch.
         if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
             self.pending = Some((text.to_owned(), count));
-            return;
+            return false;
         }
         self.pending = None;
+        let stale = count != self.count;
         self.apply_value(text, count);
+        stale
     }
 
     fn apply_value(&mut self, text: &str, count: u32) {
@@ -1506,7 +1565,33 @@ impl Input {
         {
             self.apply_value(&text, count);
         }
+        if self.pending_locale {
+            self.sync_locale(true);
+        }
         Some((false, String::new()))
+    }
+
+    /// Applies `config.locale` to the active editor when it changed (or when
+    /// `force` is set after replacing text / ending composition). Defers
+    /// without mutating attributes or storage while IME marked text is active.
+    fn sync_locale(&mut self, force: bool) {
+        let Some(config) = self.config.as_ref() else {
+            return;
+        };
+        if !force && self.applied_locale == Some(config.locale) {
+            self.pending_locale = false;
+            return;
+        }
+        if self.composition.is_some() || marked_text(self.editor_view()).is_some() {
+            self.pending_locale = true;
+            return;
+        }
+        match &self.editor {
+            Editor::Line(field) => apply_field_locale(field, config),
+            Editor::Area { view, .. } => apply_text_view_locale(view, config.locale),
+        }
+        self.applied_locale = Some(config.locale);
+        self.pending_locale = false;
     }
 
     fn set_text(&mut self, text: &str) {
@@ -1516,6 +1601,7 @@ impl Input {
             Editor::Line(field) => field.setText(Some(&text)),
             Editor::Area { view, .. } => view.setText(Some(&text)),
         }
+        self.sync_locale(true);
         self.update_placeholder();
     }
 
@@ -1724,17 +1810,141 @@ fn ios17_content_type(name: &CStr) -> Option<&'static NSString> {
     }
 }
 
-fn placeholder(config: &InputConfig, font: &objc2_ui_kit::UIFont) -> Retained<NSAttributedString> {
+fn language_attr_key() -> Retained<NSAttributedStringKey> {
+    // Toll-free bridged with CoreText's kCTLanguageAttributeName.
+    NSString::from_str("NSLanguage")
+}
+
+/// Whether every character in `attr` already carries `NSLanguage` matching
+/// `wanted` (`None` meaning absent).
+fn attributed_matches_language(
+    attr: &NSAttributedString,
+    key: &NSAttributedStringKey,
+    wanted: Option<&NSString>,
+) -> bool {
+    let len = attr.length();
+    let mut index = 0;
+    while index < len {
+        let mut effective = NSRange::new(0, 0);
+        // SAFETY: `index < len` and `effective` is a valid writable out-pointer.
+        let current = unsafe { attr.attribute_atIndex_effectiveRange(key, index, &mut effective) };
+        let matches = match (current, wanted) {
+            (None, None) => true,
+            (Some(found), Some(expected)) => found
+                .downcast_ref::<NSString>()
+                .is_some_and(|s| s == expected),
+            _ => false,
+        };
+        if !matches {
+            return false;
+        }
+        index = effective
+            .location
+            .saturating_add(effective.length)
+            .max(index + 1);
+    }
+    true
+}
+
+/// Applies `config.locale` to a single-line `UITextField`. Caller must ensure
+/// no IME marked text is active (`setDefaultTextAttributes:` updates existing
+/// text as well as subsequent typing).
+fn apply_field_locale(field: &UITextField, config: &InputConfig) {
+    let key = language_attr_key();
+    let wanted = config.locale.map(|l| NSString::from_str(l.as_str()));
+    let sel = selection(field.as_ref());
+    let defaults = NSMutableDictionary::dictionaryWithDictionary(&field.defaultTextAttributes());
+    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
+    unsafe {
+        match &wanted {
+            Some(value) => defaults.insert(&*key, &**value),
+            None => defaults.removeObjectForKey(&*key),
+        }
+        field.setDefaultTextAttributes(&defaults);
+    }
+    if let Some(typing) = field.typingAttributes() {
+        let updated = NSMutableDictionary::dictionaryWithDictionary(&typing);
+        // SAFETY: same valid key/value types as above.
+        unsafe {
+            match &wanted {
+                Some(value) => updated.insert(&*key, &**value),
+                None => updated.removeObjectForKey(&*key),
+            }
+            field.setTypingAttributes(Some(&updated));
+        }
+    }
+    if !config.secure
+        && let Some(current) = field.attributedText()
+        && current.length() > 0
+        && !attributed_matches_language(&current, &key, wanted.as_deref())
+    {
+        let mutable = NSMutableAttributedString::initWithAttributedString(
+            NSMutableAttributedString::alloc(),
+            &current,
+        );
+        let range = NSRange::new(0, mutable.length());
+        // SAFETY: `range` covers `mutable`; `NSLanguage` takes an `NSString`.
+        unsafe {
+            match &wanted {
+                Some(value) => mutable.addAttribute_value_range(&key, value, range),
+                None => mutable.removeAttribute_range(&key, range),
+            }
+        }
+        field.setAttributedText(Some(&mutable));
+    }
+    if let Some((a, b)) = sel {
+        set_selection(field.as_ref(), a, b);
+    }
+}
+
+/// Applies `locale` to a multiline `UITextView`'s typing attributes and
+/// existing `textStorage`. Caller must ensure no IME marked text is active.
+fn apply_text_view_locale(view: &UITextView, locale: Option<nsh_core::platform::Locale>) {
+    let key = language_attr_key();
+    let wanted = locale.map(|l| NSString::from_str(l.as_str()));
+    let typing = NSMutableDictionary::dictionaryWithDictionary(&view.typingAttributes());
+    // SAFETY: `NSLanguage` is a valid CoreText/UIKit attribute key taking an `NSString`.
+    unsafe {
+        match &wanted {
+            Some(value) => typing.insert(&*key, &**value),
+            None => typing.removeObjectForKey(&*key),
+        }
+        view.setTypingAttributes(&typing);
+    }
+    let storage = view.textStorage();
+    let len = storage.length();
+    if len > 0 && !attributed_matches_language(&storage, &key, wanted.as_deref()) {
+        let range = NSRange::new(0, len);
+        // SAFETY: `range` is within storage bounds; `key` is `NSLanguage`.
+        unsafe {
+            match &wanted {
+                Some(value) => storage.addAttribute_value_range(&key, value, range),
+                None => storage.removeAttribute_range(&key, range),
+            }
+        }
+    }
+}
+
+fn placeholder_attributed(
+    config: &InputConfig,
+    font: &objc2_ui_kit::UIFont,
+) -> Retained<NSAttributedString> {
     let color = config
         .placeholder_color
         .map(ui_color)
         .unwrap_or_else(UIColor::placeholderTextColor);
-    // SAFETY: immutable UIKit attribute keys with values of their documented
-    // types (UIFont, UIColor).
-    let keys: [&NSAttributedStringKey; 2] =
-        unsafe { [NSFontAttributeName, NSForegroundColorAttributeName] };
-    let values: [&objc2::runtime::AnyObject; 2] = [font.as_ref(), color.as_ref()];
-    let attributes = NSDictionary::from_slices(&keys, &values);
+    let attributes = NSMutableDictionary::<NSAttributedStringKey, AnyObject>::new();
+    // SAFETY: immutable UIKit/CoreText attribute keys with values of their
+    // documented types (UIFont, UIColor, NSString).
+    unsafe {
+        attributes.insert(NSFontAttributeName, font);
+        attributes.insert(NSForegroundColorAttributeName, &color);
+        if let Some(locale) = config.locale {
+            let key = language_attr_key();
+            let value = NSString::from_str(locale.as_str());
+            attributes.insert(&*key, &*value);
+        }
+    }
     // SAFETY: a string and a dictionary of valid attributes.
     unsafe {
         NSAttributedString::initWithString_attributes(
@@ -1811,5 +2021,172 @@ mod tests {
         c.style.color = Color::TRANSPARENT;
         c.caret_hidden = false;
         assert!(!is_sink(&c));
+    }
+
+    /// An `autoFocus` asked for while the input had no window: UIKit answers
+    /// `false` to `becomeFirstResponder` for a view without one, and that
+    /// answer used to be dropped, since configuration runs once. The ask is
+    /// kept on the input and taken when it is in a window, which the keyboard
+    /// suite cannot show: a simulator with a hardware keyboard has UIKit take
+    /// the field itself.
+    #[test]
+    fn a_focus_asked_for_without_a_window_is_kept_until_the_view_has_one() {
+        // SAFETY: the view is made, used and dropped on this thread alone,
+        // outside any window: UIKit never sees it. (A `UIWindow` cannot be
+        // made here, and would check for the main thread.)
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+        let field = Field::new(mtm);
+
+        // No window holds it: the refusal is kept rather than dropped.
+        auto_focus_now(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+
+        // Still no window: the ask survives instead of being taken and lost.
+        take_owed_focus(field.as_ref());
+        assert!(!field.isFirstResponder());
+        assert!(field.ivars().focus_when_shown.get());
+    }
+
+    #[cfg(feature = "js")]
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    #[allow(clippy::field_reassign_with_default)]
+    fn locale_updates_apply_to_existing_text_and_defer_during_composition() {
+        use std::{cell::RefCell, sync::Arc};
+
+        use dispatch2::MainThreadBound;
+        use nsh_core::{ApproxTextEngine, MountBatch};
+        use nsh_engine::{Bundle, Engine, EngineConfig, MountSink};
+        use objc2_core_foundation::{CGPoint, CGRect, CGSize};
+        use objc2_ui_kit::{UIViewController, UIWindow};
+
+        struct IgnoreMounts;
+        impl MountSink for IgnoreMounts {
+            fn submit(&self, _: MountBatch) {}
+        }
+
+        let mtm = MainThreadMarker::new().expect("UIKit needs the main thread");
+        let engine = Engine::start(
+            EngineConfig::new(Bundle::source(String::new())),
+            || ApproxTextEngine,
+            IgnoreMounts,
+        )
+        .unwrap();
+        let window = UIWindow::new(mtm);
+        let bounds = CGRect::new(CGPoint::ZERO, CGSize::new(320.0, 480.0));
+        window.setFrame(bounds);
+        let controller = UIViewController::new(mtm);
+        window.setRootViewController(Some(&controller));
+        window.setHidden(false);
+        let root = controller.view().expect("root controller view");
+
+        let shared = Arc::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let target = EventTarget::new(
+            mtm,
+            engine.control(),
+            shared,
+            crate::scroll_watch::SurfaceScrolls::default(),
+        );
+
+        let key = language_attr_key();
+        let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+        let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+        let hk = nsh_core::platform::Locale::parse("zh-HK").unwrap();
+        let zh_ns = NSString::from_str("zh-CN");
+        let ja_ns = NSString::from_str("ja");
+        let hk_ns = NSString::from_str("zh-HK");
+
+        for multiline in [false, true] {
+            let mut input = Input::new(mtm, 900 + u32::from(multiline), &target);
+            input.container.setFrame(CGRect::new(
+                CGPoint::new(16.0, 64.0),
+                CGSize::new(260.0, 80.0),
+            ));
+            root.addSubview(&input.container);
+
+            let mut cfg = InputConfig::default();
+            cfg.multiline = multiline;
+            cfg.placeholder = "直骨".into();
+            cfg.locale = Some(zh);
+            input.configure(cfg.clone(), &target, mtm);
+            input.set_value("直骨", 0);
+
+            let check_lang = |input: &Input, expected: &NSString| match &input.editor {
+                Editor::Line(field) => {
+                    let attr = field.attributedText().expect("field attributedText");
+                    assert!(
+                        attributed_matches_language(&attr, &key, Some(expected)),
+                        "field attributedText did not carry {expected}"
+                    );
+                }
+                Editor::Area { view, .. } => {
+                    let storage = view.textStorage();
+                    assert!(
+                        attributed_matches_language(&storage, &key, Some(expected)),
+                        "textStorage did not carry {expected}"
+                    );
+                }
+            };
+            check_lang(&input, &zh_ns);
+
+            // Start a real UIKit marked-text composition through UITextInput
+            // and reconfigure with a new locale while the marked range is live.
+            assert!(
+                input.editor_view().becomeFirstResponder(),
+                "editor did not become first responder (multiline={multiline})"
+            );
+            let marked = NSString::from_str("zh");
+            // SAFETY: UITextField and UITextView conform to UITextInput on the main thread.
+            let _: () = unsafe {
+                msg_send![
+                    input.editor_view(),
+                    setMarkedText: &*marked,
+                    selectedRange: NSRange::new(marked.length(), 0)
+                ]
+            };
+            assert_eq!(
+                marked_text(input.editor_view()).as_deref(),
+                Some("zh"),
+                "UIKit did not establish markedTextRange (multiline={multiline})"
+            );
+            let sel_before = selection(input.editor_view());
+            input.compose(marked_text(input.editor_view()));
+
+            cfg.locale = Some(ja);
+            input.configure(cfg.clone(), &target, mtm);
+            assert!(
+                input.pending_locale,
+                "locale update should defer during marked text (multiline={multiline})"
+            );
+            assert_eq!(
+                marked_text(input.editor_view()).as_deref(),
+                Some("zh"),
+                "configure dropped active marked text (multiline={multiline})"
+            );
+            assert_eq!(
+                selection(input.editor_view()),
+                sel_before,
+                "configure shifted selection during marked text (multiline={multiline})"
+            );
+
+            // Unmark via UIKit and finish composition: the deferred locale must
+            // flush onto pre-existing and newly committed text.
+            // SAFETY: UITextInput::unmarkText on the main thread.
+            let _: () = unsafe { msg_send![input.editor_view(), unmarkText] };
+            assert_eq!(marked_text(input.editor_view()), None);
+            input.compose(None);
+            assert!(!input.pending_locale);
+            check_lang(&input, &ja_ns);
+
+            // Subsequent locale switch outside composition applies immediately.
+            cfg.locale = Some(hk);
+            input.configure(cfg, &target, mtm);
+            check_lang(&input, &hk_ns);
+
+            input.editor_view().resignFirstResponder();
+            input.container.removeFromSuperview();
+        }
+        window.setHidden(true);
     }
 }

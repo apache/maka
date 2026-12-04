@@ -1199,6 +1199,11 @@ pub struct ShaderLayer {
     /// `nsh.progress`, unless an animated value moves it (a slot whose
     /// word is [`PROGRESS_WORD`]) or a transition runs it.
     pub progress: Percentage,
+    /// The fraction of the device's pixels per point its frames are
+    /// rendered at (`renderScale`, a `Shader`'s): above 0, at most 1. The
+    /// platform stretches a smaller frame over the box; `nsh.scale`
+    /// reports the pixels per point it renders at.
+    pub render_scale: f32,
 }
 
 impl ShaderLayer {
@@ -1243,6 +1248,7 @@ impl ShaderLayer {
             role: ShaderRole::Fill,
             overflow: Points::ZERO,
             progress: Percentage(0.0),
+            render_scale: 1.0,
         }
     }
 
@@ -1255,6 +1261,17 @@ impl ShaderLayer {
     /// The same layer drawing `overflow` points beyond the box.
     pub fn with_overflow(mut self, overflow: Points) -> Self {
         self.overflow = overflow.max(Points::ZERO);
+        self
+    }
+
+    /// The same layer rendered at `scale` of the device's pixels per point
+    /// (clamped to above 0 and at most 1; not a number: 1).
+    pub fn with_render_scale(mut self, scale: f32) -> Self {
+        self.render_scale = if scale.is_nan() {
+            1.0
+        } else {
+            scale.clamp(f32::MIN_POSITIVE, 1.0)
+        };
         self
     }
 

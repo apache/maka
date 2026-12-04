@@ -214,7 +214,6 @@ fn start(remote: Option<Arc<AtomicUsize>>) -> Headless {
         environment: Environment {
             os: Os::Linux,
             idiom: Idiom::Desktop,
-            native_focus_scopes: true,
             ..Environment::default()
         },
         clock: nsh_core::time::Clock::manual(SystemTime::UNIX_EPOCH),

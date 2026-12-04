@@ -11,12 +11,13 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | File | What |
 |---|---|
 | `mod.rs` | The component: `EditorProps`, `EditorEvent`, `EditorContextMenuEvent`, `EditorCommand` (what `run` takes), `EditorApi` (the ref's methods) |
-| `data.rs` | The values the editor and the app pass each other: `EditorPosition` (line, UTF-16 column), `EditorRange`, `EditorSelection`, `EditorSearch`, `EditorSearchResult`, `EditorDiagnostic` / `EditorDiagnosticSeverity` / `EditorDiagnosticTag` / `EditorDiagnosticCodeDescription` / `EditorDiagnosticRelatedInformation` / `EditorLocation`, `EditorDecoration` |
+| `data.rs` | The values the editor and the app pass each other: `EditorPosition` (line, UTF-16 column), `EditorRange`, `EditorSelection`, `EditorSearch`, `EditorSearchResult`, `EditorDiagnostic` / `EditorDiagnosticSeverity` / `EditorDiagnosticTag` / `EditorDiagnosticCodeDescription` / `EditorDiagnosticRelatedInformation` / `EditorLocation`, `EditorDecoration`, `EditorBlock` / `EditorBlockPlacement` |
 | `parts.rs` | The parts the app styles: one `parts!` list makes `EditorClasses`, `EditorStyles` (each a `PartStyle`, as `TextView`'s) and `EditorPart` |
 | `controller.rs` | `Ed`: the state, the revisions bindings subscribe to, and what props, keys, typing, presses, the clipboard and the ref do to them; scrolling the caret into view; scheduling the highlighter |
 | `state.rs` | `State`: what the editor holds between frames, outside the reactive graph (buffer, selections, display map, highlighter, marks, matches); what the view draws of each row (`row_content`, `gutter_row`, the rectangles of selections, matches, brackets, diagnostics, indent guides) |
 | `view.rs` | The view: the scroll views, the gutter, the rows' box and its layers, the sink |
-| `completion.rs` | Completion: the session (requests, the query, what ends it), filtering and ranking, the list's keys, accepting, inline completion, and the list's overlay and ghost text |
+| `completion.rs` | Completion: the session (requests, the query, what ends it), filtering and ranking, the list's keys, accepting, snippet placeholders, inline completion, and the list's overlay and ghost text |
+| `snippet.rs` | LSP snippet syntax for completion items: the inserted text, its placeholders and the tab stops they make |
 | `definition.rs` | Go to definition and code actions: `onDefinitionRequest` (Mod over a word, Mod-click, F12), the link the app's answer underlines (`presentDefinitionLink`) and what hides it, `onCodeActionRequest` (Mod+.) |
 | `hooks.rs` | What language features are built on: hovers (`onHover` / `onHoverEnd`), `onTextPress`, the ref's geometry and scrolling (`caretBounds`, `rangeBounds`, `revealPosition`, `goToLine`, ...), where the editor is in the root view |
 | `layout.rs` | Sizing and scrolling: `EditorScrollBeyond`, the height of an editor growing with its text, the margin around the caret, scrolling while a drag is past the edges |
@@ -28,7 +29,7 @@ user-facing page is `website/elements/editor.md`; how each module works inside i
 | `select.rs` | The selection history (`undoSelection`), expanding and shrinking selections, block selections, the scope of a search in the selection |
 | `keymap.rs` | The default key bindings as data, in `nsh`'s keystroke syntax, Apple's and the others' |
 | `language.rs` | `LanguageConfig`: per-language comments, brackets, auto-close pairs, word characters, indentation, tab size and the syntax hint; the lookup by name, alias, extension or file name |
-| `display.rs` | `DisplayMap`: tabs, measured widths, soft wrap, folds, labels and the decorations' fonts as display rows of their heights |
+| `display.rs` | `DisplayMap`: tabs, measured widths, soft wrap, folds, labels and the decorations' fonts as display rows of their heights, and the room of the app's blocks between them |
 | `line_break.rs` | Where soft-wrapped text may break, shared with `DiffView`'s soft wrap |
 | `fold.rs` | Where folds can start, by indentation |
 | `fold_set.rs` | Folds as sets of ranges: the app's `foldRanges` normalized and carried through edits, the folded set after an edit, levels, nesting, the outermost folds |
@@ -99,11 +100,12 @@ by the line height. New decorations lay out again only the lines whose fonts cha
 
 The view is a vertical `Scroll` of a row of the gutter and the text area (a horizontal `Scroll` without soft wrap).
 The scroll views take the wheel, the scroll bars, touches, presses and the pointer's cursor; the text and foreground
-decorations are drawn over them and take no input (only a folded row's text takes presses, for its placeholder), so a
-finger or a wheel on a row's glyphs scrolls as on blank space. Only the rows in view and a margin around them are made
-(`window.rs`'s `RowWindow`, which the `DiffView` shares); each row is an absolutely placed view holding one `Text`
-whose spans are the row's runs of one token and one set of decorations (`State::row_content`). The rows' box draws,
-from back to front: the rulers, indent guides, search matches, selections, the matching brackets, the rows, the
+decorations are drawn over what takes them, in the scroll views too, and take no input (only a folded row's text takes
+presses, for its placeholder), so a finger or a wheel on a row's glyphs scrolls as on blank space. Only the rows in view
+and a margin around them are made (`window.rs`'s `RowWindow`, which the `DiffView` shares); each row is an absolutely
+placed view holding one `Text` whose spans are the row's runs of one token and one set of decorations
+(`State::row_content`). The rows' box draws, from back to front: the rulers, indent guides, search matches, selections,
+the matching brackets, the rows, the
 whitespace marks, diagnostics' marks, the placeholder and the carets. In a terminal a row is one Cell, whatever `lineHeight` is (`terminal::row_height`, the `DiffView`'s too):
 rows on another step would land on the Cell grid unevenly, a blank row every few lines.
 
@@ -131,9 +133,8 @@ extends the selection to the pointer again; it stops when the pointer comes back
 the content's size and the viewport's, once laid out and whenever one of them differs from the last report. The
 height is the vertical scroll view's content; the width is the viewport's plus how far the horizontal scroll view's
 content outgrows it (none while lines wrap, `x` then 0), so the offset stays within `contentSize - size` as a scroll
-view's does. It is how an app draws a separator or a fade at an edge the text scrolls under: the rows are drawn over
-the scroll views, so a mask or a view laid over the editor reaches neither cleanly. Like the other reports it is emitted
-whether or not the app listens; an event with no handler is dropped before it reaches JS.
+view's does. It is how an app draws a separator or a fade at an edge the text scrolls under. Like the other reports it
+is emitted whether or not the app listens; an event with no handler is dropped before it reaches JS.
 
 Revisions (`Signal<u64>` in `Ed`) keep a change to the parts that depend on it: `text_rev` (the text or its layout),
 `hl_rev` (highlighting progressed), `sel_rev` (selections), `marks_rev` (diagnostics, decorations, matches),
@@ -192,7 +193,9 @@ so the block keeps its columns past the end of short rows, which select what the
 or a platform's click count of 2) or a long press selects the word under the finger (a long press on blank space places
 the caret), and the range it made becomes the touch selection. While it is the selection (one selection, exactly that
 range) and the editor has the focus, a handle stands at each end: a hit area 32 points wide over the end's line and
-the knob's room (above the start's line, below the end's), holding the `selectionHandle` knob. A handle claims its
+the knob's room (above the start's line, below the end's), holding the `selectionHandle` knob
+(and, but on Android, a 2-point stem along the line, painted by a view with the knob's parts clipped to the stem, so
+the knob's color styles it and its size does not). A handle claims its
 touches on start and keeps them from the scroll views (as a resize handle does), so the text around it still scrolls
 with a finger; dragging moves that end (`drag_selection`: the other end stays, the end stops at the other one, and
 passing it swaps them), scrolling near the viewport's edges as the caret shows. Anything else that changes the
@@ -225,7 +228,12 @@ case first); the matched characters of the label are the `completionMatch` part.
 it and a press accepts it (on the desktops at the press down, before anything could take the focus; on touch screens
 at the tap). Accepting replaces the item's `range` (default from the query's start to the caret) with
 `insertText ?? label` as one undo step, at the primary caret and at every other caret preceded by the same text (as VS
-Code does; the others stay), without asking again, then reports `onCompletionAccept`; snippets go in as plain text.
+Code does; the others stay), without asking again, then reports `onCompletionAccept`. An item of kind `snippet` is
+inserted at the primary caret as its LSP snippet (`snippet.rs`): `$n`, `${n}`, `${n:default}`, `${n|one,two|}`,
+variables, `$0` and the escapes `\$`, `\}`, `\\`; a nested placeholder, a choice and a variable insert their default
+text (a variable without one nothing). The first stop is selected, Tab and Shift+Tab walk the stops by number (all
+the placeholders of a number selected and edited together), `$0` or else the text's end is last, and Tab past it,
+Escape, the focus going or an edit outside the placeholders ends the walk (`SnippetSession`).
 The list is an overlay (`<Overlay>`, which never takes the focus) anchored to a 1 point view at the query's start on
 the caret's row, in the rows' box, so the core places it below (above without room) and follows the scrolling; it
 makes only the rows in view of its own scroll view (ten at most show), sized to the widest label and detail in the
@@ -410,6 +418,25 @@ the same way, and the tokens give the app's highlighting the editor's palette in
 highlighter runs in the app (JS cannot be asked for tokens while a row draws), so its tokens arrive as data;
 `highlighting={false}` leaves them alone on the text.
 
+### Blocks
+
+`blocks` are room between two lines holding the app's content (`renderBlock`), as Monaco's view zones, CodeMirror's
+block widgets and Zed's blocks: an image under its Markdown source, a review's comment, a problem shown under its line.
+A block stands above its line's first row or below its last and is as tall as the app says (Monaco's `heightInPx`;
+the editor does not measure its content). It is not a row: the display map gives each row a slot, the room of the
+blocks beside it and its text, and everything placed by rows (carets, selections, presses, the gutter, guides) keeps
+asking for a row's text, while the scrolling, the rows' box, a page's move and `minRows` / `maxRows` count the slots. So the caret
+moves past a block as past no row, selections and copies leave it out, and the gutter beside it is empty. Blocks are
+anchored to their lines and carried through edits with the text, as decorations are, until the app sets new ones; a
+fold hides those of the lines it hides.
+
+The view makes the blocks of the rows it makes and no others. They lie in the scroll view, so a wheel or a finger over
+one scrolls the text, beside the rows' box rather than in it, so a press or a drag over one with content is its
+content's and never moves the caret. Blank blocks (no `renderBlock`) take no pointer: a press or a drag reaches the
+rows and lands on the row whose slot holds it, at the pointer's x (above a line, its first row; below, its last), as on
+GPUI Kit's spacers. Their content is a renderer's, as a list's rows are: rendered when a block comes into view, again only
+when the app changes it, and never asked for while rows draw.
+
 ### Folds
 
 Folds are by indentation, as VS Code's indentation folding (`fold.rs`): a line followed by lines indented deeper
@@ -457,7 +484,7 @@ The defaults are the theme's tokens (`crate::theme()`), so a theme and the dark 
 | `unnecessaryText` / `deprecatedText` | The text of tagged diagnostics: `muted-foreground` / struck through |
 | `whitespace` | `·` per space, `→` per tab, `muted-foreground` at 60 %, while `showWhitespaces` |
 | `ruler` | A 1 point line of `border` at each of `rulers`' columns |
-| `selectionHandle` / `selectionHandleStart` / `selectionHandleEnd` | A 10 point dot of `primary`, centered in the knob's 16 point room |
+| `selectionHandle` / `selectionHandleStart` / `selectionHandleEnd` | A 10 point dot of `primary`, centered in the knob's 16 point room (at the stem's end where there is one) |
 | `completionMenu` | `popover` with `popover-foreground` text, a 1 point `border`, radius `radius - 2`, `shadow-md`; as wide as the widest label and detail (160 to 480 points), ten rows tall at most |
 | `completionItem` | A row's height, 8 points of padding, the kind, label and detail 6 points apart |
 | `selectedCompletionItem` | `accent` behind, `accent-foreground` text |
@@ -502,3 +529,6 @@ range's text.
 - At most 10 000 search matches are found and 1000 undo steps kept.
 - On touch screens the sweep after a long press does not extend the selection: the handles do.
 - A label replaces a range on one line; nothing shows a box at a position without replacing text (an inlay hint).
+- A block is as tall as the app gives it: its content is not measured, and what does not fit is clipped.
+- The text is the scroll views' content and moves in the frame they scroll; a scroll that outruns the rows made ahead
+  of it (a scroll bar dragged across a long file) can show part of the text area empty until the rows come.

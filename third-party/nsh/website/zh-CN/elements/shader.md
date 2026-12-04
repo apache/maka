@@ -169,6 +169,18 @@ const paused = signal(false);
 
 不读取 `nsh.time` 的 shader 在尺寸或 uniform 变化时绘制，其余时间保持画面。
 
+## 渲染比例
+
+`renderScale` 让 shader 按屏幕像素的一个比例渲染每一帧，再用线性过滤拉伸铺满区域。柔和的全屏背景（渐变、云、极光）用一半像素看起来没有差别，GPU 工作量约为原来的四分之一。`nsh.size` 仍是区域的点尺寸，`nsh.scale` 报告实际渲染的每点像素数，所以 shader 本身不用改。
+
+```tsx
+<Shader source={CLOUDS} renderScale={0.5} style={{ flex: 1 }}>
+  <Text style={{ fontSize: 48 }}>21°</Text>
+</Shader>
+```
+
+只有 shader 自己的画面像素变少：布局、点按和子元素（以全分辨率画在它上面）都不变，圆角裁剪依然清晰。shader 画细线或文字等细节时保持为 1。
+
 ## 子元素与裁剪
 
 shader 是一个容器：它接受 [view](./view.md) 的全部属性（样式、子元素的内边距与布局、点按与手势属性、`onLayout`、无障碍属性、`ref`），子元素绘制在 shader 之上。shader 像背景一样填满视图区域，位于圆角（`borderRadius`）之内、`backgroundColor` 之上。
@@ -258,6 +270,7 @@ shader 接受 [view](./view.md) 的属性，另外还有：
 | `source` | `.source(program)` | `string` | 定义 `fn shade(uv: vec2f) -> vec4f` 的 WGSL 源码。Rust 用 `Shader::compile(source)` 编译。 |
 | `uniforms` | `.uniform(name, value)` | `Record<string, ShaderUniform>` | `struct Uniforms` 各成员的值，按名称：数、颜色、动画值以及它们的列表。 |
 | `paused` | `.paused(bool)` | `boolean` | 停止 `nsh.time` 的时钟。默认 `false`。 |
+| `renderScale` | `.render_scale(n)` | `number` | 按屏幕每点像素数的多少比例渲染每一帧，大于 0、最大 1，拉伸铺满区域（仅 `Shader`）。默认 1。 |
 
 `ShaderEffect` 和 `ScreenEffect` 接受上述属性（`source` 可省略），另外还有：
 
@@ -297,7 +310,7 @@ the shader of node 12: 2:1: `shade` takes the point's `uv: vec2f` and returns it
 - `shade` 的签名必须是 `fn shade(uv: vec2f) -> vec4f`。源码声明自己的函数、常量、结构体和 `var<private>` 变量；入口点和绑定由 NSH 提供。
 - 源码最多 64 KiB。
 - `struct Uniforms` 最多 4096 字节，成员类型为上表中的类型。
-- 每帧每边最多 4096 像素：更大的视图以较低的缩放绘制 shader。
+- 每帧每边最多 4096 像素：更大的视图以较低的缩放绘制 shader，与 `renderScale` 的效果相同。
 
 生成噪声时，对点所在的整数格子做哈希（`bitcast<vec2u>(vec2i(floor(p)))` 再配合乘法和异或移位），而不是 `fract(sin(…) * 43758.5)`：整数哈希在每处计算同一格子时得到相同的值，因此值噪声在每种 GPU 上都无缝。示例库的 shader 中有一个这样的实现。
 

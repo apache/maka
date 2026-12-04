@@ -33,6 +33,7 @@ import {
 } from './history';
 import { readOriginal, type OriginalMessage } from './MessageCopy';
 import type { MessageMenu } from './messageMenu';
+import { hasOpenModalSurface } from './ModalDialog';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import { Icon } from './Icon';
 import {
@@ -305,22 +306,23 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
       if (props.state() === sending) props.state.set({ ...sending, sending: false });
     }
   };
-  let unbind = () => {};
-  cleanup(() => unbind());
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    return keymap.bind(
+      'escape',
+      () => {
+        if (!composing()) cancel();
+      },
+      { when: 'always' },
+    );
+  });
   return (
     <If when={edit()}>
       {(current) => (
         <View
-          ref={(node) => {
-            unbind();
-            unbind = keymap.bind(
-              'escape',
-              () => {
-                if (!composing()) cancel();
-              },
-              { when: 'always', within: node },
-            );
-          }}
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
           style={{ alignSelf: 'flex-end', width: '78%', minWidth: 0, gap: 8 }}
         >
           <View

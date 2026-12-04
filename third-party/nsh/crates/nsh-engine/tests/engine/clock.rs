@@ -388,3 +388,37 @@ fn a_resize_sent_before_the_first_frame_is_reported_with_it() {
     );
     assert!(matches!(next(), Sent::Resized(s) if s == size));
 }
+
+/// A Rust root whose task waits on the clock, then on an answer the core
+/// gives in the commit, then on the clock again.
+#[component]
+fn Answered() -> impl IntoElement {
+    let done = signal("waiting");
+    let node = element_ref();
+    spawn(async move {
+        timer(Duration::from_millis(100)).await;
+        let _ = node.transition_time().await;
+        timer(Duration::from_millis(150)).await;
+        done.set("done");
+    });
+    view()
+        .element_ref(&node)
+        .child(text(move || done.get().to_string()))
+}
+
+#[test]
+fn a_task_woken_on_the_way_runs_at_the_time_it_was_woken() {
+    let config = EngineConfig {
+        clock: Clock::manual(start_time()),
+        ..EngineConfig::new(App::Rust(Root::new::<Answered>(|| ())))
+    };
+    let (tx, rx) = crossbeam_channel::unbounded();
+    let engine = Engine::start(config, || ApproxTextEngine, Sink(tx)).unwrap();
+    let mut last = String::new();
+    advance(&engine, 0);
+    assert_eq!(shown(&rx, &mut last), "waiting");
+    // The answer comes at 100 ms, in the commit after the first timer: the
+    // second timer runs from there, not from where the move ends.
+    advance(&engine, 300);
+    assert_eq!(shown(&rx, &mut last), "done");
+}

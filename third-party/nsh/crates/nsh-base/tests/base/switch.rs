@@ -109,3 +109,31 @@ fn hit_slop_follows_a_binding_and_is_none_by_default() {
     // A switch without `hitSlop` never gets one.
     assert_eq!(hit_slop(&seen, widen), EdgeInsets::default());
 }
+
+/// A switch the app describes by its help line.
+#[component]
+fn DescribedSwitch() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            switch()
+                .accessibility_label("Alerts")
+                .accessibility_described_by(help)
+                .child(text("Notify me")),
+        )
+        .child(text("Sent to your phone.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_after_the_switch_name() {
+    let (app, _seen) = start::<DescribedSwitch>();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:switch[Alerts]"),
+        Ok(Some(screen.id("text:Sent to your phone.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:switch[Alerts]"),
+        Ok(Some("Sent to your phone.".to_owned()))
+    );
+}

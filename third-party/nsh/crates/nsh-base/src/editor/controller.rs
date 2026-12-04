@@ -392,6 +392,14 @@ impl Ed {
             ed.marks_rev.update(|r| *r += 1);
             ed.bump_text();
         });
+        let ed = self.clone();
+        effect(move || {
+            let items = ed.props.blocks.get();
+            // The rows below a block changed places.
+            if ed.st.borrow_mut().set_blocks(items) {
+                ed.bump_text();
+            }
+        });
     }
 
     /// Keeps `composing` up to date. Without a composition only its start
@@ -434,6 +442,7 @@ impl Ed {
             changes
         };
         if !changes.is_empty() {
+            self.end_snippet();
             self.bump_text();
             self.bump_selection();
             self.schedule_highlight();
@@ -477,7 +486,6 @@ impl Ed {
             if !ed.focused.get() {
                 return;
             }
-            let input = ed.input;
             let apple = matches!(os(), Os::Ios | Os::MacOs);
             // Escape is bound below, only while it has carets or a
             // selection to collapse.
@@ -487,7 +495,7 @@ impl Ed {
             {
                 let e = ed.clone();
                 let command = binding.command;
-                input.on_key_with(
+                on_key_with(
                     binding.keys,
                     KeyOptions {
                         when: When::Always,
@@ -501,14 +509,14 @@ impl Ed {
             for binding in keymap::editor_bindings(apple) {
                 let e = ed.clone();
                 let command = binding.command;
-                input.on_key_with(binding.keys, always(binding.repeat), move |_| {
+                on_key_with(binding.keys, always(binding.repeat), move |_| {
                     e.run_public(command)
                 });
             }
             let e = ed.clone();
-            input.on_key_with("mod+c", always(false), move |_| e.copy());
+            on_key_with("mod+c", always(false), move |_| e.copy());
             let e = ed.clone();
-            input.on_key_with("mod+x", always(false), move |_| e.cut());
+            on_key_with("mod+x", always(false), move |_| e.cut());
         });
         // Escape collapses several carets or a selection to one caret;
         // with nothing to collapse it is left to the page (a dialog closes,
@@ -527,9 +535,8 @@ impl Ed {
             if !ed.focused.get() || !collapsible.get() {
                 return;
             }
-            let input = ed.input;
             let e = ed.clone();
-            input.on_key_with("escape", always(false), move |_| {
+            on_key_with("escape", always(false), move |_| {
                 e.run(Command::SingleSelection)
             });
         });
@@ -592,6 +599,7 @@ impl Ed {
                 self.schedule_highlight();
                 self.show_caret();
                 self.completion_edited(&changes);
+                self.snippet_edited(&changes);
             }
         }
         self.restart_blink();
@@ -794,6 +802,14 @@ impl Ed {
     /// it holds is what was just typed, which an input method may still
     /// replace).
     fn after_typing(&self, outcome: Outcome) {
+        if matches!(outcome, Outcome::Moved) {
+            // Stepping over an auto-closed character moves the caret without editing the text.
+            self.bump_selection();
+            self.report_selections();
+            self.show_caret();
+            self.restart_blink();
+            return;
+        }
         if let Outcome::Edited(changes) = outcome {
             {
                 let mut st = self.st.borrow_mut();
@@ -808,6 +824,7 @@ impl Ed {
             self.report_search();
             self.schedule_highlight();
             self.show_caret();
+            self.snippet_edited(&changes);
             self.restart_blink();
         }
     }
@@ -1056,7 +1073,7 @@ impl Ed {
             st.editing(1, |e| e.copy())
         };
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        drop(set_clipboard_text(text));
     }
 
     pub(crate) fn cut(&self) {
@@ -1065,7 +1082,7 @@ impl Ed {
             st.editing(1, |e| e.cut())
         };
         *self.line_copy.borrow_mut() = line_wise.then(|| text.clone());
-        drop(set_clipboard(text));
+        drop(set_clipboard_text(text));
         self.after(outcome);
     }
 
@@ -1083,7 +1100,7 @@ impl Ed {
     pub(crate) fn paste_clipboard(&self) {
         let ed = self.clone();
         spawn(async move {
-            let text = clipboard_string().await;
+            let text = clipboard_text().await;
             ed.paste(&text);
         });
     }
@@ -1645,14 +1662,15 @@ impl Ed {
         let (first, last) = if st.display.rows_height().0 <= 0.0 {
             (0, 0)
         } else {
-            // The row the bottom edge is in shows, unless it starts there;
-            // a bottom past the last row's ends with it.
+            // The row the bottom edge is in shows (with the blocks above
+            // it), unless its slot starts there; a bottom past the last
+            // row's ends with it.
             let bottom = Points(y + height);
             let last = if bottom >= st.display.rows_height() {
                 count
             } else {
                 let row = st.display.row_at_y(bottom);
-                row + usize::from(st.display.row_top(row) < bottom)
+                row + usize::from(st.display.slot_top(row) < bottom)
             };
             let first = match Points(y) >= st.display.rows_height() {
                 true => last,

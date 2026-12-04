@@ -4,12 +4,12 @@
 // gpui-component's notifications are on gpui-base's: a `ToastManager` keeps
 // the toasts and their lifecycle, a `ToastStack` lays them out, a `Toast`
 // is each one's root.
-import { cleanup, computed, createMotion, Overlay, signal, Text, View } from "nsh";
+import { cleanup, computed, createMotion, Overlay, platform, signal, Text, View } from "nsh";
 import { Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";
 import { safeArea } from "nsh";
 import { play, type SoundName } from "../nsh-gallery-ui/sound";
 import { LucideIcon, type LucideIconName } from "./icons";
-import { colors, desktop, TERMINAL_COLUMN, terminal, toastActionLabel, toastActionLook, toastCloseLook, toastLook, toastText, toastTitle } from "./ui";
+import { colors, TERMINAL_COLUMN, terminal, toastActionLabel, toastActionLook, toastCloseLook, toastLook, toastText, toastTitle } from "./ui";
 
 /** What a toast is about: the icon and the tone it shows. */
 export type ToastKind = "success" | "error" | "warning" | "info" | "loading";
@@ -34,6 +34,15 @@ export interface ToastContent {
 
 /** How many show at once. */
 const LIMIT = 3;
+/** A pointer and a keyboard: toasts in the bottom right corner, as cards
+ * that come up from below and are swiped right. On a touch screen (a phone,
+ * a tablet, a phone's browser) they are capsules across the width at the
+ * bottom of the safe area, over the bottom toolbar's reach, that rise in,
+ * stack with the next one peeking behind and are swiped down. */
+const pointer = platform.desktop;
+/** On a touch screen, the room a toast leaves under it for the bottom
+ * toolbar most screens keep there (a 44-point bar and its margins). */
+const TOOLBAR = 64;
 /** How often the lifecycle advances while a toast is mounted. */
 const TICK = 50;
 
@@ -153,9 +162,11 @@ const kinds: Record<ToastKind, { icon: LucideIconName; tint: () => string }> = {
 function KindIcon(props: { kind: ToastKind }) {
   const m = createMotion(props.kind === "loading" ? {} : { enter: "zoomIn", duration: 220 });
   if (props.kind === "loading") void m.play("spin", { duration: 900 });
+  // A touch screen's capsule takes a larger mark, as its title is larger.
+  const size = pointer ? 18 : 24;
   return (
-    <View style={{ width: 18, height: 18, ...m.style }}>
-      <LucideIcon name={kinds[props.kind].icon} size={18} tint={kinds[props.kind].tint()} />
+    <View style={{ width: size, height: size, ...m.style }}>
+      <LucideIcon name={kinds[props.kind].icon} size={size} tint={kinds[props.kind].tint()} />
     </View>
   );
 }
@@ -224,6 +235,7 @@ function Item(props: { entry: ToastEntry }) {
       startingClass="opacity-0 translate-y-4"
       endingClass="opacity-0 scale-95"
       swipingClass="transition-none"
+      swipeDirection={pointer ? "right" : "down"}
       style={toastLook()}
     >
       {() => (kind() ? <KindIcon kind={kind()!} /> : null)}
@@ -268,7 +280,10 @@ function Item(props: { entry: ToastEntry }) {
   );
 }
 
-/** Where the toasts show: at the bottom, inside the safe area; a terminal's on its bottom row. */
+/** Where the toasts show, inside the safe area: in the bottom right corner
+ * with a pointer, across the width above the bottom toolbar on a touch
+ * screen; a
+ * terminal's on its bottom row. */
 export function Toaster() {
   if (terminal) {
     return (
@@ -286,11 +301,15 @@ export function Toaster() {
   }
   return (
     <Overlay
-      style={{ pointerEvents: "box-none", left: 0, right: 0, bottom: 0, paddingHorizontal: 16, paddingTop: 16, paddingBottom: safeArea().bottom + 16, alignItems: desktop() ? "flex-end" : "center" }}
+      style={
+        pointer
+          ? { pointerEvents: "box-none", left: 0, right: 0, bottom: 0, paddingHorizontal: 16, paddingTop: 16, paddingBottom: safeArea().bottom + 16, alignItems: "flex-end" }
+          : { pointerEvents: "box-none", left: 0, right: 0, bottom: 0, paddingTop: 16, paddingBottom: safeArea().bottom + TOOLBAR, paddingLeft: safeArea().left + 12, paddingRight: safeArea().right + 12, alignItems: "center" }
+      }
     >
       <ToastStack
-        placement={desktop() ? "bottomRight" : "bottomCenter"}
-        style={{ width: 340, maxWidth: "100%" }}
+        placement={pointer ? "bottomRight" : "bottomCenter"}
+        style={pointer ? { width: 340, maxWidth: "100%" } : { width: "100%", maxWidth: 480 }}
         onExpandedChange={({ expanded: open }) => expanded.set(open)}
         onCancel={() => {
           const newest = shown().filter((e) => e.status !== "ending").at(-1);

@@ -1,6 +1,6 @@
 //! Line breaking (`wrap::fill`) and its line start and end rules.
 
-use crate::wrap::{Item, Line, Piece, breaks_between, fill, is_cjk};
+use crate::wrap::{Item, Line, Piece, breaks_between, fill, fill_from, is_cjk};
 
 /// A piece as `WebTextEngine::prepare` cuts text: words, runs of spaces
 /// and CJK characters one by one, each character 10 wide.
@@ -126,12 +126,14 @@ fn widths_leave_out_trailing_spaces() {
             Line {
                 start: 0,
                 end: 5,
-                width: 60.0
+                width: 60.0,
+                indent: 0.0
             },
             Line {
                 start: 5,
                 end: 7,
-                width: 20.0
+                width: 20.0,
+                indent: 0.0
             },
         ]
     );
@@ -143,14 +145,53 @@ fn widths_leave_out_trailing_spaces() {
             Line {
                 start: 0,
                 end: 2,
-                width: 20.0
+                width: 20.0,
+                indent: 0.0
             },
             Line {
                 start: 3,
                 end: 4,
-                width: 10.0
+                width: 10.0,
+                indent: 0.0
             },
         ]
+    );
+}
+
+#[test]
+fn a_paragraphs_first_line_starts_in_by_the_indent() {
+    // Ten-wide characters: the indent leaves the first line of the first
+    // paragraph six wide less room, and the next paragraph's own first
+    // line starts in too, while the line the first wraps onto does not.
+    let atoms = atoms("一二三四五六\n七八九");
+    assert_eq!(
+        fill_from(&atoms, Some(40.0), 10.0, 0, |_| false).lines,
+        [
+            Line {
+                start: 0,
+                end: 3,
+                width: 30.0,
+                indent: 10.0
+            },
+            Line {
+                start: 3,
+                end: 6,
+                width: 30.0,
+                indent: 0.0
+            },
+            Line {
+                start: 7,
+                end: 10,
+                width: 30.0,
+                indent: 10.0
+            },
+        ]
+    );
+    // Filled from a line inside a paragraph: that line is not the
+    // paragraph's first.
+    assert_eq!(
+        fill_from(&atoms, Some(40.0), 10.0, 3, |_| false).lines[0].indent,
+        0.0
     );
 }
 

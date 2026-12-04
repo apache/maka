@@ -948,16 +948,15 @@ function AutomationEditor(props: {
 }) {
   const host = useHost();
   const localTz = localTimeZone();
-  const root = signal<ViewRef | null>(null);
+  const focused = signal(false);
   effect(() => {
-    const node = root();
-    if (!node) return;
+    if (!focused()) return;
     return keymap.bind(
       'escape',
       () => {
         if (!hasOpenModalSurface() && !props.pending()) props.onCancel();
       },
-      { when: 'always', within: node },
+      { when: 'always' },
     );
   });
   const draft = props.draft;
@@ -1155,7 +1154,11 @@ function AutomationEditor(props: {
   };
 
   return (
-    <View ref={(node) => root.set(node)} style={{ flex: 1, minHeight: 0 }}>
+    <View
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
+      style={{ flex: 1, minHeight: 0 }}
+    >
       <View
         style={{
           flexDirection: 'row',

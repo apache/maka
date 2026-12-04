@@ -65,3 +65,11 @@ because `nsh` bundles against every part.
 (`crates/nsh-cli/src/rust_app.rs`; one only some platforms have, as Linux's `sound` or Linux's and Windows' `net`, in
 `rust_app_platform`: Cargo resolves the generated workspace for every target, so a feature named on a crate without it
 fails every build) and in `dist.rs`, or those builds lose it.
+
+A Rust app (`nsh.json` `"root"`) decides its own packaged features. When its crates depend on `nsh-platform-<os>`
+or `nsh-base` themselves, the runner crates in `.nsh/rust` (`rust-<os>`) depend on them with
+`default-features = false` and no features, so the runner has exactly what the app's dependencies turn on. An app
+that writes `nsh-platform-android = { version = "…", default-features = false, features = ["svg"] }` and
+`nsh-base = { version = "…", default-features = false }` leaves out the editors, charts, terminal, highlighting, math,
+shaders, WebSocket and updater (#3961). A platform crate or `nsh-base` the app's crates do not name keeps the
+`RUST_APP_PLATFORM` list or `nsh-base`'s defaults with `highlight`, as before (`rust_app.rs` `rust_platform_keys`).

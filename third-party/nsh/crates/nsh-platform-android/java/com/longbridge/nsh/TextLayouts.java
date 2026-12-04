@@ -13,6 +13,7 @@ import android.text.TextPaint;
 import android.text.TextUtils;
 import android.text.style.AbsoluteSizeSpan;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.LeadingMarginSpan;
 import android.text.style.LineHeightSpan;
 import android.text.style.MetricAffectingSpan;
 import android.text.TextDirectionHeuristic;
@@ -345,6 +346,8 @@ final class TextLayouts {
         final int maxLines;
         final TextUtils.TruncateAt ellipsize;
         final float density;
+        /** How far each paragraph's first line starts in, in pixels. */
+        final float indent;
         /** Natural width (px), computed once. */
         private int desired = -1;
         /** Recent layouts by width: measuring and the final layout reuse them. */
@@ -359,7 +362,7 @@ final class TextLayouts {
 
         Prepared(CharSequence text, TextPaint paint, Layout.Alignment alignment, boolean justify,
                  boolean endAligned, int maxLines, TextUtils.TruncateAt ellipsize, float density,
-                 TextDirectionHeuristic direction) {
+                 float indent, TextDirectionHeuristic direction) {
             this.direction = direction;
             this.text = text;
             this.paint = paint;
@@ -369,6 +372,7 @@ final class TextLayouts {
             this.maxLines = maxLines;
             this.ellipsize = ellipsize;
             this.density = density;
+            this.indent = indent;
         }
 
         int desired() {
@@ -384,7 +388,8 @@ final class TextLayouts {
                 // sides and trims the halves at line edges: a negative
                 // spacing (`tracking-tight`) makes a line wider than its sum
                 // of advances, and text laid out at that sum wraps.
-                desired = (int) Math.ceil(w + negativeSpacing());
+                // The first line's margin has to fit beside the text too.
+                desired = (int) Math.ceil(w + negativeSpacing() + (text.length() > 0 ? indent : 0));
             }
             return desired;
         }
@@ -483,6 +488,19 @@ final class TextLayouts {
     }
 
     /**
+     * The lines of a final layout {@code l} that show: at most its text's line limit. With an ellipsis
+     * {@code StaticLayout} stops there itself; cut without one (`text-clip`) it lays out every line.
+     */
+    static int shownLines(Layout l) {
+        int count = l.getLineCount();
+        CharSequence text = l.getText();
+        if (!(text instanceof Spanned)) return count;
+        Owner[] owner = ((Spanned) text).getSpans(0, text.length(), Owner.class);
+        if (owner.length == 0 || owner[0].prepared == null || owner[0].prepared.maxLines <= 0) return count;
+        return Math.min(count, owner[0].prepared.maxLines);
+    }
+
+    /**
      * The layout to ask where characters are in a final layout {@code l}: the
      * same text, spans and width laid out without the {@code PrecomputedText},
      * once, while {@code l} lives; {@code l} itself when it is not over one.
@@ -506,8 +524,10 @@ final class TextLayouts {
     }
 
     static Object prepare(String text, int[] ints, float[] floats, String[] families, int align,
-                          int maxLines, int ellipsize, float density, int shadowColor, float shadowDx,
-                          float shadowDy, float shadowRadius, float[] attachments) {
+                          int maxLines, int ellipsize, float density, float indent, int shadowColor,
+                          float shadowDx, float shadowDy, float shadowRadius, float[] attachments,
+                          String strutFamily, int strutWeight, boolean strutItalic, float strutSize,
+                          float strutLineHeight) {
         SpannableString s = new SpannableString(text);
         TextPaint paint = new TextPaint(Paint.ANTI_ALIAS_FLAG);
         paint.density = density;
@@ -521,6 +541,9 @@ final class TextLayouts {
         int backgroundStart = 0, backgroundEnd = 0;
         android.graphics.Paint.FontMetrics metrics = new android.graphics.Paint.FontMetrics();
         TextPaint measure = new TextPaint();
+        // Each run's range and pixel size, for `Strut`.
+        int[] runStarts = new int[spans], runEnds = new int[spans], runSizes = new int[spans];
+        int runs = 0;
         for (int i = 0; i < spans; i++) {
             int o = i * SPAN_INTS;
             int start = ints[o], end = Math.min(ints[o + 1], text.length());
@@ -543,6 +566,10 @@ final class TextLayouts {
             s.setSpan(new ForegroundColorSpan(color), start, end, f);
             s.setSpan(new FontSpan(typeface, spacing, features(ints[o + 7])), start, end, f);
             if (lineHeight > 0) s.setSpan(new ExactLineHeight(lineHeight), start, end, Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+            runStarts[runs] = start;
+            runEnds[runs] = end;
+            runSizes[runs] = Math.round(size);
+            runs++;
             // StaticLayout does not draw decorations of precomputed text:
             // TextBox draws these.
             if ((flags & (UNDERLINE | STRIKE)) != 0) {
@@ -569,6 +596,16 @@ final class TextLayouts {
             }
         }
         if (background != null) s.setSpan(background, backgroundStart, backgroundEnd, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        float strutHeight = strutLineHeight * density;
+        if (strutHeight > 0 && text.length() > 0) {
+            // After the runs' line heights: it chooses last.
+            int strutPx = Math.round(strutSize * density);
+            measure.setTypeface(typeface(strutFamily, strutWeight, strutItalic));
+            measure.setTextSize(strutPx);
+            Paint.FontMetricsInt font = measure.getFontMetricsInt();
+            s.setSpan(new Strut(font.ascent, font.descent, strutHeight, strutPx, runs, runStarts, runEnds, runSizes),
+                    0, text.length(), Spanned.SPAN_INCLUSIVE_INCLUSIVE);
+        }
         // Attachments (offset, width, height in dp, vertical alignment, how
         // far below its top its own baseline is in dp or a negative number):
         // placeholders of their size, placed in their line.
@@ -609,6 +646,21 @@ final class TextLayouts {
                 start = end + 1;
             }
         }
+        // CSS `text-indent`: a leading margin on the first line of each
+        // paragraph only, from its leading edge, which line breaking takes
+        // the width of too.
+        int margin = Math.round(Math.max(0.0f, indent) * density);
+        if (margin > 0) {
+            int start = 0;
+            while (start < text.length()) {
+                int end = text.indexOf('\n', start);
+                int spanEnd = Math.min((end < 0 ? text.length() : end) + 1, text.length());
+                s.setSpan(new LeadingMarginSpan.Standard(margin, 0), start, spanEnd,
+                        Spanned.SPAN_PARAGRAPH);
+                if (end < 0) break;
+                start = end + 1;
+            }
+        }
         TextUtils.TruncateAt truncate;
         switch (ellipsize) {
             case 1: truncate = TextUtils.TruncateAt.START; break;
@@ -621,12 +673,12 @@ final class TextLayouts {
         // again, with the same breaks (the core caches layouts per width).
         CharSequence measured = s;
         Owner owner = null;
+        // `geometry` and `shownLines` reach this text's `Prepared` through its spans.
+        if (s.length() > 0) {
+            owner = new Owner();
+            s.setSpan(owner, 0, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+        }
         if (android.os.Build.VERSION.SDK_INT >= 28) {
-            // `geometry` reaches this text's `Prepared` through its spans.
-            if (s.length() > 0) {
-                owner = new Owner();
-                s.setSpan(owner, 0, s.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-            }
             PrecomputedText.Params params = new PrecomputedText.Params.Builder(paint)
                     .setBreakStrategy(LineBreaker.BREAK_STRATEGY_SIMPLE)
                     .setHyphenationFrequency(Layout.HYPHENATION_FREQUENCY_NONE)
@@ -635,7 +687,7 @@ final class TextLayouts {
             measured = PrecomputedText.create(s, params);
         }
         Prepared prepared = new Prepared(measured, paint, alignment, align == ALIGN_JUSTIFY, endAligned, maxLines,
-                truncate, density, direction);
+                truncate, density, Math.max(0.0f, indent) * density, direction);
         if (owner != null) owner.prepared = prepared;
         return prepared;
     }
@@ -704,7 +756,7 @@ final class TextLayouts {
     static float[] lines(Object layout, float density) {
         if (!(layout instanceof Layout)) return new float[0];
         Layout l = (Layout) layout;
-        int count = l.getLineCount();
+        int count = shownLines(l);
         float[] out = new float[count * LINE_FLOATS];
         android.graphics.Rect bounds = new android.graphics.Rect();
         TextPaint paint = new TextPaint(l.getPaint());
@@ -742,7 +794,7 @@ final class TextLayouts {
         Attachment[] spans = spanned.getSpans(0, text.length(), Attachment.class);
         java.util.Arrays.sort(spans, (a, b) -> spanned.getSpanStart(a) - spanned.getSpanStart(b));
         float[] out = new float[spans.length * 2];
-        int lines = l.getLineCount();
+        int lines = shownLines(l);
         for (int i = 0; i < spans.length; i++) {
             Attachment a = spans[i];
             int at = spanned.getSpanStart(a);
@@ -804,7 +856,7 @@ final class TextLayouts {
         if (lines == 0) return 0;
         x *= density;
         y *= density;
-        int line = l.getLineForVertical((int) y);
+        int line = Math.min(l.getLineForVertical((int) y), Math.max(0, shownLines(l) - 1));
         // Android's nearest caret. On a line that is not the text's last it stops
         // before the line's last character (to Android the line's end is the next
         // line's start), which also keeps it before a break character.
@@ -1248,6 +1300,49 @@ final class TextLayouts {
         @Override
         public void updateDrawState(TextPaint paint) {
             apply(paint);
+        }
+    }
+
+    /**
+     * The paragraph's strut: a line of runs no larger than it takes its line box, as on iOS; a line with a larger
+     * run or an attachment keeps its runs' {@link ExactLineHeight}s.
+     */
+    static final class Strut implements LineHeightSpan {
+        private final int ascent, descent, sizePx, runs;
+        private final int[] starts, ends, sizes;
+
+        Strut(int fontAscent, int fontDescent, float lineHeightPx, int sizePx, int runs, int[] starts, int[] ends,
+              int[] sizes) {
+            int extra = Math.max(1, Math.round(lineHeightPx)) - (fontDescent - fontAscent);
+            int top = extra / 2;
+            this.ascent = fontAscent - top;
+            this.descent = fontDescent + extra - top;
+            this.sizePx = sizePx;
+            this.runs = runs;
+            this.starts = starts;
+            this.ends = ends;
+            this.sizes = sizes;
+        }
+
+        @Override
+        public void chooseHeight(CharSequence text, int start, int end, int spanstartv, int lineHeight,
+                                 Paint.FontMetricsInt fm) {
+            if (fm.descent - fm.ascent <= 0) return;
+            if (text instanceof Spanned && ((Spanned) text).getSpans(start, end, Attachment.class).length > 0) return;
+            // The first run ending past the line's start.
+            int lo = 0, hi = runs;
+            while (lo < hi) {
+                int mid = (lo + hi) >>> 1;
+                if (ends[mid] <= start) lo = mid + 1;
+                else hi = mid;
+            }
+            for (int i = lo; i < runs && starts[i] < end; i++) {
+                if (sizes[i] > sizePx) return;
+            }
+            fm.ascent = ascent;
+            fm.top = ascent;
+            fm.descent = descent;
+            fm.bottom = descent;
         }
     }
 

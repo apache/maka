@@ -130,10 +130,13 @@ export function MirrorBrowser(props: {
   const describeError = (cause: unknown) =>
     props.formatError ? props.formatError(cause) : props.labels().loadFailed;
   let generation = 0;
-  let unbindEscape: (() => void) | undefined;
+  const focused = signal(false);
   cleanup(() => {
     generation++;
-    unbindEscape?.();
+  });
+  effect(() => {
+    if (touch || !focused() || (!searched() && !query().trim())) return;
+    return keymap.bind('escape', clearSearch);
   });
 
   const focusRing = () => {
@@ -419,21 +422,8 @@ export function MirrorBrowser(props: {
 
   return (
     <View
-      ref={(node) => {
-        unbindEscape?.();
-        unbindEscape =
-          !touch && node
-            ? keymap.bind(
-                'escape',
-                () => {
-                  if (!searched() && !query().trim()) return false;
-                  clearSearch();
-                  return true;
-                },
-                { within: node },
-              )
-            : undefined;
-      }}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{ flex: 1, minHeight: 0 }}
     >
       <If when={!props.embedded}>

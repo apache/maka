@@ -1,21 +1,29 @@
 //! `nsh/mobile`'s `TabBar` on iOS: a `UITabBar` with the system appearance.
 //! The app places it and decides what each tab shows; the component reports
-//! its intrinsic height while its container owns its frame.
+//! its intrinsic height while its container owns its frame. SVG icons are
+//! rasterized off the main thread and tinted by UIKit as template images.
 
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
 };
 
+use dispatch2::{
+    DispatchQueue, DispatchQueueGlobalPriority, GlobalQueueIdentifier, MainThreadBound,
+};
 use nsh_core::JsonValue;
 use objc2::{
-    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
-    runtime::ProtocolObject, sel,
+    DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send,
+    rc::{Retained, Weak},
+    runtime::ProtocolObject,
+    sel,
 };
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{NSArray, NSObject, NSObjectProtocol, NSString};
 use objc2_ui_kit::{
-    UIColor, UIImage, UIResponder, UITabBar, UITabBarDelegate, UITabBarItem, UIView,
+    UIColor, UIImage, UIImageOrientation, UIImageRenderingMode, UIResponder, UIScreen, UITabBar,
+    UITabBarDelegate, UITabBarItem, UITraitEnvironment, UIView,
 };
 
 use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
@@ -25,6 +33,13 @@ use crate::component::{ComponentContext, ComponentFactory, NativeComponent};
 struct BarIvars {
     items: Rc<RefCell<Vec<Retained<UITabBarItem>>>>,
     selected: Cell<usize>,
+    /// Identifies the list an outstanding icon batch belongs to.
+    icon_generation: Cell<u64>,
+    /// The drawn SVG icons of the current tabs, by markup and display scale
+    /// (`None`: it could not be drawn): a new list reuses them at once, so a
+    /// change of a badge or a title does not blank them while they are drawn
+    /// again.
+    svg_icons: RefCell<SvgIcons>,
     /// The size the items were last laid out at: an element is made before
     /// the layout that sizes it, so the first `setItems:` lands at width 0
     /// and draws nothing until the bar is laid out again; and a bar left
@@ -178,6 +193,8 @@ impl NshTabBar {
         let this = Self::alloc(mtm).set_ivars(BarIvars {
             items,
             selected: Cell::new(0),
+            icon_generation: Cell::new(0),
+            svg_icons: RefCell::default(),
             laid_out: Cell::new((0.0, 0.0)),
             height: Cell::new(0.0),
             visibility: Default::default(),
@@ -199,18 +216,23 @@ fn lays_out_items_again(last: (f64, f64), size: (f64, f64)) -> bool {
     size.0 >= 1.0 && size != last
 }
 
-/// One tab as the app gave it (`TabBarItem`: `{ title, icon, badge }`).
+/// Drawn SVG icons by markup and display scale (its bits); `None` for
+/// markup that could not be drawn.
+type SvgIcons = HashMap<(String, u64), Option<Retained<UIImage>>>;
+
+/// One tab as the app gave it (`TabBarItem`: `{ title, icon, svg, badge }`).
 #[derive(Debug, Default, PartialEq)]
 struct Tab {
     title: String,
     /// An SF Symbol's name, empty for none.
     icon: String,
+    /// SVG markup, empty for none.
+    svg: String,
     /// Its badge: a text, `""` for one with no text, `None` for none.
     badge: Option<String>,
 }
 
-/// The tabs of an `items` prop; what is not a `{ title, icon, badge }`
-/// object is a tab without a title.
+/// The tabs of an `items` prop. Missing or non-string fields are treated as absent.
 fn parse_items(items: &[JsonValue]) -> Vec<Tab> {
     let text = |item: &JsonValue, key: &str| {
         item.get(key)
@@ -223,12 +245,31 @@ fn parse_items(items: &[JsonValue]) -> Vec<Tab> {
         .map(|item| Tab {
             title: text(item, "title"),
             icon: text(item, "icon"),
+            svg: text(item, "svg"),
             badge: item
                 .get("badge")
                 .and_then(|v| v.as_str())
                 .map(str::to_owned),
         })
         .collect()
+}
+
+/// Fits the SVG into a 24-point icon slot and lets UIKit tint its alpha mask.
+fn svg_image(svg: &str, scale: f64) -> Option<Retained<UIImage>> {
+    let pixels = (24.0 * scale).round() as u32;
+    let raster = nsh_core::svg::rasterize(svg.as_bytes(), pixels).ok()?;
+    let image = crate::image::rgba_image(&raster)?;
+    Some(
+        UIImage::imageWithCGImage_scale_orientation(&image, scale, UIImageOrientation::Up)
+            .imageWithRenderingMode(UIImageRenderingMode::AlwaysTemplate),
+    )
+}
+
+fn symbol_image(name: &str) -> Option<Retained<UIImage>> {
+    if name.is_empty() {
+        return None;
+    }
+    UIImage::systemImageNamed(&NSString::from_str(name))
 }
 
 /// The `tint` prop: the theme's `primary` as the core's hex (`None`: the
@@ -294,8 +335,6 @@ impl TabDelegate {
 /// The tab bar of one `TabBar` element.
 pub(crate) struct SystemTabBar {
     bar: Retained<NshTabBar>,
-    /// The tabs, as the app gave them.
-    tabs: Vec<Tab>,
     items: Rc<RefCell<Vec<Retained<UITabBarItem>>>>,
     mtm: MainThreadMarker,
     _delegate: Retained<TabDelegate>,
@@ -304,34 +343,109 @@ pub(crate) struct SystemTabBar {
 impl SystemTabBar {
     /// Makes the items from the tabs the app gave and shows them, with the
     /// current selection.
-    fn rebuild(&mut self) {
-        let items: Vec<_> = self
-            .tabs
-            .iter()
+    fn rebuild(&self, tabs: Vec<Tab>) {
+        let ivars = self.bar.ivars();
+        let generation = ivars.icon_generation.get().wrapping_add(1);
+        ivars.icon_generation.set(generation);
+        let scale = self.display_scale();
+        let mut cached = ivars.svg_icons.take();
+        let mut drawn = HashMap::new();
+        let mut pending = Vec::new();
+        let items: Vec<_> = tabs
+            .into_iter()
             .enumerate()
             .map(|(index, tab)| {
-                let image = (!tab.icon.is_empty())
-                    .then(|| UIImage::systemImageNamed(&NSString::from_str(&tab.icon)))
-                    .flatten();
+                let Tab {
+                    title,
+                    icon,
+                    svg,
+                    badge,
+                } = tab;
+                let image = if svg.is_empty() {
+                    symbol_image(&icon)
+                } else {
+                    let key = (svg, scale.to_bits());
+                    if let Some(image) = drawn.get(&key).or(cached.get(&key)).cloned() {
+                        drawn.insert(key, image.clone());
+                        image.or_else(|| symbol_image(&icon))
+                    } else {
+                        let fallback = symbol_image(&icon);
+                        pending.push((index, key.0));
+                        fallback
+                    }
+                };
                 let item = UITabBarItem::initWithTitle_image_tag(
                     UITabBarItem::alloc(self.mtm),
-                    Some(&NSString::from_str(&tab.title)),
+                    Some(&NSString::from_str(&title)),
                     image.as_deref(),
                     index as isize,
                 );
                 // The system's badge, in its color (an empty text is its
                 // badge with no text, as large as a one-digit one);
                 // VoiceOver says it with the tab.
-                if let Some(badge) = &tab.badge {
-                    item.setBadgeValue(Some(&NSString::from_str(badge)));
+                if let Some(badge) = badge {
+                    item.setBadgeValue(Some(&NSString::from_str(&badge)));
                 }
                 item
             })
             .collect();
+        // Only the current tabs' icons are kept.
+        cached.clear();
+        ivars.svg_icons.replace(drawn);
         *self.items.borrow_mut() = items;
         let items = self.items.borrow();
-        show(&self.bar, &items, self.bar.ivars().selected.get());
+        show(&self.bar, &items, ivars.selected.get());
         drop(items);
+        if pending.is_empty() {
+            return;
+        }
+
+        let bar = MainThreadBound::new(Weak::new(&*self.bar), self.mtm);
+        DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+            DispatchQueueGlobalPriority::Default,
+        ))
+        .exec_async(move || {
+            let images: Vec<_> = pending
+                .into_iter()
+                .map(|(index, svg)| {
+                    let image = svg_image(&svg, scale);
+                    (index, svg, image)
+                })
+                .collect();
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("the main queue");
+                let Some(bar) = bar.into_inner(mtm).load() else {
+                    return;
+                };
+                let ivars = bar.ivars();
+                if ivars.icon_generation.get() != generation {
+                    return;
+                }
+                let items = ivars.items.borrow();
+                let mut cache = ivars.svg_icons.borrow_mut();
+                for (index, svg, image) in images {
+                    if let Some(image) = image.as_deref() {
+                        items[index].setImage(Some(image));
+                    }
+                    cache.insert((svg, scale.to_bits()), image);
+                }
+            });
+        });
+    }
+
+    /// The bar's display scale, the screen's before the bar has inherited
+    /// its window's traits.
+    fn display_scale(&self) -> f64 {
+        // SAFETY: reading the bar's traits on the main thread.
+        let scale = unsafe { self.bar.traitCollection().displayScale() };
+        if scale > 0.0 {
+            return scale;
+        }
+        #[allow(deprecated)]
+        self.bar.window().map_or_else(
+            || UIScreen::mainScreen(self.mtm).scale(),
+            |window| window.screen().scale(),
+        )
     }
 }
 
@@ -345,8 +459,7 @@ impl NativeComponent for SystemTabBar {
         match (name.strip_prefix('$').unwrap_or(name), value) {
             ("items", value) => {
                 let items = value.and_then(JsonValue::as_array);
-                self.tabs = items.map(|items| parse_items(items)).unwrap_or_default();
-                self.rebuild();
+                self.rebuild(items.map(|items| parse_items(items)).unwrap_or_default());
             }
             ("hidden", value) => {
                 let hidden = value.and_then(JsonValue::as_bool).unwrap_or(false);
@@ -389,7 +502,6 @@ pub(crate) fn factory() -> ComponentFactory {
         bar.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
         Box::new(SystemTabBar {
             bar,
-            tabs: Vec::new(),
             items,
             mtm,
             _delegate: delegate,
@@ -401,7 +513,7 @@ pub(crate) fn factory() -> ComponentFactory {
 mod tests {
     use serde_json::json;
 
-    use super::{Tab, lays_out_items_again, parse_items, parse_tint};
+    use super::{Tab, lays_out_items_again, parse_items, parse_tint, svg_image, symbol_image};
 
     /// The items are laid out again for every new size once the bar has a
     /// width: a bar left to its intrinsic height grows from the height it
@@ -416,13 +528,12 @@ mod tests {
         assert!(lays_out_items_again((430.0, 83.0), (932.0, 83.0)));
     }
 
-    /// Each tab carries its own title, icon and badge; a tab without an
-    /// icon or a badge has none.
     #[test]
-    fn tabs_carry_their_titles_icons_and_badges() {
+    fn tabs_carry_their_titles_icons_svgs_and_badges() {
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 12'><path d='M0 0h24v12H0z'/></svg>";
         let tabs = parse_items(&[
-            json!({ "title": "Records", "icon": "list.bullet", "badge": "3" }),
-            json!({ "title": "Stats", "badge": "" }),
+            json!({ "title": "Records", "icon": "list.bullet", "svg": svg, "badge": "3" }),
+            json!({ "title": "Stats", "svg": false, "badge": "" }),
         ]);
         assert_eq!(
             tabs,
@@ -430,15 +541,42 @@ mod tests {
                 Tab {
                     title: "Records".into(),
                     icon: "list.bullet".into(),
+                    svg: svg.into(),
                     badge: Some("3".into()),
                 },
                 Tab {
                     title: "Stats".into(),
                     icon: String::new(),
+                    svg: String::new(),
                     badge: Some(String::new()),
                 },
             ]
         );
+    }
+
+    #[cfg(feature = "svg")]
+    #[test]
+    fn svg_icons_fit_at_display_scale_as_templates() {
+        use objc2_core_foundation::CGSize;
+        use objc2_ui_kit::UIImageRenderingMode;
+
+        let svg = "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 24'><path d='M0 0h48v24H0z'/></svg>";
+        let image = svg_image(svg, 3.0).unwrap();
+        // SAFETY: these properties are read on the thread that made the image.
+        unsafe {
+            assert_eq!(image.size(), CGSize::new(24.0, 12.0));
+            assert_eq!(image.scale(), 3.0);
+            assert_eq!(image.renderingMode(), UIImageRenderingMode::AlwaysTemplate);
+        }
+    }
+
+    #[test]
+    fn symbols_are_named_and_invalid_svgs_draw_nothing() {
+        let symbol = symbol_image("house").unwrap();
+        // SAFETY: the property is read on the thread that fetched the image.
+        unsafe { assert!(symbol.isSymbolImage()) };
+        assert!(symbol_image("").is_none());
+        assert!(svg_image("<svg", 2.0).is_none());
     }
 
     /// The core's hex is the tint; anything else is none (the system's).

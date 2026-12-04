@@ -14,6 +14,11 @@
 //! The app's decorations can set another font on stretches of the text
 //! ([`FontRun`]): those are measured in their font, and a row is as tall as
 //! the tallest font on it.
+//!
+//! The app's blocks ([`Block`]) are room above a line's first row or below
+//! its last: each row has a slot, its text and the room of the blocks
+//! beside it, so the rows' tops, the scrolling and everything placed by
+//! rows count them, while a row's own top and height stay its text's.
 
 use std::{
     cell::{Cell, RefCell},
@@ -57,6 +62,30 @@ pub(crate) struct FontRun {
     pub(crate) face: usize,
 }
 
+/// A block of the app's (`blocks`): room above or below a line, anchored
+/// at the line's start (above) or end (below) and carried with the text.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Block {
+    /// Its line's start (above) or end (below), in bytes.
+    pub(crate) anchor: usize,
+    /// The line it stands beside.
+    pub(crate) line: usize,
+    pub(crate) above: bool,
+    /// Its height in points, as the app gave it (not negative).
+    pub(crate) height: f32,
+    /// Its index in the editor's blocks.
+    pub(crate) item: usize,
+}
+
+/// A block in view ([`DisplayMap::blocks_in`]): its index in the editor's
+/// blocks, its top in the rows' box and its height.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PlacedBlock {
+    pub(crate) item: usize,
+    pub(crate) top: Points,
+    pub(crate) height: Points,
+}
+
 /// One display row: a line, or the part of a soft-wrapped line one row
 /// shows, or a fold's first line.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,9 +112,15 @@ pub(crate) struct DisplayMap {
     fonts: Fonts,
     /// The height of a row in the editor's font.
     line_height: f32,
-    /// The top of every row and the bottom of the last; empty while every
-    /// row is `line_height` tall.
+    /// The top of every row's slot (the room of the blocks above it, its
+    /// text, the room of those below it) and the bottom of the last; empty
+    /// while every row is `line_height` tall and there are no blocks.
     tops: Vec<f32>,
+    /// With blocks: each row's room above its text and its text's height.
+    inner: Vec<(f32, f32)>,
+    /// The app's blocks, by anchor (above before below at one anchor, then
+    /// in the app's order).
+    blocks: Vec<Block>,
     wrap_width: Option<Points>,
     folds: Vec<FoldRange>,
     rows: Vec<Row>,
@@ -125,6 +160,8 @@ impl DisplayMap {
             },
             line_height: 20.0,
             tops: Vec::new(),
+            inner: Vec::new(),
+            blocks: Vec::new(),
             wrap_width: None,
             folds: Vec::new(),
             rows: vec![Row {
@@ -387,6 +424,119 @@ impl DisplayMap {
         }
     }
 
+    /// The app's blocks (`items`: each one's line, whether above it, its
+    /// height and its index in the editor's blocks), each line clamped to
+    /// the text's. Whether they changed; the rows' tops are laid out again
+    /// with them.
+    pub(crate) fn set_blocks(
+        &mut self,
+        buffer: &Buffer,
+        items: impl IntoIterator<Item = (usize, bool, f32, usize)>,
+    ) -> bool {
+        let last = buffer.line_count() - 1;
+        let mut blocks: Vec<Block> = items
+            .into_iter()
+            .map(|(line, above, height, item)| {
+                let line = line.min(last);
+                Block {
+                    anchor: anchor_of(buffer, line, above),
+                    line,
+                    above,
+                    height: if height.is_finite() {
+                        height.max(0.0)
+                    } else {
+                        0.0
+                    },
+                    item,
+                }
+            })
+            .collect();
+        blocks.sort_by_key(|b| (b.anchor, !b.above));
+        if blocks == self.blocks {
+            return false;
+        }
+        self.blocks = blocks;
+        self.build_tops();
+        true
+    }
+
+    /// Whether there are blocks.
+    pub(crate) fn has_blocks(&self) -> bool {
+        !self.blocks.is_empty()
+    }
+
+    /// Carries the blocks through `changes` (the edit `buffer` just took),
+    /// before [`Self::edited`] lays out the lines it touched: each keeps to
+    /// its line's text (one above a line moves with what follows its start,
+    /// one below with what precedes its end), then takes its line's start
+    /// or end again. A block whose line was deleted stays where the text
+    /// was, beside the line there now. Only the blocks from the first
+    /// change on are touched.
+    pub(crate) fn carry_blocks(&mut self, buffer: &Buffer, changes: &[Change]) {
+        let Some(first) = changes.iter().map(|c| c.range.start).min() else {
+            return;
+        };
+        let from = self.blocks.partition_point(|b| b.anchor < first);
+        if from == self.blocks.len() {
+            return;
+        }
+        for block in &mut self.blocks[from..] {
+            let bias = match block.above {
+                true => Bias::Right,
+                false => Bias::Left,
+            };
+            let at = map_offset(changes, block.anchor, bias);
+            block.line = buffer.line_of(at);
+            block.anchor = anchor_of(buffer, block.line, block.above);
+        }
+        // Lines joined by the edit can bring a block above a line after one
+        // below it.
+        self.blocks.sort_by_key(|b| (b.anchor, !b.above));
+    }
+
+    /// The blocks of display rows `rows` (their room in their rows' slots),
+    /// each with its place in the rows' box. Blocks of one line on one side
+    /// stand in the app's order; the blocks of lines a fold hides, and those
+    /// below a fold's first line, are not shown.
+    pub(crate) fn blocks_in(&self, rows: Range<usize>) -> Vec<PlacedBlock> {
+        let mut out = Vec::new();
+        let count = self.rows.len();
+        // The bottom of the last block placed, and its line and side: the
+        // next of that line and side goes below it.
+        let mut stack: Option<(usize, bool, f32)> = None;
+        for block in &self.blocks {
+            let height = self.block_height(block);
+            if height <= 0.0 || self.is_hidden(block.line) {
+                continue;
+            }
+            if !block.above && self.is_folded(block.line) {
+                continue;
+            }
+            let row = match block.above {
+                true => self.line_row(block.line),
+                // Its line's last row: the one before the next line's.
+                false => match block.line + 1 < self.line_rows.len() {
+                    true => self.line_rows[block.line + 1] - 1,
+                    false => count - 1,
+                },
+            };
+            let top = match stack {
+                Some((line, above, bottom)) if line == block.line && above == block.above => bottom,
+                _ if block.above => self.slot_top(row).0,
+                _ => self.row_top(row).0 + self.row_height(row).0,
+            };
+            stack = Some((block.line, block.above, top + height));
+            if rows.contains(&row) {
+                out.push(PlacedBlock {
+                    item: block.item,
+                    top: Points(top),
+                    height: Points(height),
+                });
+            }
+        }
+        out
+    }
+
     /// Lays the whole text out again (a new text, font, tab size, width or
     /// folds).
     pub(crate) fn rebuild(&mut self, buffer: &Buffer) {
@@ -509,23 +659,105 @@ impl DisplayMap {
         self.update_tops(r0, r1 - r0, new_rows);
     }
 
-    /// Whether rows can be taller than a line: a font of the runs is.
-    fn has_tall_rows(&self) -> bool {
+    /// Whether rows need their tops kept: a font of the runs is taller
+    /// than a line, or there are blocks.
+    fn needs_tops(&self) -> bool {
         let lh = self.line_height;
-        !self.fonts.runs.is_empty() && self.fonts.faces.iter().any(|f| f.height() > lh)
+        !self.blocks.is_empty()
+            || (!self.fonts.runs.is_empty() && self.fonts.faces.iter().any(|f| f.height() > lh))
     }
 
-    /// Every row's top, laid out from the first row (none while no row
-    /// can be taller than a line).
+    /// Every row's top, laid out from the first row (none while every row
+    /// is a line tall and there are no blocks).
     fn build_tops(&mut self) {
         self.tops = Vec::new();
-        if !self.has_tall_rows() {
+        self.inner = Vec::new();
+        if !self.needs_tops() {
             return;
         }
-        self.tops.reserve(self.rows.len() + 1);
-        let (bottom, tops) = self.fonts.tops_of(&self.rows, 0.0, self.line_height);
+        let (bottom, tops, inner) = self.slots_of(0..self.rows.len(), 0.0);
         self.tops = tops;
         self.tops.push(bottom);
+        self.inner = inner;
+    }
+
+    /// The slots of rows `rows` (laid out, with the rows after them) from
+    /// `y`: their tops, with blocks each one's room above its text and its
+    /// text's height, and the bottom of the last.
+    fn slots_of(&self, rows: Range<usize>, y: f32) -> (f32, Vec<f32>, Vec<(f32, f32)>) {
+        let lh = self.line_height;
+        if self.blocks.is_empty() {
+            let (bottom, tops) = self.fonts.tops_of(&self.rows[rows], y, lh);
+            return (bottom, tops, Vec::new());
+        }
+        let room = self.block_room();
+        let first_line = self.rows.get(rows.start).map_or(0, |r| r.line);
+        let mut at = room.partition_point(|r| r.0 < first_line);
+        let start = self.rows.get(rows.start).map_or(0, |r| r.range.start);
+        let mut run = self.fonts.runs.partition_point(|r| r.range.end <= start);
+        let mut tops = Vec::with_capacity(rows.len() + 1);
+        let mut inner = Vec::with_capacity(rows.len());
+        let mut y = y;
+        for r in rows {
+            let row = &self.rows[r];
+            while at < room.len() && room[at].0 < row.line {
+                at += 1;
+            }
+            let here = room.get(at).filter(|e| e.0 == row.line);
+            let above = match row.first {
+                true => here.map_or(0.0, |e| e.1),
+                false => 0.0,
+            };
+            // Below a line's last row; a folded line's are in the fold.
+            let last = self.rows.get(r + 1).is_none_or(|next| next.first);
+            let below = match last && !self.is_folded(row.line) {
+                true => here.map_or(0.0, |e| e.2),
+                false => 0.0,
+            };
+            let height = self.fonts.row_height(row, &mut run, lh);
+            tops.push(y);
+            inner.push((above, height));
+            y += above + height + below;
+        }
+        (y, tops, inner)
+    }
+
+    /// The room the blocks take beside each line with some: the line, the
+    /// room above it and below it, by line.
+    fn block_room(&self) -> Vec<(usize, f32, f32)> {
+        let mut out: Vec<(usize, f32, f32)> = Vec::new();
+        for block in &self.blocks {
+            let height = self.block_height(block);
+            if height <= 0.0 {
+                continue;
+            }
+            let entry = match out.last_mut() {
+                Some(last) if last.0 == block.line => last,
+                _ => {
+                    out.push((block.line, 0.0, 0.0));
+                    out.last_mut().expect("just pushed")
+                }
+            };
+            match block.above {
+                true => entry.1 += height,
+                false => entry.2 += height,
+            }
+        }
+        out
+    }
+
+    /// How tall `block` is: the app's height, in whole rows in a terminal
+    /// (rows on another step would land on its Cells unevenly).
+    fn block_height(&self, block: &Block) -> f32 {
+        if self.cells && self.line_height > 0.0 {
+            return (block.height / self.line_height).ceil() * self.line_height;
+        }
+        block.height
+    }
+
+    /// Whether a fold starts at `line` (its first line, shown as a row).
+    fn is_folded(&self, line: usize) -> bool {
+        self.folds.binary_search_by_key(&line, |f| f.start).is_ok()
     }
 
     /// The rows' tops after rows `r0..r0 + old_rows` were laid out again
@@ -534,22 +766,30 @@ impl DisplayMap {
     /// move by the difference in height, so an edit that keeps its rows'
     /// heights costs only its rows.
     fn update_tops(&mut self, r0: usize, old_rows: usize, new_rows: usize) {
-        if !self.has_tall_rows() {
+        if !self.needs_tops() {
             self.tops = Vec::new();
+            self.inner = Vec::new();
             return;
         }
-        // No tops yet (the first tall row), or not those of the rows
-        // before the change: all of them.
-        if self.tops.len() + new_rows != self.rows.len() + old_rows + 1 {
+        // No tops yet (the first tall row or block), or not those of the
+        // rows before the change: all of them.
+        let inner_kept = match self.blocks.is_empty() {
+            true => self.inner.is_empty(),
+            false => self.inner.len() + new_rows == self.rows.len() + old_rows,
+        };
+        if self.tops.len() + new_rows != self.rows.len() + old_rows + 1 || !inner_kept {
             self.build_tops();
             return;
         }
+        // The rows before the change keep their slots, so the first changed
+        // slot starts where it did.
         let y0 = self.tops[r0];
         let old_bottom = self.tops[r0 + old_rows];
-        let (bottom, tops) =
-            self.fonts
-                .tops_of(&self.rows[r0..r0 + new_rows], y0, self.line_height);
+        let (bottom, tops, inner) = self.slots_of(r0..r0 + new_rows, y0);
         self.tops.splice(r0..r0 + old_rows, tops);
+        if !self.blocks.is_empty() {
+            self.inner.splice(r0..r0 + old_rows, inner);
+        }
         let delta = bottom - old_bottom;
         if delta != 0.0 {
             for top in &mut self.tops[r0 + new_rows..] {
@@ -580,9 +820,18 @@ impl DisplayMap {
         }
     }
 
-    /// The top of display row `row` in the rows' box (past the last row:
-    /// a line height a row).
+    /// The top of display row `row`'s text in the rows' box, past the room
+    /// of the blocks above it (past the last row: the rows' bottom, then a
+    /// line height a row).
     pub(crate) fn row_top(&self, row: usize) -> Points {
+        let above = self.inner.get(row).map_or(0.0, |i| i.0);
+        Points(self.slot_top(row).0 + above)
+    }
+
+    /// The top of display row `row`'s slot in the rows' box: its text's
+    /// top, or the room of the blocks above it (past the last row: the
+    /// rows' bottom, then a line height a row).
+    pub(crate) fn slot_top(&self, row: usize) -> Points {
         let lh = self.line_height;
         if self.tops.is_empty() {
             return Points(lh * row as f32);
@@ -594,15 +843,40 @@ impl DisplayMap {
         }
     }
 
-    /// How tall display row `row` is.
+    /// How tall display row `row`'s text is.
     pub(crate) fn row_height(&self, row: usize) -> Points {
+        if let Some(inner) = self.inner.get(row) {
+            return Points(inner.1);
+        }
         if self.tops.is_empty() || row + 1 >= self.tops.len() {
             return Points(self.line_height);
         }
         Points(self.tops[row + 1] - self.tops[row])
     }
 
-    /// The display row at `y` of the rows' box (clamped to the rows).
+    /// Whether blocks stand between display row `row` and the row before
+    /// it (guides drawn down the rows stop there).
+    pub(crate) fn room_before(&self, row: usize) -> bool {
+        if self.inner.is_empty() || row == 0 || row >= self.rows.len() {
+            return false;
+        }
+        let bottom = self.row_top(row - 1).0 + self.row_height(row - 1).0;
+        self.row_top(row).0 > bottom
+    }
+
+    /// Whether `y` of the rows' box is in a block's room: in a row's slot
+    /// but not its text.
+    pub(crate) fn in_block_room(&self, y: Points) -> bool {
+        if self.inner.is_empty() || y.0 < 0.0 || y >= self.rows_height() {
+            return false;
+        }
+        let row = self.row_at_y(y);
+        let top = self.row_top(row);
+        y < top || y >= top + self.row_height(row)
+    }
+
+    /// The display row whose slot is at `y` of the rows' box (clamped to
+    /// the rows): the room of a block is its row's.
     pub(crate) fn row_at_y(&self, y: Points) -> usize {
         let last = self.rows.len() - 1;
         if self.tops.is_empty() {
@@ -614,9 +888,33 @@ impl DisplayMap {
             .min(last)
     }
 
-    /// Every row's height.
+    /// The display row a page of `rows` rows (negative: up) moves `row` to:
+    /// the one whose slot is that many line heights from `row`'s text, so
+    /// a page is a height, the taller rows' and the blocks' room counted;
+    /// at least a row on. Below 0 above the first row, the row count past
+    /// the last.
+    pub(crate) fn paged(&self, row: usize, rows: isize) -> isize {
+        let from = row as isize;
+        if self.tops.is_empty() || rows == 0 {
+            return from + rows;
+        }
+        let y = self.row_top(row).0 + rows as f32 * self.line_height;
+        let to = if y < 0.0 {
+            -1
+        } else if Points(y) >= self.rows_height() {
+            self.rows.len() as isize
+        } else {
+            self.row_at_y(Points(y)) as isize
+        };
+        match rows > 0 {
+            true => to.max(from + 1),
+            false => to.min(from - 1),
+        }
+    }
+
+    /// Every row's height, with the blocks' room.
     pub(crate) fn rows_height(&self) -> Points {
-        self.row_top(self.rows.len())
+        self.slot_top(self.rows.len())
     }
 
     /// The fonts of the text in display row `row` that are not the
@@ -1066,6 +1364,10 @@ impl RowLayout for MapLayout<'_> {
 
     fn row_range(&self, row: usize) -> Range<usize> {
         self.map.row(row).range.clone()
+    }
+
+    fn paged(&self, row: usize, rows: isize) -> isize {
+        self.map.paged(row, rows)
     }
 }
 
@@ -1837,6 +2139,15 @@ impl<'a> Iterator for Units<'a> {
             }
             return Some((at, grapheme, None));
         }
+    }
+}
+
+/// Where a block above (`above`) or below `line` is anchored: the line's
+/// start or its end.
+fn anchor_of(buffer: &Buffer, line: usize, above: bool) -> usize {
+    match above {
+        true => buffer.line_start(line),
+        false => buffer.line_end(line),
     }
 }
 
@@ -2870,5 +3181,346 @@ mod tests {
         edit_carrying(&mut buffer, &mut map, at..at, "wwwwwwwwwwwwwww ");
         assert_eq!(map.row_count(), rows + 1);
         assert_same_with_fonts(&map, &buffer);
+    }
+
+    // Blocks.
+
+    /// Blocks as `(line, above, height)`, by their index.
+    fn with_blocks(map: &mut DisplayMap, buffer: &Buffer, blocks: &[(usize, bool, f32)]) {
+        let items = blocks
+            .iter()
+            .enumerate()
+            .map(|(item, &(line, above, height))| (line, above, height, item));
+        map.set_blocks(buffer, items);
+    }
+
+    /// The blocks' lines and sides, by index.
+    fn block_lines(map: &DisplayMap) -> Vec<(usize, usize, bool)> {
+        let mut out: Vec<_> = map
+            .blocks
+            .iter()
+            .map(|b| (b.item, b.line, b.above))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// The blocks in view of every row: index, top, height.
+    fn placed(map: &DisplayMap) -> Vec<(usize, f32, f32)> {
+        map.blocks_in(0..map.row_count())
+            .into_iter()
+            .map(|b| (b.item, b.top.0, b.height.0))
+            .collect()
+    }
+
+    /// An edit carrying the blocks first, as the state does.
+    fn edit_with_blocks(
+        buffer: &mut Buffer,
+        map: &mut DisplayMap,
+        range: Range<usize>,
+        text: &str,
+    ) {
+        let selections = Selections::default();
+        let changes = buffer.edit(
+            vec![(range, text.to_string())],
+            &selections,
+            &selections,
+            EditKind::Other,
+        );
+        map.carry_blocks(buffer, &changes);
+        let span = buffer.last_line_span().expect("a span");
+        map.edited(buffer, span);
+    }
+
+    /// The rows' slots after an edit equal those laid out from scratch
+    /// with the blocks where the edit left them.
+    fn assert_slots_same_as_rebuilt(map: &DisplayMap, buffer: &Buffer) {
+        assert_same_as_rebuilt(map, buffer);
+        let mut fresh = self::map(buffer, map.wrap_width.map(|w| w.0), map.folds.clone());
+        let items = map
+            .blocks
+            .iter()
+            .map(|b| (b.line, b.above, b.height, b.item));
+        fresh.set_blocks(buffer, items);
+        assert_eq!(map.tops, fresh.tops);
+        assert_eq!(map.inner, fresh.inner);
+        assert_eq!(placed(map), placed(&fresh));
+    }
+
+    #[test]
+    fn blocks_take_room_between_rows() {
+        let buffer = Buffer::new("a\nb\nc");
+        let mut map = map(&buffer, None, vec![]);
+        with_blocks(&mut map, &buffer, &[(0, false, 50.0), (2, true, 30.0)]);
+        // Rows keep their text's top and height; the room is between them.
+        assert_eq!(map.row_top(0), px(0.0));
+        assert_eq!(map.row_height(0), px(20.0));
+        assert_eq!(map.row_top(1), px(70.0));
+        assert_eq!(map.row_top(2), px(120.0));
+        assert_eq!(map.slot_top(2), px(90.0));
+        assert_eq!(map.row_height(2), px(20.0));
+        assert_eq!(map.rows_height(), px(140.0));
+        // A block's room is its row's slot, and no row's text.
+        assert_eq!(map.row_at_y(px(30.0)), 0);
+        assert_eq!(map.row_at_y(px(100.0)), 2);
+        assert!(map.in_block_room(px(30.0)));
+        assert!(map.in_block_room(px(100.0)));
+        assert!(!map.in_block_room(px(10.0)));
+        assert!(!map.in_block_room(px(75.0)));
+        assert!(!map.in_block_room(px(150.0)));
+        assert!(map.room_before(1));
+        assert!(map.room_before(2));
+        assert_eq!(placed(&map), vec![(0, 20.0, 50.0), (1, 90.0, 30.0)]);
+        // Only the blocks of the rows asked for.
+        assert_eq!(map.blocks_in(1..3).len(), 1);
+        // Without blocks, rows are a line tall again.
+        with_blocks(&mut map, &buffer, &[]);
+        assert_eq!(map.row_top(2), px(40.0));
+        assert!(!map.in_block_room(px(30.0)));
+    }
+
+    #[test]
+    fn a_page_counts_the_blocks_room() {
+        let buffer = Buffer::new("0\n1\n2\n3\n4\n5\n6\n7");
+        let mut map = map(&buffer, None, vec![]);
+        // Without blocks, a page of 3 rows is 3 rows.
+        assert_eq!(map.paged(0, 3), 3);
+        // 100 below line 1: rows 0 and 1 at 0 and 20, the block from 40,
+        // row 2 at 140.
+        with_blocks(&mut map, &buffer, &[(1, false, 100.0)]);
+        // 60 down from row 0 is in row 1's slot; from row 1, still: a row
+        // on at least.
+        assert_eq!(map.paged(0, 3), 1);
+        assert_eq!(map.paged(1, 3), 2);
+        // Past the block the rows are a line tall again.
+        assert_eq!(map.paged(2, 3), 5);
+        assert_eq!(map.paged(5, -3), 2);
+        assert_eq!(map.paged(2, -3), 1);
+        // Beyond the first and the last row.
+        assert_eq!(map.paged(1, -3), -1);
+        assert_eq!(map.paged(6, 3), 8);
+    }
+
+    #[test]
+    fn blocks_of_one_line_stack_in_order() {
+        let buffer = Buffer::new("a\n\nc");
+        let mut map = map(&buffer, None, vec![]);
+        // Two below line 0, one below and one above the empty line 1 (its
+        // start is its end): above first, each side in the app's order.
+        with_blocks(
+            &mut map,
+            &buffer,
+            &[
+                (0, false, 10.0),
+                (1, false, 7.0),
+                (0, false, 20.0),
+                (1, true, 5.0),
+            ],
+        );
+        assert_eq!(map.row_top(1), px(55.0));
+        assert_eq!(
+            placed(&map),
+            vec![
+                (0, 20.0, 10.0),
+                (2, 30.0, 20.0),
+                (3, 50.0, 5.0),
+                (1, 75.0, 7.0)
+            ]
+        );
+        assert_eq!(map.row_top(2), px(82.0));
+    }
+
+    #[test]
+    fn a_wrapped_lines_blocks_stand_above_its_first_row_and_below_its_last() {
+        let buffer = Buffer::new("aaaa aaaa aaaa\nb");
+        let mut map = map(&buffer, Some(60.0), vec![]);
+        assert_eq!(map.row_count(), 4);
+        with_blocks(&mut map, &buffer, &[(0, true, 10.0), (0, false, 30.0)]);
+        assert_eq!(map.row_top(0), px(10.0));
+        assert_eq!(map.row_top(1), px(30.0));
+        assert_eq!(map.row_top(2), px(50.0));
+        assert_eq!(map.row_top(3), px(100.0));
+        assert!(!map.room_before(1));
+        assert!(map.room_before(3));
+        assert_eq!(placed(&map), vec![(0, 0.0, 10.0), (1, 70.0, 30.0)]);
+    }
+
+    #[test]
+    fn a_fold_hides_the_blocks_inside_it() {
+        let buffer = Buffer::new("a\nb\nc\nd");
+        // Folded: lines 1 and 2 hide under line 0.
+        let mut map = map(&buffer, None, vec![fold(0, 2)]);
+        with_blocks(
+            &mut map,
+            &buffer,
+            &[
+                (0, true, 10.0),
+                (0, false, 20.0),
+                (1, true, 30.0),
+                (2, false, 40.0),
+                (3, true, 50.0),
+            ],
+        );
+        // Above the fold's line, and above the line after it.
+        assert_eq!(placed(&map), vec![(0, 0.0, 10.0), (4, 30.0, 50.0)]);
+        assert_eq!(map.row_top(1), px(80.0));
+        assert_eq!(map.rows_height(), px(100.0));
+        // Unfolded, all show.
+        map.set_folds(vec![]);
+        map.rebuild(&buffer);
+        assert_eq!(placed(&map).len(), 5);
+        assert_eq!(map.rows_height(), px(230.0));
+    }
+
+    #[test]
+    fn a_block_past_the_last_line_stands_by_the_last() {
+        let buffer = Buffer::new("a\nb");
+        let mut map = map(&buffer, None, vec![]);
+        // No room for a block of no height, or one not a number.
+        with_blocks(
+            &mut map,
+            &buffer,
+            &[(9, false, 10.0), (0, false, 0.0), (0, true, f32::NAN)],
+        );
+        // Index, line, above: line 9 is the last line, 1.
+        assert_eq!(
+            block_lines(&map),
+            vec![(0, 1, false), (1, 0, false), (2, 0, true)]
+        );
+        assert_eq!(placed(&map), vec![(0, 40.0, 10.0)]);
+        assert_eq!(map.rows_height(), px(50.0));
+    }
+
+    #[test]
+    fn a_terminals_blocks_take_whole_rows() {
+        let buffer = Buffer::new("a\nb");
+        let mut map = map(&buffer, None, vec![]);
+        map.set_cells(true);
+        with_blocks(&mut map, &buffer, &[(0, false, 25.0)]);
+        assert_eq!(map.row_top(1), px(60.0));
+        assert_eq!(placed(&map), vec![(0, 20.0, 40.0)]);
+    }
+
+    #[test]
+    fn blocks_keep_to_their_lines_through_edits() {
+        let mut buffer = Buffer::new("one\ntwo\nthree");
+        let mut map = map(&buffer, None, vec![]);
+        // 0: below "one", 1: above "two", 2: below "three".
+        with_blocks(
+            &mut map,
+            &buffer,
+            &[(0, false, 10.0), (1, true, 20.0), (2, false, 30.0)],
+        );
+        // Typing at either end of a line keeps its blocks there.
+        edit_with_blocks(&mut buffer, &mut map, 3..3, "!");
+        edit_with_blocks(&mut buffer, &mut map, 5..5, "~");
+        assert_eq!(buffer.text(), "one!\n~two\nthree");
+        assert_eq!(
+            block_lines(&map),
+            vec![(0, 0, false), (1, 1, true), (2, 2, false)]
+        );
+        assert_slots_same_as_rebuilt(&map, &buffer);
+        // A line break at the end of "one!": the block below stays below it.
+        edit_with_blocks(&mut buffer, &mut map, 4..4, "\n");
+        assert_eq!(
+            block_lines(&map),
+            vec![(0, 0, false), (1, 2, true), (2, 3, false)]
+        );
+        assert_slots_same_as_rebuilt(&map, &buffer);
+        // A line break at the start of "~two": the block above goes with it.
+        let at = buffer.line_start(2);
+        edit_with_blocks(&mut buffer, &mut map, at..at, "\n");
+        assert_eq!(buffer.text(), "one!\n\n\n~two\nthree");
+        assert_eq!(
+            block_lines(&map),
+            vec![(0, 0, false), (1, 3, true), (2, 4, false)]
+        );
+        assert_slots_same_as_rebuilt(&map, &buffer);
+        // Lines inserted above move every block down.
+        edit_with_blocks(&mut buffer, &mut map, 0..0, "zero\n");
+        assert_eq!(
+            block_lines(&map),
+            vec![(0, 1, false), (1, 4, true), (2, 5, false)]
+        );
+        assert_slots_same_as_rebuilt(&map, &buffer);
+    }
+
+    #[test]
+    fn a_deleted_lines_blocks_stay_where_it_was() {
+        let mut buffer = Buffer::new("a\nb\nc\nd");
+        let mut map = map(&buffer, None, vec![]);
+        // Above and below "b".
+        with_blocks(&mut map, &buffer, &[(1, true, 10.0), (1, false, 20.0)]);
+        // "b" deleted with its line break: both stand by "c", which took its
+        // place.
+        let (start, end) = (buffer.line_start(1), buffer.line_start(2));
+        edit_with_blocks(&mut buffer, &mut map, start..end, "");
+        assert_eq!(buffer.text(), "a\nc\nd");
+        assert_eq!(block_lines(&map), vec![(0, 1, true), (1, 1, false)]);
+        assert_slots_same_as_rebuilt(&map, &buffer);
+        // "c" joined to "a" (its line break deleted): the block above it goes
+        // above the joined line, before the one below.
+        edit_with_blocks(&mut buffer, &mut map, 1..2, "");
+        assert_eq!(buffer.text(), "ac\nd");
+        assert_eq!(block_lines(&map), vec![(0, 0, true), (1, 0, false)]);
+        assert_eq!(placed(&map), vec![(0, 0.0, 10.0), (1, 30.0, 20.0)]);
+        assert_slots_same_as_rebuilt(&map, &buffer);
+        // Everything deleted: they stand by the one empty line.
+        let len = buffer.len();
+        edit_with_blocks(&mut buffer, &mut map, 0..len, "");
+        assert_eq!(block_lines(&map), vec![(0, 0, true), (1, 0, false)]);
+        assert_eq!(map.rows_height(), px(50.0));
+        assert_slots_same_as_rebuilt(&map, &buffer);
+    }
+
+    #[test]
+    fn blocks_and_tall_rows_together() {
+        // The slots equal those of a map laid out from scratch with the
+        // same runs and blocks.
+        fn assert_same(map: &DisplayMap, buffer: &Buffer) {
+            let mut fresh = self::map(buffer, None, vec![]);
+            let fonts = map.fonts.faces.iter().map(|f| f.font.clone()).collect();
+            fresh.carry_fonts(fonts, map.fonts.runs.clone(), sized);
+            fresh.rebuild(buffer);
+            let items = map
+                .blocks
+                .iter()
+                .map(|b| (b.line, b.above, b.height, b.item));
+            fresh.set_blocks(buffer, items);
+            assert_eq!(map.rows, fresh.rows);
+            assert_eq!(map.tops, fresh.tops);
+            assert_eq!(map.inner, fresh.inner);
+        }
+        fn edit(buffer: &mut Buffer, map: &mut DisplayMap, range: Range<usize>, text: &str) {
+            let selections = Selections::default();
+            let changes = buffer.edit(
+                vec![(range, text.to_string())],
+                &selections,
+                &selections,
+                EditKind::Other,
+            );
+            map.carry_runs(&changes);
+            map.carry_blocks(buffer, &changes);
+            let span = buffer.last_line_span().expect("a span");
+            map.edited(buffer, span);
+        }
+        let (mut buffer, mut map) = headings();
+        with_blocks(&mut map, &buffer, &[(0, false, 15.0), (4, true, 25.0)]);
+        // The first heading's row is 30 tall, the block below it next.
+        assert_eq!(map.row_height(0), px(30.0));
+        assert_eq!(map.row_top(1), px(45.0));
+        assert_eq!(map.row_top(4), px(15.0 + 2.0 * 30.0 + 2.0 * 20.0 + 25.0));
+        assert_same(&map, &buffer);
+        // A body line between the blocks.
+        let at = buffer.line_start(2);
+        edit(&mut buffer, &mut map, at..at, "x\n");
+        assert_same(&map, &buffer);
+        // The first heading's text deleted: its row is a line tall, its
+        // block still below it.
+        let end = buffer.line_end(0);
+        edit(&mut buffer, &mut map, 0..end, "");
+        assert_eq!(map.row_height(0), px(20.0));
+        assert_eq!(map.row_top(1), px(35.0));
+        assert_same(&map, &buffer);
     }
 }

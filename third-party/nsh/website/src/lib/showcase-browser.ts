@@ -25,9 +25,9 @@ export interface ShowcaseQuery {
 
 /** The apps a search and category match: Featured in editorial order, the others and all of them sorted. */
 export function selectShowcases<T extends BrowsedApp>(apps: T[], { query = '', category = 'all', sort = 'newest' }: ShowcaseQuery = {}) {
-  const terms = query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const matches = apps.filter((app) => {
-    const text = [app.name, app.author ?? '', app.id, app.description, ...app.platforms, app.source ?? ''].join(' ').toLocaleLowerCase();
+    const text = [app.name, app.author ?? '', app.id, app.description, ...app.platforms, app.source ?? ''].join(' ').toLowerCase();
     return (category === 'all' || app.category === category) && terms.every((term) => text.includes(term));
   });
   const compare = (a: T, b: T) => {

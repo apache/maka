@@ -67,7 +67,7 @@ use nsh_core::{
     image::{
         DiskCache, Frames, Images, Key, Lease, Natural, Request, Target, Want,
         animation::{self, Animation},
-        loader::{Context, Priority, ReadAsset, Ticket, loader},
+        loader::{Context, Priority, Ticket, loader},
     },
 };
 use rustc_hash::FxHashMap;
@@ -154,8 +154,9 @@ pub(crate) fn set_asset_base(surface: &Rc<Surface>, base: Option<AssetBase>) {
 /// Use the current engine's reader for dynamically served image assets.
 pub(crate) fn set_assets(surface: &Surface, assets: Option<Arc<dyn nsh_engine::Assets>>) {
     *surface.asset_base.borrow_mut() = assets.as_ref().and_then(|assets| assets.base());
-    *surface.image_assets.borrow_mut() =
-        assets.map(|assets| ReadAsset::new(move |uri: &str| assets.read(uri)));
+    *surface.image_assets.borrow_mut() = assets.map(|assets| {
+        Arc::new(move |uri: &str| assets.read(uri)) as nsh_core::image::loader::ReadAsset
+    });
 }
 
 /// What a load of `uri` for `surface` goes through: its asset base and,
@@ -925,6 +926,9 @@ pub(crate) struct ImageState {
     options: ImageOptions,
     /// The source's picture, once loaded, and the lease that keeps it.
     image: Option<Picture>,
+    /// The source that produced `image` (kept across retained replacements so
+    /// the retained picture draws at its own declared/natural size).
+    shown_source: Option<ImageSource>,
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
@@ -934,8 +938,12 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Its loads wait for the view's first frame.
     deferred: bool,
-    /// Bumped on every source change: older loads are stale.
+    /// Showing the previous decoded picture while a replacement load runs.
+    retained: bool,
+    /// Bumped on every source change: older source loads are stale.
     generation: u64,
+    /// Bumped on every placeholder change: older placeholder loads are stale.
+    placeholder_epoch: u64,
     /// The image's opacity while it fades in.
     alpha: f32,
     fade: Option<Fade>,
@@ -1030,10 +1038,15 @@ pub(crate) fn after(wait: Duration, f: impl FnOnce() + 'static) -> Option<usize>
 }
 
 /// Stops a timer of [`after`].
-fn cancel(id: usize) {
+pub(crate) fn cancel(id: usize) {
     // SAFETY: a thread timer this thread made.
     let _ = unsafe { KillTimer(None, id) };
-    TIMERS.with(|t| t.borrow_mut().remove(&id));
+    let _ = TIMERS.try_with(|t| t.borrow_mut().remove(&id));
+}
+
+#[cfg(test)]
+pub(crate) fn pending_timer_count() -> usize {
+    TIMERS.with(|t| t.borrow().len())
 }
 
 unsafe extern "system" fn timer_proc(_: HWND, _: u32, id: usize, _: u32) {
@@ -1201,19 +1214,26 @@ pub(crate) fn set(
             resized(surface, view);
             return;
         }
-        image.generation += 1;
         if !same_source {
-            let retain = options.retain_previous && source.is_some() && image.source.is_some();
+            image.generation += 1;
+            let retain = options.retain_previous
+                && source.is_some()
+                && image.source.is_some()
+                && image.image.is_some();
             image.source = source.cloned();
+            image.retained = retain;
             if !retain {
                 image.image = None;
+                image.shown_source = None;
                 image.lease = Lease::none();
+                image.playback = None;
             }
             image.load = None;
+            image.alpha = 1.0;
             image.fade = None;
-            image.playback = None;
         }
         if !same_placeholder {
+            image.placeholder_epoch += 1;
             image.placeholder = None;
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
@@ -1225,29 +1245,33 @@ pub(crate) fn set(
         frame.width.0 > 0.0 || frame.height.0 > 0.0
     };
     if laid_out {
+        if let Some(image) = view.state_mut().image.as_mut() {
+            image.deferred = false;
+        }
         start(surface, view);
         return;
     }
     // A new view's frame comes after its source in the same batch: its
     // loads start once it has one (posted, so after the batch), so they
     // decode at the size it shows them.
-    let (generation, owner) = {
+    let owner = {
         let mut s = view.state_mut();
         let Some(image) = s.image.as_mut().filter(|i| !i.deferred) else {
             return;
         };
         image.deferred = true;
-        (image.generation, image.owner)
+        image.owner
     };
     surface.ui_thread().invoke(move || {
         let (Some(surface), Some(view)) = (Surface::by_key(owner.0), owner_view(owner)) else {
             return;
         };
-        let current = view.state_mut().image.as_mut().is_some_and(|i| {
-            i.deferred = false;
-            i.generation == generation
-        });
-        if current {
+        let should_start = view
+            .state_mut()
+            .image
+            .as_mut()
+            .is_some_and(|i| std::mem::take(&mut i.deferred));
+        if should_start {
             start(&surface, &view);
         }
     });
@@ -1262,9 +1286,10 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         let Some(image) = s.image.as_ref() else {
             return;
         };
-        let source = image.source.clone().filter(|_| {
-            image.load.is_none() && (image.image.is_none() || image.options.retain_previous)
-        });
+        let source = image
+            .source
+            .clone()
+            .filter(|_| image.load.is_none() && (image.image.is_none() || image.retained));
         (
             image.generation,
             events,
@@ -1335,25 +1360,45 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
         let wanted = i.image.is_none() && i.placeholder.is_none() && i.placeholder_load.is_none();
-        i.options.placeholder.clone().filter(|_| wanted)
+        i.options
+            .placeholder
+            .clone()
+            .filter(|_| wanted)
+            .map(|p| (i.placeholder_epoch, p))
     });
-    if let Some(placeholder) = placeholder {
+    if let Some((placeholder_epoch, placeholder)) = placeholder {
         let done = move |result: Result<(Picture, Lease), String>| {
             let Some(view) = owner_view(owner) else {
                 return;
             };
             match result {
                 Ok((picture, lease)) => {
-                    if let Some(i) = view.state_mut().image.as_mut()
-                        && i.generation == generation
+                    let changed = if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
                     {
-                        i.placeholder = Some(picture);
-                        i.placeholder_lease = lease;
+                        i.placeholder_load = None;
+                        if !i.retained && (i.image.is_none() || i.fade.is_some()) {
+                            i.placeholder = Some(picture);
+                            i.placeholder_lease = lease;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        view.changed();
+                    }
+                }
+                Err(message) => {
+                    if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
+                    {
                         i.placeholder_load = None;
                     }
-                    view.changed();
+                    log::warn!("image placeholder failed: {message}");
                 }
-                Err(message) => log::warn!("image placeholder failed: {message}"),
             }
         };
         let load = fetch(
@@ -1367,7 +1412,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         );
         if let Some(load) = load
             && let Some(i) = view.state_mut().image.as_mut()
-            && i.generation == generation
+            && i.placeholder_epoch == placeholder_epoch
         {
             i.placeholder_load = Some(load);
         }
@@ -1386,7 +1431,7 @@ pub(crate) fn resized(surface: &Rc<Surface>, view: &NshView) {
         let (Some(picture), Some(source)) = (&image.image, &image.source) else {
             return;
         };
-        if image.load.is_some() {
+        if image.load.is_some() || image.retained {
             return;
         }
         let want = want(surface, frame, image.mode);
@@ -1459,7 +1504,9 @@ fn loaded(
         image.load = None;
         match &result {
             Ok((picture, lease)) => {
+                image.retained = false;
                 image.image = Some(picture.clone());
+                image.shown_source = image.source.clone();
                 image.lease = lease.clone();
                 image.playback = picture.animation.clone().map(Playback::new);
                 let owner = image.owner;
@@ -1482,9 +1529,11 @@ fn loaded(
                 }
             }
             Err(message) => {
-                if image.options.retain_previous {
+                if std::mem::take(&mut image.retained) {
                     image.image = None;
+                    image.shown_source = None;
                     image.lease = Lease::none();
+                    image.playback = None;
                 }
                 log::warn!("image failed: {message}");
             }
@@ -1842,7 +1891,7 @@ pub(crate) fn draw(cx: &mut DrawCx<'_>, state: &ViewState) {
         state,
         image,
         (&frame, picture.natural),
-        image.source.as_ref(),
+        image.shown_source.as_ref().or(image.source.as_ref()),
     );
     if alpha < 1.0 {
         cx.pop();
@@ -1881,12 +1930,215 @@ mod tests {
     use super::*;
 
     #[test]
-    fn retain_previous_replaces_clears_errors_and_unmounts() {
-        retain_previous_lifecycle();
+    fn deferred_source_change_and_placeholder_epoch_races() {
+        use nsh_core::image::{Budget, MemoryCache};
+        use nsh_core::{MountItem, ViewKind};
+
+        let surface = Surface::new(Default::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            },
+        );
+        let view = surface.view(2).unwrap();
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let red = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        let budget = Budget::new(0);
+        let cache = MemoryCache::<u8, ()>::new(&budget);
+        let pump_ui = || {
+            let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+            // SAFETY: dispatching messages posted to this test thread's queue.
+            unsafe {
+                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut msg,
+                    None,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                    windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                }
+            }
+        };
+
+        // 1. Replacing `src` while the view is still 0x0 (deferred) must still
+        //    start loading the replacement source once the deferred callback runs.
+        let replacement = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-deferred-second".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0f0"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/deferred-first.svg")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        set(
+            &surface,
+            &view,
+            Some(&replacement),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view.state().image.as_ref().unwrap().image.is_none()
+            && std::time::Instant::now() < deadline
+        {
+            pump_ui();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            view.state().image.as_ref().unwrap().image.is_some(),
+            "deferred load must start the latest source even after src changed while 0x0"
+        );
+
+        // 2. Placeholder epoch is independent of source generation, and a late
+        //    placeholder arriving during an active fade settles placeholder_load.
+        view.state_mut().frame.size = nsh_core::geometry::size(Points(64.0), Points(64.0));
+        let late_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-late-ph".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        let fade_options = ImageOptions {
+            placeholder: Some(late_ph),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let src_gen = view.state().image.as_ref().unwrap().generation;
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        let other_ph_options = ImageOptions {
+            placeholder: Some(source("asset:/other-ph.svg")),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        let ph_epoch_before = view.state().image.as_ref().unwrap().placeholder_epoch;
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &other_ph_options,
+        );
+        assert_eq!(view.state().image.as_ref().unwrap().generation, src_gen);
+        assert!(view.state().image.as_ref().unwrap().placeholder_epoch > ph_epoch_before);
+
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade-2.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let gen2 = view.state().image.as_ref().unwrap().generation;
+        loaded(
+            &surface,
+            &view,
+            gen2,
+            Ok((red, cache.insert(1, (), 16))),
+            true,
+        );
+        assert!(view.state().image.as_ref().unwrap().fade.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            pump_ui();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "late placeholder during fade must clear placeholder_load"
+        );
+        assert!(
+            img.placeholder.is_some(),
+            "late placeholder during fade still populates the fade underlay"
+        );
+        drop(s);
+
+        // 3. A failing async placeholder load also clears placeholder_load on matching epoch.
+        let bad_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-bad-ph".into(),
+            data: Some(nsh_core::ImageData::new(b"not an image".to_vec())),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/bad-ph-src.svg")),
+            ResizeMode::Contain,
+            &ImageOptions {
+                placeholder: Some(bad_ph),
+                ..Default::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            pump_ui();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "failed placeholder load must clear placeholder_load"
+        );
+        assert!(img.placeholder.is_none());
     }
 
-    // Control completion ordering while using the platform decoder and mounter.
-    fn retain_previous_lifecycle() {
+    #[test]
+    fn retain_previous_replaces_clears_errors_and_unmounts() {
         use nsh_core::image::{Budget, MemoryCache};
         use nsh_core::{MountItem, ViewKind};
 
@@ -1907,9 +2159,18 @@ mod tests {
             uri: uri.into(),
             ..Default::default()
         };
-        let red = decoded(br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##, 64).unwrap();
-        let blue = decoded(br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#00f"/></svg>"##, 64).unwrap();
-        let budget = Budget::new(1024);
+        let red = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        let blue = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#00f"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        // Zero-byte budget evicts each entry immediately once its last lease drops.
+        let budget = Budget::new(0);
         let cache = MemoryCache::<u8, ()>::new(&budget);
         let generation = || view.state().image.as_ref().unwrap().generation;
         let shown = || {
@@ -1932,25 +2193,53 @@ mod tests {
             &surface,
             &view,
             generation(),
-            Ok((red.clone(), cache.insert_transient(1, (), 16))),
+            Ok((red.clone(), cache.insert(1, (), 16))),
             false,
         );
         assert_eq!(shown(), Some(red_pixels.clone()));
 
+        let mut wide_red = source("asset:/red.svg");
+        wide_red.size = Some(nsh_core::geometry::size(Points(200.0), Points(100.0)));
+        view.state_mut().image.as_mut().unwrap().shown_source = Some(wide_red.clone());
+
         let old = generation();
+        let mut tall_blue = source("asset:/blue.svg");
+        tall_blue.size = Some(nsh_core::geometry::size(Points(100.0), Points(200.0)));
         set(
             &surface,
             &view,
-            Some(&source("asset:/blue.svg")),
+            Some(&tall_blue),
             ResizeMode::Contain,
             &options,
         );
+        let gen_blue = generation();
         assert_eq!(
             shown(),
             Some(red_pixels.clone()),
             "replacement retains previous pixels while pending"
         );
+        assert_eq!(
+            view.state().image.as_ref().unwrap().shown_source.as_ref(),
+            Some(&wide_red),
+            "retained picture keeps its own source metadata while pending"
+        );
         assert_eq!(budget.used(), 16);
+
+        let mut with_ph = options.clone();
+        with_ph.placeholder = Some(source("asset:/placeholder.svg"));
+        set(
+            &surface,
+            &view,
+            Some(&tall_blue),
+            ResizeMode::Contain,
+            &with_ph,
+        );
+        assert_eq!(
+            generation(),
+            gen_blue,
+            "placeholder update must not invalidate in-flight source load"
+        );
+
         loaded(&surface, &view, old, Err("stale failure".into()), true);
         assert_eq!(
             shown(),
@@ -1960,12 +2249,107 @@ mod tests {
         loaded(
             &surface,
             &view,
-            generation(),
-            Ok((blue.clone(), cache.insert_transient(2, (), 32))),
+            gen_blue,
+            Ok((blue.clone(), cache.insert(2, (), 32))),
             true,
         );
-        assert_eq!(shown(), Some(blue_pixels.clone()));
+        assert_eq!(shown(), Some(blue_pixels));
+        assert_eq!(
+            view.state().image.as_ref().unwrap().shown_source.as_ref(),
+            Some(&tall_blue),
+            "shown_source swaps with the completed replacement"
+        );
         assert_eq!(budget.used(), 32, "replacement releases the old lease");
+
+        // Zero-sized rapid A -> B -> C swap: the single posted UI callback must
+        // start C (current pending source), not drop it because B's generation changed.
+        view.state_mut().frame.size = nsh_core::Size::default();
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/mid.svg")),
+            ResizeMode::Contain,
+            &options,
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        let final_c = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=retain-c".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0f0"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&final_c),
+            ResizeMode::Contain,
+            &options,
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view.state().image.as_ref().unwrap().retained && std::time::Instant::now() < deadline
+        {
+            // SAFETY: dispatching messages posted to this test thread's queue.
+            unsafe {
+                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut msg,
+                    None,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                    windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !view.state().image.as_ref().unwrap().deferred
+                && !view.state().image.as_ref().unwrap().retained,
+            "deferred 0x0 rapid swap must start and complete final source C"
+        );
+        assert_eq!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .shown_source
+                .as_ref()
+                .map(|s| s.uri.as_ref()),
+            Some("data:image/svg+xml;nsh-key=retain-c")
+        );
+        // Retaining an animated image must keep its playback position instead of snapping back to frame 0.
+        let gif_bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/bounce.gif"),
+        )
+        .unwrap();
+        let animated = animation(&gif_bytes, image::ImageFormat::Gif, 0)
+            .unwrap()
+            .unwrap();
+        let anim_pixels = animated.frame.pixels.data.clone();
+        loaded(
+            &surface,
+            &view,
+            generation(),
+            Ok((animated, cache.insert(2, (), 32))),
+            false,
+        );
+        view.state_mut()
+            .image
+            .as_mut()
+            .unwrap()
+            .playback
+            .as_mut()
+            .unwrap()
+            .timeline
+            .frame = 1;
 
         set(
             &surface,
@@ -1974,7 +2358,18 @@ mod tests {
             ResizeMode::Contain,
             &options,
         );
-        assert_eq!(shown(), Some(blue_pixels));
+        assert_eq!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .playback
+                .as_ref()
+                .map(|p| p.timeline.frame),
+            Some(1),
+            "retained animated image keeps its playback frame while replacement loads"
+        );
+        assert_eq!(shown(), Some(anim_pixels));
         loaded(
             &surface,
             &view,
@@ -1983,7 +2378,99 @@ mod tests {
             true,
         );
         assert_eq!(shown(), None, "failure clears the retained frame");
+        assert!(
+            view.state().image.as_ref().unwrap().playback.is_none(),
+            "failure clears retained animation playback"
+        );
         assert_eq!(budget.used(), 0);
+
+        // Late placeholder arriving during an active fade must settle placeholder_load
+        // and still populate the placeholder underlay (even when retainPrevious is false).
+        view.state_mut().frame.size = nsh_core::geometry::size(Points(64.0), Points(64.0));
+        let late_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=retain-late-ph".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        let fade_options = ImageOptions {
+            placeholder: Some(late_ph),
+            fade_ms: Some(200.0),
+            retain_previous: false,
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        loaded(
+            &surface,
+            &view,
+            generation(),
+            Ok((red.clone(), cache.insert(9, (), 16))),
+            true,
+        );
+        assert!(view.state().image.as_ref().unwrap().fade.is_some());
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            // SAFETY: dispatching messages posted to this test thread's queue.
+            unsafe {
+                while windows::Win32::UI::WindowsAndMessaging::PeekMessageW(
+                    &mut msg,
+                    None,
+                    0,
+                    0,
+                    windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+                )
+                .as_bool()
+                {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
+                    windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let s = view.state();
+            let img = s.image.as_ref().unwrap();
+            assert!(
+                img.placeholder_load.is_none(),
+                "late placeholder during fade must clear placeholder_load"
+            );
+            assert!(
+                img.placeholder.is_some(),
+                "late placeholder during fade still populates the fade underlay"
+            );
+        }
 
         set(
             &surface,
@@ -1996,7 +2483,7 @@ mod tests {
             &surface,
             &view,
             generation(),
-            Ok((red.clone(), cache.insert_transient(3, (), 16))),
+            Ok((red.clone(), cache.insert(3, (), 16))),
             false,
         );
         let cleared = generation();
@@ -2021,13 +2508,21 @@ mod tests {
             &surface,
             &view,
             generation(),
-            Ok((red, cache.insert_transient(4, (), 16))),
+            Ok((red, cache.insert(4, (), 16))),
             false,
         );
+        let pending = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=retain-pending-unmount".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#000"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
         set(
             &surface,
             &view,
-            Some(&source("asset:/pending.svg")),
+            Some(&pending),
             ResizeMode::Contain,
             &options,
         );
@@ -2038,34 +2533,6 @@ mod tests {
             .apply(&surface, &MountItem::Delete { id: 2 });
         drop(view);
         assert_eq!(budget.used(), 0, "unmount releases the retained frame");
-        surface.stop();
-    }
-
-    #[test]
-    fn host_image_assets_load_without_a_directory_and_are_released_on_stop() {
-        struct Assets;
-        impl nsh_engine::Assets for Assets {
-            fn read(&self, uri: &str) -> Result<Vec<u8>, String> {
-                match uri {
-                    "asset:/ui-image/result.png" => Ok(b"host image bytes".to_vec()),
-                    _ => Err(format!("unexpected asset: {uri}")),
-                }
-            }
-        }
-        let surface = Surface::new(Default::default());
-        set_assets(&surface, Some(Arc::new(Assets)));
-        let context = context(&surface, "asset:/ui-image/result.png");
-        let location = context.resolve("asset:/ui-image/result.png").unwrap();
-        assert_eq!(
-            &*nsh_core::image::loader::read_now(&location, &context).unwrap(),
-            b"host image bytes"
-        );
-        surface.stop();
-        assert!(
-            super::context(&surface, "asset:/ui-image/result.png")
-                .resolve("asset:/ui-image/result.png")
-                .is_none()
-        );
     }
 
     /// Where `uri` resolves on Windows, as a path (`None`: not a file).

@@ -204,7 +204,9 @@ impl Headless {
         at: Point<Points>,
         over_press: bool,
     ) -> Option<NodeId> {
-        let area = self.screen.selection_area(target);
+        let area = (!self.screen.in_input(target))
+            .then(|| self.screen.selection_area(target))
+            .flatten();
         if self.selection.as_ref().map(|s| s.area) != area {
             self.clear_selection();
         }
@@ -371,12 +373,14 @@ impl Headless {
         let selected = if selection.model.is_empty() {
             Selected::default()
         } else {
+            let text = selection.model.text(texts);
+            let dragging = !text.is_empty() && selection.dragging;
             Selected {
-                text: selection.model.text(texts),
+                text,
                 start: selection.model.start_offset(texts),
                 bounds: selection.model.selected_bounds(texts),
                 ends: selection.model.ends(texts),
-                dragging: selection.dragging,
+                dragging,
             }
         };
         if selected == selection.reported {

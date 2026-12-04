@@ -565,7 +565,8 @@ mod imp {
     impl WidgetImpl for NshView {
         fn focus(&self, direction: gtk::DirectionType) -> bool {
             let view = self.obj();
-            if crate::key_focus::skips_subtree(&view) {
+            if crate::key_focus::skips_subtree(&view) || crate::key_focus::refuses_traversal(&view)
+            {
                 return false;
             }
             crate::key_focus::offer(&view);
@@ -818,6 +819,8 @@ impl NshView {
                 // drawn after the view the picture is behind is above it,
                 // as a view would be ([`crate::shader::skipped`]).
                 _ if tracing && crate::shader::past() => {}
+                // An overlay shown in a popup of its own draws there.
+                _ if crate::popup::any_open() && crate::popup::capture(self, &widget) => {}
                 _ => self.snapshot_child(&widget, snapshot),
             }
         }

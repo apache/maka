@@ -209,7 +209,7 @@ public final class WebBackdropRegression extends Instrumentation {
                     + "header{height:100px;background:repeating-linear-gradient(90deg,#142e44 0 12px,white 12px 24px)}"
                     + "section{box-sizing:border-box;height:180px;padding:24px;background:#c7e6fa}</style><header></header>";
             for (int i = 0; i < 20; i++) html += "<section>Persistent WebView paragraph " + i + ".</section>";
-            box.configure(new Object[]{2, html, "https://blur.test/"}, null, null, null, true, true, false);
+            box.configure(new Object[]{2, html, "https://blur.test/"}, null, null, null, true, true, false, false, null, null);
             first = overlay(6, 36);
             second = overlay(8, 120);
             if (getIntent().getBooleanExtra("blur", false)) first.decor.setBackdrop(first, 20 * density);

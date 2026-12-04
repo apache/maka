@@ -1244,6 +1244,18 @@ pub(super) mod tests {
     /// `() -> ()`, or 1, `(i32) -> ()`), the `__nsh_g0` global of `global`,
     /// and `data` (start, length) in its memory.
     fn shared_main(table: u8, slots: &[u8], global: i8, data: (u16, u8)) -> Vec<u8> {
+        shared_main_with_glue(table, slots, global, data, None)
+    }
+
+    /// [`shared_main`], with an imported function of type 0, as
+    /// wasm-bindgen's glue, in slot `glue` instead of what `slots` has there.
+    fn shared_main_with_glue(
+        table: u8,
+        slots: &[u8],
+        global: i8,
+        data: (u16, u8),
+        glue: Option<u8>,
+    ) -> Vec<u8> {
         fn section(out: &mut Vec<u8>, id: u8, contents: &[u8]) {
             out.push(id);
             put_uleb(out, contents.len() as u64);
@@ -1251,6 +1263,10 @@ pub(super) mod tests {
         }
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();
         section(&mut wasm, 1, &[2, 0x60, 0, 0, 0x60, 1, 0x7f, 0]);
+        let imported = u8::from(glue.is_some());
+        if glue.is_some() {
+            section(&mut wasm, 2, &[1, 3, b'w', b'b', b'g', 1, b'f', 0, 0]);
+        }
         // Function 0, `__nsh_f0`, then one per slot.
         let mut funcs = vec![slots.len() as u8 + 1, 0];
         funcs.extend_from_slice(slots);
@@ -1267,11 +1283,18 @@ pub(super) mod tests {
         ] {
             put_uleb(&mut exports, name.len() as u64);
             exports.extend_from_slice(name.as_bytes());
-            exports.extend_from_slice(&[kind, 0]);
+            let index = if kind == 0 { imported } else { 0 };
+            exports.extend_from_slice(&[kind, index]);
         }
         section(&mut wasm, 7, &exports);
         let mut elements = vec![1, 0, 0x41, 1, 0x0b, slots.len() as u8];
-        elements.extend(1..=slots.len() as u8);
+        elements.extend((1..=slots.len() as u8).map(|slot| {
+            if glue == Some(slot) {
+                0
+            } else {
+                slot + imported
+            }
+        }));
         section(&mut wasm, 9, &elements);
         let mut code = vec![slots.len() as u8 + 1];
         for _ in 0..=slots.len() {
@@ -1301,6 +1324,10 @@ pub(super) mod tests {
         split::check_processed(&main, &main).unwrap();
         // A larger table and less data are fine.
         split::check_processed(&main, &shared_main(8, &[0, 1], 7, (1024, 8))).unwrap();
+        // So is an import of wasm-bindgen's glue, of another type, where it
+        // replaced a function describing a closure or a cast (#3971).
+        let glue = shared_main_with_glue(4, &[0, 1], 7, (1024, 16), Some(2));
+        split::check_processed(&main, &glue).unwrap();
         for (processed, expected) in [
             (
                 shared_main(2, &[0], 7, (1024, 16)),

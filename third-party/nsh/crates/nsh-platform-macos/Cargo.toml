@@ -124,3 +124,7 @@ harness = false
 [[test]]
 name = "live_resize_text"
 harness = false
+
+[[test]]
+name = "layout_marks"
+harness = false

@@ -21,7 +21,8 @@
 // (`onScroll`) and where each change is in them (`onHunkBoundsChange`,
 // as the ref's `hunkBounds` gives it), and the ref scrolls them to an
 // offset (`setScrollOffset`) and reads it (`scrollOffset`): an overview
-// ruler's parts.
+// ruler's parts. With `ignoreWhitespace`, a line that changed only in
+// whitespace counts no change.
 import { Text, View, signal } from "nsh";
 import { DiffView, type DiffHunkBounds, type DiffViewRef } from "nsh/base";
 
@@ -79,6 +80,8 @@ export default function BaseDiff() {
   const marks = signal("none");
   const moved = signal("none");
   const offset = signal("none");
+  const whitespace = signal("none");
+  let whitespaceDiff!: DiffViewRef;
   const boxes = (list: DiffHunkBounds[]) =>
     list.map(({ index, bounds: b }) => `${index}@${b.origin.x},${b.origin.y} ${b.size.width}x${b.size.height}`).join(" ");
   const mark = async () => marks.set(boxes(await ruler.hunkBounds()));
@@ -134,7 +137,7 @@ export default function BaseDiff() {
           patch={ADDED}
           softWrap
           onLineSelectionChange={({ range: r }) => selection.set(r ? `${r.side} ${r.start}-${r.end}` : "none")}
-          onLineNumberPress={({ line: l }) => pressed.set(`${l.side} ${l.line}`)}
+          onLineNumberPress={({ line: l }) => pressed.set(`${l.side} ${l.line} #${l.number}`)}
           renderAddAnnotation={r => <Text>{`Add ${r.side} ${r.start}-${r.end}`}</Text>}
           style={{ flex: 1 }}
         />
@@ -210,6 +213,24 @@ export default function BaseDiff() {
         onPress={async () => {
           const { x, y } = await ruler.scrollOffset();
           offset.set(`${x} ${y}`);
+        }}
+      />
+      <View style={{ width: 390, height: 80 }}>
+        <DiffView
+          ref={r => (whitespaceDiff = r)}
+          oldValue={"let a = 1;\nlet b = 2;\n"}
+          newValue={"let a = 1;\nlet  b = 2;\n"}
+          ignoreWhitespace
+          style={{ flex: 1 }}
+        />
+      </View>
+      <Text>{() => `Whitespace: ${whitespace()}`}</Text>
+      <View
+        testID="whitespace"
+        style={{ height: 20 }}
+        onPress={async () => {
+          const stats = await whitespaceDiff.stats();
+          whitespace.set(`${stats.added} ${stats.deleted} ${stats.hunks}`);
         }}
       />
     </View>

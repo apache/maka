@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  effect,
   inputAction,
   keymap,
   List,
@@ -32,6 +33,7 @@ import {
 import { Input } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   type CodeLocation,
   formatReviewNote,
@@ -124,9 +126,11 @@ export function InlineReviewComposer(props: {
   const draft = signal(props.initialComment ?? '');
   const valid = () => draft().trim().length > 0;
   let focusedOnce = false;
-  let unbinds: (() => void)[] = [];
-  cleanup(() => {
-    for (const fn of unbinds) fn();
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('escape', () => props.onCancel(), { when: 'always' }));
+    cleanup(keymap.bind('mod+enter', submitDefault, { when: 'always' }));
   });
 
   const displayRange = () =>
@@ -143,21 +147,8 @@ export function InlineReviewComposer(props: {
 
   return (
     <View
-      ref={(node) => {
-        for (const fn of unbinds) fn();
-        unbinds = node
-          ? [
-              keymap.bind('escape', () => props.onCancel(), {
-                when: 'always',
-                within: node,
-              }),
-              keymap.bind('mod+enter', submitDefault, {
-                when: 'always',
-                within: node,
-              }),
-            ]
-          : [];
-      }}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{
         marginVertical: 4,
         marginHorizontal: 8,
@@ -200,7 +191,9 @@ export function InlineReviewComposer(props: {
         ref={(node: InputRef | null) => {
           if (node && !focusedOnce) {
             focusedOnce = true;
+            focused.set(true);
             node.focus();
+            cleanup(() => focused.set(false));
           }
         }}
         multiline

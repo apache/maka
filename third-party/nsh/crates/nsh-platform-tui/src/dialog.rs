@@ -16,7 +16,7 @@
 //! dismissed.
 
 use nsh_core::{
-    Dialog, DialogButtonStyle, EventKind, EventPayload, PayloadValue, ROOT_ID,
+    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, ROOT_ID,
     keymap::{Key, Modifiers},
 };
 use ratatui_core::{
@@ -71,7 +71,7 @@ pub(crate) enum Outcome {
 
 /// A shown dialog and where its parts were last drawn.
 pub(crate) struct SystemDialog {
-    dialog: Dialog,
+    dialog: AlertDialogRequest,
     /// The buttons' indices in the order they are shown.
     order: Vec<usize>,
     /// The focused entry of `order`.
@@ -83,7 +83,7 @@ pub(crate) struct SystemDialog {
 }
 
 impl SystemDialog {
-    pub(crate) fn new(dialog: Dialog) -> Self {
+    pub(crate) fn new(dialog: AlertDialogRequest) -> Self {
         let buttons = &dialog.buttons;
         let cancel = buttons
             .iter()
@@ -342,7 +342,7 @@ pub(crate) struct Dialogs {
 }
 
 impl Dialogs {
-    pub(crate) fn show(&mut self, dialog: Dialog) {
+    pub(crate) fn show(&mut self, dialog: AlertDialogRequest) {
         self.shown.push(SystemDialog::new(dialog));
     }
 
@@ -390,10 +390,13 @@ impl Dialogs {
     }
 }
 
-/// Empties the Cells of `rect`: a popup's box over what is behind it.
+/// Empties the Cells of `rect`: a popup's box over what is behind it. A
+/// wide character behind its left edge that reaches into it is blanked,
+/// not left to cover its first Cell.
 pub(crate) fn clear(buffer: &mut Buffer, rect: Rect) {
     let rect = rect.intersection(buffer.area);
     for y in rect.y..rect.bottom() {
+        crate::render::blank_wide_glyph_before(buffer, rect.x, y);
         for x in rect.x..rect.right() {
             buffer[(x, y)].reset();
         }
@@ -533,7 +536,7 @@ fn wrap(text: &str, room: u16) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::{Dialog, DialogButton, DialogButtonStyle, keymap::Modifiers};
+    use nsh_core::{AlertDialogRequest, DialogButton, DialogButtonStyle, keymap::Modifiers};
     use ratatui_core::{
         buffer::Buffer,
         layout::{Position, Rect},
@@ -542,12 +545,12 @@ mod tests {
 
     use super::{Answer, Dialogs, Outcome, wrap};
 
-    fn dialog(sheet: bool) -> Dialog {
+    fn dialog(sheet: bool) -> AlertDialogRequest {
         let button = |text: &str, style| DialogButton {
             text: text.into(),
             style,
         };
-        Dialog {
+        AlertDialogRequest {
             id: 7,
             title: Some("Delete file".into()),
             message: Some("This cannot be undone.".into()),
@@ -692,5 +695,25 @@ mod tests {
         assert_eq!(cell.bg, ramp.unwrap().level(crate::palette::SELECT));
         assert!(cell.modifier.contains(Modifier::BOLD));
         assert!(!cell.modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn a_wide_character_cut_by_a_box_or_a_line_is_blanked_and_others_stay() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 8, 2));
+        buffer.set_string(0, 0, "财报要点", ratatui_core::style::Style::default());
+        buffer.set_string(0, 1, "财报要点", ratatui_core::style::Style::default());
+        // A box from column 3, the second half of `报`: its first Cell is
+        // emptied, so `报` would cover it.
+        super::clear(&mut buffer, Rect::new(3, 0, 3, 1));
+        let row = |buffer: &Buffer, y: u16| -> Vec<String> {
+            (0..8).map(|x| buffer[(x, y)].symbol().to_owned()).collect()
+        };
+        assert_eq!(row(&buffer, 0), ["财", " ", " ", " ", " ", " ", "点", " "]);
+        // A line drawn over the second half of `要`, nothing over the
+        // others: only `要` goes.
+        buffer[(5, 1)].set_symbol("│");
+        crate::render::keep_wide_glyphs_whole(&mut buffer, Rect::new(0, 0, 8, 2));
+        assert_eq!(row(&buffer, 1), ["财", " ", "报", " ", " ", "│", "点", " "]);
+        assert_eq!(row(&buffer, 0), ["财", " ", " ", " ", " ", " ", "点", " "]);
     }
 }

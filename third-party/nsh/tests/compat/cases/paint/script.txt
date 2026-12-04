@@ -299,6 +299,12 @@ style id:shadow transitionProperty shadow
 style id:shadow transitionTimingFunction cubic-bezier(0.42, 0, 1, 1)
 style id:shape transitionProperty shape
 style id:shape transitionTimingFunction cubic-bezier(0, 0, 0.58, 1)
+# filter alone is accepted (sets a transition with CSS default 0 ms duration),
+# and combining it with the other 7 transition bits reaches TransitionProps::ALL
+# ("all") — distinguishing FILTER (bit 7) from both an unknown property and 0.
+style id:filter transitionDuration 0
+style id:filter-all-bits transitionProperty all
+style id:transition-class transitionDuration 150
 style id:none transitionProperty none
 style id:bezier transitionDuration 150
 style id:bezier transitionTimingFunction cubic-bezier(0.4, 0, 0.2, 1)
@@ -463,6 +469,16 @@ covers [styles] textDecorationThickness
 covers [styles] textUnderlineOffset
 covers [styles] textTransform
 covers [styles] writingDirection
+# paint-text-indent
+tap id:case-paint-text-indent
+expect Indented
+# "Indented" is 61.6 wide at the 14 point default font: the 12 point
+# indent makes the text 73.6 wide; `Margined` at 20 points has an em (20).
+frame id:indent 0 64 73.6 16.8
+frame id:indent-em 0 80.8 108 24
+# A box 100 wide leaves the first line 80 for its 107.8 of text: two lines.
+frame id:indent-wrap 0 104.8 100 33.6
+covers [styles] textIndent
 # state-styles
 tap id:case-state-styles
 expect Presses: 0

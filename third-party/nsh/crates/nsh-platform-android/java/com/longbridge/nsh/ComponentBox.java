@@ -21,6 +21,15 @@ final class ComponentBox extends Box {
         handed.clear();
         // Its own child, at the box's size (the core places no children here).
         addView(component.view());
+        filled();
+    }
+
+    /**
+     * The element's background color (its {@code class} / {@code style}) changed, or the component came: a
+     * component whose view covers the box with a color of its own takes it ({@code TabBar}'s bar).
+     */
+    void filled() {
+        if (component instanceof TabBarComponent) ((TabBarComponent) component).setElementBackground(decor.fill);
     }
 
     /** Hands animated slot {@code slot} to the component when it changed (outputs come on every frame). */

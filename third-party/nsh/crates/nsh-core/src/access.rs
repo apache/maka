@@ -569,6 +569,12 @@ thread_local! {
     static RESOLVES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// How many local media paths this thread has resolved on the disk.
+#[cfg(test)]
+pub(crate) fn resolves() -> usize {
+    RESOLVES.with(std::cell::Cell::get)
+}
+
 /// Virtual browser paths use Unix roots. `Path::is_absolute` on
 /// wasm32-unknown-unknown always returns false because it has no OS prefix.
 pub(crate) fn absolute(path: &Path) -> bool {
@@ -1840,7 +1846,10 @@ fn valid_command(command: &str) -> bool {
             || absolute(Path::new(command))
             // A bare name has no drive (`C:git` is relative to the host's
             // directory on drive C).
-            || (!command.contains(['/', '\\', ':']) && command != "." && command != ".."))
+            || (!command.contains(['/', '\\', ':']) && command != "." && command != "..")
+            // A bundled file of the app's, run where the host put it
+            // (`process.run` of an `asset:/…` program resolves it there).
+            || command.starts_with("asset:/"))
 }
 
 fn validate_path_pattern(path: &str) -> Result<(), String> {

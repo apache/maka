@@ -1323,7 +1323,7 @@ impl TransitionProps {
     /// `maskImage` (CSS's `mask-image`): gradients of the same shape and
     /// stop count, stop by stop.
     pub const MASK: u8 = 64;
-    /// A single foreground blur filter, including transitions to/from none.
+    /// `filter`: a lone `blur()` radius (including to or from `none`).
     pub const FILTER: u8 = 128;
     /// Everything that can transition.
     pub const ALL: u8 = 0xff;

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, inputAction, List, signal, Text, View } from 'nsh';
+import { batch, cleanup, computed, effect, inputAction, List, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
@@ -121,7 +121,7 @@ export function RecallSearch(props: {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let list: ListRef | undefined;
   let input: InputRef | undefined;
-  let removeKeys = () => {};
+  const searchFocused = signal(false);
   const release = (request: Request) => {
     if (!request.stream) return Promise.resolve();
     return (request.closing ??= request.stream.close().catch((reason) => {
@@ -138,7 +138,14 @@ export function RecallSearch(props: {
   cleanup(() => {
     alive = false;
     cancel();
-    removeKeys();
+  });
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    // One Escape closes the search, as its close button says; a
+    // text field alone would only lose the focus.
+    cleanup(keymap.bind('escape', close, { when: 'always' }));
   });
   const answer = computed<Answer | null>(() => {
     const current = state();
@@ -350,24 +357,9 @@ export function RecallSearch(props: {
       <Input
         ref={(node) => {
           input = node;
-          removeKeys();
-          const keys = [
-            keymap.bind('up', () => move(-1), {
-              when: 'always',
-              repeat: true,
-              within: node,
-            }),
-            keymap.bind('down', () => move(1), {
-              when: 'always',
-              repeat: true,
-              within: node,
-            }),
-            // One Escape closes the search, as its close button says; a
-            // text field alone would only lose the focus.
-            keymap.bind('escape', close, { when: 'always', within: node }),
-          ];
-          removeKeys = () => keys.forEach((remove) => remove());
         }}
+        onFocus={() => searchFocused.set(true)}
+        onBlur={() => searchFocused.set(false)}
         testID="recall-search"
         accessibilityLabel={tr('Search conversation history')}
         autoFocus

@@ -1,6 +1,6 @@
 ---
 title: Performance report
-description: Measured numbers of NSH apps - commit and frame costs from NSH's baselines, and the gallery's frame rate, CPU and memory page by page on Linux, macOS, Windows and iOS - with how to reproduce them.
+description: Measured numbers of NSH apps - commit and frame costs from NSH's baselines, start time, memory and size against a native AppKit window, engine benchmarks on macOS and Linux, the gallery's frame rate, CPU and memory page by page on Linux, macOS, Windows and iOS, and its frames, start time and memory on Android - with how to reproduce them.
 order: 62.5
 group: tools
 ---
@@ -22,6 +22,144 @@ From NSH's own baselines (Apple silicon unless noted):
 | Scrolling the photo list, Android emulator (arm64, release) | Rebinding one row ~0.3–0.4 ms (JS ~60 µs) |
 | Engine startup (release) | ~75–155 µs; the global APIs (`fetch`, `URL`, ...) cost nothing until first used, then ~90 µs |
 | Hot reload | ~120 ms from saving a file to the new version running; applying the update 0.2–0.5 ms |
+
+## Startup, memory and CPU against a native window
+
+How close an NSH app comes to a window written directly in AppKit. Measured on a MacBook Air (Apple M3, 8 cores,
+24 GB) with the nightly runtime of 2026-12-01. `examples/counter` is built with `nsh build --release` and loaded by
+the prebuilt runtime. The reference is a counter window written in Swift with AppKit alone.
+
+*Window on screen* is the time from starting the process to its first window on screen, with the files in the disk
+cache. *Footprint* is the memory macOS charges the process (what Activity Monitor shows).
+
+<div class="data-table">
+
+| Measurement | NSH counter, full runtime | NSH counter, runtime with only `js` and `svg` | AppKit window, for reference |
+|---|---|---|---|
+| Window on screen | 180–193 ms | 178–217 ms | 181–205 ms |
+| First start after download | — | ~1.0 s | ~0.6 s |
+| Footprint at rest | 23–24 MB | 22–23 MB | 19–20 MB |
+| Resident (RSS) at rest | 104–110 MB | 98–99 MB | 85–89 MB |
+| CPU at rest | 0–0.8% | 0% | — |
+| Executable, stripped | 54.6 MB | 25.4 MB | 0.06 MB |
+
+</div>
+
+A release build ran in the background during these readings. It adds about 20–50 ms to every start time, for NSH and
+AppKit alike. On a Mac mini (Apple silicon) with nothing else running, the counter is on screen in 125–136 ms.
+
+- **Start**: an NSH app starts as fast as an AppKit window. About 100 ms goes to AppKit itself: `NSApplication`,
+  the menus and the window. NSH's own work takes about 5 ms of it: evaluating the app's bytecode (~0.5 ms) and the
+  first commit (~1 ms headless), the rest laying out text and creating views.
+- **First start after download**: macOS checks a new executable and reads it from disk the first time it runs.
+  A larger executable takes longer, so this time follows the size.
+- **Memory**: an NSH app at rest holds 4–5 MB more than the AppKit window.
+- **CPU**: an app at rest draws no frame and runs no JS.
+- **Size**: the full runtime carries every module, for apps that run without packaging. `nsh package` builds only the
+  modules an app uses, so a packaged app is smaller ([App size](#app-size-1)).
+
+## Engine benchmarks on macOS and Linux
+
+The same benchmarks from `examples/bench`, run on two machines, release builds:
+
+- **macOS**: a Mac mini (Apple silicon), the nightly of 2026-12-01. Its screen was locked, so the display ran at about
+  41 Hz. The `MarkdownDefinitions` replacement and the `data-table` window were measured again on the same machine
+  with a release build of `main` at `c1e362b`, after the changes that sped them up, and the three `RichEditor`
+  benchmarks with a release build of `main` at `2cbd555`.
+- **Linux**: a desktop (x86_64, 24 threads, Hyprland on Wayland) with a 4K display at 60 Hz.
+
+### Headless
+
+`nsh test --trace` without a window measures the engine, the reactive graph and layout, the code all platforms share.
+A *commit* applies one JS turn's changes. A *mount item* is one change sent to the platform's views.
+
+<div class="data-table">
+
+| Benchmark | Measurement | macOS | Linux |
+|---|---|---|---|
+| Counter (`examples/counter`) | First commit | 0.23 ms (50 mount items) | 0.13 ms |
+| | One tap | 0.10–0.16 ms | 0.01–0.07 ms |
+| `RichEditor`, 1,000 paragraphs | First commit | 2.5–3.9 ms (1,658 mount items) | 10.4 ms |
+| | One edit, whole turn | 0.39–0.65 ms | 0.29–0.64 ms |
+| `RichEditorNodeViews`, 300 inline node views | One edit, whole turn | 1.3–2.4 ms (305 mount items) | 2.4–5.3 ms |
+| `RichEditorLongDocument`, 5,000 lines | First commit | 11.8–12.0 ms | 27.3 ms |
+| `MarkdownDefinitions`, a 40 KB document | First commit | 26.7 ms | 41.9 ms |
+| | One replacement | 0.55–1.4 ms | 9.0–11.3 ms |
+| `TextViewStream` | First commit | 8.4 ms | 18.0 ms |
+| | One streamed chunk | 0.16–0.29 ms | 0.18–0.94 ms |
+| `link-hints`, 2,000 links (21,008 nodes) | First commit | 40.0 ms | 82.1 ms |
+| | One update | 0.43–0.52 ms | 0.49–0.54 ms |
+| `Inputs`, a `Select` of 10,000 items | One keystroke in its search | 0.31–0.69 ms | 0.56–0.87 ms |
+| `data-table`, 100,000 rows × 20 columns | First commit | 4.2 ms | 8.5 ms |
+| | One scroll step | 0.02–0.15 ms | 0.03–0.34 ms |
+
+</div>
+
+One replacement in `MarkdownDefinitions` now reads only the blocks around the change and the document's definitions
+([#3833](https://github.com/longbridge/nsh/pull/3833)). On macOS it went from 6.7–8.5 ms to 0.55–1.4 ms; the first
+of six replacements takes 5.0–5.8 ms (26–32 ms before). The Linux figure is from before that change.
+
+An edit in `RichEditor` now walks only the top-level blocks it changed, and an edit before inline node views keeps
+those views instead of making them again ([#3826](https://github.com/longbridge/nsh/pull/3826)). Against `c1e362b`,
+on the same machine, the last four of eight edits: `RichEditor` went from 0.71–0.92 ms to 0.39–0.65 ms a turn;
+`RichEditorNodeViews` from 2,105 mount items and 1.8–2.5 ms a turn to 305 items and 1.3–2.4 ms (the commit alone
+from 1.3–1.9 ms to 0.69–1.1 ms). First commits went from 4.6–4.7 ms to 2.5–3.9 ms for `RichEditor` and from
+17.1–17.6 ms to 11.8–12.0 ms for `RichEditorLongDocument`. The Linux figures for these rows are from before it.
+
+First commits take 50–110% longer on the Linux machine. Its x86_64 cores are slower than Apple silicon on one thread,
+and this code is the same on both. Single steps such as a tap or an edit are on par or faster on Linux.
+
+### In a window
+
+`examples/bench/jank/jank.py` starts a real window, animates and scrolls it, and reads every frame. Three runs each:
+
+<div class="data-table">
+
+| Scenario | macOS | Linux |
+|---|---|---|
+| Animation, frame p95 / max | 0.52 / 0.61 ms | 1.54 / 1.89 ms |
+| Scrolling a 10,000-row `List`, frame p95 / max | 2.16 / 3.50 ms | 2.11 / 2.83 ms |
+| Test start to first screen | 586 ms | 559 ms |
+
+</div>
+
+*Test start to first screen* includes starting the test host and packaging the app. It is not the start time a user
+sees; that is in [Startup, memory and CPU](#startup-memory-and-cpu-against-a-native-window).
+
+`examples/bench/data-table` scrolled in a window (`nsh test --target macos --fps`, `--target linux`), 100,000 rows of
+20 columns:
+
+<div class="data-table">
+
+| Measurement | macOS | Linux |
+|---|---|---|
+| Frame p95 | 3.6–3.9 ms | 2.0–2.6 ms |
+| Frames over 8.3 ms | one, in the first second, in two of three runs | none |
+| CPU | 26–30% | 13–18% |
+| Commits per scroll wheel event | 2 | 2 |
+
+</div>
+
+On macOS, text painted off the main thread now reuses surfaces of the same size instead of creating one for every
+recycled cell ([#3829](https://github.com/longbridge/nsh/pull/3829)). With the nightly before it, frame p95 was
+5.8–6.5 ms and CPU 40–50%.
+
+Over two minutes of scrolling up and down on macOS, the process grows from 65 MB to about 90 MB in the first 45
+seconds as it fills its glyph, text and layer caches. Over the next 75 seconds it adds 1.7 MB. The JS heap stays at
+0.6 MB and the table keeps 1,014 nodes the whole time.
+
+Reproduce:
+
+```sh
+echo 'for (let i = 0; i < 8; i++) await app.press("+1");' | nsh test examples/counter/App.tsx --trace
+echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditor.tsx --trace
+echo 'for (let i = 0; i < 8; i++) await app.press("id:edit");' | nsh test examples/bench/RichEditorNodeViews.tsx --trace
+nsh test examples/bench/RichEditorLongDocument.tsx --trace
+echo 'await app.wait(100); for (let i = 0; i < 6; i++) await app.press("id:replace"); await app.wait(100);' | nsh test examples/bench/MarkdownDefinitions.tsx --trace
+nsh test examples/bench/data-table/scroll.test.tsx --trace
+nsh test examples/bench/data-table/scroll.test.tsx --target macos --fps -v
+python3 examples/bench/jank/jank.py
+```
 
 ## Linux (GTK 4)
 
@@ -537,6 +675,111 @@ draw every refresh:
 Stocks commits 20 times a second (a tick every 50 ms), each in 1.5 ms of JS and 1.4 ms of the core on the engine
 thread (p95 2.2 and 2.0 ms), which is busy 4–6% of the time.
 
+## Android (native views)
+
+Measured on a Pixel 10 Pro (Android 17, 1080 × 2410). Its display runs at up to 120 Hz, and the system lowers the rate
+to 60 Hz when little moves. The gallery is main of 2026-12-02 (a43442ad3), packaged for arm64 by
+`nsh package --target android` as a release build. Android has no `nsh test --fps`, so
+`examples/gallery/tools/android_perf.py` drives the gallery over `adb` and reads what Android records itself:
+`dumpsys gfxinfo` for frames, `am start -W` for the start time and `dumpsys meminfo` for memory.
+
+### Start time, memory and size
+
+<div class="data-table">
+
+| Reading | Number |
+|---|---|
+| Cold start to the first frame (`am start -W`, 14 starts) | 99–114 ms, median 103 ms |
+| Memory on the index right after a start (PSS, 3 starts) | 247–251 MB |
+| Memory back on the index after every page (PSS) | 474 MB |
+| APK | 22.3 MB |
+| `libnsh.so` (the runtime, QuickJS and the native modules) | 45.1 MB unpacked, 20.7 MB in the APK |
+
+</div>
+
+Of the 247–251 MB after a start, 155–159 MB is graphics memory: the window's buffers and the GPU textures of what is
+drawn. The native heap holds 51 MB, the code 23 MB and the Java heap 10 MB.
+
+### Every page
+
+For each page of the index, the tool opens the page and measures 1.5 s from the tap (the push and the first frames).
+It then lets the page idle for 3 s, scrolls it with three quick swipes over 2 s and goes back (1.5 s). Each phase
+reads three numbers from `gfxinfo`:
+
+- *Janky*: the share of frames Android counts as late.
+- *Missed vsyncs*: frames that missed their vsync.
+- *p90*: the 90th percentile of the frame time, in ms.
+
+The table shows both sweeps of the same build. A dash means the phase drew no frame: NSH draws only when something
+changes.
+
+<div class="data-table">
+
+| Page | Open | Idle | Scroll | Back |
+|---|---|---|---|---|
+| Styles | 61–80% / 7–10 / 150–450 ms | — | 4–5% / 13–14 / 11–12 ms | 6% / 0 / 9–20 ms |
+| Carousel | 10–15% / 6–7 / 31–32 ms | 3% / 0 / 13–14 ms | 0.3% / 0 / 10 ms | 8–11% / 0–2 / 19–34 ms |
+| Toolbar | 9–10% / 4–5 / 28–31 ms | — | 0.2–0.4% / 0 / 9 ms | 2% / 0 / 9–12 ms |
+| TextView | 6–9% / 3 / 22–26 ms | — | 0.3% / 0 / 8–9 ms | 6–7% / 0 / 11–14 ms |
+| DiffView | 7% / 1 / 26–31 ms | — | — | 3–6% / 0 / 5–6 ms |
+| Editor | 3–7% / 1–2 / 19–30 ms | — | 0% / 0 / 7–8 ms | 6–7% / 0 / 12–16 ms |
+| Animations | 1–2% / 2–3 / 10 ms | 0% / 0 / 10 ms | 6–8% / 7–10 / 25–26 ms | 2–6% / 0 / 15–17 ms |
+| Shader | 0.6–2% / 0–2 / 14–16 ms | 1% / 0 / 15 ms | 2–3% / 1–2 / 15–16 ms | 7% / 0–1 / 17–20 ms |
+| Stocks | 0.5–1% / 0 / 11 ms | 0.5–1% / 0–2 / 13 ms | 0.2% / 0 / 11 ms | 5% / 1 / 13 ms |
+| Canvas | 0.5–2% / 0–2 / 13 ms | 0% / 0 / 9 ms | 0–0.2% / 0–1 / 11 ms | 0–4% / 0 / 11 ms |
+| DataTable | 2–5% / 1–2 / 14–16 ms | 1–10% / 0 / 13–15 ms | 0.3–0.8% / 0 / 10–12 ms | 5% / 0 / 10–15 ms |
+| Photos | 2–3% / 0–1 / 14–22 ms | — | 0–0.3% / 0 / 7–8 ms | 3–8% / 0 / 10–17 ms |
+| Physics | 2–11% / 0–1 / 15–32 ms | — | — | 6% / 0 / 5–6 ms |
+| Collapsing header | 3–13% / 0 / 17–30 ms | — | 0% / 0 / 7 ms | 2–6% / 0 / 7–17 ms |
+| ColorPicker | 2–6% / 1 / 12–28 ms | — | 0.2–0.6% / 0–2 / 9 ms | 2–7% / 0 / 7–11 ms |
+| Scroll | 3% / 1 / 15–31 ms | — | 0–0.5% / 0 / 9 ms | 6% / 0 / 12–14 ms |
+| WebView | 4–5% / 1 / 17–30 ms | 0% / 0 / 8–11 ms | — | 6–7% / 0 / 6–16 ms |
+
+</div>
+
+Physics and Collapsing header read 11% and 13% janky on open once, and 2–3% in the other sweep and three more runs.
+
+The other 53 pages stay within these limits in both sweeps:
+
+<div class="data-table">
+
+| Phase | Janky | Missed vsyncs | p90 |
+|---|---|---|---|
+| Open | ≤ 5% | ≤ 2 | ≤ 21 ms |
+| Idle | ≤ 1% | ≤ 1 | ≤ 12 ms |
+| Scroll | ≤ 1.2% | 0 | ≤ 10 ms |
+| Back | ≤ 15% | ≤ 1 | ≤ 22 ms |
+
+</div>
+
+The idle row leaves out System, whose timers draw only 3–4 frames in 3 s, 2 of them late.
+
+Going back costs 5–7% janky frames on most pages, because the pop transition's first frames are late. Video's back is
+the highest, at 13–15%. "Keyboard" and "Standard APIs" are not on the phone's index.
+
+Since 2026-11-27 (c3978afe4), these pages have changed:
+
+<div class="data-table">
+
+| Page | Phase | 2026-11-27 | 2026-12-02 | Fixes in between |
+|---|---|---|---|---|
+| Shader | Open | 52% / 44 / 53 ms | 0.6–2% / 0–2 / 14–16 ms | Only the shader views in sight render (#3472), and a read-back frame's rows are copied whole (#3471) |
+| Shader | Idle | 55% / 87 / 38 ms | 1% / 0 / 15 ms | |
+| Shader | Scroll | 79% / 64 / 42 ms | 2–3% / 1–2 / 15–16 ms | |
+| Styles | Open | 100% / 7 / 1050 ms | 61–80% / 7–10 / 150–450 ms | Fewer offscreen layers (#3482, #3489, #3597) |
+| Styles | Scroll | 85% / 24 / 117 ms | 4–5% / 13–14 / 11–12 ms | |
+| Styles | Back | 67% / 0 / 900 ms | 6% / 0 / 9–20 ms | |
+| Animations | Scroll | 12% / 44 / 42 ms | 6–8% / 7–10 / 25–26 ms | Views out of sight hold their animated look (#3508) |
+
+</div>
+
+No page reads slower than on 2026-11-27 beyond the spread between runs. Carousel's open read 10% janky on 2026-11-27
+and 10–15% now. Run against the APK of 2026-11-27 on
+the same phone, three times each way, the two builds read the same (13–15% janky, 4–6 missed vsyncs, p90 27–31 ms).
+
+Styles' open is still the slowest phase. Its slowest frame takes 320–500 ms. The UI thread's part of that frame is under
+20 ms and the render thread's part is about 160 ms.
+
 ## Measuring an app
 
 To measure an app the same way, run its tests or steps with `--fps` and `-v` on `--target linux`, `macos`, `windows` or `ios`:
@@ -545,5 +788,15 @@ To measure an app the same way, run its tests or steps with `--fps` and `-v` on 
 cargo build --release -p nsh-cli
 python3 examples/gallery/tools/perf.py --target macos --only Stocks,Canvas   # the gallery, page by page
 echo 'await app.wait(5000)' | nsh -v test App.tsx --target linux --fps        # any app
+```
+
+On Android, install a release APK and run `android_perf.py` with the device connected:
+
+```sh
+nsh package examples/gallery --target android --abi arm64-v8a -o out
+adb install -r out/Gallery.apk
+python3 examples/gallery/tools/android_perf.py --startup 7 --memory --out main.json   # every page
+python3 examples/gallery/tools/android_perf.py --only Styles,Carousel --out new.json
+python3 examples/gallery/tools/android_perf.py --report main.json new.json            # compare two runs
 ```
 

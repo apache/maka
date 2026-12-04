@@ -44,8 +44,19 @@
 
 #[cfg(feature = "media")]
 mod video;
+
+pub(crate) fn clear_thread_cache() {
+    #[cfg(feature = "media")]
+    video::clear_thread_cache();
+}
 #[cfg(feature = "webview")]
 mod web;
+#[cfg(feature = "webview")]
+mod web_evaluation;
+#[cfg(feature = "webview")]
+mod web_input;
+#[cfg(feature = "webview")]
+mod web_scheme;
 
 use std::{
     cell::{Cell, RefCell},
@@ -60,17 +71,22 @@ use nsh_core::{
 use nsh_engine::{Access, EngineControl};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value as JsonValue;
-use windows::Win32::{
-    Foundation::{HWND, RECT},
-    Graphics::{
-        DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2},
-        Gdi::{CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND, SetWindowRgn},
+use windows::{
+    Win32::{
+        Foundation::{HWND, RECT},
+        Graphics::{
+            DirectComposition::{IDCompositionDesktopDevice, IDCompositionVisual2},
+            Gdi::{
+                CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, RGN_AND, SetWindowRgn,
+            },
+        },
+        UI::WindowsAndMessaging::{
+            GWL_STYLE, GetWindowLongPtrW, HWND_TOP, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
+            SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CHILD,
+            WS_CLIPSIBLINGS, WS_POPUP,
+        },
     },
-    UI::WindowsAndMessaging::{
-        GWL_STYLE, GetWindowLongPtrW, HWND_TOP, SW_HIDE, SWP_NOACTIVATE, SWP_NOZORDER,
-        SWP_SHOWWINDOW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WS_CHILD,
-        WS_CLIPSIBLINGS, WS_POPUP,
-    },
+    core::Interface,
 };
 
 use crate::{
@@ -149,17 +165,16 @@ pub trait NativeComponent {
     }
 
     /// The visual of a [`Self::composed`] component, made on `device`, the
-    /// composition device of the window its view is first drawn in (asked
-    /// then, once). The window stacks it in order with what nsh draws, as it
-    /// stacks a web view's page: what is drawn before the view is below it,
-    /// what is drawn after it above. `None`: it is drawn with
-    /// [`Self::draw`] instead.
+    /// composition device of the window its view is drawn in. The window stacks
+    /// it in order with what nsh draws, as it stacks a web view's page: what is
+    /// drawn before the view is below it, what is drawn after it above. `None`:
+    /// it is drawn with [`Self::draw`] instead.
     ///
-    /// Not asked again when the view moves to another window: the visual
-    /// stays on the first window's device and is not shown in the new one.
-    /// Like a web view's page, it is left out of the window's offscreen
-    /// drawings (the surface drawn to a picture, shader effects and
-    /// transitions).
+    /// When the view moves to another window, `visual` may be called again with
+    /// the destination window's composition device so the component can rebind
+    /// its visual to that window. Like a web view's page, it is left out of the
+    /// window's offscreen drawings (the surface drawn to a picture, shader
+    /// effects and transitions).
     fn visual(&mut self, device: &IDCompositionDesktopDevice) -> Option<IDCompositionVisual2> {
         let _ = device;
         None
@@ -521,6 +536,14 @@ impl Host {
             Host::Component(c) => c.clone(),
         }
     }
+
+    fn component(&self) -> Option<Rc<ComponentItem>> {
+        match self {
+            Host::Component(c) => Some(c.clone()),
+            #[cfg(any(feature = "webview", feature = "media"))]
+            _ => None,
+        }
+    }
 }
 
 impl Drop for Host {
@@ -557,11 +580,14 @@ pub(crate) fn create(surface: &Rc<Surface>, view: &NshView) {
         _ => Host::Component(Rc::new(ComponentItem {
             surface: Rc::downgrade(surface),
             id,
+            view: view.downgrade(),
             component: RefCell::new(None),
             window: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
+            fallback_owners: RefCell::new(Vec::new()),
+            last_visual_origin: RefCell::new(None),
             composed: RefCell::new(None),
         })),
     };
@@ -649,11 +675,12 @@ pub(crate) fn component(surface: &Rc<Surface>, view: &NshView, name: &Arc<str>) 
     });
     if let Some(hwnd) = made.window() {
         // A child of the window its view shows in (it moves with the view
-        // to another window, [`ComponentItem::placed`]).
+        // to another window, [`ComponentItem::placed_in`]).
         let parent = crate::app_window::hwnd_showing(surface, view);
-        adopt(parent, hwnd);
         item.window.set(Some(hwnd));
-        item.parent.set(Some(parent));
+        if adopt(parent, hwnd) {
+            item.parent.set(Some(parent));
+        }
     }
     item.composes.set(made.composed());
     *item.component.borrow_mut() = Some(made);
@@ -676,7 +703,7 @@ pub(crate) fn component_props(
     for (name, value) in props {
         component.set_prop(name, value.as_ref());
     }
-    item.put(component);
+    *item.component.borrow_mut() = Some(component);
     view.changed();
 }
 
@@ -694,11 +721,11 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), _) => web.command(command),
         (Some(HostRef::Component(item)), Command::Native { name, args }) => {
-            let taken = item.component.borrow_mut().take();
-            if let Some(mut component) = taken {
-                component.command(name, args);
-                item.put(component);
-            }
+            let Some(mut component) = item.component.borrow_mut().take() else {
+                return;
+            };
+            component.command(name, args);
+            *item.component.borrow_mut() = Some(component);
         }
         _ => {}
     }
@@ -724,30 +751,6 @@ impl Host {
             Host::Component(c) => HostRef::Component(c.clone()),
         }
     }
-}
-
-/// The page or registered child window that currently owns the keyboard.
-pub(crate) fn focused(surface: &Surface) -> Option<NshView> {
-    use windows::Win32::UI::{Input::KeyboardAndMouse::GetFocus, WindowsAndMessaging::IsChild};
-    // SAFETY: querying this UI thread's native keyboard owner.
-    let focus = unsafe { GetFocus() };
-    surface.native.hosts.borrow().iter().find_map(|(id, host)| {
-        let focused = match host {
-            #[cfg(feature = "webview")]
-            Host::Web(item) => item.focused(),
-            Host::Component(item) => item.window.get().is_some_and(|window| {
-                !focus.is_invalid()
-                    // SAFETY: both handles belong to this UI thread.
-                    && (focus == window || unsafe { IsChild(window, focus) }.as_bool())
-            }),
-            #[cfg(feature = "media")]
-            Host::Video(_) => false,
-        };
-        focused
-            .then(|| surface.view(*id))
-            .flatten()
-            .filter(NshView::attached)
-    })
 }
 
 /// Content that takes the keyboard (a dialog, a modal) comes over the
@@ -806,7 +809,7 @@ pub(crate) fn component_animated(
             AnimatedPropValue::Color(argb) => component.set_animated_color(&name, argb),
             _ => {}
         }
-        item.put(component);
+        *item.component.borrow_mut() = Some(component);
     }
 }
 
@@ -845,6 +848,10 @@ fn view_of(surface: &Surface, id: NodeId) -> Option<NshView> {
 struct ComponentItem {
     surface: Weak<Surface>,
     id: NodeId,
+    /// Weak handle to the hosting view so placement avoids redundant
+    /// `surface.views` hash lookups while the component is live (`Host::drop`
+    /// closes components synchronously on `MountItem::Delete`).
+    view: crate::view::WeakView,
     /// `None` until named (or when no factory has the name), and while the
     /// app's code runs.
     component: RefCell<Option<Box<dyn NativeComponent>>>,
@@ -855,36 +862,46 @@ struct ComponentItem {
     placement: Placement,
     /// The component brings a visual ([`NativeComponent::composed`]).
     composes: Cell<bool>,
-    /// Its visual and the composition it is in, once its view was drawn in
-    /// a window (kept: the window composes while it holds it).
-    composed: RefCell<Option<(Rc<Composition>, IDCompositionVisual2)>>,
+    /// Windows where composition failed, `visual()` returned `None`, or the
+    /// component returned a cached visual belonging to another window: those
+    /// windows fall back to `draw()` without losing an earlier window's binding
+    /// on a round-trip move.
+    fallback_owners: RefCell<Vec<HWND>>,
+    /// The most recently accepted `(composition_id, visual)` returned by
+    /// `component.visual(...)`. Retaining only this single visual handle
+    /// prevents COM address reuse across an origin-window close while never
+    /// accumulating old visuals/swap chains across repeated A↔B rebinds.
+    last_visual_origin: RefCell<Option<(u64, IDCompositionVisual2)>>,
+    /// Its owning HWND, composition, and visual once drawn in a window
+    /// (kept: the window composes while it holds it).
+    composed: RefCell<Option<(HWND, Rc<Composition>, IDCompositionVisual2)>>,
 }
 
 impl ComponentItem {
-    /// Puts `component` back, unless the view was deleted meanwhile (then
-    /// it drops).
-    fn put(&self, component: Box<dyn NativeComponent>) {
-        let alive = self.surface.upgrade().is_some_and(|s| {
-            matches!(
-                s.native.hosts.borrow().get(&self.id),
-                Some(Host::Component(_))
-            )
-        });
-        if alive {
-            *self.component.borrow_mut() = Some(component);
-        }
-    }
-
-    /// Asks the component for its visual on the composition of the window
-    /// its view is in; false while it is in none, or when it has no visual
-    /// (then it is drawn instead).
-    fn bind(&self, surface: &Surface) -> bool {
-        if self.composed.borrow().is_some() {
+    /// Asks the component for its visual on the composition of `owner` (the
+    /// window its view is in); rebinds if previously bound to another window.
+    /// False while it is in none, or when it has no visual (then it is drawn
+    /// instead).
+    fn bind(&self, surface: &Surface, owner: HWND) -> bool {
+        if self
+            .composed
+            .borrow()
+            .as_ref()
+            .is_some_and(|(h, _, _)| *h == owner)
+        {
             return true;
         }
-        let Some(view) = view_of(surface, self.id).filter(NshView::attached) else {
+        let Some(view) = self
+            .view
+            .upgrade()
+            .or_else(|| view_of(surface, self.id))
+            .filter(NshView::attached)
+        else {
             return false;
         };
+        if crate::app_window::hwnd_showing(surface, &view) != owner {
+            return false;
+        }
         let window = crate::app_window::window_of(surface, &view);
         let made = if window == nsh_core::ROOT_ID {
             surface.compose()
@@ -895,32 +912,63 @@ impl ComponentItem {
             Ok(c) => c,
             Err(err) => {
                 log::warn!("native: a component cannot compose: {err}");
-                self.composes.set(false);
-                // The next frame draws it instead.
+                self.mark_fallback_owner(owner);
                 view.changed();
                 return false;
             }
         };
-        let Ok(mut component) = self.component.try_borrow_mut() else {
+        let Some(mut component) = self.component.borrow_mut().take() else {
             return false;
         };
-        // Taken out while its own code runs: a later frame asks again.
-        let Some(component) = component.as_mut() else {
-            return false;
+        let visual = component.visual(composition.device());
+        *self.component.borrow_mut() = Some(component);
+        let target_id = composition.id();
+        let foreign_visual = if let Some(ref visual) = visual {
+            let raw = visual.as_raw();
+            let foreign = self
+                .last_visual_origin
+                .borrow()
+                .as_ref()
+                .is_some_and(|(origin_id, prev)| prev.as_raw() == raw && *origin_id != target_id);
+            if !foreign {
+                *self.last_visual_origin.borrow_mut() = Some((target_id, visual.clone()));
+            }
+            foreign
+        } else {
+            false
         };
-        let Some(visual) = component.visual(composition.device()) else {
-            self.composes.set(false);
+        let Some(visual) = visual else {
+            self.composed.borrow_mut().take();
+            self.mark_fallback_owner(owner);
             view.changed();
             return false;
         };
-        *self.composed.borrow_mut() = Some((composition, visual));
+        if foreign_visual {
+            log::warn!(
+                "native: component returned a visual created for another window composition"
+            );
+            self.mark_fallback_owner(owner);
+            view.changed();
+            return false;
+        }
+        self.fallback_owners.borrow_mut().retain(|&h| h != owner);
+        *self.composed.borrow_mut() = Some((owner, composition, visual));
         // The window draws again with it in its composition.
         view.changed();
         true
     }
 
+    fn mark_fallback_owner(&self, owner: HWND) {
+        let mut owners = self.fallback_owners.borrow_mut();
+        if !owners.contains(&owner) {
+            owners.push(owner);
+        }
+    }
+
     fn close(&self) {
         self.composed.borrow_mut().take();
+        self.last_visual_origin.borrow_mut().take();
+        self.fallback_owners.borrow_mut().clear();
         if let Some(hwnd) = self.window.take() {
             // SAFETY: plain calls on a window the component made; it
             // destroys it when it drops.
@@ -929,8 +977,7 @@ impl ComponentItem {
             }
         }
         // Dropped here: the component's window goes with it.
-        let component = self.component.borrow_mut().take();
-        drop(component);
+        drop(self.component.borrow_mut().take());
     }
 }
 
@@ -939,7 +986,9 @@ impl Hosted for ComponentItem {
         let Ok(component) = self.component.try_borrow() else {
             return;
         };
-        let Some(component) = &*component else { return };
+        let Some(component) = component.as_ref() else {
+            return;
+        };
         cx.push_clip_rect(0.0, 0.0, size.0, size.1);
         component.draw(cx.dc, size);
         cx.pop();
@@ -956,19 +1005,20 @@ impl Hosted for ComponentItem {
     }
 
     fn pointer(&self, event: &crate::view::ItemPointer) -> bool {
-        let Ok(mut component) = self.component.try_borrow_mut() else {
+        let Ok(mut slot) = self.component.try_borrow_mut() else {
             return false;
         };
-        let Some(component) = component.as_mut() else {
+        let Some(mut component) = slot.take() else {
             return false;
         };
-        component.pointer(&Pointer::new(event))
+        drop(slot);
+        let took = component.pointer(&Pointer::new(event));
+        *self.component.borrow_mut() = Some(component);
+        took
     }
 
     fn cursor(&self, x: f32, y: f32) -> Option<crate::input::Cursor> {
-        let Ok(component) = self.component.try_borrow() else {
-            return None;
-        };
+        let component = self.component.try_borrow().ok()?;
         let cursor = component.as_ref()?.cursor(x, y)?;
         crate::input::css_cursor(cursor)
     }
@@ -977,51 +1027,127 @@ impl Hosted for ComponentItem {
         self.composes.get()
     }
 
+    fn composed_in(&self, owner: HWND) -> bool {
+        self.composes.get()
+            && (owner.is_invalid() || !self.fallback_owners.borrow().contains(&owner))
+    }
+
     fn visual(&self) -> Option<IDCompositionVisual2> {
-        self.composed.borrow().as_ref().map(|(_, v)| v.clone())
+        self.composed.borrow().as_ref().map(|(_, _, v)| v.clone())
+    }
+
+    fn compose_at_in(&self, owner: HWND, at: Option<&crate::compose::Placement>) -> bool {
+        if at.is_none() {
+            if self
+                .composed
+                .borrow()
+                .as_ref()
+                .is_some_and(|(bound, _, _)| *bound != owner)
+            {
+                return false;
+            }
+            if let Some(component) = self.component.borrow_mut().as_mut() {
+                component.placed(None);
+            }
+            return false;
+        }
+        let Some(surface) = self.surface.upgrade() else {
+            return false;
+        };
+        if !self.bind(&surface, owner) {
+            return false;
+        }
+        if let Some(component) = self.component.borrow_mut().as_mut() {
+            component.placed(at.copied());
+        }
+        self.composed
+            .borrow()
+            .as_ref()
+            .is_some_and(|(bound, _, _)| *bound == owner)
     }
 
     fn compose_at(&self, at: Option<&crate::compose::Placement>) {
-        if at.is_some()
-            && let Some(surface) = self.surface.upgrade()
-            && !self.bind(&surface)
-        {
-            return;
-        }
-        // Not while its own code runs: the next frame places it.
-        if let Ok(mut component) = self.component.try_borrow_mut()
-            && let Some(component) = component.as_mut()
-        {
-            component.placed(at.copied());
-        }
+        let owner = self
+            .surface
+            .upgrade()
+            .and_then(|s| {
+                self.view
+                    .upgrade()
+                    .or_else(|| view_of(&s, self.id))
+                    .map(|v| crate::app_window::hwnd_showing(&s, &v))
+            })
+            .unwrap_or_default();
+        let _ = self.compose_at_in(owner, at);
     }
 
-    fn placed(&self, rect: Option<RECT>) {
+    fn placed_in(&self, owner: HWND, rect: Option<RECT>) {
         let (Some(hwnd), Some(surface)) = (self.window.get(), self.surface.upgrade()) else {
             return;
         };
-        if rect.is_some()
-            && let Some(view) = view_of(&surface, self.id)
-        {
-            let parent = crate::app_window::hwnd_showing(&surface, &view);
-            if self.parent.replace(Some(parent)) != Some(parent) {
-                adopt(parent, hwnd);
-                self.placement.last.set(None);
+        if rect.is_none() {
+            // Ignore a late `placed_in(old_owner, None)` ONLY after another
+            // window has actually adopted this child HWND (`parent != owner`).
+            // If the view moved into a hidden subtree in another window that
+            // has not painted/adopted it yet, `parent` is still `owner` and
+            // `owner` MUST hide the child instead of stranding it visible.
+            if self.parent.get().is_some_and(|p| p != owner) {
+                return;
             }
+            self.placement.apply(&surface, owner, None, hwnd, None);
+            return;
         }
-        self.placement.apply(&surface, self.id, hwnd, rect);
+        // Accept fresh positive placements ONLY from the view's current window
+        // so a stale rect from an old window cannot overwrite or hide it.
+        let Some(view) = self
+            .view
+            .upgrade()
+            .or_else(|| view_of(&surface, self.id))
+            .filter(NshView::attached)
+        else {
+            return;
+        };
+        let parent = crate::app_window::hwnd_showing(&surface, &view);
+        if parent != owner {
+            return;
+        }
+        if self.parent.get() != Some(parent) {
+            if !adopt(parent, hwnd) {
+                // `adopt` hid the child before failing `SetParent`; clear
+                // cached placement so returning to the previous owner at the
+                // same rectangle still runs `SetWindowPos(..., SWP_SHOWWINDOW)`.
+                self.placement.last.set(None);
+                return;
+            }
+            self.parent.set(Some(parent));
+            self.placement.last.set(None);
+        }
+        self.placement
+            .apply(&surface, owner, Some(&view), hwnd, rect);
+    }
+
+    fn placed(&self, rect: Option<RECT>) {
+        let owner = self
+            .surface
+            .upgrade()
+            .and_then(|s| view_of(&s, self.id).map(|v| crate::app_window::hwnd_showing(&s, &v)))
+            .or_else(|| self.parent.get())
+            .unwrap_or_default();
+        self.placed_in(owner, rect);
     }
 
     fn wheel(&self, x: f32, y: f32, event: &crate::input::WheelEvent) -> bool {
         // Not while its own code runs (it asked for something that scrolls).
-        let Ok(mut component) = self.component.try_borrow_mut() else {
+        let Ok(mut slot) = self.component.try_borrow_mut() else {
             return false;
         };
-        let Some(component) = component.as_mut() else {
+        let Some(mut component) = slot.take() else {
             return false;
         };
+        drop(slot);
         let notch = crate::window::lines_per_notch() * 16.0;
-        component.wheel(&Wheel::new(x, y, event, notch))
+        let took = component.wheel(&Wheel::new(x, y, event, notch));
+        *self.component.borrow_mut() = Some(component);
+        took
     }
 }
 
@@ -1057,46 +1183,74 @@ pub(crate) fn window_closing(surface: &Surface, hwnd: HWND) {
             .borrow()
             .values()
             .filter_map(|h| match h {
-                Host::Web(w) if w.hwnd() == Some(hwnd) => Some(w.clone()),
+                Host::Web(w) if w.hwnd() == Some(hwnd) => {
+                    let moved_to = w
+                        .view(surface)
+                        .filter(NshView::attached)
+                        .map(|v| crate::app_window::hwnd_showing(surface, &v))
+                        .filter(|&target| !target.is_invalid() && target != hwnd);
+                    Some((w.clone(), moved_to))
+                }
                 _ => None,
             })
             .collect();
-        for web in webs {
+        for (web, moved_to) in webs {
+            if let Some(target) = moved_to
+                && web.rebind_for_closing(surface, target)
+            {
+                continue;
+            }
             web.close();
         }
     }
     let components: Vec<_> = {
         let hosts = surface.native.hosts.borrow();
-        hosts
-            .values()
-            .filter_map(|h| match h {
-                Host::Component(c) if c.parent.get() == Some(hwnd) => Some(c.clone()),
-                _ => None,
-            })
-            .collect()
+        hosts.values().filter_map(Host::component).collect()
     };
     let main = surface.hwnd();
     for item in components {
-        if let Some(child) = item.window.get() {
-            adopt(main, child);
+        item.fallback_owners.borrow_mut().retain(|&h| h != hwnd);
+        if item
+            .composed
+            .borrow()
+            .as_ref()
+            .is_some_and(|(bound, _, _)| *bound == hwnd)
+        {
+            item.composed.borrow_mut().take();
         }
-        item.parent.set(Some(main));
+        if item.parent.get() != Some(hwnd) {
+            continue;
+        }
+        let reparented = if let Some(child) = item.window.get()
+            && !main.is_invalid()
+        {
+            adopt(main, child)
+        } else {
+            false
+        };
+        item.parent.set(reparented.then_some(main));
         item.placement.last.set(None);
     }
 }
 
 /// Makes `child` (a window a component brought) a child of `parent`.
-fn adopt(parent: HWND, child: HWND) {
+/// Returns true when `SetParent` succeeded.
+fn adopt(parent: HWND, child: HWND) -> bool {
     // SAFETY: plain calls on live windows; the style change makes it a
     // child before it is reparented, as `SetParent` requires.
     unsafe {
         let style = GetWindowLongPtrW(child, GWL_STYLE) as u32;
         let style = (style & !WS_POPUP.0) | WS_CHILD.0 | WS_CLIPSIBLINGS.0;
         SetWindowLongPtrW(child, GWL_STYLE, style as isize);
-        if let Err(err) = SetParent(child, Some(parent)) {
-            log::warn!("native: cannot host the component's window: {err}");
-        }
+        let ok = match SetParent(child, Some(parent)) {
+            Ok(_) => true,
+            Err(err) => {
+                log::warn!("native: cannot host the component's window: {err}");
+                false
+            }
+        };
         let _ = ShowWindow(child, SW_HIDE);
+        ok
     }
 }
 
@@ -1110,19 +1264,21 @@ struct Placement {
 }
 
 impl Placement {
-    /// Puts `hwnd` at `rect` (window pixels, `None`: the view was not
-    /// drawn), clipped to its view's clipping ancestors and rounded with
-    /// its corners. Returns the size it has (pixels) when shown.
+    /// Puts `hwnd` at `rect` (window pixels of `owner`, `None`: the view was
+    /// not drawn), clipped to `owner`'s client area and its view's clipping
+    /// ancestors and rounded with its corners. Returns the size it has
+    /// (pixels) when shown.
     fn apply(
         &self,
         surface: &Surface,
-        id: NodeId,
+        owner: HWND,
+        view: Option<&NshView>,
         hwnd: HWND,
         rect: Option<RECT>,
     ) -> Option<(i32, i32)> {
         let shown = rect.and_then(|rect| {
-            let view = view_of(surface, id)?;
-            let (visible, radius) = clip(surface, &view, rect)?;
+            let view = view?;
+            let (visible, radius) = clip(surface, owner, view, rect)?;
             Some((rect, visible, radius))
         });
         if shown == self.last.get() {
@@ -1175,12 +1331,30 @@ impl Placement {
     }
 }
 
-/// The part of `rect` (the view's window rectangle, pixels) its clipping
-/// ancestors leave visible, and its corner radius in pixels when it clips
-/// its own content; `None` when nothing is visible.
-fn clip(surface: &Surface, view: &NshView, rect: RECT) -> Option<(RECT, i32)> {
-    let scale = surface.scale();
-    let (sw, sh) = surface.pixel_size();
+/// The part of `rect` (the view's window rectangle in `owner` pixels) its
+/// clipping ancestors and `owner`'s client bounds leave visible, and its corner
+/// radius in `owner` pixels when it clips its own content; `None` when nothing
+/// is visible.
+fn clip(surface: &Surface, owner: HWND, view: &NshView, rect: RECT) -> Option<(RECT, i32)> {
+    let (scale, (sw, sh)) = if !owner.is_invalid() {
+        let mut client = RECT::default();
+        // SAFETY: plain client-rect query on the issuing owner window.
+        let got = unsafe {
+            windows::Win32::UI::WindowsAndMessaging::GetClientRect(owner, &mut client).is_ok()
+        };
+        let scale = crate::window::dpi(owner) as f32 / 96.0;
+        let size = if got {
+            (
+                (client.right - client.left).max(0) as u32,
+                (client.bottom - client.top).max(0) as u32,
+            )
+        } else {
+            surface.pixel_size()
+        };
+        (scale, size)
+    } else {
+        (surface.scale(), surface.pixel_size())
+    };
     let mut visible = intersect(
         rect,
         RECT {
@@ -1198,7 +1372,7 @@ fn clip(surface: &Surface, view: &NshView, rect: RECT) -> Option<(RECT, i32)> {
                 let s = p.state();
                 (s.frame.size.width.0, s.frame.size.height.0)
             };
-            if let Some((x, y, bw, bh)) = p.to_root().and_then(|m| m.bounds(0.0, 0.0, w, h)) {
+            if let Some((x, y, bw, bh)) = p.to_window().and_then(|m| m.bounds(0.0, 0.0, w, h)) {
                 let r = RECT {
                     left: (x * scale).round() as i32,
                     top: (y * scale).round() as i32,
@@ -1470,11 +1644,14 @@ mod tests {
         ComponentItem {
             surface: Weak::new(),
             id: 1,
+            view: NshView::new(1, nsh_core::ViewKind::Native).downgrade(),
             component: RefCell::new(component),
             window: Cell::new(None),
             parent: Cell::new(None),
             placement: Placement::default(),
             composes: Cell::new(false),
+            fallback_owners: RefCell::new(Vec::new()),
+            last_visual_origin: RefCell::new(None),
             composed: RefCell::new(None),
         }
     }
@@ -1544,5 +1721,172 @@ mod tests {
         let _running = busy.component.borrow_mut();
         assert!(!busy.hit(12.0, 12.0, (100.0, 100.0)));
         assert!(!busy.pointer(&event(crate::input::PointerKind::Down, 12.0)));
+    }
+
+    #[test]
+    fn cached_foreign_visual_rejected_after_origin_window_closes() {
+        struct OnceVisual {
+            cached: Option<IDCompositionVisual2>,
+            return_none_once: bool,
+            draws: Rc<Cell<u32>>,
+        }
+        impl NativeComponent for OnceVisual {
+            fn set_prop(&mut self, _: &str, _: Option<&JsonValue>) {}
+            fn composed(&self) -> bool {
+                true
+            }
+            fn visual(
+                &mut self,
+                device: &windows::Win32::Graphics::DirectComposition::IDCompositionDesktopDevice,
+            ) -> Option<IDCompositionVisual2> {
+                if self.cached.is_none() {
+                    // SAFETY: plain DirectComposition visual creation on a live device.
+                    self.cached = unsafe { device.CreateVisual().ok() };
+                    return self.cached.clone();
+                }
+                if self.return_none_once {
+                    self.return_none_once = false;
+                    return None;
+                }
+                self.cached.clone()
+            }
+            fn draw(
+                &self,
+                _dc: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+                _size: (f32, f32),
+            ) {
+                self.draws.set(self.draws.get() + 1);
+            }
+        }
+
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let app_a = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let app_b = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let app_c = crate::app::AppView::new(
+            None,
+            crate::app::AppOptions {
+                size: (120, 80),
+                skip_taskbar: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let hwnd_a = app_a.hwnd();
+        let hwnd_b = app_b.hwnd();
+        let hwnd_c = app_c.hwnd();
+        let view = NshView::new(42, nsh_core::ViewKind::Native);
+        view.state_mut().frame = nsh_core::geometry::Bounds {
+            origin: nsh_core::geometry::Point {
+                x: nsh_core::Points(0.0),
+                y: nsh_core::Points(0.0),
+            },
+            size: nsh_core::geometry::Size {
+                width: nsh_core::Points(80.0),
+                height: nsh_core::Points(40.0),
+            },
+        };
+        view.insert_before(&app_a.surface().root, None);
+
+        let draws = Rc::new(Cell::new(0));
+        let comp = Rc::new(ComponentItem {
+            surface: Rc::downgrade(app_c.surface()),
+            id: 42,
+            view: view.downgrade(),
+            component: RefCell::new(Some(Box::new(OnceVisual {
+                cached: None,
+                return_none_once: true,
+                draws: draws.clone(),
+            }))),
+            window: Cell::new(None),
+            parent: Cell::new(None),
+            placement: Placement::default(),
+            composes: Cell::new(true),
+            fallback_owners: RefCell::new(Vec::new()),
+            last_visual_origin: RefCell::new(None),
+            composed: RefCell::new(None),
+        });
+        view.state_mut().natives.push(crate::view::Native {
+            item: comp.clone(),
+            rect: nsh_core::geometry::Bounds {
+                origin: nsh_core::geometry::Point {
+                    x: nsh_core::Points(0.0),
+                    y: nsh_core::Points(0.0),
+                },
+                size: nsh_core::geometry::Size {
+                    width: nsh_core::Points(80.0),
+                    height: nsh_core::Points(40.0),
+                },
+            },
+        });
+        app_a
+            .surface()
+            .native
+            .hosts
+            .borrow_mut()
+            .insert(42, Host::Component(comp.clone()));
+
+        // 1. Bind on window A -> creates and caches VA.
+        assert!(comp.bind(app_a.surface(), hwnd_a));
+        assert!(comp.composed_in(hwnd_a));
+
+        // 2. Move to window B -> visual(B) returns None without discarding VA;
+        //    must clear A's live binding while preserving VA's origin record.
+        view.insert_before(&app_b.surface().root, None);
+        assert!(!comp.bind(app_b.surface(), hwnd_b));
+        assert!(comp.composed.borrow().is_none());
+        assert!(!comp.composed_in(hwnd_b));
+
+        // 3. Close and destroy window A, then move the view to window C where
+        //    visual(C) returns the cached VA from closed window A.
+        window_closing(app_a.surface(), hwnd_a);
+        let _held = app_a.surface().native.hosts.borrow_mut().remove(&42);
+        // SAFETY: destroying the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_a) };
+        drop(app_a);
+
+        app_c.surface().resized((120, 80), 1.0);
+        view.insert_before(&app_c.surface().root, None);
+        // Binding on C must reject cached VA from closed window A even after B
+        // returned None, switching C to software fallback.
+        assert!(
+            !comp.bind(app_c.surface(), hwnd_c),
+            "binding C must reject cached VA from closed window A even after B returned None"
+        );
+        assert!(
+            !comp.composed_in(hwnd_c),
+            "window C must fall back to software draw() after foreign visual rejection"
+        );
+        let target = crate::render::target_bitmap(&gfx.dc, (120, 80), 1.0).unwrap();
+        let _drawn =
+            crate::render::draw_into(app_c.surface(), &gfx, &target, 1.0, false, None, None, None)
+                .unwrap();
+        assert_eq!(
+            draws.get(),
+            1,
+            "software fallback draw() must actually execute on window C"
+        );
+
+        comp.close();
+        // SAFETY: destroying the test's own windows.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_b) };
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd_c) };
     }
 }

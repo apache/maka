@@ -280,7 +280,9 @@ impl VideoHost {
         }
     }
 
-    /// The URL of `source`: `asset:/` URIs resolve against the app's assets.
+    /// The URL of `source`: `asset:/` URIs resolve against the app's
+    /// assets, a source with a scheme is that URL, and any other is a file
+    /// path (as on macOS, and as `AudioPlayer` reads one here).
     fn url(&self, source: &str) -> Option<Retained<NSURL>> {
         let resolved = match (source.strip_prefix("asset:/"), &self.asset_base) {
             (Some(path), Some(AssetBase::Http(base))) => format!("{base}{path}"),
@@ -288,6 +290,9 @@ impl VideoHost {
                 return Some(NSURL::fileURLWithPath(&NSString::from_str(
                     &dir.join(path).to_string_lossy(),
                 )));
+            }
+            (None, _) if !source.contains("://") => {
+                return Some(NSURL::fileURLWithPath(&NSString::from_str(source)));
             }
             _ => source.to_owned(),
         };
@@ -443,7 +448,19 @@ impl VideoHost {
     fn open(&mut self, source: Option<&str>) {
         self.close();
         self.ended.set(false);
-        let Some(url) = source.and_then(|s| self.url(s)) else {
+        let Some(source) = source.filter(|s| !s.is_empty()) else {
+            return;
+        };
+        let Some(url) = self.url(source) else {
+            // Nothing AVPlayer can open: say so, as macOS does.
+            self.control.dispatch_event(
+                self.id,
+                EventKind::Error,
+                EventPayload::Map(vec![(
+                    "message",
+                    PayloadValue::Str(format!("{source}: cannot resolve the video's location")),
+                )]),
+            );
             return;
         };
         let Some(cls) = class(c"AVPlayer") else {

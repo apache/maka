@@ -58,6 +58,22 @@ pub(super) fn registry() -> nsh_core::element::Registry {
     registry
 }
 
+/// `JsHost::new_signal` on the running app's host, as a `Signal` or `Memo`
+/// a Rust function returns gets it: `[accessor, writer]` for the number 1.
+#[unsafe(no_mangle)]
+pub(crate) extern "C" fn nsh_browser_test_new_signal() -> u32 {
+    use nsh_core::element::JsHost;
+
+    use super::{bindings, values::Value};
+    let host = super::REACTIVE.with(|slot| slot.borrow().as_ref().unwrap().bindings.clone());
+    let (read, write) = host
+        .new_signal(bindings::raw(Value::number(1.0).into_raw()))
+        .unwrap();
+    Value::array([Value(read.0[0] as u32), Value(write.0[0] as u32)])
+        .unwrap()
+        .into_raw()
+}
+
 /// Exercise the Rust-to-browser event conversion with the actual value bridge.
 #[unsafe(no_mangle)]
 pub(crate) extern "C" fn nsh_browser_test_mouse_events() -> u32 {

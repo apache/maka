@@ -168,6 +168,9 @@ const GLUE: &str = r#"
     hostEvent(event, payload = null) {
       __nshSend(JSON.stringify({ type: "event", event: String(event), payload: payload ?? null }));
     },
+    // Headless runs draw no DOM: a registered component's view stays empty,
+    // as one nothing registered.
+    registerComponent() {},
   };
   let ready;
   let failed = "";

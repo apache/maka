@@ -273,6 +273,9 @@ pub(crate) fn set_args(view: &NshView, values: &[(u16, AnimationValue)]) {
 /// Its size changed: a frame of the new size is rendered, or retired
 /// synchronously when collapsed to zero area.
 pub(crate) fn resized(view: &NshView) {
+    if view.state().shader.is_none() {
+        return;
+    }
     let scale = scale_of(view);
     let redraw = {
         let mut state = view.state_mut();
@@ -280,7 +283,7 @@ pub(crate) fn resized(view: &NshView) {
         let Some(shader) = state.shader.as_mut() else {
             return;
         };
-        match shader.view.set_size(
+        match shader.view.update_size(
             size(Points(frame_size.width.0), Points(frame_size.height.0)),
             scale,
         ) {
@@ -308,9 +311,12 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
     let Some(view) = target(view) else {
         return;
     };
-    let (running, overflow, frame) = {
-        let s = view.state();
-        let Some(shader) = s.shader.as_ref() else {
+    let scale = scale_of(&view);
+    let mut collapsed_redraw = false;
+    let Some((running, overflow, frame)) = ({
+        let mut s = view.state_mut();
+        let frame_size = s.frame.size;
+        let Some(shader) = s.shader.as_mut() else {
             return;
         };
         // Without a GPU device no run starts: the children change at once.
@@ -322,7 +328,27 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
         {
             return;
         }
-        (shader.replaces(), shader.view.overflow().0, s.frame.size)
+        if matches!(
+            shader.view.update_size(
+                size(Points(frame_size.width.0), Points(frame_size.height.0)),
+                scale,
+            ),
+            nsh_engine::shader::SizeChange::Collapsed
+        ) {
+            shader.texture = None;
+            shader.drawn = None;
+            collapsed_redraw = true;
+        }
+        if frame_size.width.0 <= 0.0 || frame_size.height.0 <= 0.0 || shader.view.is_collapsed() {
+            None
+        } else {
+            Some((shader.replaces(), shader.view.overflow().0, frame_size))
+        }
+    }) else {
+        if collapsed_redraw {
+            view.redraw();
+        }
+        return;
     };
     // A running transition goes on from what it shows; otherwise it starts
     // from the children as they are.
@@ -334,7 +360,7 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
             .filter(|f| f.width > 0 && f.height > 0)
             .map(Pixels::of_frame)
     } else {
-        children(&view, overflow, frame, scale_of(&view))
+        children(&view, overflow, frame, scale)
     };
     {
         let mut s = view.state_mut();
@@ -344,6 +370,11 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
         let Some(renderer) = shader.renderer.clone() else {
             return;
         };
+        let now = Instant::now();
+        shader.view.start_transition(duration, now);
+        if !shader.view.has_transition() {
+            return;
+        }
         if let Some(from) = &from {
             shader.view.set_input(
                 &renderer,
@@ -352,8 +383,6 @@ pub(crate) fn start_transition(view: &NshView, duration: Duration) {
             );
             shader.show(from);
         }
-        let now = Instant::now();
-        shader.view.start_transition(duration, now);
         shader.children = None;
         shader.drawn = None;
     }
@@ -424,7 +453,7 @@ fn frame(view: &NshView, _clock: &gdk::FrameClock) -> bool {
         };
         let had_transition = shader.view.has_transition();
         let collapsed = matches!(
-            shader.view.set_size(
+            shader.view.update_size(
                 size(Points(frame_size.width.0), Points(frame_size.height.0)),
                 scale,
             ),
@@ -1347,5 +1376,74 @@ mod tests {
             !same_nodes(&placed(&kept, 4.0), &placed(&kept, 8.0)),
             "moved"
         );
+    }
+
+    #[test]
+    fn collapsing_resize_synchronously_retires_transition_and_texture() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let view = mount(&surface, 20, layer(ShaderRole::Transition));
+            view.state_mut().frame = frame(0.0, 0.0, 80.0, 40.0);
+            resized(&view);
+            {
+                let mut s = view.state_mut();
+                let shader = s.shader.as_mut().expect("shader state");
+                shader
+                    .view
+                    .start_transition(Duration::from_secs(5), Instant::now());
+                shader.texture = Some(texture(1, 1, &[255, 0, 0, 255], 4));
+                assert!(shader.view.has_transition());
+                assert!(shader.texture.is_some());
+            }
+
+            view.state_mut().frame = frame(0.0, 0.0, 0.0, 40.0);
+            resized(&view);
+            let s = view.state();
+            let shader = s.shader.as_ref().expect("shader state");
+            assert!(!shader.view.has_transition());
+            assert!(!shader.replaces());
+            assert!(shader.texture.is_none());
+            assert!(shader.drawn.is_none());
+        });
+    }
+
+    #[test]
+    fn layout_animation_expanding_collapsed_shader_re_renders() {
+        gtk_test::run(|| {
+            let surface = gtk_test::surface();
+            let view = mount(&surface, 22, layer(ShaderRole::Fill));
+            let collapsed = frame(0.0, 0.0, 0.0, 40.0);
+            let expanded = frame(0.0, 0.0, 80.0, 40.0);
+            view.state_mut().frame = expanded;
+            resized(&view);
+            view.state_mut().frame = collapsed;
+            resized(&view);
+            if cfg!(feature = "shader") {
+                let s = view.state();
+                let shader = s.shader.as_ref().expect("shader state");
+                assert!(shader.view.is_collapsed());
+                assert!(!shader.view.wants_frame());
+            }
+
+            let anim = nsh_core::LayoutAnimation {
+                update: Some(nsh_core::LayoutTransition::new(
+                    nsh_core::LayoutCurve::Linear,
+                    200.0,
+                )),
+                ..Default::default()
+            };
+            view.state_mut().frame = expanded;
+            crate::transition::frame_changed(&surface, &view, collapsed, Some(&anim));
+            crate::transition::step_for_test(&view, 0.0);
+            crate::transition::step_for_test(&view, 100.0);
+
+            let s = view.state();
+            assert!(s.frame.size.width.0 > 0.0);
+            if cfg!(feature = "shader") {
+                let shader = s.shader.as_ref().expect("shader state");
+                assert!(!shader.view.is_collapsed());
+                assert!(shader.view.wants_frame());
+            }
+        });
     }
 }

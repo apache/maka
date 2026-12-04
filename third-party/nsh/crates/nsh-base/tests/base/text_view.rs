@@ -1,14 +1,15 @@
 //! Typed root parts reach the document's text before classes and styles;
 //! a table's grid takes the app's frame; inline links are stops of Tab,
 //! pressed with Return; a link's press reports the modifier keys held;
-//! blocks' `first:` and `last:` read their place among the blocks.
+//! blocks' `first:` and `last:` read their place among the blocks; a
+//! right click on a link opens its menu, with the app's items beside it.
 
 use std::sync::{Arc, Mutex};
 
 use nsh_base::{
-    TextViewClasses, TextViewLinkPressEvent, TextViewMark, TextViewMarkPressEvent,
-    TextViewMarksMatchEvent, TextViewPart, TextViewParts, TextViewStyles, TextViewTaskPressEvent,
-    text_view,
+    TextViewClasses, TextViewContextMenuSelectEvent, TextViewLinkPressEvent, TextViewMark,
+    TextViewMarkPressEvent, TextViewMarksMatchEvent, TextViewMenuItem, TextViewPart, TextViewParts,
+    TextViewStyles, TextViewTaskPressEvent, text_view,
 };
 use nsh_core::{
     Color, MountItem, StyleKey,
@@ -277,6 +278,47 @@ fn a_tables_grid_takes_the_apps_frame() {
         [widths.top, widths.right, widths.bottom, widths.left],
         [px(2.0); 4]
     );
+}
+
+#[component]
+fn GrowingTable() -> impl IntoElement {
+    use nsh_base::text_view::MarkdownOptions;
+    let phase = signal(0);
+    view().flex_col()
+        .child(text("Update").on_press(move || phase.update(|p| *p += 1)))
+        .child(text_view().options(MarkdownOptions { streaming: true, ..Default::default() })
+            .markdown(move || {
+                let markdown = match phase.get() {
+                    0 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n",
+                    1 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Second |",
+                    2 => "| Key | Value |\n| --- | ---: |\n| Retained | First |\n| Extra | Changed |",
+                    3 => "| Key |\n| --- |\n| Narrow |",
+                    _ => "Following paragraph",
+                };
+                Some(SharedString::from(markdown))
+            }))
+}
+
+#[test]
+fn streaming_table_keeps_completed_cells_through_appends_and_last_row_edits() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<GrowingTable>(),
+    ))
+    .unwrap();
+    app.wait_for("Retained").unwrap();
+    let id = app.screen().id("Retained").unwrap();
+    for text in ["Second", "Changed"] {
+        app.press("Update").unwrap();
+        app.wait_for(text).unwrap();
+        assert_eq!(app.screen().id("Retained").unwrap(), id);
+    }
+    app.press("Update").unwrap();
+    app.wait_for("Narrow").unwrap();
+    assert!(!app.shows("Retained"));
+    assert!(!app.shows("Changed"));
+    app.press("Update").unwrap();
+    app.wait_for("Following paragraph").unwrap();
+    assert!(!app.shows("Narrow"));
 }
 
 /// A paragraph with two links, and a stop after it; what the links
@@ -1468,6 +1510,105 @@ fn KitchenSinkSelectable() -> impl IntoElement {
         .child(text(move || format!("Html: {}", html.get())))
 }
 
+#[component]
+fn DeferredOrderedList() -> impl IntoElement {
+    let markdown = (0..240)
+        .map(|i| {
+            if i == 55 {
+                format!("{}. [Entry {i}](https://example.com)", i + 7)
+            } else {
+                format!("{}. **Entry {i}**", i + 7)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    // A prop the rows read: flipping it renders every row again.
+    let bars = signal(true);
+    view()
+        .size_full()
+        .child(
+            text("Render again")
+                .label("Render again")
+                .on_press(move || bars.update(|b| *b = !*b)),
+        )
+        .child(
+            scroll().flex_1().test_id("history").child(
+                text_view()
+                    .markdown(markdown)
+                    .table_scrollbar(bars)
+                    .selectable(true),
+            ),
+        )
+}
+
+#[component]
+fn ShortList() -> impl IntoElement {
+    let markdown = (0..95)
+        .map(|i| format!("{}. Entry {i}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll()
+        .size_full()
+        .child(text_view().markdown(markdown).selectable(true))
+}
+
+#[test]
+fn deferred_list_keeps_every_selectable_line_and_materializes_its_original_number() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.mount_root(&nsh_core::element::Root::of::<DeferredOrderedList>());
+    let batch = core.commit().expect("initial mount");
+    let texts = selectable_area_texts(&batch.items);
+    let mut copy_lines = Vec::new();
+    let mut pending_marker: Option<&str> = None;
+    for t in &texts {
+        if t.selectable == Some(false) {
+            pending_marker = Some(t.text.trim());
+            continue;
+        }
+        let marker = pending_marker.take();
+        for line in t.text.lines() {
+            if let Some(m) = marker {
+                copy_lines.push(format!("{m} {line}"));
+            } else {
+                copy_lines.push(line.to_owned());
+            }
+        }
+    }
+    let expected: Vec<String> = (0..240).map(|i| format!("{}. Entry {i}", i + 7)).collect();
+    assert_eq!(copy_lines, expected);
+    let marker_count = texts.iter().filter(|t| t.selectable == Some(false)).count();
+    assert!(
+        marker_count > 0 && marker_count < 120,
+        "{marker_count} markers mounted"
+    );
+
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DeferredOrderedList,
+    >()))
+    .unwrap();
+    app.wait_for("Entry 1").unwrap();
+    assert!(!app.shows("127."));
+    app.scroll("id:history", px(3450.)).unwrap();
+    app.wait_for("127.").unwrap();
+    assert!(app.shows("Entry 120"));
+    // A render of the rows again keeps the runs a scroll brought in.
+    app.press("label:Render again").unwrap();
+    app.settle();
+    assert!(app.shows("127."), "a shown run went back to its text");
+}
+
+#[test]
+fn a_list_under_the_threshold_mounts_every_row() {
+    let mut core = nsh_core::Core::new(nsh_core::ApproxTextEngine, Size::new(px(500.), px(350.)));
+    core.set_content_culling(false);
+    core.mount_root(&nsh_core::element::Root::of::<ShortList>());
+    let batch = core.commit().expect("initial mount");
+    let texts = selectable_area_texts(&batch.items);
+    let markers = texts.iter().filter(|t| t.selectable == Some(false)).count();
+    assert_eq!(markers, 95, "every item has its own marker row");
+}
+
 /// A text under a batch's selectable view: its content, its `userSelect`
 /// and its top in the view's points.
 struct AreaText {
@@ -1498,6 +1639,11 @@ fn selectable_area_texts(items: &[MountItem]) -> Vec<AreaText> {
                 match before.and_then(|b| kids.iter().position(|&id| id == b)) {
                     Some(at) => kids.insert(at, *child),
                     None => kids.push(*child),
+                }
+            }
+            MountItem::Remove { id } | MountItem::Delete { id } => {
+                for siblings in children.values_mut() {
+                    siblings.retain(|child| child != id);
                 }
             }
             MountItem::ViewProps { id, props } if props.selectable_view => area = Some(*id),
@@ -3019,4 +3165,261 @@ mod conversion_ids {
         let distinct: HashSet<_> = ids.keys().collect();
         assert_eq!(distinct.len(), ids.len());
     }
+}
+
+/// A paragraph with a link and `items` as its context menu; the presses
+/// and choices it reported, on screen.
+fn link_menu(items: Option<Vec<TextViewMenuItem>>) -> impl IntoElement {
+    let heard = signal(Vec::<String>::new());
+    let doc = text_view()
+        .markdown("Read [the guide](https://example.com/guide) today.")
+        .on_link_press(move |e: &TextViewLinkPressEvent| {
+            let line = format!("press {}", e.url);
+            heard.update(|h| h.push(line));
+        })
+        .on_context_menu_select(move |e: &TextViewContextMenuSelectEvent| {
+            let line = format!("{} {}", e.id, e.url.as_deref().unwrap_or("-"));
+            heard.update(|h| h.push(line));
+        });
+    let doc = match items {
+        Some(items) => doc.context_menu(items),
+        None => doc,
+    };
+    view()
+        .child(doc)
+        .child(text(move || format!("Heard: {}", heard.get().join(", "))))
+}
+
+#[component]
+fn DefaultLinkMenu() -> impl IntoElement {
+    link_menu(None)
+}
+
+#[component]
+fn AppLinkMenu() -> impl IntoElement {
+    link_menu(Some(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK).with_label("Open in Browser"),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new("quote").with_label("Quote"),
+    ]))
+}
+
+#[component]
+fn NoLinkMenu() -> impl IntoElement {
+    link_menu(Some(Vec::new()))
+}
+
+fn labels(app: &Headless) -> Vec<String> {
+    app.menu()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|e| e.label)
+        .collect()
+}
+
+#[test]
+fn a_right_click_on_a_link_offers_to_open_or_copy_it() {
+    let mut app = desktop::<DefaultLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert_eq!(labels(&app), ["Open Link", "Copy Link"]);
+    app.choose_menu_item("Copy Link").unwrap();
+    app.wait_for("Heard: copyLink https://example.com/guide")
+        .unwrap();
+    assert_eq!(
+        app.screen().clipboard(),
+        Some("https://example.com/guide"),
+        "the URL was copied"
+    );
+    // Open does what a press does: the app hears the press.
+    app.right_click("the guide").unwrap();
+    app.choose_menu_item("Open Link").unwrap();
+    app.wait_for(
+        "Heard: copyLink https://example.com/guide, press https://example.com/guide, openLink https://example.com/guide",
+    )
+    .unwrap();
+}
+
+#[test]
+fn text_outside_links_keeps_the_platforms_menu_by_default() {
+    let mut app = desktop::<DefaultLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("text:Read the guide today.").unwrap();
+    assert!(app.menu().is_none(), "no menu of the view's");
+}
+
+#[test]
+fn the_apps_items_join_the_menu_everywhere_and_report_where() {
+    let mut app = desktop::<AppLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert_eq!(labels(&app), ["Open in Browser", "Copy Link", "Quote"]);
+    app.choose_menu_item("Quote").unwrap();
+    app.wait_for("Heard: quote https://example.com/guide")
+        .unwrap();
+    // Outside the link: the app's item alone, with no URL.
+    app.right_click("text:Read the guide today.").unwrap();
+    assert_eq!(labels(&app), ["Quote"]);
+    app.choose_menu_item("Quote").unwrap();
+    app.wait_for("Heard: quote https://example.com/guide, quote -")
+        .unwrap();
+}
+
+#[test]
+fn no_items_leave_a_links_right_click_to_the_platform() {
+    let mut app = desktop::<NoLinkMenu>();
+    app.wait_for("the guide").unwrap();
+    app.right_click("the guide").unwrap();
+    assert!(app.menu().is_none());
+}
+
+#[component]
+fn DeferredMixedList() -> impl IntoElement {
+    let markdown = (0..350)
+        .map(|i| {
+            if i % 7 == 3 {
+                format!(
+                    "{}. A long entry {i} that wraps past the width of the view, with *emphasis*, **strong** text and `inline code` along the way to a second line",
+                    i + 1
+                )
+            } else {
+                format!("{}. Entry **{i}** with *style* and `code`", i + 1)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    scroll().size_full().test_id("history").child(
+        view()
+            .flex_col()
+            .child(view().h(px(1.0)).test_id("start"))
+            .child(text_view().markdown(markdown).selectable(true))
+            .child(view().h(px(1.0)).test_id("end")),
+    )
+}
+
+#[test]
+fn a_deferred_run_is_as_tall_as_its_rows() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        DeferredMixedList,
+    >()))
+    .unwrap();
+    app.wait_for("Entry 1 with style and code").unwrap();
+    // The distance from above the view to below it, before and after
+    // a scroll to the end shows every run.
+    let height = |app: &Headless| {
+        let screen = app.screen();
+        let start = screen.layout("id:start").unwrap().unwrap().bounds;
+        let end = screen.layout("id:end").unwrap().unwrap().bounds;
+        f32::from(end.origin.y - start.origin.y)
+    };
+    let deferred = height(&app);
+    app.scroll("id:history", px(20000.)).unwrap();
+    app.settle();
+    assert!(app.shows("340."), "every run is shown");
+    let shown = height(&app);
+    assert!(
+        (deferred - shown).abs() <= 1.0,
+        "deferred {deferred}pt, shown {shown}pt"
+    );
+}
+
+/// Images alone in aligned blocks: a centered `<p>`, a right-aligned one,
+/// and a README's `<div align="center">` around Markdown.
+#[component]
+fn AlignedImages() -> impl IntoElement {
+    view().w(px(300.0)).child(text_view().markdown(concat!(
+        "<p align=\"center\"><img src=\"https://example.com/a.png\" alt=\"Middle\" width=\"40\" height=\"10\"></p>\n\n",
+        "<p align=\"right\"><img src=\"https://example.com/b.png\" alt=\"End\" width=\"40\" height=\"10\"></p>\n\n",
+        "<div align=\"center\">\n\n# Title\n\n<img src=\"https://example.com/c.png\" alt=\"Logo\" width=\"40\" height=\"10\">\n\n</div>\n\n",
+        "<p><img src=\"https://example.com/d.png\" alt=\"Start\" width=\"40\" height=\"10\"></p>\n",
+    )))
+}
+
+#[test]
+fn images_line_up_as_their_block_aligns() {
+    let mut app = Headless::start(EngineConfig::new(
+        nsh_testing::windowed_root::<AlignedImages>(),
+    ))
+    .unwrap();
+    app.wait_for("label:Start").unwrap();
+    let x = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        let nodes = app.screen().layout_nodes();
+        nodes.iter().find(|n| n.id == id).unwrap().bounds
+    };
+    let start = x("label:Start");
+    let middle = x("label:Middle");
+    let end = x("label:End");
+    let logo = x("label:Logo");
+    assert_eq!(start.origin.x, px(0.0), "{start:?}");
+    let center = |b: Bounds<Points>| b.origin.x + b.size.width / 2.0;
+    assert!((center(middle) - px(150.0)).abs() < px(1.0), "{middle:?}");
+    assert!((center(logo) - px(150.0)).abs() < px(1.0), "{logo:?}");
+    assert!(
+        (end.origin.x + end.size.width - px(300.0)).abs() < px(1.0),
+        "{end:?}"
+    );
+}
+
+#[component]
+fn TextViewDragging() -> impl IntoElement {
+    let log = signal(String::new());
+    view()
+        .flex_1()
+        .items_start()
+        .child(
+            text_view()
+                .selectable(true)
+                .markdown("Hello dragging world")
+                .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                    log.update(|s| {
+                        if !s.is_empty() {
+                            s.push(';');
+                        }
+                        s.push_str(&format!("{}:{}", e.text, e.dragging));
+                    });
+                }),
+        )
+        .child(text(move || format!("Log {}", log.get())))
+}
+
+#[test]
+fn text_view_selection_change_forwards_dragging_state() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<TextViewDragging>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Hello dragging world").unwrap();
+    app.drag(
+        "Hello dragging world",
+        point(px(50.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let line = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Log "))
+        .expect("log text")
+        .trim_start_matches("Log ")
+        .to_string();
+    let events: Vec<(&str, bool)> = line
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (t, d) = item.rsplit_once(':').unwrap();
+            (t, d == "true")
+        })
+        .collect();
+    assert!(
+        events.iter().any(|(t, d)| !t.is_empty() && *d),
+        "expected TextView dragging=true mid-drag, got {events:?}"
+    );
+    let &(final_text, final_dragging) = events.last().expect("final event");
+    assert!(!final_text.is_empty(), "got {events:?}");
+    assert!(
+        !final_dragging,
+        "expected dragging=false after release, got {events:?}"
+    );
 }

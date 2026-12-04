@@ -94,9 +94,11 @@ pub(crate) fn mouse_event(
     clicks: isize,
     mods: NSEventModifierFlags,
 ) -> Option<Retained<NSEvent>> {
+    // Over an overlay's panel, the panel's: the system's pointer lands there.
+    let (window, at) = crate::popup::window_at(window, to_window(window, x, y));
     NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
         kind,
-        to_window(window, x, y),
+        at,
         mods,
         timestamp(),
         window.windowNumber(),
@@ -306,6 +308,8 @@ pub(crate) fn key_event(
     code: u16,
     flags: NSEventModifierFlags,
 ) {
+    // The window holding the focus: an overlay's panel ([`crate::popup`]).
+    let window = &*crate::popup::focus_window(window);
     let s = NSString::from_str(chars);
     for kind in [NSEventType::KeyDown, NSEventType::KeyUp] {
         let event = NSEvent::keyEventWithType_location_modifierFlags_timestamp_windowNumber_context_characters_charactersIgnoringModifiers_isARepeat_keyCode(
@@ -376,7 +380,7 @@ fn key_equivalent(window: &NSWindow, app: &NSApplication, event: &NSEvent) -> bo
     unsafe {
         match item.target() {
             Some(target) => app.sendAction_to_from(action, Some(&target), Some(&item)),
-            None => window
+            None => crate::popup::focus_window(window)
                 .firstResponder()
                 .is_some_and(|responder| responder.tryToPerform_with(action, Some(&item))),
         }

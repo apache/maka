@@ -18,8 +18,8 @@ use std::{
 
 use nsh_core::{
     EventKind, NodeId, Op, Prop, ROOT_ID,
+    actions::ActionKeymap,
     keymap::{KeyBinding, Keystroke, OverFocused, When, apple_keys},
-    platform::Idiom,
 };
 use rquickjs::qjs;
 
@@ -45,8 +45,6 @@ struct Options {
     when: When,
     repeat: bool,
     pass_through: bool,
-    fallback: bool,
-    within: Option<NodeId>,
     for_focus: bool,
     /// What it takes from the focused control (`overFocused`).
     over_focused: OverFocused,
@@ -69,39 +67,47 @@ enum Scope {
 pub(crate) struct Keymap {
     bindings: RefCell<Vec<Binding>>,
     next: Cell<u32>,
-    /// Latest native focus path, not a reactive signal.
-    focus_path: RefCell<Vec<NodeId>>,
+    /// The action keymap: the platform's defaults and the app's tables
+    /// (made on first use).
+    actions: RefCell<Option<ActionKeymap>>,
+    /// `onAction` handlers, oldest first.
+    handlers: RefCell<Vec<ActionHandler>>,
+    /// The keystrokes sent for actions, by `id - ACTION_IDS`.
+    action_keys: RefCell<Vec<nsh_core::keymap::Keystroke>>,
 }
+
+/// An `onAction` handler.
+struct ActionHandler {
+    id: u32,
+    name: String,
+    handler: V,
+}
+
+/// The first id of the bindings sent for actions (`keymap.bind`'s own ids
+/// stay below it).
+const ACTION_IDS: u32 = 1 << 30;
 
 impl Keymap {
     /// Frees the handlers (the state is unregistered).
     pub(crate) fn free_all(&self) {
         self.bindings.borrow_mut().clear();
+        self.handlers.borrow_mut().clear();
     }
+}
+
+/// Runs `f` on the action keymap, made with the platform's defaults first.
+fn with_actions<T>(cx: Ctx, f: impl FnOnce(&mut ActionKeymap) -> T) -> T {
+    let k = keymap(cx);
+    let mut actions = k.actions.borrow_mut();
+    let actions = actions.get_or_insert_with(|| {
+        ActionKeymap::defaults(os(cx), crate::env::current(cx).apple_keyboard)
+    });
+    f(actions)
 }
 
 fn keymap<'a>(cx: Ctx) -> &'a Keymap {
     // SAFETY: a projection of the state's field, by shared reference.
     unsafe { &(*crate::state::state(cx)).keymap }
-}
-
-/// Replaces the host projection without entering application code.
-pub(crate) fn set_focus_path(cx: Ctx, path: &[NodeId]) {
-    let mut current = keymap(cx).focus_path.borrow_mut();
-    current.clear();
-    current.extend_from_slice(path);
-}
-
-fn scoped_node(cx: Ctx, value: Raw, operation: &str) -> R<NodeId> {
-    let environment = crate::env::current(cx);
-    if !environment.native_focus_scopes && environment.idiom != Idiom::Terminal {
-        return Err(type_error(
-            cx,
-            &format!("{operation}: requires native focus scopes"),
-        ));
-    }
-    crate::dom::node_id(cx, value)
-        .ok_or_else(|| type_error(cx, &format!("{operation}: expected a ViewRef")))
 }
 
 fn os(cx: Ctx) -> nsh_core::platform::Os {
@@ -123,16 +129,18 @@ fn make(cx: Ctx) -> Raw {
         js::define(cx, obj.raw(), "bind", bind, true)?;
         let label = js::function(cx, c"label", label, 1)?;
         js::define(cx, obj.raw(), "label", label, true)?;
-        let focused = js::function(cx, c"focusedWithin", focused_within, 1)?;
-        js::define(cx, obj.raw(), "focusedWithin", focused, true)?;
+        let load = js::function(cx, c"load", load, 1)?;
+        js::define(cx, obj.raw(), "load", load, true)?;
+        let on_action = js::function(cx, c"onAction", on_action, 2)?;
+        js::define(cx, obj.raw(), "onAction", on_action, true)?;
         Ok(obj)
     })();
     made.map_or(qjs::JS_EXCEPTION, V::take)
 }
 
 /// The options: `when` (`undefined`, `"always"` or `"notEditing"`),
-/// `repeat`, `passThrough`, `fallback`, `within`, `forFocus`, `overFocused`
-/// (a boolean or `"pointer"`) and `scope` (`"app"` or `"window"`).
+/// `repeat`, `passThrough`, `forFocus`, `overFocused` (a boolean or
+/// `"pointer"`) and `scope` (`"app"` or `"window"`).
 fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
     if js::is_nullish(options) {
         return Ok(Options::default());
@@ -142,18 +150,6 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
     }
     let repeat = js::to_bool(cx, js::get(cx, options, "repeat")?.raw());
     let pass_through = js::to_bool(cx, js::get(cx, options, "passThrough")?.raw());
-    let fallback = js::to_bool(cx, js::get(cx, options, "fallback")?.raw());
-    let environment = crate::env::current(cx);
-    if fallback && !environment.fallback_key_bindings && environment.idiom != Idiom::Terminal {
-        return Err(type_error(
-            cx,
-            "keymap.bind fallback: requires native fallback keyboard shortcuts",
-        ));
-    }
-    let node = js::get(cx, options, "within")?;
-    let within = (!node.is_undefined())
-        .then(|| scoped_node(cx, node.raw(), "keymap.bind within"))
-        .transpose()?;
     let for_focus = js::to_bool(cx, js::get(cx, options, "forFocus")?.raw());
     let over = js::get(cx, options, "overFocused")?;
     // SAFETY: an inline tag check.
@@ -197,8 +193,6 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
             when: When::Auto,
             repeat,
             pass_through,
-            fallback,
-            within,
             for_focus,
             over_focused,
             scope,
@@ -218,20 +212,10 @@ fn parse_options(cx: Ctx, options: Raw) -> R<Options> {
         when,
         repeat,
         pass_through,
-        fallback,
-        within,
         for_focus,
         over_focused,
         scope,
     })
-}
-
-native! {
-    /// Reads the last native focus path without tracking a dependency.
-    fn focused_within(cx, _this, args) {
-        let node = scoped_node(cx, args.get(0), "keymap.focusedWithin")?;
-        Ok(V::bool(keymap(cx).focus_path.borrow().contains(&node)))
-    }
 }
 
 native! {
@@ -251,6 +235,15 @@ native! {
     /// options?)`: returns a function that removes the bindings.
     fn bind(cx, _this, args) {
         let first = args.get(0);
+        // `bind(keystroke, action | null, { context })`: a binding of the
+        // action keymap.
+        // SAFETY: an inline tag check.
+        let second = args.get(1);
+        if !js::is_object(first)
+            && unsafe { qjs::JS_IsString(second) || qjs::JS_IsNull(second) }
+        {
+            return bind_action(cx, first, second, args.get(2));
+        }
         let (pairs, options) = if js::is_object(first) && !js::is_function(cx, first) {
             (js::record(cx, first)?, args.get(1))
         } else {
@@ -332,13 +325,102 @@ native! {
     }
 }
 
+/// `bind(keystroke, action | null, { context? })`.
+fn bind_action(cx: Ctx, keys: Raw, action: Raw, options: Raw) -> R<V> {
+    let keys = js::to_string(cx, keys)?;
+    let action = if js::is_nullish(action) {
+        None
+    } else {
+        let name = js::to_string(cx, action)?;
+        Some(
+            nsh_core::actions::Action::new(&name)
+                .map_err(|e| type_error(cx, &format!("keymap.bind: {e}")))?,
+        )
+    };
+    let context = if js::is_nullish(options) {
+        None
+    } else {
+        let context = js::get(cx, options, "context")?;
+        if js::is_nullish(context.raw()) {
+            None
+        } else {
+            Some(js::to_string(cx, context.raw())?)
+        }
+    };
+    with_actions(cx, |a| a.bind(&keys, action, context.as_deref()))
+        .map_err(|e| type_error(cx, &format!("keymap.bind: {e}")))?;
+    send(cx)?;
+    Ok(V::undefined())
+}
+
+native! {
+    /// `load(json)`: loads a keymap table (a JSON string or the value) over
+    /// the defaults and the tables loaded before.
+    fn load(cx, _this, args) {
+        let value = args.get(0);
+        // SAFETY: an inline tag check.
+        let json = if unsafe { qjs::JS_IsString(value) } {
+            js::to_string(cx, value)?
+        } else {
+            json_stringify(cx, value)?
+        };
+        with_actions(cx, |a| a.load_json(&json))
+            .map_err(|e| type_error(cx, &format!("keymap.load: {e}")))?;
+        send(cx)?;
+        Ok(V::undefined())
+    }
+}
+
+native! {
+    /// `onAction(name, handler)`: runs `handler` when a key runs the action;
+    /// returns a function that removes it.
+    fn on_action(cx, _this, args) {
+        let name = js::to_string(cx, args.get(0))?;
+        nsh_core::actions::Action::new(&name)
+            .map_err(|e| type_error(cx, &format!("keymap.onAction: {e}")))?;
+        let handler = args.get(1);
+        if !js::is_function(cx, handler) {
+            return Err(type_error(cx, "keymap.onAction: the handler is not a function"));
+        }
+        let k = keymap(cx);
+        let id = k.next.get() + 1;
+        k.next.set(id);
+        let was_empty = k.bindings.borrow().is_empty() && k.handlers.borrow().is_empty();
+        k.handlers.borrow_mut().push(ActionHandler {
+            id,
+            name,
+            handler: V::dup(cx, handler),
+        });
+        if was_empty {
+            let on = js::function(cx, c"onKeyCommand", on_key_command, 1)?;
+            crate::dom::set_handler(cx, ROOT_ID, EventKind::KeyCommand, on.raw())
+                .map_err(|_| js::Throw)?;
+        }
+        send(cx)?;
+        let remove = closure(cx, Vec::new(), move |cx, _, _| {
+            let gone: Vec<ActionHandler> = keymap(cx)
+                .handlers
+                .borrow_mut()
+                .extract_if(.., |h| h.id == id)
+                .collect();
+            if !gone.is_empty() {
+                drop(gone);
+                send(cx)?;
+            }
+            Ok(V::undefined())
+        })?;
+        undo_with_owner(cx, &remove);
+        Ok(remove)
+    }
+}
+
 /// Removes the bindings with ids in `ids` (once: later calls find none).
 fn unbind(cx: Ctx, ids: std::ops::Range<u32>) -> R<()> {
     let k = keymap(cx);
     let (gone, empty) = {
         let mut bindings = k.bindings.borrow_mut();
         let gone: Vec<Binding> = bindings.extract_if(.., |b| ids.contains(&b.id)).collect();
-        (gone, bindings.is_empty())
+        (gone, bindings.is_empty() && k.handlers.borrow().is_empty())
     };
     if gone.is_empty() {
         return Ok(());
@@ -368,23 +450,43 @@ pub(crate) fn undo_with_owner(cx: Ctx, unbind: &V) {
 
 /// Sends the table to the platform.
 fn send(cx: Ctx) -> R<()> {
-    let table = keymap(cx)
-        .bindings
-        .borrow()
-        .iter()
-        .map(|b| {
-            let mut binding = KeyBinding::new(b.id, b.keystroke, b.options.when, b.options.repeat)
-                .passing_through(b.options.pass_through)
-                .focus_keys(b.options.for_focus)
-                .over_focused(b.options.over_focused);
-            binding.fallback = b.options.fallback;
-            binding.within = b.options.within;
-            match b.window {
-                Some(window) => binding.in_window(window),
-                None => binding,
-            }
+    // The keystrokes whose root action has a handler. Contexts come from
+    // the focus chain; until elements carry them, only root bindings (no
+    // context) fire here.
+    let k = keymap(cx);
+    let action_keys: Vec<nsh_core::keymap::Keystroke> = if k.handlers.borrow().is_empty() {
+        Vec::new()
+    } else {
+        let handlers = k.handlers.borrow();
+        with_actions(cx, |a| {
+            a.keystrokes()
+                .into_iter()
+                .filter(|key| {
+                    a.resolve(key, &[])
+                        .is_some_and(|action| handlers.iter().any(|h| h.name == action.name()))
+                })
+                .collect()
         })
+    };
+    let mut table: Vec<KeyBinding> = action_keys
+        .iter()
+        .enumerate()
+        .map(|(i, key)| KeyBinding::new(ACTION_IDS + i as u32, *key, When::Auto, false))
         .collect();
+    *k.action_keys.borrow_mut() = action_keys;
+    let bindings = keymap(cx).bindings.borrow();
+    let views = bindings.iter().map(|b| {
+        let binding = KeyBinding::new(b.id, b.keystroke, b.options.when, b.options.repeat)
+            .passing_through(b.options.pass_through)
+            .focus_keys(b.options.for_focus)
+            .over_focused(b.options.over_focused);
+        match b.window {
+            Some(window) => binding.in_window(window),
+            None => binding,
+        }
+    });
+    table.extend(views);
+    drop(bindings);
     let op = Op::SetProp {
         id: ROOT_ID,
         prop: Prop::Keymap(Arc::new(nsh_core::keymap::Keymap::new(table))),
@@ -404,6 +506,9 @@ unsafe extern "C" fn on_key_command(
     let args = unsafe { Args::new(argc, argv) };
     let run = || -> R<V> {
         let id = js::to_number(cx, args.get(0))? as u32;
+        if id >= ACTION_IDS {
+            return run_action(cx, id - ACTION_IDS);
+        }
         let found = keymap(cx)
             .bindings
             .borrow()
@@ -421,6 +526,67 @@ unsafe extern "C" fn on_key_command(
     run().map_or(qjs::JS_EXCEPTION, V::take)
 }
 
+/// Runs the handlers of the action the `index`th action keystroke runs,
+/// newest first, with `{ action, args, keystroke }`.
+fn run_action(cx: Ctx, index: u32) -> R<V> {
+    let k = keymap(cx);
+    let Some(key) = k.action_keys.borrow().get(index as usize).copied() else {
+        return Ok(V::undefined());
+    };
+    let Some(action) = with_actions(cx, |a| a.resolve(&key, &[]).cloned()) else {
+        return Ok(V::undefined());
+    };
+    let handler = k
+        .handlers
+        .borrow()
+        .iter()
+        .rev()
+        .find(|h| h.name == action.name())
+        .map(|h| h.handler.clone_ref());
+    let Some(handler) = handler else {
+        return Ok(V::undefined());
+    };
+    let event = js::new_object(cx)?;
+    js::define(
+        cx,
+        event.raw(),
+        "action",
+        js::string(cx, action.name())?,
+        true,
+    )?;
+    let args = match action.args() {
+        Some(args) => json_parse(cx, &args.to_string())?,
+        None => V::undefined(),
+    };
+    js::define(cx, event.raw(), "args", args, true)?;
+    js::define(
+        cx,
+        event.raw(),
+        "keystroke",
+        js::string(cx, &key.to_string())?,
+        true,
+    )?;
+    js::call(cx, handler.raw(), UNDEFINED, &[event.raw()])
+}
+
+fn json_parse(cx: Ctx, text: &str) -> R<V> {
+    let mut bytes = text.as_bytes().to_vec();
+    let len = bytes.len();
+    bytes.push(0);
+    // SAFETY: a NUL-terminated buffer of `len` bytes.
+    V::checked(cx, unsafe {
+        qjs::JS_ParseJSON(cx, bytes.as_ptr().cast(), len as _, c"<keymap>".as_ptr())
+    })
+}
+
+fn json_stringify(cx: Ctx, value: Raw) -> R<String> {
+    // SAFETY: a borrowed value; the result is a new reference.
+    let text = V::checked(cx, unsafe {
+        qjs::JS_JSONStringify(cx, value, UNDEFINED, UNDEFINED)
+    })?;
+    js::to_string(cx, text.raw())
+}
+
 /// `nsh/keymap`'s exports.
 pub(crate) const EXPORTS: &[Item] = &[(
     "keymap",
@@ -432,7 +598,25 @@ pub(crate) const EXPORTS: &[Item] = &[(
 )];
 
 /// `nsh/keymap`'s types.
-pub(crate) const TYPES: &str = r#"export interface KeyBindingOptions {
+pub(crate) const TYPES: &str = r#"/** A section of a keymap table (`keymap.load`). */
+export interface KeymapSection {
+  /** The focus chain predicate (`"Editor"`, `"Select && open"`); none: the root. */
+  context?: string;
+  /** Keystrokes and the action each runs: a name, `[name, args]`, or `null` to unbind. */
+  bindings: Record<string, string | [string, unknown] | null>;
+}
+
+/** What an action handler gets. */
+export interface ActionEvent {
+  /** The action's name (`"editor::Rename"`). */
+  action: string;
+  /** Its arguments from the keymap, if any. */
+  args?: any;
+  /** The keystroke that ran it. */
+  keystroke: string;
+}
+
+export interface KeyBindingOptions {
   /** When the binding fires while a text input (or a web view) has the
    * keyboard focus. By default it does unless the input uses the keystroke
    * itself: keys that type, move the caret or delete, and select all, cut,
@@ -446,14 +630,6 @@ pub(crate) const TYPES: &str = r#"export interface KeyBindingOptions {
    * (default false: the platform consumes the key). A binding of `"tab"`
    * that closes a popup lets the focus move on as Tab moves it. */
   passThrough?: boolean;
-  /** Run only after native controls, editing, selection and navigation leave
-   * the key unhandled. Regular bindings keep their earlier priority.
-   * Supported by native desktop and terminal backends; throws without host support. */
-  fallback?: boolean;
-  /** Fires while native keyboard focus is on this node or a descendant.
-   * A nonmatching scope leaves older bindings and native defaults eligible.
-   * Throws when the host does not support native focus scopes. */
-  within?: ViewRef;
   /** The keys of the view that has the keyboard focus (default false). A
    * plain Return or Space (Shift allowed) presses the focused control
    * (`onPress`), and other bindings of those keys give way to it; a
@@ -490,12 +666,12 @@ pub(crate) const TYPES: &str = r#"export interface KeyBindingOptions {
   scope?: "app" | "window";
 }
 
-/** The app's keyboard shortcuts: on desktop and terminal backends, the web,
- * and iOS and Android with a hardware keyboard. A keystroke is modifiers and a key joined by
+/** The app's keyboard shortcuts: on the desktops, the web, and iOS and
+ * Android with a hardware keyboard. A keystroke is modifiers and a key joined by
  * `+`, in any case (lowercase is the recommended style; a capital letter is
  * the same key, not Shift): `"mod+k"`, `"ctrl+shift+p"`, `"alt+enter"`, `"escape"`,
  * `"f5"`, `"mod+plus"`. Modifiers: `mod` (`cmdorctrl`): Command on Apple
- * graphical platforms (and in a browser on one), Control in terminals and elsewhere, for the app's own shortcuts; `cmd`
+ * platforms (and in a browser on one), Control elsewhere, for the app's own shortcuts; `cmd`
  * (`command`, `meta`, `super`, `win`), `ctrl` (`control`), `alt` (`option`,
  * `opt`), `shift`. Keys: the character a key types on the US layout without
  * Shift (`k`, `1`, `/`, `[`; `"shift+/"` for `?`), `plus` (`=`), `minus`
@@ -515,15 +691,25 @@ export interface Keymap {
   /** Binds each keystroke of `bindings` to its handler, which gets
    * `{ keystroke }` as written; returns a function that removes them all. */
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
+  /** Binds `keystroke` to the named action (`"editor::Rename"`) over the
+   * defaults and the tables loaded before; `null` unbinds it. `context` is a
+   * predicate on the focus chain (`"Editor"`, `"Editor && !read_only"`); none
+   * binds it at the root. */
+  bind(keystroke: string, action: string | null, options?: { context?: string }): void;
+  /** Loads a keymap table (an array, or its JSON text) over the platform's
+   * defaults and the tables loaded before: `[{ context?: "Editor",
+   * bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1
+   * }], "mod+shift+z": null } }]`. The same keystroke in the same context
+   * rebinds it, `null` unbinds it. Throws on an invalid table, keeping none of it. */
+  load(table: string | KeymapSection[]): void;
+  /** Runs `handler` when a key runs the action `name`; returns a function
+   * that removes it. A handler added while a component renders is removed
+   * with the component; the newest handler of an action runs. */
+  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
   /** `keystroke` as menus and hints show it where the app runs: `"⇧⌘L"` on
    * Apple platforms (and in a browser on one), `"Ctrl+Shift+L"` elsewhere,
    * for `"mod+shift+l"`; `"⌃⇧L"` in a macOS terminal that cannot report
    * Command, where Ctrl stands in for it. Throws on an invalid keystroke. */
   label(keystroke: string): string;
-  /** Reads the latest host-reported native focus path.
-   * Includes the node itself and its descendants; false with no focus.
-   * This read is not reactive and does not subscribe to focus changes.
-   * Throws without host support or for a value other than ViewRef. */
-  focusedWithin(node: ViewRef): boolean;
 }
 "#;
