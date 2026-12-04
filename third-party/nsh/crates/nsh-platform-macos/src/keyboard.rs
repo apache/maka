@@ -276,7 +276,7 @@ fn move_into(surface: &Surface, input: &NshView, event: &NSEvent) -> bool {
     let Some(window) = event.window(surface.mtm) else {
         return false;
     };
-    window
+    crate::popup::focus_window(&window)
         .firstResponder()
         .and_then(|r| r.downcast::<NSView>().ok())
         .is_some_and(|editor| {
@@ -306,7 +306,7 @@ fn type_into(surface: &Surface, event: &NSEvent) {
     let Some(window) = event.window(surface.mtm) else {
         return;
     };
-    if let Some(responder) = window.firstResponder() {
+    if let Some(responder) = crate::popup::focus_window(&window).firstResponder() {
         // SAFETY: the responder's own key handling, on the main thread.
         let _: () = unsafe { objc2::msg_send![&*responder, keyDown: event] };
     }
@@ -422,7 +422,7 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     // Nothing focused (the window itself, or the root, is the first
     // responder): the window's root hears the key and it bubbles from
     // there, as a browser reports it at `document.body`.
-    let Some(responder) = window.firstResponder() else {
+    let Some(responder) = crate::popup::focus_window(&window).firstResponder() else {
         return Some(root);
     };
     let Some(ns) = responder.downcast_ref::<NSView>() else {
@@ -433,7 +433,7 @@ fn focused(surface: &Surface, event: &NSEvent) -> Option<NshView> {
     if ns == root.ns() {
         return Some(root);
     }
-    if !ns.isDescendantOf(root.ns()) {
+    if !crate::view::is_descendant(ns, root.ns()) {
         return None;
     }
     let view = NshView::from_ns(ns)?;

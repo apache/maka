@@ -282,7 +282,11 @@ impl EditorState {
             return Err(StateError::MismatchedTransaction);
         }
         if tr.doc_changed() {
-            check(tr.doc())?;
+            // The state's document is valid: what the edit kept of it is
+            // not checked again.
+            tr.doc()
+                .check_changed(&self.0.doc)
+                .map_err(|error| StateError::Invalid(error.to_string()))?;
         }
         let selection = tr.selection();
         let stored_marks = if selection.cursor().is_some() {

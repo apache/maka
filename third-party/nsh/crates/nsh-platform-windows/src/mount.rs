@@ -31,7 +31,7 @@ impl Views {
         self.0.borrow_mut().insert(id, view);
     }
 
-    fn remove(&self, id: NodeId) -> Option<NshView> {
+    pub(crate) fn remove(&self, id: NodeId) -> Option<NshView> {
         self.0.borrow_mut().remove(&id)
     }
 
@@ -53,6 +53,10 @@ pub(crate) struct Mounter {
     pub(crate) layout_animation: Option<LayoutAnimation>,
     /// The surface lays out right to left.
     pub(crate) rtl: bool,
+    /// The inputs whose value from JS this batch dropped as stale: a
+    /// selection JS set with it in the batch is stale too (its offsets are
+    /// for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
 }
 
 impl Mounter {
@@ -65,6 +69,7 @@ impl Mounter {
             terminal_windows: FxHashSet::default(),
             layout_animation: None,
             rtl: false,
+            stale_values: Vec::new(),
         }
     }
 
@@ -91,9 +96,12 @@ impl Mounter {
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.layout_animation = None;
         crate::text_input::end_batch(surface);
+        self.stale_values.clear();
         crate::selectable_view::end_batch(surface);
         crate::navigation::end_batch(surface);
         crate::system::end_batch(surface);
+        // Overlays shown, moved or gone: their popup windows follow.
+        crate::popup::sync(surface);
     }
 
     fn get(&self, id: NodeId) -> Option<NshView> {
@@ -170,7 +178,6 @@ impl Mounter {
             }
             MountItem::Remove { id } => {
                 if let Some(view) = &self.get(*id) {
-                    crate::input::removing(surface, view);
                     crate::text_input::removing(surface, view);
                     crate::input::removed(surface, view);
                     crate::navigation::removing(surface, view);
@@ -184,7 +191,6 @@ impl Mounter {
                 self.terminal_windows.remove(id);
                 crate::file_drop::deleted(surface, *id);
                 if let Some(view) = self.views.remove(*id) {
-                    crate::input::removing(surface, &view);
                     crate::text_input::removing(surface, &view);
                     crate::input::removed(surface, &view);
                     crate::navigation::removing(surface, &view);
@@ -237,10 +243,10 @@ impl Mounter {
                         crate::native::resized(view)
                     }
                     ViewKind::Image => {
-                        crate::shader::resized(surface, view);
+                        crate::shader::resized(view);
                         crate::image::resized(surface, view);
                     }
-                    _ => crate::shader::resized(surface, view),
+                    _ => crate::shader::resized(view),
                 }
             }
             MountItem::ViewStyle { id, style } => {
@@ -266,6 +272,7 @@ impl Mounter {
                 if let Some(view) = &self.get(*id) {
                     let old = view.state().text.as_ref().map(|t| t.text.clone());
                     crate::text::set(view, text, layout, *content);
+                    crate::input::text_changed(surface, view);
                     if let Some(old) = old {
                         crate::transition::text_changed(surface, view, &old, text);
                     }
@@ -390,8 +397,10 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(view) = &self.get(*id) {
-                    crate::text_input::value(view, text, *count);
+                if let Some(view) = &self.get(*id)
+                    && crate::text_input::value(view, text, *count)
+                {
+                    self.stale_values.push(*id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -436,7 +445,7 @@ impl Mounter {
                             surface.chrome.labels.replace((**labels).clone());
                         }
                         DesktopCommand::SetQuitOnRequest(quit) => {
-                            crate::chrome::set_quit_on_request(surface, *quit);
+                            crate::quit_request::set_listening(surface, *quit);
                         }
                         DesktopCommand::Quit => surface.terminal_quit.set(true),
                         _ => {}
@@ -502,13 +511,19 @@ impl Mounter {
                 }
                 _ => {}
             },
+            // A view that is not an input lets go of its own focus only: a
+            // field editing elsewhere keeps it. The root (`dismiss_keyboard`)
+            // ends any editing.
             Command::Blur => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::blur(view),
-                Some(view) if view.id() != ROOT_ID && crate::keyboard::blur(surface, view) => {}
-                _ => crate::text_input::blur_all(surface),
+                Some(view) if id != ROOT_ID => crate::keyboard::blur(surface, view),
+                _ if id == ROOT_ID => crate::text_input::blur_all(surface),
+                _ => {}
             },
             Command::SetSelection { start, end } => {
-                if let Some(view) = view {
+                if let Some(view) = view
+                    && !self.stale_values.contains(&id)
+                {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
@@ -554,6 +569,9 @@ impl Mounter {
             | Command::GoForward
             | Command::StopLoading
             | Command::InjectJavaScript(_)
+            | Command::Evaluate { .. }
+            | Command::CancelEvaluate { .. }
+            | Command::SendInput(_)
             | Command::PostMessage(_)
             | Command::Load(_)
             | Command::WebViewRequest(_)

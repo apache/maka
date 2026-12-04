@@ -86,7 +86,7 @@ fn more_button() -> impl IntoElement {
 - `anchor` 是一个视图（一个 `ref`）、根视图坐标系中的一个 `Point`（`{ x, y }`），即触摸的 `pageX` / `pageY`（显示在指针位置的菜单），或那里的一个 `Bounds`（`{ origin, size }`）：输入框的光标（`onCaretMove` 的 `pageBounds`），输入内容的候选在那里打开。
 - `placement` 是它所在的一侧：`"top"`、`"bottom"`（默认）、`"left"` 或 `"right"`。这一侧放不下而另一侧放得下时，它会去另一侧；两侧都放不下时，它会去空间更大的一侧。
 - `align` 决定它沿这一侧如何对齐：`"start"`、`"center"`（默认）或 `"end"`。在锚点上方和下方时，start 和 end 跟随布局方向：start 是左边缘，在从右到左的布局中是右边缘。
-- `offset` 是锚点与浮层之间的间距；`margin` 是它与安全区边缘保持的距离，它始终位于安全区之内：放不下时会沿所在一侧滑动。它也在这片区域里排版，比区域更宽的内容（如一段文字）会在其中换行，它的百分比尺寸和 inset（`w-full`、`max-w-[50%]`）也相对这片区域。
+- `offset` 是锚点与浮层之间的间距；`margin` 是它与安全区边缘保持的距离，它始终位于安全区之内：放不下时会沿所在一侧滑动。它也在这片区域里排版，比区域更宽的内容（如一段文字）会在其中换行，它的百分比尺寸和 inset（`w-full`、`max-w-[50%]`）也相对这片区域。在桌面平台上，这片区域是窗口所在屏幕除去任务栏、菜单栏或程序坞的部分：带锚点的浮层可以伸出窗口边缘，和系统自己的菜单一样（见平台说明）。
 
 锚定的浮层会跟随锚点：锚点滚动、移动或改变尺寸时，浮层会在 NSH 布局它的同一帧里随之移动。`onPosition` 告诉你它放在了哪里，这样箭头可以指向锚点，较长的菜单可以限制自己的高度：
 
@@ -109,7 +109,7 @@ fn more_button() -> impl IntoElement {
 浮层报告通常会关闭弹出层的操作，由你来决定是否关闭：
 
 - 手指或鼠标按键在浮层、它的锚点以及它内部的浮层之外按下时，触发 `onPressOutside`。这次按压会继续传给下面的内容。
-- 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给监听它的最上层浮层。它先于页面和 `BackHandler` 收到这些按键。
+- 按下 Escape、Android 返回键或在 iOS 上使用 VoiceOver 的退出手势时触发 `onCancel`，只发给监听它的最上层浮层。它先于页面和 `BackHandler` 收到这些按键。在浮层之上打开的 [Dialog](./dialog.md) 会先收到这些按键；上面不再有打开的对话框时，浮层才会再次收到。
 
 要挡住弹出层后面的屏幕，在它下面再放一个 `class="inset-0"`、带有关闭两者的 `onPress` 的浮层：[Sheet](./sheet.md) 和 [Popover](./popover.md) 在手机上的呈现方式就是这样实现的。
 
@@ -123,7 +123,7 @@ fn more_button() -> impl IntoElement {
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | 它位于锚点的哪一侧。 |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"center"` | 它沿这一侧如何与锚点对齐。 |
 | `offset` | `.offset(px(..))` | `number` | `0` | 锚点与浮层之间的间距。 |
-| `margin` | `.margin(px(..))` | `number` | `0` | 它与安全区边缘保持的距离。 |
+| `margin` | `.margin(px(..))` | `number` | `0` | 它与安全区边缘保持的距离（在桌面平台上是屏幕工作区的边缘）。 |
 | `children` | `.child(..)` | `JSX.Element` | 无 | 它显示的内容。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<ViewStyle>` | 无 | 它的外观，以及没有锚点时它的位置。 |
 
@@ -145,4 +145,7 @@ fn more_button() -> impl IntoElement {
 
 - 每个平台都把浮层显示为窗口（或对话框）根视图中的原生视图，与周围的视图一样绘制和进行命中测试：UIKit、Android 视图、AppKit、GTK、Win32、GPUI 和 DOM。
 - [Dialog](./dialog.md) 中的浮层显示在该对话框里，位于其内容之上。
-- 浮层始终在自己的窗口内：超出窗口边缘的菜单会滑回窗口之内。
+- 在 Windows、macOS 和 Linux 上，窗口中带锚点的浮层（菜单、弹出框、选择框的列表、工具提示）显示在窗口上方一个独立的弹出窗口里，因此可以伸出窗口边缘，直到屏幕边缘，和系统菜单一样。其余一切仍属于原窗口：键盘焦点留在原窗口，点击、滚轮和指针位置都按原窗口中的同一位置处理。点击窗口标题栏或其他应用，算作点在浮层之外（`onPressOutside`）。它的阴影和圆角会叠在后面的内容之上，点在阴影上的操作会落到下面的内容上。
+- 在 Linux 上，弹出窗口由合成器放置，和系统菜单一样：NSH 按你给的一侧和对齐方式请求位置，合成器为了让它留在屏幕内可能把它翻到另一侧或沿边滑动；`onPosition` 会报告它最终的位置。在没有合成管理器的 X11 桌面上无法显示透明的阴影，浮层会留在窗口内。
+- 嵌入在其他应用窗口中的应用，浮层同样可以伸出那个窗口（[Windows](../docs/windows.md#嵌入-win32-应用)、[macOS](../docs/macos.md#嵌入-mac-应用)、[Linux](../docs/linux.md#嵌入-gtk-应用)）。
+- 在其他平台上，浮层始终在自己的窗口内：超出窗口边缘的菜单会滑回窗口之内。

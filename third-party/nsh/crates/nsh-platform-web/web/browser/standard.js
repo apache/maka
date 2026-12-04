@@ -1,7 +1,7 @@
 import path from "./path.js";
 import * as buffer from "./buffer.js";
 const { Buffer } = buffer;
-const bytes = (value, encoding) => typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(value);
+const bytes = (value, encoding) => typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 export function createStandard(invoke, live) {
   const nativeCrypto = globalThis.crypto;
   const finalizers = new FinalizationRegistry(id => { if (live()) invoke(905, [id]); });
@@ -25,7 +25,7 @@ export function createStandard(invoke, live) {
   const randomFillSync = (target, offset = 0, count = target.byteLength - offset) => {
     size(offset); size(count);
     if (offset + count > target.byteLength) throw new RangeError("random fill exceeds buffer");
-    const view = new Uint8Array(target.buffer, target.byteOffset + offset, count);
+    const view = new Uint8Array(target.buffer ?? target, (target.byteOffset ?? 0) + offset, count);
     for (let at = 0; at < view.length; at += 65536) nativeCrypto.getRandomValues(view.subarray(at, at + 65536));
     return target;
   };

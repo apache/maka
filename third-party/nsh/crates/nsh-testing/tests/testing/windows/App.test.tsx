@@ -113,6 +113,42 @@ test("a window's picture needs a real platform, as the main window's does", asyn
   await expect(() => app.window("main").screenshot()).rejects.toThrow("needs a real platform");
 });
 
+test("a window stays the same window while `open` runs again and stays true", async () => {
+  const app = await open("./Reopen.tsx", DESKTOP);
+  await app.waitFor("In kept");
+  for (let i = 0; i < 5; i++) await app.press("id:bump");
+  expect(app.texts()).toContain("refs: plain=1 memo=1 other=1 kept=1");
+  expect(app.texts()).toContain("mounts: plain=1 memo=1 other=1 kept=1");
+  expect(app.windowIds()).toEqual(["main", "plain", "memo", "other", "kept"]);
+});
+
+test("a window the user closed stays closed while `open` stays true", async () => {
+  const app = await open("./Reopen.tsx", DESKTOP);
+  await app.waitFor("In kept");
+  await app.window("plain").pressClose();
+  await app.waitFor("In plain", { state: "gone" });
+  for (let i = 0; i < 2; i++) await app.press("id:bump");
+  expect(app.window("plain").state()).toBe(null);
+  expect(app.texts()).toContain("refs: plain=1 memo=1 other=1 kept=1");
+
+  // The app follows the close, and its next `open` opens a new window.
+  await app.window("kept").pressClose();
+  await app.waitFor("In kept", { state: "gone" });
+  await app.press("id:bump");
+  expect(app.window("kept").state()).toBe(null);
+  await app.press("id:reopen");
+  await app.waitFor("In kept");
+  expect(app.texts()).toContain("refs: plain=1 memo=1 other=1 kept=2");
+  expect(app.texts()).toContain("mounts: plain=1 memo=1 other=1 kept=2");
+});
+
+test("off the desktops a window's content stays while `open` runs again and stays true", async () => {
+  const app = await open("./Reopen.tsx", { platform: "ios" });
+  await app.waitFor("In kept");
+  for (let i = 0; i < 5; i++) await app.press("id:bump");
+  expect(app.texts()).toContain("mounts: plain=1 memo=1 other=1 kept=1");
+});
+
 test("off the desktops an app has no windows of its own", async () => {
   const app = await open("./App.tsx", { platform: "ios" });
   expect(() => app.window("main").state()).toThrow("no windows of its own");

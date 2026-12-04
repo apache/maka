@@ -10,6 +10,7 @@
 //! its parent's children did not move since (`known_position`).
 
 use super::{Core, Key, Kind, NO_KEY, Positional, dirty, disabling_changes};
+use crate::geometry::Corners;
 use crate::{
     element::JsEvent,
     geometry::{Points, Size},
@@ -497,7 +498,13 @@ impl<M: TextEngine> Core<M> {
         if focused {
             self.focus = (key != self.root).then_some((key, id));
             self.focus_visible = self.focus_shows(key);
-            self.focus_by_keyboard = self.keyboard_moves_focus() && !self.restoring_modal_focus;
+            // The focus a dialog gave its first control as it opened: no
+            // hint for it (`Core::modal_focus_given`).
+            let given_by_modal = self.modal_focus_given.take() == Some(id);
+            self.focus_by_keyboard = self.focus_shows_hints()
+                && self.modality == Some(InputModality::Keyboard)
+                && !self.restoring_modal_focus
+                && !given_by_modal;
             // A popup a pointer opened gave it back (`pointer_focus_back`):
             // still the pointer's, whatever closed the popup.
             let given_back = self.pointer_focus_back.take() == Some(id);
@@ -519,10 +526,13 @@ impl<M: TextEngine> Core<M> {
     /// the focus decides again ([`Self::focus_shows`]). A hint the focus
     /// shows is decided only as the focus moves
     /// ([`Self::keyboard_moves_focus`]): a key typed after a press shows
-    /// the focus, never the hint of the view it is on.
+    /// the focus, never the hint of the view it is on. Components read it
+    /// ([`crate::element::input_modality`]).
     pub fn set_input_modality(&mut self, modality: InputModality) {
         self.restoring_modal_focus = false;
+        self.modal_focus_given = None;
         self.modality = Some(modality);
+        self.components.runtime.set_input_modality(modality);
         if modality == InputModality::Keyboard && self.focus.is_some() && !self.focus_visible {
             self.focus_visible = true;
             self.focus_visible_moved = true;
@@ -549,10 +559,30 @@ impl<M: TextEngine> Core<M> {
     /// app makes (`focus()`, a calendar or a dialog moving it as it opens)
     /// after a key, while a press, a tap or a move after one do not.
     /// Before any input it counts, as a browser's `autofocus` shows its
-    /// focus. `focus-visible:` ([`Self::focus_shows`]) and the hints the
-    /// focus shows (`Core::focus_hints`) follow it; a hint has no
-    /// exception for an input that edits, so a click into a field leaves
-    /// its tooltip to the pointer.
+    /// focus. `focus-visible:` ([`Self::focus_shows`]) follows it; the
+    /// hints the focus shows (`Core::focus_hints`) ask for a key first
+    /// and a platform whose tooltips follow the focus
+    /// ([`Self::focus_shows_hints`]).
+    /// Whether the focus the keyboard moves shows the hint of the anchor
+    /// it comes to (`Core::focus_by_keyboard`). Not on macOS and iOS:
+    /// AppKit's `toolTip` and UIKit's `UIToolTipInteraction` show only
+    /// for the pointer resting on a view, never for Full Keyboard Access
+    /// or a hardware keyboard's focus. Elsewhere it does, as WinUI's
+    /// `ToolTipService` shows a tooltip for the keyboard's focus and the
+    /// WAI-ARIA tooltip pattern for a focus on its trigger. A terminal
+    /// does on every OS: it is keyboard first and has no AppKit tooltip,
+    /// its OS only names the machine it runs on. Even there a focus before
+    /// any input (an `autoFocus` at launch) shows none: the user moved
+    /// nothing.
+    fn focus_shows_hints(&self) -> bool {
+        let environment = &self.components.environment;
+        environment.idiom == crate::platform::Idiom::Terminal
+            || !matches!(
+                environment.os,
+                crate::platform::Os::MacOs | crate::platform::Os::Ios
+            )
+    }
+
     fn keyboard_moves_focus(&self) -> bool {
         self.modality != Some(InputModality::Pointer)
     }
@@ -899,9 +929,22 @@ impl<M: TextEngine> Core<M> {
         if let Some(layout) = node.layout {
             style.hidden |= self.layout.displays_none(layout);
         }
+        if self.focus_ring_clipped(key, &style) {
+            super::focus_ring::draw_inside(&mut style);
+        }
         let parent = node.parent;
         if parent == NO_KEY || node.inline {
             return style;
+        }
+        if node.parent_corners {
+            let (corners, continuous) = self.inner_corners(node.parent);
+            style.corner_radius = Corners {
+                top_left: Some(corners.top_left),
+                top_right: Some(corners.top_right),
+                bottom_right: Some(corners.bottom_right),
+                bottom_left: Some(corners.bottom_left),
+            };
+            style.continuous_corners = continuous;
         }
         let parent = &self.nodes[parent as usize];
         let Some(distance) = parent
@@ -1343,6 +1386,20 @@ impl<M: TextEngine> Core<M> {
             .collect();
         for host in hosts {
             self.update_user_class(host);
+        }
+        let given: Vec<_> = self
+            .components
+            .instances
+            .iter()
+            .filter_map(|(&host, inst)| {
+                let class = inst.given.as_ref()?.class.as_ref()?;
+                (!class.trim().is_empty()).then_some((host, class.clone()))
+            })
+            .collect();
+        for (host, class) in given {
+            if changed == u16::MAX || self.app_class_list(&class).deps() & changed != 0 {
+                self.components.mark(host);
+            }
         }
         // The app's classes on the views' elements (`app_class`).
         let nodes: Vec<_> = self
@@ -2552,5 +2609,56 @@ impl<M: TextEngine> Core<M> {
                 }
             }
         }
+    }
+}
+
+impl<M: TextEngine> Core<M> {
+    /// The corners of what is inside `key`'s borders and padding: each of
+    /// its radii less the wider of the insets beside it (CSS's content
+    /// edge, with one radius a corner), so a box filling it clips as its
+    /// rounded border does. A view whose own corners follow its parent
+    /// ([`crate::Prop::ParentCorners`]) passes its parent's on.
+    fn inner_corners(&self, key: Key) -> (Corners<Points>, bool) {
+        let node = &self.nodes[key as usize];
+        let view = &node.view_style;
+        let (radii, continuous) = if node.parent_corners && node.parent != NO_KEY {
+            self.inner_corners(node.parent)
+        } else {
+            let c = view.corner_radius;
+            let r = |r: Option<Points>| r.unwrap_or(view.border_radius);
+            let radii = Corners {
+                top_left: r(c.top_left),
+                top_right: r(c.top_right),
+                bottom_right: r(c.bottom_right),
+                bottom_left: r(c.bottom_left),
+            };
+            (radii, view.continuous_corners)
+        };
+        let len = |p: taffy::LengthPercentage| match p.into_raw().tag() {
+            taffy::CompactLength::LENGTH_TAG => p.into_raw().value().max(0.0),
+            _ => 0.0,
+        };
+        let padding = node
+            .layout
+            .map(|l| self.layout.style(l).padding)
+            .or_else(|| node.base_layout.as_deref().map(|s| s.padding));
+        let w = view.borders.widths;
+        let side = |border: Points, pick: fn(&taffy::Rect<taffy::LengthPercentage>) -> taffy::LengthPercentage| {
+            border.0 + padding.as_ref().map_or(0.0, |p| len(pick(p)))
+        };
+        let (top, right, bottom, left) = (
+            side(w.top, |p| p.top),
+            side(w.right, |p| p.right),
+            side(w.bottom, |p| p.bottom),
+            side(w.left, |p| p.left),
+        );
+        let inner = |r: Points, a: f32, b: f32| Points((r.0 - a.max(b)).max(0.0));
+        let corners = Corners {
+            top_left: inner(radii.top_left, top, left),
+            top_right: inner(radii.top_right, top, right),
+            bottom_right: inner(radii.bottom_right, bottom, right),
+            bottom_left: inner(radii.bottom_left, bottom, left),
+        };
+        (corners, continuous)
     }
 }

@@ -34,6 +34,55 @@
     },
     "cjk": true
   },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}和{1}", "pair": "{0}和{1}"},
+      "short": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}和{1}", "pair": "{0}和{1}"},
+      "narrow": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}、{1}", "pair": "{0}、{1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}或{1}", "pair": "{0}或{1}"},
+      "short": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}或{1}", "pair": "{0}或{1}"},
+      "narrow": {"start": "{0}、{1}", "middle": "{0}、{1}", "end": "{0}或{1}", "pair": "{0}或{1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}{1}", "middle": "{0}{1}", "end": "{0}{1}", "pair": "{0}{1}"},
+      "short": {"start": "{0}{1}", "middle": "{0}{1}", "end": "{0}{1}", "pair": "{0}{1}"},
+      "narrow": {"start": "{0}{1}", "middle": "{0}{1}", "end": "{0}{1}", "pair": "{0}{1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"other": "{0}秒钟前"}, "future": {"other": "{0}秒钟后"}, "relative": {"0": "现在"}},
+      "minute": {"past": {"other": "{0}分钟前"}, "future": {"other": "{0}分钟后"}, "relative": {"0": "此刻"}},
+      "hour": {"past": {"other": "{0}小时前"}, "future": {"other": "{0}小时后"}, "relative": {"0": "这一时间 / 此时"}},
+      "day": {"past": {"other": "{0}天前"}, "future": {"other": "{0}天后"}, "relative": {"0": "今天", "1": "明天", "2": "后天", "-2": "前天", "-1": "昨天"}},
+      "week": {"past": {"other": "{0}周前"}, "future": {"other": "{0}周后"}, "relative": {"0": "本周", "1": "下周", "-1": "上周"}},
+      "month": {"past": {"other": "{0}个月前"}, "future": {"other": "{0}个月后"}, "relative": {"0": "本月", "1": "下个月", "-1": "上个月"}},
+      "quarter": {"past": {"other": "{0}个季度前"}, "future": {"other": "{0}个季度后"}, "relative": {"0": "本季度", "1": "下季度", "-1": "上季度"}},
+      "year": {"past": {"other": "{0}年前"}, "future": {"other": "{0}年后"}, "relative": {"0": "今年", "1": "明年", "-1": "去年"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0}秒前"}, "future": {"other": "{0}秒后"}, "relative": {"0": "现在"}},
+      "minute": {"past": {"other": "{0}分钟前"}, "future": {"other": "{0}分钟后"}, "relative": {"0": "此刻"}},
+      "hour": {"past": {"other": "{0}小时前"}, "future": {"other": "{0}小时后"}, "relative": {"0": "这一时间 / 此时"}},
+      "day": {"past": {"other": "{0}天前"}, "future": {"other": "{0}天后"}, "relative": {"0": "今天", "1": "明天", "2": "后天", "-2": "前天", "-1": "昨天"}},
+      "week": {"past": {"other": "{0}周前"}, "future": {"other": "{0}周后"}, "relative": {"0": "本周", "1": "下周", "-1": "上周"}},
+      "month": {"past": {"other": "{0}个月前"}, "future": {"other": "{0}个月后"}, "relative": {"0": "本月", "1": "下个月", "-1": "上个月"}},
+      "quarter": {"past": {"other": "{0}个季度前"}, "future": {"other": "{0}个季度后"}, "relative": {"0": "本季度", "1": "下季度", "-1": "上季度"}},
+      "year": {"past": {"other": "{0}年前"}, "future": {"other": "{0}年后"}, "relative": {"0": "今年", "1": "明年", "-1": "去年"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0}秒前"}, "future": {"other": "{0}秒后"}, "relative": {"0": "现在"}},
+      "minute": {"past": {"other": "{0}分钟前"}, "future": {"other": "{0}分钟后"}, "relative": {"0": "此刻"}},
+      "hour": {"past": {"other": "{0}小时前"}, "future": {"other": "{0}小时后"}, "relative": {"0": "这一时间 / 此时"}},
+      "day": {"past": {"other": "{0}天前"}, "future": {"other": "{0}天后"}, "relative": {"0": "今天", "1": "明天", "2": "后天", "-2": "前天", "-1": "昨天"}},
+      "week": {"past": {"other": "{0}周前"}, "future": {"other": "{0}周后"}, "relative": {"0": "本周", "1": "下周", "-1": "上周"}},
+      "month": {"past": {"other": "{0}个月前"}, "future": {"other": "{0}个月后"}, "relative": {"0": "本月", "1": "下个月", "-1": "上个月"}},
+      "quarter": {"past": {"other": "{0}个季度前"}, "future": {"other": "{0}个季度后"}, "relative": {"0": "本季度", "1": "下季度", "-1": "上季度"}},
+      "year": {"past": {"other": "{0}年前"}, "future": {"other": "{0}年后"}, "relative": {"0": "今年", "1": "明年", "-1": "去年"}}
+    }
+  },
   "regions": {
     "TW": {
       "numbers": {"compactShort": [[4, "萬"], [8, "億"], [12, "兆"]]},

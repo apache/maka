@@ -250,6 +250,7 @@ export function FinalActions(props: {
           <IconButton
             label={askLabel()}
             icon="ask"
+            focusable={props.selection?.current()?.trim() ? false : undefined}
             {...(props.selection
               ? props.selection.bindPress(askBeside)
               : { onPress: () => askBeside(null) })}

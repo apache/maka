@@ -27,6 +27,15 @@ function App() {
       <View testID="colors" style={{ height: 4, transitionProperty: "colors", transitionTimingFunction: "ease" }} />
       <View testID="shadow" style={{ height: 4, transitionProperty: "boxShadow", transitionTimingFunction: "ease-in" }} />
       <View testID="shape" style={{ height: 4, transitionProperty: "borderRadius", transitionTimingFunction: "ease-out" }} />
+      <View testID="filter" style={{ height: 4, transitionProperty: "filter" }} />
+      <View
+        testID="filter-all-bits"
+        style={{
+          height: 4,
+          transitionProperty: "colors, opacity, transform, shadow, borderRadius, clip-path, mask-image, filter",
+        }}
+      />
+      <View testID="transition-class" class="transition" style={{ height: 4 }} />
       <View testID="none" style={{ height: 4, transitionProperty: "none" }} />
       <View
         testID="bezier"

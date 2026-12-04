@@ -80,6 +80,10 @@ nsh package App.tsx --target linux [--run]   # TSX 应用
 Pango 和 WebKitGTK 6.0。要让应用出现在桌面的启动器中，把可执行文件（或其链接）放到 `PATH` 中，把 `.desktop` 文件放到
 `~/.local/share/applications`，把图标放到图标主题目录中。`--run` 会在打包后启动应用。
 
+TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 x86_64 上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
+（`runtime/linux/nsh-linux-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust、C 编译器或 `-dev` 包：链接器是
+`linux-linker` [组件](./installation.md#组件)，第一次打包时下载（没有它时使用系统的 `ld.lld`）。链接失败时，应用使用预编译的运行器，包含所有部件。
+
 ## 嵌入 GTK 应用
 
 `nsh-platform-linux` crate（位于 NSH 仓库中）为 Rust 编写的 GTK 应用提供 `AppView`：一个作为 GTK 控件的 NSH 引擎。每个
@@ -133,6 +137,8 @@ view.load(Bundle::source(code).into());
 不会登录时打开；`nsh package` 构建的应用的运行器会打开它。
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
+
+应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在一个独立的弹出 surface 里，由合成器贴着浮层的锚点放置，和系统菜单一样。没有合成管理器时（没有合成管理器的 X11 桌面），浮层留在 view 之内。
 
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
 

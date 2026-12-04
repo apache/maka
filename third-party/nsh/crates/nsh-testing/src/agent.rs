@@ -114,6 +114,12 @@ const LONG_PRESS: Duration = Duration::from_millis(500);
 /// (the gallery's home at 640x480 needs about 30) takes many.
 const SCROLLS_INTO_VIEW: usize = 100;
 
+/// How far from its window's origin, in points, a view in an overlay shown
+/// beyond its window counts as on screen: farther than any display reaches,
+/// so only its scroll views hide it (the core keeps the overlay on the
+/// window's display).
+const BEYOND_ROOT_REACH: f32 = 100_000.0;
+
 /// What a host's app shows, as test steps see it: the batches the host
 /// applied and the errors the app reported.
 #[derive(Default)]
@@ -289,6 +295,17 @@ impl Model {
     /// host hands the engine back once it started
     /// ([`Model::engine_started`]).
     pub fn set_up_engine(&self, config: &mut nsh_engine::EngineConfig) {
+        // The views of the app it replaces are gone: an app reloaded in a
+        // development session starts on a fresh screen, in the same window.
+        // Before the engine starts, not once it has: a host whose engine
+        // runs on the host's own thread (the web's) gets the app's first batch
+        // while starting it.
+        {
+            let mut state = self.lock();
+            if state.batches > 0 {
+                state.screen = state.screen.restarted();
+            }
+        }
         let mut setup = self.setup.lock().unwrap_or_else(|e| e.into_inner());
         let Some(setup) = &mut *setup else { return };
         config.network = Some(Arc::new(forward::ForwardNetwork {
@@ -348,14 +365,6 @@ impl Model {
     /// The engine [`Model::set_up_engine`] set up started: the test moves
     /// its clock through it.
     pub fn engine_started(&self, engine: nsh_engine::EngineControl) {
-        // The views of the app it replaced are gone: an app reloaded in a
-        // development session starts on a fresh screen, in the same window.
-        {
-            let mut state = self.lock();
-            if state.batches > 0 {
-                state.screen = state.screen.restarted();
-            }
-        }
         if let Some(setup) = &mut *self.setup.lock().unwrap_or_else(|e| e.into_inner()) {
             // A test's steps reach every view of a page, below its fold
             // too, as the headless driver's do; an attached session leaves
@@ -404,12 +413,19 @@ impl Model {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            engine.advance_clock(by, move || {
+            let advance = engine.advance_clock_withdrawable(by, move || {
                 let _ = tx.send(());
             });
             rx.recv_timeout(CLOCK_TIMEOUT).map_err(|_| {
+                // Withdrawn, a move the engine has not taken up yet cannot
+                // move the clock later, under the next change.
+                let late = if advance.withdraw() {
+                    ""
+                } else {
+                    " (it may still get there later)"
+                };
                 format!(
-                    "the app's clock did not get there in {} s",
+                    "the app's clock did not get there in {} s{late}",
                     CLOCK_TIMEOUT.as_secs()
                 )
             })
@@ -520,9 +536,9 @@ pub trait Scene: Send + Sync {
     /// The input `selector` names.
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String>;
     /// The dialogs the app showed.
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String>;
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog not answered yet.
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String>;
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String>;
     /// The oldest dialog was answered.
     fn answered(&self) -> Result<(), String>;
     /// The context menu the app shows (`Menu.popup`), if one is open.
@@ -594,6 +610,13 @@ pub trait Scene: Send + Sync {
         let _ = id;
         Ok(nsh_core::ROOT_ID)
     }
+    /// Whether view `id` is in an overlay the platform shows beyond its root
+    /// view (`ViewProps::beyond_root`: a desktop's popup window), which its
+    /// window's bounds do not hide.
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        let _ = id;
+        Ok(false)
+    }
 }
 
 impl Scene for Model {
@@ -620,6 +643,9 @@ impl Scene for Model {
     }
     fn window_of(&self, id: NodeId) -> Result<NodeId, String> {
         Ok(self.lock().screen.window_of(id))
+    }
+    fn beyond_root(&self, id: NodeId) -> Result<bool, String> {
+        Ok(self.lock().screen.beyond_root(id))
     }
     fn canvas_node(&self, selector: &str) -> Result<Option<(NodeId, Point<Points>)>, String> {
         Ok(self.lock().screen.canvas_node(&Selector::parse(selector)?))
@@ -739,10 +765,10 @@ impl Scene for Model {
     fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
         self.lock().screen.input_id(selector)
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.dialogs().to_vec())
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         Ok(self.lock().screen.pending_dialog().cloned())
     }
     fn answered(&self) -> Result<(), String> {
@@ -1101,10 +1127,10 @@ impl Scene for RemoteScene {
             selector: selector.into(),
         })
     }
-    fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+    fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::Dialogs)
     }
-    fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+    fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
         self.get(TestStep::PendingDialog)
     }
     fn answered(&self) -> Result<(), String> {
@@ -1351,8 +1377,9 @@ pub trait Native: Send + Sync {
     }
     /// Where a control the system draws for the app is on screen, one the
     /// app's views do not press (on iOS: a header button of
-    /// `ios.headerRightItems`, by its `key` or its label; a `MenuButton`'s
-    /// `UIButton`, by the `testID` of the view it covers or its label; on
+    /// `ios.headerLeftItems` / `ios.headerRightItems`, by its `key` or its
+    /// label; a `MenuButton`'s `UIButton`, by the `testID` of the view it
+    /// covers or its label; on
     /// Android: a `MenuButton`'s button, named the same ways), in
     /// the window's content as [`Native::bounds`]: a press there reaches it
     /// as the user's does. `None` when the platform shows none so named.
@@ -1964,6 +1991,10 @@ impl Agent {
             TestStep::AnswerDialog { button } => done(self.answer_dialog(button.as_deref())),
             TestStep::Screenshot => {
                 use base64::Engine as _;
+                // What shows once the app is quiet and its finite
+                // animations ended (a color transition that started as the
+                // screen appeared), as an action step leaves it.
+                self.settled_unless_still()?;
                 let png = self.native.screenshot()?;
                 Ok(Value::from(
                     base64::engine::general_purpose::STANDARD.encode(png),
@@ -2008,6 +2039,7 @@ impl Agent {
                     .scene
                     .window_root(&id)?
                     .ok_or_else(|| format!("no window {id:?} is open"))?;
+                self.settled_unless_still()?;
                 let png = self
                     .native
                     .window_screenshot(root)
@@ -2367,6 +2399,20 @@ impl Agent {
             .window_size(window_root)
             .unwrap_or_else(|| self.native.viewport());
         let window = Bounds::new(Point::new(Points(0.0), Points(0.0)), window);
+        // An overlay shown beyond its window (a desktop's popup window) is
+        // where the core placed it on the display, whatever the window's
+        // bounds: only its scroll views hide what is in it.
+        let window = if self.scene.beyond_root(id)? {
+            Bounds::new(
+                Point::new(Points(-BEYOND_ROOT_REACH), Points(-BEYOND_ROOT_REACH)),
+                Size::new(
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                    Points(BEYOND_ROOT_REACH * 2.0),
+                ),
+            )
+        } else {
+            window
+        };
         // Where a scroll view shows its content: its bounds clear of what
         // draws over its edges ([`Native::scroll_insets`]). A view under
         // those is hidden as one outside it is, and a finger scrolling it
@@ -3559,6 +3605,41 @@ mod tests {
     }
 
     #[test]
+    fn an_app_keeps_the_batch_it_sends_while_its_engine_starts() {
+        // The web's engine runs on the page's thread: a Rust app's first
+        // batch comes while the engine starts, before the host hands the
+        // engine over. The views of the app before it are gone; its own
+        // stay (#4087).
+        let model = Model::default();
+        let first = |_: &Model| {
+            let (engine, batches) =
+                crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+            let batch = batches
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            (engine, batch)
+        };
+        let mut config = EngineConfig::new(crate::windowed_root::<Tally>());
+        model.set_up_engine(&mut config);
+        let (old, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(old.control());
+        assert!(model.texts().unwrap().contains(&"Count: 0".to_owned()));
+        // The app reloads: the next engine's first batch comes before it
+        // started, as on the web.
+        model.set_up_engine(&mut config);
+        let (new, batch) = first(&model);
+        model.apply(&batch);
+        model.engine_started(new.control());
+        let texts = model.texts().unwrap();
+        assert_eq!(
+            texts.iter().filter(|t| *t == "Count: 0").count(),
+            1,
+            "{texts:?}"
+        );
+    }
+
+    #[test]
     fn canvas_nodes_keep_their_centers_in_local_and_remote_scenes() {
         use nsh_core::{
             EventMask, MountItem, ViewKind,
@@ -4138,10 +4219,10 @@ mod tests {
         fn input_id(&self, selector: &str) -> Result<Option<NodeId>, String> {
             self.inner.input_id(selector)
         }
-        fn dialogs(&self) -> Result<Vec<nsh_core::Dialog>, String> {
+        fn dialogs(&self) -> Result<Vec<nsh_core::AlertDialogRequest>, String> {
             self.inner.dialogs()
         }
-        fn pending_dialog(&self) -> Result<Option<nsh_core::Dialog>, String> {
+        fn pending_dialog(&self) -> Result<Option<nsh_core::AlertDialogRequest>, String> {
             self.inner.pending_dialog()
         }
         fn answered(&self) -> Result<(), String> {
@@ -4480,6 +4561,105 @@ mod tests {
         assert!(scene.take_waits() > 0);
         assert!(!agent.native.opening());
 
+        drop(engine);
+    }
+
+    /// [`Fake`] running a native animation that ends by itself until
+    /// `ends_at`, as a color transition does that starts as a screen
+    /// appears; `mid` records a picture taken before it ended.
+    struct Animated {
+        fake: Fake,
+        ends_at: Arc<Mutex<Instant>>,
+        mid: Arc<AtomicBool>,
+    }
+
+    impl Native for Animated {
+        fn bounds(&self, id: NodeId) -> Option<Bounds<Points>> {
+            self.fake.bounds(id)
+        }
+        fn viewport(&self) -> Size<Points> {
+            self.fake.viewport()
+        }
+        fn press(&self, at: Point<Points>) {
+            self.fake.press(at);
+        }
+        fn long_press(&self, _: Point<Points>, _: Duration) {}
+        fn scroll(&self, _: Point<Points>, _: Point<Points>) {}
+        fn drag(&self, _: Point<Points>, _: Point<Points>, _: DragOptions) -> Result<(), String> {
+            Ok(())
+        }
+        fn type_text(&self, _: &str) {}
+        fn key(&self, _: Key) {}
+        fn input_text(&self, _: NodeId) -> Option<String> {
+            None
+        }
+        fn back(&self) -> Result<(), String> {
+            Err("no back here".into())
+        }
+        fn answer_dialog(&self, _: Option<&str>) -> Result<(), String> {
+            Ok(())
+        }
+        fn animating(&self) -> bool {
+            Instant::now() < *self.ends_at.lock().unwrap()
+        }
+        fn screenshot(&self) -> Result<Vec<u8>, String> {
+            if self.animating() {
+                self.mid.store(true, Ordering::Relaxed);
+            }
+            Ok(Vec::new())
+        }
+        fn resize(&self, _: Points, _: Points) -> Result<(), String> {
+            Ok(())
+        }
+        fn set_dark(&self, _: bool) -> Result<(), String> {
+            Ok(())
+        }
+        fn quit(&self) {}
+    }
+
+    #[test]
+    fn a_screenshot_waits_for_a_finite_animation_to_end() {
+        let (engine, batches) =
+            crate::start(EngineConfig::new(crate::windowed_root::<Tally>())).unwrap();
+        let model = Arc::new(Model::default());
+        let feeding = model.clone();
+        std::thread::spawn(move || {
+            while let Ok(batch) = batches.recv() {
+                feeding.apply(&batch);
+            }
+        });
+        let ends_at = Arc::new(Mutex::new(Instant::now()));
+        let mid = Arc::new(AtomicBool::new(false));
+        let agent = Agent::new(
+            model.clone(),
+            Box::new(Animated {
+                fake: Fake(engine.control(), Arc::default(), Some(model.clone())),
+                ends_at: ends_at.clone(),
+                mid: mid.clone(),
+            }),
+        );
+        let ok = StepOutcome::Done {
+            value: serde_json::Value::Null,
+        };
+        assert_eq!(agent.take(TestStep::Ready { timeout_ms: 5000 }), ok);
+        assert_eq!(
+            agent.take(TestStep::WaitFor {
+                selector: "Add".into(),
+                timeout_ms: 5000,
+                gone: false,
+            }),
+            ok
+        );
+
+        // A transition starts after the app was left quiet, without a
+        // batch: the picture shows its end, not its first frames.
+        *ends_at.lock().unwrap() = Instant::now() + QUIET * 3;
+        assert!(matches!(
+            agent.take(TestStep::Screenshot),
+            StepOutcome::Done { .. }
+        ));
+        assert!(!mid.load(Ordering::Relaxed));
+        assert!(Instant::now() >= *ends_at.lock().unwrap());
         drop(engine);
     }
 

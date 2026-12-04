@@ -13,6 +13,7 @@ use ratatui_crossterm::CrosstermBackend;
 mod assets;
 mod clipboard;
 mod logging;
+mod package;
 mod shutdown;
 mod terminal;
 
@@ -60,6 +61,11 @@ pub struct Args {
     /// Initial in-memory viewport in points, rounded up to whole Cells.
     #[arg(long, requires = "headless")]
     pub window_size: Option<CellSize>,
+
+    /// The packaged app's `nsh` directory (`nsh package --target tui`), never a command-line
+    /// option: [`main_with_options`] finds it next to the executable.
+    #[arg(skip)]
+    package: Option<PathBuf>,
 }
 
 impl Default for Args {
@@ -75,8 +81,16 @@ pub fn main() -> io::Result<()> {
 }
 
 /// Runs the host with an app's registered UI sets and optional Rust root.
+///
+/// Next to a packaged app's `nsh` directory (`nsh package --target tui`: the executable with
+/// `nsh/app.json` beside it), the host is that app: it runs the package and leaves the command
+/// line to the app instead of reading its own options from it.
 pub fn main_with_options(options: AppOptions) -> io::Result<()> {
-    main_with_args(options, Args::parse())
+    let args = match package::next_to_executable() {
+        Some(dir) => package::args(dir),
+        None => Args::parse(),
+    };
+    main_with_args(options, args)
 }
 
 /// Runs the host with an app's registered UI sets and options given by the embedding program
@@ -101,15 +115,18 @@ pub fn main_with_args(mut options: AppOptions, args: Args) -> io::Result<()> {
     if let Some(clipboard) = &terminal_clipboard {
         options.clipboard = Some(clipboard.clone());
     }
+    let bundle_dir = match (&args.package, &args.bundle) {
+        (Some(dir), _) => Some(dir.as_path()),
+        (None, Some(path)) => Some(path.parent().unwrap_or_else(|| std::path::Path::new("."))),
+        (None, None) => None,
+    };
     if options.assets.is_none()
-        && let Some(path) = &args.bundle
+        && let Some(dir) = bundle_dir
     {
-        options.assets = Some(std::sync::Arc::new(assets::Directory(
-            path.parent()
-                .unwrap_or_else(|| std::path::Path::new("."))
-                .join("assets"),
-        )));
+        options.assets = Some(std::sync::Arc::new(assets::Directory(dir.join("assets"))));
     }
+    // A packaged Rust app has no bundle: the host runs its root.
+    let root = options.root.clone();
     let _shutdown = shutdown::Guard::install()?;
     // A request made before the run ends it here: once a request is set, the terminal refuses
     // writes, so entering the session would fail.
@@ -126,7 +143,7 @@ pub fn main_with_args(mut options: AppOptions, args: Args) -> io::Result<()> {
     };
     let mut view = AppView::new(options);
     view.set_dev_log_path(log_file);
-    let is_dev = args.bundle.is_none();
+    let is_dev = args.bundle.is_none() && args.package.is_none();
     let failure = Rc::new(RefCell::new(None));
     let reported = failure.clone();
     view.on_app_error(move |error| {
@@ -146,7 +163,7 @@ pub fn main_with_args(mut options: AppOptions, args: Args) -> io::Result<()> {
         };
         let mut terminal =
             Terminal::new(view.measure_backend(TestBackend::new(columns, rows))).unwrap();
-        run(&mut terminal, &mut view, &args, |timeout| {
+        run(&mut terminal, &mut view, &args, root, |timeout| {
             std::thread::sleep(timeout);
             Ok(if shutdown::requested() {
                 RunEvent::Exit
@@ -165,7 +182,7 @@ pub fn main_with_args(mut options: AppOptions, args: Args) -> io::Result<()> {
         let mut terminal = Terminal::new(view.measure_backend(CrosstermBackend::new(
             io::BufWriter::new(view.measure_writer(writer)),
         )))?;
-        let result = run(&mut terminal, &mut view, &args, |timeout| {
+        let result = run(&mut terminal, &mut view, &args, root, |timeout| {
             // The frame just drawn, whole, before any escape written between frames.
             frames.commit()?;
             if !session.is_active() {
@@ -226,13 +243,16 @@ fn run<B: Backend>(
     terminal: &mut Terminal<B>,
     view: &mut AppView,
     args: &Args,
+    root: Option<nsh_platform_tui::Root>,
     poll: impl FnMut(std::time::Duration) -> Result<RunEvent, B::Error>,
 ) -> io::Result<()> {
     // Prime the area before loading so the first engine layout has the terminal's size.
     terminal
         .draw(|frame| view.render(frame, frame.area()))
         .map_err(|error| io::Error::other(error.to_string()))?;
-    if let Some(path) = &args.bundle {
+    if let Some(dir) = &args.package {
+        view.load(package::app(dir, root)?)?;
+    } else if let Some(path) = &args.bundle {
         view.load(Bundle::read(path)?)?;
     } else {
         view.connect_dev_server(

@@ -18,11 +18,14 @@
 //! only moves). In a right-to-left layout the row runs from the right, so
 //! Left and Right trade places (Left the next item), as the patterns say;
 //! Up and Down keep theirs. Disabled items are skipped, as they are no
-//! stops. The items are in the tree's order: components render in the
-//! order the core makes them (an item inside a toolbar's group, or a
-//! popover's trigger, renders after the toolbar's later children), so the
-//! group asks the core to put them in order as they come and as the app
-//! moves them (`watch_order`), in the batch they come or move in.
+//! stops; on a toolbar, the item the focus is on becoming disabled gives it
+//! to the next enabled item, else the one before, as the platforms take it
+//! away from a view that is no stop. The items are in the tree's order:
+//! components render in the order the core makes them (an item inside a
+//! toolbar's group, or a popover's trigger, renders after the toolbar's
+//! later children), so the group asks the core to put them in order as they
+//! come and as the app moves them (`watch_order`), in the batch they come
+//! or move in.
 //!
 //! Each item's view reads a flag of its own, which the group sets when the
 //! stop changes: moving the focus runs the bindings of the item it left and
@@ -49,12 +52,16 @@ pub(crate) enum Pattern {
     /// to the page; without one both pairs move, whatever the app's layout.
     /// Home the first, End the last.
     Tabs(Option<Axis>),
-    /// A radio group: Up / Left the previous radio, Down / Right the next.
-    Radios,
-    /// A toggle group on its own: the keys of a tab list (its axis is the
-    /// app's layout, so both pairs move; Home and End the first and last
-    /// toggle).
-    Toggles,
+    /// A radio group: without an axis, Up / Left the previous radio and
+    /// Down / Right the next, whatever the app's layout; with one its
+    /// arrows along it (Left / Right in a row, Up / Down in a column) and
+    /// the other pair left to the page.
+    Radios(Option<Axis>),
+    /// A toggle group on its own: with an axis, its arrows along it (Left /
+    /// Right in a row, Up / Down in a column) the previous and next toggle,
+    /// the other pair left to the page; without one both pairs move, whatever
+    /// the app's layout. Home the first, End the last.
+    Toggles(Option<Axis>),
     /// A toolbar along its axis: Left / Right (a row) or Up / Down (a
     /// column) the previous and next item, Home and End the first and
     /// last; the other pair is left to the items (a menu's trigger opens
@@ -79,6 +86,14 @@ const RADIO_KEYS: &[(&str, bool, Step)] = &[
     ("right", true, Step::Next),
     ("down", true, Step::Next),
 ];
+
+/// A radio group in a row: Left the previous radio, Right the next.
+const RADIO_ROW_KEYS: &[(&str, bool, Step)] =
+    &[("left", true, Step::Previous), ("right", true, Step::Next)];
+
+/// A radio group in a column: Up the previous radio, Down the next.
+const RADIO_COLUMN_KEYS: &[(&str, bool, Step)] =
+    &[("up", true, Step::Previous), ("down", true, Step::Next)];
 
 const ROW_KEYS: &[(&str, bool, Step)] = &[
     ("left", true, Step::Previous),
@@ -203,6 +218,38 @@ impl Roving {
                 }
             });
         }
+        // A toolbar's item the focus is on that becomes disabled (Redo once
+        // nothing is left to redo) is no stop, and the platforms take the
+        // focus away from it: it goes on to the next enabled item, else the
+        // one before, so the keys stay in the toolbar. Nothing is pressed.
+        if toolbar {
+            let items = items.clone();
+            effect(move || {
+                changed.get();
+                let Some(key) = focus.get() else { return };
+                let next = {
+                    let items = items.borrow();
+                    let Some(at) = items.iter().position(|i| i.key == key) else {
+                        return;
+                    };
+                    if !items[at].is_disabled() {
+                        return;
+                    }
+                    items[at + 1..]
+                        .iter()
+                        .chain(items[..at].iter().rev())
+                        .find(|i| !i.is_disabled())
+                        .map(|i| (i.key, i.node))
+                };
+                let Some((key, node)) = next else { return };
+                // The stop first, so `focus()` finds the item focusable.
+                batch(|| {
+                    focus.set(Some(key));
+                    last.set(Some(key));
+                });
+                node.focus();
+            });
+        }
         let order = {
             let (listed, sorted) = (items.clone(), items.clone());
             watch_order(
@@ -227,10 +274,16 @@ impl Roving {
         }));
         let focused = computed(move || focus.get().is_some());
         let keys = match pattern {
-            Pattern::Tabs(Some(Axis::Horizontal)) | Pattern::Toolbar(Axis::Horizontal) => ROW_KEYS,
-            Pattern::Tabs(Some(Axis::Vertical)) | Pattern::Toolbar(Axis::Vertical) => COLUMN_KEYS,
-            Pattern::Tabs(None) | Pattern::Toggles => TAB_KEYS,
-            Pattern::Radios => RADIO_KEYS,
+            Pattern::Tabs(Some(Axis::Horizontal))
+            | Pattern::Toggles(Some(Axis::Horizontal))
+            | Pattern::Toolbar(Axis::Horizontal) => ROW_KEYS,
+            Pattern::Tabs(Some(Axis::Vertical))
+            | Pattern::Toggles(Some(Axis::Vertical))
+            | Pattern::Toolbar(Axis::Vertical) => COLUMN_KEYS,
+            Pattern::Tabs(None) | Pattern::Toggles(None) => TAB_KEYS,
+            Pattern::Radios(None) => RADIO_KEYS,
+            Pattern::Radios(Some(Axis::Horizontal)) => RADIO_ROW_KEYS,
+            Pattern::Radios(Some(Axis::Vertical)) => RADIO_COLUMN_KEYS,
         };
         let moved = group.clone();
         bind_while_directed(move || focused.get(), keys, move |step| moved.step(step));

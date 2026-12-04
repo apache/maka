@@ -17,6 +17,13 @@ use nsh_core::{SvgPaint, element::Painter, prelude::*};
 use ratex_font::FontId;
 use ratex_layout::{LayoutOptions, layout, to_display_list, validate_layout};
 use ratex_types::{Color as TexColor, DisplayItem, DisplayList, MathStyle, PathCommand};
+use skrifa::{
+    FontRef, GlyphId, MetadataProvider as _, OutlineGlyphCollection,
+    charmap::Charmap,
+    instance::{LocationRef, Size},
+    outline::{DrawSettings, OutlinePen},
+    raw::TableProvider as _,
+};
 
 /// A formula laid out, in ems.
 #[derive(Debug, Clone)]
@@ -92,8 +99,8 @@ fn pack() -> &'static [u8] {
 }
 
 /// The KaTeX font a display list names, unpacked on the first formula.
-fn face(font: &str) -> Option<&'static ttf_parser::Face<'static>> {
-    static FACES: OnceLock<HashMap<FontId, ttf_parser::Face<'static>>> = OnceLock::new();
+fn face(font: &str) -> Option<&'static Face> {
+    static FACES: OnceLock<HashMap<FontId, Face>> = OnceLock::new();
     let faces = FACES.get_or_init(|| {
         let Ok(pack) = zstd::decode_all(pack()) else {
             log::error!("the KaTeX fonts do not unpack");
@@ -111,13 +118,58 @@ fn face(font: &str) -> Option<&'static ttf_parser::Face<'static>> {
                 break;
             };
             rest = tail;
-            if let Ok(face) = ttf_parser::Face::parse(bytes, 0) {
+            if let Some(face) = Face::parse(bytes) {
                 faces.insert(id, face);
             }
         }
         faces
     });
     faces.get(&FontId::parse(font)?)
+}
+
+/// A KaTeX font, read for its glyphs' outlines.
+struct Face {
+    charmap: Charmap<'static>,
+    outlines: OutlineGlyphCollection<'static>,
+    #[cfg(test)]
+    metrics: skrifa::metrics::GlyphMetrics<'static>,
+    units_per_em: u16,
+}
+
+impl Face {
+    fn parse(bytes: &'static [u8]) -> Option<Self> {
+        let font = FontRef::new(bytes).ok()?;
+        Some(Self {
+            charmap: font.charmap(),
+            outlines: font.outline_glyphs(),
+            #[cfg(test)]
+            metrics: font.glyph_metrics(Size::unscaled(), LocationRef::default()),
+            units_per_em: font.head().ok()?.units_per_em(),
+        })
+    }
+
+    fn glyph_index(&self, ch: char) -> Option<GlyphId> {
+        self.charmap.map(ch)
+    }
+
+    fn units_per_em(&self) -> u16 {
+        self.units_per_em
+    }
+
+    /// Draws `glyph`'s outline, in font units, into `pen`.
+    fn outline_glyph(&self, glyph: GlyphId, pen: &mut impl OutlinePen) {
+        if let Some(outline) = self.outlines.get(glyph) {
+            let settings = DrawSettings::unhinted(Size::unscaled(), LocationRef::default());
+            if let Err(e) = outline.draw(settings, pen) {
+                log::debug!("a KaTeX glyph does not draw: {e}");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn glyph_bounding_box(&self, glyph: GlyphId) -> Option<skrifa::metrics::BoundingBox> {
+        self.metrics.bounds(glyph)
+    }
 }
 
 /// Records a glyph's outline as canvas path commands, from font units
@@ -140,7 +192,7 @@ impl Outline {
     }
 }
 
-impl ttf_parser::OutlineBuilder for Outline {
+impl OutlinePen for Outline {
     fn move_to(&mut self, x: f32, y: f32) {
         let to = self.at(x, y);
         self.with(|p| p.move_to(to.x.0, to.y.0));

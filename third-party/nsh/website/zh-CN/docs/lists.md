@@ -8,7 +8,7 @@ demo: guide-lists
 
 # 列表
 
-列表（Rust 中的 `virtual_list(..)`，TSX 中 `nsh` 的 `List`）在原生滚动视图上渲染长数据，但只创建屏幕附近的行。哪些行存在、放在哪里、多列布局、吸顶标题以及哪些条目可见，全部由原生计算；只有当原生端要一个单元格时，你的代码才去填充内容。一百万条的列表，开销和三十条的差不多。
+列表（Rust 中的 `list(..)`，TSX 中 `nsh` 的 `List`）在原生滚动视图上渲染长数据，但只创建屏幕附近的行。哪些行存在、放在哪里、多列布局、吸顶标题以及哪些条目可见，全部由原生计算；只有当原生端要一个单元格时，你的代码才去填充内容。一百万条的列表，开销和三十条的差不多。
 
 ```tsx tabs
 import { List, mount, Text, View } from "nsh";
@@ -43,7 +43,7 @@ use nsh_core::prelude::*;
 #[component]
 pub fn App() -> impl IntoElement {
     let titles: Rc<Vec<String>> = Rc::new((1..=10_000).map(|i| format!("Item {i}")).collect());
-    virtual_list(titles.len(), move |at| {
+    list(titles.len(), move |at| {
         let titles = titles.clone();
         view()
             .p_4()
@@ -57,7 +57,7 @@ pub fn App() -> impl IntoElement {
 }
 ```
 
-在 Rust 中，`virtual_list(count, row)` 接收行数（一个值、一个 signal 或一个闭包）和一个根据位置（`at.index()`）构建行的函数；行按这个索引读取你的数据。在 TSX 中，`each` 接收条目，行函数拿到条目。和[滚动视图](./scrolling.md)一样，列表本身是视口，需要父元素给出尺寸（`.flex_1()`、`flex: 1` 或一个高度）。
+在 Rust 中，`list(count, row)` 接收行数（一个值、一个 signal 或一个闭包）和一个根据位置（`at.index()`）构建行的函数；行按这个索引读取你的数据。在 TSX 中，`each` 接收条目，行函数拿到条目。和[滚动视图](./scrolling.md)一样，列表本身是视口，需要父元素给出尺寸（`.flex_1()`、`flex: 1` 或一个高度）。
 
 ## 复用是如何工作的
 
@@ -80,13 +80,13 @@ pub fn App() -> impl IntoElement {
 
 ```rust tabs
 // 错误：单元格被复用后，`title` 仍是第一行的标题。
-virtual_list(count, move |at| {
+list(count, move |at| {
     let title = titles[at.index()].clone();
     text(title)
 })
 
 // 正确：文本跟随单元格当前的行。
-virtual_list(count, move |at| {
+list(count, move |at| {
     let titles = titles.clone();
     text(move || titles[at.index()].clone())
 })
@@ -123,7 +123,7 @@ let toggle = move |id: u32| {
     })
 };
 
-virtual_list(move || posts.with(Vec::len), move |at| {
+list(move || posts.with(Vec::len), move |at| {
     let post = computed(move || posts.with(|p| p[at.index()].clone()));
     view()
         .flex_row()
@@ -162,8 +162,8 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 
 | 属性 | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `each` | `virtual_list(count, ..)` | `readonly T[]` | | 条目；在 Rust 中是行数。 |
-| `children` | `virtual_list(.., row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一个单元格；每个单元格调用一次，见[复用](#复用是如何工作的)。 |
+| `each` | `list(count, ..)` | `readonly T[]` | | 条目；在 Rust 中是行数。 |
+| `children` | `list(.., row)` | `(item: () => T, index: () => number) => JSX.Element` | | 渲染一个单元格；每个单元格调用一次，见[复用](#复用是如何工作的)。 |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | 尚未测量的行的尺寸，单位为点。 |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | 横向滚动。 |
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`：列表在自己的滚动视图中滚动。`"parent"`：列表以完整长度排在外层滚动视图中，随页面其他内容一起滚动（见[页面中的列表](#页面中的列表viewportparent)）。在列表创建时确定。 |
@@ -213,7 +213,7 @@ virtual_list(move || posts.with(Vec::len), move |at| {
 
 ```rust tabs
 let count = photos.len();
-virtual_list(count, move |at| {
+list(count, move |at| {
     let photos = photos.clone();
     image(move || photos[at.index()].thumb.clone()).aspect_square().rounded(px(8.0))
 })
@@ -269,7 +269,7 @@ for (letter, names) in groups {
 let count = rows.len();
 let rows = Rc::new(rows);
 
-virtual_list(count, move |at| {
+list(count, move |at| {
     let rows = rows.clone();
     let row = computed(move || rows[at.index()].clone());
     let is_header = computed(move || matches!(row.get(), Row::Header(_)));
@@ -309,7 +309,7 @@ let hidden = offset.diff_clamp(0.0, 56.0);
 let shown = hidden.mul(-1.0).add(56.0);
 
 view().flex_1().overflow_hidden().child(
-    virtual_list(rows.len(), row)
+    list(rows.len(), row)
         .scroll_value(&offset)
         .sticky_header_indices(headers)
         .bind_sticky_header_offset(&shown),
@@ -426,7 +426,7 @@ pub fn chat() -> impl IntoElement {
         let older: Vec<_> = (0..20).map(|i| message(format!("Older {i}"), false)).collect();
         messages.update(|m| m.extend(older));
     };
-    let list = virtual_list(
+    let list = list(
         move || messages.with(Vec::len),
         move |at| {
             let mine = computed(move || messages.with(|m| m[at.index()].mine));
@@ -493,7 +493,7 @@ pub fn chat() -> impl IntoElement {
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
+list(move || messages.with(Vec::len), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .alignment(ListAlignment::Bottom)
     .flex_1()
@@ -512,7 +512,7 @@ virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
+list(move || messages.with(Vec::len), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .follow_end(px(40.0))
     .flex_1()
@@ -539,7 +539,7 @@ virtual_list(move || messages.with(Vec::len), move |at| bubble(messages, at))
 
 ```rust tabs
 let count = cards.len();
-virtual_list(count, move |at| {
+list(count, move |at| {
     let cards = cards.clone();
     view()
         .w(px(220.0))
@@ -578,7 +578,7 @@ scroll()
     .flex_1()
     .child(header())
     .child(
-        virtual_list(count, row)
+        list(count, row)
             .viewport(ListViewport::Parent)
             .estimated_item_size(px(56.0))
             .row_gap(px(6.0)),
@@ -650,7 +650,7 @@ let load_more = move || {
 };
 load_more();
 
-virtual_list(move || posts.with(Vec::len), move |at| post_row(posts, at))
+list(move || posts.with(Vec::len), move |at| post_row(posts, at))
     .estimated_item_size(px(72.0))
     .on_load_more(load_more)
     .load_more_threshold(0.5)
@@ -714,7 +714,7 @@ let load_newer = move |_: &()| {
     });
 };
 
-virtual_list(move || messages.with(Vec::len), move |at| message_row(messages, at))
+list(move || messages.with(Vec::len), move |at| message_row(messages, at))
     .inverted(true)
     .on_load_more(load_older)
     .on_load_more_at_start(load_newer)
@@ -752,7 +752,7 @@ virtual_list(move || messages.with(Vec::len), move |at| message_row(messages, at
 ```rust tabs
 let playing = signal(None::<usize>);
 
-virtual_list(count, move |at| video_card(videos.clone(), at))
+list(count, move |at| video_card(videos.clone(), at))
     .estimated_item_size(px(300.0))
     .viewability(Viewability {
         item_visible_threshold: Some(Percentage(0.6)),
@@ -789,7 +789,7 @@ list.scrollToIndex({ index: 120, viewPosition: 0.5 });
 ```rust tabs
 let list = element_ref();
 
-virtual_list(count, row).estimated_item_size(px(48.0)).flex_1().element_ref(&list)
+list(count, row).estimated_item_size(px(48.0)).flex_1().element_ref(&list)
 
 list.scroll_to_index(120, percentage(0.5), px(0.0), true);
 ```
@@ -824,7 +824,7 @@ if (reading) list.scrollToIndex({ index: reading.index, viewOffset: -reading.off
 let list = element_ref();
 let reading = signal(None::<ListScrollPosition>);
 
-virtual_list(count, row)
+list(count, row)
     .estimated_item_size(px(48.0))
     .on_scroll(move |_| {
         spawn(async move { reading.set(list.measure_scroll_position().await) });
@@ -893,7 +893,7 @@ pub fn settings_list(settings: Rc<Vec<Setting>>, on_select: impl Fn(&Setting) + 
     let on_select = Rc::new(on_select);
     let count = settings.len();
     view().flex_1().bg(AdaptiveColor::new(NEUTRAL.shade(100), NEUTRAL.shade(950))).child(
-        virtual_list(count, move |at| {
+        list(count, move |at| {
             let (pressed, shown, on_select) = (settings.clone(), settings.clone(), on_select.clone());
             view()
                 .on_press(move || on_select(&pressed[at.index()]))

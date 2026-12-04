@@ -38,6 +38,7 @@ Please describe the tests that you ran to verify your changes. Provide instructi
 ## Checklist
 
 - [ ] I have read the [CONTRIBUTING](../CONTRIBUTING.md) document and followed the guidelines.
+- [ ] If this changes `crates/gpui`, it is one of the changes the [GPUI backend's scope](../docs/dev/gpui.md#scope) accepts, and the description says which.
 - [ ] Reviewed the changes in this PR and confirmed AI generated code (if any) is accurate.
 - [ ] Passed `cargo test --workspace`, `cargo +nightly fmt --all` and clippy (including the Catalyst and Android runs for platform code).
 - [ ] Changes to what apps use keep what released versions shipped and come with a case in `tests/compat/` (`cargo xtask compat`).

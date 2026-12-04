@@ -291,7 +291,11 @@ impl VideoItem {
     /// a removal animation).
     pub(crate) fn close(&self) {
         self.serial.set(self.serial.get() + 1);
-        if let Some(engine) = self.engine.borrow_mut().take() {
+        // Take the engine out first: `Shutdown` pumps the thread's messages,
+        // and a paint dispatched there reads `self.engine` for the controls,
+        // so no borrow may be held across these calls (#3758).
+        let engine = self.engine.borrow_mut().take();
+        if let Some(engine) = engine {
             // SAFETY: calls on a live engine; it is not used afterwards.
             unsafe {
                 let _ = engine.Pause();
@@ -877,6 +881,10 @@ thread_local! {
     /// The device manager media engines decode with: the thread's Direct3D
     /// device, its reset token, and the device generation it holds.
     static MANAGER: RefCell<Option<(IMFDXGIDeviceManager, u32, u64)>> = const { RefCell::new(None) };
+}
+
+pub(super) fn clear_thread_cache() {
+    let _ = MANAGER.try_with(|slot| slot.borrow_mut().take());
 }
 
 /// The thread's DXGI device manager, holding the current device.

@@ -224,10 +224,7 @@ export function RoomView(props: {
   const previewDialog = createPreviewDialog({
     shown: resources.shown,
     suppressed: () => !input.visible() || resources.imageViewer() !== null,
-    focused: () => {
-      const root = resources.root();
-      return root !== undefined && keymap.focusedWithin(root);
-    },
+    focused: resources.focused,
     close: closePreview,
   });
   return (

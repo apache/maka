@@ -9,7 +9,12 @@ use nsh_core::{
 use nsh_engine::EngineControl;
 use ratatui_core::layout::Position;
 
-use crate::{Handled, key_scheme::Action, mount::Mounter, render::Geometry};
+use crate::{
+    Handled,
+    key_scheme::{Action, typed_text},
+    mount::Mounter,
+    render::Geometry,
+};
 
 /// A link of a text that is a stop of Tab (`TextLink::focus_stop`): no
 /// view of its own, it stands after its text `view` in the focus order,
@@ -51,10 +56,6 @@ fn order(tree: &Mounter, id: NodeId) -> (usize, usize) {
 #[derive(Default)]
 pub(crate) struct Keyboard {
     pub(crate) focused: Option<NodeId>,
-    /// Non-focusable node most recently clicked to anchor `within`-scoped
-    /// bindings while `focused` stays `None`.
-    pub(crate) scope_node: Option<NodeId>,
-    published_focus_path: Option<Vec<NodeId>>,
     /// The text of the last search match outside any control; traversal continues from it.
     pub(crate) search_point: Option<NodeId>,
     /// The control the focus last left for none (Escape out of a field):
@@ -269,13 +270,17 @@ impl Keyboard {
                 input_scope(tree, g.id) == scope
                     && tree.get(g.id).is_some_and(|view| {
                         let editable = view.input.as_ref().is_some_and(|config| config.editable);
+                        let subcell_input = editable
+                            || (view.input.is_some() && view.props.focusable == Some(true));
                         // A field narrower than a Cell (an editor's sink
                         // at its caret, 1 pt wide) is laid out without
-                        // columns, yet takes the typing as on the other
-                        // platforms; a control without Cells is not there.
+                        // columns, yet takes focus and keyboard navigation
+                        // as on the other platforms (including when
+                        // read-only and explicitly focusable); a control
+                        // without Cells is not there.
                         !view.props.accessibility.state.disabled
                             && view.props.focus_stop(has_press(view.events) || editable)
-                            && (editable
+                            && (subcell_input
                                 || (g.bounds.right > g.bounds.left
                                     && g.bounds.bottom > g.bounds.top))
                     })
@@ -319,9 +324,6 @@ impl Keyboard {
         let left = self.left;
         let old_span = tree.focused_span.filter(|&span| Some(span) == old);
         self.focused = id;
-        if id.is_some() {
-            self.scope_node = None;
-        }
         self.search_point = None;
         self.left = if id.is_none() {
             old.or(self.left)
@@ -423,41 +425,6 @@ impl Keyboard {
             } else {
                 self.caught_up = self.moved;
             }
-        }
-        self.publish_focus_path(tree, control);
-    }
-
-    pub(crate) fn set_scope(&mut self, scope: Option<NodeId>, tree: &Mounter) {
-        self.scope_node =
-            scope.filter(|&id| tree.get(id).is_some() || tree.spans.contains_key(&id));
-    }
-
-    pub(crate) fn focus_path(&self, tree: &Mounter) -> Vec<NodeId> {
-        let Some(mut cur) = self.focused else {
-            return Vec::new();
-        };
-        if tree.get(cur).is_none() && !tree.spans.contains_key(&cur) {
-            return Vec::new();
-        }
-        let mut path = Vec::new();
-        loop {
-            if path.contains(&cur) {
-                break;
-            }
-            path.push(cur);
-            let Some(next) = parent(tree, cur) else {
-                break;
-            };
-            cur = next;
-        }
-        path
-    }
-
-    pub(crate) fn publish_focus_path(&mut self, tree: &Mounter, control: &EngineControl) {
-        let path = self.focus_path(tree);
-        if self.published_focus_path.as_ref() != Some(&path) {
-            control.set_focus_path(path.clone());
-            self.published_focus_path = Some(path);
         }
     }
 
@@ -691,14 +658,7 @@ impl Keyboard {
         self.screens = screens;
         self.screen_focus
             .retain(|(screen, _)| tree.get(*screen).is_some());
-        if self
-            .scope_node
-            .is_some_and(|id| !contains(tree, ROOT_ID, id))
-        {
-            self.scope_node = None;
-        }
         self.sync_states(tree, control);
-        self.publish_focus_path(tree, control);
         old_focus != self.focused || !tree.scrolled.is_empty()
     }
 
@@ -939,58 +899,14 @@ impl Keyboard {
         command_key: bool,
         control: &EngineControl,
     ) -> bool {
-        self.match_shortcut(tree, stroke, repeat, command_key, control, false)
-    }
-
-    pub(crate) fn fallback_shortcut(
-        &self,
-        tree: &Mounter,
-        stroke: Keystroke,
-        repeat: bool,
-        command_key: bool,
-        control: &EngineControl,
-    ) -> bool {
-        self.match_shortcut(tree, stroke, repeat, command_key, control, true)
-    }
-
-    fn match_shortcut(
-        &self,
-        tree: &Mounter,
-        stroke: Keystroke,
-        repeat: bool,
-        command_key: bool,
-        control: &EngineControl,
-        fallback: bool,
-    ) -> bool {
         let editing = self
             .focused
             .and_then(|id| tree.get(id))
             .is_some_and(|v| v.kind == ViewKind::Input);
         let focused_control = self.has_focused_control(tree);
-        let active = self.focused.or(self.scope_node);
-        let within = |ancestor| active.is_some_and(|node| contains(tree, ancestor, node));
-        let find = |s: Keystroke| {
-            if fallback {
-                tree.keymap.find_fallback_at_with(
-                    nsh_core::ROOT_ID,
-                    s,
-                    editing,
-                    focused_control,
-                    repeat,
-                    within,
-                )
-            } else {
-                tree.keymap.find_at_with(
-                    nsh_core::ROOT_ID,
-                    s,
-                    editing,
-                    focused_control,
-                    repeat,
-                    within,
-                )
-            }
-        };
-        let mut found = find(stroke);
+        let mut found = tree
+            .keymap
+            .find_at(ROOT_ID, stroke, editing, focused_control, repeat);
         // A terminal that cannot report Cmd sends Ctrl for it on macOS: the
         // app's `mod-` / `cmd+` bindings take Ctrl there.
         if matches!(found, KeyMatch::None)
@@ -1002,7 +918,9 @@ impl Keyboard {
             let mut command = stroke;
             command.modifiers.ctrl = false;
             command.modifiers.cmd = true;
-            found = find(command);
+            found = tree
+                .keymap
+                .find_at(ROOT_ID, command, editing, focused_control, repeat);
         }
         if let Some(id) = found.fired() {
             control.dispatch_event(
@@ -1014,13 +932,66 @@ impl Keyboard {
         found.consumed()
     }
 
+    /// A key no binding took (`stroke`, or none the keymap can name) that
+    /// types `key` (the terminal's character, in its case and layout:
+    /// [`typed_text`]) goes to the app's bindings of typed characters (a
+    /// list's typeahead, [`nsh_core::keymap::Keymap::find_typed`]); one
+    /// that fires is reported with the text. True when the key is consumed.
+    /// The terminal composes text itself: only what it committed comes.
+    pub(crate) fn typed(
+        &self,
+        tree: &Mounter,
+        key: &str,
+        stroke: Option<Keystroke>,
+        modifiers: nsh_core::keymap::Modifiers,
+        repeat: bool,
+        control: &EngineControl,
+    ) -> bool {
+        if !tree.keymap.takes_typed() {
+            return false;
+        }
+        let Some(text) = typed_text(key) else {
+            return false;
+        };
+        let editing = self
+            .focused
+            .and_then(|id| tree.get(id))
+            .is_some_and(|v| v.kind == ViewKind::Input);
+        let focused_control = self.has_focused_control(tree);
+        // A binding passing the key through took it.
+        if stroke.is_some_and(|stroke| {
+            tree.keymap
+                .find_at(ROOT_ID, stroke, editing, focused_control, repeat)
+                != KeyMatch::None
+        }) {
+            return false;
+        }
+        let mut focus = nsh_core::keymap::KeyFocus::default();
+        focus.editing = editing;
+        focus.control = focused_control;
+        match tree
+            .keymap
+            .find_typed(ROOT_ID, text, modifiers, focus, repeat, false)
+        {
+            KeyMatch::Fire(id) => {
+                control.dispatch_event(
+                    ROOT_ID,
+                    EventKind::KeyCommand,
+                    nsh_core::keymap::typed_payload(id, text),
+                );
+                true
+            }
+            KeyMatch::Held => true,
+            KeyMatch::None | KeyMatch::Notify(_) => false,
+        }
+    }
+
     pub(crate) fn action(
         &mut self,
         action: Action,
         tree: &mut Mounter,
         geometry: &[Geometry],
         control: &EngineControl,
-        modifiers: nsh_core::keymap::Modifiers,
     ) -> Handled {
         match action {
             Action::Next | Action::Previous | Action::Left | Action::Right => {
@@ -1147,18 +1118,14 @@ impl Keyboard {
                 if !has_press(events) {
                     return Handled::Ignored;
                 }
-                let position =
-                    nsh_core::Point::new(g.frame.size.width / 2.0, g.frame.size.height / 2.0);
-                let payload = EventPayload::Press(nsh_core::PressEvent {
-                    position,
-                    page_position: g.frame.origin + position,
-                    modifiers,
-                    // A keyboard activation, not a click.
-                    clicks: 0,
-                });
+                // A keyboard activation has no pointer to report: no
+                // payload, as the other backends and the headless driver
+                // press a control from the keyboard, so an app's listener
+                // reads it the same way everywhere (typed listeners and
+                // scripts get `PressEvent::default()`, no clicks).
                 for event in [EventKind::PressDown, EventKind::PressUp, EventKind::Press] {
                     if events.contains(event) {
-                        control.dispatch_event(g.id, event, payload.clone());
+                        control.dispatch_event(g.id, event, EventPayload::None);
                     }
                 }
                 Handled::Yes

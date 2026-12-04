@@ -152,8 +152,8 @@ app's `prefix` before it (the chosen items as chips, an icon) and, after it, the
 `triggerButton` (a chevron) and `suffix`.
 
 - Typing opens the list and filters the items by title, ignoring case; `empty` shows while nothing matches. Down and
-  Up open it too, and a press on the input or the trigger button opens and closes it; on touch screens the tap that
-  focuses the input opens it.
+  Up open it too, and a press on the trigger button opens and closes it. So does a press on the input, unless a typed
+  query is showing: that press only places the caret. On touch screens the tap that focuses the input opens it.
 - With one value, the input shows the chosen item's title (`placeholder` while there is none). It is selected when
   the input gets the focus, so what is typed replaces it.
 - With `multiple`, the input shows the query; the app shows the chosen items, in `prefix` or beside the combobox.
@@ -201,6 +201,7 @@ appears and goes at once; the sheet of touch screens slides in and out on its ow
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | A clear button while an item is selected; a press empties the value. |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It stays closed and takes no presses or keyboard focus. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What the choice is about, for screen readers. |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes the field (its error or help line), read after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
 | `placement`, `align`, `offset`, `margin` | `.placement(..)`, ... | as `Select`'s | `"bottom"`, `"start"`, 0, 0 | Desktops: where the popup goes against the field. |
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup (desktops) or the sheet (touch screens). |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | Desktops: the popup's look in its first frame, over its own: its transitions run from it. |

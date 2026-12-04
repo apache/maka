@@ -262,6 +262,9 @@ final class SystemMenus {
             });
             root.setClipToOutline(true);
             window.setContentView(root);
+            // The menu is focusable: it takes the focus from the window it opens over, and the app keeps it
+            // (`lifecycle()`).
+            AppFocus.watch(root);
             fill(title, entries, false);
         }
 

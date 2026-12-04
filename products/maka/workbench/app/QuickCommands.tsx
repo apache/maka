@@ -223,6 +223,11 @@ function CommandRow(props: {
 }) {
   const { item, commands } = props;
   let aliasInput: InputRef | undefined;
+  const aliasFocused = signal(false);
+  effect(() => {
+    if (aliasFocused())
+      return keymap.bind('escape', () => props.list.focus(item.key), { when: 'always' });
+  });
   const alias = signal(commands.choice(item.key)?.alias ?? '');
   const problem = signal<string | null>(null);
   const holder = (taken: (choice: CommandChoice | undefined) => boolean) =>
@@ -272,13 +277,9 @@ function CommandRow(props: {
               <SettingsInlineInput
                 ref={(node) => {
                   aliasInput = node;
-                  cleanup(
-                    keymap.bind('escape', () => props.list.focus(item.key), {
-                      within: node,
-                      when: 'always',
-                    }),
-                  );
                 }}
+                onFocus={() => aliasFocused.set(true)}
+                onBlur={() => aliasFocused.set(false)}
                 label={tr('Alias')}
                 // The first keyword is the built-in alias, until the user gives their own.
                 placeholder={item.entry.keywords[0]}
@@ -315,7 +316,7 @@ export function CommandSettings(props: {
     () => !props.recording(),
   );
   return (
-    <View ref={list.root} focusable>
+    <View ref={list.root} {...list.focusProps} focusable>
       <SettingsSection
         title={tr('Commands')}
         note={tr(

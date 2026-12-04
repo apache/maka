@@ -84,7 +84,7 @@ image = { workspace = true, features = ["gif", "webp"] }
 rustc-hash.workspace = true
 serde_json.workspace = true
 url.workspace = true
-ttf-parser.workspace = true
+skrifa.workspace = true
 crossbeam-channel.workspace = true
 nsh-dev = { workspace = true, features = ["client"], optional = true }
 nsh-testing = { workspace = true, features = ["agent"], optional = true }

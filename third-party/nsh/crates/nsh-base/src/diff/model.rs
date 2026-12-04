@@ -78,20 +78,33 @@ pub(crate) struct DiffModel {
 impl DiffModel {
     /// Diffs `old` and `new` by lines (histogram, then git's indent heuristic).
     pub(crate) fn compute(old: &str, new: &str) -> DiffModel {
-        let input = InternedInput::new(old, new);
-        let mut diff = Diff::compute(Algorithm::Histogram, &input);
-        diff.postprocess_lines(&input);
-        let hunks = diff
-            .hunks()
-            .map(|hunk| Hunk {
-                old: hunk.before.start as usize..hunk.before.end as usize,
-                new: hunk.after.start as usize..hunk.after.end as usize,
-            })
-            .collect();
+        DiffModel::compute_with(old, new, false)
+    }
+
+    /// Diffs `old` and `new` by lines, as [`DiffModel::compute`] does; with
+    /// `ignore_whitespace`, lines whose whitespace removed are equal are
+    /// unchanged. Their line breaks stay as they are, so a missing final
+    /// line break still differs.
+    pub(crate) fn compute_with(old: &str, new: &str, ignore_whitespace: bool) -> DiffModel {
         let old_starts = line_starts(old);
         let new_starts = line_starts(new);
-        debug_assert_eq!(old_starts.len(), input.before.len());
-        debug_assert_eq!(new_starts.len(), input.after.len());
+        let hunks = if ignore_whitespace {
+            let old_lines = without_whitespace(old, &old_starts);
+            let new_lines = without_whitespace(new, &new_starts);
+            let mut input = InternedInput::default();
+            input.reserve(old_lines.len() as u32, new_lines.len() as u32);
+            input.update_before(old_lines.iter().map(String::as_str));
+            input.update_after(new_lines.iter().map(String::as_str));
+            let hunks = diff_hunks(&input);
+            debug_assert_eq!(old_lines.len(), input.before.len());
+            debug_assert_eq!(new_lines.len(), input.after.len());
+            hunks
+        } else {
+            let input = InternedInput::new(old, new);
+            debug_assert_eq!(old_starts.len(), input.before.len());
+            debug_assert_eq!(new_starts.len(), input.after.len());
+            diff_hunks(&input)
+        };
         DiffModel {
             old_lines: old_starts.len(),
             new_lines: new_starts.len(),
@@ -312,6 +325,39 @@ pub(crate) fn line_range(text: &str, line: usize) -> Range<usize> {
     }
     let end = text[start..].find('\n').map_or(text.len(), |at| start + at);
     start..end
+}
+
+/// The hunks of `input` (histogram, then git's indent heuristic).
+fn diff_hunks<T: AsRef<[u8]>>(input: &InternedInput<T>) -> Vec<Hunk> {
+    let mut diff = Diff::compute(Algorithm::Histogram, input);
+    diff.postprocess_lines(input);
+    diff.hunks()
+        .map(|hunk| Hunk {
+            old: hunk.before.start as usize..hunk.before.end as usize,
+            new: hunk.after.start as usize..hunk.after.end as usize,
+        })
+        .collect()
+}
+
+/// The lines of `text` (by the index `starts`) without their whitespace, each
+/// with its line break as it is: a line's whitespace removed, the line break
+/// kept, so a missing final line break still differs.
+fn without_whitespace(text: &str, starts: &[usize]) -> Vec<String> {
+    starts
+        .iter()
+        .enumerate()
+        .map(|(line, &start)| {
+            let end = starts.get(line + 1).copied().unwrap_or(text.len());
+            let (content, line_break) = match text[start..end].strip_suffix('\n') {
+                Some(content) => (content, "\n"),
+                None => (&text[start..end], ""),
+            };
+            let mut normalized = String::with_capacity(content.len() + line_break.len());
+            normalized.extend(content.chars().filter(|c| !c.is_ascii_whitespace()));
+            normalized.push_str(line_break);
+            normalized
+        })
+        .collect()
 }
 
 /// The start offset of every line (a line index, built once per text): one per line, none for an empty text, none
@@ -654,6 +700,21 @@ mod tests {
         assert_eq!(accept_hunk(old, new, &model.hunks[0]), "1\nTWO\n3\n4\n5\n");
         assert_eq!(accept_hunk(old, new, &model.hunks[1]), "1\n2\n3\n4\nFIVE");
         round_trip(old, new);
+    }
+
+    #[test]
+    fn whitespace_changes_are_ignored_when_asked() {
+        let (old, new) = ("a b\nc\td\ne \n", "ab\nc d\ne\n");
+        assert_eq!(DiffModel::compute(old, new).stats(), (3, 3));
+        let model = DiffModel::compute_with(old, new, true);
+        assert!(model.hunks.is_empty());
+        assert_eq!(model.stats(), (0, 0));
+        // A missing final line break is not whitespace.
+        let model = DiffModel::compute_with("a\nb\n", "a\nb", true);
+        assert_eq!(model.hunks, vec![hunk(1..2, 1..2)]);
+        // A change of other characters still counts.
+        let model = DiffModel::compute_with("a b\n", "a c\n", true);
+        assert_eq!(model.hunks, vec![hunk(0..1, 0..1)]);
     }
 
     #[test]

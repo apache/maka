@@ -138,6 +138,16 @@ impl Native {
         }
     }
 
+    /// The view that represents this node to UIAccessibility and UI tests
+    /// (label, identifier, and accessibility focus): for `Input`, the hosted
+    /// `UITextField` / `UITextView` rather than its outer wrapper.
+    fn accessibility_view(&self) -> &UIView {
+        match self {
+            Native::Input(input) => input.editor_view(),
+            _ => self.view(),
+        }
+    }
+
     /// The view as a `NshView`, for views with app touch and accessibility
     /// properties.
     fn nsh(&self) -> Option<&NshView> {
@@ -624,14 +634,16 @@ struct Slot {
     image_key: Option<String>,
     /// Long edge in pixels of the latest requested image decode (0: natural).
     image_pixels: u32,
+    /// Whether re-decoding at a larger pixel size can produce sharper pixels.
+    image_can_sharpen: bool,
     /// Placeholder, blur and fade of the image.
     image_options: nsh_core::ImageOptions,
     /// The placeholder's load in flight.
     placeholder_key: Option<String>,
     /// The video poster's load in flight.
     poster_key: Option<String>,
-    /// The image (not its placeholder) is shown.
-    image_shown: bool,
+    /// Display and `retainPrevious` state for an image slot.
+    image_display: crate::image::ImageDisplayState,
     /// Interaction states the core wants reported (`tailwind::state`).
     tracked: u16,
     /// Current interaction states.
@@ -694,10 +706,11 @@ impl Slot {
             image: None,
             image_key: None,
             image_pixels: 0,
+            image_can_sharpen: false,
             image_options: nsh_core::ImageOptions::default(),
             placeholder_key: None,
             poster_key: None,
-            image_shown: false,
+            image_display: crate::image::ImageDisplayState::default(),
             tracked: 0,
             states: 0,
             styled: false,
@@ -766,6 +779,10 @@ pub(crate) struct Mounter {
     layout_animation: Option<LayoutAnimation>,
     /// Views created by the current batch (they appear, not move).
     created: Vec<NodeId>,
+    /// The inputs whose value from JS the current batch dropped as stale:
+    /// a selection JS set with it in the batch is stale too (its offsets
+    /// are for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
     /// Views fading out before their removal.
     disappearing: rustc_hash::FxHashSet<NodeId>,
     /// The scroll view edges views name (`ios={{ scrollEdgeElement }}`),
@@ -945,6 +962,7 @@ impl Mounter {
             keyboard_pending: false,
             layout_animation: None,
             created: Vec::new(),
+            stale_values: Vec::new(),
             disappearing: Default::default(),
             soft_edges: Vec::new(),
             frame_link: crate::animation::frame_link(&target_for_link),
@@ -1035,6 +1053,7 @@ impl Mounter {
             self.animate_appearing(&animation);
         }
         self.created.clear();
+        self.stale_values.clear();
         self.finish_navigation();
         self.apply_orientations();
         if backdrop_changed {
@@ -2094,6 +2113,9 @@ impl Mounter {
             MountItem::AccessibilityLabel { id, label } => self.set_accessibility_label(id, label),
             MountItem::LayoutAnimation(animation) => self.layout_animation = Some(animation),
             MountItem::ScreenConfig { id, config } => {
+                // Found before the screen is borrowed; it lives on a page
+                // below, already mounted.
+                let zoom = config.zoom_source.and_then(|s| self.ui_view(s));
                 if let Some(Slot {
                     native: Native::Screen(screen),
                     ..
@@ -2104,6 +2126,7 @@ impl Mounter {
                     // Before the push that shows it: `willShow` reads this the
                     // moment the screen goes on the stack.
                     screen.set_hides_bottom_bar(hides);
+                    screen.set_zoom_source(zoom.as_deref());
                     self.dirty_headers.push(id);
                     if let Some(&stack) = self.hosts.get(&id) {
                         self.dirty_stacks.push(stack);
@@ -2143,12 +2166,15 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(Slot {
-                    native: Native::Input(input),
-                    ..
-                }) = self.slot_mut(id)
-                {
-                    input.set_value(&text, count);
+                let stale = match self.slot_mut(id) {
+                    Some(Slot {
+                        native: Native::Input(input),
+                        ..
+                    }) => input.set_value(&text, count),
+                    _ => false,
+                };
+                if stale {
+                    self.stale_values.push(id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -2276,6 +2302,10 @@ impl Mounter {
             if let Some(responder) = area {
                 responder.select_everything();
             }
+            return;
+        }
+        // A selection JS set with a value the input dropped as stale.
+        if matches!(command, Command::SetSelection { .. }) && self.stale_values.contains(&id) {
             return;
         }
         let Some(s) = self.slot(id) else { return };
@@ -2521,7 +2551,7 @@ impl Mounter {
                 crate::system::read_clipboard_files(id),
             ),
             (Command::AccessibilityFocus, native) => {
-                crate::system::accessibility_focus(native.view())
+                crate::system::accessibility_focus(native.accessibility_view())
             }
             (command, _) => log::warn!("{command:?} does not apply to view {id}"),
         }
@@ -3334,7 +3364,9 @@ impl Mounter {
             .map(|e| e.filters.clone())
             .unwrap_or_default();
         if matches!(s.native, Native::Image(_)) && old_filters != new_filters && s.image.is_some() {
-            s.image_shown = false;
+            s.image_display.mark_filter_changed();
+            s.image_pixels = 0;
+            s.image_can_sharpen = false;
             if let Some(key) = s.image_key.take() {
                 self.images.cancel(id, &key);
             }
@@ -3606,8 +3638,16 @@ impl Mounter {
         if same_source && same_look {
             return;
         }
-        s.decor.set_image(None, 0.0);
-        s.image_shown = false;
+        let clear = s.image_display.begin_source_change(
+            s.image_options.retain_previous,
+            s.image.is_some(),
+            source.is_some(),
+        );
+        s.image_pixels = 0;
+        s.image_can_sharpen = false;
+        if clear {
+            s.decor.set_image(None, 0.0);
+        }
         let old = [s.image_key.take(), s.placeholder_key.take()];
         s.image = source;
         let wants = s.image.is_some() || s.image_options.placeholder.is_some();
@@ -3676,7 +3716,11 @@ impl Mounter {
     /// a remote URI on pinch, or replace a larger image when zooming back out.
     fn queue_sharper_image(&mut self, id: NodeId) -> bool {
         let Some(s) = self.slot(id) else { return false };
-        if !s.image_shown || s.image_key.is_some() || s.image_pixels == 0 {
+        if !s.image_display.shown
+            || !s.image_can_sharpen
+            || s.image_key.is_some()
+            || s.image_pixels == 0
+        {
             return false;
         }
         let Some(zoom) = s
@@ -3733,7 +3777,7 @@ impl Mounter {
                 };
                 crate::image::display_pixels(size.width.max(size.height), scale, zoom)
             };
-            let first_load = !s.image_shown;
+            let first_load = !s.image_display.shown;
             let filters = s
                 .style
                 .effects
@@ -3762,7 +3806,8 @@ impl Mounter {
                     Request::Ready(decoded) => {
                         if let Some(s) = self.slot_mut(id) {
                             s.decor.set_image(Some(&decoded.image), 0.0);
-                            s.image_shown = true;
+                            s.image_display.mark_loaded();
+                            s.image_can_sharpen = decoded.can_sharpen;
                         }
                         if first_load {
                             self.image_event(id, Ok(&decoded));
@@ -3782,9 +3827,11 @@ impl Mounter {
                     }
                 }
             }
-            // The placeholder, until the image shows.
-            let shown = self.slot(id).is_some_and(|s| s.image_shown);
-            if let Some((uri, data)) = placeholder.filter(|_| !shown) {
+            // The placeholder, until a source image is displayed.
+            let allow_placeholder = self
+                .slot(id)
+                .is_some_and(|s| s.image_display.allows_placeholder());
+            if let Some((uri, data)) = placeholder.filter(|_| allow_placeholder) {
                 let plain = crate::image::Look::default();
                 match self
                     .images
@@ -3851,11 +3898,18 @@ impl Mounter {
     pub(crate) fn load_event(&mut self, event: crate::image::LoadEvent) {
         use crate::image::LoadEvent;
         match event {
-            LoadEvent::Decoded { key, result } => self.image_loaded(&key, result),
-            LoadEvent::Bytes { uri, result } => self.images.bytes_ready(&uri, result),
-            LoadEvent::Download { uri, headers } => self.images.download(&uri, &headers),
-            LoadEvent::Progress { uri, loaded, total } => {
-                for id in self.images.waiting(&uri) {
+            LoadEvent::Decoded { id, key, result } => self.image_loaded(id, &key, result),
+            LoadEvent::Bytes { id, uri, result } => self.images.bytes_ready(id, &uri, result),
+            LoadEvent::Download { id, uri, headers } => {
+                self.images.download(id, &uri, &headers);
+            }
+            LoadEvent::Progress {
+                id: download_id,
+                uri,
+                loaded,
+                total,
+            } => {
+                for id in self.images.waiting(download_id, &uri) {
                     let Some(s) = self.slot(id) else { continue };
                     if s.image.as_ref().is_some_and(|i| *i.uri == *uri)
                         && s.events.contains(EventKind::Progress)
@@ -3889,9 +3943,17 @@ impl Mounter {
         }
     }
 
-    pub(crate) fn image_loaded(&mut self, key: &str, result: Result<DecodedImage, String>) {
+    pub(crate) fn image_loaded(
+        &mut self,
+        request: u64,
+        key: &str,
+        result: Result<DecodedImage, String>,
+    ) {
+        let Some(ids) = self.images.finish(request, key, &result) else {
+            return;
+        };
         self.offscreen.image_loaded(key, &result, &self.control);
-        for id in self.images.finish(key, &result) {
+        for id in ids {
             if let Some(Slot {
                 native: Native::Canvas(view),
                 ..
@@ -3937,7 +3999,7 @@ impl Mounter {
             let Some(s) = self.slot_mut(id) else { continue };
             if s.placeholder_key.as_deref() == Some(key) {
                 s.placeholder_key = None;
-                if let (Ok(decoded), false) = (&result, s.image_shown) {
+                if let (Ok(decoded), true) = (&result, s.image_display.allows_placeholder()) {
                     s.decor.set_image(Some(&decoded.image), 0.0);
                 }
                 continue;
@@ -3946,7 +4008,7 @@ impl Mounter {
                 continue;
             }
             s.image_key = None;
-            let first_load = !s.image_shown;
+            let first_load = !s.image_display.shown;
             match &result {
                 Ok(decoded) => {
                     // A refinement keeps the displayed image until its sharper
@@ -3957,7 +4019,8 @@ impl Mounter {
                         0.0
                     };
                     s.decor.set_image(Some(&decoded.image), fade);
-                    s.image_shown = true;
+                    s.image_display.mark_loaded();
+                    s.image_can_sharpen = decoded.can_sharpen;
                     if first_load {
                         self.image_event(id, Ok(decoded));
                     }
@@ -3966,6 +4029,9 @@ impl Mounter {
                     }
                 }
                 Err(message) => {
+                    if s.image_display.on_error() {
+                        s.decor.set_image(None, 0.0);
+                    }
                     log::warn!("image failed: {message}");
                     // The placeholder or already displayed image stays.
                     if first_load {
@@ -5700,10 +5766,7 @@ impl Mounter {
                 // Scroll views and inputs: only what UIKit offers directly.
                 use objc2_ui_kit::{NSObjectUIAccessibility, UIAccessibilityIdentification};
                 let view = s.native.view();
-                let accessibility_view = match &s.native {
-                    Native::Input(input) => input.editor_view(),
-                    _ => view,
-                };
+                let accessibility_view = s.native.accessibility_view();
                 let test_id = props
                     .test_id
                     .as_deref()
@@ -5867,11 +5930,9 @@ impl Mounter {
             None => {
                 use objc2_ui_kit::NSObjectUIAccessibility;
                 let label = label.as_deref().map(objc2_foundation::NSString::from_str);
-                let view = match &s.native {
-                    Native::Input(input) => input.editor_view(),
-                    _ => s.native.view(),
-                };
-                view.setAccessibilityLabel(label.as_deref(), mtm);
+                s.native
+                    .accessibility_view()
+                    .setAccessibilityLabel(label.as_deref(), mtm);
             }
         }
     }
@@ -5982,7 +6043,8 @@ impl Mounter {
         }
     }
 
-    /// A trailing `ios.headerRightItems` press or menu action: the root's
+    /// An `ios.headerLeftItems` / `ios.headerRightItems` press or menu
+    /// action: the root's
     /// [`EventKind::Menu`] with the item's numeric id.
     pub(crate) fn menu_id_event(&self, id: u32) {
         self.control.dispatch_event(
@@ -6548,8 +6610,8 @@ impl Mounter {
             let Some(s) = self.slot(c.cell) else { continue };
             // An animated offset is the graph's (pinned again with its frames).
             let extra = c.offset.map_or(0.0, |n| self.animator.value(n));
-            let t =
-                (offset + extra - c.start.0).clamp(0.0, (c.end.0 - c.start.0).max(0.0)) as CGFloat;
+            let travel = c.end.0 - c.start.0;
+            let t = (offset + extra - c.start.0).clamp(travel.min(0.0), travel.max(0.0)) as CGFloat;
             let (x, y) = if l.horizontal { (t, 0.0) } else { (0.0, t) };
             s.native
                 .view()
@@ -7438,5 +7500,319 @@ mod tests {
             refreshing: false,
         };
         assert!(!holds_refresh(Some(&custom), &new));
+    }
+
+    /// Input `testID` and `accessibilityLabel` attach to the hosted UIKit
+    /// editor (`UITextField` / `UITextView`), survive `multiline` editor
+    /// swaps in both directions (including cleared labels), and are targeted
+    /// by `Command::AccessibilityFocus`.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn input_accessibility_attaches_to_editor_and_survives_multiline_swap() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{InputConfig, MountBatch, ViewProps, prelude::*};
+        use objc2::ClassType;
+        use objc2_foundation::NSObjectProtocol;
+        use objc2_ui_kit::{
+            NSObjectUIAccessibility, UIAccessibilityIdentification, UITextField, UITextView,
+        };
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        // SAFETY: the root, mounter, and UIKit editors are created, exercised,
+        // and dropped exclusively on this test thread, never attached to a UIWindow.
+        let mtm = unsafe { MainThreadMarker::new_unchecked() };
+
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let root = UIView::new(mtm);
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root,
+            engine.control(),
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let id = 10;
+        let mut props = ViewProps::default();
+        props.test_id = Some("composer".into());
+        props.accessibility.label = Some("Message input".into());
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Input,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+                MountItem::ViewProps {
+                    id,
+                    props: Box::new(props),
+                },
+            ],
+        });
+
+        let assert_editor_a11y = |mounter: &Mounter, multiline: bool, want_label: Option<&str>| {
+            let slot = mounter.slot(id).expect("input slot");
+            let Native::Input(input) = &slot.native else {
+                panic!("expected Native::Input");
+            };
+            let editor = input.editor_view();
+            let container = input.view();
+            assert!(
+                std::ptr::eq(slot.native.accessibility_view(), editor),
+                "accessibility_view() must return the hosted UIKit editor"
+            );
+            assert!(
+                !std::ptr::eq(editor, container),
+                "hosted UIKit editor must be distinct from the outer wrapper"
+            );
+            if multiline {
+                assert!(
+                    editor.isKindOfClass(UITextView::class()),
+                    "multiline input must host UITextView"
+                );
+            } else {
+                assert!(
+                    editor.isKindOfClass(UITextField::class()),
+                    "single-line input must host UITextField"
+                );
+            }
+            assert_eq!(
+                editor.accessibilityIdentifier().map(|s| s.to_string()),
+                Some("composer".to_owned()),
+            );
+            assert_eq!(
+                editor.accessibilityLabel(mtm).map(|s| s.to_string()),
+                want_label.map(str::to_owned),
+            );
+            assert_eq!(container.accessibilityIdentifier(), None);
+            assert_eq!(container.accessibilityLabel(mtm), None);
+        };
+
+        assert_editor_a11y(&mounter, false, Some("Message input"));
+
+        // Label-only update reaches the hosted UITextField.
+        mounter.apply(MountBatch {
+            items: vec![MountItem::AccessibilityLabel {
+                id,
+                label: Some("Draft".into()),
+            }],
+        });
+        assert_editor_a11y(&mounter, false, Some("Draft"));
+
+        // Switching single-line -> multiline preserves identifier and label on UITextView.
+        let mut multi = InputConfig::default();
+        multi.multiline = true;
+        mounter.apply(MountBatch {
+            items: vec![MountItem::Input {
+                id,
+                config: Box::new(multi),
+            }],
+        });
+        assert_editor_a11y(&mounter, true, Some("Draft"));
+
+        // Clearing accessibilityLabel updates UITextView and survives switching back to UITextField.
+        mounter.apply(MountBatch {
+            items: vec![MountItem::AccessibilityLabel { id, label: None }],
+        });
+        assert_editor_a11y(&mounter, true, None);
+
+        let single = InputConfig::default();
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Input {
+                    id,
+                    config: Box::new(single),
+                },
+                MountItem::Command {
+                    id,
+                    command: Command::AccessibilityFocus,
+                },
+            ],
+        });
+        assert_editor_a11y(&mounter, false, None);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a UIKit main-thread harness"]
+    fn retain_previous_keeps_image_during_replacement_and_clears_on_error_or_clear() {
+        use dispatch2::MainThreadBound;
+        use nsh_core::{ImageOptions, ImageSource, MountBatch, ResizeMode, prelude::*};
+        use objc2_foundation::NSData;
+        use objc2_ui_kit::UIImage;
+
+        const PNG: [u8; 70] = [
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99,
+            0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        struct NoopSink;
+        impl nsh_engine::MountSink for NoopSink {
+            fn submit(&self, _batch: MountBatch) {}
+        }
+
+        #[component]
+        fn EmptyApp() -> impl IntoElement {
+            view()
+        }
+
+        let mtm = MainThreadMarker::new().expect(
+            "UIKit views need the main thread: run this test from a UIKit main-thread harness, not a plain `cargo test` thread",
+        );
+        let engine = nsh_engine::Engine::start(
+            nsh_engine::EngineConfig::new(
+                nsh_engine::App::Rust(nsh_engine::Root::of::<EmptyApp>()),
+            ),
+            crate::text::CoreTextEngine::default,
+            NoopSink,
+        )
+        .expect("engine starts");
+        let root = UIView::new(mtm);
+        let shared = SharedMounter::new(MainThreadBound::new(RefCell::new(None), mtm));
+        let mut mounter = Mounter::new(
+            mtm,
+            root,
+            engine.control(),
+            shared.clone(),
+            None,
+            std::sync::Arc::new(nsh_engine::Access::default()),
+            crate::component::Components::default(),
+        );
+
+        let id = 12;
+        mounter.apply(MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id,
+                    kind: ViewKind::Image,
+                },
+                MountItem::Insert {
+                    parent: nsh_core::ROOT_ID,
+                    child: id,
+                    before: None,
+                },
+            ],
+        });
+
+        let decoded = || {
+            let data = NSData::with_bytes(&PNG);
+            let image = UIImage::imageWithData(&data).expect("1x1 PNG UIImage");
+            DecodedImage {
+                image,
+                width: 1,
+                height: 1,
+                cost: 4,
+                can_sharpen: false,
+            }
+        };
+        let options = ImageOptions {
+            retain_previous: true,
+            ..Default::default()
+        };
+        let src = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+
+        // Initial load via set_image -> start_image_loads -> image_loaded.
+        mounter.set_image(
+            id,
+            Some(src("https://127.0.0.1:1/a.png")),
+            ResizeMode::Contain,
+            options.clone(),
+        );
+        mounter.start_image_loads();
+        let key_a = mounter.slot(id).unwrap().image_key.clone().unwrap();
+        let req_a = mounter.images.inflight_id(&key_a).unwrap();
+        mounter.image_loaded(req_a, &key_a, Ok(decoded()));
+        assert!(mounter.slot(id).unwrap().image_display.shown);
+        assert!(!mounter.slot(id).unwrap().image_display.retained);
+        assert!(mounter.slot(id).unwrap().image_display.displayed);
+
+        // Same-batch filter change clears shown (current look) while keeping
+        // displayed true, so an immediately following src change still retains A.
+        mounter
+            .slot_mut(id)
+            .unwrap()
+            .image_display
+            .mark_filter_changed();
+        let mut with_ph = options.clone();
+        with_ph.placeholder = Some(src("https://127.0.0.1:1/ph.png"));
+        mounter.set_image(
+            id,
+            Some(src("https://127.0.0.1:1/b.png")),
+            ResizeMode::Contain,
+            with_ph,
+        );
+        assert!(!mounter.slot(id).unwrap().image_display.shown);
+        assert!(mounter.slot(id).unwrap().image_display.displayed);
+        assert!(mounter.slot(id).unwrap().image_display.retained);
+        mounter.start_image_loads();
+        // Placeholder must not be requested while a retained source image is displayed.
+        assert!(mounter.slot(id).unwrap().placeholder_key.is_none());
+        let key_b = mounter.slot(id).unwrap().image_key.clone().unwrap();
+
+        // Error on replacement clears the retained image.
+        let req_b = mounter.images.inflight_id(&key_b).unwrap();
+        mounter.image_loaded(req_b, &key_b, Err("failed".into()));
+        assert!(!mounter.slot(id).unwrap().image_display.shown);
+        assert!(!mounter.slot(id).unwrap().image_display.displayed);
+        assert!(!mounter.slot(id).unwrap().image_display.retained);
+
+        // Load again, then clear source -> clears immediately.
+        mounter.set_image(
+            id,
+            Some(src("https://127.0.0.1:1/c.png")),
+            ResizeMode::Contain,
+            options.clone(),
+        );
+        mounter.start_image_loads();
+        let key_c = mounter.slot(id).unwrap().image_key.clone().unwrap();
+        let req_c = mounter.images.inflight_id(&key_c).unwrap();
+        mounter.image_loaded(req_c, &key_c, Ok(decoded()));
+        assert!(mounter.slot(id).unwrap().image_display.shown);
+        assert!(mounter.slot(id).unwrap().image_display.displayed);
+
+        mounter.set_image(id, None, ResizeMode::Contain, options);
+        assert!(!mounter.slot(id).unwrap().image_display.shown);
+        assert!(!mounter.slot(id).unwrap().image_display.displayed);
+        assert!(!mounter.slot(id).unwrap().image_display.retained);
+
+        drop(mounter);
+        drop(engine);
+        if let Ok(bound) = std::sync::Arc::try_unwrap(shared) {
+            let _ = bound.into_inner(mtm);
+        }
     }
 }

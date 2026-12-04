@@ -217,6 +217,14 @@ mount(()=>{
             functools.partial(CorsHandler, directory=directory))
         (root / "cdn.html").write_text((root / "index.html").read_text().replace(
             "from './nsh.js'", f"from 'http://127.0.0.1:{cdn.server_port}/nsh.js'"))
+        # The player's page in a frame of another origin (the CDN's port), as a site embeds an app. The app asks
+        # for a frame a second after it started, once the browser has judged its hidden realm.
+        (root / "embed.html").write_text(
+            f'<!doctype html><iframe src="{page_origin}/index.html" style="width:800px;height:600px"></iframe>')
+        (root / "cdn-origin").write_text(f"http://127.0.0.1:{cdn.server_port}")
+        (root / "frames.js").write_text(APP_SOURCE + '''
+setTimeout(()=>requestAnimationFrame(time=>parent.harness.events.push(`frame:${run}:${typeof time}`)),1000);
+''')
         servers = [server, cdn]
         threads = [threading.Thread(target=s.serve_forever, daemon=True) for s in servers]
         for thread in threads:
@@ -705,6 +713,22 @@ async def check_cleanup_failure(page):
     assert await page.evaluate("harness.reports") == 1
 
 
+async def check_embedded_frames(page):
+    # A browser stops the rendering of a hidden frame of another origin than the top page's; the app's realm is one
+    # (`delegateFrames`), and its own `requestAnimationFrame` never ran there.
+    cdn = await page.evaluate("fetch('/cdn-origin').then(r => r.text())")
+    embedder = await page.context.new_page()
+    try:
+        await embedder.goto(f"{cdn}/embed.html")
+        frame = next(f for f in embedder.frames if f != embedder.main_frame)
+        await frame.wait_for_function("window.ready")
+        await start(frame, "embedded", "./frames.js")
+        await frame.wait_for_function("harness.events.includes('frame:embedded:number')", timeout=5000)
+        await stopped(frame, ["embedded"])
+    finally:
+        await embedder.close()
+
+
 def lifecycle_cases():
     return [
         ("module", check_module, ()),
@@ -730,6 +754,7 @@ def lifecycle_cases():
         ("bootstrap-falsy-throw", functools.partial(check_bootstrap_execution_failure,
                                                   code="throw 0;", expected_error="0"), ()),
         ("cleanup-failure", check_cleanup_failure, ()),
+        ("embedded-frames", check_embedded_frames, ()),
     ]
 
 

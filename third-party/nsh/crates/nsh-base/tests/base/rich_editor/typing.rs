@@ -6,6 +6,8 @@
 
 use std::time::Duration;
 
+use nsh_base::rich_editor::state::TextSelection;
+
 use super::*;
 
 fn tree(s: &str) -> String {
@@ -29,10 +31,11 @@ fn focus(app: &mut Headless) {
     app.type_text("id:editor", "").unwrap();
 }
 
-/// What the editor's sink holds.
+/// What the editor's sink holds, not the document its accessibility value
+/// reads.
 fn sink(app: &Headless) -> Option<String> {
     app.screen()
-        .input_text("id:editor")
+        .input_field_text("id:editor")
         .unwrap()
         .map(str::to_owned)
 }
@@ -617,6 +620,37 @@ fn on_macos_the_sink_holds_whole_characters() {
     assert_eq!(sink(&app).as_deref(), Some("三四"));
 }
 
+/// On macOS the sink holds the text before the caret, which the app sets
+/// after each edit: the caret the platform reports for an edit is the
+/// edit's own and moves nothing. Typing after a caret the app placed (no
+/// key, no press) goes in where the caret is, keystroke after keystroke.
+#[test]
+fn on_macos_typing_after_a_caret_the_app_placed_follows_the_caret() {
+    let make = || {
+        let schema = schema();
+        let mut plugins = markdown(Default::default());
+        plugins.extend(starter::plugins(&schema));
+        let doc = schema.node_from_json(&paragraphs(&["Cloud"])).unwrap();
+        let selection = TextSelection::create(&doc, 6, None);
+        let state = EditorState::create(
+            EditorStateConfig::new(schema)
+                .doc(doc)
+                .selection(selection)
+                .plugins(plugins),
+        )
+        .unwrap();
+        EditorSession::new(state, NodeViews::new())
+    };
+    let mut app = start_session(make, Os::MacOs, true, Idiom::Desktop);
+    see(&mut app, "Sel 6-6");
+    app.type_text("id:editor", "协作").unwrap();
+    see(&mut app, &doc("Cloud协作"));
+    see(&mut app, "Sel 8-8");
+    app.type_text("id:editor", "Z").unwrap();
+    see(&mut app, &doc("Cloud协作Z"));
+    see(&mut app, "Sel 9-9");
+}
+
 // Placeholder and read-only.
 
 #[test]
@@ -759,7 +793,7 @@ fn reactive_editable_updates_sink_input_config() {
                     rich_editor()
                         .editor(session)
                         .editable(move || ready.get())
-                        .readonly_sink(true)
+                        .input_read_only(true)
                         .size_full()
                         .on_change(move |_: &_| {
                             doc_shown.set(doc_text(on_change_session.state().doc()));
@@ -909,4 +943,170 @@ fn start_configured(doc: Value, placeholder: Option<&str>, editable: bool) -> He
     let mut app = Headless::start(config).expect("the engine starts");
     app.wait_for(&ready).unwrap();
     app
+}
+
+/// iOS deletes in the sink as UIKit says it does: the key press first,
+/// with the range of the sink's text the deletion takes (UTF-16), then the
+/// sink's text without it. Sent to every node, as [`compose`] is.
+fn sink_delete(app: &mut Headless, start: u32, end: u32, text: &str) {
+    for id in 1..4096 {
+        app.engine().control().dispatch_event(
+            id,
+            EventKind::KeyPress,
+            EventPayload::Map(vec![
+                ("key", PayloadValue::Str("Backspace".to_owned())),
+                ("start", PayloadValue::Number(f64::from(start))),
+                ("end", PayloadValue::Number(f64::from(end))),
+            ]),
+        );
+    }
+    sink_text(app, text);
+}
+
+/// On iOS the keyboard's trackpad (the space bar held) moves the sink's
+/// own caret into the text it holds, and the editor's caret follows. A
+/// Delete there takes the character before the caret, as UIKit says, even
+/// when the one after it reads the same: "hel|lo" to "he|lo", and on.
+#[test]
+fn on_ios_a_delete_after_the_trackpad_takes_the_character_before_the_caret() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    sink_delete(&mut app, 2, 3, "helo");
+    see(&mut app, &doc("helo"));
+    see(&mut app, "Sel 3-3");
+    sink_delete(&mut app, 1, 2, "hlo");
+    see(&mut app, &doc("hlo"));
+    see(&mut app, "Sel 2-2");
+}
+
+/// On Android, Gboard's space-bar cursor control moves the input's caret
+/// only through text the input holds: the sink holds the text before the
+/// caret there too, and the editor's caret follows the sink's.
+#[test]
+fn on_android_the_space_bar_moves_the_caret_through_the_sink() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Android, false);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    assert_eq!(sink(&app).as_deref(), Some("hello"));
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    sink_caret(&mut app, 4);
+    see(&mut app, "Sel 5-5");
+    sink_text(&mut app, "hellxo");
+    see(&mut app, &doc("hellxo"));
+}
+
+/// A platform that does not say where it deleted: the text is still the
+/// sink's, read at the caret the platform moved (it was read at the end of
+/// the text set, and "hel|lo" became "holo").
+#[test]
+fn on_ios_a_deletion_without_its_range_is_read_at_the_moved_caret() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    sink_caret(&mut app, 3);
+    see(&mut app, "Sel 4-4");
+    sink_text(&mut app, "helo");
+    see(&mut app, &doc("helo"));
+}
+
+/// A deletion UIKit makes away from the editor's caret (the two parted)
+/// is made at the editor's caret, where the user pressed Delete, and the
+/// sink is set again to the text before it.
+#[test]
+fn on_ios_a_deletion_away_from_the_caret_is_made_at_it() {
+    let mut app = start_on(paragraphs(&["hello"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 5]);
+    see(&mut app, "Sel 6-6");
+    sink_delete(&mut app, 1, 2, "hllo");
+    see(&mut app, &doc("hell"));
+    see(&mut app, "Sel 5-5");
+    assert_eq!(sink(&app).as_deref(), Some("hell"));
+}
+
+/// A held Delete as UIKit reports it, a character then a word at a time,
+/// each with its range: Backspaces at the caret, the sink left as the
+/// platform holds it (setting it would end the repeat).
+#[test]
+fn on_ios_a_held_delete_with_its_ranges() {
+    let mut app = start_on(paragraphs(&["hi you"]), Os::Ios, true);
+    focus(&mut app);
+    keys(&mut app, &["right"; 6]);
+    see(&mut app, "Sel 7-7");
+    assert_eq!(sink(&app).as_deref(), Some("hi you"));
+    sink_delete(&mut app, 5, 6, "hi yo");
+    see(&mut app, &doc("hi yo"));
+    sink_delete(&mut app, 3, 5, "hi ");
+    see(&mut app, &doc("hi "));
+    see(&mut app, "Sel 4-4");
+    assert_eq!(sink(&app).as_deref(), Some("hi you"));
+}
+
+/// An editor whose ref's `setDocJson` a press on `replace` runs with an
+/// empty document, as a composer clears itself after Send.
+#[component]
+fn ReplaceHarness() -> impl IntoElement {
+    let r = component_ref::<nsh_base::rich_editor::view::RichEditor>();
+    let shown = signal(String::new());
+    view()
+        .child(
+            view().test_id("editor").w(px(600.0)).h(px(200.0)).child(
+                rich_editor()
+                    .editor(session(paragraphs(&[""])))
+                    .size_full()
+                    .component_ref(&r)
+                    .on_change(move |_: &_| {
+                        if let Some(api) = r.api::<nsh_base::rich_editor::view::RichEditorApi>() {
+                            shown.set(doc_text(&session_doc(&api.doc_json())));
+                        }
+                    }),
+            ),
+        )
+        .child(
+            view()
+                .test_id("replace")
+                .w(px(20.0))
+                .h(px(20.0))
+                .on_press(move || {
+                    if let Some(api) = r.api::<nsh_base::rich_editor::view::RichEditorApi>() {
+                        api.set_doc_json(paragraphs(&[""])).unwrap();
+                    }
+                }),
+        )
+        .child(text(move || format!("Doc {:?}", shown.get())))
+        .child(text("Ready"))
+}
+
+/// The document's JSON as a node of the test schema.
+fn session_doc(json: &Value) -> Node {
+    schema().node_from_json(json).unwrap()
+}
+
+/// Replacing the document from the app empties the sink: the text typed
+/// before is no longer there, so an input method must not read it as the
+/// context before the caret.
+#[test]
+fn set_doc_json_empties_the_sink() {
+    let mut app = Headless::start(EngineConfig {
+        viewport: Size::new(px(800.0), px(600.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<ReplaceHarness>())
+    })
+    .expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.type_text("id:editor", "first message").unwrap();
+    see(&mut app, &doc("first message"));
+    app.press("id:replace").unwrap();
+    see(&mut app, &doc(""));
+    assert_eq!(sink(&app).as_deref(), Some(""));
+    app.type_text("id:editor", "second message").unwrap();
+    see(&mut app, &doc("second message"));
+    assert_eq!(sink(&app).as_deref(), Some("second message"));
 }

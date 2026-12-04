@@ -208,7 +208,7 @@ pub(crate) fn choose(
 }
 
 /// The features that are parts of `nsh/base` of their own: a Windows
-/// runner linked for an app ([`crate::windows_link`]) has a part when
+/// or macOS runner linked for an app ([`crate::runner_link`]) has a part when
 /// [`choose`] keeps its feature.
 const PART_FEATURES: &[&str] = &["editor", "rich-editor", "plot", "term", "emoji-picker"];
 

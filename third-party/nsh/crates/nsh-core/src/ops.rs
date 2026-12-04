@@ -226,7 +226,7 @@ events! {
     Dialog = "onDialog": "An alert or action sheet closed (root only; payload: `id`, `index`, -1 when dismissed, and `value`, the text of its text field when it has one).",
     Touch = "onTouch": "Touches on the view or inside it, for the JS touch and responder handlers (payload: [`EventPayload::Touch`]).",
     SelectionChange = "onSelectionChange": "The selection (or caret) of an input moved (payload: `start`, `end` in UTF-16 units), or the selection of a selectable view changed (payload: `text`, the selected text as a copy gives it, empty once nothing is selected; `start`, where it starts in the view's whole text; `bounds`, the box around it in the view, to which the core adds `pageBounds`; `anchorNode` / `anchorNodeOffset` and `focusNode` / `focusNodeOffset`, the text node of each end and the offset in it, which the core and the runtime turn into `anchor` and `focus`, the list item each end is in).",
-    KeyPress = "onKeyPress": "A key was pressed in an input (payload: `key`: the character, `Backspace` or `Enter`).",
+    KeyPress = "onKeyPress": "A key was pressed in an input (payload: `key`: the character, `Backspace` or `Enter`; on iOS also `start` and `end`, the range of the input's text, in UTF-16 units, the edit replaces).",
     LoadEnd = "onLoadEnd": "An image finished loading, or failed.",
     ImageInfo = "onImageInfo": "An `Image.getSize` / `Image.prefetch` request finished (root only; payload: `id`, `width` and `height` in pixels, or `error`).",
     TextLayout = "onTextLayout": "A text block was laid out (payload: [`EventPayload::TextLayout`]).",
@@ -243,9 +243,9 @@ events! {
     FileDrop = "onFileDrop": "Local files were dropped (payload: [`EventPayload::FileDropAt`] with where they were let go, or [`EventPayload::FileDrop`] where the backend gives no point).",
     MouseMove = "onMouseMove": "The mouse moved over the view or a view inside it, with or without a button down, or a modifier key changed while it rests there with none down (payload: [`EventPayload::Mouse`]; at most one per frame).",
     ContextMenu = "onContextMenu": "The secondary button was pressed over the view (payload: [`EventPayload::ContextMenu`]): the nearest listener around the view under the pointer hears it, unless a text input or selectable text is nearer.",
-    CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChangeText` of the committed text).",
-    PressOutside = "onPressOutside": "A press went down outside an overlay, its anchor and the overlays inside it (payload: `pageX`, `pageY`; raised by the core).",
-    Cancel = "onCancel": "Escape or the Android back button was pressed while the overlay was the top one listening to it (raised by the core).",
+    CompositionChange = "onCompositionChange": "An input method's composition in an input started, changed or ended (payload: `composing`, `text`: the text being composed, empty once it ends; after the `onChange` of the committed text).",
+    PressOutside = "onPressOutside": "A press went down outside an overlay, its anchor and the overlays inside it (payload: `pagePosition`, in the root view; raised by the core).",
+    Cancel = "onCancel": "Escape or the Android back button was pressed while the overlay was the top one listening to it (raised by the core). A dialog shown above the overlay's root view takes the key first: the overlay hears it once no dialog is above.",
     Position = "onPosition": "The core placed an overlay (payload: `placement`, the side it went on, `x`, `y`, `width`, `height` in the root view, `availableWidth`, `availableHeight`: the room on that side).",
     Host = "onHost": "The embedding host answered a [`Command::HostCall`] or sent an event to `host`'s listeners (`nsh`) (root only; payload: [`EventPayload::Json`], `{ type: \"reply\", id, ok, value?, error? }` or `{ type: \"event\", event, payload }`).",
     Pick = "onPick": "A picker closed (root only; payload: [`EventPayload::Picked`], no files when cancelled).",
@@ -270,7 +270,7 @@ events! {
     MouseUp = "onMouseUp": "A mouse button was released over the view or a view inside it (payload: [`EventPayload::Mouse`], its `button` naming the released one, with where and the modifiers). The primary button's release also reports `onPressUp`.",
     CanvasImage = "onCanvasImage": "A [`Command::RenderCanvas`] request finished (root only; payload: [`EventPayload::CanvasImage`]).",
     KeyDown = "onKeyDown": "A hardware key went down on the focused view or a view inside it (payload: [`EventPayload::Key`]). Notifications bubble to enabled listening ancestors within the same native window; returning from the listener cannot change handling, and `default_prevented` reports the mounted capture policy's decision for this transition.",
-    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition. It bubbles to enabled ancestors as `onKeyDown` does.",
+    KeyUp = "onKeyUp": "A hardware key came up on the focused view (payload: [`EventPayload::Key`]), with `default_prevented` as the capture policy decided for this transition. It bubbles to enabled ancestors as `onKeyDown` does. Not every key down gets its up: when `lifecycle()` leaves `Active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released.",
     WebViewReply = "onWebViewReply" as "": "A [`Command::WebViewRequest`] was carried out (the web view it was sent to; payload: [`EventPayload::Json`], `{ id, ok, value }` or `{ id, ok, error }`; the core answers the request's typed result and it reaches no listener).",
     DownloadPending = "onDownloadPending" as "": "A web view's page asked to download a file and waits for the app's destination (payload: [`EventPayload::Json`]; handed to Rust's `WebView::on_download_pending`, not to a JS listener).",
     DownloadOffer = "onDownloadOffer" as "": "A platform holds a download for the core (payload: [`EventPayload::Json`], [`crate::webview::DownloadOffer`]; never reaches a listener).",
@@ -1604,6 +1604,16 @@ impl ImageSource {
         }
     }
 
+    /// Its natural size in points: [`Self::size`], else, for bytes in
+    /// hand (a `data:` URI, a blob), the size their header gives, one
+    /// pixel a point. A URL's size is known only once it loads.
+    pub fn natural_size(&self) -> Option<Size<Points>> {
+        self.size.or_else(|| {
+            let data = self.data.as_ref()?;
+            crate::image::Natural::of(data.bytes()).map(|n| n.points(1.0))
+        })
+    }
+
     /// This source showing `data`, of media type `mime` (a blob's bytes),
     /// named by a digest of the bytes: equal images share their loads and
     /// cache entries, whatever URL named them.
@@ -1834,8 +1844,9 @@ pub enum HeaderSystemItem {
     Cancel,
 }
 
-/// What a trailing iOS bar button shows (`ios={{ headerRightItems }}`):
-/// exactly one of a system item, an SF Symbol, or a text label.
+/// What an iOS bar button shows (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`): a system item, an SF Symbol, a text label, or an
+/// SF Symbol with a title next to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum HeaderItemContent {
@@ -1845,9 +1856,18 @@ pub enum HeaderItemContent {
     Symbol(Arc<str>),
     /// A text title on the button.
     Label(Arc<str>),
+    /// An SF Symbol (its name) and a title after it, in one button
+    /// (`{ symbol, title }`).
+    SymbolTitle {
+        /// The SF Symbol's name.
+        symbol: Arc<str>,
+        /// The text after it.
+        title: Arc<str>,
+    },
 }
 
-/// A trailing iOS navigation-bar button (`ios={{ headerRightItems }}`), as
+/// An iOS navigation-bar button (`ios={{ headerLeftItems }}`, `ios={{
+/// headerRightItems }}`), as
 /// the platform sees it: numeric ids for presses and menu actions report
 /// the root's [`EventKind::Menu`]. Rust apps build one with
 /// [`crate::element::header::HeaderItem`] (handlers included); JS sets
@@ -1865,7 +1885,9 @@ pub struct HeaderItem {
     /// What the button shows.
     pub content: HeaderItemContent,
     /// VoiceOver's label when the content is a system item or symbol
-    /// (the content's own text when it is a [`HeaderItemContent::Label`]).
+    /// (the content's own text when it is a [`HeaderItemContent::Label`];
+    /// the title when it is a [`HeaderItemContent::SymbolTitle`] and this
+    /// is `None`).
     pub label: Option<Arc<str>>,
     /// Whether the button is disabled.
     pub disabled: bool,
@@ -1875,6 +1897,12 @@ pub struct HeaderItem {
     /// A native pull-down menu of [`crate::desktop::MenuItem`]s; a press
     /// opens it instead of reporting [`Self::press_id`].
     pub menu: Option<Vec<crate::desktop::MenuItem>>,
+    /// Whether the button shares its background with the bar buttons next
+    /// to it (default true). iOS 26 and later draw neighboring buttons in
+    /// one glass capsule; false gives this one a capsule of its own
+    /// (`UIBarButtonItem.sharesBackground`). Earlier iOS versions draw no
+    /// such background and ignore it.
+    pub shares_background: bool,
 }
 
 impl HeaderItem {
@@ -1897,7 +1925,16 @@ impl HeaderItem {
             disabled,
             press_id,
             menu,
+            shares_background: true,
         }
+    }
+
+    /// Sets [`Self::shares_background`] on a button made by
+    /// [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn with_shares_background(mut self, shares: bool) -> Self {
+        self.shares_background = shares;
+        self
     }
 }
 
@@ -2298,6 +2335,14 @@ pub enum ScreenProp {
     /// is on top, moving with the transition (iOS and Android).
     #[prop(js = "hidesBottomBarWhenPushed", on = SCREEN)]
     HidesBottomBarWhenPushed(bool),
+    /// `contentBackground` (the desktops: macOS, Windows, Linux and GPUI; ignored
+    /// elsewhere): the opaque background in the window's color under the
+    /// page's content, which hides the page below it. Off, the page has no
+    /// background but its own, so what is under the stack (a window's glass
+    /// or backdrop material) shows through it, and so does the page below
+    /// while a transition runs.
+    #[prop(js = "contentBackground", default = true, on = SCREEN)]
+    ContentBackground(bool),
     /// `headerLargeTitle` (iOS: the system header; ignored elsewhere): a
     /// large title; the content scrolls under the header.
     #[prop(js = "headerLargeTitle", on = SCREEN)]
@@ -2357,6 +2402,13 @@ pub enum ScreenProp {
     /// (its `onPress` / `onSelect`).
     #[prop(ios = "headerRightItems", on = SCREEN)]
     HeaderRightItems(Vec<HeaderItem>),
+    /// `ios={{ headerLeftItems }}`: as `headerRightItems`, the leading
+    /// UIKit bar buttons, first at the leading edge, after the back button
+    /// when one shows; a non-empty list wins over `headerLeftSystemItem` /
+    /// `headerLeftSymbol` and leaves `headerLeft`'s views out of the iOS
+    /// bar.
+    #[prop(ios = "headerLeftItems", on = SCREEN)]
+    HeaderLeftItems(Vec<HeaderItem>),
     /// `headerBackVisible`: the system header's back button shows (default
     /// true; iOS and Android).
     #[prop(js = "headerBackVisible", default = true, on = SCREEN)]
@@ -2377,6 +2429,15 @@ pub enum ScreenProp {
     /// `animation`: how the page enters and leaves.
     #[prop(js = "animation", on = SCREEN)]
     Animation(ScreenAnimation),
+    /// `ios={{ zoomTransition }}` (iOS 18+; elsewhere and on older iOS
+    /// the page moves with its `animation`): the page zooms in from, and
+    /// back into, the shared element of this key (`sharedElement` /
+    /// `sharedBounds`) showing on the pages below it, as UIKit's
+    /// `preferredTransition = .zoom` does, the swipe back and the pinch
+    /// following the finger. No view showing with the key: the page moves
+    /// as without it.
+    #[prop(ios = "zoomTransition", on = SCREEN)]
+    ZoomTransition(Option<Arc<str>>),
     /// `statusBar`: what the status bar shows while the page or dialog is
     /// up (iOS and Android; ignored on the desktops and the web), as a view
     /// controller's `preferredStatusBarStyle` decides it on iOS. The most
@@ -2581,6 +2642,12 @@ pub enum ModalProp {
     /// natively (default true); either way it calls `onCancel`.
     #[prop(js = "closeOnSwipe", default = true, on = MODAL)]
     CloseOnSwipe(bool),
+    /// `autoFocus`: opening it gives the keyboard focus to its first
+    /// control (default true; desktops and the web). With `false` no
+    /// control in it has the focus until Tab moves it in; Tab still goes
+    /// round inside it, and closing gives the focus back as before.
+    #[prop(js = "autoFocus", default = true, on = MODAL, shared)]
+    AutoFocus(bool),
     /// `detents`: the heights an iOS sheet (`presentation` `"pageSheet"` /
     /// `"formSheet"`) rests at (none by default: the system's full height).
     /// The user drags it between them, the system way; past the smallest
@@ -2649,6 +2716,19 @@ pub enum OverlayProp {
     /// (`nsh-base`'s `Select`: the selected item over the trigger).
     #[prop(reset = OverlayProp::Cover(None))]
     Cover(Option<NodeId>),
+    /// Internal (components): replaces the placement anchor as the view
+    /// excluded from `onPressOutside` (`Some(Some(id))` excludes `id`,
+    /// `Some(None)` excludes no external view, `None` falls back to the
+    /// anchor).
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::Trigger(None))]
+    Trigger(Option<Option<NodeId>>),
+    /// Internal (components): a press outside leaves it open (`nsh-base`'s
+    /// `Popover` with `closeOnPressOutside={false}`), so a secondary click
+    /// outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    #[prop(reset = OverlayProp::StaysOpen(false))]
+    StaysOpen(bool),
 }
 
 /// Input for a web view's page, delivered as the user's hands give it: the
@@ -2950,7 +3030,7 @@ pub enum Command {
     SetStatusBar(StatusBarSetting),
     /// Show an alert or action sheet (on the root); the answer comes back
     /// as [`EventKind::Dialog`].
-    Dialog(Box<Dialog>),
+    Dialog(Box<AlertDialogRequest>),
     /// Close the dialog [`Command::Dialog`] showed with this id (on the
     /// root), as if dismissed, without reporting an answer: the app no
     /// longer wants one, and the core has already answered it.
@@ -2970,6 +3050,9 @@ pub enum Command {
     #[doc(hidden)]
     CancelPress,
     /// Select a range of an input (UTF-16 units; equal for a caret).
+    /// Platforms drop it when the same batch brought the input a value
+    /// they dropped as stale (`MountItem::InputValue`'s `count`): its
+    /// offsets are for the text JS had, not for what the user typed since.
     SetSelection {
         /// Start.
         start: u32,
@@ -3447,7 +3530,7 @@ pub struct DialogButton {
 
 /// An alert, or with `sheet` an action sheet.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Dialog {
+pub struct AlertDialogRequest {
     /// Echoed in the answer.
     pub id: u32,
     /// Title.
@@ -3577,6 +3660,24 @@ pub enum Prop {
     /// How a view that follows an element moves when it follows another
     /// one (`View::follow_transition`); `None` jumps there.
     FollowTransition(Option<crate::LayoutTransition>),
+    /// `sharedElement`: the view is the element of this key. A view that
+    /// comes in the commit that releases another one with the same key
+    /// starts at the frame that one showed at and moves to its own
+    /// (`View::shared_element`, `core/shared.rs`); `null` is none.
+    #[prop(js = "sharedElement")]
+    SharedElement(Option<std::sync::Arc<str>>),
+    /// `sharedBounds`: the view is the container of this key, whose
+    /// content differs at its two ends: it pairs and moves as a
+    /// `sharedElement` does, its content crossfading with its pair's and
+    /// its corners going from its pair's to its own
+    /// (`View::shared_bounds`, `core/shared.rs`); `null` is none.
+    #[prop(js = "sharedBounds")]
+    SharedBounds(Option<std::sync::Arc<str>>),
+    /// `sharedTransition`: how a shared element moves from its pair's
+    /// frame, as a layout animation's phase (`{ type, duration, stiffness,
+    /// damping, mass, bezier }`); `null`: ease in and out over 300ms.
+    #[prop(js = "sharedTransition", with = crate::js::host_values::shared_transition, reset = Prop::SharedTransition(None), ts = "LayoutAnimationAnimation | null")]
+    SharedTransition(Option<crate::LayoutTransition>),
     /// `uniforms` (shaders): the values of the members of the shader's
     /// `struct Uniforms`, by name: numbers, colors, lists of them (vectors,
     /// arrays of `vec4f`) and animated values, which move it natively.
@@ -3593,6 +3694,12 @@ pub enum Prop {
     /// the box, in points, the shader draws and its pictures reach.
     #[prop(js = "maxSampleOffset", on = EFFECT | TRANSITION)]
     MaxSampleOffset(Points),
+    /// `renderScale` (`<Shader>`): the fraction of the device's pixels per
+    /// point its frames are rendered at (above 0, at most 1; 1 by default),
+    /// stretched over the box. Layout, presses and the children are as
+    /// they are.
+    #[prop(js = "renderScale", default = 1.0, min = 0, max = 1, on = FILL)]
+    ShaderRenderScale(f32),
     /// `value` (shader transitions): a string, number or boolean; when it
     /// changes, the transition runs (not for the first one).
     #[prop(js = "value", on = TRANSITION, shared)]
@@ -3789,7 +3896,7 @@ pub enum Prop {
     #[prop(js = "pasteMaxSize", on = INPUT)]
     PasteMaxSize(Option<u64>),
     /// `autoFocus`: focused when it appears.
-    #[prop(js = "autoFocus", on = INPUT)]
+    #[prop(js = "autoFocus", on = INPUT, shared)]
     AutoFocus(bool),
     /// `selectTextOnFocus`: the whole text is selected when the input takes
     /// the focus (a click, Tab, `focus()`, `autoFocus`). Decided natively as
@@ -3956,6 +4063,10 @@ pub enum Prop {
     /// root.
     #[prop(js = "uiTheme", with = crate::js::host_values::ui_theme, internal)]
     UiTheme(Box<str>),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges (`setSnapToWindowMargin`), on the root.
+    #[prop(js = "snapToWindowMargin", with = crate::js::host_values::snap_to_window_margin, internal)]
+    SnapToWindowMargin(Points),
     /// An image option.
     #[prop(nested)]
     Image(ImageProp),
@@ -3985,6 +4096,16 @@ pub enum Prop {
     /// of what is behind a transparent window under the view, on Windows 11.
     #[prop(windows = "backdrop")]
     WindowsBackdrop(Option<crate::WindowsBackdrop>),
+    /// Set by components that clip inside a parent they do not own the
+    /// style of: the view's corners are its parent's, less the parent's
+    /// borders, so its clip follows the parent's rounded corners.
+    #[prop(js = "parentCorners", internal)]
+    ParentCorners(bool),
+    /// Set by components whose root holds one view of their own that fills
+    /// it: the root is a box of its own even when nothing styles its
+    /// layout, rather than laid out through (a holder of the app's JSX is).
+    #[prop(js = "ownBox", internal)]
+    OwnBox(bool),
     /// An accessibility property.
     #[prop(nested)]
     Accessibility(AccessibilityProp),

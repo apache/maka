@@ -22,7 +22,7 @@
 //! from there on paint (the ones before it still set the state).
 //!
 //! A drawing panned by an animated `translate` before anything it paints
-//! ([`pan_op`]: a map, a tree view) is rasterized past the view by
+//! ([`pan_zoom`]: a map, a tree view) is rasterized past the view by
 //! [`PAN_MARGIN`] ([`Panned`]): a frame in which only the pan moved shows
 //! the same textures moved, in whole pixels, so panning costs no replay;
 //! nearing the edge, the strips that come in are replayed on a worker
@@ -61,7 +61,7 @@ use nsh_core::{
     canvas::{
         CanvasFont, CanvasGradient, CanvasOp, CanvasTextAlign, CanvasTextBaseline, Composite,
         Damage, DamageScan, Drawing, FillRule, GradientShape, LineCap, LineJoin, Num, Paint,
-        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed,
+        PathOp, arc_sweep, first_animated, fit_radii, prefix_path_needed, tiles::pan_zoom,
     },
     geometry::{Corners, Points, Radians, size},
 };
@@ -120,7 +120,7 @@ pub(crate) struct CanvasState {
     /// it on ([`prefix_path_needed`]).
     split: usize,
     split_path: bool,
-    /// The operation that pans the whole drawing ([`pan_op`]), when one
+    /// The operation that pans the whole drawing ([`pan_zoom`]), when one
     /// does: its raster then moves with the pan on the GPU ([`Panned`]).
     pan: Option<usize>,
     /// The panned drawing rasterized ([`draw_panned`]).
@@ -164,8 +164,9 @@ struct Raster {
     scale: f64,
     /// The surface's pixels in tiles of [`TILE`] pixels, row by row: a
     /// partial redraw makes the textures of the tiles it touches again,
-    /// and GSK keeps the others on the GPU.
-    tiles: Vec<gdk::Texture>,
+    /// and GSK keeps the others on the GPU. A tile with no painted pixel
+    /// has no texture.
+    tiles: Vec<Option<gdk::Texture>>,
     /// What the operations before the first one reading a slot painted,
     /// when some do and some do not.
     prefix: Option<cairo::ImageSurface>,
@@ -348,7 +349,7 @@ pub(crate) fn set(surface: &Rc<Surface>, view: &NshView, drawing: Arc<Drawing>) 
         c.text.borrow_mut().trim();
         c.split = first_animated(&drawing.ops);
         c.split_path = prefix_path_needed(&drawing.ops, c.split);
-        c.pan = pan_op(&drawing.ops, c.split);
+        c.pan = pan_zoom(&drawing.ops, c.split).map(|p| p.index);
         c.drawing = Some(drawing);
         c.dirty.set(Damage::All);
     }
@@ -495,7 +496,14 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, view: &NshView, state: &ViewState, 
         return;
     };
     let (w, h) = (state.frame.size.width.0, state.frame.size.height.0);
-    if drawing.ops.is_empty() || w <= 0.0 || h <= 0.0 {
+    if drawing.ops.is_empty() {
+        // Cleared: what it drew last (a surface and its tiles, on the GPU
+        // too) would otherwise stay until the view goes.
+        canvas.raster.borrow_mut().take();
+        canvas.panned.borrow_mut().take();
+        return;
+    }
+    if w <= 0.0 || h <= 0.0 {
         return;
     }
     let scale = scale.max(1.0);
@@ -577,6 +585,7 @@ fn append_tiles(snapshot: &gtk::Snapshot, raster: &Raster) {
     let s = raster.scale as f32;
     let size = (raster.surface.width(), raster.surface.height());
     for (texture, area) in raster.tiles.iter().zip(tiles(size)) {
+        let Some(texture) = texture else { continue };
         let [x, y, w, h] = area.map(|v| v as f32 / s);
         snapshot.append_texture(texture, &graphene::Rect::new(x, y, w, h));
     }
@@ -738,7 +747,8 @@ fn rasterize(
                 .any(|&[x0, y0, x1, y1]| x < x1 && x + w > x0 && y < y1 && y + h > y0);
             match old.next() {
                 Some(texture) if !touched => texture,
-                _ => memory_texture(&data, stride, [x, y, w, h]),
+                _ => (!transparent(&data, stride, [x, y, w, h]))
+                    .then(|| memory_texture(&data, stride, [x, y, w, h])),
             }
         })
         .collect();
@@ -794,57 +804,7 @@ struct Recentre {
 /// ARGB32 pixels with their stride.
 type Strip = ([i32; 4], Vec<u8>, usize);
 
-/// The operation of `ops` that pans everything the drawing paints, if one
-/// does: the first one reading a slot (`split`) is a `translate`, nothing
-/// before it paints, transforms or clips, and nothing after it reads its
-/// slots, sets the transform or paints outside the `save` it is in. When
-/// only its slots change, moving the raster shows what a replay at the new
-/// pan would; other slots (a zoom) draw it again.
-fn pan_op(ops: &[CanvasOp], split: usize) -> Option<usize> {
-    let CanvasOp::Translate(x, y) = ops.get(split)? else {
-        return None;
-    };
-    if !matches!(x, Num::Slot(_)) && !matches!(y, Num::Slot(_)) {
-        return None;
-    }
-    let mut depth = 0i32;
-    for op in &ops[..split] {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => depth -= 1,
-            CanvasOp::Translate(..)
-            | CanvasOp::Scale(..)
-            | CanvasOp::Rotate(_)
-            | CanvasOp::Transform(_)
-            | CanvasOp::SetTransform(_)
-            | CanvasOp::Clip(..) => return None,
-            op if op.paints() => return None,
-            _ => {}
-        }
-    }
-    let rest = &ops[split + 1..];
-    let own = |k: u16| [x, y].iter().any(|v| matches!(v, Num::Slot(s) if *s == k));
-    if DamageScan::default().damage(rest, |_| 0.0, own) != Damage::None {
-        return None;
-    }
-    let pan_depth = depth;
-    let mut below = false;
-    for op in rest {
-        match op {
-            CanvasOp::Save => depth += 1,
-            CanvasOp::Restore => {
-                depth -= 1;
-                below |= depth < pan_depth;
-            }
-            CanvasOp::SetTransform(_) => return None,
-            op if below && op.paints() => return None,
-            _ => {}
-        }
-    }
-    Some(split)
-}
-
-/// Draws a panned canvas ([`pan_op`]): rasterizes it when it is new, and
+/// Draws a panned canvas ([`pan_zoom`]): rasterizes it when it is new, and
 /// when the pan nears the edge of what was rasterized moves the pixels
 /// that stay and replays only the strips that come in; otherwise only
 /// moves the textures.
@@ -1270,6 +1230,16 @@ fn paste(
     drop(cr);
     target.flush();
     Ok(())
+}
+
+/// Whether the pixels of area `[x, y, w, h]` of ARGB32 `data` are all
+/// transparent (premultiplied: every byte 0).
+fn transparent(data: &[u8], stride: usize, [x, y, w, h]: [i32; 4]) -> bool {
+    let (x, y, w, h) = (x as usize, y as usize, w as usize, h as usize);
+    (y..y + h).all(|row| {
+        let start = row * stride + x * 4;
+        data[start..start + w * 4].iter().all(|&b| b == 0)
+    })
 }
 
 /// A texture of the pixels of `area` (x, y, width, height) of an ARGB32
@@ -2643,6 +2613,8 @@ mod tests {
         )
         .unwrap();
         let before = first.tiles.clone();
+        // A tile with nothing painted has no texture.
+        assert!(before[0].is_some() && before[1].is_none() && before[2].is_some());
         let mut scan = DamageScan::default();
         let mut cells = DirtyTiles::default();
         let old = scan.damage(&drawing.ops, |_| 4.0, |s| s == 0);
@@ -2976,7 +2948,7 @@ mod tests {
             ops.extend_from_slice(&dot);
             ops.extend_from_slice(post);
             let split = first_animated(&ops);
-            pan_op(&ops, split)
+            pan_zoom(&ops, split).map(|p| p.index)
         };
         assert_eq!(pan(&[], &[]), Some(0));
         assert_eq!(pan(&[Op::Save], &[Op::Restore]), Some(1));

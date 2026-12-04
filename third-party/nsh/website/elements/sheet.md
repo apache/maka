@@ -168,8 +168,10 @@ selects and date pickers that a phone shows as sheets keep their own limit, and 
 
 A sheet is a modal dialog on every platform, as a [Dialog](./dialog.md) is. Screen readers hear it as a dialog named
 by `accessibilityLabel` (give it the sheet's title) and keep to it while it shows. On the desktops and the web, the
-keyboard focus leaves what is under it as it opens, Tab goes round the stops in its panel, and the focus goes back
-where it was as it closes. To start with the focus on a control in the panel, focus it in `onOpen`.
+keyboard focus goes to the first enabled control in its panel as it opens, Tab goes round the stops in its panel, and
+the focus goes back where it was as it closes. To start with the focus on another control, give a field `autoFocus` or
+focus it in `onOpen`. With `autoFocus={false}` no control has the focus until Tab moves it into the panel, as with
+a [Dialog](./dialog.md#keyboard-focus).
 
 ## Native sheets
 
@@ -186,11 +188,13 @@ on iOS), use a [Dialog](./dialog.md) with `presentation="pageSheet"`.
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape and the Android back button close it. |
 | `closeOnBackdropPress` | `.close_on_backdrop_press(..)` | `boolean` | `true` | A press on the backdrop closes it. |
 | `closeOnSwipe` | `.close_on_swipe(..)` | `boolean` | `false` | A bottom panel follows downward dragging and closes on a sufficient release. |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | `true` | Desktops and the web: opening it gives the keyboard focus to the first control in its panel. With `false` no control has the focus until Tab moves it in. |
 | `detents` | `.detents(..)` | `SheetDetent[]` | `[]` | The heights a bottom sheet rests at: `"medium"`, `"large"`, `{ height }`, `{ fraction }`. |
 | `detent` | `.detent(..)` | `SheetDetent` | none | The detent it rests at, controlled by the app. |
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | the smallest | The detent it rests at first, without `detent`. |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | Shows a grabber at the top of the panel. |
 | `grabberClass`, `grabberStyle` | `.grabber_class(..)`, `.grabber_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the grabber. |
+| `grabberContent` | `.grabber_content(..)` | `JSX.Element` | none | Visual content rendered inside the grabber, separate from its touch and accessibility frame. |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | none | What screen readers call the grabber. |
 | `footer` | `.footer(..)` | `JSX.Element` | none | What shows at the bottom of the panel; with detents, at the bottom of what shows. |
 | `footerClass`, `footerStyle` | `.footer_class(..)`, `.footer_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the footer. |

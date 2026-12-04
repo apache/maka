@@ -35,6 +35,7 @@ mod movement;
 mod parts;
 mod search;
 mod select;
+mod snippet;
 pub(crate) mod state;
 mod touch;
 mod types;
@@ -45,11 +46,11 @@ pub use completion::{
     EditorCompletionRequest, EditorCompletionTrigger, EditorInlineCompletionRequest,
 };
 pub use data::{
-    EditorDecoration, EditorDiagnostic, EditorDiagnosticCodeDescription,
-    EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity, EditorDiagnosticTag, EditorEdit,
-    EditorFoldRange, EditorGutterMark, EditorGutterPlacement, EditorLocation,
-    EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange, EditorSearch,
-    EditorSearchResult, EditorSelection, EditorToken,
+    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorDiagnosticCodeDescription, EditorDiagnosticRelatedInformation, EditorDiagnosticSeverity,
+    EditorDiagnosticTag, EditorEdit, EditorFoldRange, EditorGutterMark, EditorGutterPlacement,
+    EditorLocation, EditorOverviewRulerLane, EditorOverviewRulerMark, EditorPosition, EditorRange,
+    EditorSearch, EditorSearchResult, EditorSelection, EditorToken,
 };
 pub use definition::{EditorCodeActionRequest, EditorDefinitionRequest, EditorDefinitionTrigger};
 pub use highlighter::{
@@ -156,6 +157,18 @@ pub struct EditorProps {
     /// app sets new ones.
     #[prop(default)]
     pub decorations: Prop<Vec<EditorDecoration>>,
+    /// Room between lines holding the app's content (`renderBlock`): an
+    /// image under its Markdown source, a comment under a line. Blocks are
+    /// not text (carets, selections and copies pass them by) and move with
+    /// their lines as the text is edited, until the app sets new ones.
+    #[prop(default)]
+    pub blocks: Prop<Vec<EditorBlock>>,
+    /// The content of a block (`blocks`), filling its room: rendered when
+    /// the block comes into view, kept while it stays in view and its block
+    /// is unchanged, released when it leaves. Without it blocks are blank
+    /// room, and a press or a drag over one lands on the row of text beside
+    /// it.
+    pub render_block: Prop<Option<Renderer<EditorBlock>>>,
     /// The width of the gutter's strip of decorations' marks
     /// ([`EditorDecoration::gutter`]), in points (default 3). The strip,
     /// before the line numbers, shows while a decoration has a mark there.

@@ -300,6 +300,9 @@ function LongDocument() {
   return <RichEditor testID="long-editor" editor={editor} accessibilityLabel="Long document" style={{ flex: 1 }} classes={richEditorClasses} />;
 }
 
+/** The editor panel's least height: its bars and a few lines of the document. */
+const PANEL_MIN_HEIGHT = 360;
+
 export function RichEditorDemo() {
   // Mod-K opens the link field, as in most editors.
   const keys = new RichEditorPlugin("linkKey");
@@ -325,7 +328,7 @@ export function RichEditorDemo() {
       testID="document"
       style={{
         flex: 1,
-        minHeight: 360,
+        minHeight: PANEL_MIN_HEIGHT,
         borderRadius: zoomed() ? 0 : 12,
         borderWidth: zoomed() ? 0 : 1,
         borderColor: colors.border,
@@ -401,7 +404,9 @@ export function RichEditorDemo() {
       when={zoomed()}
       else={
         <View style={{ flex: 1 }}>
-          <View style={{ flex: 1, padding: 16, paddingBottom: 0 }}>{panel()}</View>
+          {/* No shorter than the panel (and the padding above it): in a short window the
+              node views below give way rather than reach under it. */}
+          <View style={{ flex: 1, minHeight: 16 + PANEL_MIN_HEIGHT, padding: 16, paddingBottom: 0 }}>{panel()}</View>
           {/* The app's components as nodes of a document (addNodeView). */}
           <NodeViewDemo />
         </View>

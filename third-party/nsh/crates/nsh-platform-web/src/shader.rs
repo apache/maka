@@ -154,6 +154,7 @@ fn encode(layer: Option<&ShaderLayer>) -> String {
             _ => 0,
         },
         "overflow": layer.overflow.0,
+        "renderScale": layer.render_scale,
         "progress": layer.progress,
         "progressSlot": layer.progress_slot(),
     })

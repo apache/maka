@@ -173,7 +173,7 @@ fn Grid() -> impl IntoElement {
         let (padding, gap) = if wide { (24.0, 12.0) } else { (16.0, 8.0) };
         // A cell shows other items as it is reused: what differs between
         // items is bound to its position.
-        virtual_list(ITEMS, |at| {
+        nsh_core::element::list(ITEMS, |at| {
             view()
                 .h(move || px(item_height(at.index()) as f32))
                 .rounded(px(radius::INSET))
@@ -423,7 +423,7 @@ fn Contacts() -> impl IntoElement {
         .collect();
     let count = rows.len();
     view().flex_1().child(
-        virtual_list(count, move |at| {
+        list(count, move |at| {
             // A cell is a header's or a person's as the row it shows is:
             // the kind picks the branch, the rest is bound.
             let rows = rows.clone();
@@ -503,7 +503,7 @@ fn Chat(cx: Scope<NoEvent>) -> impl IntoElement {
             .collect();
         messages.update(|m| m.extend(loaded));
     };
-    let list = virtual_list(
+    let list = list(
         move || messages.with(Vec::len),
         move |at| {
             // A cell shows other messages as it is reused: what it shows is
@@ -803,7 +803,7 @@ fn ranges(range: Signal<&'static str>) -> Section {
 fn cards() -> Section {
     // A cell shows other cards as it is reused: what differs between cards
     // is bound to its position.
-    let cards = virtual_list(1000, |at| {
+    let cards = list(1000, |at| {
         let tone = move || TONES[at.index() % (TONES.len() - 1)];
         let load = move || ((at.index() * 37) % 100) as f32 / 100.0;
         view()
@@ -868,7 +868,7 @@ fn empty_list() -> Section {
         animate_layout(LayoutAnimation::EASE_IN_EASE_OUT);
         items.set(Rc::default());
     };
-    let list = virtual_list(count, move |at| {
+    let list = list(count, move |at| {
         // The item this cell shows: a cell shows another item through its
         // bindings.
         let item = computed(move || items.with(|i| i.get(at.index()).cloned()));

@@ -354,7 +354,11 @@ fn physical_spring<I: HostInput>(part: &I, cx: &mut HostCx) -> Option<Spring> {
 }
 
 /// One phase of `{ duration, create, update, delete }`.
-fn transition<I: HostInput>(part: &I, duration: f32, cx: &mut HostCx) -> LayoutTransition {
+pub(crate) fn transition<I: HostInput>(
+    part: &I,
+    duration: f32,
+    cx: &mut HostCx,
+) -> LayoutTransition {
     // The entry named by `key`, or the first.
     let named = |key, names: &mut dyn Iterator<Item = &'static str>| {
         let name = part.field(key).and_then(|v| v.as_string());

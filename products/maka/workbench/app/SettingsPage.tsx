@@ -823,11 +823,14 @@ export function SettingsInlineInput(props: {
   masked?: boolean;
   disabled?: boolean;
   grow?: number;
+  onFocus?: () => void;
+  onBlur?: () => void;
 }) {
-  const focus = draftFieldFocus(() => !props.disabled);
+  const focus = draftFieldFocus(() => !props.disabled, props.onFocus);
   return (
     <Input
       {...focus}
+      onBlur={props.onBlur}
       ref={(node) => {
         focus.ref?.(node);
         props.ref?.(node);
@@ -860,10 +863,14 @@ export function SettingsSearch(props: {
   composing?(value: boolean): void;
   ref?: (node: InputRef) => void;
   onSubmit?(): void;
+  onFocus?: () => void;
+  onBlur?: () => void;
   contained?: boolean;
 }) {
   return (
     <Input
+      onFocus={props.onFocus}
+      onBlur={props.onBlur}
       ref={props.ref}
       accessibilityLabel={props.label}
       autoFocus={props.autoFocus}

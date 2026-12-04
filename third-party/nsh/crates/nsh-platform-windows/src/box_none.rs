@@ -143,7 +143,7 @@ unsafe extern "system" fn tick(_: HWND, _: u32, _: usize, _: u32) {
 
 /// Whether a mouse button is held: the press stays with the window it went
 /// to.
-fn button_held() -> bool {
+pub(crate) fn button_held() -> bool {
     [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2]
         .into_iter()
         // SAFETY: a plain query of the keys' state.
@@ -207,7 +207,7 @@ fn follow(only: Option<isize>) {
 
 /// `WS_EX_TRANSPARENT` on (layered) `hwnd`: presses go to the windows
 /// below, of any process.
-fn set_passing(hwnd: HWND, passing: bool) {
+pub(crate) fn set_passing(hwnd: HWND, passing: bool) {
     // SAFETY: plain reads and writes of a window of this thread's styles.
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;

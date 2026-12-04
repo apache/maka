@@ -1,0 +1,8 @@
+{
+  "name": "Link hints bench",
+  "id": "com.example.link-hints-bench",
+  "capabilities": {
+    "windows": true,
+    "application": true
+  }
+}

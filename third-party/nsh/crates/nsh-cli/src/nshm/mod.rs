@@ -1,6 +1,6 @@
 //! nshm (NSH modules): packages that extend Native Shell apps, as crates
 //! extend Rust programs. An app lists them in `nsh.json` `"dependencies"`
-//! by package name; `nsh add`, `nsh remove` and `nsh upgrade` edit that
+//! by package name; `nsh add`, `nsh remove` and `nsh update` edit that
 //! list:
 //!
 //! ```json
@@ -285,7 +285,7 @@ fn app_dir(dir: &Path) -> anyhow::Result<PathBuf> {
 
 /// The app's files a command changes, put back when it fails.
 struct Backup {
-    files: Vec<(PathBuf, Option<String>)>,
+    files: Vec<(PathBuf, Option<Vec<u8>>)>,
 }
 
 impl Backup {
@@ -293,22 +293,21 @@ impl Backup {
         Backup {
             files: paths
                 .iter()
-                .map(|p| (p.clone(), fs::read_to_string(p).ok()))
+                .map(|p| (p.clone(), fs::read(p).ok()))
                 .collect(),
         }
     }
 
     fn add(&mut self, path: &Path) {
         if !self.files.iter().any(|(p, _)| p == path) {
-            self.files
-                .push((path.to_owned(), fs::read_to_string(path).ok()));
+            self.files.push((path.to_owned(), fs::read(path).ok()));
         }
     }
 
     fn restore(&self) -> anyhow::Result<()> {
-        for (path, text) in &self.files {
-            match text {
-                Some(text) => fs::write(path, text)?,
+        for (path, bytes) in &self.files {
+            match bytes {
+                Some(bytes) => fs::write(path, bytes)?,
                 None => {
                     let _ = fs::remove_file(path);
                 }
@@ -668,10 +667,52 @@ pub(crate) fn remove(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     result
 }
 
-/// `nsh upgrade`: resolves the nshm `names` (every one when empty) anew,
-/// to the newest versions the app's and the nshm's requirements accept,
-/// and locks them.
-pub(crate) fn upgrade(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
+/// `nsh update`: first raises the requirements in `nsh.json` of nsh's own
+/// nshm ([`rust_app::OWN_NSHM`], which come with nsh, so only this nsh's
+/// version can be taken) to this nsh's version (`"^0.8"` for nsh 0.8.x) when
+/// they do not accept it, then [`relock`]s the nshm `names` (every one when
+/// empty). `nsh.json` is restored when that fails.
+pub(crate) fn update(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
+    let mut app = App::open(cwd)?;
+    let mut deps = dep::read_all(&app.config)?;
+    let version = semver::Version::parse(rust_app::VERSION).context("nsh's own version")?;
+    let wanted = format!("^{}.{}", version.major, version.minor);
+    let mut raised = Vec::new();
+    for d in &mut deps {
+        if (names.is_empty() || names.contains(&d.name))
+            && rust_app::OWN_NSHM.contains(&d.name.as_str())
+            && d.origin == Origin::Registry
+            && !d.version_req().matches(&version)
+        {
+            raised.push(format!(
+                "{} {} -> {wanted}",
+                d.name,
+                d.req.as_deref().unwrap_or("*")
+            ));
+            d.req = Some(wanted.clone());
+        }
+    }
+    if raised.is_empty() {
+        return relock(cwd, names);
+    }
+    let config = app.dir.join("nsh.json");
+    let original = fs::read(&config)?;
+    app.write_dependencies(&deps)?;
+    let result = relock(cwd, names);
+    if result.is_err() {
+        fs::write(&config, original)?;
+    } else {
+        for r in raised {
+            status("Raised", r);
+        }
+    }
+    result
+}
+
+/// Resolves the nshm `names` (every one when empty) anew, to the newest
+/// versions the app's and the nshm's requirements accept, and locks them,
+/// as `cargo update` does; `nsh.json` stays as it is.
+fn relock(cwd: &Path, names: &[String]) -> anyhow::Result<()> {
     let app = App::open(cwd)?;
     let mut backup = Backup::of(&[app.dir.join(LOCK)]);
     let result = (|| {
@@ -1042,6 +1083,32 @@ mod tests {
     }
 
     #[test]
+    fn failed_remove_preserves_utf16_config() {
+        let app = std::env::temp_dir().join(format!("nsh-remove-utf16-{}", std::process::id()));
+        fs::create_dir_all(&app).unwrap();
+        for little_endian in [true, false] {
+            let config: Vec<u8> = "\u{feff}{ \"name\": \"Demo\" }\n"
+                .encode_utf16()
+                .flat_map(|unit| {
+                    if little_endian {
+                        unit.to_le_bytes()
+                    } else {
+                        unit.to_be_bytes()
+                    }
+                })
+                .collect();
+            fs::write(app.join("nsh.json"), &config).unwrap();
+            let err = remove(&app, &["not-installed".into()])
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not-installed is not a dependency"), "{err}");
+            assert_eq!(fs::read(app.join("nsh.json")).unwrap(), config);
+            assert!(!app.join(LOCK).exists());
+        }
+        fs::remove_dir_all(&app).unwrap();
+    }
+
+    #[test]
     fn workspace_patches_follow_the_origin() {
         assert_eq!(
             patch_table("https://github.com/acme/ui"),
@@ -1131,9 +1198,9 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("acme-ui has none"), "{err}");
-        // A new version within the requirement: `nsh upgrade` takes it.
+        // A new version within the requirement: `nsh update` takes it.
         commit("1.1.0");
-        upgrade(&app, &[]).unwrap();
+        update(&app, &[]).unwrap();
         assert_eq!(Lock::read(&app).unwrap().packages[0].version, "1.1.0");
         assert!(
             base.join("home/nshms")

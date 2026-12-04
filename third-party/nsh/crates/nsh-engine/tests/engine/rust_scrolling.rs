@@ -50,7 +50,7 @@ fn Scrolling() -> impl IntoElement {
                 .child(view().size(px(400.0))),
         )
         .child(
-            virtual_list(
+            list(
                 || 50_usize,
                 |at| text(format!("row {}", at.index())).h(px(40.0)),
             )

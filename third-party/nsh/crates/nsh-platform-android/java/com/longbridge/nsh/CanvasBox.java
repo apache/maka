@@ -31,12 +31,13 @@ final class CanvasBox extends Box {
     java.util.List<String> setDrawing(int[] code, Object[] objects) {
         java.util.List<String> uris = painter.setDrawing(code, objects);
         images.keySet().retainAll(uris);
-        invalidate();
+        // The painter clips the drawing to the box.
+        invalidateInside();
         return uris;
     }
 
     void setSlot(int slot, float value) {
-        if (painter.setSlot(slot, value)) invalidate();
+        if (painter.setSlot(slot, value)) invalidateInside();
     }
 
     @Override

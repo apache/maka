@@ -654,7 +654,7 @@ function PhotoViewer() {
 use nsh_base::nav_page;
 use nsh_core::prelude::*;
 
-fn photo_viewer() -> Screen {
+fn photo_viewer() -> NavPage {
     nav_page().header_visible(false).status_bar(
         StatusBarSetting::default()
             .foreground(StatusBarStyle::Light)

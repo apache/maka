@@ -549,7 +549,7 @@ export function QuickToolsSettings(props: {
               { shortcut: keymap.label('mod+,') },
             )}
           >
-            <View ref={list.root} focusable>
+            <View ref={list.root} {...list.focusProps} focusable>
               <Each of={quick.tools()} key={(item: UiContributionRef) => item.key}>
                 {(item) => (
                   <SettingsAnchor id={item().key} onReveal={() => list.focus(item().key)}>

@@ -101,6 +101,29 @@ fn Screen() -> impl IntoElement {
             ),
         )
         .child(
+            // Cells that are leaves among a cell that stays a view (it holds
+            // a control) keep their order (#2066).
+            view()
+                .test_id("mixed-table")
+                .role(AccessibilityRole::Table)
+                .child(
+                    view()
+                        .test_id("mixed-row")
+                        .role(AccessibilityRole::Row)
+                        .flex_row()
+                        .child(cell("m1", "One").overflow_hidden())
+                        .child(
+                            view()
+                                .test_id("m2")
+                                .role(AccessibilityRole::Cell)
+                                .w(px(100.))
+                                .h(px(24.))
+                                .child(view().on_press(|| {}).child(text("Two"))),
+                        )
+                        .child(cell("m3", "Three").overflow_hidden()),
+                ),
+        )
+        .child(
             view()
                 .test_id("standalone-row")
                 .role(AccessibilityRole::Row)
@@ -186,6 +209,62 @@ pub(super) fn run() {
             get(id).accessibilityRole().unwrap().to_string(),
             role,
             "{id}"
+        );
+    }
+    {
+        // Text-only cells are leaves: no superview, the row is their parent,
+        // and they answer frames, children and order as views did.
+        for id in ["apple", "three", "m1", "m3"] {
+            // SAFETY: a main-thread read of the view tree.
+            assert!(unsafe { get(id).superview() }.is_none(), "{id} is a leaf");
+        }
+        // SAFETY: as above.
+        assert!(
+            unsafe { get("m2").superview() }.is_some(),
+            "m2 holds a control"
+        );
+        let row = get("first");
+        let apple = get("apple");
+        assert_eq!(
+            apple
+                .accessibilityParent()
+                .unwrap()
+                .downcast::<NSView>()
+                .unwrap(),
+            row
+        );
+        let (a, r) = (apple.accessibilityFrame(), row.accessibilityFrame());
+        assert_eq!((a.size.width, a.size.height), (100., 24.), "{a:?}");
+        assert!(
+            a.origin.x >= r.origin.x && a.origin.y >= r.origin.y,
+            "{a:?} in {r:?}"
+        );
+        let three = get("three").accessibilityFrame();
+        assert_eq!(three.origin.x - a.origin.x, 100., "{three:?}");
+        let kids = apple.accessibilityChildren().unwrap();
+        assert_eq!(kids.count(), 1);
+        // Its text is at its top (screen y goes up), inside it.
+        let t = kids
+            .objectAtIndex(0)
+            .downcast::<NSView>()
+            .unwrap()
+            .accessibilityFrame();
+        assert_eq!(t.origin.x, a.origin.x, "{t:?} in {a:?}");
+        assert_eq!(
+            t.origin.y + t.size.height,
+            a.origin.y + a.size.height,
+            "{t:?} in {a:?}"
+        );
+        assert_eq!(
+            ids(get("mixed-row").accessibilityChildren()),
+            ["m1", "m2", "m3"]
+        );
+        let m3 = get("m3").accessibilityFrame();
+        let m1 = get("m1").accessibilityFrame();
+        assert_eq!(m3.origin.x - m1.origin.x, 200., "{m1:?} {m3:?}");
+        assert_eq!(
+            ids(get("mixed-table").accessibilityVisibleCells()),
+            ["m1", "m2", "m3"]
         );
     }
     let table = get("table");

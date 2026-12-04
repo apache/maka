@@ -396,7 +396,8 @@ impl<M: TextEngine> Core<M> {
         match e.part {
             Part::Region(region) => self.region_nodes(region),
             Part::Fill(_) => e.children.iter().flat_map(|c| self.placed(c)).collect(),
-            Part::Filled(_) => Vec::new(),
+            // Shown by a nested component's root, not put in a parent.
+            Part::Filled(_) | Part::Tooltip => Vec::new(),
             _ => vec![e.id],
         }
     }
@@ -420,7 +421,7 @@ impl<M: TextEngine> Core<M> {
                 .and_then(|f| self.fill_nodes(f).first().copied()),
             Part::Region(region) => self.first_node(region),
             // A slot's: placed by the nested view where it places it.
-            Part::Fill(_) => None,
+            Part::Fill(_) | Part::Tooltip => None,
             _ => (e.id != 0).then_some(e.id),
         }
     }
@@ -611,10 +612,10 @@ impl<M: TextEngine> Core<M> {
                     Some(cx) => {
                         let mut old = old;
                         old.set_insets(inst.root_insets_applied);
-                        let old = super::components::with_test_id(old, &inst.root_test_id_applied);
+                        let old = super::components::with_host(old, &inst.root_host_applied);
                         let attrs = cx.over(attrs);
                         inst.root_insets_applied = attrs.insets();
-                        inst.root_test_id_applied = super::components::test_id_of(&attrs);
+                        inst.root_host_applied = cx.host.clone();
                         (attrs, old)
                     }
                     None => (attrs, old),

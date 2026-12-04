@@ -23,9 +23,10 @@ sections, the highlighted row and what screen readers hear. The look is the app'
 the list, the rows, the sections' headers and the search field, or draws the rows itself.
 
 ```tsx tabs
-import { mount, signal, Text, View } from "nsh";
+import { Image, mount, signal, Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { Window } from "nsh/desktop";
+import chevronDown from "./icons/chevron-down.svg"; // Lucide chevron-down
 
 const FRUITS = [
   { value: "apple", title: "Apple" },
@@ -51,7 +52,7 @@ function App() {
       trigger={
         <View class="h-9 w-48 flex-row items-center justify-between rounded-md border border-input px-3 hover:bg-accent active:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
           <Text class={fruit() ? "text-foreground" : "text-muted-foreground"}>{title() ?? "Pick a fruit"}</Text>
-          <Text class="text-muted-foreground">▾</Text>
+          <Image src={chevronDown} class="size-4 tint-muted-foreground" />
         </View>
       }
     />
@@ -68,6 +69,9 @@ mount(() => (
 ```rust tabs
 use nsh_base::{SelectEntry, SelectItem, select, theme};
 use nsh_core::prelude::*;
+
+// Lucide chevron-down, in the crate's assets/icons.
+const CHEVRON_DOWN: ImageAsset = asset!("icons/chevron-down.svg");
 
 const FRUITS: [(&str, &str); 5] = [
     ("apple", "Apple"),
@@ -121,7 +125,11 @@ fn fruit_select() -> impl IntoElement {
                 .border_color(move || theme().input)
                 .hover(|s| s.bg(move || theme().accent))
                 .child(text(title))
-                .child(text("▾").text_color(move || theme().muted_foreground)),
+                .child(
+                    image(CHEVRON_DOWN)
+                        .size(px(16.0))
+                        .tint_color(move || theme().muted_foreground),
+                ),
         )
         .render_item(|item: &SelectEntry| {
             view()
@@ -318,6 +326,7 @@ choice draws nothing again. `renderGroup` draws a section's header the same way:
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | A clear button while an item is chosen; a press clears the value (`onChange({ value: null })`). |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | It stays closed: the trigger takes no presses and no keyboard focus, and `disabled:` styles apply to it. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers call it: what the choice is about. |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | none | The element whose text describes it (its error or help line), read on the trigger after its name each time it is focused. As a view's `accessibilityDescribedBy`. |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | Desktops: the side of the trigger the list goes on, the other side when only that one has room. |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | Desktops: how it lines up with the trigger. |
 | `offset` | `.offset(..)` | `number` | `0` | Desktops: the gap between the trigger and the list. |
@@ -392,8 +401,9 @@ so keep the cap short of what a small window leaves.
 
 On the desktops, Tab reaches the trigger of a select that is not `disabled`. With the list closed, Down, Up, Return
 and Space open it on the chosen item (with none chosen, Up on the last enabled item and the others on the first), and
-letters and digits choose the item whose title starts with what was typed, as a native select does. With the list
-open:
+letters and digits choose the item whose title starts with what was typed, as a native select does; a capital counts
+as its letter, and Space between letters typed in quick succession goes on them (`new z`) instead of opening the list.
+With the list open:
 
 | Key | Action |
 |---|---|
@@ -401,7 +411,7 @@ open:
 | Home, End | The first or last enabled item (the search field's own while it has the keyboard). |
 | Page Down, Page Up | A page of rows on, or back. |
 | Return | Chooses the highlighted item and closes the list. |
-| Space | Chooses the highlighted item (without a search field). |
+| Space | Chooses the highlighted item (without a search field); while letters are being typed, goes on them instead. |
 | Letters, digits | The next item whose title starts with what was typed in the last second (without a search field). |
 | Escape | Closes the list without choosing. |
 | Tab, Shift+Tab | Closes the list (`reason: "focus"`) and moves the focus to the next or previous control. |
@@ -409,7 +419,7 @@ open:
 Once the list closes, the keyboard focus returns to the trigger, unless a press outside, Tab or the choice's `onChange`
 took it elsewhere. On macOS and iOS, a list a pointer opened gives the focus back where it was before it opened instead: a
 press leaves the focus where it is there, as AppKit and UIKit do, so the trigger never had it, and Space and Return go on to your app's
-shortcuts rather than opening the list again. The pointer highlights the row it moves over; the highlighted row is revealed as the keys move to it.
+shortcuts rather than opening the list again. The pointer highlights the row it moves over, and the highlight leaves with the pointer; a highlight the keys gave stays. The highlighted row is revealed as the keys move to it.
 
 ## On each device
 

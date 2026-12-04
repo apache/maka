@@ -177,7 +177,12 @@ pub(crate) struct Hit {
 /// What is under `point` of the rows' box.
 pub(crate) fn hit(st: &State, point: Point<Points>) -> Hit {
     let near = st.offset_at(point);
-    if point.x.0 < 0.0 || point.y.0 < 0.0 || point.y >= st.display.rows_height() {
+    // A block's room is not text: nothing is under the pointer there.
+    if point.x.0 < 0.0
+        || point.y.0 < 0.0
+        || point.y >= st.display.rows_height()
+        || st.display.in_block_room(point.y)
+    {
         return Hit {
             offset: near,
             over: false,

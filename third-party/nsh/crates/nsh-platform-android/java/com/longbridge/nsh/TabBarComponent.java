@@ -2,19 +2,21 @@ package com.longbridge.nsh;
 
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
+import android.app.Activity;
 import android.content.Context;
 import android.content.res.ColorStateList;
 import android.content.res.Configuration;
+import android.graphics.Bitmap;
 import android.graphics.Insets;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
-import android.graphics.drawable.RippleDrawable;
 import android.os.Build;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
 import android.view.WindowInsets;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.view.animation.DecelerateInterpolator;
@@ -23,49 +25,106 @@ import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.Future;
 import java.util.function.BooleanSupplier;
 
 /**
- * {@code nsh/mobile}'s {@code TabBar} on Android: Material 3's navigation bar
- * (the system's look, as {@code NavStack}'s toolbar has it), made of the
- * framework's views: each tab an icon in its active indicator over its label,
- * in the system's dynamic colors on Android 12 and later and Material's
- * baseline colors before. The app places it and shows the selected tab's
- * content; at the bottom of the window the bar reaches under the navigation
- * bar, as Material's does.
+ * {@code nsh/mobile}'s {@code TabBar} on Android: Material 3 Expressive's
+ * navigation bar, the short one (the system's look, as {@code NavStack}'s
+ * toolbar has it), made of the framework's views: each tab an icon in its
+ * active indicator over its label, on the element's background color (the
+ * app gives it the page's), else the theme's {@code background}, else in the
+ * system's dynamic colors on Android 12 and later and Material's baseline
+ * colors before. The app places
+ * it and shows the selected tab's content; at the bottom of the window the
+ * bar reaches under the navigation bar, as Material's does.
  */
 final class TabBarComponent implements NshComponent {
     /** Its name ({@code nsh_core::platform::TAB_BAR_COMPONENT}). */
     static final String NAME = "nsh/tab-bar";
 
-    /** Material 3: the bar's height, the indicator's size, the icon's and the label's. */
-    private static final float BAR_DP = 80, INDICATOR_W_DP = 64, INDICATOR_H_DP = 32, ICON_DP = 24, LABEL_SP = 12;
+    /**
+     * Material 3 Expressive's short navigation bar ({@code md.comp.nav-bar}): the bar's height (its least: a label
+     * scaled up by the font size makes it taller), the vertical item's indicator size, the icon's and the label's
+     * (Label Medium).
+     */
+    private static final float BAR_DP = 64, INDICATOR_W_DP = 56, INDICATOR_H_DP = 32, ICON_DP = 24, LABEL_SP = 12;
     /** Material 3's badges: the small one's size, the large one's height and label size. */
     private static final float DOT_DP = 6, BADGE_DP = 16, BADGE_SP = 11;
+    /**
+     * A tab's space above its indicator, between the indicator and the label, and below the label: the vertical
+     * item's container space above and below, and its indicator-to-label space.
+     */
+    private static final float TOP_DP = 6, LABEL_GAP_DP = 4, BOTTOM_DP = 6;
+    /**
+     * The windows whose navigation bar contrast the bars at their bottom turned off ({@link Bar#holdContrast}): how
+     * many bars hold it, and the window's own setting (1: enforced), put back when the last of them leaves.
+     */
+    private static final Map<Window, int[]> contrastHolds = new java.util.WeakHashMap<>();
 
     private final Context context;
     private final NshComponentContext events;
     private final BooleanSupplier night;
+    private final Images images;
     private final float density;
     private final Bar bar;
     private final List<Item> items = new ArrayList<>();
+    private Future<?> iconLoad;
+    private int iconGeneration;
+    /**
+     * The drawn SVG icons of the current tabs by markup (null: it could not be drawn), all at the
+     * icon slot's pixel size: a new list reuses them at once, so a change of a badge or a title
+     * does not blank the icons while they are drawn again.
+     */
+    private Map<String, Bitmap> svgIcons = new HashMap<>();
     private int selected;
     /** The theme's {@code primary} (null: none): the selected tab's icon, label and indicator. */
     private Integer tint;
+    /** The theme's {@code background} (null: none, the system's surface color): the bar's, unless the element has one. */
+    private Integer background;
+    /**
+     * The element's own background color, its {@code class} / {@code style} (ARGB, 0: none): the bar's, over the
+     * theme's. The app sets it to the color of the page shown, which can change with it.
+     */
+    private int elementBackground;
     /** The bottom inset the bar reaches under, in px. */
     private int inset;
+    /** The tabs' height, in px: {@link #BAR_DP}, or more for the labels at the font size. */
+    private int content;
     private final BottomBarVisibility visibility = new BottomBarVisibility();
     private boolean appliedHidden;
 
-    TabBarComponent(Context context, NshComponentContext events, BooleanSupplier night) {
+    TabBarComponent(Context context, NshComponentContext events, BooleanSupplier night, Images images) {
         this.context = context;
         this.events = events;
         this.night = night;
+        this.images = images;
         this.density = context.getResources().getDisplayMetrics().density;
         this.bar = new Bar(context);
+        this.content = px(BAR_DP);
         events.setSize(0, BAR_DP);
+    }
+
+    /**
+     * Sizes the bar for its labels: with a larger font size (the system's font scale), a label is taller than
+     * Material's 64 dp bar leaves it, and the bar grows to keep it whole (64 dp is Material's least height).
+     */
+    private void fit() {
+        // A label down to its text's descent: the font's padding below that is empty, and may reach into the space
+        // under the label (at the default size the label then fits Material's 64 dp).
+        int labels = 0;
+        for (Item item : items) {
+            item.label.measure(View.MeasureSpec.UNSPECIFIED, View.MeasureSpec.UNSPECIFIED);
+            android.graphics.Paint.FontMetricsInt font = item.label.getPaint().getFontMetricsInt();
+            labels = Math.max(labels, item.label.getMeasuredHeight() - (font.bottom - font.descent));
+        }
+        int next = Math.max(px(BAR_DP), px(TOP_DP) + px(INDICATOR_H_DP) + px(LABEL_GAP_DP) + labels + px(BOTTOM_DP));
+        if (next == content) return;
+        content = next;
+        events.setSize(0, (content + inset) / density);
     }
 
     @Override
@@ -92,6 +151,9 @@ final class TabBarComponent implements NshComponent {
                 break;
             case "tint":
                 setTint(value instanceof String ? argb((String) value) : null);
+                break;
+            case "background":
+                setBackground(value instanceof String ? argb((String) value) : null);
                 break;
             default:
                 break;
@@ -164,6 +226,23 @@ final class TabBarComponent implements NshComponent {
         paint();
     }
 
+    /** The theme's {@code background} (null: none, the system's surface color). */
+    private void setBackground(Integer color) {
+        if (java.util.Objects.equals(color, background)) return;
+        background = color;
+        paint();
+    }
+
+    /**
+     * The element's background color ({@link ComponentBox#filled}; 0: none). It changes at once, as the page under
+     * it does, unless the app gives the element a color transition.
+     */
+    void setElementBackground(int color) {
+        if (color == elementBackground) return;
+        elementBackground = color;
+        paint();
+    }
+
     /** {@code #RRGGBB} or {@code #RRGGBBAA} (the core's hex) as ARGB; null when it is neither. */
     private static Integer argb(String hex) {
         String digits = hex.startsWith("#") ? hex.substring(1) : hex;
@@ -178,20 +257,65 @@ final class TabBarComponent implements NshComponent {
     }
 
     private void setItems(List<?> tabs) {
+        cancelIconLoad();
         bar.removeAllViews();
         items.clear();
+        Map<String, Bitmap> drawn = new HashMap<>();
+        List<Item> vectorItems = new ArrayList<>();
+        List<String> documents = new ArrayList<>();
         if (tabs != null) {
             for (int i = 0; i < tabs.size(); i++) {
                 Object tab = tabs.get(i);
                 Map<?, ?> fields = tab instanceof Map ? (Map<?, ?>) tab : java.util.Collections.emptyMap();
                 Item item = new Item(context, i, string(fields.get("title")), string(fields.get("icon")),
                         fields.get("badge") instanceof String ? (String) fields.get("badge") : null);
+                String svg = string(fields.get("svg"));
+                if (svg.isEmpty()) {
+                    item.setIcon(null);
+                } else if (svgIcons.containsKey(svg)) {
+                    Bitmap icon = svgIcons.get(svg);
+                    drawn.put(svg, icon);
+                    item.setIcon(icon);
+                } else {
+                    // Keep the named fallback visible while the SVG is being drawn.
+                    item.setIcon(null);
+                    vectorItems.add(item);
+                    documents.add(svg);
+                }
                 items.add(item);
                 bar.addView(item, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1));
             }
         }
+        // Only the current tabs' icons are kept.
+        svgIcons = drawn;
         paint();
         select();
+        fit();
+        if (!documents.isEmpty()) {
+            int generation = iconGeneration;
+            iconLoad = images.loadSvgIcons(documents.toArray(new String[0]), px(ICON_DP), icons -> {
+                if (generation != iconGeneration) return;
+                iconLoad = null;
+                for (int i = 0; i < icons.length; i++) {
+                    svgIcons.put(documents.get(i), icons[i]);
+                    if (icons[i] != null) vectorItems.get(i).setIcon(icons[i]);
+                }
+            });
+        }
+    }
+
+    @Override
+    public void destroy() {
+        cancelIconLoad();
+    }
+
+    private void cancelIconLoad() {
+        // A worker may already have posted its result for the previous items.
+        iconGeneration++;
+        if (iconLoad != null) {
+            iconLoad.cancel(false);
+            iconLoad = null;
+        }
     }
 
     private static String string(Object value) {
@@ -206,8 +330,26 @@ final class TabBarComponent implements NshComponent {
     /** The colors of the appearance shown (the app's, else the system's). */
     private void paint() {
         boolean dark = night.getAsBoolean();
-        bar.setBackgroundColor(color(dark ? 0xff211f26 : 0xfff3edf7, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50));
+        int surface = color(dark ? 0xff211f26 : 0xfff3edf7, dark ? android.R.color.system_neutral1_900 : android.R.color.system_neutral1_50);
+        // The element's color, else the theme's, else the system's; the core sends the first two for the appearance
+        // shown, again when it changes. The bar stays opaque, as Material's is: with the navigation bar's scrim
+        // turned off ({@link Bar#holdContrast}) a see-through bar would leave the navigation bar's buttons over
+        // whatever lies behind the window. A translucent color is blended over the one it replaces (a transparent
+        // theme color leaves the system's).
+        int theme = background != null ? over(background, surface) : surface;
+        bar.setBackgroundColor(elementBackground != 0 ? over(elementBackground, theme) : theme);
         for (Item item : items) item.paint(dark);
+    }
+
+    /** {@code top} drawn over the opaque {@code bottom} (source over): an opaque color. */
+    private static int over(int top, int bottom) {
+        int a = top >>> 24;
+        int out = 0xff000000;
+        for (int shift = 0; shift <= 16; shift += 8) {
+            int t = (top >>> shift) & 0xff, b = (bottom >>> shift) & 0xff;
+            out |= ((t * a + b * (255 - a) + 127) / 255) << shift;
+        }
+        return out;
     }
 
     /**
@@ -226,6 +368,8 @@ final class TabBarComponent implements NshComponent {
     /** The bar: the tabs side by side, equally wide. */
     private final class Bar extends LinearLayout {
         private boolean wasNight;
+        /** The window whose navigation bar contrast this bar holds off (null: none). */
+        private Window held;
 
         Bar(Context context) {
             super(context);
@@ -268,8 +412,10 @@ final class TabBarComponent implements NshComponent {
             }
             if (bottom != inset) {
                 inset = bottom;
-                events.setSize(0, BAR_DP + inset / density);
+                events.setSize(0, (content + inset) / density);
             }
+            Activity activity = bottom > 0 ? SystemUi.activity(getContext()) : null;
+            holdContrast(activity != null ? activity.getWindow() : null);
             if (left != getPaddingLeft() || right != getPaddingRight() || inset != getPaddingBottom()) {
                 setPadding(left, 0, right, inset);
                 // The tabs were just laid out with the old padding: once more.
@@ -278,10 +424,47 @@ final class TabBarComponent implements NshComponent {
         }
 
         @Override
+        protected void onDetachedFromWindow() {
+            super.onDetachedFromWindow();
+            holdContrast(null);
+        }
+
+        /**
+         * Turns off the navigation bar contrast of {@code window} while the bar reaches under its navigation bar
+         * (null: of none). With three-button navigation the system lays a translucent scrim over a transparent
+         * navigation bar (API 29+, {@code isNavigationBarContrastEnforced}), which over the bar is a band of another
+         * color across its bottom: the bar is what shows under the buttons, whose color follows the appearance, as
+         * Material's bar has it. Gesture navigation has no scrim either way. Hidden (the app's {@code hidden}, or a
+         * pushed screen's {@code hidesBottomBarWhenPushed}) the bar keeps it: the navigation bar does not change its
+         * look in the middle of a transition.
+         */
+        void holdContrast(Window window) {
+            if (Build.VERSION.SDK_INT < 29 || window == held) return;
+            if (held != null) {
+                int[] hold = contrastHolds.get(held);
+                if (hold != null && --hold[0] == 0) {
+                    contrastHolds.remove(held);
+                    held.setNavigationBarContrastEnforced(hold[1] != 0);
+                }
+            }
+            held = window;
+            if (window != null) {
+                int[] hold = contrastHolds.get(window);
+                if (hold == null) {
+                    hold = new int[] {0, window.isNavigationBarContrastEnforced() ? 1 : 0};
+                    contrastHolds.put(window, hold);
+                    window.setNavigationBarContrastEnforced(false);
+                }
+                hold[0]++;
+            }
+        }
+
+        @Override
         protected void onConfigurationChanged(Configuration config) {
             super.onConfigurationChanged(config);
             appearanceChanged();
             for (Item item : items) item.textSize();
+            fit();
         }
 
         @Override
@@ -346,13 +529,15 @@ final class TabBarComponent implements NshComponent {
         final TextView badge;
         final GradientDrawable pill = new GradientDrawable();
         final GradientDrawable badgePill = new GradientDrawable();
+        final String iconName;
 
         Item(Context context, int index, String title, String iconName, String badgeText) {
             super(context);
             this.index = index;
+            this.iconName = iconName;
             setOrientation(VERTICAL);
             setGravity(Gravity.CENTER_HORIZONTAL);
-            setPadding(0, px(12), 0, px(16));
+            setPadding(0, px(TOP_DP), 0, px(BOTTOM_DP));
             setClickable(true);
             setFocusable(true);
             // TalkBack says the badge with the title, as VoiceOver reads iOS's
@@ -371,8 +556,6 @@ final class TabBarComponent implements NshComponent {
             indicator = new FrameLayout(context);
             icon = new ImageView(context);
             icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-            Drawable drawable = drawable(context, iconName);
-            if (drawable != null) icon.setImageDrawable(drawable);
             indicator.addView(icon, new FrameLayout.LayoutParams(px(ICON_DP), px(ICON_DP), Gravity.CENTER));
             addView(indicator, new LayoutParams(px(INDICATOR_W_DP), px(INDICATOR_H_DP)));
 
@@ -423,8 +606,16 @@ final class TabBarComponent implements NshComponent {
             label.setTextSize(TypedValue.COMPLEX_UNIT_SP, LABEL_SP);
             label.setTypeface(TextLayouts.weighted(Typeface.DEFAULT, 400, false, 500, false));
             LayoutParams lp = new LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = px(4);
+            lp.topMargin = px(LABEL_GAP_DP);
             addView(label, lp);
+        }
+
+        void setIcon(Bitmap svg) {
+            if (svg != null) {
+                icon.setImageBitmap(svg);
+            } else {
+                icon.setImageDrawable(drawable(getContext(), iconName));
+            }
         }
 
         /**
@@ -465,7 +656,7 @@ final class TabBarComponent implements NshComponent {
             }
             // The press ripple, bounded by the indicator's pill.
             int ripple = (iconColor & 0x00ffffff) | 0x1f000000;
-            indicator.setForeground(new RippleDrawable(ColorStateList.valueOf(ripple), null, pill.getConstantState().newDrawable()));
+            indicator.setForeground(new Ripple(ColorStateList.valueOf(ripple), null, pill.getConstantState().newDrawable()));
         }
 
         @Override

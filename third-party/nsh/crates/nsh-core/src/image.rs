@@ -22,6 +22,7 @@
 use std::{
     fmt,
     ops::Deref,
+    path::PathBuf,
     sync::{Arc, Weak},
 };
 
@@ -39,9 +40,28 @@ mod decoded;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod loader;
 mod memory;
+mod natural;
 #[cfg(not(target_arch = "wasm32"))]
-pub use decoded::{Decoded, Decoder, Done, Frames, Images, Key, Natural, Request, Target, Want};
+pub use decoded::{Decoded, Decoder, Done, Frames, Images, Key, Request, Target, Want};
 pub use memory::{Budget, Lease, MemoryCache, bucket, budget, default_budget, wanted};
+pub use natural::Natural;
+
+/// Where a surface's bundled (`asset:/…`) files are.
+///
+/// Of every target, apart from [`loader`], which the web leaves out: a
+/// [`System`](crate::element::System) names where they are anywhere, and
+/// the loader reads them where there are files.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum AssetBase {
+    /// Served over HTTP (the dev server): `http://host:port/assets/`.
+    Http(String),
+    /// A directory on disk.
+    Directory(PathBuf),
+    /// Directories on disk, looked in in order: a file is the first
+    /// directory's that has it (the app's own files, then an embedding
+    /// app's, say).
+    Directories(Vec<PathBuf>),
+}
 
 type Bytes = dyn AsRef<[u8]> + Send + Sync;
 
@@ -282,11 +302,6 @@ pub(crate) fn data_key(mime: &str, bytes: &[u8]) -> String {
     key
 }
 
-/// Whether a source URI or loader cache key belongs to an uncached live frame.
-pub fn is_live_frame(key: &str) -> bool {
-    (key.starts_with("data:") || key.starts_with("inline:data:")) && key.contains(";nsh-live=1;")
-}
-
 fn base64(s: &str) -> Result<Vec<u8>, String> {
     let value = |c: u8| match c {
         b'A'..=b'Z' => Some(c - b'A'),
@@ -391,6 +406,11 @@ impl InlineImages {
 
 /// `logo@2x.png` -> 2: the pixel density a file name declares (1 without).
 pub fn density(uri: &str) -> f32 {
+    let uri = if uri.starts_with("http://") || uri.starts_with("https://") {
+        uri.split_once(['?', '#']).map_or(uri, |(path, _)| path)
+    } else {
+        uri
+    };
     let name = uri.rsplit(['/', '\\']).next().unwrap_or(uri);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     stem.rsplit_once('@')

@@ -479,6 +479,14 @@ fn without_a_search_field_the_command_is_one_stop_with_typeahead() {
     see(&mut app, "highlighted:new");
     key(&mut app, "p");
     see(&mut app, "highlighted:profile");
+    // Typed right after a letter, Space goes on the typeahead string
+    // (`p ` matches nothing): the highlight stays and nothing is chosen.
+    key(&mut app, "space");
+    app.wait(Duration::from_millis(50)).unwrap();
+    see(&mut app, "highlighted:profile");
+    assert!(!log(&app).contains("select="), "the log: {}", log(&app));
+    // After typeahead's pause Space chooses.
+    app.wait(Duration::from_millis(1100)).unwrap();
     key(&mut app, "space");
     log_ends(&mut app, "select=profile");
     // One Tab leaves it.

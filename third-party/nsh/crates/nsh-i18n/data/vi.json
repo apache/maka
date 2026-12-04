@@ -59,5 +59,54 @@
       "weekdaysShort": ["CN", "Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7"]
     },
     "cjk": false
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} và {1}", "pair": "{0} và {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} và {1}", "pair": "{0} và {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} hoặc {1}", "pair": "{0} hoặc {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} hoặc {1}", "pair": "{0} hoặc {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} hoặc {1}", "pair": "{0} hoặc {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"},
+      "narrow": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"other": "{0} giây trước"}, "future": {"other": "sau {0} giây nữa"}, "relative": {"0": "bây giờ"}},
+      "minute": {"past": {"other": "{0} phút trước"}, "future": {"other": "sau {0} phút nữa"}, "relative": {"0": "phút này"}},
+      "hour": {"past": {"other": "{0} giờ trước"}, "future": {"other": "sau {0} giờ nữa"}, "relative": {"0": "giờ này"}},
+      "day": {"past": {"other": "{0} ngày trước"}, "future": {"other": "sau {0} ngày nữa"}, "relative": {"0": "hôm nay", "1": "ngày mai", "2": "ngày kia", "-2": "hôm kia", "-1": "hôm qua"}},
+      "week": {"past": {"other": "{0} tuần trước"}, "future": {"other": "sau {0} tuần nữa"}, "relative": {"0": "tuần này", "1": "tuần sau", "-1": "tuần trước"}},
+      "month": {"past": {"other": "{0} tháng trước"}, "future": {"other": "sau {0} tháng nữa"}, "relative": {"0": "tháng này", "1": "tháng sau", "-1": "tháng trước"}},
+      "quarter": {"past": {"other": "{0} quý trước"}, "future": {"other": "sau {0} quý nữa"}, "relative": {"0": "quý này", "1": "quý sau", "-1": "quý trước"}},
+      "year": {"past": {"other": "{0} năm trước"}, "future": {"other": "sau {0} năm nữa"}, "relative": {"0": "năm nay", "1": "năm sau", "-1": "năm ngoái"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0} giây trước"}, "future": {"other": "sau {0} giây nữa"}, "relative": {"0": "bây giờ"}},
+      "minute": {"past": {"other": "{0} phút trước"}, "future": {"other": "sau {0} phút nữa"}, "relative": {"0": "phút này"}},
+      "hour": {"past": {"other": "{0} giờ trước"}, "future": {"other": "sau {0} giờ nữa"}, "relative": {"0": "giờ này"}},
+      "day": {"past": {"other": "{0} ngày trước"}, "future": {"other": "sau {0} ngày nữa"}, "relative": {"0": "hôm nay", "1": "ngày mai", "2": "ngày kia", "-2": "hôm kia", "-1": "hôm qua"}},
+      "week": {"past": {"other": "{0} tuần trước"}, "future": {"other": "sau {0} tuần nữa"}, "relative": {"0": "tuần này", "1": "tuần sau", "-1": "tuần trước"}},
+      "month": {"past": {"other": "{0} tháng trước"}, "future": {"other": "sau {0} tháng nữa"}, "relative": {"0": "tháng này", "1": "tháng sau", "-1": "tháng trước"}},
+      "quarter": {"past": {"other": "{0} quý trước"}, "future": {"other": "sau {0} quý nữa"}, "relative": {"0": "quý này", "1": "quý sau", "-1": "quý trước"}},
+      "year": {"past": {"other": "{0} năm trước"}, "future": {"other": "sau {0} năm nữa"}, "relative": {"0": "năm nay", "1": "năm sau", "-1": "năm ngoái"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0} giây trước"}, "future": {"other": "sau {0} giây nữa"}, "relative": {"0": "bây giờ"}},
+      "minute": {"past": {"other": "{0} phút trước"}, "future": {"other": "sau {0} phút nữa"}, "relative": {"0": "phút này"}},
+      "hour": {"past": {"other": "{0} giờ trước"}, "future": {"other": "sau {0} giờ nữa"}, "relative": {"0": "giờ này"}},
+      "day": {"past": {"other": "{0} ngày trước"}, "future": {"other": "sau {0} ngày nữa"}, "relative": {"0": "hôm nay", "1": "ngày mai", "2": "ngày kia", "-2": "hôm kia", "-1": "hôm qua"}},
+      "week": {"past": {"other": "{0} tuần trước"}, "future": {"other": "sau {0} tuần nữa"}, "relative": {"0": "tuần này", "1": "tuần sau", "-1": "tuần trước"}},
+      "month": {"past": {"other": "{0} tháng trước"}, "future": {"other": "sau {0} tháng nữa"}, "relative": {"0": "tháng này", "1": "tháng sau", "-1": "tháng trước"}},
+      "quarter": {"past": {"other": "{0} quý trước"}, "future": {"other": "sau {0} quý nữa"}, "relative": {"0": "quý này", "1": "quý sau", "-1": "quý trước"}},
+      "year": {"past": {"other": "{0} năm trước"}, "future": {"other": "sau {0} năm nữa"}, "relative": {"0": "năm nay", "1": "năm sau", "-1": "năm ngoái"}}
+    }
   }
 }

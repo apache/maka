@@ -29,6 +29,7 @@ import {
   type ViewRef,
 } from 'nsh';
 import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
+import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import {
   inlineTitleBar,
   PANEL_HEADER_HEIGHT,
@@ -101,9 +102,31 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const symbolBatch = () => resources.reviewStore.symbolBatch(sessionId);
 
   let firstControl: ViewRef | undefined;
-  let unbinds: (() => void)[] = [];
+  const focused = signal(false);
   cleanup(() => {
-    for (const fn of unbinds) fn();
+    resources.setFocused(false);
+  });
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(
+      keymap.bind(
+        'escape',
+        () => {
+          if (resources.reviewStore.symbolBatch(sessionId) !== null) {
+            resources.reviewStore.setSymbolBatch(sessionId, null);
+            return;
+          }
+          if (resources.fullscreen()) {
+            resources.setFullscreen(false);
+            return;
+          }
+          resources.close(closeTarget);
+        },
+        { when: 'notEditing' },
+      ),
+    );
+    cleanup(keymap.bind('mod+[', () => resources.goBack()));
+    cleanup(keymap.bind('mod+]', () => resources.goForward()));
   });
 
   effect(() => {
@@ -166,29 +189,14 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     <View
       ref={(node) => {
         resources.attach(node);
-        for (const fn of unbinds) fn();
-        unbinds = [
-          keymap.bind(
-            'escape',
-            () => {
-              if (resources.reviewStore.symbolBatch(sessionId) !== null) {
-                resources.reviewStore.setSymbolBatch(sessionId, null);
-                return;
-              }
-              if (resources.fullscreen()) {
-                resources.setFullscreen(false);
-                return;
-              }
-              resources.close(closeTarget);
-            },
-            {
-              when: 'notEditing',
-              within: node,
-            },
-          ),
-          keymap.bind('mod+[', () => resources.goBack(), { within: node }),
-          keymap.bind('mod+]', () => resources.goForward(), { within: node }),
-        ];
+      }}
+      onFocusIn={() => {
+        focused.set(true);
+        resources.setFocused(true);
+      }}
+      onFocusOut={() => {
+        focused.set(false);
+        resources.setFocused(false);
       }}
       style={{
         flex: 1,

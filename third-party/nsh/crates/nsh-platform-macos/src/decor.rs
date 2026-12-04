@@ -34,6 +34,7 @@ use nsh_core::{
     ViewStyle,
     geometry::{px, size},
 };
+use nsh_platform_apple::border_parts::{self, parts_path};
 use objc2::{rc::Retained, runtime::AnyObject};
 use objc2_core_foundation::{CFRetained, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::{CGColor, CGMutablePath};
@@ -636,7 +637,8 @@ impl Decor {
     }
 
     /// Draws borders with differing sides: a filled ring for solid borders,
-    /// or a stroke per side for patterns, masked to each side's trapezoid.
+    /// or a stroke per side for patterns, masked to the sides' parts of the box
+    /// (`nsh_platform_apple::border_parts`).
     fn set_ring(
         &mut self,
         layer: &CALayer,
@@ -672,15 +674,23 @@ impl Decor {
             self.ring.push(r);
         }
         let (w, h) = (local.size.width, local.size.height);
+        let widths = [top, right, bottom, left];
+        let solid = b.style == BorderStyle::Solid;
         for (i, r) in self.ring.iter().enumerate() {
             r.setZPosition(if behind { BORDER_BEHIND } else { IN_FRONT });
             r.setFrame(local);
-            if b.style == BorderStyle::Solid {
+            if solid {
+                // The sides of one color share the layer of the first: no
+                // seam where they meet.
+                let first = count == 1 || (0..i).all(|k| b.colors[k] != b.colors[i]);
                 r.setPath(Some(&ring));
-                r.setHidden(false);
+                r.setHidden(!first);
+                if !first {
+                    continue;
+                }
             } else {
                 // Stroke each side at its own width, then keep only its
-                // trapezoid. Merely dashing the filled ring has no effect.
+                // part. Merely dashing the filled ring has no effect.
                 let width = b.widths.to_array()[i].0;
                 r.setHidden(width <= 0.0);
                 if width <= 0.0 {
@@ -695,29 +705,17 @@ impl Decor {
                 unsafe { r.setMask(None) };
                 continue;
             }
-            // The side's trapezoid, from the outer to the inner corners.
-            let points = match i {
-                0 => [(0.0, 0.0), (w, 0.0), (w - right, top), (left, top)],
-                1 => [(w, 0.0), (w, h), (w - right, h - bottom), (w - right, top)],
-                2 => [
-                    (w, h),
-                    (0.0, h),
-                    (left, h - bottom),
-                    (w - right, h - bottom),
-                ],
-                _ => [(0.0, h), (0.0, 0.0), (left, top), (left, h - bottom)],
+            let path = if solid {
+                let color = b.colors[i];
+                parts_path(w, h, widths, (i..4).filter(|&j| b.colors[j] == color))
+            } else {
+                parts_path(
+                    w,
+                    h,
+                    border_parts::pattern_widths(widths),
+                    std::iter::once(i),
+                )
             };
-            let path = CGMutablePath::new();
-            let p = Some(&*path);
-            let m = std::ptr::null();
-            // SAFETY: a valid mutable path and a null transform.
-            unsafe {
-                CGMutablePath::move_to_point(p, m, points[0].0, points[0].1);
-                for &(x, y) in &points[1..] {
-                    CGMutablePath::add_line_to_point(p, m, x, y);
-                }
-                CGMutablePath::close_subpath(p);
-            }
             let mask = CAShapeLayer::new();
             mask.setFrame(local);
             mask.setPath(Some(&path));
@@ -847,10 +845,61 @@ pub(crate) fn apply(view: &NshView) {
     state.decor.colors = Some(colors);
     state.decor.blend = blend;
     drop(guard);
+    // Text leaves in a box that gained a backdrop become views above it
+    // (`NshView::takes_leaves`).
+    if reshape && view.has_leaves() && view.has_backdrop() {
+        view.materialize_leaves();
+    }
     if kind == Kind::Image {
         // An image decodes at its view's size, once that is known.
         crate::image::resume(view);
     }
+}
+
+/// Whether `s` draws nothing on its view's own layer: no background,
+/// border, outline, effects, glass, backdrop, clipping or blending (#2066).
+pub(crate) fn bare(s: &ViewState) -> bool {
+    let style = &s.style;
+    s.background().is_transparent()
+        && !s.borders().is_visible()
+        && style.outline.width.0 <= 0.0
+        && style.effects.is_none()
+        && style.glass_effect == Default::default()
+        && style.macos_backdrop.is_none()
+        && style.tint_color.is_none()
+        && style.clip_path().is_none()
+        && style.blend_mode == Default::default()
+        && !s.clips()
+        && s.anim.background.is_none()
+        && s.anim.border_color.is_none()
+        && s.shader.is_none()
+        && s.gpu.is_none()
+}
+
+/// [`bare`] but for a clip to its rectangle (no radii), which a cell
+/// leaf's box does itself (#2066).
+pub(crate) fn bare_but_clip(s: &ViewState) -> bool {
+    let style = &s.style;
+    let rect = {
+        let r = style.radii();
+        r.top_left.0 <= 0.0
+            && r.top_right.0 <= 0.0
+            && r.bottom_left.0 <= 0.0
+            && r.bottom_right.0 <= 0.0
+    };
+    rect && s.background().is_transparent()
+        && !s.borders().is_visible()
+        && style.outline.width.0 <= 0.0
+        && style.effects.is_none()
+        && style.glass_effect == Default::default()
+        && style.macos_backdrop.is_none()
+        && style.tint_color.is_none()
+        && style.clip_path().is_none()
+        && style.blend_mode == Default::default()
+        && s.anim.background.is_none()
+        && s.anim.border_color.is_none()
+        && s.shader.is_none()
+        && s.gpu.is_none()
 }
 
 /// What shapes `s`'s layers.

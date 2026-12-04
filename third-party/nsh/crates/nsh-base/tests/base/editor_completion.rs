@@ -9,7 +9,8 @@ use std::time::Duration;
 use nsh_base::editor::{
     Editor, EditorApi, EditorCommand, EditorCompletionAcceptEvent, EditorCompletionItem,
     EditorCompletionKind, EditorCompletionRequest, EditorCompletionTrigger, EditorDecoration,
-    EditorEdit, EditorInlineCompletionRequest, EditorPosition, EditorRange, EditorToken, editor,
+    EditorEdit, EditorInlineCompletionRequest, EditorPosition, EditorRange, EditorSelection,
+    EditorToken, editor,
 };
 use nsh_core::{
     PayloadValue, Size,
@@ -33,6 +34,8 @@ struct HarnessProps {
     keyword: Vec<u32>,
     /// The editor's placeholder.
     placeholder: Option<String>,
+    /// What the app suggests (default [`items`]).
+    items: Option<Vec<EditorCompletionItem>>,
 }
 
 fn props(text: &str) -> HarnessProps {
@@ -42,7 +45,30 @@ fn props(text: &str) -> HarnessProps {
         inline: None,
         keyword: Vec::new(),
         placeholder: None,
+        items: None,
     }
+}
+
+/// A snippet item: its label, and the LSP snippet accepting it inserts.
+fn snippet(label: &str, insert: &str) -> EditorCompletionItem {
+    let mut item = EditorCompletionItem::new(label.to_owned());
+    item.kind = Some(EditorCompletionKind::Snippet);
+    item.insert_text = Some(insert.to_owned().into());
+    item
+}
+
+/// The selections as `line:column`, one `anchor-head` when it is not a
+/// caret, as [`crate::editor`] writes them.
+fn selections_text(selections: &[EditorSelection]) -> String {
+    let at = |p: EditorPosition| format!("{}:{}", p.line, p.column);
+    selections
+        .iter()
+        .map(|s| match s.anchor == s.head {
+            true => at(s.head),
+            false => format!("{}-{}", at(s.anchor), at(s.head)),
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// What the app suggests: four words, the first with a kind, a detail and
@@ -72,6 +98,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let last_id = signal(0u32);
     let accepted = signal(String::from("-"));
     let inline = signal(String::from("-"));
+    let selected = signal(String::from("0:0"));
+    let suggested = props.items.clone();
     let ed = component_ref::<Editor>();
     let api = move |f: &dyn Fn(&EditorApi)| {
         if let Some(api) = ed.api::<EditorApi>() {
@@ -85,6 +113,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             .test_id(id)
             .w(px(20.0))
             .h(px(20.0))
+            .focusable(false)
             .on_press(move || api(&*f))
     };
     let el = editor()
@@ -109,6 +138,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .completion_trigger_characters(vec![SharedString::from(".")])
         .inline_completion_delay(50.0)
         .on_change(move |text: &SharedString| value.set(text.to_string()))
+        .on_selection_change(move |all: &Vec<EditorSelection>| selected.set(selections_text(all)))
         .on_completion_request(move |e: &EditorCompletionRequest| {
             requests.update(|n| *n += 1);
             last_id.set(e.id);
@@ -123,7 +153,8 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
             ));
             if answer {
                 let id = e.id;
-                api(&move |a| a.present_completions(id, items(), None));
+                let all = suggested.clone().unwrap_or_else(items);
+                api(&move |a| a.present_completions(id, all.clone(), None));
             }
         })
         .on_completion_accept(move |e: &EditorCompletionAcceptEvent| {
@@ -144,6 +175,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
         .child(text(move || format!("Requests {}", requests.get())))
         .child(text(move || format!("Request {}", last.get())))
         .child(text(move || format!("Accepted {}", accepted.get())))
+        .child(text(move || format!("Selected {}", selected.get())))
         .child(text(move || format!("Inline {}", inline.get())))
         .child(
             view()
@@ -214,6 +246,14 @@ fn rows(app: &Headless, row: &str) -> usize {
 
 fn typed(app: &mut Headless, text: &str) {
     app.type_text("id:editor", text).unwrap();
+}
+
+/// Focuses the editor with the caret at the end of the first line, then
+/// types `text` there.
+fn typed_at_end(app: &mut Headless, text: &str) {
+    typed(app, "");
+    app.press_key("end").unwrap();
+    typed(app, text);
 }
 
 /// An input method's composition in the editor's sink: started or changed
@@ -537,6 +577,153 @@ fn a_pause_in_typing_asks_for_an_inline_completion_which_tab_inserts() {
     app.press_key("tab").unwrap();
     see(&mut app, &value("println!()"));
     gone(&mut app, "ln!()");
+}
+
+#[test]
+fn a_snippet_completion_expands_and_selects_its_first_placeholder() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    see(&mut app, "fn");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    see(&mut app, "Selected 0:6-0:10");
+    // Typing replaces the selected placeholder.
+    typed(&mut app, "value");
+    see(&mut app, &value("x .fn value(arg) {}"));
+    see(&mut app, "Selected 0:11");
+}
+
+#[test]
+fn tab_and_shift_tab_move_between_a_snippets_placeholders() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:11-0:14");
+    app.press_key("shift+tab").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("tab").unwrap();
+    typed(&mut app, "x");
+    see(&mut app, &value("x .fn name(x) {}"));
+}
+
+#[test]
+fn a_snippet_finishes_at_its_final_stop() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) { $0 }")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:11-0:14");
+    // `$0` is the last stop: a caret where the snippet ends.
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:18");
+    // Tab past it ends the walk and stays there.
+    app.press_key("tab").unwrap();
+    see(&mut app, "Selected 0:18");
+    typed(&mut app, "z");
+    see(&mut app, &value("x .fn name(arg) { z }"));
+}
+
+#[test]
+fn escape_ends_a_snippet_and_tab_indents_again() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("escape").unwrap();
+    // The placeholder is still selected, but Tab is the editor's again:
+    // it indents over the selection instead of moving to the next stop.
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .fn   (arg) {}"));
+    see(&mut app, "Selected 0:8");
+}
+
+#[test]
+fn an_edit_outside_a_snippets_placeholders_ends_the_walk() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:6-0:10");
+    app.press_key("ctrl+end").unwrap();
+    typed(&mut app, "!");
+    see(&mut app, &value("x .fn name(arg) {}!"));
+    // Tab indents at the caret now, rather than selecting the next stop.
+    app.press_key("tab").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}! "));
+    see(&mut app, "Selected 0:20");
+}
+
+#[test]
+fn undo_takes_a_snippet_back_in_one_step() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("fn", "fn ${1:name}(${2:arg}) {}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .fn name(arg) {}"));
+    app.press_key("ctrl+z").unwrap();
+    see(&mut app, &value("x ."));
+}
+
+#[test]
+fn a_plain_completion_item_inserts_its_text_as_it_is() {
+    let mut plain = EditorCompletionItem::new("plain");
+    plain.insert_text = Some("text $1 ${2:x}".into());
+    let mut app = start(HarnessProps {
+        items: Some(vec![plain]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, &value("x .text $1 ${2:x}"));
+}
+
+#[test]
+fn linked_placeholders_are_selected_and_edited_together() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet("link", "${1:name} and ${1:name}")]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(&mut app, "Selected 0:3-0:7 0:12-0:16");
+    typed(&mut app, "x");
+    see(&mut app, &value("x .x and x"));
+}
+
+#[test]
+fn a_snippet_parses_its_placeholders_choices_variables_and_escapes() {
+    let mut app = start(HarnessProps {
+        items: Some(vec![snippet(
+            "parse",
+            r"a $1 b ${2:two} c ${3} d \$ e ${4|one,two|} f ${VAR:seen} g ${VAR} h ${7:outer ${8:inner}}",
+        )]),
+        ..props("x ")
+    });
+    typed_at_end(&mut app, ".");
+    app.press_key("enter").unwrap();
+    see(
+        &mut app,
+        &value("x .a  b two c  d $ e one f seen g  h outer inner"),
+    );
 }
 
 #[test]

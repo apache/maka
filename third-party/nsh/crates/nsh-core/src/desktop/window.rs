@@ -185,7 +185,10 @@ pub struct TitleBarOptions {
     /// centered in it; the platform's own without it.
     pub height: Option<Points>,
     /// Where the system's window controls go in a hidden title bar, from the
-    /// window's top left corner (macOS's traffic lights).
+    /// window's top left corner. macOS only (the traffic lights): Windows
+    /// keeps its caption buttons at the top right and GTK places its window
+    /// buttons by the desktop's decoration layout, so elsewhere it has no
+    /// effect.
     pub controls_offset: Option<Point<Points>>,
 }
 
@@ -687,6 +690,10 @@ pub struct WindowOptions {
     pub restore_bounds: bool,
     /// Its attributes (over its kind's defaults).
     pub attributes: WindowAttributes,
+    /// One of NSH's own windows (the update prompt of `nsh/updater`), not
+    /// the app's: `capabilities.windows` neither grants nor counts it. Set
+    /// only by [`crate::element::desktop::open_builtin_window`].
+    pub(crate) builtin: bool,
 }
 
 impl WindowOptions {
@@ -706,8 +713,8 @@ impl WindowOptions {
 /// attribute, `defaultSize`, `defaultPosition`, `display`, `defaultMode`
 /// and `restoreBounds`. The app declares the window with `<Window>` or
 /// [`crate::element::desktop::window()`] and inherits these; its own options
-/// override them. `defaultVisible` is parsed but has no effect in window
-/// model v2: the app host never shows. An unmodified window made before the
+/// override them. The retired `defaultVisible` is ignored with a warning
+/// (window model v2: the app host never shows). An unmodified window made before the
 /// app was known (a development host's) follows the attributes the engine
 /// sends with the first frame ([`crate::Core::set_main_window`]).
 ///
@@ -724,10 +731,6 @@ pub struct MainWindowOptions {
     pub display: Option<DisplayId>,
     /// The mode it opens in.
     pub default_mode: Option<WindowMode>,
-    /// Parsed for compatibility and has no effect in window model v2: the
-    /// host never shows, and the app declares its windows with `<Window>`
-    /// (hide one with `hide()`). Read at launch only.
-    pub default_visible: Option<bool>,
     /// Opens where the user left it (the runner keeps its placement).
     pub restore_bounds: bool,
     /// The attributes the app sets (the platform's main window keeps its
@@ -761,8 +764,8 @@ impl MainWindowOptions {
     }
 
     /// Whether the host shows when the app starts: never in the window model
-    /// v2, where it is the invisible app host. `defaultVisible` is parsed but
-    /// has no effect; the app declares its windows with `<Window>`.
+    /// v2, where it is the invisible app host; the app declares its windows
+    /// with `<Window>`.
     #[doc(hidden)]
     pub fn visible_at_launch(&self) -> bool {
         false
@@ -774,17 +777,25 @@ impl MainWindowOptions {
         "defaultPosition",
         "display",
         "defaultMode",
-        "defaultVisible",
         "restoreBounds",
     ];
 
+    /// Keys `"window"` no longer takes: ignored with a warning, whatever
+    /// their value, so an older nsh.json still builds.
+    const RETIRED: &'static [&'static str] = &["defaultVisible"];
+
     /// Reads nsh.json's (or `app.json`'s) `"window"`: an unknown key or a
-    /// wrong value is an error, as in the rest of nsh.json.
+    /// wrong value is an error, as in the rest of nsh.json. A retired key
+    /// (`defaultVisible`) is ignored with a warning.
     pub fn from_json(json: &crate::JsonValue) -> Result<MainWindowOptions, String> {
         let object = json
             .as_object()
             .ok_or_else(|| "\"window\" is an object".to_owned())?;
         for key in object.keys() {
+            if Self::RETIRED.contains(&key.as_str()) {
+                log::warn!("nsh.json \"window.{key}\" is retired and has no effect: remove it");
+                continue;
+            }
             if !WindowAttributes::NAMES.contains(&key.as_str())
                 && !Self::KEYS.contains(&key.as_str())
             {
@@ -799,15 +810,19 @@ impl MainWindowOptions {
             })
             .transpose()
         }
-        let mut own = crate::element::from_json::<WindowAttributes>(json)
-            .map_err(|e| format!("\"window\": {e}"))?;
+        let mut attributes = object.clone();
+        for key in Self::RETIRED {
+            attributes.remove(*key);
+        }
+        let mut own =
+            crate::element::from_json::<WindowAttributes>(&crate::JsonValue::Object(attributes))
+                .map_err(|e| format!("\"window\": {e}"))?;
         own.sanitize();
         let options = MainWindowOptions {
             default_size: typed("defaultSize", read("defaultSize"))?,
             default_position: typed("defaultPosition", read("defaultPosition"))?,
             display: typed("display", read("display"))?,
             default_mode: typed("defaultMode", read("defaultMode"))?,
-            default_visible: typed("defaultVisible", read("defaultVisible"))?,
             restore_bounds: typed("restoreBounds", read("restoreBounds"))?.unwrap_or(false),
             attributes: own,
         };
@@ -1118,6 +1133,9 @@ pub(crate) struct WindowRecord {
     /// Whether this window is the implicit first window created by `mount`
     /// for a plain root that declared no `<Window>` scenes.
     pub(crate) implicit: bool,
+    /// Whether this is one of NSH's own windows
+    /// ([`WindowOptions::builtin`]).
+    pub(crate) builtin: bool,
 }
 
 impl WindowRecord {
@@ -1126,6 +1144,7 @@ impl WindowRecord {
         attributes: WindowAttributes,
         size: Option<Size<Points>>,
         implicit: bool,
+        builtin: bool,
     ) -> WindowRecord {
         WindowRecord {
             sent: attributes,
@@ -1133,6 +1152,7 @@ impl WindowRecord {
             fitted: None,
             size,
             implicit,
+            builtin,
         }
     }
 
@@ -1270,11 +1290,10 @@ mod tests {
         let read = |json: &str| {
             MainWindowOptions::from_json(&serde_json::from_str::<crate::JsonValue>(json).unwrap())
         };
-        // The host never shows: `defaultVisible` is kept for the first app
-        // window (the app declares it), not applied to the host.
+        // The host never shows. The retired `defaultVisible` is ignored
+        // with a warning, whatever its value, so an older nsh.json builds.
         assert!(!MainWindowOptions::default().visible_at_launch());
         let shown = read(r#"{"title":"Mail"}"#).unwrap();
-        assert_eq!(shown.default_visible, None);
         assert!(!shown.visible_at_launch());
         assert!(
             !read(r#"{"defaultVisible":true}"#)
@@ -1282,11 +1301,14 @@ mod tests {
                 .visible_at_launch()
         );
         let hidden = read(r#"{"defaultVisible":false,"title":"Mail"}"#).unwrap();
-        assert_eq!(hidden.default_visible, Some(false));
         assert!(!hidden.visible_at_launch());
         assert_eq!(hidden.attributes.title.as_deref(), Some("Mail"));
-        // A value of another form is an error, as every key's.
-        assert!(read(r#"{"defaultVisible":"no"}"#).is_err());
+        assert_eq!(
+            read(r#"{"defaultVisible":"no","title":"Mail"}"#).unwrap(),
+            hidden
+        );
+        // Other unknown keys are still errors.
+        assert!(read(r#"{"defaultHidden":true}"#).is_err());
     }
 
     #[test]
@@ -1294,6 +1316,7 @@ mod tests {
         let mut record = WindowRecord::opened(
             WindowAttributes::resolve(WindowKind::Normal, &Default::default()),
             None,
+            false,
             false,
         );
         // Setting what it has sends nothing.

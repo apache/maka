@@ -24,8 +24,68 @@ JS root keeps the implicit first window (`window-model.md`), which the backend o
 checks this using `open_app_window`. `tests::standalone_windows` is still ignored: it assumes the old host is the app's
 window for title, sizing and focus. This backend is 待平台验证; the rest of this page describes the code as it is.
 
-Every area of the other desktop backends is ported; "Not implemented, or different" lists where GPUI's primitives make
-it draw or behave differently.
+The backend's areas were ported from the Windows backend; "Not implemented, or different" lists where GPUI's
+primitives make it draw or behave differently. [Scope](#scope) decides what is added from here on.
+
+## Scope
+
+The GPUI backend exists so that a GPUI or GPUI Kit app can show NSH content inside its own windows: NSH extends the
+GPUI app, and the GPUI app stays in charge of its application, its windows and everything around the `AppView`. It is
+not a fourth standalone desktop backend and does not aim at parity with AppKit, Win32 or GTK. Standalone NSH apps run
+and are packaged with those backends. This section decides what changes to `crates/gpui` are accepted; it applies on
+top of the scope rules in `CONTRIBUTING.md`, and reviewers check it before reading the code.
+
+**In scope**: what an embedded `AppView` needs to show and run NSH content.
+
+- Drawing and laying out what a surface mounts (views, styles, text, images, canvases) with GPUI's primitives.
+- Input inside the surface: pointer, scrolling, keys, input methods, focus, text editing and selection, files dropped
+  on it, and the accessibility nodes of its views.
+- What NSH builds from its own views: `nsh/base` components, navigation stacks, modals, and dialogs drawn inside the
+  surface.
+- The environment read from the host and the system: color scheme, locale, font scale, reduced motion, scale factor.
+- The embedding API (`AppView`, `AppOptions`) and the ways a GPUI app and its NSH content talk to each other.
+- The development host (`nsh run --target gpui`, `nsh test --target gpui`), as far as it is needed to run and check the
+  above. It is a tool for the backend, not a product.
+
+**Out of scope**: these belong to the GPUI app that embeds NSH, or to the OS's own backend for a standalone NSH app.
+
+- Application and process features: app menus and the menu bar, the Dock, quit and reopen handling, status items,
+  notifications, URL schemes, file associations, global shortcuts, updates, packaging and signing (`nsh package`
+  refuses `--target gpui`).
+- Window management beyond what embedding needs: window chrome and title bars, window-level attributes and resize
+  rules. An embedded `AppView` never changes its host's window or application state.
+- New native components or OS frameworks wrapped for GPUI. Web views and videos are the ones the backend has; no new
+  one is added (GPU views draw nothing here).
+- Rendering beyond GPUI's primitives: effects that need offscreen passes (blur, backdrop filters, blend modes, shader
+  effects, transitions that picture their children) and transformed glyphs. The backend does not grow a renderer of
+  its own for them. If GPUI Fast gains such a primitive on its own grounds, the backend may use it.
+- Parity for its own sake. A feature that lands in the AppKit, Win32 or GTK backend needs no GPUI implementation: on
+  GPUI the command is ignored with the one-time warning backends give for unsupported commands, and the difference is
+  listed under "Not implemented, or different". That list records differences; it is not a backlog.
+
+The out-of-scope features the backend already has (the development host's window chrome and menus, quit and Dock
+reopen routing, `AppView::own_window`, `open_app_window`) stay as they are. They get fixes when they break, and no new
+options or behavior.
+
+**Accepted changes.** A pull request that touches `crates/gpui` must be one of:
+
+1. A bug fix in scope: wrong drawing, broken input, a crash, a leak.
+2. A performance improvement in scope.
+3. Keeping up with NSH and GPUI Fast: compile fixes, protocol items the core requires, version updates.
+4. Something an embedding GPUI app needs and cannot do itself through `AppView` or its own GPUI code. The app and the
+   need are named in an issue a maintainer agreed to before the pull request.
+
+The pull request says which of these it is. Any other change, in particular one justified by "the macOS, Windows or
+Linux backend has it", is closed with a pointer to this section, without a review of its code.
+
+**Review checklist** for people and AI agents reviewing a change to `crates/gpui`, before the implementation:
+
+- Which of the four accepted kinds is it? None → close.
+- Does it add to the application or window protocol, chrome, menus, system APIs or native components? → out of scope.
+- Is its only reason that another backend does it? → out of scope.
+- Can an embedded `AppView` now change its host's window or application? → reject.
+- Does it add a dependency or a feature flag to the GPUI workspace? → only for an accepted kind, with its cost stated.
+- Does an NSH feature pull request add a GPUI implementation it does not need? → ask for it to be left out.
 
 ## Building and checking
 
@@ -311,7 +371,7 @@ layout when tokens are cleared, reinstalled or switched between light and dark.
 | Native components | `native.rs` | `AppView::register_component`; a component renders any GPUI or GPUI Kit element, laid out and prepainted at its box every frame, clipped to its clipping ancestors, painted where the tree draws its box; its hitboxes take the pointer there (`embedding.md`) |
 | Accessibility | `access.rs` | AccessKit nodes in GPUI's accessibility tree (NSAccessibility, UI Automation, AT-SPI through AccessKit's adapters), rebuilt while an assistive technology is attached: the views as synthetic children of the surface element, folded as on Windows and Linux (`accessibilityElementsHidden`, `visibility: hidden` and screens below the top hide a subtree, its texts naming nothing), with roles, names, states, values and actions, a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`) in the order they are on screen (as Tab: a list's recycled cells are not in their rows' order); the accessibility focus is a real element tracking the view's focus handle; native components' own nodes stay under the surface's node, after the views'; announcements are live nodes |
 | Environment | `system.rs` | Color scheme from the app or the window's appearance (`observe_window_appearance`); locale, font scale, reduce motion, right to left, screen reader and OS version read as each native backend reads them (the settings portal and AT-SPI over D-Bus on Linux, `zbus`); pixel ratio the window's scale factor; safe area and keyboard height 0. The app's state (`lifecycle()`) from the window's activation and visibility (`observe_window_activation`, `observe_window_visibility`): `background` while the surface's window is not presented (`WindowVisibility::Hidden`), `active` while one of the windows showing a surface is the active one, `inactive` otherwise. The preferred languages (`localeSettings()`'s `languages`): `GetUserPreferredUILanguages` on Windows, `CFLocaleCopyPreferredLanguages` on macOS, gettext's `LANGUAGE` / `LC_ALL` / `LC_MESSAGES` / `LANG` with their fallbacks on Linux. The regional preferences (`localeSettings()`'s `hourCycle` and the like), over the region's (`LocaleSettings::parse`): on macOS the hours of `CFDateFormatterCreateDateFormatFromTemplate`'s `j` format, `CFCalendar`'s first weekday, `kCFLocaleMeasurementSystem` and the `AppleTemperatureUnit` preference; on Windows the regional format's `LOCALE_STIMEFORMAT`, `LOCALE_IFIRSTDAYOFWEEK` and `LOCALE_IMEASURE`; on Linux the regions of `LC_TIME` (times, weeks) and `LC_MEASUREMENT` (units), with the settings portal's `clock-format` (`org.gnome.desktop.interface`, live) over the hour cycle. The time zone (`localeSettings()`'s `timeZone`) as the native backends name it: on Windows the setting's zone (`GetDynamicTimeZoneInformation`) by its IANA name from the ICU Windows ships (loaded at run time), elsewhere the zone `TZ` names when it names one (`GMT`, `Europe/Berlin`; a POSIX rule such as `JST-9` names none: `TimeZone::posix`), else the zone `/etc/localtime` links to (else `/etc/timezone`); read again whenever a window becomes the active one (GPUI reports no change of it). |
-| Window chrome (`nsh/desktop`) | `chrome.rs` | Windows open with a transparent title bar (macOS, Windows) so both styles can be drawn later: a title row drawn above the app, or the hidden style with the traffic lights / caption buttons over the app (`WindowControlArea` on Windows); Linux uses the window manager's decorations, or client-side ones when asked and granted. The application menu is GPUI's native menu bar on macOS, a menu bar drawn above the app elsewhere (always, or with `Menu.setMenuBar("autoHide")` only after Alt alone, and while one of its menus is open); its shortcuts are matched on key downs after `nsh`'s bindings and before the focused field (`chrome::shortcut`), except an item whose `when` leaves the field the key (`MenuAction::fires_while_editing`); context menus are popups drawn over the window with keyboard access. A menu item's `icon` (`menus.rs`: not the bar's titles) draws in those rows, in a column of its own that moves a level's labels; it loads when its level first shows and comes in with a redraw, an SVG painted in the row's text color and a bitmap as it is. GPUI's native menu bar on macOS shows none, as `gpui::MenuItem` has no image |
+| Window chrome (`nsh/desktop`) | `chrome.rs` | Windows open with a transparent title bar (macOS, Windows) so both styles can be drawn later: a title row drawn above the app, or the hidden style with the traffic lights / caption buttons over the app (`WindowControlArea` on Windows); Linux uses the window manager's decorations, or client-side ones when asked and granted. The application menu is GPUI's native menu bar on macOS, a menu bar drawn above the app elsewhere (always, or with `Menu.setMenuBar("autoHide")` only after Alt alone, and while one of its menus is open); its shortcuts are matched on key downs after `nsh`'s bindings and before the focused field (`chrome::shortcut`), except an item whose `when` leaves the field the key (`MenuAction::fires_while_editing`); context menus are popups drawn over the window with keyboard access. A level's rows leave out the check mark's column unless one of its items is checked, as the system's menus do (`menus.rs`). A menu item's `icon` (not the bar's titles) draws in those rows, in a column of its own that moves a level's labels; it loads when its level first shows and comes in with a redraw, an SVG painted in the row's text color and a bitmap as it is. GPUI's native menu bar on macOS shows none, as `gpui::MenuItem` has no image |
 | Clipboard | `system.rs` | GPUI's (`write_to_clipboard` / `read_from_clipboard`): text, `ClipboardEntry::Image` (a format other than PNG, JPEG, GIF, BMP or WebP, such as TIFF, is made PNG on a worker thread) and `ExternalPaths` (files). GPUI reads one kind per item, preferring files, then text, then images, so an item with text and an image (a browser's copied image with its address) gives the text |
 | File drops | `file_drop.rs` | GPUI makes a drag from another application an internal drag of `ExternalPaths` that only its own elements hear, and the surface's hitbox blocks the mouse for those behind it: while a drag is active the `AppView` lays a layer over the surface whose drag moves and drop pick the destination (the closest `onFileDrop` listener under the pointer, within its modal: `input::file_drop_target`) and deliver absolute paths as `file:` URLs on entry as well as drop; moving between destinations leaves one and enters the next, and leaving the window, dropping, removal or disablement clear it. The first report after a drag enters is the platform's next move (the layer comes with the drag's frame) |
 | Networking | `nsh_engine::net` | ureq, the stack Windows and Linux use |

@@ -82,7 +82,7 @@ Hardened Runtime，调试器可以附加到它上面；`nsh package --sign` 会�
 | `FPS` | 最近一秒显示的帧数：应用有变化的屏幕刷新次数（空闲的应用读数低，这不代表慢）。`max` 是主线程能跟上的帧率，之后是显示器的刷新率（ProMotion 屏幕为 120 Hz）。 |
 | `TICK` | 屏幕刷新实际到达的间隔（均值、p95），以及 `gap`：显示帧之间间隔的 p95。没有迟到时为一次刷新的时长（120 Hz 下 8.3 ms）。 |
 | `MAIN` | 每帧的主线程耗时（应用引擎的变更、绘制文本和画布、动画、输入）、它的 95 分位数，以及 `drop`：超过一次刷新时长的帧所占比例。 |
-| `JS` / `CORE` | 每次 commit：你的代码（事件处理、定时器、列表行）和 NSH 核心（布局、文本、diff）的耗时；每秒 commit 数、每次 commit 的原生视图变更数。 |
+| `JS` / `CORE` | 最近 5 秒的 commit 中，每次 commit：你的代码（事件处理、定时器、列表行）和 NSH 核心（布局、文本、diff）的耗时；每秒 commit 数、每次 commit 的原生视图变更数。 |
 | `HOP` | 变更在引擎线程和主线程之间等待的时间；引擎线程的繁忙程度。 |
 | `CPU` / `GPU` / `MEM` | 进程：CPU（100% 为一个核心）、它占用的 GPU 比例、内存占用（活动监视器中的数值）。 |
 
@@ -112,6 +112,11 @@ nsh package App.tsx --target macos [--run]   # TSX 应用
 ```
 
 不传 `--sign` 时，`.app` 使用 ad hoc 签名，因此可以在构建它的 Mac 上运行。传入 `--sign <identity>`（例如 `"Developer ID Application: …"`）会开启 Hardened Runtime 和安全时间戳（`codesign --options runtime --timestamp`），由内向外签名嵌套扩展和应用，以便公证和分发；NSH 随后用 `codesign --verify --deep --strict` 校验签名。`--run` 会在打包后打开应用。见[打包：macOS](./packaging.md#macos)。
+
+TSX 应用的可执行文件只包含应用导入的 `nsh/base` 部件。在 Apple 芯片上，`nsh package` 用 nsh 发布版运行器预先编好的目标文件
+（`runtime/macos/nsh-macos-app.link/`）重新链接，去掉其余部件。这一步不需要 Rust，也不需要 Xcode：链接器是
+`macos-linker` [组件](./installation.md#组件)，第一次打包时下载；系统库按同一目录里的存根链接。链接失败时，应用使用预编译的运行器，
+包含所有部件。通用包和 Intel 包（`--arch x86_64`）始终使用预编译的运行器。
 
 应用把它的警告、错误以及 `console.log` 和 `console.info` 日志写入统一日志，以它的 id 为子系统：“控制台”应用会显示它们，
 `log stream --predicate 'subsystem == "com.example.notes"'` 也会。从终端启动时（`.nsh/out/<Name>.app/Contents/MacOS/<Name>`），
@@ -219,8 +224,8 @@ view.load(Bundle::source(code).into());
 `AppView::load` 会替换正在运行的内容；`stop` 结束应用。`asset_base` 指定 `asset:/` URI 从哪里解析（`AssetBase::Directory`
 或 `AssetBase::Http`）。字节码 bundle（`bundle.nshc`）用 `unsafe { Bundle::bytecode(bytes) }` 加载：字节码是受信任的输入，
 只能从你自己应用的文件中加载。如果应用只是一个 NSH 应用，`run_app(source, options)`（`AppSource::Rust(root)` 或 `AppSource::Bundle(bundle)`）会在窗口中打开一个 `AppView`，带有标准菜单
-（关于、隐藏、退出、编辑、最小化、缩放、进入全屏、关闭），应用可以用 `Menu.setApplicationMenu`
-（[`nsh/desktop`](../modules/nsh-desktop.md)）替换它，并运行到窗口关闭为止。
+（关于、隐藏、退出、编辑、最小化、缩放、进入全屏、关闭），应用用 `Menu.setApplicationMenu`
+（[`nsh/desktop`](../modules/nsh-desktop.md)）加入自己的菜单，这些标准菜单仍会保留在两侧，并运行到窗口关闭为止。
 
 `AppOptions::handoff` 把应用用 [`UrlScheme.setUrl`](../modules/nsh.md#handoff) 设置的地址交给系统，Handoff 可以在用户的其他设备上接着打开它。应用自己 scheme 的地址需要在 Info.plist 的 `NSUserActivityTypes` 中声明 `<bundle id>.url`。应用包声明了这个类型时（`nsh.json` 的 `"handoff": true`），`run_app` 会打开它。
 
@@ -231,6 +236,8 @@ view.load(Bundle::source(code).into());
 构建的应用的运行器会打开它。
 
 `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小（`CacheOptions`：默认为系统的缓存目录和 256 MiB 图片）。
+
+应用的[锚定浮层](../elements/overlay.md)（菜单、弹出框、`Select` 的列表、工具提示）可以伸出你的窗口边缘，每个浮层显示在窗口上方一个独立的无边框面板里，和系统菜单一样。面板是你的窗口的子窗口，随它移动。
 
 `AppView::set_locale(Some(locale))` 和 `AppView::set_font_scale(Some(scale))` 用你的应用的语言和文字大小代替系统的设置（`None` 恢复跟随系统）：`locale()`、`Intl`、`fontScale()` 和文字立即跟随（[设备与环境](./device-and-environment.md#在嵌入它的应用中)）。
 
@@ -272,13 +279,16 @@ NSH 的视图是翻转坐标的（flipped）。两者都要在任务运行时取
 运行环境是桌面环境：安全区和键盘高度为 0，`idiom()` 是桌面（`platform.idiom` 为 `"desktop"`），`os_version()`（`platform.version`）为 macOS 的版本号，
 深色模式实时跟随系统外观。见[设备与环境](./device-and-environment.md)。
 
-输入是桌面输入：鼠标、触控板（带惯性的滚动，越过边缘时像 AppKit 的滚动视图一样拉伸并回弹；捏合和旋转）和键盘。触控板轻点产生的按下和抬起即使连续到达，也会短暂显示应用的 `active:` 反馈；按压回调仍在抬起时触发。开启减少动态效果时，视觉状态仍立即释放。可缩放的滚动视图用触控板捏合或 Control + 滚轮以指针为中心缩放，缩放后可以双向滚动。可选择的文本通过拖动、双击和三击选择，用 Cmd+C 复制。
+输入是桌面输入：鼠标、触控板（滚动、轻扫后的惯性滑行、越过边缘时的拉伸和回弹，都和 AppKit 的滚动视图一致；捏合和旋转）和键盘。触控板轻点产生的按下和抬起即使连续到达，也会短暂显示应用的 `active:` 反馈；按压回调仍在抬起时触发。开启减少动态效果时，视觉状态仍立即释放。可缩放的滚动视图用触控板捏合或 Control + 滚轮以指针为中心缩放，缩放后可以双向滚动。可选择的文本通过拖动、双击和三击选择，用 Cmd+C 复制。
 Escape、Option+Left、Cmd+[ 和鼠标的后退键会关闭最新的对话框或在栈中返回（焦点在输入框或网页中时，Escape 只会离开它；
 网页先收到这些按键，它自己用掉的不会触发返回）；`Dialog` 是覆盖整个窗口的一层，显示应用的弹出层和背景。页面在顶部显示它的 `header`。
 点击 `Input` 的任意位置（包括内边距）都会把光标放到最近的位置。
 `AlertDialog` 显示 `NSAlert`：它是用户所在窗口上的表单；该窗口不可见时（如托盘应用隐藏的主窗口、应用被隐藏、窗口最小化或不在任何屏幕上），
 它单独显示在所有窗口最前面，在得到回答之前接收应用的输入，应用本身照常运行。不超过两个操作的提示框操作排成一行（取消操作在最左边，最后一个普通操作是
 Return 的默认操作）；更多操作以及操作表的操作按顺序竖排，取消操作在最后，没有默认操作；Escape 选择取消操作。
+
+JS 响应器接管拖动后，指针下方设置了 `cursor: "grabbing"` 的视图可以在鼠标按钮仍按住时显示握手光标。
+拖动结束并移除该视图时，光标会根据指针下方的内容刷新。
 
 ### 表格无障碍
 
@@ -319,10 +329,9 @@ Return 不会提交。`onKeyPress` 报告的内容与 React Native 一致：输�
   `NSVisualEffectView`（任意 AppKit 材质和状态，无论是否设置了 `backdropFilter`），`glassTintColor` 是 macOS 26 上
   `glassEffect` 的着色；macOS 26 之前由模糊代替玻璃。测试代理的合成器截图可以显示这些效果，进程内截图回退则不能。
   窗口属性或自定义宿主的 `AppOptions::transparent` 可以请求透明窗口；视图的 `behindWindow` 材质只有在窗口透明时才能显示桌面，本身不会改变窗口透明度。
-- **输入框**：内容类型与自动填充、键盘类型、自动大写、字间距；输入辅助视图从不显示（没有软键盘），`keyboardShouldPersistTaps` 被忽略。
+- **输入框**：内容类型与自动填充、键盘类型、自动大写；输入辅助视图从不显示（没有软键盘），`keyboardShouldPersistTaps` 被忽略。
 - **`WebView` 的 `scrollable={false}`** 让鼠标滚轮和触控板不再滚动页面，而是像 iOS 上一样滚动它外面的应用滚动视图。
   页面仍可用键盘（空格、方向键）和它自己的脚本滚动，触控板在页面之间的轻扫（`allowsBackForwardNavigationGestures`）也会停用。
-- **无障碍**：自定义 `accessibilityActions`。
 - **状态栏**和**触感反馈**（桌面上没有对应物）。
 
 带有 `onPress` 的已启用普通视图与输入框一起参与 Tab/Shift+Tab 焦点导航，范围限制在最上层对话框中。

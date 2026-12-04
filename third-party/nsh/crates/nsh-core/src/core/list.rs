@@ -381,9 +381,11 @@ pub(super) enum Follow {
 const PIN_SLACK: f32 = 2.0;
 
 /// A sticky cell's range of travel, as scroll offsets along the main axis:
-/// from `start` it moves with the scroll offset, as far as `end` (by
-/// `clamp(offset - start, 0, end - start)` from where the cell is laid out;
-/// without a sticky offset, `start` is that position).
+/// from `start` it moves with the scroll offset, as far as `end`. From where
+/// the cell is laid out it moves `offset - start`, clamped between 0 and
+/// `end - start`; a `bottom` / `right` inset's range runs backwards, so it
+/// is clamped between `end - start` and 0. Without a sticky offset, `start`
+/// is that position.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct StickyRange {
     pub(super) cell: u32,
@@ -1059,14 +1061,20 @@ impl ListState {
     /// down is still above it. An inverted list's `content_len` already
     /// holds what this layout changed (a page spliced at its end, rows
     /// measured above the viewport) before `anchor_end` moves the offset to
-    /// match, so it counts from the end it last anchored to.
+    /// match, so it counts from the end it last anchored to. Content that
+    /// shrank under the offset ends the viewport at its new end, where the
+    /// scroll view clamps it (#3925).
     fn measuring_natural_offset(&self) -> f32 {
         if self.inverted && !self.anchored_end.is_nan() {
             self.anchored_end - self.offset - self.measured_scroll
         } else if self.inverted {
             self.natural_offset()
-        } else {
+        } else if self.parent {
             self.natural_offset() + self.measured_scroll
+        } else {
+            // Past the end the content now has (it shrank under the
+            // offset), the scroll view clamps: the viewport starts there.
+            (self.offset + self.measured_scroll).min(self.own_end()) - self.leading()
         }
     }
 
@@ -2979,6 +2987,26 @@ mod tests {
             l.update_window(&mut binds, None);
             assert!(l.slots.len() <= 26, "{offset}: {}", l.slots.len());
         }
+    }
+
+    /// Content that shrank under the offset (a footer giving way to a new
+    /// row) ends the viewport where the scroll view clamps it: a new row
+    /// below that end is not above the viewport and does not anchor
+    /// (#3925).
+    #[test]
+    fn row_below_the_end_of_shrunk_content_does_not_anchor() {
+        let mut l = list(1, 50.0, 145.0);
+        l.add_slot_cell(CellSlot::Footer, 8);
+        l.measured_extra(ExtraKind::Footer, 235.0);
+        assert_eq!(l.measured(0, 60.0), 0.0);
+        l.offset = 150.0;
+        l.set_count(2);
+        // The footer shrinks, then the new row is measured: the content
+        // ends at 60 + 129 + 40 = 229, so the list can reach 84, above
+        // the new row's start.
+        assert_eq!(l.measured_extra(ExtraKind::Footer, 40.0), 0.0);
+        assert_eq!(l.measured(1, 129.0), 0.0);
+        assert_eq!(l.blocks().total, 229.0);
     }
 
     #[test]

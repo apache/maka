@@ -14,12 +14,12 @@ demo: el-scrollbar
 `Scrollbar` 没有自己的颜色、尺寸或圆角，应用不给时长时，它的淡入淡出不占时间。
 
 ```tsx tabs
-import { mount, Scroll, Text, View, type YNode } from "nsh";
+import { mount, Scroll, Text, View, type ScrollRef } from "nsh";
 import { Scrollbar } from "nsh/base";
 import { Window } from "nsh/desktop";
 
 function App() {
-  let list: YNode | undefined;
+  let list: ScrollRef | undefined;
   return (
     <View class="relative flex-1">
       <Scroll ref={list} scrollbar={false} class="flex-1">
@@ -194,7 +194,7 @@ fn use_app_scrollbars() {
 
 | Prop | Rust | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
-| `scroll` | `.scroll(..)` | `YNode` | 无 | 滚动条跟随并滚动的滚动视图或列表（它的 `ref`）。 |
+| `scroll` | `.scroll(..)` | `ViewRef` | 无 | 滚动条跟随并滚动的滚动视图或列表（它的 `ref`）。 |
 | `axis` | `.axis(..)` | `"horizontal" \| "vertical"` | `"vertical"` | 滚动视图的方向：轨道沿它延伸。创建滚动条时读取。 |
 | `mode` | `.mode(..)` | `"scrolling" \| "hover" \| "always"` | `"scrolling"` | 滚动条何时显示。 |
 | `motion` | `.motion(..)` | `ScrollbarMotion` | 无动画，`idle` 为 `2000` | 如何显示和隐藏：见[动效](#动效)。 |

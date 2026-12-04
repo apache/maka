@@ -25,6 +25,7 @@ import { Input } from 'nsh/base';
 import { keymap } from 'nsh';
 import { Clipboard } from 'nsh';
 import { platform } from 'nsh';
+import { hasOpenModalSurface } from './ModalDialog';
 import type {
   AgentQueueAction,
   AgentQueueMessageResult,
@@ -448,20 +449,21 @@ export function createMessagesDock(
         </If>
         <Each of={editing() ? [editing()!] : []} key={(edit) => edit.messageId}>
           {(edit) => {
-            let unbind = () => {};
-            cleanup(() => unbind());
+            const focused = signal(false);
+            effect(() => {
+              if (!focused() || hasOpenModalSurface()) return;
+              return keymap.bind(
+                'escape',
+                () => {
+                  if (!composing()) cancel();
+                },
+                { when: 'always' },
+              );
+            });
             return (
               <Scroll
-                ref={(node) => {
-                  unbind();
-                  unbind = keymap.bind(
-                    'escape',
-                    () => {
-                      if (!composing()) cancel();
-                    },
-                    { when: 'always', within: node },
-                  );
-                }}
+                onFocusIn={() => focused.set(true)}
+                onFocusOut={() => focused.set(false)}
                 style={{ maxHeight: height(), minHeight: 0, flexShrink: 1, flexGrow: 0 }}
               >
                 <View style={{ padding: 12, gap: 8 }}>

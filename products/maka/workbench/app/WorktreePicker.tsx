@@ -20,6 +20,7 @@
 import {
   batch,
   cleanup,
+  effect,
   computed,
   keymap,
   Scroll,
@@ -280,10 +281,16 @@ function WorktreeMenu(props: {
   const viewportHeight = signal(0);
   let searchInput: { focus(): void } | null = null;
   let scrollNode: ScrollRef | null = null;
-  let removeKeys = () => {};
+  const searchFocused = signal(false);
   let didInitialScroll = false;
 
-  cleanup(() => removeKeys());
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('enter', activateHighlighted, { when: 'always' }));
+    cleanup(keymap.bind('escape', props.onClose, { when: 'always' }));
+  });
 
   const isSelected = (wt: GitWorktreeEntry) => {
     const active = props.activeWorktree();
@@ -373,16 +380,9 @@ function WorktreeMenu(props: {
         <Input
           ref={(node) => {
             searchInput = node;
-            removeKeys();
-            if (!node) return;
-            const unbind = [
-              keymap.bind('up', () => move(-1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('down', () => move(1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('enter', activateHighlighted, { when: 'always', within: node }),
-              keymap.bind('escape', props.onClose, { when: 'always', within: node }),
-            ];
-            removeKeys = () => unbind.forEach((u) => u());
           }}
+          onFocus={() => searchFocused.set(true)}
+          onBlur={() => searchFocused.set(false)}
           autoFocus
           value={query()}
           onChange={({ value }) => {

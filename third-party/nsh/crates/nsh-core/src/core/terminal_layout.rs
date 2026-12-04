@@ -30,7 +30,11 @@
 //!   larger than an icon with a fill the user handles, an animated fill
 //!   or a ring's outline; a control
 //!   whose content is all left out (an icon button) is its accessibility
-//!   label in one row, left out without one;
+//!   label in one row (a popup trigger's name and arrow, `More ▾`, or the
+//!   arrow alone flush against words that name it, [`arrow_only`]), left
+//!   out without one; the platform draws a label
+//!   on that control only (`ViewStyle::shows_label`), never on a control
+//!   whose content is nothing (an empty press target pinned over a card);
 //! - **block**: a border is one Cell on each side that has one, only on a
 //!   card: a container (a box holding views with content that are not
 //!   only texts: spacers and bars do not count) padded 12pt or more above
@@ -64,7 +68,9 @@
 //!   views (as a maximum), on a box holding a scroll view that grows into
 //!   what is left (a picker's grid under its search field) and on a clip
 //!   of no height (a closed reveal);
-//!   a box with content is its content's height. A box without content
+//!   a box with content is its content's height, up to its maximum,
+//!   which holds on every box (a text field past it scrolls its text, a
+//!   text is clipped). A box without content
 //!   or an image with one side and an `aspectRatio` takes the other side
 //!   from it in points (a photo filling its tile's width).
 //!   When the children of a row do not fit, the gaps give first (down to
@@ -97,7 +103,8 @@
 //!   are placed;
 //! - **scroll views** lay their content out unbounded along their axis;
 //! - **dividers** the user drags ([`Splitter`]: a `col-resize` or
-//!   `row-resize` cursor) are one Cell across their axis, never left out;
+//!   `row-resize` cursor) are one Cell across their axis, never left out,
+//!   and never shown as their accessibility label;
 //! - **screens and modals** fill what the core sizes them to, their
 //!   header's padding taken as given (the nearest row); a **native
 //!   component** takes its explicit size, where the platform draws a
@@ -226,11 +233,18 @@ pub(crate) struct Role {
     /// A control: a control's accessibility role, presses, a text input.
     pub(crate) control: bool,
     /// A control's accessibility label, in columns (0 without one): an
-    /// icon button shows it in place of its icon.
+    /// icon button shows it in place of its icon. A popup trigger's is its
+    /// name and its arrow (`Merge options ▾`), or the arrow alone without
+    /// a name.
     pub(crate) label: u16,
     /// The label's first word, in columns (the whole label when it is
-    /// one word): a label short of room keeps this before it is cut.
+    /// one word): a label short of room keeps this before it is cut. A
+    /// popup trigger's keeps its arrow after it.
     pub(crate) word: u16,
+    /// A popup trigger (its `expanded` set, `hasPopup`): shown as its
+    /// label, it is its arrow alone where words it is flush against say
+    /// what it opens ([`arrow_only`]).
+    pub(crate) popup: bool,
     /// A text or a text input: a box holding only such is a box of text.
     pub(crate) text: bool,
     /// A scroll view or a list: its content is laid out unbounded along
@@ -290,6 +304,19 @@ pub(crate) struct Role {
     /// A scroll view's indicator, which a terminal draws as a bar in a
     /// column (or row) of its own.
     pub(crate) indicator: Indicator,
+}
+
+/// How a control laid out as its label ([`Kind::labelled`]) shows it
+/// ([`Tree::set_labelled`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum Labelled {
+    /// It is not laid out as its label.
+    #[default]
+    No,
+    /// Its label (a popup trigger's name and arrow).
+    Label,
+    /// A popup trigger's arrow alone ([`arrow_only`]).
+    Arrow,
 }
 
 /// A scroll view's indicator ([`Role::indicator`]).
@@ -377,6 +404,10 @@ pub(crate) trait Tree {
     fn insets(&self, node: NodeId) -> Insets;
     /// Records [`Tree::insets`].
     fn set_insets(&mut self, node: NodeId, insets: Insets);
+    /// Records whether its last full layout laid it out as its label
+    /// ([`Kind::labelled`]), and how: the painter draws that label there,
+    /// and only there.
+    fn set_labelled(&mut self, node: NodeId, labelled: Labelled);
     /// The background behind `node`: the nearest opaque fill of a box
     /// around it ([`Role::fill`]), `None` for the page's.
     fn backdrop(&self, node: NodeId) -> Option<Color>;
@@ -595,6 +626,59 @@ fn backing(tree: &impl Tree, node: NodeId) -> bool {
 fn icon_control(tree: &impl Tree, node: NodeId) -> bool {
     let count = tree.child_count(node);
     tree.role(node).control && count > 0 && (0..count).all(|i| blank(tree, tree.child(node, i)))
+}
+
+/// Whether popup trigger `node`, shown as its label, shows its arrow
+/// alone: in a row of no gap, through the wrappers holding only it (a
+/// menu's trigger in its view), the box next to it on either side (past
+/// bare dividers) holds words. A split button's main action says what its
+/// other half opens; anywhere else (alone, among a toolbar's icons, apart
+/// from the words in its row) only the trigger's name says so.
+fn arrow_only(tree: &impl Tree, node: NodeId) -> bool {
+    if !tree.role(node).popup {
+        return false;
+    }
+    let in_flow = |n: NodeId| !hidden(tree, n) && !tree.style(n).position.is_out_of_flow();
+    let mut at = node;
+    while let Some(parent) = tree.parent(at) {
+        if tree.role(parent).root {
+            return false;
+        }
+        let flow: Vec<NodeId> = (0..tree.child_count(parent))
+            .map(|i| tree.child(parent, i))
+            .filter(|&c| in_flow(c))
+            .collect();
+        if flow.len() == 1 {
+            at = parent;
+            continue;
+        }
+        let s = tree.style(parent);
+        let row = matches!(
+            s.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        ) && s.display != Display::Block;
+        if !row || length(s.gap.width.into_raw()) != Some(0.0) {
+            return false;
+        }
+        let Some(i) = flow.iter().position(|&c| c == at) else {
+            return false;
+        };
+        let words = |c: Option<&NodeId>| c.is_some_and(|&c| holds_words(tree, c));
+        return words(flow[..i].iter().rev().find(|&&c| !bare(tree, c)))
+            || words(flow[i + 1..].iter().find(|&&c| !bare(tree, c)));
+    }
+    false
+}
+
+/// The columns of `node`'s label and of its first word ([`Role::label`],
+/// [`Role::word`]): a popup trigger's arrow alone ([`arrow_only`]) is one.
+fn label_cols(tree: &impl Tree, node: NodeId) -> (u16, u16) {
+    let role = tree.role(node);
+    if arrow_only(tree, node) {
+        (1, 1)
+    } else {
+        (role.label, role.word)
+    }
 }
 
 /// Whether nothing of `node` would show: it is out of the layout, or a
@@ -831,7 +915,9 @@ fn kind(tree: &impl Tree, node: NodeId) -> Kind {
         boxes |= !tree.role(child).text && !bare(tree, child) && !hollow(tree, child);
     }
     let measures = count == 0 && tree.measures(node);
-    let labelled = role.label > 0 && icon_control(tree, node);
+    // A divider the user drags is its one Cell across, whatever it is
+    // named: its label would not fit in it.
+    let labelled = role.label > 0 && role.splitter == Splitter::No && icon_control(tree, node);
     let empty = !visible && !measures && !labelled;
     // An absolutely placed line of no width with a height (a chart's
     // anchor down the room around a tick): its height is the room its
@@ -1757,8 +1843,18 @@ pub(crate) fn compute(
         }
     }
     let inner = |v: Option<i32>, i: i32| v.map(|v| (v - i).max(0));
-    if inputs.run_mode == RunMode::PerformLayout && (k.measures || k.empty || k.labelled) {
-        tree.set_insets(node, Insets { border, padding });
+    if inputs.run_mode == RunMode::PerformLayout {
+        tree.set_labelled(
+            node,
+            match (k.labelled, arrow_only(tree, node)) {
+                (false, _) => Labelled::No,
+                (true, false) => Labelled::Label,
+                (true, true) => Labelled::Arrow,
+            },
+        );
+        if k.measures || k.empty || k.labelled {
+            tree.set_insets(node, Insets { border, padding });
+        }
     }
     if role.splitter != Splitter::No
         && (0..tree.child_count(node)).all(|i| hidden(tree, tree.child(node, i)))
@@ -1789,7 +1885,9 @@ pub(crate) fn compute(
     if k.labelled {
         let size = Cells {
             // Its explicit width was its icon's.
-            w: known_w.unwrap_or_else(|| clamp(i32::from(role.label) + inset.x(), None, max_w)),
+            w: known_w.unwrap_or_else(|| {
+                clamp(i32::from(label_cols(tree, node).0) + inset.x(), None, max_w)
+            }),
             h: 1 + inset.y(),
         };
         if inputs.run_mode == RunMode::PerformLayout {
@@ -1823,9 +1921,11 @@ pub(crate) fn compute(
             w: grid.up_cols(out.size.width),
             h: grid.up_rows(out.size.height),
         };
+        // Its maximum holds as on any box: a field's text past it scrolls
+        // in the field (a composer's draft), a text's is clipped.
         let size = Cells {
             w: fixed_w.unwrap_or_else(|| clamp(content.w + inset.x(), min_w, max_w)),
-            h: fixed_h.unwrap_or(content.h + inset.y()),
+            h: fixed_h.unwrap_or_else(|| clamp(content.h + inset.y(), min_h, max_h)),
         };
         return LayoutOutput::from_outer_size(grid.size(size));
     }
@@ -2141,13 +2241,19 @@ pub(crate) fn compute(
         }
     }
     tree.set_framed(outer_framed);
+    // From the padding box's origin to the children's ends, as Taffy's: a
+    // scroll container's trailing padding follows its content (CSS's
+    // scrollable overflow), which is what the core scrolls over.
+    let end = if role.scroll {
+        padding
+    } else {
+        Sides::default()
+    };
     let overflow = Rect {
         left: 0.0,
         top: 0.0,
-        // From the padding box's origin to the children's ends, as
-        // Taffy's (the core adds the trailing padding).
-        right: grid.x(padding.l + content.w),
-        bottom: grid.y(padding.t + content.h),
+        right: grid.x(padding.l + content.w + end.r),
+        bottom: grid.y(padding.t + content.h + end.b),
     };
     LayoutOutput::from_sizes(
         grid.size(size),
@@ -2469,7 +2575,7 @@ fn labels_held(tree: &impl Tree, node: NodeId) -> i32 {
 /// first words, a column between two: what they give down to first.
 fn labels_short(tree: &impl Tree, node: NodeId) -> i32 {
     if kind(tree, node).labelled {
-        return i32::from(tree.role(node).word);
+        return i32::from(label_cols(tree, node).1);
     }
     let mut cols = 0;
     let mut n = 0;
@@ -3356,7 +3462,7 @@ fn blank_edges(
     // chevron in its square) has blank columns around it.
     let wide = k.labelled
         && dim(tree.style(node).size.width, parent_w)
-            .is_some_and(|w| grid.cols(w) > i32::from(role.label) + l + r);
+            .is_some_and(|w| grid.cols(w) > i32::from(label_cols(tree, node).0) + l + r);
     // A mark's slot (a trigger's `▾`, a field's `×`: a control of no fill
     // and no words three Cells or more wide, its mark in the middle) has
     // its own blank column each side, so slots side by side touch.

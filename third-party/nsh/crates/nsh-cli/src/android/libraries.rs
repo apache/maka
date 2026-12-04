@@ -219,7 +219,7 @@ fn checked(libraries: &[Library]) -> anyhow::Result<Vec<Checked>> {
                 library.path.display()
             );
         }
-        let sha256 = hex(&Sha256::digest(&bytes));
+        let sha256 = crate::hex(&Sha256::digest(&bytes));
         if out.iter().any(|c| c.sha256 == sha256) {
             continue;
         }
@@ -286,7 +286,7 @@ pub(super) fn prepare(apk: &Apk<'_>, work: &Path) -> anyhow::Result<Contents> {
         // Its classes go the jars' way, from the work directory.
         let dir = work.join("aar").join(i.to_string());
         for (name, bytes) in aar.jars {
-            let sha256 = hex(&Sha256::digest(&bytes));
+            let sha256 = crate::hex(&Sha256::digest(&bytes));
             if files.iter().any(|c| c.sha256 == sha256) {
                 continue;
             }
@@ -661,7 +661,7 @@ fn cached(
     what: &str,
     make: impl FnOnce(&Path) -> anyhow::Result<()>,
 ) -> anyhow::Result<PathBuf> {
-    let key = hex(&Sha256::digest(key));
+    let key = crate::hex(&Sha256::digest(key));
     let dir = apk.library_cache.join(&key[..32]);
     if dir.join("done").exists() {
         return Ok(dir);
@@ -1222,11 +1222,7 @@ fn java_resources(jars: &[&Checked]) -> anyhow::Result<JavaResources> {
 
 /// The SHA-256 of `path`'s contents, in hex.
 pub(crate) fn file_sha256(path: &Path) -> anyhow::Result<String> {
-    Ok(hex(&Sha256::digest(fs::read(path)?)))
-}
-
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    Ok(crate::hex(&Sha256::digest(fs::read(path)?)))
 }
 
 #[cfg(test)]

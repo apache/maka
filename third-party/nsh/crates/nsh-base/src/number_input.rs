@@ -47,6 +47,10 @@ pub struct NumberInputProps {
     /// What screen readers say for the field, when no visible label names
     /// it.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// Both buttons on the right of the field, the increment over the
     /// decrement (after it, on the field's row, in a terminal), in the
     /// `controls` part (`gpui-base`'s `controls_right`);
@@ -436,6 +440,7 @@ pub fn NumberInput(props: NumberInputProps, cx: Scope<NumberInputEvent>) -> impl
         .disabled(props.disabled)
         .role(AccessibilityRole::Spinbutton)
         .optional_label(props.accessibility_label)
+        .accessibility_described_by_target(props.accessibility_described_by)
         .accessibility_value(move || Some(ctl.accessibility_value()))
         .accessibility_actions(vec![action("increment"), action("decrement")])
         .on_accessibility_action(move |name: &str| match name {

@@ -93,6 +93,8 @@ pub(crate) enum Class {
     WebSocket,
     NumberFormat,
     DateTimeFormat,
+    ListFormat,
+    RelativeTimeFormat,
     PluralRules,
 }
 

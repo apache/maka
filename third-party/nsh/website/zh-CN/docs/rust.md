@@ -175,6 +175,21 @@ fn window_bar() -> impl IntoElement {
 
 ## 文件和文件夹
 
+用 `nsh_core::data_dir()` 查找存放 SQLite 数据库等持久文件的目录，用 `nsh_core::cache_dir()` 查找
+存放可重新生成文件的目录。Rust 组件和 `#[native_module]` 中的同步、异步函数都可以调用这两个函数。
+
+两个路径都属于当前加载的 NSH 应用。数据目录与 `process.dataDir` 以及组件中调用的
+`nsh_core::prelude::data_dir()` 一致。缓存目录是所配置的缓存根目录下该应用的子目录。
+Android 上的默认路径分别为 `filesDir/nsh/<app id>` 和 `cacheDir/nsh/<app id>`。
+
+在 Web 上或未配置目录的无界面测试中，相应的函数返回 `None`。关闭磁盘缓存时，`cache_dir()` 返回 `None`。
+写入前请先创建目录。需要在后台任务中使用时，请先在引擎线程读取路径，再将返回的 `PathBuf` 传给后台任务。
+
+```rust
+let database = nsh_core::data_dir().map(|dir| dir.join("app.sqlite"));
+let thumbnails = nsh_core::cache_dir().map(|dir| dir.join("thumbnails"));
+```
+
 在桌面平台上，Rust 代码可以显示系统的文件对话框，并把本地路径交给系统处理，
 每个结果都在任务中等待：`pick_paths` 接受 `OpenDialog`
 （`OpenDialog::files()`、`::folders()` 或 `::files_and_folders()`），`pick_save_path`
@@ -348,7 +363,7 @@ TypeScript 只显示文档注释中第一个标题之前的部分。写给 Rust 
 /// 接收 `cx` 让它成为一个 op，与 TS 在它之前做的 UI 改动按顺序执行。
 pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
     let count = text.chars().count() as u32;
-    cx.set_clipboard(text);
+    cx.set_clipboard_text(text);
     count
 }
 ```
@@ -366,7 +381,10 @@ Rust 中；TSX 传入 props、接收事件。类型不对的 prop（`u32` 类型
 （`Callback<A, R>`：Rust 在调用中立即调用它，或之后用 `post` 和 `call_async` 调用；`Callback<f64>` 在 TS 中是
 `(value: number) => void`，`#[args(balance)] listener: Callback<f64>` 给参数命名，得到 `(balance: number) => void`）。开始监听的函数命名为
 `on(event, listener)`，返回 `Stop`（`Stop::new(|| …)`），TSX 得到的是停止监听的函数（`() => void`）；它只运行一次，在 TSX 调用它时，
-或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。事件处理函数
+或在调用 `on` 的一方（组件，或热重载下模块的这次运行）消失时。由 Rust 持有、全应用共享的状态（会话、同步引擎的状态）
+用带 `cx`（或 `async`）的函数返回 `Signal<T>` 或 `Memo<T>`，常见写法是 `global::<T>()`：TSX 得到 `Accessor<T>`
+（`const copies = await Ledger.copies()`），一个只读的 `() => T`，会被 TSX 的响应图追踪，Rust 改值后
+`{copies().count}` 在下一个 JS 轮次更新；TSX 通过模块的函数写入。事件处理函数
 接收一个对象：变体的值是它的字段 `value`，在变体上写 `#[args(price)]` 可以给它命名（`onSelect({ price })`），
 有多个值的变体用 `#[args(open, reason)]` 给各个字段命名。类型不对的参数在调用中抛出 `TypeError`，
 返回 Promise 的调用则以它 reject；`Err` 以其消息抛出（或 reject）。类的对象拥有它的
@@ -609,6 +627,37 @@ import { Store } from "app/storage";       // native/storage：#[native_module("
 crate 会导出给 TSX。列出的每个 crate 都有自己的包名和导入名称；重复时 `nsh` 会报告共用它的两个路径。Rust 应用的
 `"root"` 是列出的第一个 crate 中的组件。`nsh run` 和 `nsh dev` 期间，修改其中任何一个 crate，或它们通过路径依赖的
 crate，都会重新构建并重启应用。
+
+## 只链接应用导入的组件
+
+在 Web 上，TSX 应用只链接 Rust 集合中代码实际导入的组件，所以只用大组件库里一个组件的应用不会带上整个组件库。集合的写法不变：
+`#[native_module]` 函数中通过注册表自身方法（`register`、`module`、`setup` 等）注册的语句，会让其中每个组件拥有独立的代码。
+
+```rust
+#[native_module("acme/ui")]
+fn native(registry: &mut Registry) {
+    registry.tokens_from(read_tokens); // 只要应用导入 `acme/ui` 就保留
+    registry.register::<Button>(); // 应用导入 `Button` 时保留
+    registry
+        .register::<DatePicker>() // 每个组件各自独立
+        .register::<DateRangePicker>()
+        .module::<Dates>(); // 只要应用导入 `acme/ui` 就保留
+}
+```
+
+函数的其余部分（token、setup、文件、模块以及其他代码）只要应用导入了这个集合就会保留，只为副作用导入也一样。用其他方式注册的组件
+（在循环、辅助函数、代码块里或 `cfg` 下）也同样保留，所以 Rust 代码按名字创建（`ComponentElement::by_name`）而应用从不导入的组件，
+可以放进一个代码块里注册。只有 `import()` 加载的代码才用到的组件，会和这段代码一起下载（[拆分 bundle](./web.md#拆分-bundle)）。
+原生运行器以及 Rust 应用的根组件（`"root"`）链接整个集合。
+
+拆分会在构建应用的机器上经过检查：`nsh` 描述应用时会用两种方式生成集合，一次按函数原样执行，一次由拆出的各部分组成，
+两者注册的内容（组件、模块、文件、setup、fake、tokens 或渲染器）只要有不同，整个集合就一起链接。原生运行器、测试和 `registry()` 都按原样执行函数。在 Web 运行时中，函数的其余部分先于单独语句注册的组件执行，
+所以注册过程中读取集合的代码（例如接收注册表的辅助函数）看到的集合里还没有这些组件；只有 Web 目标才编译的代码（在 `cfg` 下行为不同的辅助函数）
+不在检查范围内。
+
+如果函数会提前返回、声明了 `use` 以外的条目（类型、常量）、定义了宏、重新绑定了参数、在注册组件之前用单独的语句调用了宏（带 crate 名调用的 `log` 或标准库的宏除外，例如 `log::info!`），
+或者在 `cfg` 下的代码里用到了注册表（注册表自身方法组成的语句除外），它不会被拆分，应用链接整个集合。应用只导入这类集合的部分组件时，`nsh package --target web` 会指出是哪个集合、
+每次导入都会保留它的多少个组件，集合来自应用改不了的库时也会说明。
 
 ## 在 Web 上使用浏览器 API
 

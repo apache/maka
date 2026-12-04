@@ -22,7 +22,7 @@ import { hasOpenModalSurface } from './ModalDialog';
 
 export function createSettingsList(keys: () => readonly string[], enabled: () => boolean) {
   const active = signal<string | null>(null);
-  const root = signal<ViewRef | null>(null);
+  const focused = signal(false);
   const nodes = new Map<string, ViewRef>();
   const enter = new Map<string, () => void>();
   const current = () => {
@@ -39,14 +39,11 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
     nodes.get(key)?.reveal({ vertical: 'nearest' });
   };
   effect(() => {
-    const within = root();
-    if (!within || !enabled() || hasOpenModalSurface()) return;
-    const opts = { within, repeat: true, when: 'notEditing' } as const;
+    if (!focused() || !enabled() || hasOpenModalSurface()) return;
+    const opts = { repeat: true, when: 'notEditing' } as const;
     cleanup(keymap.bind('up', () => move(-1), opts));
     cleanup(keymap.bind('down', () => move(1), opts));
-    cleanup(
-      keymap.bind('enter', () => enter.get(current() ?? '')?.(), { within, when: 'notEditing' }),
-    );
+    cleanup(keymap.bind('enter', () => enter.get(current() ?? '')?.(), { when: 'notEditing' }));
   });
   return {
     active: current,
@@ -55,8 +52,13 @@ export function createSettingsList(keys: () => readonly string[], enabled: () =>
       nodes.get(key)?.focus();
     },
     root(node: ViewRef) {
-      root.set(node);
+      focused.set(true);
       node.focus();
+      cleanup(() => focused.set(false));
+    },
+    focusProps: {
+      onFocusIn: () => focused.set(true),
+      onFocusOut: () => focused.set(false),
     },
     row(key: string, node: ViewRef, open: () => void) {
       nodes.set(key, node);

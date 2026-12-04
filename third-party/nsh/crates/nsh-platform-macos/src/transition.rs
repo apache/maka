@@ -104,7 +104,7 @@ fn animate(surface: &Rc<Surface>, view: &NshView, f: impl FnOnce(&mut Live)) {
         // step would end.
         let mut looping = false;
         surface.add_frame_callback(move |surface, now| {
-            let next = tick(&view, now * 1000.0);
+            let next = tick(surface, &view, now * 1000.0);
             if matches!(next, Next::Frame) != looping {
                 looping = !looping;
                 surface.cosmetic_frame(looping);
@@ -199,11 +199,20 @@ pub(crate) fn frame_changed(
     view.moved();
 }
 
+/// Properties macOS currently animates per frame. Foreground `filter: blur()`
+/// is excluded here: `<Image>` bakes filters into decoded pixels in
+/// `decor::style_changed` right after this call (deferring it would leave the
+/// image stuck on old baked pixels), and non-`Image` views do not render
+/// foreground blur on macOS yet (avoiding invisible display-link ticks).
+const SUPPORTED_PROPS: nsh_core::TransitionProps =
+    nsh_core::TransitionProps(nsh_core::TransitionProps::ALL & !nsh_core::TransitionProps::FILTER);
+
 /// `view`'s style changed from `old` (the new one is in its state).
 pub(crate) fn style_changed(surface: &Rc<Surface>, view: &NshView, old: &ViewStyle) {
     let reduce = reduce_motion(surface);
     // The old values show until the first frame of a transition.
-    let restyle = transition::restyle(old, &mut view.state_mut().style, reduce);
+    let restyle =
+        transition::restyle_supported(old, &mut view.state_mut().style, reduce, SUPPORTED_PROPS);
     let Some(restyle) = restyle else {
         if let Some(live) = view.state_mut().live.as_deref_mut() {
             live.stop_style();
@@ -245,7 +254,7 @@ fn ancestor_dying(view: &NshView) -> bool {
 
 /// One display frame (`now` in ms) of `view`'s animations: what it has
 /// left, its next end in seconds.
-fn tick(view: &NshView, now: f64) -> Next {
+fn tick(surface: &Rc<Surface>, view: &NshView, now: f64) -> Next {
     // A view deleted inside a deleted subtree leaves with its ancestor
     // instead of fading on its own (deletions arrive in any order, so this
     // is decided once the batch is applied).
@@ -275,6 +284,9 @@ fn tick(view: &NshView, now: f64) -> Next {
         return Next::Done;
     }
     view.moved();
+    if step.resized {
+        crate::shader::resized(surface, view);
+    }
     if step.restyled {
         // Text and canvas drawings may use the style (tint).
         view.redraw();
@@ -283,5 +295,66 @@ fn tick(view: &NshView, now: f64) -> Next {
         _ if step.finished => Next::Done,
         Some(ms) => Next::At(ms / 1000.0),
         None => Next::Frame,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::{Style, StyleValue};
+
+    use super::*;
+
+    fn styled(pairs: &[(&str, StyleValue<'_>)]) -> Box<ViewStyle> {
+        let mut s = Style::default();
+        for &(k, v) in pairs {
+            s.set(k, v).unwrap();
+        }
+        Box::new(s.view)
+    }
+
+    #[test]
+    fn macos_skips_filter_transition_and_preserves_declared_policy_through_final_frame() {
+        let old = styled(&[
+            ("opacity", StyleValue::Number(0.2)),
+            ("filter", StyleValue::Str("blur(18px)")),
+            ("transitionProperty", StyleValue::Str("filter")),
+            ("transitionDuration", StyleValue::Number(200.0)),
+        ]);
+        let mut new = styled(&[
+            ("opacity", StyleValue::Number(0.2)),
+            ("filter", StyleValue::Str("none")),
+            ("transitionProperty", StyleValue::Str("filter")),
+            ("transitionDuration", StyleValue::Number(200.0)),
+        ]);
+        let saved = new.transition;
+
+        assert!(transition::restyle_supported(&old, &mut new, false, SUPPORTED_PROPS).is_none());
+        assert!(new.effects.is_none());
+        assert_eq!(new.transition, saved);
+
+        // Sibling properties (e.g. opacity) still animate while filter applies
+        // immediately, and the final frame keeps the declared transition props.
+        let mut both_new = styled(&[
+            ("opacity", StyleValue::Number(1.0)),
+            ("filter", StyleValue::Str("none")),
+            ("transitionProperty", StyleValue::Str("opacity, filter")),
+            ("transitionDuration", StyleValue::Number(200.0)),
+        ]);
+        let both_saved = both_new.transition;
+        let restyle = transition::restyle_supported(&old, &mut both_new, false, SUPPORTED_PROPS)
+            .expect("opacity transition should start");
+        assert_eq!(both_new.opacity, 0.2);
+        assert!(both_new.effects.is_none());
+        assert_eq!(both_new.transition, both_saved);
+
+        let mut live = Live::default();
+        live.restyle(restyle);
+        let mut frame = Bounds::default();
+        let _ = live.step(0.0, &mut frame, &mut both_new);
+        let step = live.step(1000.0, &mut frame, &mut both_new);
+        assert!(step.finished);
+        assert_eq!(both_new.opacity, 1.0);
+        assert!(both_new.effects.is_none());
+        assert_eq!(both_new.transition, both_saved);
     }
 }

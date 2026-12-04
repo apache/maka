@@ -708,6 +708,47 @@ fn a_field_that_grows_with_its_wrapped_text_shows_its_first_row_again() {
 }
 
 #[test]
+fn a_multiline_field_stops_at_its_maximum_height_and_scrolls_to_the_caret() {
+    // A composer's field grows with its draft up to its maximum (48pt:
+    // three rows); past it the draft scrolls in the field, the caret in
+    // view, and what is under the field stays where it was.
+    let code = nsh_bundler::compile_module(
+        "App.tsx",
+        r##"
+        import { mount, signal, View, Text } from "nsh";
+        import { Input } from "nsh/base";
+        const changes = signal(0);
+        mount(() => <View>
+            <Input multiline style={{ width: 160, maxHeight: 48 }}
+                onChange={() => changes.set(changes() + 1)} />
+            <Text>changes:{changes()}</Text>
+        </View>);
+    "##,
+        &[],
+    )
+    .unwrap();
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+    view.load(Bundle::source(code)).unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "changes:0");
+    view.handle(key("Tab"));
+    let draft = (1..=10)
+        .map(|i| format!("line{i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    view.handle(Input::Paste(draft));
+    draw_until(&mut view, &mut terminal, &rx, "changes:1");
+    let buffer = terminal.backend().buffer();
+    let row = |y: u16| -> String { (0..20).map(|x| buffer[(x, y)].symbol()).collect() };
+    // The last three lines, the caret after the last one.
+    assert_eq!(row(0).trim_end(), "line8");
+    assert_eq!(row(1).trim_end(), "line9");
+    assert_eq!(row(2).trim_end(), "line10");
+    assert!(row(3).starts_with("changes:1"), "{:?}", row(3));
+    terminal.backend_mut().assert_cursor_position((6, 2));
+}
+
+#[test]
 fn escape_and_c_g_report_their_key_press_before_leaving_the_field() {
     let (mut view, mut terminal, rx) = field("");
     view.handle(key("A"));

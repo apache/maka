@@ -28,6 +28,7 @@ import {
   type DiffViewRef,
 } from 'nsh/base';
 import type { GitArea } from '../../../../packages/plugin-sdk/src/index.js';
+import { hasOpenModalSurface } from './ModalDialog';
 import {
   createCurrentDiff,
   currentDiffTargetKey,
@@ -137,9 +138,30 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
   const activeSymbol = signal<string | null>(null);
   const draftNote = signal<DraftAnnotation | null>(null);
   let diffRef: DiffViewRef | undefined;
-  let unbinds: (() => void)[] = [];
-  cleanup(() => {
-    for (const fn of unbinds) fn();
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('v', toggleViewed, { when: 'notEditing' }));
+    cleanup(
+      keymap.bind(
+        '[',
+        () => {
+          const prev = navContext()?.prev;
+          if (prev) props.review?.openDiff?.(prev.target);
+        },
+        { when: 'notEditing' },
+      ),
+    );
+    cleanup(
+      keymap.bind(
+        ']',
+        () => {
+          const next = navContext()?.next;
+          if (next) props.review?.openDiff?.(next.target);
+        },
+        { when: 'notEditing' },
+      ),
+    );
   });
 
   const source = () => resolveDiffSource(model.target);
@@ -477,33 +499,8 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
 
   return (
     <View
-      ref={(node) => {
-        for (const fn of unbinds) fn();
-        unbinds = node
-          ? [
-              keymap.bind('v', toggleViewed, {
-                when: 'notEditing',
-                within: node,
-              }),
-              keymap.bind(
-                '[',
-                () => {
-                  const prev = navContext()?.prev;
-                  if (prev) props.review?.openDiff?.(prev.target);
-                },
-                { when: 'notEditing', within: node },
-              ),
-              keymap.bind(
-                ']',
-                () => {
-                  const next = navContext()?.next;
-                  if (next) props.review?.openDiff?.(next.target);
-                },
-                { when: 'notEditing', within: node },
-              ),
-            ]
-          : [];
-      }}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{ flex: 1, minHeight: 0, gap: 6 }}
     >
       <View

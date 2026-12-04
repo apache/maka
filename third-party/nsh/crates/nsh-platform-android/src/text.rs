@@ -94,11 +94,179 @@ pub(crate) struct AndroidTextEngine {
     pub(crate) density: Density,
 }
 
+/// `TextLayouts.prepare` for `text`: the styled text, laid out at any width
+/// (see [`TextEngine::prepare`]).
+fn prepare_options(
+    engine: &AndroidTextEngine,
+    text: &AttributedText,
+    alignments: &nsh_core::AttachmentAlignments,
+    indent: Option<Points>,
+) -> Prepared {
+    let mut ints = Vec::with_capacity(text.spans.len() * SPAN_INTS);
+    let mut floats = Vec::with_capacity(text.spans.len() * SPAN_FLOATS);
+    let mut families: Vec<Arc<str>> = Vec::new();
+    for span in &text.spans {
+        let s = &span.style;
+        let family = s.font_family.map_or(-1, |f| {
+            let name = f.name();
+            match families.iter().position(|n| *n == name) {
+                Some(i) => i as i32,
+                None => {
+                    families.push(name);
+                    families.len() as i32 - 1
+                }
+            }
+        });
+        let mut flags = 0;
+        if s.italic {
+            flags |= ITALIC;
+        }
+        if s.decoration.underline {
+            flags |= UNDERLINE;
+        }
+        if s.decoration.line_through {
+            flags |= STRIKE;
+        }
+        if s.decoration_color.is_some() {
+            flags |= DECORATION_COLOR;
+        }
+        if s.background.is_some() {
+            flags |= BACKGROUND;
+        }
+        if s.hidden {
+            flags |= HIDDEN;
+        }
+        ints.extend_from_slice(&[
+            span.start as i32,
+            span.end as i32,
+            s.font_weight as i32,
+            flags,
+            argb(s.color),
+            argb(s.decoration_color.unwrap_or(s.color)),
+            family,
+            s.font_variant.0 as i32,
+            match s.decoration_style {
+                nsh_core::DecorationStyle::Solid => 0,
+                nsh_core::DecorationStyle::Double => 1,
+                nsh_core::DecorationStyle::Dotted => 2,
+                nsh_core::DecorationStyle::Dashed => 3,
+                nsh_core::DecorationStyle::Wavy => 4,
+            },
+            s.background.map_or(0, |b| argb(b.color)),
+            s.background.map_or(0, |b| b.node as i32),
+        ]);
+        floats.extend_from_slice(&[
+            s.font_size.0,
+            s.line_height.0,
+            s.letter_spacing.0,
+            s.decoration_thickness.map_or(0.0, |t| t.0),
+            s.underline_offset.map_or(f32::NAN, |o| o.0),
+            s.background.map_or(0.0, |b| b.radius.0),
+            s.background.map_or(0.0, |b| b.top.0),
+            s.background.map_or(0.0, |b| b.bottom.0),
+        ]);
+    }
+    // Alignment, writing direction (0 from the content, 1 left to
+    // right, 2 right to left) << 4, layout right to left << 8.
+    let align = encode_align(text.align)
+        | match text.writing_direction {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        } << 4
+        | (text.rtl as i32) << 8;
+    let ellipsize = match text.ellipsize {
+        EllipsizeMode::Tail => 0,
+        EllipsizeMode::Head => 1,
+        EllipsizeMode::Middle => 2,
+        EllipsizeMode::Clip => 3,
+    };
+    let density = engine.density.get();
+    let shadow = text.shadow;
+    let strut = text.paragraph_strut_or_first();
+    // Offset, width, height, `verticalAlign` (0 baseline, 1 text top,
+    // 2 text bottom, 3 middle) and how far below its top its own
+    // baseline is (the first baseline of the text in it; negative: it has none):
+    // `TextLayouts.Attachment` places it as
+    // `AttachmentAlignments::ascent` does, with the run's font metrics.
+    let attachments: Vec<f32> = text
+        .attachments
+        .iter()
+        .flat_map(|a| {
+            let align = match alignments.get(a.index) {
+                nsh_core::VerticalAlign::Baseline => 0.0,
+                nsh_core::VerticalAlign::TextTop => 1.0,
+                nsh_core::VerticalAlign::TextBottom => 2.0,
+                nsh_core::VerticalAlign::Middle => 3.0,
+            };
+            let baseline = alignments.baseline(a.index).map_or(-1.0, |b| b.0.max(0.0));
+            [a.index as f32, a.width.0, a.height.0, align, baseline]
+        })
+        .collect();
+    Prepared(with_env(|env| {
+        let j = java();
+        let string = env.new_string(&text.text)?;
+        let int_array = env.new_int_array(ints.len() as i32)?;
+        env.set_int_array_region(&int_array, 0, &ints)?;
+        let float_array = env.new_float_array(floats.len() as i32)?;
+        env.set_float_array_region(&float_array, 0, &floats)?;
+        let family_array =
+            env.new_object_array(families.len() as i32, "java/lang/String", JObject::null())?;
+        for (i, name) in families.iter().enumerate() {
+            let name = env.new_string(&**name)?;
+            env.set_object_array_element(&family_array, i as i32, name)?;
+        }
+        let attachment_array = env.new_float_array(attachments.len() as i32)?;
+        env.set_float_array_region(&attachment_array, 0, &attachments)?;
+        let strut_family = match strut.font_family {
+            Some(f) => env.new_string(&*f.name())?,
+            None => JObject::null().into(),
+        };
+        let args = [
+            JValue::Object(&string).as_jni(),
+            JValue::Object(&int_array).as_jni(),
+            JValue::Object(&float_array).as_jni(),
+            JValue::Object(&family_array).as_jni(),
+            JValue::Int(align).as_jni(),
+            JValue::Int(text.max_lines as i32).as_jni(),
+            JValue::Int(ellipsize).as_jni(),
+            JValue::Float(density).as_jni(),
+            // The first line's indent (`textIndent`) in points.
+            JValue::Float(indent.map_or(0.0, |indent| indent.0)).as_jni(),
+            // Shadow behind the block: color 0 means none.
+            JValue::Int(shadow.map_or(0, |s| argb(s.color))).as_jni(),
+            JValue::Float(shadow.map_or(0.0, |s| s.offset_x.0)).as_jni(),
+            JValue::Float(shadow.map_or(0.0, |s| s.offset_y.0)).as_jni(),
+            JValue::Float(shadow.map_or(0.0, |s| s.radius.0)).as_jni(),
+            JValue::Object(&attachment_array).as_jni(),
+            // The paragraph's strut: a line of runs no larger than it takes
+            // its line box (`TextLayouts.Strut`).
+            JValue::Object(&strut_family).as_jni(),
+            JValue::Int(strut.font_weight as i32).as_jni(),
+            JValue::Bool(strut.italic.into()).as_jni(),
+            JValue::Float(strut.font_size.0).as_jni(),
+            JValue::Float(strut.line_height.0).as_jni(),
+        ];
+        // SAFETY: the method id and argument types match the signature
+        // checked in `java::init`.
+        let prepared = unsafe {
+            env.call_static_method_unchecked(
+                <&jni::objects::JClass<'_>>::from(j.text.as_obj()),
+                j.text_prepare,
+                ReturnType::Object,
+                &args,
+            )
+        }?
+        .l()?;
+        env.new_global_ref(prepared).map(Some)
+    }))
+}
+
 impl TextEngine for AndroidTextEngine {
     type Prepared = Prepared;
 
     fn prepare(&self, text: &AttributedText) -> Prepared {
-        self.prepare_aligned(text, &nsh_core::AttachmentAlignments::default())
+        prepare_options(self, text, &nsh_core::AttachmentAlignments::default(), None)
     }
 
     fn prepare_aligned(
@@ -106,150 +274,16 @@ impl TextEngine for AndroidTextEngine {
         text: &AttributedText,
         alignments: &nsh_core::AttachmentAlignments,
     ) -> Prepared {
-        let mut ints = Vec::with_capacity(text.spans.len() * SPAN_INTS);
-        let mut floats = Vec::with_capacity(text.spans.len() * SPAN_FLOATS);
-        let mut families: Vec<Arc<str>> = Vec::new();
-        for span in &text.spans {
-            let s = &span.style;
-            let family = s.font_family.map_or(-1, |f| {
-                let name = f.name();
-                match families.iter().position(|n| *n == name) {
-                    Some(i) => i as i32,
-                    None => {
-                        families.push(name);
-                        families.len() as i32 - 1
-                    }
-                }
-            });
-            let mut flags = 0;
-            if s.italic {
-                flags |= ITALIC;
-            }
-            if s.decoration.underline {
-                flags |= UNDERLINE;
-            }
-            if s.decoration.line_through {
-                flags |= STRIKE;
-            }
-            if s.decoration_color.is_some() {
-                flags |= DECORATION_COLOR;
-            }
-            if s.background.is_some() {
-                flags |= BACKGROUND;
-            }
-            if s.hidden {
-                flags |= HIDDEN;
-            }
-            ints.extend_from_slice(&[
-                span.start as i32,
-                span.end as i32,
-                s.font_weight as i32,
-                flags,
-                argb(s.color),
-                argb(s.decoration_color.unwrap_or(s.color)),
-                family,
-                s.font_variant.0 as i32,
-                match s.decoration_style {
-                    nsh_core::DecorationStyle::Solid => 0,
-                    nsh_core::DecorationStyle::Double => 1,
-                    nsh_core::DecorationStyle::Dotted => 2,
-                    nsh_core::DecorationStyle::Dashed => 3,
-                    nsh_core::DecorationStyle::Wavy => 4,
-                },
-                s.background.map_or(0, |b| argb(b.color)),
-                s.background.map_or(0, |b| b.node as i32),
-            ]);
-            floats.extend_from_slice(&[
-                s.font_size.0,
-                s.line_height.0,
-                s.letter_spacing.0,
-                s.decoration_thickness.map_or(0.0, |t| t.0),
-                s.underline_offset.map_or(f32::NAN, |o| o.0),
-                s.background.map_or(0.0, |b| b.radius.0),
-                s.background.map_or(0.0, |b| b.top.0),
-                s.background.map_or(0.0, |b| b.bottom.0),
-            ]);
-        }
-        // Alignment, writing direction (0 from the content, 1 left to
-        // right, 2 right to left) << 4, layout right to left << 8.
-        let align = encode_align(text.align)
-            | match text.writing_direction {
-                None => 0,
-                Some(false) => 1,
-                Some(true) => 2,
-            } << 4
-            | (text.rtl as i32) << 8;
-        let ellipsize = match text.ellipsize {
-            EllipsizeMode::Tail => 0,
-            EllipsizeMode::Head => 1,
-            EllipsizeMode::Middle => 2,
-            EllipsizeMode::Clip => 3,
-        };
-        let density = self.density.get();
-        let shadow = text.shadow;
-        // Offset, width, height, `verticalAlign` (0 baseline, 1 text top,
-        // 2 text bottom, 3 middle) and how far below its top its own
-        // baseline is (the first baseline of the text in it; negative: it has none):
-        // `TextLayouts.Attachment` places it as
-        // `AttachmentAlignments::ascent` does, with the run's font metrics.
-        let attachments: Vec<f32> = text
-            .attachments
-            .iter()
-            .flat_map(|a| {
-                let align = match alignments.get(a.index) {
-                    nsh_core::VerticalAlign::Baseline => 0.0,
-                    nsh_core::VerticalAlign::TextTop => 1.0,
-                    nsh_core::VerticalAlign::TextBottom => 2.0,
-                    nsh_core::VerticalAlign::Middle => 3.0,
-                };
-                let baseline = alignments.baseline(a.index).map_or(-1.0, |b| b.0.max(0.0));
-                [a.index as f32, a.width.0, a.height.0, align, baseline]
-            })
-            .collect();
-        Prepared(with_env(|env| {
-            let j = java();
-            let string = env.new_string(&text.text)?;
-            let int_array = env.new_int_array(ints.len() as i32)?;
-            env.set_int_array_region(&int_array, 0, &ints)?;
-            let float_array = env.new_float_array(floats.len() as i32)?;
-            env.set_float_array_region(&float_array, 0, &floats)?;
-            let family_array =
-                env.new_object_array(families.len() as i32, "java/lang/String", JObject::null())?;
-            for (i, name) in families.iter().enumerate() {
-                let name = env.new_string(&**name)?;
-                env.set_object_array_element(&family_array, i as i32, name)?;
-            }
-            let attachment_array = env.new_float_array(attachments.len() as i32)?;
-            env.set_float_array_region(&attachment_array, 0, &attachments)?;
-            let args = [
-                JValue::Object(&string).as_jni(),
-                JValue::Object(&int_array).as_jni(),
-                JValue::Object(&float_array).as_jni(),
-                JValue::Object(&family_array).as_jni(),
-                JValue::Int(align).as_jni(),
-                JValue::Int(text.max_lines as i32).as_jni(),
-                JValue::Int(ellipsize).as_jni(),
-                JValue::Float(density).as_jni(),
-                // Shadow behind the block: color 0 means none.
-                JValue::Int(shadow.map_or(0, |s| argb(s.color))).as_jni(),
-                JValue::Float(shadow.map_or(0.0, |s| s.offset_x.0)).as_jni(),
-                JValue::Float(shadow.map_or(0.0, |s| s.offset_y.0)).as_jni(),
-                JValue::Float(shadow.map_or(0.0, |s| s.radius.0)).as_jni(),
-                JValue::Object(&attachment_array).as_jni(),
-            ];
-            // SAFETY: the method id and argument types match the signature
-            // checked in `java::init`.
-            let prepared = unsafe {
-                env.call_static_method_unchecked(
-                    <&jni::objects::JClass<'_>>::from(j.text.as_obj()),
-                    j.text_prepare,
-                    ReturnType::Object,
-                    &args,
-                )
-            }?
-            .l()?;
-            env.new_global_ref(prepared).map(Some)
-        }))
+        prepare_options(self, text, alignments, None)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &nsh_core::AttachmentAlignments,
+        options: &nsh_core::TextOptions,
+    ) -> Prepared {
+        prepare_options(self, text, alignments, options.indent)
     }
 
     fn measure(&self, prepared: &Prepared, max_width: Option<Points>) -> Size<Points> {
@@ -478,18 +512,12 @@ impl TextEngine for AndroidTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let name = |id| {
-            face.names()
-                .into_iter()
-                .filter(|n| n.name_id == id && n.is_unicode())
-                .find_map(|n| n.to_string())
-        };
-        let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-            .or_else(|| name(ttf_parser::name_id::FAMILY))
+        let font = parse_font(data)?;
+        let family = font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+            .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
             .ok_or("the font has no family name")?;
-        let weight = face.weight().to_number() as i32;
-        let italic = face.is_italic();
+        let weight = i32::from(font_weight(&font));
+        let italic = font_is_italic(&font);
         let error: Option<String> = with_env(|env| {
             let j = java();
             let family = env.new_string(&family)?;
@@ -549,4 +577,43 @@ unsafe fn call_floats(method: JStaticMethodID, args: &[jvalue]) -> Vec<f32> {
         env.get_float_array_region(&array, 0, &mut out)?;
         Ok(out)
     })
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
+}
+
+/// A font's OS/2 weight class (400 without the table).
+fn font_weight(font: &skrifa::FontRef<'_>) -> u16 {
+    use skrifa::raw::TableProvider as _;
+    font.os2().map_or(400, |os2| os2.us_weight_class())
+}
+
+/// Whether a font is italic: OS/2 says so, or its `post` italic angle is
+/// not 0.
+fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::{TableProvider as _, tables::os2::SelectionFlags};
+    font.os2()
+        .is_ok_and(|os2| os2.fs_selection().contains(SelectionFlags::ITALIC))
+        || font
+            .post()
+            .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
 }

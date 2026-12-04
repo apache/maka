@@ -172,16 +172,39 @@ fn start_full() -> (Headless, f32, Bounds<Points>) {
     (app, line, editor)
 }
 
+fn wait_in_view(
+    app: &mut Headless,
+    label: &str,
+    editor: Bounds<Points>,
+    extra_below: f32,
+) -> Bounds<Points> {
+    let top = editor.top() - px(0.5);
+    let bottom = editor.bottom() - px(extra_below) + px(0.5);
+    app.wait_until(
+        &format!("{label} scrolled inside {editor:?}"),
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == label)
+                    && n.bounds.top() >= top
+                    && n.bounds.bottom() <= bottom
+            })
+        },
+    )
+    .unwrap_or_else(|err| panic!("{label} never entered {editor:?}: {err}"));
+    text_bounds(app, label)
+}
+
 #[test]
 fn a_line_broken_off_at_the_end_of_a_full_editor_comes_into_view() {
     let (mut app, line, editor) = start_full();
     // No text follows the break: the caret alone is on the new line.
     keys(&mut app, &["enter"]);
-    app.wait(Duration::from_millis(100)).unwrap();
-    let last = text_bounds(&app, "sixty");
+    let last = wait_in_view(&mut app, "sixty", editor, line);
     assert!(
-        last.bottom() <= editor.bottom() - px(line) + px(0.5),
-        "the empty line is below {last:?} in {editor:?}"
+        last.top() >= editor.top() - px(0.5)
+            && last.bottom() <= editor.bottom() - px(line) + px(0.5),
+        "the empty line is outside {last:?} in {editor:?}"
     );
 }
 
@@ -189,10 +212,9 @@ fn a_line_broken_off_at_the_end_of_a_full_editor_comes_into_view() {
 fn a_line_broken_in_two_at_the_end_of_a_full_editor_shows_its_second_half() {
     let (mut app, _, editor) = start_full();
     keys(&mut app, &["left", "left", "enter"]);
-    app.wait(Duration::from_millis(100)).unwrap();
-    let rest = text_bounds(&app, "ty");
+    let rest = wait_in_view(&mut app, "ty", editor, 0.0);
     assert!(
-        rest.bottom() <= editor.bottom() + px(0.5),
+        rest.top() >= editor.top() - px(0.5) && rest.bottom() <= editor.bottom() + px(0.5),
         "{rest:?} in {editor:?}"
     );
 }
@@ -213,18 +235,913 @@ fn an_editor_holds_its_min_height_and_keeps_a_set_height() {
     assert_eq!(height(&app, "fixed"), 120.0);
 }
 
+/// An editor without a height on a phone, in a column that fills the screen
+/// (the compat case's `rich-auto`): as tall as its two lines too, the touch
+/// selection's handle layer over its text adding nothing to its height.
+#[component]
+fn TouchSized(props: SizedProps) -> impl IntoElement {
+    let Ok([auto]) = <[EditorSession; 1]>::try_from(props.sessions.clone()) else {
+        panic!("one session");
+    };
+    view()
+        .flex_1()
+        .flex_col()
+        .child(rich_editor().test_id("auto").editor(auto))
+        .child(text("Ready"))
+}
+
+#[test]
+fn a_touch_editor_without_a_height_is_as_tall_as_its_document() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(800.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<TouchSized>(|| {
+            SizedProps {
+                sessions: vec![session(paragraphs(&["one", "two"]))],
+            }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let editor = node(&app, "auto").bounds;
+    let two = text_bounds(&app, "two");
+    assert!(
+        editor.size.height.0 < 100.0 && (editor.bottom() - two.bottom()).0.abs() < 1.0,
+        "{editor:?} ends with its last line {two:?}"
+    );
+}
+
 #[test]
 fn collapsing_a_selection_to_its_end_scrolls_the_caret_into_view() {
     let (mut app, _, editor) = start_full();
     keys(&mut app, &["ctrl+home"]);
-    app.wait(Duration::from_millis(100)).unwrap();
+    let _ = app.wait_until("scrolled back to top", Duration::from_secs(5), |s| {
+        s.layout_nodes().into_iter().any(|n| {
+            n.text.as_ref().is_some_and(|t| t.text.text == "sixty")
+                && n.bounds.bottom() > editor.bottom() + px(1.0)
+        })
+    });
     assert!(text_bounds(&app, "sixty").bottom() > editor.bottom() + px(1.0));
 
     keys(&mut app, &["mod+a", "right"]);
-    app.wait(Duration::from_millis(100)).unwrap();
-    let last = text_bounds(&app, "sixty");
+    let last = wait_in_view(&mut app, "sixty", editor, 0.0);
     assert!(
-        last.bottom() <= editor.bottom() + px(0.5),
+        last.top() >= editor.top() - px(0.5) && last.bottom() <= editor.bottom() + px(0.5),
         "{last:?} in {editor:?}"
     );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct SingleCappedProps {
+    session: Option<EditorSession>,
+}
+
+#[component]
+fn SingleCapped(props: SingleCappedProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    let mut classes = nsh_base::rich_editor::view::RichEditorClasses::default();
+    classes.marks = Some(
+        [
+            ("bold".to_owned(), "font-bold".to_owned()),
+            (
+                "textStyle[color=#e11d48]".to_owned(),
+                "text-red-500".to_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    view()
+        .w(px(300.0))
+        .child(
+            view().test_id("capped").child(
+                rich_editor()
+                    .editor(session)
+                    .classes(classes)
+                    .max_h(px(60.0)),
+            ),
+        )
+        .child(text("Ready"))
+}
+
+struct ProportionalWrapEngine;
+
+struct WrapPrepared {
+    text: String,
+    bold: bool,
+}
+
+struct WrapLayout {
+    lines: Vec<nsh_core::TextLine>,
+    advances: Vec<(u32, f32, f32)>,
+}
+
+impl ProportionalWrapEngine {
+    fn advance(ch: char, bold: bool) -> f32 {
+        if bold {
+            30.0
+        } else {
+            match ch {
+                'W' => 120.0,
+                _ => 20.0,
+            }
+        }
+    }
+
+    fn break_lines(
+        text: &str,
+        bold: bool,
+        max_width: Option<Points>,
+    ) -> (Vec<nsh_core::TextLine>, Vec<(u32, f32, f32)>) {
+        let limit = max_width.map(|w| w.0).unwrap_or(f32::INFINITY);
+        let line_h = 20.0f32;
+        let mut lines = Vec::new();
+        let mut advances = Vec::new();
+        let mut start = 0u32;
+        let mut x = 0.0f32;
+        let mut y = 0.0f32;
+        let mut unit = 0u32;
+
+        for ch in text.chars() {
+            let w = Self::advance(ch, bold);
+            if x > 0.0 && x + w > limit {
+                lines.push(nsh_core::TextLine {
+                    start,
+                    end: unit,
+                    x: px(0.0),
+                    y: px(y),
+                    width: px(x),
+                    height: px(line_h),
+                    ascender: px(16.0),
+                    descender: px(4.0),
+                    ..nsh_core::TextLine::default()
+                });
+                start = unit;
+                x = 0.0;
+                y += line_h;
+            }
+            advances.push((unit, x, y));
+            x += w;
+            unit += ch.len_utf16() as u32;
+        }
+        lines.push(nsh_core::TextLine {
+            start,
+            end: unit,
+            x: px(0.0),
+            y: px(y),
+            width: px(x),
+            height: px(line_h),
+            ascender: px(16.0),
+            descender: px(4.0),
+            ..nsh_core::TextLine::default()
+        });
+        (lines, advances)
+    }
+}
+
+impl nsh_core::TextEngine for ProportionalWrapEngine {
+    type Prepared = WrapPrepared;
+
+    fn draws_colors_from_text(&self) -> bool {
+        true
+    }
+
+    fn prepare(&self, text: &nsh_core::AttributedText) -> Self::Prepared {
+        let bold = text.spans.iter().any(|s| s.style.font_weight >= 700);
+        WrapPrepared {
+            text: text.text.clone(),
+            bold,
+        }
+    }
+
+    fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
+        let (lines, _) = Self::break_lines(&prepared.text, prepared.bold, max_width);
+        let width = lines.iter().fold(0.0f32, |w, l| w.max(l.width.0));
+        Size::new(px(width), px(lines.len() as f32 * 20.0))
+    }
+
+    fn layout(&self, prepared: &Self::Prepared, size: Size<Points>) -> nsh_core::TextLayout {
+        let (lines, advances) = Self::break_lines(&prepared.text, prepared.bold, Some(size.width));
+        nsh_core::TextLayout(Arc::new(WrapLayout { lines, advances }))
+    }
+
+    fn lines(&self, layout: &nsh_core::TextLayout) -> Vec<nsh_core::TextLine> {
+        layout
+            .downcast::<WrapLayout>()
+            .map_or_else(Vec::new, |l| l.lines.clone())
+    }
+
+    fn caret_rect(
+        &self,
+        layout: &nsh_core::TextLayout,
+        position: nsh_core::TextPosition,
+    ) -> Option<Bounds<Points>> {
+        let l = layout.downcast::<WrapLayout>()?;
+        for line in &l.lines {
+            if position.offset < line.end
+                || (position.offset == line.end
+                    && (position.affinity == nsh_core::Affinity::Upstream
+                        || l.lines.last().is_some_and(|last| last.end == line.end)))
+            {
+                let x = l
+                    .advances
+                    .iter()
+                    .find(|&&(u, _, _)| u == position.offset)
+                    .map_or(line.width.0, |&(_, x, _)| x);
+                return Some(Bounds::new(
+                    Point::new(px(x), line.y),
+                    Size::new(px(0.0), line.height),
+                ));
+            }
+        }
+        let last = l.lines.last()?;
+        Some(Bounds::new(
+            Point::new(last.width, last.y),
+            Size::new(px(0.0), last.height),
+        ))
+    }
+
+    fn register_font(&self, _: &[u8]) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn equal_length_replacement_that_wraps_scrolls_the_caret_into_view() {
+    // 14 narrow chars fit in 300pt (280pt); replacing the final 'i' with a wide
+    // 'W' keeps both document size and UTF-16 length at 14 while wrapping onto
+    // a second line below the 60pt viewport.
+    let doc = paragraphs(&["one", "two", "three", "aaaaaaaaaaaaai"]);
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<SingleCapped>(move || {
+            let ed = session(doc.clone());
+            *capture.lock().unwrap() = Some(ed.clone());
+            SingleCappedProps { session: Some(ed) }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start_with_text_engine(config, || ProportionalWrapEngine)
+        .expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let ed = captured.lock().unwrap().clone().expect("session mounted");
+    let editor = node(&app, "capped").bounds;
+
+    app.type_text("id:capped", "").unwrap();
+    keys(&mut app, &["ctrl+end"]);
+    let before = wait_in_view(&mut app, "aaaaaaaaaaaaai", editor, 0.0);
+    assert!(
+        (before.size.height.0 - 20.0).abs() < 0.5,
+        "fits on one line before replacement: {before:?}"
+    );
+
+    keys(&mut app, &["shift+left"]);
+    app.type_text("id:capped", "W").unwrap();
+    assert_eq!(ed.state().selection().head(), 32);
+    let wrapped = wait_in_view(&mut app, "aaaaaaaaaaaaaW", editor, 0.0);
+    assert!(
+        wrapped.size.height.0 >= 39.5,
+        "replacement wrapped onto two lines: {wrapped:?}"
+    );
+    assert!(
+        wrapped.top() >= editor.top() - px(0.5) && wrapped.bottom() <= editor.bottom() + px(0.5),
+        "wrapped caret line stayed outside viewport: {wrapped:?} in {editor:?}"
+    );
+}
+
+#[test]
+fn collapsing_all_selection_in_a_windowed_document_mounts_and_shows_the_end() {
+    let lines: Vec<String> = (0..400).map(|i| format!("p{i:03}")).collect();
+    let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+    let doc = paragraphs(&refs);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<SingleCapped>(move || {
+            SingleCappedProps {
+                session: Some(session(doc.clone())),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.wait_for("text:p000").unwrap();
+    assert!(
+        !app.shows("p399"),
+        "windowed 400-paragraph document should not mount p399 at scroll top"
+    );
+
+    let editor = node(&app, "capped").bounds;
+    app.type_text("id:capped", "").unwrap();
+    keys(&mut app, &["mod+a", "right"]);
+    let last = wait_in_view(&mut app, "p399", editor, 0.0);
+    assert!(
+        last.top() >= editor.top() - px(0.5) && last.bottom() <= editor.bottom() + px(0.5),
+        "p399 should mount and scroll inside viewport: {last:?} in {editor:?}"
+    );
+}
+
+#[test]
+fn metric_changing_mark_that_wraps_scrolls_the_caret_into_view() {
+    // 11 regular chars fit in 300pt (220pt); bolding the entire single text
+    // run keeps characters and run count identical while expanding to 330pt
+    // and wrapping onto a second line below the 60pt viewport.
+    let doc = paragraphs(&["one", "two", "three", "aaaaaaaaaaa"]);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<SingleCapped>(move || {
+            SingleCappedProps {
+                session: Some(session(doc.clone())),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start_with_text_engine(config, || ProportionalWrapEngine)
+        .expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let editor = node(&app, "capped").bounds;
+
+    app.type_text("id:capped", "").unwrap();
+    keys(&mut app, &["ctrl+end"]);
+    let before = wait_in_view(&mut app, "aaaaaaaaaaa", editor, 0.0);
+    assert!(
+        (before.size.height.0 - 20.0).abs() < 0.5,
+        "fits on one line before bold: {before:?}"
+    );
+
+    keys(&mut app, &["home", "shift+end", "mod+b"]);
+    let _ = app.wait_until(
+        "bold mark wrapped and scrolled inside viewport",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text
+                    .as_ref()
+                    .is_some_and(|t| t.text.text == "aaaaaaaaaaa")
+                    && n.bounds.size.height.0 >= 39.5
+                    && n.bounds.top() >= editor.top() - px(0.5)
+                    && n.bounds.bottom() <= editor.bottom() + px(0.5)
+            })
+        },
+    );
+    let wrapped = text_bounds(&app, "aaaaaaaaaaa");
+    assert!(
+        wrapped.size.height.0 >= 39.5,
+        "bold mark wrapped onto two lines: {wrapped:?}"
+    );
+    assert!(
+        wrapped.top() >= editor.top() - px(0.5) && wrapped.bottom() <= editor.bottom() + px(0.5),
+        "bold wrapped line stayed outside viewport: {wrapped:?} in {editor:?}"
+    );
+}
+
+#[test]
+fn color_only_mark_on_subrange_does_not_stall_caret_scrolling() {
+    // ProportionalWrapEngine reports draws_colors_from_text() == true, so
+    // adding a foreground color to "cd" in "abcd" splits the text node into
+    // two runs while Core reuses the existing layout without emitting
+    // TextLayout. Caret scrolling in that paragraph must still succeed.
+    let doc = paragraphs(&["one", "two", "three", "four", "abcd"]);
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<SingleCapped>(move || {
+            let sess = session(doc.clone());
+            *capture.lock().unwrap() = Some(sess.clone());
+            SingleCappedProps {
+                session: Some(sess),
+            }
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start_with_text_engine(config, || ProportionalWrapEngine)
+        .expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let ed = captured.lock().unwrap().clone().expect("session mounted");
+    let editor = node(&app, "capped").bounds;
+
+    app.type_text("id:capped", "").unwrap();
+    // Apply a color-only textStyle mark to "cd" (last two chars of "abcd")
+    // while scrolled at the top, then jump to the end of "abcd".
+    {
+        let st = ed.state();
+        let end = st.doc().content().size() - 1;
+        let mark = st
+            .schema()
+            .mark(
+                "textStyle",
+                Some(
+                    [("color".to_owned(), json!("#e11d48"))]
+                        .into_iter()
+                        .collect(),
+                ),
+            )
+            .unwrap();
+        let mut tr = st.tr();
+        tr.add_mark(end - 2, end, mark).unwrap();
+        tr.scroll_into_view();
+        ed.dispatch(tr).unwrap();
+    }
+
+    // Verify that the mark actually changed the rendered foreground color on "cd"
+    // so the engine takes the color-only reuse path rather than a no-op repaint.
+    app.wait_until(
+        "distinct foreground color on cd",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                let Some(t) = n.text.as_ref() else {
+                    return false;
+                };
+                t.text.text == "abcd"
+                    && t.text.spans.len() >= 2
+                    && t.text.spans[0].style.color != t.text.spans[1].style.color
+            })
+        },
+    )
+    .expect("textStyle mark must render a distinct foreground color on 'cd'");
+
+    keys(&mut app, &["ctrl+end"]);
+    let last = wait_in_view(&mut app, "abcd", editor, 0.0);
+    assert!(
+        last.top() >= editor.top() - px(0.5) && last.bottom() <= editor.bottom() + px(0.5),
+        "color-marked paragraph stayed outside viewport: {last:?} in {editor:?}"
+    );
+    // Moving within that colored paragraph after scrolling back up still
+    // scrolls it into view without needing a relayout.
+    keys(&mut app, &["ctrl+home"]);
+    let _ = app.wait_until("scrolled back to top", Duration::from_secs(5), |s| {
+        s.layout_nodes().into_iter().any(|n| {
+            n.text.as_ref().is_some_and(|t| t.text.text == "abcd")
+                && n.bounds.bottom() > editor.bottom() + px(1.0)
+        })
+    });
+    keys(&mut app, &["ctrl+end", "left"]);
+    let again = wait_in_view(&mut app, "abcd", editor, 0.0);
+    assert!(
+        again.top() >= editor.top() - px(0.5) && again.bottom() <= editor.bottom() + px(0.5),
+        "subsequent move into color-marked paragraph stalled: {again:?} in {editor:?}"
+    );
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct ResizableEditorProps {
+    session: Option<EditorSession>,
+}
+
+#[component]
+fn ResizableEditor(props: ResizableEditorProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    view()
+        .size_full()
+        .child(
+            view()
+                .test_id("resizable")
+                .flex_1()
+                .min_h(px(0.0))
+                .child(rich_editor().editor(session).size_full()),
+        )
+        .child(text("Ready"))
+}
+
+/// Live viewport resizes must not jump the scroll position back to an
+/// off-screen caret once the previous scroll request has settled.
+#[test]
+fn resizing_viewport_after_scroll_settled_does_not_jump_scroll() {
+    let labels: Vec<String> = (0..20).map(|i| format!("row{i:02}")).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let doc = paragraphs(&refs);
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(120.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ResizableEditor>(
+            move || ResizableEditorProps {
+                session: Some(session(doc.clone())),
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+
+    // Move caret to the bottom row and wait for scroll-into-view to settle.
+    app.type_text("id:resizable", "").unwrap();
+    keys(&mut app, &["ctrl+end"]);
+    let editor = node(&app, "resizable").bounds;
+    let last = wait_in_view(&mut app, "row19", editor, 0.0);
+    assert!(
+        last.top() >= editor.top() - px(0.5) && last.bottom() <= editor.bottom() + px(0.5),
+        "row19 should start inside viewport before manual scroll: {last:?} vs {editor:?}"
+    );
+
+    // Manually scroll back up so row00 is at the top while caret stays at row19.
+    app.scroll("id:resizable", px(-1000.0)).unwrap();
+    app.wait_until(
+        "row00 visible after manual scroll",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == "row00")
+                    && n.bounds.top() >= px(-0.5)
+                    && n.bounds.bottom() <= px(120.5)
+            })
+        },
+    )
+    .expect("manual scroll should return to top");
+    let before_top = text_bounds(&app, "row00").top();
+    let mut prev_height = node(&app, "resizable").bounds.size.height;
+
+    // Repeated live viewport resizes must actually resize the editor and keep
+    // row00 anchored at the top without jumping back to row19.
+    for h in [150.0, 100.0, 140.0, 120.0] {
+        app.set_viewport(Size::new(px(400.0), px(h))).unwrap();
+        app.wait(Duration::from_millis(20)).unwrap();
+        let now_height = node(&app, "resizable").bounds.size.height;
+        assert!(
+            (now_height - prev_height).0.abs() > 5.0,
+            "editor height did not follow viewport resize to {h}: stayed at {now_height:?}"
+        );
+        prev_height = now_height;
+        let now_top = text_bounds(&app, "row00").top();
+        assert!(
+            (now_top - before_top).0.abs() < 1.0,
+            "live resize to height {h} jumped scroll position: row00 moved from {before_top:?} to {now_top:?}"
+        );
+    }
+}
+
+/// Moving into a gap cursor between block atoms clears the pending scroll
+/// request so later manual scrolling and relayout in a windowed document cannot
+/// yank the viewport back to the unmounted gap.
+#[test]
+fn gap_cursor_clears_pending_scroll_in_windowed_document() {
+    let mut content = vec![
+        json!({"type": "paragraph", "content": [{"type": "text", "text": "top"}]}),
+        json!({"type": "horizontalRule"}),
+        json!({"type": "horizontalRule"}),
+    ];
+    for i in 0..350 {
+        content.push(
+            json!({"type": "paragraph", "content": [{"type": "text", "text": format!("g{i:03}")}]}),
+        );
+    }
+    let doc = json!({"type": "doc", "content": content});
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(120.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ResizableEditor>(
+            move || {
+                let sess = session(doc.clone());
+                *capture.lock().unwrap() = Some(sess.clone());
+                ResizableEditorProps {
+                    session: Some(sess),
+                }
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    let ed = captured.lock().unwrap().clone().expect("session mounted");
+
+    // Enter the gap cursor between the two horizontalRule block atoms.
+    app.type_text("id:resizable", "").unwrap();
+    keys(&mut app, &["end", "right", "right"]);
+    assert!(
+        ed.state().selection().is_gap_cursor(),
+        "expected gap cursor, got {:?}",
+        ed.state().selection()
+    );
+    app.wait(Duration::from_millis(30)).unwrap();
+
+    // Manually scroll far enough down that the top gap leaves the mounted window.
+    app.scroll("id:resizable", px(4000.0)).unwrap();
+    app.wait_until("top unmounted after scroll", Duration::from_secs(5), |s| {
+        !s.layout_nodes()
+            .into_iter()
+            .any(|n| n.text.as_ref().is_some_and(|t| t.text.text == "top"))
+    })
+    .expect("manual scroll should move past the initial mounted window");
+
+    // Trigger a viewport relayout: if the gap cursor had left scroll_pending
+    // set, unmounted_block_span would snap the viewport back to the top.
+    app.set_viewport(Size::new(px(400.0), px(150.0))).unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(
+        !app.shows("top"),
+        "viewport relayout yanked scroll back to the gap cursor at the top"
+    );
+}
+
+/// `AllSelection` with `scroll_into_view()` must consume the pending scroll
+/// request once the document end mounts so later manual scrolling back to the
+/// top and viewport resizing cannot yank the user back to the bottom.
+#[test]
+fn all_selection_scroll_into_view_clears_pending_in_windowed_document() {
+    let labels: Vec<String> = (0..400).map(|i| format!("a{i:03}")).collect();
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let doc = paragraphs(&refs);
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(120.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ResizableEditor>(
+            move || {
+                let sess = session(doc.clone());
+                *capture.lock().unwrap() = Some(sess.clone());
+                ResizableEditorProps {
+                    session: Some(sess),
+                }
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.wait_for("text:a000").unwrap();
+    let ed = captured.lock().unwrap().clone().expect("session mounted");
+
+    // Select all and explicitly request scroll_into_view() on the AllSelection.
+    {
+        let st = ed.state();
+        let mut tr = st.tr();
+        tr.set_selection(nsh_base::rich_editor::state::AllSelection::new(st.doc()).into());
+        tr.scroll_into_view();
+        ed.dispatch(tr).unwrap();
+    }
+    let editor = node(&app, "resizable").bounds;
+    let _ = wait_in_view(&mut app, "a399", editor, 0.0);
+
+    // Manually scroll back to the top so a399 leaves the mounted window.
+    app.scroll("id:resizable", px(-12000.0)).unwrap();
+    app.wait_until(
+        "a000 visible after manual scroll",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == "a000")
+                    && n.bounds.top() >= px(-0.5)
+                    && n.bounds.bottom() <= px(120.5)
+            })
+        },
+    )
+    .expect("manual scroll should return to top");
+    assert!(
+        !app.shows("a399"),
+        "a399 should unmount after scrolling back to top"
+    );
+
+    // Trigger a viewport relayout: a000 must stay visible (not yanked to a399).
+    app.set_viewport(Size::new(px(400.0), px(150.0))).unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    assert!(
+        app.shows("a000") && !app.shows("a399"),
+        "viewport relayout yanked scroll back to AllSelection end"
+    );
+}
+
+/// A reverse `CellSelection` (anchor far below, head at the top row) must keep
+/// the head cell in view rather than scrolling down to the selection's bounding
+/// box bottom.
+#[test]
+fn reverse_cell_selection_scrolls_to_head_cell() {
+    let rows: Vec<Value> = (0..10)
+        .map(|i| {
+            json!({
+                "type": "tableRow",
+                "content": [{
+                    "type": "tableCell",
+                    "content": [{"type": "paragraph", "content": [{"type": "text", "text": format!("r{i:02}")}]}]
+                }]
+            })
+        })
+        .collect();
+    let doc = json!({"type": "doc", "content": [{"type": "table", "content": rows}]});
+    let captured = Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(90.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ResizableEditor>(
+            move || {
+                let manager = nsh_base::rich_editor::extensions::ExtensionManager::with_core(vec![
+                    nsh_base::rich_editor::extensions::kit::starter_kit(),
+                    nsh_base::rich_editor::extensions::kit::table_kit(),
+                ])
+                .unwrap();
+                let schema = manager.schema().clone();
+                let parsed = schema.node_from_json(&doc).unwrap();
+                let state = EditorState::create(
+                    EditorStateConfig::new(schema)
+                        .doc(parsed)
+                        .plugins(manager.plugins()),
+                )
+                .unwrap();
+                let sess = EditorSession::new(state, NodeViews::new());
+                *capture.lock().unwrap() = Some(sess.clone());
+                ResizableEditorProps {
+                    session: Some(sess),
+                }
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.wait_for("text:r00").unwrap();
+    let ed = captured.lock().unwrap().clone().expect("session mounted");
+    let editor = node(&app, "resizable").bounds;
+    let initial_r00 = text_bounds(&app, "r00");
+    assert!(
+        initial_r00.top() >= editor.top() - px(0.5)
+            && initial_r00.bottom() <= editor.bottom() + px(0.5),
+        "r00 should start inside viewport: {initial_r00:?} vs {editor:?}"
+    );
+
+    // Build a reverse CellSelection: anchor on last row (r09), head on first row (r00).
+    {
+        let st = ed.state();
+        let doc_node = st.doc();
+        let table = doc_node.child(0);
+        let mut cell_positions = Vec::new();
+        let mut pos = 1; // inside table, before row 0
+        for row_idx in 0..table.child_count() {
+            let row = table.child(row_idx);
+            cell_positions.push(pos + 1); // before cell 0 in this row
+            pos += row.node_size();
+        }
+        let anchor_cell = doc_node.resolve(cell_positions[9]).unwrap();
+        let head_cell = doc_node.resolve(cell_positions[0]).unwrap();
+        let sel =
+            nsh_base::rich_editor::tables::CellSelection::new(anchor_cell, head_cell).unwrap();
+        let mut tr = st.tr();
+        tr.set_selection(sel.into());
+        tr.scroll_into_view();
+        ed.dispatch(tr).unwrap();
+    }
+
+    app.wait(Duration::from_millis(60)).unwrap();
+    let after_r00 = text_bounds(&app, "r00");
+    assert!(
+        after_r00.top() >= editor.top() - px(0.5)
+            && after_r00.bottom() <= editor.bottom() + px(0.5),
+        "reverse CellSelection must keep head cell r00 in view: {after_r00:?} vs {editor:?}"
+    );
+}
+
+/// When a scroll-into-view request cannot resolve a target rect (for example,
+/// a custom NodeView omits its editable content slot), `pending` must be
+/// cleared so a later manual scroll, reveal, and live viewport resize do not
+/// yank the scroll view back to the old caret.
+#[test]
+fn unresolvable_scroll_target_clears_pending_before_manual_scroll_and_resize() {
+    use nsh_base::rich_editor::state::{Decoration, Selection};
+
+    struct ConditionalSlot;
+
+    impl NodeView for ConditionalSlot {
+        fn create(&self, cx: &NodeViewCx, node: &Node) -> AnyElement {
+            if node.text_content() == "hidden19" {
+                // Deliberately omit `cx.take_content()` so `scroll_target_rect`
+                // returns `None` while this block is collapsed.
+                view().h(px(24.0)).into_element()
+            } else {
+                view().children(cx.take_content()).into_element()
+            }
+        }
+
+        fn update(&self, _node: &Node, _decorations: &[Decoration]) -> bool {
+            false
+        }
+
+        fn editable_content_slot(&self) -> bool {
+            true
+        }
+    }
+
+    let mut labels: Vec<String> = (0..19).map(|i| format!("row{i:02}")).collect();
+    labels.push("hidden19".to_owned());
+    let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
+    let doc = paragraphs(&refs);
+
+    let captured: Arc<std::sync::Mutex<Option<EditorSession>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let capture = captured.clone();
+    let mut config = EngineConfig {
+        viewport: Size::new(px(400.0), px(120.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<ResizableEditor>(
+            move || {
+                let schema = schema();
+                let parsed = schema.node_from_json(&doc).unwrap();
+                let state = EditorState::create(
+                    EditorStateConfig::new(schema.clone())
+                        .doc(parsed)
+                        .plugins(starter::plugins(&schema)),
+                )
+                .unwrap();
+                let sess = EditorSession::new(
+                    state,
+                    NodeViews::new().with("paragraph", Arc::new(ConditionalSlot)),
+                );
+                *capture.lock().unwrap() = Some(sess.clone());
+                ResizableEditorProps {
+                    session: Some(sess),
+                }
+            },
+        ))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.apple_keyboard = false;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.wait_for("text:Ready").unwrap();
+    app.wait_for("text:row00").unwrap();
+    let ed = captured.lock().unwrap().clone().expect("session mounted");
+
+    // 1. Scroll down first, then request scroll_into_view on a selection inside
+    // the collapsed block whose `scroll_target_rect` is `None`.
+    app.scroll("id:resizable", px(1000.0)).unwrap();
+    app.wait(Duration::from_millis(40)).unwrap();
+    let last_pos = {
+        let st = ed.state();
+        let doc_node = st.doc();
+        let mut pos = 0;
+        for i in 0..19 {
+            pos += doc_node.child(i).node_size();
+        }
+        pos + 1 // inside paragraph 19 ("hidden19")
+    };
+    {
+        let st = ed.state();
+        let mut tr = st.tr();
+        let rp = tr.doc().resolve(last_pos).unwrap();
+        tr.set_selection(Selection::near(&rp, 1));
+        tr.scroll_into_view();
+        ed.dispatch(tr).unwrap();
+    }
+    app.wait(Duration::from_millis(60)).unwrap();
+
+    // 2. User manually scrolls back to row00 at the top.
+    app.scroll("id:resizable", px(-1000.0)).unwrap();
+    app.wait_until(
+        "row00 visible after manual scroll",
+        Duration::from_secs(5),
+        |s| {
+            s.layout_nodes().into_iter().any(|n| {
+                n.text.as_ref().is_some_and(|t| t.text.text == "row00")
+                    && n.bounds.top() >= px(-0.5)
+                    && n.bounds.bottom() <= px(120.5)
+            })
+        },
+    )
+    .expect("manual scroll should return to top");
+    let before_top = text_bounds(&app, "row00").top();
+
+    // 3. Reveal paragraph 19's slot without requesting a scroll (its text now
+    // lays out so `caret_rect` becomes `Some`, which would snap down if
+    // `pending` had lingered).
+    {
+        let st = ed.state();
+        let mut tr = st.tr();
+        tr.insert_text("shown19", Some(last_pos), Some(last_pos + "hidden19".len()));
+        ed.dispatch(tr).unwrap();
+    }
+    app.wait(Duration::from_millis(60)).unwrap();
+
+    // 4. Repeated live viewport resizes must keep row00 anchored at the top.
+    let mut prev_height = node(&app, "resizable").bounds.size.height;
+    for h in [150.0, 100.0, 140.0, 120.0] {
+        app.set_viewport(Size::new(px(400.0), px(h))).unwrap();
+        app.wait(Duration::from_millis(20)).unwrap();
+        let now_height = node(&app, "resizable").bounds.size.height;
+        assert!(
+            (now_height - prev_height).0.abs() > 5.0,
+            "editor height did not follow viewport resize to {h}: stayed at {now_height:?}"
+        );
+        prev_height = now_height;
+        let now_top = text_bounds(&app, "row00").top();
+        assert!(
+            (now_top - before_top).0.abs() < 1.0,
+            "live resize to height {h} snapped away from row00 after unresolvable target: {before_top:?} -> {now_top:?}"
+        );
+    }
 }

@@ -519,6 +519,7 @@ export function Launcher(props: {
       }),
   );
   const input = signal<InputRef | undefined>(undefined);
+  const inputFocused = signal(false);
   const syncedValue = signal<string | null>(null);
   const refocus = () => input()?.focus();
   // A tool can be entered from a result row while the query does not have focus.
@@ -683,15 +684,21 @@ export function Launcher(props: {
     cleanup(keymap.bind('escape', props.leave, { when: 'always' }));
   });
   effect(() => {
-    const node = input();
-    if (!node || props.scope() === null || props.page() !== null || menuOpen() || confirm()) return;
+    if (
+      !inputFocused() ||
+      props.scope() === null ||
+      props.page() !== null ||
+      menuOpen() ||
+      confirm()
+    )
+      return;
     cleanup(
       keymap.bind(
         'backspace',
         () => {
           if (query() === '') props.leave();
         },
-        { when: 'always', within: node, passThrough: true },
+        { when: 'always', passThrough: true },
       ),
     );
   });
@@ -754,6 +761,7 @@ export function Launcher(props: {
           selection: voiceRange,
           setSelection: voiceRange.set,
           composing,
+          focused: inputFocused,
         })
       : null;
   });
@@ -824,6 +832,7 @@ export function Launcher(props: {
   cleanup(() => voice.cancel());
   const actionQuery = signal('');
   const actionInput = signal<InputRef | null>(null);
+  const actionFocused = signal(false);
   const actionComposing = signal(false);
   const activeAction = signal(0);
   const choices = signal<readonly QuickAction[]>([]);
@@ -898,25 +907,23 @@ export function Launcher(props: {
   });
   cleanup(() => props.overlay.set(false));
   effect(() => {
-    const node = input();
     if (props.page() || confirm() || composing() || actionComposing()) return;
     cleanup(keymap.bind('mod+k', () => setMenu(!menuOpen()), { when: 'always' }));
-    if (!node) return;
     if (menuOpen()) {
       cleanup(keymap.bind('escape', () => setMenu(false), { when: 'always' }));
-      const within = actionInput();
-      if (within) {
+      if (actionFocused()) {
         const move = (delta: number) =>
           activeAction.set(
             Math.max(0, Math.min(visibleActions().length - 1, activeAction() + delta)),
           );
-        const opts = { within, when: 'always', repeat: true } as const;
+        const opts = { when: 'always', repeat: true } as const;
         cleanup(keymap.bind('up', () => move(-1), opts));
         cleanup(keymap.bind('down', () => move(1), opts));
       }
       return;
     }
-    const options = { when: 'always', within: node } as const;
+    if (!inputFocused()) return;
+    const options = { when: 'always' } as const;
     cleanup(keymap.bind('up', () => navigate(-1), { ...options, repeat: true }));
     cleanup(keymap.bind('down', () => navigate(1), { ...options, repeat: true }));
     cleanup(
@@ -941,9 +948,9 @@ export function Launcher(props: {
     );
   });
   effect(() => {
-    const node = input();
-    if (!node || props.page() || confirm() || composing() || actionComposing()) return;
+    if (props.page() || confirm() || composing() || actionComposing()) return;
     const inMenu = menuOpen();
+    if (!inMenu && !inputFocused()) return;
     for (let i = 0; i < 9; i++)
       cleanup(
         keymap.bind(
@@ -952,7 +959,7 @@ export function Launcher(props: {
             inMenu
               ? selectAction(visibleActions().find(({ slot }) => slot === i)?.action)
               : runNumbered(i),
-          inMenu ? { when: 'always' } : { when: 'always', within: node },
+          { when: 'always' },
         ),
       );
   });
@@ -1045,6 +1052,8 @@ export function Launcher(props: {
           </If>
           <Input
             ref={input.set}
+            onFocus={() => inputFocused.set(true)}
+            onBlur={() => inputFocused.set(false)}
             onLayout={() => {
               if (!returningFromSettings) return;
               returningFromSettings = false;
@@ -1355,6 +1364,8 @@ export function Launcher(props: {
                 <View style={{ justifyContent: 'center', marginBottom: 4 }}>
                   <Input
                     ref={actionInput.set}
+                    onFocus={() => actionFocused.set(true)}
+                    onBlur={() => actionFocused.set(false)}
                     autoFocus
                     accessibilityLabel={tr('Search actions')}
                     placeholder={tr('Search actions')}

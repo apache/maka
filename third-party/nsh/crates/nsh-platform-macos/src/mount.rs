@@ -59,6 +59,10 @@ pub(crate) struct Mounter {
     /// The pictures of the batch's texts the engine thread painted
     /// ([`crate::text::prerender`]), until their items are applied.
     pub(crate) rasters: crate::text::Rasters,
+    /// The inputs whose value from JS this batch dropped as stale: a
+    /// selection JS set with it in the batch is stale too (its offsets are
+    /// for the text JS had, not for what the user typed since).
+    stale_values: Vec<NodeId>,
 }
 
 /// The time a frame spends releasing deleted views ([`release_later`]).
@@ -84,6 +88,7 @@ impl Mounter {
             drawn: RefCell::default(),
             released: Rc::default(),
             rasters: crate::text::Rasters::default(),
+            stale_values: Vec::new(),
         }
     }
 
@@ -310,6 +315,20 @@ impl Mounter {
     /// subtree leaves its window with its root alone.
     pub(crate) fn begin_batch(&mut self, items: &[MountItem]) {
         self.batching.set(true);
+        // The cells of the batch (#2066): their role comes after their
+        // `Insert`, as the mount is bottom-up.
+        crate::view::CELL_IDS.with_borrow_mut(|ids| {
+            ids.clear();
+            for item in items {
+                if let MountItem::ViewProps { id, props } = item {
+                    if props.accessibility.role == nsh_core::AccessibilityRole::Cell {
+                        ids.insert(*id);
+                    } else {
+                        ids.remove(id);
+                    }
+                }
+            }
+        });
         self.deleting.clear();
         self.deleting
             .extend(items.iter().filter_map(|item| match item {
@@ -321,12 +340,14 @@ impl Mounter {
     /// The batch is applied.
     pub(crate) fn end_batch(&mut self, surface: &Rc<Surface>) {
         self.batching.set(false);
+        crate::view::CELL_IDS.with_borrow_mut(|ids| ids.clear());
         // Pictures of items the batch did not apply (their views gone).
         self.rasters = crate::text::Rasters::default();
         self.draw_shown();
         crate::view::compact_gone_leaves();
         self.deleting.clear();
         self.layout_animation = None;
+        self.stale_values.clear();
         crate::navigation::end_batch(surface);
         crate::input::release_hidden_focus(surface);
         crate::system::end_batch(surface);
@@ -342,7 +363,6 @@ impl Mounter {
             }
         }
         crate::text_input::end_batch(surface);
-        surface.control(|control| control.set_focus_path(crate::input::focus_path(surface)));
         release_later(surface, &self.released);
     }
 
@@ -436,6 +456,7 @@ impl Mounter {
             MountItem::Delete { id } => {
                 self.terminal_windows.remove(id);
                 crate::file_drop::deleted(surface, *id);
+                crate::input::deleted(surface, *id);
                 if let Some(view) = self.views.remove(id) {
                     crate::text_input::removing(surface, &view);
                     crate::access::deleted(&view);
@@ -506,8 +527,12 @@ impl Mounter {
                 }
                 let old = std::mem::replace(&mut view.state_mut().frame, *frame);
                 // Plain views go through `place_shown`, which needs no
-                // answer from anything they contain.
+                // answer from anything they contain. Not a view never
+                // placed: left at its parent's origin, what it holds would
+                // show over the view there (a virtual list's new cell over
+                // its first row) until the resize ends.
                 if self.live_resize
+                    && view.placed_once()
                     && self.layout_animation.is_none()
                     && matches!(view.kind(), ViewKind::View | ViewKind::Text)
                     && view.state().live.is_none()
@@ -559,6 +584,8 @@ impl Mounter {
                 crate::transition::style_changed(surface, view, &old);
                 view.moved();
                 crate::decor::style_changed(view, &old);
+                // A leaf that gets a decoration becomes a view (#2066).
+                view.settle_leaf();
                 crate::access::style_changed(view, &old);
             }
             MountItem::Text {
@@ -713,8 +740,11 @@ impl Mounter {
                 }
             }
             MountItem::InputValue { id, text, count } => {
-                if let Some(view) = self.get(*id) {
-                    crate::text_input::value(view, text, *count);
+                let stale = self
+                    .get(*id)
+                    .is_some_and(|view| crate::text_input::value(view, text, *count));
+                if stale {
+                    self.stale_values.push(*id);
                 }
             }
             MountItem::InputContent { id, content } => {
@@ -812,16 +842,20 @@ impl Mounter {
                 Some(view) if id != ROOT_ID => crate::input::focus_control(surface, view),
                 _ => {}
             },
+            // A view that is not an input lets go of its own focus only: an
+            // input editing elsewhere (a dialog's field that just took the
+            // focus) keeps it. The root (`dismiss_keyboard`) ends any
+            // editing.
             Command::Blur => match view {
                 Some(view) if view.kind() == ViewKind::Input => crate::text_input::blur(view),
-                Some(view) if id != ROOT_ID => {
-                    crate::input::blur_control(surface, view);
-                    crate::text_input::blur_all(surface);
-                }
-                _ => crate::text_input::blur_all(surface),
+                Some(view) if id != ROOT_ID => crate::input::blur_control(surface, view),
+                _ if id == ROOT_ID => crate::text_input::blur_all(surface),
+                _ => {}
             },
             Command::SetSelection { start, end } => {
-                if let Some(view) = view {
+                if let Some(view) = view
+                    && !self.stale_values.contains(&id)
+                {
                     crate::text_input::set_selection(view, *start, *end);
                 }
             }
@@ -904,7 +938,12 @@ impl crate::sight::Tree for MounterViews<'_> {
     }
 
     fn parent(&self, node: &NodeId) -> Option<NodeId> {
-        let parent = self.0.get(node)?.parent_id()?;
+        let view = self.0.get(node)?;
+        // An overlay in a panel of its own is the top of what shows there.
+        if crate::popup::any_open() && crate::popup::adopted(view) {
+            return None;
+        }
+        let parent = view.parent_id()?;
         self.0.contains_key(&parent).then_some(parent)
     }
 

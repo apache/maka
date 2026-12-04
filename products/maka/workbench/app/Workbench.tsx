@@ -32,7 +32,7 @@ import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
 import { C, lineWidth, radius } from './ui';
 import { tr } from './locale';
 import { dialogTop, inlineTitleBar, PANEL_INSET, topChromeBar, windowDrag } from './chrome';
-import { WindowDialog } from './ModalDialog';
+import { hasOpenModalSurface, WindowDialog } from './ModalDialog';
 
 const CELL = 8;
 const CENTER_DOCK_WIDTH = 72 * CELL;
@@ -121,8 +121,13 @@ export function Workbench(props: {
   const room = () => (fullscreen() ? 0 : sidePaneRoom(browser(), preview(), cardWidth()));
   const visibleSideCount = () => Math.min(room(), props.sides?.().length ?? 0);
   const cardAtRight = () => !preview() && visibleSideCount() === 0;
-  let unbindFullscreen: (() => void) | undefined;
-  cleanup(() => unbindFullscreen?.());
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    return keymap.bind('shift+mod+f', () => {
+      if (preview()) props.togglePreviewFullscreen?.();
+    });
+  });
   const centerMin = () =>
     isCompactViewport() ? Math.min(CENTER_MIN, Math.max(0, available())) : CENTER_MIN;
   const compactCard = () => isCompactViewport() && card() !== null;
@@ -205,18 +210,8 @@ export function Workbench(props: {
     inset() * (browser() ? 1 : 2);
   return (
     <View
-      ref={(node) => {
-        unbindFullscreen?.();
-        unbindFullscreen = node
-          ? keymap.bind(
-              'shift+mod+f',
-              () => {
-                if (preview()) props.togglePreviewFullscreen?.();
-              },
-              { within: node },
-            )
-          : undefined;
-      }}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{ flex: 1, flexDirection: 'row', minHeight: 0 }}
     >
       <ResizablePanelGroup

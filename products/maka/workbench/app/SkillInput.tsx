@@ -64,8 +64,11 @@ export function SkillInput(props: Props) {
   const height = signal(bodyTextStyle.lineHeight);
   let alive = true;
   let frame: ReturnType<typeof requestAnimationFrame> | undefined;
+  const focused = signal(false);
   const captureKeys = signal<{ key: string; fallback: boolean }[]>([]);
   const bindings = new Map<object, Binding>();
+  const keymapBindings = new Map<object, Binding>();
+  const keymapRevision = signal(0);
   const refreshKeys = () => {
     const current = new Map<string, Binding>();
     for (const binding of bindings.values()) current.set(binding.key, binding);
@@ -80,19 +83,35 @@ export function SkillInput(props: Props) {
   cleanup(() => {
     alive = false;
     bindings.clear();
+    keymapBindings.clear();
     if (frame !== undefined) cancelAnimationFrame(frame);
+  });
+  effect(() => {
+    keymapRevision();
+    if (!focused()) return;
+    for (const binding of keymapBindings.values()) {
+      const { fallback: _, ...rest } = binding.options ?? {};
+      cleanup(
+        keymap.bind(binding.key, binding.action, { when: 'always', overFocused: true, ...rest }),
+      );
+    }
   });
   effect(() => {
     props.readonly;
     untracked(refreshKeys);
   });
   const bindKey = (key: string, action: () => void, options?: EditorKeyOptions) => {
-    const target = native()?.node;
     // These keystrokes reach the native input instead of RichEditor's key table.
-    if (key === 'mod+v' || key === 'alt+v' || key === 'tab')
-      return target
-        ? keymap.bind(key, action, { when: 'always', within: target, ...options })
-        : () => {};
+    if (key === 'mod+v' || key === 'alt+v' || key === 'tab') {
+      const ticket = {};
+      keymapBindings.set(ticket, { key, action, options });
+      untracked(() => keymapRevision.set(keymapRevision() + 1));
+      return () => {
+        if (!alive) return;
+        keymapBindings.delete(ticket);
+        untracked(() => keymapRevision.set(keymapRevision() + 1));
+      };
+    }
     const ticket = {};
     bindings.set(ticket, { key, action, options });
     untracked(refreshKeys);
@@ -223,8 +242,14 @@ export function SkillInput(props: Props) {
         onSubmit={props.onSubmit}
         onKey={key}
         onPasteFiles={props.onPaste}
-        onFocus={props.onFocus}
-        onBlur={props.onBlur}
+        onFocus={() => {
+          focused.set(true);
+          props.onFocus?.();
+        }}
+        onBlur={() => {
+          focused.set(false);
+          props.onBlur?.();
+        }}
       />
     </View>
   );

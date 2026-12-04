@@ -502,7 +502,7 @@ thread_local! {
 fn RecycledRegions() -> impl IntoElement {
     let count = signal(3_usize);
     NATIVE_COUNT.with(|saved| saved.set(Some(count)));
-    virtual_list(
+    list(
         move || count.get(),
         |at| {
             let row = at.index();

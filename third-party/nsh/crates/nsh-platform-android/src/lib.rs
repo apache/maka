@@ -66,7 +66,7 @@ pub fn set_ui_sets(sets: Vec<nsh_core::element::Registry>) {
 }
 
 /// The UI sets engines serve: [`set_ui_sets`]'s, else those of an app
-/// library built with [`ui_sets!`], else `nsh/base`.
+/// library built with [`ui_sets!`], else [`fallback_sets`].
 fn ui_sets() -> Vec<nsh_core::element::Registry> {
     if let Some(sets) = UI_SETS.read().unwrap_or_else(|e| e.into_inner()).clone() {
         return sets;
@@ -79,7 +79,23 @@ fn ui_sets() -> Vec<nsh_core::element::Registry> {
         let sets: fn() -> Vec<nsh_core::element::Registry> = unsafe { std::mem::transmute(app) };
         return sets();
     }
+    fallback_sets()
+}
+
+/// `nsh/base` for a library that exports no sets: every part for JS apps,
+/// which make components by name. A Rust app always exports its sets
+/// ([`ui_sets!`]), so without `js` only the core part is registered and the
+/// linker can drop the components the app never makes.
+#[cfg(feature = "js")]
+fn fallback_sets() -> Vec<nsh_core::element::Registry> {
     vec![nsh_base::registry()]
+}
+
+#[cfg(not(feature = "js"))]
+fn fallback_sets() -> Vec<nsh_core::element::Registry> {
+    vec![nsh_base::registry_of([
+        nsh_base::parts::core as nsh_base::parts::Part
+    ])]
 }
 
 /// Returns the crate component registration callback exported via [`components!`].

@@ -276,9 +276,7 @@ function App(
     const root = target();
     return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
   };
-  const sidebarExpanded = signal(
-    saved?.sidebarExpanded ?? !(platform.os === 'web' && isCompactViewport()),
-  );
+  const sidebarExpanded = signal(isCompactViewport() ? false : (saved?.sidebarExpanded ?? true));
   let wasCompact = isCompactViewport();
   effect(() => {
     const compactNow = isCompactViewport();

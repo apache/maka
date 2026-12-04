@@ -15,9 +15,9 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Props)]
 pub struct ToolbarProps {
     /// The direction its items run (default `"horizontal"`): the arrow
-    /// keys that move along it (Left and Right, or Up and Down) and the
-    /// direction it lays its children out in (a row, or a column). Read
-    /// when the toolbar is made.
+    /// keys that move along it (Left and Right, or Up and Down), the
+    /// direction it lays its children out in (a row, or a column) and the
+    /// orientation screen readers report. Read when the toolbar is made.
     #[prop(default = Axis::Horizontal)]
     pub axis: Prop<Axis>,
     /// Every item of the toolbar is disabled, whatever its own `disabled`:
@@ -69,6 +69,7 @@ pub fn Toolbar(props: ToolbarProps, _cx: Scope<NoEvent>) -> impl IntoElement {
         .when(axis == Axis::Horizontal, |v| v.flex_row())
         .role(AccessibilityRole::Toolbar)
         .optional_label(props.accessibility_label)
+        .accessibility_orientation(Some(axis))
         .child(props.children)
 }
 

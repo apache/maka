@@ -15,6 +15,8 @@ Toast 是在应用上方显示一段时间的简短消息："已复制"、"草�
 
 外观和内容属于应用，在任意位置显示 toast 的便捷函数也属于应用：应用在这些部分之上构建自己的 `toast(...)`，就像 gallery（`examples/gallery/toast.tsx`）那样，也像 GPUI Kit 的通知构建在 `gpui-base` 的 toast 之上。
 
+按设备习惯放置 toast。有指针时，toast 是底部角落的卡片，从下方进入，横向滑动关闭。在手机和平板上，把 toast 显示为安全区底部、底部工具栏上方的通栏胶囊（`placement="bottomCenter"`，浮层贴 `bottom` 并加上 `safeArea().bottom` 和工具栏高度）：两端全圆角，浅色玻璃背景加柔和阴影，左边是类型图标和标题，右边是操作（如撤销）。它从下方升起，下一个在最新的后面露出一条，向下滑动关闭（`swipeDirection="down"`）。gallery 和本页的演示按 `platform.desktop` 切换。
+
 ```tsx tabs
 import { Overlay, signal, Text, safeArea } from "nsh";
 import { Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";

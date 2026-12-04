@@ -24,7 +24,7 @@ use rustc_hash::FxHashMap;
 use tokio::runtime::Handle;
 
 use crate::{
-    Command, Dialog, NodeId, ROOT_ID, StatusBarSetting,
+    AlertDialogRequest, Command, NodeId, ROOT_ID, StatusBarSetting,
     geometry::{DevicePixels, Size},
     time::Instant,
 };
@@ -65,10 +65,13 @@ pub(crate) enum Action {
     Command(NodeId, Command),
     /// The keyboard focus back to node `to` as `from` closes, unless the
     /// commit it goes out with moves it anywhere out of `from`
-    /// ([`super::ElementRef::focus_back`]).
+    /// ([`super::ElementRef::focus_back`]). With `past`, to the stop after
+    /// `to` in the Tab order (`Some(true)`) or before it (`Some(false)`)
+    /// instead ([`super::ElementRef::focus_past`]).
     FocusBack {
         to: NodeId,
         from: Option<NodeId>,
+        past: Option<bool>,
     },
     /// A popup that gives the keyboard focus back to node `to` opens: the
     /// core notes the focus and the input it opens with
@@ -77,7 +80,7 @@ pub(crate) enum Action {
         to: NodeId,
     },
     /// A dialog; its answer resolves the slot.
-    Dialog(Dialog, Rc<RefCell<Output<DialogReply>>>),
+    Dialog(AlertDialogRequest, Rc<RefCell<Output<DialogReply>>>),
     /// Close the dialog whose answer resolves the slot, answering it as
     /// dismissed ([`DialogCloser::close`]).
     CloseDialog(Rc<RefCell<Output<DialogReply>>>),
@@ -162,6 +165,12 @@ pub(crate) enum Action {
         Option<bool>,
         AnswerSlot<Result<bool, crate::desktop::LaunchAtLoginError>>,
     ),
+    /// The distance overlays without a `margin` keep from the window's
+    /// edges ([`crate::element::set_snap_to_window_margin`]).
+    SnapToWindowMargin(crate::geometry::Points),
+    /// Chooses the application menu's item `id`, as the platform reports
+    /// a choice of its menu bar ([`super::desktop::choose_application_menu_item`]).
+    ChooseMenuItem(u32),
     /// The next link the system hands the app ([`crate::url_scheme`])
     /// resolves the slot, those that came before first; every slot waiting
     /// then gets it. The task that asks, if any, is the listener: one that
@@ -232,6 +241,9 @@ pub(crate) enum Action {
     /// A hint overlay's delay is over with the pointer on its anchor: it
     /// shows.
     Hint(NodeId),
+    /// A shared element's move has settled: the views it lifted above
+    /// their siblings go back.
+    SharedSettled(NodeId),
     /// The start of the next display frame resolves the slot.
     Frame(AnswerSlot<Instant>),
     /// Sets the app's appearance.

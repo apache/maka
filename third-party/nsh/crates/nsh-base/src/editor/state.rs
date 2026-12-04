@@ -14,9 +14,9 @@ use nsh_core::geometry::{Bounds, Point as Pt, Points, Size, px};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
 use super::{
-    EditorDecoration, EditorDiagnostic, EditorDiagnosticSeverity, EditorDiagnosticTag,
-    EditorGutterPlacement, EditorPosition, EditorSearch, EditorSearchResult, EditorSelection,
-    app_highlight,
+    EditorBlock, EditorBlockPlacement, EditorDecoration, EditorDiagnostic,
+    EditorDiagnosticSeverity, EditorDiagnosticTag, EditorGutterPlacement, EditorPosition,
+    EditorSearch, EditorSearchResult, EditorSelection, app_highlight,
     buffer::{Buffer, Change},
     commands::{EditOptions, Editing},
     diagnostics::{self, Mark},
@@ -237,6 +237,15 @@ pub(crate) struct RulerMark {
 /// A rectangle to draw, in the coordinates of the rows' box.
 pub(crate) type Rect = Bounds<Points>;
 
+/// A block of the app's in view: the block as the app gave it, and its
+/// place in the rows' box.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShownBlock {
+    pub(crate) block: EditorBlock,
+    pub(crate) top: Points,
+    pub(crate) height: Points,
+}
+
 /// What an input method is composing and where it shows: in the primary
 /// caret's display row, at the caret, before the commit puts it in the
 /// text.
@@ -328,6 +337,9 @@ pub(crate) struct State {
     /// The editor has the focus: only then does a selection bring a
     /// replaced range's text back.
     focused: bool,
+    /// The app's blocks as it gave them (the first of an id), by the index
+    /// the display map's blocks carry.
+    pub(crate) block_items: Vec<EditorBlock>,
     /// The built-in highlighting on (`highlighting`).
     pub(crate) highlighting: bool,
     pub(crate) search: Option<EditorSearch>,
@@ -411,6 +423,7 @@ impl State {
             touched: Vec::new(),
             labels_dirty: false,
             focused: false,
+            block_items: Vec::new(),
             highlighting: true,
             search: None,
             matches: Vec::new(),
@@ -564,6 +577,10 @@ impl State {
         // lines the edit touched are laid out again with them.
         if self.has_fonts {
             self.display.carry_runs(changes);
+        }
+        // The blocks keep to their lines before the lines are laid out again.
+        if self.display.has_blocks() {
+            self.display.carry_blocks(&self.buffer, changes);
         }
         // The labels move with their text before the lines are laid out
         // again; which show is worked out once the selections are known.
@@ -1007,8 +1024,9 @@ impl State {
         )
     }
 
-    /// How many rows a page moves: the viewport's height in rows, less
-    /// one kept for context.
+    /// How tall a page is in rows of a line's height: the viewport's
+    /// height less a line kept for context. A page moves by that height,
+    /// taller rows and blocks counted.
     pub(crate) fn page_rows(&self, viewport: Points) -> usize {
         ((viewport.0 / self.line_height().0.max(1.0)) as usize)
             .saturating_sub(1)
@@ -1357,6 +1375,41 @@ impl State {
         // After the fonts: a label is drawn in the font around it.
         self.labels_dirty = true;
         self.sync_labels();
+    }
+
+    /// Sets the app's blocks (`blocks`): the first of each id. Whether
+    /// anything changed: the blocks, or the rows' places.
+    pub(crate) fn set_blocks(&mut self, items: Vec<EditorBlock>) -> bool {
+        let mut ids: FxHashSet<nsh_core::element::SharedString> = FxHashSet::default();
+        let items: Vec<EditorBlock> = items
+            .into_iter()
+            .filter(|b| ids.insert(b.id.clone()))
+            .collect();
+        let blocks = items.iter().enumerate().map(|(item, b)| {
+            let above = b.placement == EditorBlockPlacement::Above;
+            (b.line as usize, above, b.height.0, item)
+        });
+        let placed = self.display.set_blocks(&self.buffer, blocks);
+        let changed = items != self.block_items;
+        self.block_items = items;
+        placed || changed
+    }
+
+    /// The blocks beside display rows `rows` (the rows in view): each one
+    /// as the app gave it, with its place in the rows' box.
+    pub(crate) fn shown_blocks(&self, rows: Range<usize>) -> Vec<ShownBlock> {
+        self.display
+            .blocks_in(rows)
+            .into_iter()
+            .filter_map(|placed| {
+                let block = self.block_items.get(placed.item)?;
+                Some(ShownBlock {
+                    block: block.clone(),
+                    top: placed.top,
+                    height: placed.height,
+                })
+            })
+            .collect()
     }
 
     // Replacing decorations.
@@ -1914,6 +1967,25 @@ impl State {
             out.push((space * (level * tab) as f32, first..rows.end));
         }
         out.retain(|(_, r)| !r.is_empty());
+        // A guide stops at a block and goes on past it: the block is not
+        // text.
+        if self.display.has_blocks() {
+            out = out
+                .into_iter()
+                .flat_map(|(x, rows)| {
+                    let mut pieces = Vec::new();
+                    let mut start = rows.start;
+                    for row in rows.start + 1..rows.end {
+                        if self.display.room_before(row) {
+                            pieces.push((x, start..row));
+                            start = row;
+                        }
+                    }
+                    pieces.push((x, start..rows.end));
+                    pieces
+                })
+                .collect();
+        }
         out
     }
 
@@ -3328,5 +3400,164 @@ mod tests {
                 size: px(26.0),
             })
         );
+    }
+
+    // Blocks.
+
+    fn block(id: &'static str, line: u32, height: f32) -> EditorBlock {
+        EditorBlock::new(id, line, px(height))
+    }
+
+    /// "ab\ncd\nef" with a block 50 tall below line 0.
+    fn blocked() -> State {
+        let mut st = state("ab\ncd\nef");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        st
+    }
+
+    fn run(st: &mut State, command: crate::editor::commands::Command) {
+        st.editing(10, |e| e.run(command));
+    }
+
+    #[test]
+    fn carets_and_selections_pass_a_block_by() {
+        use crate::editor::commands::Command;
+
+        let mut st = blocked();
+        // Down from line 0 lands on line 1, below the block, as across no
+        // row; its caret is a row tall.
+        st.selections = Selections::single(Selection::caret(1));
+        run(&mut st, Command::Down { select: false });
+        assert_eq!(st.primary_head(), 4);
+        assert_eq!(st.caret_box(4), (Pt::new(px(8.0), px(70.0)), px(20.0)));
+        run(&mut st, Command::Up { select: false });
+        assert_eq!(st.primary_head(), 1);
+        // A selection across it marks the rows' text only, and copies the
+        // text alone.
+        st.selections = Selections::single(Selection::new(0, 5));
+        let rects = st.selection_rects(0..3);
+        assert_eq!(rects.len(), 2);
+        assert_eq!(
+            (rects[0].origin.y, rects[0].size.height),
+            (px(0.0), px(20.0))
+        );
+        assert_eq!(
+            (rects[1].origin.y, rects[1].size.height),
+            (px(70.0), px(20.0))
+        );
+        assert_eq!(st.editing(10, |e| e.copy()), ("ab\ncd".to_owned(), false));
+        // The rows' box holds the block's room.
+        assert_eq!(st.content_size().height, px(110.0));
+        // A press in the room is the block's: the state's rows say no
+        // row's text is there.
+        assert!(st.display.in_block_room(px(40.0)));
+    }
+
+    #[test]
+    fn a_press_in_a_blocks_room_lands_on_the_row_beside_it() {
+        // Line 0 wraps into two rows, with a block 10 tall above it and one
+        // 30 tall below it.
+        let mut st = state("aaaa bbbb cccc\nxy");
+        st.display.set_wrap_width(Some(px(80.0)));
+        st.relayout();
+        assert!(st.set_blocks(vec![
+            EditorBlock::above("top", 0, px(10.0)),
+            EditorBlock::below("under", 0, px(30.0)),
+        ]));
+        assert_eq!(st.display.row_top(0), px(10.0));
+        assert_eq!(st.display.row_top(1), px(30.0));
+        assert_eq!(st.display.row_top(2), px(80.0));
+        // Above the line: on its first row, at the pointer's x (two
+        // characters in), as a GPUI Kit spacer's row is.
+        assert!(st.display.in_block_room(px(5.0)));
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(5.0))), 2);
+        // Below it: on its last row, at the pointer's x.
+        assert!(st.display.in_block_room(px(60.0)));
+        let last = st.display.row(1).range.start;
+        assert_eq!(st.offset_at(Pt::new(px(17.0), px(60.0))), last + 2);
+        // Past the last row's end: that row's end, not the next line's.
+        assert_eq!(
+            st.offset_at(Pt::new(px(300.0), px(60.0))),
+            st.buffer.line_end(0)
+        );
+    }
+
+    #[test]
+    fn a_page_moves_by_the_viewports_height_blocks_counted() {
+        use crate::editor::commands::Command;
+
+        let mut st = state("a\nb\nc\nd\ne\nf");
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        // A viewport 80 tall pages by 60: from line 0 (its text at 0)
+        // into the block's room, so to line 1, the row after it.
+        let page = st.page_rows(px(80.0));
+        assert_eq!(page, 3);
+        st.selections = Selections::single(Selection::caret(0));
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 2);
+        // From line 1 (at 70) to 130: line 4.
+        st.editing(page, |e| e.run(Command::PageDown { select: false }));
+        assert_eq!(st.primary_head(), 8);
+        // And up by the same height, selecting: from 130 to 70, line 1.
+        st.editing(page, |e| e.run(Command::PageUp { select: true }));
+        assert_eq!(st.selections.primary().range(), 2..8);
+    }
+
+    #[test]
+    fn the_blocks_in_view_are_the_apps_with_their_places() {
+        let mut st = state("ab\ncd\nef");
+        let mut above = block("above", 2, 30.0);
+        above.placement = EditorBlockPlacement::Above;
+        // The second "fig" is left out: one block per id.
+        assert!(st.set_blocks(vec![
+            block("fig", 0, 50.0),
+            above.clone(),
+            block("fig", 1, 10.0),
+        ]));
+        let shown = st.shown_blocks(0..3);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].block, block("fig", 0, 50.0));
+        assert_eq!((shown[0].top, shown[0].height), (px(20.0), px(50.0)));
+        assert_eq!(shown[1].block, above);
+        assert_eq!((shown[1].top, shown[1].height), (px(90.0), px(30.0)));
+        // Rows out of view: none.
+        assert!(st.shown_blocks(1..2).is_empty());
+        // The same blocks again change nothing.
+        assert!(!st.set_blocks(vec![block("fig", 0, 50.0), above]));
+    }
+
+    #[test]
+    fn blocks_follow_their_lines_through_the_states_edits() {
+        let mut st = blocked();
+        // A line typed above line 0 moves the block and the rows below.
+        insert(&mut st, 0, "new\n");
+        assert_eq!(st.display.blocks_in(0..4)[0].top, px(40.0));
+        assert_eq!(st.caret_box(st.buffer.line_start(2)).0.y, px(90.0));
+        // The block shows what the app gave, whatever line it moved to.
+        assert_eq!(st.shown_blocks(0..4)[0].block, block("fig", 0, 50.0));
+        // The app's blocks again: back on the line they name.
+        assert!(st.set_blocks(vec![block("fig", 0, 50.0)]));
+        assert_eq!(st.display.blocks_in(0..4)[0].top, px(20.0));
+    }
+
+    #[test]
+    fn indent_guides_stop_at_a_block() {
+        let mut st = state("a {\n    b\n    c\n}");
+        // Below "    b": the guide of lines 1 and 2 goes around it.
+        st.set_blocks(vec![block("fig", 1, 30.0)]);
+        let guides = st.indent_guides(0..4);
+        assert_eq!(guides, vec![(px(0.0), 1..2), (px(0.0), 2..3)]);
+    }
+
+    #[test]
+    fn a_fold_hides_its_lines_blocks() {
+        let mut st = state("a {\n    b\n    c\n}\nd");
+        st.set_blocks(vec![block("in", 1, 30.0), block("after", 3, 40.0)]);
+        assert_eq!(st.content_size().height, px(170.0));
+        assert!(st.set_fold(0, Some(true)));
+        let shown = st.shown_blocks(0..st.display.row_count());
+        assert_eq!(shown.len(), 1);
+        assert_eq!(shown[0].block.id.as_ref(), "after");
+        assert_eq!(st.content_size().height, px(100.0));
     }
 }

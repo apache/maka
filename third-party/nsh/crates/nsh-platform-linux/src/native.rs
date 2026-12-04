@@ -53,6 +53,8 @@ use crate::{image::AssetBase, surface::Surface, view::NshView};
 #[cfg(feature = "webview")]
 mod web;
 #[cfg(feature = "webview")]
+mod web_evaluation;
+#[cfg(feature = "webview")]
 mod web_scheme;
 
 /// A native component made by a registered factory.
@@ -430,6 +432,42 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
                         Err("the web view is not available".into()),
                     ),
                 ),
+            }
+        }
+        #[cfg(feature = "webview")]
+        Command::Evaluate { .. } | Command::CancelEvaluate { .. } => {
+            // Outside the hosts' borrow: a reply may come at once.
+            let found = match surface.native.hosts.borrow().get(&view.id()) {
+                Some(Host::Web(Some(web))) => web.evaluations(),
+                _ => None,
+            };
+            match (found, command) {
+                (Some((evaluations, scripts)), Command::Evaluate { request, script }) => {
+                    evaluations.start(*request, script, scripts)
+                }
+                (Some((evaluations, _)), Command::CancelEvaluate { request }) => {
+                    evaluations.cancel(*request)
+                }
+                // No page (the placeholder): the request is aborted.
+                (None, Command::Evaluate { request, .. }) => surface.event(
+                    view.id(),
+                    EventKind::WebEvaluation,
+                    EventPayload::Map(vec![
+                        ("id", nsh_core::PayloadValue::Number(*request as f64)),
+                        (
+                            "data",
+                            nsh_core::PayloadValue::Str(
+                                serde_json::json!({
+                                    "status": "error",
+                                    "code": nsh_core::element::codes::WEBVIEW_ABORTED,
+                                    "message": "the web view is not available",
+                                })
+                                .to_string(),
+                            ),
+                        ),
+                    ]),
+                ),
+                _ => {}
             }
         }
         #[cfg(feature = "webview")]

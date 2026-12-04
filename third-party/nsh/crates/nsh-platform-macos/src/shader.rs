@@ -666,6 +666,17 @@ pub(crate) fn start_transition(
     let host = host(surface, view, role);
     let scale = crate::view::backing_scale_of(host.ns());
     let size = host.state().frame.size;
+    sync_size(surface, view, size, scale as f32);
+    if size.width.0 <= 0.0
+        || size.height.0 <= 0.0
+        || view
+            .state()
+            .shader
+            .as_ref()
+            .is_none_or(|s| s.view.is_collapsed())
+    {
+        return;
+    }
     // From what shows: the running transition's frame (copied on the
     // GPU), or the children.
     let (from_frame, mut canvas) = {
@@ -692,7 +703,13 @@ pub(crate) fn start_transition(
                 .set_input(renderer, ShaderInput::From, Some(from));
         }
         shader.view.start_transition(duration, now);
-        shader.stale = true;
+        if shader.view.has_transition() {
+            shader.stale = true;
+            shader.backdrop_stale |= shader
+                .view
+                .layer()
+                .is_some_and(|l| l.shader.inputs().contains(ShaderInput::Backdrop));
+        }
         shader.canvas = canvas;
     }
     refresh_mask(surface, view, now);
@@ -1448,7 +1465,7 @@ fn sync_size(surface: &Surface, view: &NshView, size: Size<Points>, scale: f32) 
             return;
         };
         let role = shader.role;
-        match shader.view.set_size(size, scale) {
+        match shader.view.update_size(size, scale) {
             nsh_engine::shader::SizeChange::Unchanged => None,
             nsh_engine::shader::SizeChange::Collapsed => {
                 shader.stale = false;
@@ -1822,7 +1839,10 @@ fn show_frame(
     let Some(shader) = state.shader.as_mut() else {
         return (false, false);
     };
-    shader.view.set_size(size, scale);
+    let collapsed = matches!(
+        shader.view.update_size(size, scale),
+        nsh_engine::shader::SizeChange::Collapsed
+    );
     if role != ShaderRole::Fill {
         // Over the box, `overflow` points beyond it.
         let o = shader.view.overflow().0 as f64;
@@ -1836,8 +1856,16 @@ fn show_frame(
             ));
         });
     }
+    if collapsed {
+        shader.stale = false;
+        shader.backdrop_stale = false;
+        // SAFETY: clearing the contents.
+        crate::surface::quiet(|| unsafe { shader.layer.setContents(None) });
+    }
     let showed = shader.view.render(renderer, now);
-    if showed {
+    let transition = matches!(role, ShaderRole::Transition | ShaderRole::ScreenTransition);
+    // A frame can complete after a transition has already revealed its children.
+    if showed && (!transition || shader.view.has_transition()) {
         display_frame(&shader.layer, &shader.view);
     }
     // A transition that ended: its children show as they are (unless a

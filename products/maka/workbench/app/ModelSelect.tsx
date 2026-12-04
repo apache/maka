@@ -267,12 +267,18 @@ function ModelMenu(props: {
   let restartQueued = false;
   let pageSearch = '';
   let subscription: { close(): Promise<void> } | null = null;
-  let removeSearchKeys = () => {};
+  const searchFocused = signal(false);
   let list: ListRef | undefined;
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('enter', activate, { when: 'always' }));
+    cleanup(keymap.bind('escape', cancel, { when: 'always' }));
+  });
   cleanup(() => {
     alive = false;
     generation += 1;
-    removeSearchKeys();
     void subscription?.close();
   });
 
@@ -507,16 +513,8 @@ function ModelMenu(props: {
       <View style={menuRowStyle()}>
         <Icon name="search" color={C.muted} />
         <Input
-          ref={(node) => {
-            removeSearchKeys();
-            const unbind = [
-              keymap.bind('up', () => move(-1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('down', () => move(1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('enter', activate, { when: 'always', within: node }),
-              keymap.bind('escape', cancel, { when: 'always', within: node }),
-            ];
-            removeSearchKeys = () => unbind.forEach((remove) => remove());
-          }}
+          onFocus={() => searchFocused.set(true)}
+          onBlur={() => searchFocused.set(false)}
           autoFocus
           accessibilityLabel={tr('Search models and sources')}
           value={query()}

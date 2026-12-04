@@ -257,10 +257,19 @@ export function ModelSettings(props: {
       if (id) highlight(id);
     });
   });
+  const searchFocused = signal(false);
   effect(() => {
     const node = field();
-    if (!node || composing() || hasOpenModalSurface() || page()?.recording?.()) return;
+    if (
+      !props.input.opened() ||
+      !node ||
+      composing() ||
+      hasOpenModalSurface() ||
+      page()?.recording?.()
+    )
+      return;
     cleanup(keymap.bind('mod+f', () => node.focus(), { when: 'always' }));
+    if (!searchFocused()) return;
     const move = (delta: number) => {
       cursor.set(Math.max(0, Math.min(results().length - 1, cursor() + delta)));
       const row = activeResult();
@@ -270,14 +279,16 @@ export function ModelSettings(props: {
       ['up', -1],
       ['down', 1],
     ] as const)
-      cleanup(keymap.bind(key, () => move(delta), { within: node, when: 'always', repeat: true }));
-    cleanup(keymap.bind('escape', clearSearch, { within: node, when: 'always' }));
+      cleanup(keymap.bind(key, () => move(delta), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('escape', clearSearch, { when: 'always' }));
   });
   const searchBox = () => (
     <View style={{ paddingHorizontal: 8, gap: 2 }}>
       <SettingsSearch
         label={tr('Search settings')}
         composing={composing.set}
+        onFocus={() => searchFocused.set(true)}
+        onBlur={() => searchFocused.set(false)}
         value={query()}
         ref={(node) => field.set(node)}
         change={(value) => {

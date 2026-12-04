@@ -47,6 +47,8 @@ final class ModalHost {
         this.id = id;
         root = new Box(context, mounter, id);
         container = new Container(context);
+        // Its dialog takes the focus from the activity's window: the app keeps it (`lifecycle()`).
+        AppFocus.watch(container);
         keys = new KeyDispatch(mounter, container, id);
         container.content.addView(root);
         mirror(mounter.rtl);
@@ -197,7 +199,7 @@ final class ModalHost {
     /**
      * The activity goes for a configuration change: the dialog window, which is the activity's, goes now, its content
      * kept as it is for the one made again ({@link #enterWindow}). A presentation or dismissal under way ends first,
-     * with its event.
+     * with its event. The view's destruction takes the window the same way ({@link Mounter#closeModals}), for good.
      */
     void leaveWindow() {
         if (dialog == null) return;
@@ -465,6 +467,12 @@ final class ModalHost {
                 }
             };
             addView(content);
+        }
+
+        /** An animated frame's report goes no further ({@link Mounter#animating}): the root's. */
+        @Override
+        public void notifySubtreeAccessibilityStateChanged(View child, View source, int changeType) {
+            if (!mounter.holdsReport(source)) super.notifySubtreeAccessibilityStateChanged(child, source, changeType);
         }
 
         @Override

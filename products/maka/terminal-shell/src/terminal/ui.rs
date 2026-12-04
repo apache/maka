@@ -489,7 +489,6 @@ mod tests {
         options.viewport = super::super::cell_viewport(120, 36);
         options.environment.window = options.viewport;
         options.environment.idiom = Idiom::Desktop;
-        options.environment.native_focus_scopes = true;
         options.ui_sets.push(registry);
         let mut session = Session::new(options, false).unwrap();
         session.initial_frame().unwrap();
@@ -813,7 +812,6 @@ mod tests {
                 (!clear).then_some(editor.node)
             );
         }
-        assert!(session.surface.focus_path().is_empty());
         assert!(session.surface.snapshot().contains("kept draft"));
     }
 
@@ -1471,7 +1469,7 @@ mod tests {
     #[test]
     fn a_reading_click_owns_escape_before_another_frame_is_drawn() {
         const APP: &str = r#"
-            import { mount, signal } from "nsh";
+            import { effect, mount, signal } from "nsh";
             import { keymap } from "nsh";
             import { element, prop, insert, append } from "nsh:rt";
             const phase = signal("before"), returned = signal(0), stopped = signal(0);
@@ -1484,6 +1482,7 @@ mod tests {
                 insert(status, () => phase() + " returned:" + returned() + " stopped:" + stopped());
                 append(root, status);
                 const request = element("view");
+                prop(request, "focusable", true);
                 prop(request, "style", { height: 64 });
                 const detail = element(useText ? "text" : "scroll");
                 prop(detail, "accessibilityLabel", "Request detail");
@@ -1505,13 +1504,19 @@ mod tests {
                 prop(input, "style", { height: 32 });
                 prop(input, "value", "Unsent composer draft");
                 prop(input, "autoFocus", true);
+                const reqFocused = signal(false);
+                const compFocused = signal(false);
+                prop(request, "onFocusIn", () => reqFocused.set(true));
+                prop(request, "onFocusOut", () => reqFocused.set(false));
+                prop(composer, "onFocusIn", () => compFocused.set(true));
+                prop(composer, "onFocusOut", () => compFocused.set(false));
                 append(composer, input);
                 append(root, composer);
-                keymap.bind("escape", () => returned.update(n => n + 1), {
-                    when: "always", within: request,
+                effect(() => {
+                    if (reqFocused()) return keymap.bind("escape", () => returned.update(n => n + 1), { when: "always" });
                 });
-                keymap.bind("escape", () => stopped.update(n => n + 1), {
-                    when: "always", within: composer,
+                effect(() => {
+                    if (compFocused()) return keymap.bind("escape", () => stopped.update(n => n + 1), { when: "always" });
                 });
                 return root;
             });
@@ -1539,6 +1544,53 @@ mod tests {
                 "text={text}:\n{screen}"
             );
             assert!(screen.contains("Unsent composer draft"), "{screen}");
+            if text {
+                let target = session
+                    .surface
+                    .accessibility_snapshot()
+                    .into_iter()
+                    .find(|node| node.label == "Request detail")
+                    .expect("Request detail node");
+                let start_col = (target.frame.origin.x.0 / 8.0).floor() as u16;
+                let row = (target.frame.origin.y.0 / 16.0).floor() as u16;
+                let drag = vec![
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: start_col,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Drag(MouseButton::Left),
+                        column: start_col + 8,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Left),
+                        column: start_col + 8,
+                        row,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    Event::Key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+                ];
+                let copied = session
+                    .advance(Advance {
+                        image_protocol: None,
+                        inputs: drag,
+                        resize: None,
+                        cancel_pointer: false,
+                        draw: true,
+                    })
+                    .unwrap();
+                let bytes = copied.bytes.expect("drag copy OSC 52 frame");
+                assert!(
+                    bytes
+                        .windows(b"\x1b]52;c;".len())
+                        .any(|w| w == b"\x1b]52;c;"),
+                    "expected OSC 52 clipboard sequence after dragging selectable request text"
+                );
+            }
         }
     }
 
@@ -1932,6 +1984,345 @@ mod tests {
                     .any(|bytes| bytes == sequence.as_bytes())
             );
         }
+    }
+
+    #[test]
+    fn ctrl_c_copies_active_selection_before_always_interrupt_binding() {
+        let mut session = Session::new(
+            config(
+                r#"
+            import { keymap, mount, signal } from "nsh";
+            import { element, prop, insert, append } from "nsh:rt";
+            const interrupts = signal(0);
+            const ptyCopy = signal(0);
+            mount(() => {
+                const root = element("view");
+                prop(root, "style", { flex: 1 });
+                const status = element("text");
+                prop(status, "style", { height: 16 });
+                insert(status, () => "interrupts:" + interrupts() + " ptyCopy:" + ptyCopy());
+                append(root, status);
+                const msg = element("text");
+                prop(msg, "style", { height: 16, userSelect: "text" });
+                insert(msg, "Message text");
+                append(root, msg);
+                const input = element("input");
+                prop(input, "accessibilityLabel", "Composer");
+                prop(input, "style", { height: 16 });
+                prop(input, "value", "Draft text");
+                append(root, input);
+                keymap.bind("ctrl+c", () => interrupts.update((n) => n + 1), { when: "always" });
+                keymap.bind("ctrl+shift+c", () => ptyCopy.update((n) => n + 1), { when: "always" });
+                return root;
+            });
+        "#,
+            ),
+            false,
+        )
+        .unwrap();
+        session.initial_frame().unwrap();
+        let send = |session: &mut Session, inputs: Vec<Event>| {
+            session
+                .advance(Advance {
+                    image_protocol: None,
+                    inputs,
+                    resize: None,
+                    cancel_pointer: false,
+                    draw: true,
+                })
+                .unwrap()
+        };
+        let ctrl = |ch| Event::Key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL));
+
+        // 1. Page text selection (no input focused): Ctrl+C copies, does not interrupt.
+        send(
+            &mut session,
+            vec![
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 0,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    column: 7,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    column: 7,
+                    row: 1,
+                    modifiers: KeyModifiers::NONE,
+                }),
+            ],
+        );
+        let page_copy = send(&mut session, vec![ctrl('c')]);
+        assert!(
+            page_copy
+                .bytes
+                .as_deref()
+                .is_some_and(|b| b.windows(b"\x1b]52;c;".len()).any(|w| w == b"\x1b]52;c;")),
+            "expected OSC 52 copy for page selection"
+        );
+        assert!(
+            session.surface.snapshot().contains("interrupts:0"),
+            "{}",
+            session.surface.snapshot()
+        );
+
+        // 2. Input field with its own selection: Ctrl+C copies, does not interrupt.
+        let mut focus_and_select = click(&session.surface, "Composer");
+        focus_and_select.push(Event::Key(KeyEvent::new(
+            KeyCode::Char('A'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )));
+        send(&mut session, focus_and_select);
+        let input_copy = send(&mut session, vec![ctrl('c')]);
+        let expected_draft = "\x1b]52;c;RHJhZnQgdGV4dA==\x1b\\";
+        assert!(
+            input_copy.bytes.as_deref().is_some_and(|b| b
+                .windows(expected_draft.len())
+                .any(|w| w == expected_draft.as_bytes())),
+            "expected OSC 52 copy of input selection"
+        );
+        assert!(
+            session
+                .surface
+                .snapshot()
+                .contains("interrupts:0 ptyCopy:0"),
+            "{}",
+            session.surface.snapshot()
+        );
+
+        // 2b. Explicit Ctrl+Shift+C binding (e.g. embedded PTY copy) still wins
+        // over native field copy aliases while the input holds a selection.
+        send(
+            &mut session,
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            ))],
+        );
+        assert!(
+            session
+                .surface
+                .snapshot()
+                .contains("interrupts:0 ptyCopy:1"),
+            "{}",
+            session.surface.snapshot()
+        );
+
+        // 3. No selection: Ctrl+C triggers the interrupt binding.
+        send(
+            &mut session,
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Right,
+                KeyModifiers::NONE,
+            ))],
+        );
+        send(&mut session, vec![ctrl('c')]);
+        assert!(
+            session
+                .surface
+                .snapshot()
+                .contains("interrupts:1 ptyCopy:1"),
+            "{}",
+            session.surface.snapshot()
+        );
+    }
+
+    #[test]
+    fn copy_aliases_with_page_selection_and_unselected_input() {
+        for with_binding in [true, false] {
+            let extra_bindings = if with_binding {
+                r#"
+                keymap.bind("ctrl+shift+c", () => bound.update((n) => n + 1), { when: "always" });
+                keymap.bind("cmd+c", () => bound.update((n) => n + 1), { when: "always" });
+                keymap.bind("ctrl+insert", () => bound.update((n) => n + 1), { when: "always" });
+                keymap.bind("alt+w", () => bound.update((n) => n + 1), { when: "always" });
+                "#
+            } else {
+                ""
+            };
+            let code = format!(
+                r#"
+            import {{ keymap, mount, signal }} from "nsh";
+            import {{ element, prop, insert, append }} from "nsh:rt";
+            const bound = signal(0);
+            const focused = signal(false);
+            mount(() => {{
+                const root = element("view");
+                prop(root, "style", {{ flex: 1 }});
+                const status = element("text");
+                prop(status, "style", {{ height: 16 }});
+                insert(status, () => "focused:" + (focused() ? "yes" : "no") + " bound:" + bound());
+                append(root, status);
+                const msg = element("text");
+                prop(msg, "style", {{ height: 16, userSelect: "text" }});
+                insert(msg, "Message text");
+                append(root, msg);
+                const input = element("input");
+                prop(input, "accessibilityLabel", "Composer");
+                prop(input, "style", {{ height: 16 }});
+                prop(input, "value", "Draft text");
+                prop(input, "onFocus", () => focused.set(true));
+                prop(input, "onBlur", () => focused.set(false));
+                append(root, input);
+                keymap.bind("f2", () => input.focus(), {{ when: "always" }});
+                {extra_bindings}
+                return root;
+            }});
+            "#
+            );
+            let mut session = Session::new(config(&code), false).unwrap();
+            session.initial_frame().unwrap();
+            let send = |session: &mut Session, inputs: Vec<Event>| {
+                session
+                    .advance(Advance {
+                        image_protocol: None,
+                        inputs,
+                        resize: None,
+                        cancel_pointer: false,
+                        draw: true,
+                    })
+                    .unwrap()
+            };
+
+            // Drag-select "Message" on row 1, then refocus the unselected input via F2.
+            send(
+                &mut session,
+                vec![
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(MouseButton::Left),
+                        column: 0,
+                        row: 1,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Drag(MouseButton::Left),
+                        column: 7,
+                        row: 1,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(MouseButton::Left),
+                        column: 7,
+                        row: 1,
+                        modifiers: KeyModifiers::NONE,
+                    }),
+                    Event::Key(KeyEvent::new(KeyCode::F(2), KeyModifiers::NONE)),
+                ],
+            );
+            assert!(
+                session.surface.snapshot().contains("focused:yes bound:0"),
+                "with_binding={with_binding}:\n{}",
+                session.surface.snapshot()
+            );
+
+            let aliases = [
+                (
+                    "ctrl+shift+c",
+                    KeyEvent::new(
+                        KeyCode::Char('C'),
+                        KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+                    ),
+                ),
+                (
+                    "cmd+c",
+                    KeyEvent::new(KeyCode::Char('c'), KeyModifiers::SUPER),
+                ),
+                (
+                    "ctrl+insert",
+                    KeyEvent::new(KeyCode::Insert, KeyModifiers::CONTROL),
+                ),
+                (
+                    "alt+w",
+                    KeyEvent::new(KeyCode::Char('w'), KeyModifiers::ALT),
+                ),
+            ];
+            let expected_osc52 = b"\x1b]52;c;TWVzc2FnZQ==\x1b\\";
+            for (idx, (label, event)) in aliases.into_iter().enumerate() {
+                let frame = send(&mut session, vec![Event::Key(event)]);
+                let copied = frame
+                    .bytes
+                    .as_deref()
+                    .is_some_and(|b| b.windows(expected_osc52.len()).any(|w| w == expected_osc52));
+                if with_binding {
+                    assert!(!copied, "{label}: explicit binding must preempt page copy");
+                    let want = format!("focused:yes bound:{}", idx + 1);
+                    assert!(
+                        session.surface.snapshot().contains(&want),
+                        "{label}: expected {want}:\n{}",
+                        session.surface.snapshot()
+                    );
+                } else {
+                    assert!(
+                        copied,
+                        "{label}: unhandled copy alias must copy active page selection"
+                    );
+                    assert!(
+                        session.surface.snapshot().contains("focused:yes bound:0"),
+                        "{label}:\n{}",
+                        session.surface.snapshot()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn enter_activates_focused_control_over_non_focus_enter_binding() {
+        let mut session = Session::new(
+            config(
+                r#"
+            import { keymap, mount, signal } from "nsh";
+            import { element, prop, insert, append } from "nsh:rt";
+            const toggled = signal(0);
+            const rowOpen = signal(0);
+            mount(() => {
+                const root = element("view");
+                prop(root, "style", { flex: 1 });
+                const status = element("text");
+                prop(status, "style", { height: 16 });
+                insert(status, () => "toggled:" + toggled() + " rowOpen:" + rowOpen());
+                append(root, status);
+                const toggle = element("view");
+                prop(toggle, "focusable", true);
+                prop(toggle, "accessibilityLabel", "Enable tool");
+                prop(toggle, "style", { height: 16 });
+                prop(toggle, "onPress", () => toggled.update((n) => n + 1));
+                const label = element("text");
+                insert(label, "Switch");
+                append(toggle, label);
+                append(root, toggle);
+                keymap.bind("enter", () => rowOpen.update((n) => n + 1), { when: "notEditing" });
+                return root;
+            });
+        "#,
+            ),
+            false,
+        )
+        .unwrap();
+        session.initial_frame().unwrap();
+        session
+            .advance(Advance {
+                image_protocol: None,
+                inputs: vec![
+                    Event::Key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
+                    Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+                ],
+                resize: None,
+                cancel_pointer: false,
+                draw: true,
+            })
+            .unwrap();
+        let screen = session.surface.snapshot();
+        assert!(
+            screen.contains("toggled:1 rowOpen:0"),
+            "focused control must receive Enter instead of non-focus enter binding:\n{screen}"
+        );
     }
 
     #[test]

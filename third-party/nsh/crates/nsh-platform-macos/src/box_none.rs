@@ -204,8 +204,6 @@ fn follow(only: Option<usize>) {
             .ns()
             .convertPoint_fromView(window.convertPointFromScreen(at), None);
         let takes = crate::input::takes_pointer(&root, p.x as f32, p.y as f32);
-        if window.ignoresMouseEvents() == takes {
-            window.setIgnoresMouseEvents(!takes);
-        }
+        crate::input::set_ignores_mouse_events(&surface, id, &window, !takes);
     }
 }

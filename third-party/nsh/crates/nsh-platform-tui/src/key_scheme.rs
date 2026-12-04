@@ -49,6 +49,18 @@ pub(crate) fn keystroke(name: &str, mut modifiers: Modifiers) -> Option<Keystrok
     Some(Keystroke { key, modifiers })
 }
 
+/// The text key `name` types, as the terminal reported it (crossterm's
+/// `KeyCode::Char`: Shift's `A`, the layout's `é` or `ж`), for the app's
+/// bindings of typed characters: one printable character, `None` for a
+/// named key (`Enter`, `F5`) or a control character.
+pub(crate) fn typed_text(name: &str) -> Option<&str> {
+    let mut chars = name.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) if !c.is_control() => Some(name),
+        _ => None,
+    }
+}
+
 /// The arrow key a terminal alias stands for (`Ctrl+F` is Right, `Ctrl+B`
 /// Left), so the app's bindings of the arrows (a tab list's, a radio
 /// group's roving keys) answer the alias as they answer the arrow before it
@@ -227,4 +239,20 @@ pub(crate) fn editing(stroke: Keystroke, multiline: bool) -> Option<EditAction> 
         Key::Escape => Leave,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::typed_text;
+
+    #[test]
+    fn a_character_key_types_itself_in_its_case() {
+        assert_eq!(typed_text("A"), Some("A"));
+        assert_eq!(typed_text("é"), Some("é"));
+        assert_eq!(typed_text("ж"), Some("ж"));
+        assert_eq!(typed_text("Enter"), None);
+        assert_eq!(typed_text("F5"), None);
+        assert_eq!(typed_text("\t"), None);
+        assert_eq!(typed_text(""), None);
+    }
 }

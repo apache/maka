@@ -21,49 +21,17 @@ use std::{
 };
 
 use super::{
-    Budget, ImageData, Lease, MemoryCache,
+    Budget, ImageData, Lease, MemoryCache, Natural,
     loader::{Context, Loader, Location, Priority, Progress, Ticket, loader},
     memory::{bucket, wanted},
 };
 use crate::{
     ResizeMode,
-    geometry::{Points, Size, size},
+    geometry::{Points, Size},
 };
 
 /// The longest side an SVG is drawn at (`svg::MAX_SIDE`).
 const VECTOR_SIDE: u32 = 8192;
-
-/// An image's own size.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub enum Natural {
-    /// A bitmap's pixels.
-    Pixels(u32, u32),
-    /// An SVG's intrinsic size in points.
-    Vector(Size<Points>),
-}
-
-impl Natural {
-    /// Its size in points: a bitmap's pixels over its file name's
-    /// `density`.
-    pub fn points(self, density: f32) -> Size<Points> {
-        match self {
-            Natural::Pixels(w, h) => size(Points(w as f32 / density), Points(h as f32 / density)),
-            Natural::Vector(points) => points,
-        }
-    }
-
-    /// The natural size of the encoded `bytes`, from their header (an SVG:
-    /// parsed), when it can be read without decoding them.
-    pub fn of(bytes: &[u8]) -> Option<Natural> {
-        #[cfg(feature = "svg")]
-        if crate::svg::sniff(bytes) {
-            return crate::svg::size(bytes).ok().map(Natural::Vector);
-        }
-        let size = imagesize::blob_size(bytes).ok()?;
-        let side = |n: usize| u32::try_from(n).ok().filter(|n| *n > 0);
-        Some(Natural::Pixels(side(size.width)?, side(size.height)?))
-    }
-}
 
 /// Which frames of an animated image a decode keeps.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -202,7 +170,7 @@ struct Shared<V> {
 
 struct Pending<V> {
     waiters: Vec<(u64, Done<V>)>,
-    ticket: Option<Ticket>,
+    ticket: Ticket,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -370,54 +338,52 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             .or_else(|| bytes.rgba().map(|(w, h, _)| Natural::Pixels(w, h)))
             .or_else(|| Natural::of(&bytes));
         let (key, target) = self.key(request, &source, natural);
-        {
+        // Lock order is strictly stage -> pending -> loader.decodes so a
+        // concurrent give_up cannot slip between recording s.decode and
+        // inserting the waiter + decode ticket into pending.
+        let (read, hit) = {
             let mut s = lock(stage);
             if s.cancelled {
                 return;
             }
-            s.read = None;
-            s.decode = Some(key.clone());
-        }
-        // Under the lock a decode ends with (after keeping its image): one
-        // decode per key.
-        let mut pending = lock(&self.shared.pending);
-        if let Some(hit) = self.memory.get(&key) {
-            drop(pending);
+            let read = s.read.take();
+            let mut pending = lock(&self.shared.pending);
+            if let Some(hit) = self.memory.get(&key) {
+                (read, Some((done, hit)))
+            } else {
+                s.decode = Some(key.clone());
+                if let Some(p) = pending.get_mut(&key) {
+                    p.waiters.push((id, done));
+                } else {
+                    let images = self.clone();
+                    let job_key = key.clone();
+                    let transient = bytes.rgba().is_some();
+                    let ticket = self.loader.decode(request.priority, move || {
+                        let result = (images.shared.decoder)(&bytes, &target);
+                        images.decoded(job_key, result, transient);
+                    });
+                    pending.insert(
+                        key,
+                        Pending {
+                            waiters: vec![(id, done)],
+                            ticket,
+                        },
+                    );
+                }
+                (read, None)
+            }
+        };
+        drop(read);
+        if let Some((done, hit)) = hit {
             done(Ok(hit));
-            return;
-        }
-        if let Some(p) = pending.get_mut(&key) {
-            p.waiters.push((id, done));
-            return;
-        }
-        pending.insert(
-            key.clone(),
-            Pending {
-                waiters: vec![(id, done)],
-                ticket: None,
-            },
-        );
-        drop(pending);
-        let images = self.clone();
-        let job_key = key.clone();
-        let ticket = self.loader.decode(request.priority, move || {
-            let result = (images.shared.decoder)(&bytes, &target);
-            images.decoded(job_key, result);
-        });
-        if let Some(p) = lock(&self.shared.pending).get_mut(&key) {
-            p.ticket = Some(ticket);
-        } else {
-            ticket.detach();
         }
     }
 
     /// A decode ended: keeps the image and hands it to who waits.
-    fn decoded(&self, key: Key, result: Result<(V, Natural, usize), String>) {
+    fn decoded(&self, key: Key, result: Result<(V, Natural, usize), String>, transient: bool) {
         let take = |key: &Key| {
-            lock(&self.shared.pending)
-                .remove(key)
-                .map(|p| p.waiters)
-                .unwrap_or_default()
+            let entry = lock(&self.shared.pending).remove(key);
+            entry.map(|p| p.waiters).unwrap_or_default()
         };
         match result {
             Ok((value, natural, cost)) => {
@@ -431,7 +397,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
                     entry.0 = natural;
                     entry.1 += 1;
                 }
-                let lease = if super::is_live_frame(&key.source) {
+                let lease = if transient {
                     self.memory
                         .insert_transient(key.clone(), decoded.clone(), cost)
                 } else {
@@ -468,7 +434,7 @@ impl<V: Clone + Send + Sync + 'static> Images<V> {
             if !p.waiters.is_empty() {
                 return;
             }
-            pending.remove(&key).and_then(|p| p.ticket)
+            pending.remove(&key).map(|p| p.ticket)
         };
         drop(ticket);
     }
@@ -487,32 +453,15 @@ mod tests {
     }
 
     #[test]
-    fn unobserved_live_frames_leave_no_decoded_history_or_metadata() {
-        let budget = Budget::new(1024);
-        let images = Images::new(&budget, |_, _| unreachable!());
-        for i in 0..128 {
-            let source = format!("data:image/png;nsh-live=1;nsh-key={i}");
-            let location = Location::Memory(source.clone().into(), ImageData::default());
-            for source in [source, location.key()] {
-                let frame = key(&source, 1);
-                images.decoded(frame.clone(), Ok((i, Natural::Pixels(1, 1), 4)));
-                assert!(images.memory.get(&frame).is_none());
-                assert_eq!(images.natural(&source), None);
-                assert_eq!(budget.used(), 0);
-            }
-        }
-    }
-
-    #[test]
     fn unique_sources_release_metadata_but_keep_active_images() {
         let budget = Budget::new(8);
         let images = Images::new(&budget, |_, _| unreachable!());
         let active = key("active", 1);
-        images.decoded(active.clone(), Ok((7_u32, Natural::Pixels(1, 1), 4)));
+        images.decoded(active.clone(), Ok((7_u32, Natural::Pixels(1, 1), 4)), false);
         let (_, lease) = images.memory.get(&active).unwrap();
         for i in 0..10_000 {
             let source = format!("inline:{i}");
-            images.decoded(key(&source, 1), Ok((i, Natural::Pixels(1, 1), 4)));
+            images.decoded(key(&source, 1), Ok((i, Natural::Pixels(1, 1), 4)), false);
             assert_eq!(budget.used(), 8);
             assert_eq!(lock(&images.shared.naturals).len(), 2);
         }
@@ -541,9 +490,9 @@ mod tests {
         let small = key("photo", 1);
         let large = key("photo", 2);
         let natural = Natural::Pixels(2, 2);
-        images.decoded(small.clone(), Ok((1, natural, 4)));
-        images.decoded(large.clone(), Ok((2, natural, 16)));
-        images.decoded(small.clone(), Ok((3, natural, 4)));
+        images.decoded(small.clone(), Ok((1, natural, 4)), false);
+        images.decoded(large.clone(), Ok((2, natural, 16)), false);
+        images.decoded(small.clone(), Ok((3, natural, 4)), false);
         assert_eq!(lock(&images.shared.naturals)["photo"].1, 2);
         images.memory.remove(&small);
         assert_eq!(images.natural("photo"), Some(natural));
@@ -555,14 +504,94 @@ mod tests {
     #[test]
     fn failed_decodes_keep_no_metadata_and_successful_ones_report_the_decoder_size() {
         let images = Images::new(&Budget::new(16), |_, _| unreachable!());
-        images.decoded(key("bad", 0), Err("invalid pixels".into()));
+        images.decoded(key("bad", 0), Err("invalid pixels".into()), false);
         assert!(lock(&images.shared.naturals).is_empty());
         // Some formats have no header Natural::of can read. The decoder's
         // dimensions must still be remembered while the picture is retained.
         images.decoded(
             key("opaque-header", 0),
             Ok((1_u32, Natural::Pixels(2, 2), 16)),
+            false,
         );
         assert_eq!(images.natural("opaque-header"), Some(Natural::Pixels(2, 2)));
+    }
+
+    #[test]
+    fn rgba_frames_evict_when_unleased_without_displacing_static_images() {
+        use std::sync::mpsc;
+
+        let budget = Budget::new(256);
+        let (evict_tx, evict_rx) = mpsc::channel();
+        let images = Images::with_on_evict(
+            &budget,
+            |bytes, _| {
+                let (w, h, pixels) = bytes.rgba().ok_or_else(|| "expected rgba".to_owned())?;
+                Ok((pixels[0], Natural::Pixels(w, h), pixels.len()))
+            },
+            move |value: &u8| {
+                let _ = evict_tx.send(*value);
+            },
+        );
+        for i in 0..4 {
+            images.decoded(
+                key(&format!("asset:/icon-{i}.png"), 4),
+                Ok((i as u8, Natural::Pixels(4, 4), 16)),
+                false,
+            );
+        }
+        assert_eq!(budget.used(), 64);
+
+        let context = crate::image::loader::Context::default();
+        let mut current: Option<Lease> = None;
+        for i in 0u8..64 {
+            let src = crate::element::ImageSrc::rgba(4, 4, vec![i; 4 * 4 * 4]);
+            let uri: std::sync::Arc<str> = src.uri.to_arc();
+            let request = Request {
+                location: crate::image::loader::Location::Memory(uri.clone(), src.data.unwrap()),
+                context: context.clone(),
+                declared: None,
+                want: Want::natural(1.0),
+                frames: Frames::All,
+                priority: crate::image::loader::Priority::Visible,
+                progress: None,
+            };
+            let (tx, rx) = mpsc::channel();
+            let _ticket = images.load(
+                request,
+                Box::new(move |res| {
+                    let _ = tx.send(res);
+                }),
+            );
+            let (decoded, lease) = rx.recv().unwrap().unwrap();
+            assert_eq!(decoded.value, i);
+            assert_eq!(images.natural(&uri), Some(Natural::Pixels(4, 4)));
+            current = Some(lease);
+            if i > 0 {
+                // Wait for the previous frame's worker + view leases to release.
+                assert_eq!(
+                    evict_rx
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("previous transient RGBA frame should evict"),
+                    i - 1
+                );
+            }
+        }
+        assert_eq!(budget.used(), 64 + 64);
+        drop(current);
+        assert_eq!(
+            evict_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("final transient RGBA frame should evict"),
+            63
+        );
+        assert_eq!(budget.used(), 64);
+        assert_eq!(lock(&images.shared.naturals).len(), 4);
+        for i in 0..4 {
+            assert!(
+                images
+                    .memory
+                    .contains(&key(&format!("asset:/icon-{i}.png"), 4))
+            );
+        }
     }
 }

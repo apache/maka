@@ -9,7 +9,7 @@
 //! only encodes the pass.
 //!
 //! A view keeps up to [`SLOTS`] surfaces of its frame's size, made as they
-//! are needed (a resize makes one or two, not three). A frame is rendered
+//! are needed (a resize makes one or two, not four). A frame is rendered
 //! into one the window server no longer uses ([`IOSurfaceRef::is_in_use`]),
 //! is ready once the GPU finished the work submitted with it, and shows
 //! from the next [`Surfaces::collect`]; the one it replaces goes back to
@@ -35,9 +35,12 @@ use objc2_metal::{
 /// The format of the surfaces' textures: the IOSurface's `'BGRA'`.
 pub(crate) const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
-/// The surfaces of a view: the one shown, one being rendered, and one the
-/// window server may still hold.
-const SLOTS: usize = 3;
+/// The surfaces of a view: the one shown, one being rendered, and the two
+/// the window server may still hold. It keeps the two frames shown before
+/// the current one in use for a while (`IOSurfaceIsInUse`), so a view that
+/// renders every display frame with three found none free one tick in three
+/// and ran at 40 fps on a 60 Hz display.
+const SLOTS: usize = 4;
 
 /// `'BGRA'`: 8 bits a channel, premultiplied, blue first in memory.
 const BGRA: i32 = 0x4247_5241;
@@ -186,46 +189,6 @@ impl Surfaces {
     /// The texture of the frame shown.
     pub(crate) fn shown_texture(&self) -> Option<&wgpu::Texture> {
         self.shown.map(|i| &self.slots[i].texture)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use crate::{frames::tests::clear, shader::Renderer};
-
-    use super::*;
-
-    #[test]
-    fn a_surface_completed_after_selection_stays_pending() {
-        let Some((device, queue)) = Renderer::metal_device_for_test() else {
-            eprintln!("no Metal GPU: skipped");
-            return;
-        };
-        let mut surfaces = Surfaces::new(1, 1);
-        let first = surfaces.free(&device).unwrap().unwrap();
-        let first_id = surfaces.slots[first].surface.id();
-        let first_ready = surfaces.submitting(first, 1);
-        let second = surfaces.free(&device).unwrap().unwrap();
-        let second_id = surfaces.slots[second].surface.id();
-        let second_ready = surfaces.submitting(second, 2);
-
-        queue.submit([clear(&device, surfaces.view(first), wgpu::Color::RED).finish()]);
-        first_ready.after_submit(&queue);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let chosen = surfaces.newest_done().unwrap();
-
-        queue.submit([clear(&device, surfaces.view(second), wgpu::Color::GREEN).finish()]);
-        second_ready.after_submit(&queue);
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        assert!(surfaces.show_done(chosen));
-        assert_eq!(surfaces.shown().unwrap().id(), first_id);
-        assert!(
-            surfaces.pending(),
-            "newer surface must keep the view scheduled"
-        );
-        assert!(surfaces.collect());
-        assert_eq!(surfaces.shown().unwrap().id(), second_id);
-        assert!(!surfaces.pending());
     }
 }
 
@@ -378,4 +341,43 @@ fn surface(width: u32, height: u32) -> Option<CFRetained<IOSurfaceRef>> {
     // SAFETY: a colour space name is a valid `IOSurfaceColorSpace`.
     unsafe { surface.set_value(kIOSurfaceColorSpace, srgb.as_ref()) };
     Some(surface)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{frames::tests::clear, shader::Renderer};
+
+    #[test]
+    fn a_surface_completed_after_selection_stays_pending() {
+        let Some((device, queue)) = Renderer::metal_device_for_test() else {
+            eprintln!("no Metal GPU: skipped");
+            return;
+        };
+        let mut surfaces = Surfaces::new(1, 1);
+        let first = surfaces.free(&device).unwrap().unwrap();
+        let first_id = surfaces.slots[first].surface.id();
+        let first_ready = surfaces.submitting(first, 1);
+        let second = surfaces.free(&device).unwrap().unwrap();
+        let second_id = surfaces.slots[second].surface.id();
+        let second_ready = surfaces.submitting(second, 2);
+
+        queue.submit([clear(&device, surfaces.view(first), wgpu::Color::RED).finish()]);
+        first_ready.after_submit(&queue);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let chosen = surfaces.newest_done().unwrap();
+
+        queue.submit([clear(&device, surfaces.view(second), wgpu::Color::GREEN).finish()]);
+        second_ready.after_submit(&queue);
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        assert!(surfaces.show_done(chosen));
+        assert_eq!(surfaces.shown().unwrap().id(), first_id);
+        assert!(
+            surfaces.pending(),
+            "newer surface must keep the view scheduled"
+        );
+        assert!(surfaces.collect());
+        assert_eq!(surfaces.shown().unwrap().id(), second_id);
+        assert!(!surfaces.pending());
+    }
 }

@@ -90,13 +90,7 @@ impl AppleMinimums {
     /// old default against the SDK's own version), and the C code may need
     /// a later system than the package declares, or fail to link.
     pub(crate) fn deployment_target(&self, triple: Option<&str>) -> Option<(&'static str, &str)> {
-        let platform = match triple {
-            Some(triple) if triple.contains("-apple-ios") => ApplePlatform::Ios,
-            Some(triple) if triple.contains("-apple-darwin") => ApplePlatform::Macos,
-            Some(_) => return None,
-            None if cfg!(target_os = "macos") => ApplePlatform::Macos,
-            None => return None,
-        };
+        let platform = ApplePlatform::of_triple(triple)?;
         Some(match platform {
             ApplePlatform::Ios => ("IPHONEOS_DEPLOYMENT_TARGET", &self.ios),
             ApplePlatform::Macos => ("MACOSX_DEPLOYMENT_TARGET", &self.macos),
@@ -359,6 +353,18 @@ const RESERVED_ENTITLEMENTS: [(&str, Owner); 3] = [
 ];
 
 impl ApplePlatform {
+    /// The Apple system a build for `triple` is for (`None`: this machine,
+    /// macOS): iOS, its simulator and Mac Catalyst are iOS.
+    pub(crate) fn of_triple(triple: Option<&str>) -> Option<Self> {
+        match triple {
+            Some(triple) if triple.contains("-apple-ios") => Some(ApplePlatform::Ios),
+            Some(triple) if triple.contains("-apple-darwin") => Some(ApplePlatform::Macos),
+            Some(_) => None,
+            None if cfg!(target_os = "macos") => Some(ApplePlatform::Macos),
+            None => None,
+        }
+    }
+
     /// Its key in `nsh.json`.
     pub(crate) fn key(self) -> &'static str {
         match self {
@@ -1722,11 +1728,19 @@ mod tests {
             "aarch64-apple-ios-macabi",
         ] {
             assert_eq!(
+                ApplePlatform::of_triple(Some(triple)),
+                Some(ApplePlatform::Ios)
+            );
+            assert_eq!(
                 minimums.deployment_target(Some(triple)),
                 Some(("IPHONEOS_DEPLOYMENT_TARGET", IOS_MINIMUM))
             );
         }
         for triple in ["aarch64-apple-darwin", "x86_64-apple-darwin"] {
+            assert_eq!(
+                ApplePlatform::of_triple(Some(triple)),
+                Some(ApplePlatform::Macos)
+            );
             assert_eq!(
                 minimums.deployment_target(Some(triple)),
                 Some(("MACOSX_DEPLOYMENT_TARGET", MACOS_MINIMUM))

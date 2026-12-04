@@ -741,6 +741,69 @@ test('onPinch hears a Safari touchpad pinch from its start to its end', (t) => {
   assert.ok(!p.pinchEvent(gesture(other, 1), 0));
 });
 
+test('a refreshable scroll view pulls only touches that go down, leaving sideways swipes to the browser', () => {
+  const { p, el } = scroller();
+  const listeners = new Map();
+  Object.assign(el, {
+    _events: new Set(['onRefresh']), _pull: 0, _pulling: false, _refreshing: false,
+    addEventListener: (type, fn) => listeners.set(type, fn),
+  });
+  p.ensureLayer = () => {};
+  p.placeLayer = () => {};
+  p.updateSpinner = () => {};
+  p.scrolled = () => {};
+  p.call = () => {};
+  p.animatePull = () => {};
+  const sent = [];
+  p.event = (id, name) => sent.push([id, name]);
+  globalThis.cancelAnimationFrame = () => {};
+  p.installPull(el);
+  let prevented = 0;
+  const touch = (type, points) => listeners.get(type)({
+    touches: points.map(([clientX, clientY]) => ({ clientX, clientY })), cancelable: true,
+    preventDefault() { prevented++; },
+  });
+  const swipe = (moves) => {
+    touch('touchstart', [[100, 100]]);
+    for (const [x, y] of moves) touch('touchmove', [[x, y]]);
+    touch('touchend', []);
+  };
+
+  // At the top, a swipe a little down but mostly sideways (over a horizontal scroll view inside) stays the
+  // browser's from its first move to its last: nothing is prevented, nothing pulls.
+  swipe([[103, 101], [108, 103], [140, 110], [200, 125], [260, 140]]);
+  assert.equal(prevented, 0);
+  assert.equal(el._pull, 0);
+  assert.equal(el._pulling, false);
+  assert.deepEqual(sent, []);
+
+  // A drag down pulls once past the slop, from where the touch started (a horizontal scroll view inside too:
+  // its touches reach this one), and refreshes past 64 points.
+  swipe([[101, 103], [102, 110], [104, 180], [106, 260]]);
+  assert.equal(prevented, 3, 'moves within the slop are left alone');
+  assert.equal(el._pull, 80);
+  assert.deepEqual(sent, [[1, 'onRefresh']]);
+  assert.equal(el._refreshing, true);
+
+  // Once pulling, the drag keeps the axis it took, even turning sideways.
+  el._refreshing = false;
+  el._pull = 0;
+  sent.length = 0;
+  prevented = 0;
+  swipe([[100, 120], [300, 140]]);
+  assert.equal(prevented, 2);
+  assert.equal(el._pull, 20);
+
+  // Neither does a second finger pull.
+  el._pull = 0;
+  prevented = 0;
+  touch('touchstart', [[100, 100], [200, 100]]);
+  touch('touchmove', [[100, 200], [200, 200]]);
+  touch('touchend', []);
+  assert.equal(prevented, 0);
+  assert.equal(el._pull, 0);
+});
+
 test('refresh spinner keeps turning while fading out on dismiss and clears on new pull', () => {
   const { p, el } = scroller();
   const classList = () => {
@@ -783,8 +846,8 @@ test('refresh spinner keeps turning while fading out on dismiss and clears on ne
 
   // Starting a fresh touch pull clears dismissing and returns to pull progress.
   p.installPull(el);
-  listeners.get('touchstart')({ touches: [{ clientY: 100 }] });
-  listeners.get('touchmove')({ touches: [{ clientY: 164 }], cancelable: true, preventDefault() {} });
+  listeners.get('touchstart')({ touches: [{ clientX: 50, clientY: 100 }] });
+  listeners.get('touchmove')({ touches: [{ clientX: 50, clientY: 164 }], cancelable: true, preventDefault() {} });
   assert.equal(el._refreshDismissing, false);
   assert.ok(!spinner.classList.has('spin'));
   assert.equal(spinner.style.opacity, '');

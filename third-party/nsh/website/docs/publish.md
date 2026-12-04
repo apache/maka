@@ -7,13 +7,14 @@ group: publishing
 
 # Publishing
 
-Publishing is releasing a packaged app on an app store: App Store Connect for iOS, Google Play for Android, Flathub
+Publishing is releasing a packaged app on an app store: App Store Connect for iOS and macOS, Google Play for Android, Flathub
 for Linux and the Microsoft Store for Windows, with `nsh publish <platform>`. Each store reads the app's identity and
 listing from `nsh.json`, so a release needs only the packaged file. [Packaging](./packaging.md) builds that file first,
 and also covers shipping without a store: archives, installers, AppImage, Flatpak and MSIX files, signing and
 notarizing, and hosting a web app.
 
 - [iOS](#publish-to-the-app-store): App Store Connect and TestFlight
+- [macOS](#publish-to-the-mac-app-store): the Mac App Store
 - [Android](#publish-to-google-play): Google Play
 - [Linux](#publish-to-flathub): Flathub
 - [Windows](#publish-to-the-microsoft-store): the Microsoft Store
@@ -23,15 +24,16 @@ notarizing, and hosting a web app.
 | Platform | What `nsh package` writes | Store | What `nsh publish` does |
 |---|---|---|---|
 | iOS | A signed `.ipa` | App Store Connect: TestFlight, then the App Store | Uploads the IPA, waits for processing, gives it to TestFlight groups, fills the App Store version and listing, and submits for review with `--submit` (`nsh publish ios`) |
+| macOS | A Mac App Store `.pkg` (`--format pkg`) | App Store Connect: TestFlight, then the Mac App Store | The same as iOS for the Mac app (`nsh publish macos`) |
 | Android | A signed `.aab` (or `.apk`) | Google Play | Uploads the bundle and releases it to a track, internal testing unless `--track` says otherwise, with staged rollouts, promotion and the store listing (`nsh publish android`) |
 | Linux | A `.tar.gz` (also AppImage, Flatpak) | Flathub | Writes the Flathub manifest for the release archive; you open the pull request (`nsh publish linux`) |
 | Windows | An `.msix` (also a `.zip` and an installer) | Microsoft Store | Submits the package to certification (`nsh publish windows`) |
 
 `nsh publish status <platform>` reports what the store has, and `nsh publish doctor <platform>` checks the
 configuration and credentials without changing anything. Store review of a first version, and what the console alone
-can set (pricing, age ratings, privacy details), stay in each store's console. macOS and the web have no store upload in
-NSH yet; they ship as direct downloads or a static site, described in Packaging:
-[macOS](./packaging.md#sign-notarize-and-distribute) and [Web](./packaging.md#host-the-site), as do Windows and Linux
+can set (pricing, age ratings, privacy details), stay in each store's console. A web app ships as a static site, and a
+Mac app outside the Mac App Store as a notarized download, described in Packaging:
+[Web](./packaging.md#host-the-site) and [macOS](./packaging.md#sign-notarize-and-distribute), as do Windows and Linux
 apps outside a store ([Windows](./packaging.md#sign-and-distribute), [Linux](./packaging.md#distribute)).
 
 `nsh publish <ENTRY> --key … --cert …`, without a platform, makes a signed package for
@@ -135,6 +137,7 @@ alone, credentials coming from the environment or their usual key paths:
 | Store | Identity | Publish |
 |---|---|---|
 | App Store | `store.ios.appId` | `nsh publish ios <App.ipa>` |
+| Mac App Store | `store.macos.appId` | `nsh publish macos <App.pkg>` |
 | Google Play | `id` (the package name) | `nsh publish android <App.aab>` |
 | Flathub | `id`; the archive URL `store.linux.archiveUrl` | `nsh publish linux <App.tar.gz>` |
 | Microsoft Store | `store.windows.productId` (package identity: `windows`) | `nsh publish windows <App.msix>` |
@@ -145,10 +148,11 @@ as the AppStream summary.
 
 Locales are BCP 47 tags as App Store Connect names them (`en-US`, `zh-Hans`). Screenshots are grouped by device class
 in display order: `phone` is the 6.9" iPhone size (`APP_IPHONE_67`), `tablet` the 13" iPad size
-(`APP_IPAD_PRO_3GEN_129`); an App Store Connect display type such as `APP_IPHONE_65` is taken as it is. A screenshot
+(`APP_IPAD_PRO_3GEN_129`), `desktop` the Mac App Store's (`APP_DESKTOP`, 2880×1800 or another 16:10 size Apple
+lists); an App Store Connect display type such as `APP_IPHONE_65` is taken as it is. A screenshot
 set is replaced only when its images changed. Fields left out keep what the store has. `releaseNotes`
 (`release_notes.txt`) is the release notes of every store; `whatsNew` and `whats_new.txt` are read too. App Store
-Connect rejects release notes on an app's first version. Keys `nsh.json` does not know are ignored.
+Connect rejects release notes on an app's first version, so `nsh publish` leaves them out of it. Keys `nsh.json` does not know are ignored.
 
 ## Automate it
 
@@ -313,7 +317,9 @@ What the command does:
    `store.ios.usesNonExemptEncryption`, and gives the build to the TestFlight groups in `store.ios.betaGroups` (or
    `--beta-group`).
 6. Creates or reuses the App Store version named by the IPA's version, attaches the build, sets the release mode and
-   writes the [store listing](#store-listing) and screenshots. It submits for App Review **only** with `--submit`.
+   writes the [store listing](#store-listing) and screenshots. App Store Connect keeps one editable version per
+   platform: when another one is still being prepared (a new app's record comes with "1.0"), it takes the IPA's
+   version instead, and `nsh publish` says so. It submits for App Review **only** with `--submit`.
 
 | Flag | Meaning |
 |---|---|
@@ -365,6 +371,52 @@ In App Store Connect:
 Problems Apple finds while processing (a missing usage description, an icon with transparency, an entitlement the
 profile lacks) arrive by email and show on the build in App Store Connect; fix them in `nsh.json`, raise `build`, and
 package and upload again.
+
+## Publish to the Mac App Store
+
+`nsh publish macos <PKG>` delivers a Mac App Store package the way [`nsh publish ios`](#publish-to-the-app-store)
+delivers an IPA: it uploads it to App Store Connect, waits for processing, answers export compliance, gives the build
+to TestFlight groups, prepares the App Store version and its listing, and submits it for review with `--submit`. It
+takes the same credentials and flags.
+
+### Before the first release
+
+Follow [The Mac App Store](./packaging.md#the-mac-app-store) in Packaging: the certificates, the bundle identifier,
+the Mac App Store provisioning profile, the app's record in App Store Connect and the sandboxed configuration. Put the
+record's Apple ID in `nsh.json` `store.macos.appId`. An app on both iOS and macOS with one record (universal purchase)
+gives the same ID to `store.ios.appId` and `store.macos.appId`.
+
+```json
+{
+  "store": {
+    "macos": { "appId": "6840480893", "usesNonExemptEncryption": false, "release": "manual" }
+  }
+}
+```
+
+`store.macos` takes the keys of `store.ios`: `appId`, `usesNonExemptEncryption`, `betaGroups` and `release`. The
+listing is the app's one (`store.locales`, `store/`), with Mac screenshots in `store/<locale>/screenshots/desktop/`.
+
+### Upload
+
+```sh
+nsh package --target macos --arch universal --format pkg \
+  --sign "Apple Distribution: Example Inc (ABCDE12345)" \
+  --profile Notes_Mac_App_Store.provisionprofile \
+  --installer-sign "3rd Party Mac Developer Installer: Example Inc (ABCDE12345)"
+nsh publish doctor macos
+nsh publish macos .nsh/out/Notes.pkg
+```
+
+The package's version and build come from its `Distribution` file, which `productbuild` writes from the app's
+`Info.plist`; each upload needs a new `build`. As on iOS, a version still being prepared, such as the "1.0" a new
+app's record comes with, takes the package's version. `nsh publish status macos` reports the newest version and build.
+
+### What App Store Connect alone sets
+
+The first time, set in App Store Connect what `nsh publish` does not: the categories, the age rating, App Privacy,
+the price and availability, and the App Review contact and notes. A reviewer cannot set up an outside service, so
+the review notes say how to try what depends on one.
 
 ## Publish to Google Play
 
@@ -591,7 +643,7 @@ the pull request. Archives, AppImage and local Flatpak bundles are packages, not
 | `store.linux.screenshots` | Image URLs; the first is the default screenshot. Flathub requires at least one |
 | `store.linux.archiveUrl` | Where each release archive is downloaded from; `{version}` is `nsh.json` `version` |
 | `linux.flatpak.runtimeVersion` | The GNOME runtime version. Default: the one NSH is tested with |
-| `linux.flatpak.finishArgs` | Replaces the sandbox permissions. Default: Wayland with X11 fallback, IPC, the GPU and the network |
+| `linux.flatpak.finishArgs` | Replaces the sandbox permissions. Default: Wayland with X11 fallback, IPC, the GPU and the network. An app with a tray icon adds `--talk-name=org.kde.StatusNotifierWatcher` |
 
 `store` is shared by every store `nsh publish` targets; fill it once ([Store listing](#store-listing)).
 The listing texts come from the `en-US` locale (else the first one), and may also be files in `store/en-US/`

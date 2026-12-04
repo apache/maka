@@ -152,7 +152,7 @@ export function Terminal(props: { model: TerminalModel }) {
   let mounted = true;
   let reset: ReturnType<typeof setTimeout> | null = null;
   let copyReset: ReturnType<typeof setTimeout> | null = null;
-  let unbind = () => {};
+  const inputFocused = signal(false);
   const rows = () => Math.max(1, Math.min(1024, Math.floor(dimensions().height / LINE)));
   const frame = computed(() => {
     model.version();
@@ -204,9 +204,7 @@ export function Terminal(props: { model: TerminalModel }) {
     input.focus();
   };
   effect(focusShell);
-  const attach = (node: InputRef) => {
-    input = node;
-    unbind();
+  const terminalBindings = () => {
     const bindings: Record<string, () => void> = {};
     const names: Record<string, string> = {
       enter: 'enter',
@@ -283,7 +281,13 @@ export function Terminal(props: { model: TerminalModel }) {
       scroll?.scrollTo({ y: Math.max(0, model.position.y - rows() * LINE) });
     };
     bindings['shift+pagedown'] = () => scroll?.scrollTo({ y: model.position.y + rows() * LINE });
-    unbind = keymap.bind(bindings, { when: 'always', repeat: true, within: node });
+    return bindings;
+  };
+  effect(() => {
+    if (inputFocused()) return keymap.bind(terminalBindings(), { when: 'always', repeat: true });
+  });
+  const attach = (node: InputRef) => {
+    input = node;
     focusShell();
   };
   const text = (value: string) => {
@@ -356,7 +360,6 @@ export function Terminal(props: { model: TerminalModel }) {
   });
   cleanup(() => {
     mounted = false;
-    unbind();
     model.release();
     if (reset) clearTimeout(reset);
     if (copyReset) clearTimeout(copyReset);
@@ -631,9 +634,13 @@ export function Terminal(props: { model: TerminalModel }) {
                 if (pasted) model.input([{ type: 'paste', text: pasted }]);
               }}
               onFocus={() => {
+                inputFocused.set(true);
                 model.takeControl();
               }}
-              onBlur={() => model.release()}
+              onBlur={() => {
+                inputFocused.set(false);
+                model.release();
+              }}
               autoCapitalize="none"
               autoCorrect={false}
               caret={false}

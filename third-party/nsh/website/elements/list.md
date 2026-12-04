@@ -11,7 +11,7 @@ demo: el-list
 `List` shows long or unbounded data. The rows near the viewport exist: as the user scrolls, rows that leave are
 recycled for the rows that come in. Which rows exist, their positions, columns, sticky headers and viewability are all
 computed natively, so scrolling a list of thousands of items costs as much as a list of twenty. Rust makes one with
-`virtual_list(count, |at| row)`, TSX with `<List>` from `nsh`.
+`list(count, |at| row)`, TSX with `<List>` from `nsh`.
 
 ```tsx tabs
 import { List, mount, Text, View } from "nsh";
@@ -53,7 +53,7 @@ fn app() -> impl IntoElement {
     let contacts = signal(
         (0..1000).map(|i| Contact { id: i, name: format!("Contact {}", i + 1) }).collect::<Vec<_>>(),
     );
-    virtual_list(move || contacts.with(|c| c.len()), move |at| {
+    list(move || contacts.with(|c| c.len()), move |at| {
         view().h(px(56.0)).px_4().justify_center().child(
             text(move || contacts.with(|c| format!("{}. {}", at.index() + 1, c[at.index()].name)))
                 .text_base(),
@@ -65,7 +65,7 @@ fn app() -> impl IntoElement {
 ```
 
 In TSX, `List` is generic: `List<T>` checks that `each` and the row function agree on the item type, which TypeScript
-infers from `each` (see the [List API](../modules/nsh-list.md)). In Rust, `virtual_list` takes the number of rows (a
+infers from `each` (see the [List API](../modules/nsh-list.md)). In Rust, `list` takes the number of rows (a
 value, a signal or a closure: the list grows and shrinks in place) and the function that builds the row at a
 `Position`; the rows read the component's data by `at.index()`.
 
@@ -86,7 +86,7 @@ The row function runs once per cell, not once per item. When a cell is reused fo
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(|m| m.len()), move |at| {
+list(move || messages.with(|m| m.len()), move |at| {
     text(move || messages.with(|m| m[at.index()].body.clone()))
 })
 ```
@@ -101,8 +101,8 @@ touches and UI tests meet each row once.
 
 | Prop | Rust | Type | Default | Description |
 |---|---|---|---|---|
-| `each` | `virtual_list(count, ..)` | `readonly T[]` | | The items. |
-| `children` | `virtual_list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | Renders one row. |
+| `each` | `list(count, ..)` | `readonly T[]` | | The items. |
+| `children` | `list(.., \|at\| row)` | `(item: () => T, index: () => number) => JSX.Element` | | Renders one row. |
 | `estimatedItemSize` | `.estimated_item_size(px(..))` | `number` | `50` | The size of items not measured yet, in points. Close estimates keep the scroll bar steady. |
 | `horizontal` | `.horizontal()` | `boolean` | `false` | Scrolls sideways. |
 | `viewport` | `.viewport(ListViewport::..)` | `"own" \| "parent"` | `"own"` | `"own"`: the list scrolls in a scroll view of its own. `"parent"`: it lies at its full length in its parent's layout and renders the rows near the viewport of the scroll view around it, which scrolls it with the rest of the page (see [lists in a page](../docs/lists.md#lists-in-a-page-viewportparent)). Chosen when the list is made. |
@@ -207,7 +207,7 @@ let list!: ListRef;
 let visible = signal(SharedString::default());
 let list = element_ref();
 
-virtual_list(move || photos.with(|p| p.len()), move |at| {
+list(move || photos.with(|p| p.len()), move |at| {
     image(move || photos.with(|p| p[at.index()].url.clone())).h(px(120.0)).rounded(px(8.0))
 })
 .element_ref(&list)
@@ -236,7 +236,7 @@ A chat:
 ```
 
 ```rust tabs
-virtual_list(move || messages.with(|m| m.len()), move |at| bubble(messages, at))
+list(move || messages.with(|m| m.len()), move |at| bubble(messages, at))
     .keys(move || messages.with(|m| m.iter().map(|m| m.id).collect::<Vec<_>>()))
     .inverted()
     .estimated_item_size(px(64.0))

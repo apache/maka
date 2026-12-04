@@ -153,7 +153,7 @@ const detent = signal<SheetDetent>("medium");
 
 ## 读屏与键盘焦点
 
-与 [Dialog](./dialog.md) 一样，Sheet 在每个平台上都是模态对话框。读屏软件把它当作对话框，用 `accessibilityLabel`（填 sheet 的标题）为它命名，它显示期间读屏只在它里面移动。在桌面平台和 Web 上，它打开时键盘焦点离开下面的内容，Tab 在面板里的各个焦点停靠点之间循环，关闭时焦点回到原来的位置。要一打开就让面板里的某个控件获得焦点，在 `onOpen` 中聚焦它。
+与 [Dialog](./dialog.md) 一样，Sheet 在每个平台上都是模态对话框。读屏软件把它当作对话框，用 `accessibilityLabel`（填 sheet 的标题）为它命名，它显示期间读屏只在它里面移动。在桌面平台和 Web 上，它打开时键盘焦点移到面板里第一个可用的控件，Tab 在面板里的各个焦点停靠点之间循环，关闭时焦点回到原来的位置。要让焦点先落在别的控件上，给输入框设 `autoFocus`，或在 `onOpen` 中聚焦它。设 `autoFocus={false}` 时，用户按 Tab 之前面板里没有控件获得焦点，与 [Dialog](./dialog.md#键盘焦点) 相同。
 
 <a id="native-sheets"></a>
 
@@ -173,11 +173,13 @@ Sheet 由 NSH 在应用的窗口中绘制，样式由应用决定。要使用平
 | `closeOnEscape` | `.close_on_escape(..)` | `boolean` | `true` | Escape 和 Android 返回键会关闭它。 |
 | `closeOnBackdropPress` | `.close_on_backdrop_press(..)` | `boolean` | `true` | 按下背景层会关闭它。 |
 | `closeOnSwipe` | `.close_on_swipe(..)` | `boolean` | `false` | 底部面板跟随下拉，并在松手达到阈值时请求关闭。 |
+| `autoFocus` | `.auto_focus(..)` | `boolean` | `true` | 桌面平台和 Web：打开时把键盘焦点交给面板里的第一个控件。设为 `false` 时，用户按 Tab 之前没有控件获得焦点。 |
 | `detents` | `.detents(..)` | `SheetDetent[]` | `[]` | 底部面板的停靠高度：`"medium"`、`"large"`、`{ height }`、`{ fraction }`。 |
 | `detent` | `.detent(..)` | `SheetDetent` | 无 | 当前停靠高度，由应用控制。 |
 | `defaultDetent` | `.default_detent(..)` | `SheetDetent` | 最小的 | 没有 `detent` 时，初始的停靠高度。 |
 | `grabber` | `.grabber(..)` | `boolean` | `false` | 在面板顶部显示拖动条。 |
 | `grabberClass`、`grabberStyle` | `grabber_class`、`grabber_style` | `string`、`StyleProp<ViewStyle>` | 无 | 拖动条的外观。 |
+| `grabberContent` | `grabber_content` | `JSX.Element` | 无 | 拖动条内部渲染的视觉内容，与其触控和无障碍热区分离。 |
 | `grabberAccessibilityLabel` | `.grabber_accessibility_label(..)` | `string` | 无 | 读屏软件对拖动条的称呼。 |
 | `footer` | `.footer(..)` | `JSX.Element` | 无 | 显示在面板底部的内容；有停靠高度时显示在可见部分的底部。 |
 | `footerClass`、`footerStyle` | `footer_class`、`footer_style` | `string`、`StyleProp<ViewStyle>` | 无 | 底栏的外观。 |

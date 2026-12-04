@@ -159,7 +159,7 @@ let scroll_y = animated_value(0.0);
 view()
     .bind_opacity(&scroll_y.interpolate(&[0.0, 120.0], &[1.0, 0.35]))
     .bind_translate_y(&scroll_y.interpolate(&[0.0, 120.0], &[0.0, -6.0]));
-virtual_list(move || photos.with(Vec::len), move |at| photo_row(photos, at))
+list(move || photos.with(Vec::len), move |at| photo_row(photos, at))
     .scroll_value(&scroll_y)
     .estimated_item_size(px(64.0))
     .flex_1();
@@ -267,7 +267,7 @@ Measured numbers, NSH's baselines and the gallery page by page on Linux, are in 
 - Language: write the app, or the parts it uses most, in Rust ([Building with Rust](./rust.md)); keep TSX for what
   changes often or is delivered at run time.
 - Interactions: a tap changes a handful of mount items, not dozens.
-- Lists: a virtual list (`virtual_list`, `List`) for anything long, with an estimated item size; per-item state in data.
+- Lists: a virtual list (`list`, `List`) for anything long, with an estimated item size; per-item state in data.
 - Animations: animated values, not signals written every frame.
 - Scroll effects: `scroll_value` (`scrollValue`), not a scroll listener.
 - Handlers: no heavy work per keystroke or per scroll event; cache in `computed`.

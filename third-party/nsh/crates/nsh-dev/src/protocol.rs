@@ -92,7 +92,18 @@ pub enum ClientMessage {
         /// not say.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running: Option<RunningBuild>,
+        /// The host asks the developer before it applies a build: it keeps
+        /// updates until they choose to reload, and a change to the app's
+        /// Rust code waits for its [`ClientMessage::Reload`]
+        /// ([`ServerMessage::RestartReady`]). A test session's host applies
+        /// each build as it comes.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        reload_prompt: bool,
     },
+    /// The developer chose to reload a host that asked
+    /// ([`ServerMessage::RestartReady`]): the server starts the session
+    /// again with the app's Rust code built anew.
+    Reload,
     /// The outcome of the [`ServerMessage::Step`] with this id.
     StepDone {
         /// The step's id.
@@ -325,6 +336,12 @@ pub enum ServerMessage {
     Root,
     /// A rebuild started.
     Building,
+    /// The app's Rust code changed and its hosts are built anew: a host
+    /// that asks before reloading ([`ClientMessage::Hello`]'s
+    /// `reload_prompt`) keeps the app running and offers the developer to
+    /// reload, which it says with [`ClientMessage::Reload`]; the server
+    /// then starts its session again.
+    RestartReady,
     /// The host cannot run the app: the latest bundle imports UI sets it
     /// does not serve (it was built for another app). No bundle is sent to
     /// it until one needs only what it has; the host shows `message`.
@@ -794,9 +811,9 @@ pub enum TestStep {
         selector: Option<String>,
     },
     /// The dialogs the app showed, in order (`app.dialogs`): a list of
-    /// `nsh_core::Dialog`s.
+    /// `nsh_core::AlertDialogRequest`s.
     Dialogs,
-    /// The oldest dialog not answered yet: an `nsh_core::Dialog`, or null.
+    /// The oldest dialog not answered yet: an `nsh_core::AlertDialogRequest`, or null.
     PendingDialog,
     /// Answers the oldest dialog not answered yet: presses its button
     /// `button`, or closes it without one.
@@ -1356,6 +1373,42 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(&serde_json::to_string(&message).unwrap())
                 .unwrap()["url_schemes"],
             serde_json::json!(["claim-test"])
+        );
+    }
+
+    #[test]
+    fn reload_prompt_messages_are_additive() {
+        // A host that asks before reloading says so; an older one does not
+        // and reads as one that applies each build.
+        let hello: ClientMessage = serde_json::from_str(
+            r#"{"type":"hello","protocol":2,"bytecode_version":"x","device":"Mac","reload_prompt":true}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            hello,
+            ClientMessage::Hello {
+                reload_prompt: true,
+                ..
+            }
+        ));
+        let hello: ClientMessage = serde_json::from_str(
+            r#"{"type":"hello","protocol":2,"bytecode_version":"x","device":"Mac"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            hello,
+            ClientMessage::Hello {
+                reload_prompt: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            serde_json::to_string(&ClientMessage::Reload).unwrap(),
+            r#"{"type":"reload"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&ServerMessage::RestartReady).unwrap(),
+            r#"{"type":"restart_ready"}"#
         );
     }
 

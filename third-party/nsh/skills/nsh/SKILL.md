@@ -164,10 +164,26 @@ A floor, not a substitute for the guides.
   `ui` control wraps its `nsh/base` counterpart: `Select` (not a `Popover` list),
   `Tabs`, `Menu` with `Submenu` (not inline nested rows). See the Design Guides,
   "Build each `ui` control on its `nsh/base` counterpart".
+- **Look up an element before writing it.** When the `nsh` MCP server is connected,
+  call its `docs` tool for every element and module the feature uses (`Select`, `Menu`,
+  `TextView`, `Plot`, the test API) before writing the `ui` wrapper or the test;
+  otherwise fetch `https://nsh.dev/elements/{name}.md`. Use the documented props and
+  their types; never silence a prop's type with `as never`, `as any` or
+  `@ts-ignore`. A prop the type rejects is a prop the element does not have.
+- **Use the element that exists before writing one.** Markdown is `TextView` (do not
+  write a Markdown parser), charts are `nsh/base/plot`, tabular data is `DataTable`,
+  code and long text editing is `Editor`, a command palette is `Command`. Check the
+  element list (`https://nsh.dev/llms.txt`) before building any of these by hand.
+- **Test every overlay and control the feature adds.** A test that only waits for a
+  heading proves nothing about a `Select`, `Menu`, `Popover`, `Tabs` or a sortable
+  header. For each one, press its trigger, press the option or item by its label,
+  and wait for the result: `await app.press("label:Theme")`,
+  `await app.press("Dark")`, `await app.waitFor(...)`. Cover each action the prompt
+  names (sort, filter, menu commands), not only the first screen.
 - **Icons are SVG from one family through the `ui` `Icon`.** Never text characters
   (`▾ › ✕ ☰`) or emoji as icons in GUI targets.
 - **Use a virtualized list by default for collections that can grow,** including chat,
-  feeds and history: `List` in TSX, `virtual_list` in Rust. Use `Scroll` and `Each`
+  feeds and history: `List` in TSX, `list` in Rust. Use `Scroll` and `Each`
   for small, bounded content. Keep per-item state in data keyed by id, never in a
   signal created in a row: cells are reused for other rows. Test recycling and
   off-screen jumps, and preserve the visible position as data changes.

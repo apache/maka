@@ -22,13 +22,14 @@ use objc2_core_graphics::{CGColor, CGContext};
 use objc2_core_text::{CTFont, CTRun, kCTFontAttributeName};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSInteger, NSObject,
-    NSObjectProtocol, NSRange, NSString,
+    NSObjectProtocol, NSRange, NSSet, NSString,
 };
+use objc2_quartz_core::{CALayer, CALayerDelegate};
 use objc2_ui_kit::{
-    NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor,
+    NSWritingDirection, UIAccessibilityTraitStaticText, UIAccessibilityTraits, UIColor, UIEvent,
     UIGraphicsGetCurrentContext, UIKeyInput, UIResponder, UITextInput, UITextInputDelegate,
     UITextInputTokenizer, UITextInputTraits, UITextLayoutDirection, UITextPosition, UITextRange,
-    UITextSelectionRect, UITextStorageDirection, UIView,
+    UITextSelectionRect, UITextStorageDirection, UITouch, UIView,
 };
 
 use crate::{
@@ -184,7 +185,32 @@ pub(crate) struct TextViewIvars {
     /// The parts VoiceOver reads one by one, made when it asks
     /// (`text_access.rs`).
     pub(crate) access: RefCell<Option<std::rc::Rc<crate::text_access::Snapshot>>>,
+    /// The layer a `whitespace-nowrap` line laid out past the box draws in,
+    /// wider than the view (its own backing store stops at its bounds), and
+    /// its delegate. `overflow` is visible; `overflow-hidden` clips the
+    /// view's sublayers.
+    overflow: RefCell<Option<(Retained<CALayer>, Retained<OverflowDrawer>)>>,
 }
+
+define_class!(
+    /// Draws a text view's text into its overflow layer.
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = objc2::rc::Weak<TextView>]
+    #[name = "NshTextOverflowDrawer"]
+    struct OverflowDrawer;
+
+    unsafe impl NSObjectProtocol for OverflowDrawer {}
+
+    unsafe impl CALayerDelegate for OverflowDrawer {
+        #[unsafe(method(drawLayer:inContext:))]
+        fn draw_layer(&self, _layer: &CALayer, cx: &CGContext) {
+            if let Some(view) = self.ivars().load() {
+                view.paint(cx);
+            }
+        }
+    }
+);
 
 define_class!(
     /// Draws a `CTFrame` laid out on the engine thread. No text layout
@@ -234,6 +260,13 @@ define_class!(
         #[unsafe(method(canBecomeFirstResponder))]
         fn can_become_first_responder(&self) -> bool {
             self.selectable()
+        }
+
+        #[unsafe(method(touchesBegan:withEvent:))]
+        fn touches_began(&self, touches: &NSSet<UITouch>, event: Option<&UIEvent>) {
+            self.prepare_selection_haptic();
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), touchesBegan: touches, withEvent: event] };
         }
 
         #[unsafe(method(didMoveToWindow))]
@@ -312,78 +345,35 @@ define_class!(
 
         #[unsafe(method(drawRect:))]
         fn draw_rect(&self, _dirty: CGRect) {
-            let layout = self.ivars().layout.borrow();
-            let Some((layout, content)) = layout.as_ref() else { return };
-            let Some(text) = layout.downcast::<CoreTextLayout>() else { return };
-            let Some(cx) = UIGraphicsGetCurrentContext() else { return };
-            let c = Some(&*cx);
-            CGContext::save_g_state(c);
-            if let Some(t) = self.ivars().text.borrow().as_ref().filter(|t| t.has_backgrounds()) {
-                crate::text::draw_backgrounds(&cx, t, text, *content);
+            // A line past the box draws in its overflow layer instead.
+            if self.ivars().overflow.borrow().is_some() {
+                return;
             }
-            if let Some(((a, b), color)) = self.ivars().area_highlight.get() {
-                CGContext::set_fill_color_with_color(c, crate::decor::cg_color(color).as_deref());
-                for (rect, ..) in self.range_rects(a, b) {
-                    CGContext::fill_rect(c, rect);
-                }
+            if let Some(cx) = UIGraphicsGetCurrentContext() {
+                self.paint(&cx);
             }
-            // CoreText draws in a y-up space with the origin at the bottom of
-            // the box.
-            CGContext::set_text_matrix(c, CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 });
-            CGContext::translate_ctm(c, content.origin.x.0 as CGFloat, (content.origin.y.0 + content.size.height.0) as CGFloat);
-            CGContext::scale_ctm(c, 1.0, -1.0);
-            if let Some(shadow) = self.ivars().text.borrow().as_ref().and_then(|t| t.shadow) {
-                let (r, g, b, a) = shadow.color.to_f64();
-                let color = UIColor::colorWithRed_green_blue_alpha(r, g, b, a);
-                // The context is flipped: a positive offset must still go down.
-                CGContext::set_shadow_with_color(
-                    c,
-                    CGSize::new(shadow.offset_x.0 as CGFloat, -shadow.offset_y.0 as CGFloat),
-                    shadow.radius.0 as CGFloat,
-                    // SAFETY: a plain getter.
-                    Some(&*unsafe { color.CGColor() }),
-                );
+        }
+
+        #[unsafe(method(layoutSubviews))]
+        fn layout_subviews(&self) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), layoutSubviews] };
+            // A box that changed size without a new layout: its line may
+            // now fit, or reach past it.
+            let had = self.ivars().overflow.borrow().is_some();
+            self.sync_overflow();
+            if had != self.ivars().overflow.borrow().is_some() {
+                self.setNeedsDisplay();
             }
-            // An animated color, or a transition of the text's color: the
-            // text (decorations too) drawn as is into a layer, then painted
-            // over in the color where it drew, so its antialiasing stays;
-            // the layer casts the shadow.
-            let color = self
-                .ivars()
-                .color
-                .get()
-                .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
-            if color.is_some() {
-                // SAFETY: no auxiliary info.
-                unsafe { CGContext::begin_transparency_layer(c, None) };
+        }
+
+        #[unsafe(method(setNeedsDisplay))]
+        fn set_needs_display(&self) {
+            // SAFETY: calling the superclass implementation.
+            let _: () = unsafe { msg_send![super(self), setNeedsDisplay] };
+            if let Some((layer, _)) = &*self.ivars().overflow.borrow() {
+                layer.setNeedsDisplay();
             }
-            let attributed = self.ivars().text.borrow();
-            let hidden = attributed.as_ref().filter(|t| t.has_hidden());
-            for line in &text.lines {
-                // Nothing of a hidden run is drawn.
-                let clipped = hidden.is_some_and(|t| clip_hidden(&cx, line, t));
-                CGContext::set_text_position(c, line.origin.x, line.origin.y);
-                // SAFETY: a valid line and context.
-                unsafe { line.line.draw(&cx) };
-                if text.strikethrough {
-                    draw_decorations(&cx, line);
-                }
-                if clipped {
-                    CGContext::restore_g_state(c);
-                }
-            }
-            if let Some(color) = color {
-                CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
-                CGContext::set_fill_color_with_color(
-                    c,
-                    crate::decor::cg_color(nsh_core::Color(color)).as_deref(),
-                );
-                // Wherever the text drew (glyphs may reach past the box);
-                // the clip bounds the rest.
-                CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
-                CGContext::end_transparency_layer(c);
-            }
-            CGContext::restore_g_state(c);
         }
     }
 
@@ -666,7 +656,59 @@ impl TextView {
         if selectable || self.ivars().selection.is_on() {
             self.set_selectable(selectable, color, changed);
         }
+        self.sync_overflow();
         self.setNeedsDisplay();
+    }
+
+    /// Draws a `whitespace-nowrap` line the core laid out past the box
+    /// (`content` wider than the view) in a layer as wide as it, so it shows
+    /// past the box as `overflow` is visible; back in the view's own
+    /// backing store once it fits.
+    fn sync_overflow(&self) {
+        let reach = {
+            let text = self.ivars().text.borrow();
+            let layout = self.ivars().layout.borrow();
+            match (text.as_ref(), layout.as_ref()) {
+                (Some(t), Some((_, content))) if t.no_wrap => Some((
+                    (content.origin.x.0 + content.size.width.0) as CGFloat,
+                    (content.origin.y.0 + content.size.height.0) as CGFloat,
+                )),
+                _ => None,
+            }
+        };
+        let size = self.bounds().size;
+        let Some((width, height)) = reach.filter(|(w, _)| w.ceil() > size.width) else {
+            if let Some((layer, _)) = self.ivars().overflow.borrow_mut().take() {
+                layer.removeFromSuperlayer();
+            }
+            return;
+        };
+        let frame = CGRect::new(
+            CGPoint::new(0.0, 0.0),
+            CGSize::new(width.ceil(), size.height.max(height.ceil())),
+        );
+        let mut overflow = self.ivars().overflow.borrow_mut();
+        let (layer, _) = overflow.get_or_insert_with(|| {
+            let mtm = MainThreadMarker::from(self);
+            let drawer = mtm
+                .alloc::<OverflowDrawer>()
+                .set_ivars(objc2::rc::Weak::from_retained(&self.retain()));
+            // SAFETY: NSObject's initializer.
+            let drawer: Retained<OverflowDrawer> = unsafe { msg_send![super(drawer), init] };
+            let layer = CALayer::new();
+            layer.setDelegate(Some(ProtocolObject::from_ref(&*drawer)));
+            layer.setAnchorPoint(CGPoint::new(0.0, 0.0));
+            // Where the view's own picture is: under its other sublayers.
+            self.layer().insertSublayer_atIndex(&layer, 0);
+            (layer, drawer)
+        });
+        let scale = self.contentScaleFactor();
+        if layer.contentsScale() != scale {
+            layer.setContentsScale(scale);
+        }
+        if layer.frame() != frame {
+            layer.setFrame(frame);
+        }
     }
 
     fn selectable(&self) -> bool {
@@ -779,5 +821,107 @@ impl TextView {
     pub(crate) fn hidden_from_accessibility(&self) -> bool {
         // SAFETY: a plain getter.
         unsafe { msg_send![self, accessibilityElementsHidden] }
+    }
+}
+
+impl TextView {
+    /// Paints its text in `cx` (y down, in its own points): span
+    /// backgrounds, a selectable view's highlight and the lines.
+    fn paint(&self, cx: &CGContext) {
+        let layout = self.ivars().layout.borrow();
+        let Some((layout, content)) = layout.as_ref() else {
+            return;
+        };
+        let Some(text) = layout.downcast::<CoreTextLayout>() else {
+            return;
+        };
+        let c = Some(cx);
+        CGContext::save_g_state(c);
+        if let Some(t) = self
+            .ivars()
+            .text
+            .borrow()
+            .as_ref()
+            .filter(|t| t.has_backgrounds())
+        {
+            crate::text::draw_backgrounds(cx, t, text, *content);
+        }
+        if let Some(((a, b), color)) = self.ivars().area_highlight.get() {
+            CGContext::set_fill_color_with_color(c, crate::decor::cg_color(color).as_deref());
+            for (rect, ..) in self.range_rects(a, b) {
+                CGContext::fill_rect(c, rect);
+            }
+        }
+        // CoreText draws in a y-up space with the origin at the bottom of
+        // the box.
+        CGContext::set_text_matrix(
+            c,
+            CGAffineTransform {
+                a: 1.0,
+                b: 0.0,
+                c: 0.0,
+                d: 1.0,
+                tx: 0.0,
+                ty: 0.0,
+            },
+        );
+        CGContext::translate_ctm(
+            c,
+            content.origin.x.0 as CGFloat,
+            (content.origin.y.0 + content.size.height.0) as CGFloat,
+        );
+        CGContext::scale_ctm(c, 1.0, -1.0);
+        if let Some(shadow) = self.ivars().text.borrow().as_ref().and_then(|t| t.shadow) {
+            let (r, g, b, a) = shadow.color.to_f64();
+            let color = UIColor::colorWithRed_green_blue_alpha(r, g, b, a);
+            // The context is flipped: a positive offset must still go down.
+            CGContext::set_shadow_with_color(
+                c,
+                CGSize::new(shadow.offset_x.0 as CGFloat, -shadow.offset_y.0 as CGFloat),
+                shadow.radius.0 as CGFloat,
+                // SAFETY: a plain getter.
+                Some(&*unsafe { color.CGColor() }),
+            );
+        }
+        // An animated color, or a transition of the text's color: the
+        // text (decorations too) drawn as is into a layer, then painted
+        // over in the color where it drew, so its antialiasing stays;
+        // the layer casts the shadow.
+        let color = self
+            .ivars()
+            .color
+            .get()
+            .or_else(|| Some(self.ivars().transition.borrow().value()?.0));
+        if color.is_some() {
+            // SAFETY: no auxiliary info.
+            unsafe { CGContext::begin_transparency_layer(c, None) };
+        }
+        let attributed = self.ivars().text.borrow();
+        let hidden = attributed.as_ref().filter(|t| t.has_hidden());
+        for line in &text.lines {
+            // Nothing of a hidden run is drawn.
+            let clipped = hidden.is_some_and(|t| clip_hidden(cx, line, t));
+            CGContext::set_text_position(c, line.origin.x, line.origin.y);
+            // SAFETY: a valid line and context.
+            unsafe { line.line.draw(cx) };
+            if text.strikethrough {
+                draw_decorations(cx, line);
+            }
+            if clipped {
+                CGContext::restore_g_state(c);
+            }
+        }
+        if let Some(color) = color {
+            CGContext::set_blend_mode(c, objc2_core_graphics::CGBlendMode::SourceIn);
+            CGContext::set_fill_color_with_color(
+                c,
+                crate::decor::cg_color(nsh_core::Color(color)).as_deref(),
+            );
+            // Wherever the text drew (glyphs may reach past the box);
+            // the clip bounds the rest.
+            CGContext::fill_rect(c, CGContext::clip_bounding_box(c));
+            CGContext::end_transparency_layer(c);
+        }
+        CGContext::restore_g_state(c);
     }
 }

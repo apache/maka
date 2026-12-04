@@ -22,7 +22,7 @@
 //!   time. A preset is the value and closes it. Each close is asked
 //!   through `onOpenChange` with its reason (`select` for a pick), so an
 //!   app that controls `open` keeps the popup open on a pick and closes it
-//!   from its `footer`'s Apply. The clear button (`cleanable`) and
+//!   from its `footer`'s Apply. With `cleanable`, the clear button and
 //!   Delete / Backspace on the trigger clear it.
 //! - **The value** is `value` and `onChange({ value })`: ISO dates, as
 //!   HTML's `<input type="date">` (`"2026-10-28"`, `[start, end]`), or with
@@ -361,6 +361,10 @@ pub struct DatePickerProps {
     pub disabled: Prop<bool>,
     /// What screen readers call it.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes it for screen readers (its error
+    /// or help line), read on the trigger after its name each time it is
+    /// focused, as a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// How screen readers hear the value (`chrono`'s format, default
     /// `"%Y/%m/%d"` and the time at `timePrecision`: `gpui-component`'s
     /// `date_format`).
@@ -377,7 +381,8 @@ pub struct DatePickerProps {
     /// The time a date gets before the user sets one (default `00:00`).
     pub default_time: Prop<Option<TimeOfDay>>,
     /// A clear button while there is a value (`gpui-component`'s
-    /// `cleanable`): a press clears it, reported by `onChange(null)`.
+    /// `cleanable`): a press clears it, reported by `onChange(null)`, as
+    /// do Delete and Backspace on the trigger.
     #[prop(default)]
     pub cleanable: Prop<bool>,
     /// Buttons in the popup that set the value (`gpui-component`'s
@@ -685,7 +690,8 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
     };
 
     // The trigger's keys while it has the focus: Return opens and closes
-    // (`gpui-base`'s `Confirm`), Delete and Backspace clear.
+    // (`gpui-base`'s `Confirm`), Delete and Backspace clear a `cleanable`
+    // value, as its clear button does.
     {
         let (change, clear) = (change.clone(), clear.clone());
         effect(move || {
@@ -713,7 +719,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
                         ..Default::default()
                     },
                     move |_| {
-                        if !open.get_untracked() {
+                        if !open.get_untracked() && props.cleanable.get_untracked() {
                             clear();
                         }
                     },
@@ -787,6 +793,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
         hour_cycle: props.hour_cycle,
         disabled: props.disabled,
         accessibility_label: props.time_accessibility_label,
+        accessibility_described_by: Prop::bind(|| None),
         segment_class: props.segment_class,
         segment_style: props.segment_style,
         separator_class: props.separator_class,
@@ -945,6 +952,7 @@ pub fn DatePicker(props: DatePickerProps, cx: Scope<DatePickerEvent>) -> impl In
             t.element_ref(&anchor)
                 .role(AccessibilityRole::Combobox)
                 .optional_label(props.accessibility_label)
+                .accessibility_described_by_target(props.accessibility_described_by)
                 .disabled(props.disabled)
                 .focusable(move || !props.disabled.get())
                 .accessibility_state(move || AccessibilityState {

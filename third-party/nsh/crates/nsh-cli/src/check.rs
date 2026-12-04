@@ -185,8 +185,10 @@ fn typescript() -> anyhow::Result<PathBuf> {
         "https://registry.npmjs.org/@typescript/typescript-{name}/-/typescript-{name}-{TYPESCRIPT}.tgz"
     );
     log::info!("downloading TypeScript {TYPESCRIPT} ({url})");
+    let agent: ureq::Agent = crate::self_update::download_config().build().into();
     let mut tarball = Vec::new();
-    ureq::get(&url)
+    agent
+        .get(&url)
         .call()
         .with_context(|| format!("download {url}"))?
         .into_body()

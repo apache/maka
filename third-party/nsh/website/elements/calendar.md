@@ -319,6 +319,19 @@ and End back toward the day they left). Moving past the shown months turns them.
 presses.
 `gpui-base`'s days take presses only; the keys are NSH's, after the WAI-ARIA date picker dialog.
 
+The month and the year views are one stop of Tab each as well: it lands on the shown month or year, else (a page of
+years without it) the page's first year. Then:
+
+| Key | Action |
+|---|---|
+| Left / Right | The month or year before or after. |
+| Up / Down | The month or year a row above or below. |
+| Home / End | The first or last of the row. |
+| Page Up / Page Down | The year view: the year a page (twenty years) before or after, within `yearRange`. |
+| Return, Space | Picks it: the view goes back to the days, the keyboard on the days' stop. |
+
+Left and Right trade places in a right-to-left layout, as with the days. A move past the shown page of years turns it.
+
 ## Accessibility
 
 - Each day is a button named by its ISO date, selected while it is the date or a day of the range (its ends included, as

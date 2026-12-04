@@ -271,6 +271,7 @@ function ConnectionStandardForm(props: {
   const owner = props.settings;
   const searchInput = signal<InputRef | undefined>(undefined);
   const searchComposing = signal(false);
+  const searchFocused = signal(false);
   let modelList: ListRef | undefined;
   const form = () => owner.editor()!;
   const disabled = () => blocked(owner);
@@ -309,7 +310,14 @@ function ConnectionStandardForm(props: {
     owner.modelCount() > MODEL_FILTER_THRESHOLD || !!modelQueryTrimmed();
   effect(() => {
     const node = searchInput();
-    if (!node || !showsModelFilter() || searchComposing() || hasOpenModalSurface()) return;
+    if (
+      !node ||
+      !searchFocused() ||
+      !showsModelFilter() ||
+      searchComposing() ||
+      hasOpenModalSurface()
+    )
+      return;
     cleanup(
       keymap.bind(
         'escape',
@@ -317,7 +325,7 @@ function ConnectionStandardForm(props: {
           if (owner.modelQuery()) setModelQuery('');
           else node.blur();
         },
-        { within: node, when: 'always' },
+        { when: 'always' },
       ),
     );
   });
@@ -509,6 +517,8 @@ function ConnectionStandardForm(props: {
                 <SettingsSearch
                   contained
                   composing={searchComposing.set}
+                  onFocus={() => searchFocused.set(true)}
+                  onBlur={() => searchFocused.set(false)}
                   ref={(node) => {
                     searchInput.set(node);
                   }}

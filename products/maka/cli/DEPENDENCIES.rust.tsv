@@ -824,23 +824,23 @@ noq@1.5.0		X										X
 normpath@1.5.2		X										X								
 notify-types@2.3.1		X										X								
 notify@9.0.0								X												
-nsh-base@0.7.2		X																		
-nsh-bundler@0.7.2		X																		
-nsh-core@0.7.2		X																		
-nsh-engine@0.7.2		X																		
-nsh-i18n@0.7.2		X																		
-nsh-js@0.7.2		X																		
-nsh-macros@0.7.2		X																		
-nsh-package@0.7.2		X																		
-nsh-platform-apple@0.7.2		X																		
-nsh-platform-ios@0.7.2		X																		
-nsh-platform-linux@0.7.2		X																		
-nsh-platform-macos@0.7.2		X																		
-nsh-platform-tui@0.7.2		X																		
-nsh-platform-windows@0.7.2		X																		
-nsh-system-controls@0.1.0		X																		
-nsh-terminal@0.7.2		X																		
-nsh-updater@0.7.2		X																		
+nsh-base@0.8.0		X																		
+nsh-bundler@0.8.0		X																		
+nsh-core@0.8.0		X																		
+nsh-engine@0.8.0		X																		
+nsh-i18n@0.8.0		X																		
+nsh-js@0.8.0		X																		
+nsh-macros@0.8.0		X																		
+nsh-package@0.8.0		X																		
+nsh-platform-apple@0.8.0		X																		
+nsh-platform-ios@0.8.0		X																		
+nsh-platform-linux@0.8.0		X																		
+nsh-platform-macos@0.8.0		X																		
+nsh-platform-tui@0.8.0		X																		
+nsh-platform-windows@0.8.0		X																		
+nsh-system-controls@0.2.0		X																		
+nsh-terminal@0.8.0		X																		
+nsh-updater@0.8.0		X																		
 ntapi@0.4.3		X										X								
 nu-ansi-term@0.50.3												X								
 num_cpus@1.17.0		X										X								
@@ -1120,12 +1120,12 @@ ripemd@0.1.3		X										X
 rmcp@3.11.0		X																		
 rolldown_common@1.2.13												X								
 rolldown_dev_common@1.2.13												X								
-rolldown_devtools_action@1.2.15												X								
-rolldown_devtools@1.2.15												X								
+rolldown_devtools_action@1.2.13												X								
+rolldown_devtools@1.2.13												X								
 rolldown_ecmascript_utils@1.2.13												X								
 rolldown_ecmascript@1.2.13												X								
 rolldown_error@1.2.13												X								
-rolldown_fs@1.2.15												X								
+rolldown_fs@1.2.13												X								
 rolldown_plugin_asset_module@1.2.13												X								
 rolldown_plugin_chunk_import_map@1.2.13												X								
 rolldown_plugin_copy_module@1.2.13												X								
@@ -1137,8 +1137,8 @@ rolldown_plugin_utils@1.2.13												X
 rolldown_plugin@1.2.13												X								
 rolldown_resolver@1.2.13												X								
 rolldown_sourcemap@1.2.13												X								
-rolldown_std_utils@1.2.15												X								
-rolldown_tracing@1.2.15												X								
+rolldown_std_utils@1.2.13												X								
+rolldown_tracing@1.2.13												X								
 rolldown_utils@1.2.13												X								
 rolldown-ariadne@0.6.0												X								
 rolldown@1.2.13												X								

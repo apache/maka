@@ -1,7 +1,7 @@
-//! The web backend's text rules, input encoding, event payloads and bound
-//! animated values, off WebAssembly: the crate itself is empty there
-//! (`lib.rs`), so this binary builds the modules that depend on nothing of
-//! the browser from their sources.
+//! The web backend's text rules, input encoding, event payloads, bound
+//! animated values and the app's gated UI sets, off WebAssembly: the crate
+//! itself is empty there (`lib.rs`), so this binary builds the modules that
+//! depend on nothing of the browser from their sources.
 
 #[path = "../../src/text/css.rs"]
 #[allow(dead_code)]
@@ -20,6 +20,9 @@ mod input;
 
 #[path = "../../src/event.rs"]
 mod event;
+
+#[path = "../../src/app_sets.rs"]
+mod app_sets;
 
 #[path = "../../src/animation.rs"]
 #[allow(dead_code, reason = "the wasm-only frame loop uses the rest")]
@@ -51,5 +54,6 @@ mod encode {
 mod animated;
 mod events;
 mod fonts;
+mod gated_sets;
 mod hit_testing;
 mod lines;

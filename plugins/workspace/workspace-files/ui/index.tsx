@@ -133,10 +133,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       const sessionId = resources.sessionId();
       if (sessionId) resources.close({ sessionId, instance: resources.instance() });
     },
-    focused() {
-      const root = resources.root();
-      return root !== undefined && keymap.focusedWithin(root);
-    },
+    focused: resources.focused,
     modalSuppressed: () => resources.imageViewer() !== null,
     openFiles: resources.openFiles,
     openChanges: resources.openChanges,

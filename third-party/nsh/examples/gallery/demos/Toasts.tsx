@@ -10,8 +10,10 @@ type Message = { id: number; from: string; subject: string };
  * `ToastStack` and `Toast`) as an app sends them: one of each kind, with
  * an action where there is something to do; a loading toast that counts
  * its progress and becomes its result in place; an undo for what was just
- * done; a burst that stacks. They come in from below, leave shrinking, and
- * a swipe takes one away. A terminal shows one at a time on its bottom
+ * done; a burst that stacks. With a pointer they come in from below in the
+ * bottom right corner and a swipe right takes one away; on a touch screen
+ * they rise in above the bottom toolbar, across the width, and a swipe down takes one
+ * away. They leave shrinking. A terminal shows one at a time on its bottom
  * row: a new one replaces the last, Escape or its × closes it.
  */
 export function Toasts() {
@@ -143,7 +145,7 @@ export function Toasts() {
               ? "Escape or its × closes the toast"
               : pointer
                 ? "The pointer on the stack spreads it and stops their time; swipe one away"
-                : "Touch the stack to spread it; swipe one away"
+                : "Touch the stack to spread it; swipe one down to dismiss it"
           }
         />
       </Card>

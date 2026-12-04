@@ -265,3 +265,36 @@ touch start text:Elsewhere 5 5
 touch end
 absent Kiwi
 covers [props] Select.cover
+# base-dialog-focus
+tap id:case-base-dialog-focus
+# Return on the button opens the dialog, which focuses no control of its
+# own: Return again confirms nothing.
+key tab
+key enter
+expect Confirm dialog
+key enter
+wait 100
+expect Confirms: 0
+expect Confirm dialog
+# Tab moves the focus into it: Return presses its control.
+key tab
+key enter
+expect Confirms: 1
+absent Confirm dialog
+covers [nsh/base] Dialog
+covers [props] autoFocus
+# base-sheet-focus
+tap id:case-base-sheet-focus
+# As a dialog: no control of the panel has the focus until Tab.
+key tab
+key enter
+expect Confirm sheet
+key enter
+wait 100
+expect Confirms: 0
+expect Confirm sheet
+key tab
+key enter
+expect Confirms: 1
+covers [nsh/base] Sheet
+covers [props] autoFocus

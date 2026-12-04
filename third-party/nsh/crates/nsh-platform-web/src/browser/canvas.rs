@@ -5,8 +5,11 @@ use nsh_core::{
         CanvasOp, FillRule, PathOp, point_in_path, point_in_stroke,
         render::{ImageFormat, RenderRequest},
     },
-    element::{JsHost, PropError, TsTypes},
-    js::{host::HostInput, ops::JsOps},
+    element::{JsHost, JsPrimitive, PropError, TsTypes},
+    js::{
+        host::{HostInput, HostList},
+        ops::JsOps,
+    },
 };
 
 use super::{bindings::Bindings, values::Value};
@@ -17,7 +20,129 @@ fn drawing(list: &Value) -> Result<nsh_core::canvas::Drawing, PropError> {
     if len > 1_000_000 {
         return Err(PropError("canvas operation limit exceeded".into()));
     }
-    nsh_core::js::canvas::decode(list, 0, len).map_err(|e| PropError(format!("nsh canvas: {e}")))
+    let recorded = Recorded::new(list.clone())?;
+    nsh_core::js::canvas::decode(&recorded, 0, recorded.len())
+        .map_err(|e| PropError(format!("nsh canvas: {e}")))
+}
+
+/// A recorded drawing (or a list in it: a `Path2D`'s, a gradient's), its
+/// primitives read in one call (`Value::primitives`). Read one by one, each
+/// item took a value slot and gave it back, and a slot is retired after
+/// its last generation: a canvas redrawn every frame grew the value table
+/// for as long as it drew (#3725). Only its objects (paths, gradients,
+/// animated values) and nullish items are still read one by one.
+struct Recorded {
+    list: Value,
+    items: Vec<JsPrimitive>,
+}
+
+impl Recorded {
+    fn new(list: Value) -> Result<Self, PropError> {
+        let items = list
+            .primitives(false)?
+            .ok_or_else(|| PropError("canvas: expected recorded operations".into()))?;
+        Ok(Self {
+            list,
+            items: items.into_iter().map(|(_, v)| v).collect(),
+        })
+    }
+}
+
+impl HostList for Recorded {
+    type Item = Item;
+    fn len(&self) -> usize {
+        self.items.len()
+    }
+    fn item(&self, index: usize) -> Option<Item> {
+        Some(match self.items.get(index)? {
+            JsPrimitive::Bool(b) => Item::Bool(*b),
+            JsPrimitive::Number(n) => Item::Number(*n),
+            JsPrimitive::String(s) => Item::String(s.clone()),
+            JsPrimitive::Other | JsPrimitive::Date(_) => Item::Value(self.list.index(index).ok()?),
+        })
+    }
+}
+
+/// An item of a [`Recorded`] list.
+enum Item {
+    Bool(bool),
+    Number(f64),
+    String(String),
+    /// What is not a primitive, read from the list.
+    Value(Value),
+}
+
+impl HostInput for Item {
+    fn is_nullish(&self) -> bool {
+        matches!(self, Self::Value(v) if v.is_nullish())
+    }
+    fn is_object(&self) -> bool {
+        matches!(self, Self::Value(v) if v.is_object())
+    }
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            Self::Bool(b) => Some(*b),
+            Self::Value(v) => v.as_bool(),
+            _ => None,
+        }
+    }
+    fn as_number(&self) -> Option<f64> {
+        match self {
+            Self::Number(n) => Some(*n),
+            Self::Value(v) => v.as_number(),
+            _ => None,
+        }
+    }
+    fn as_string(&self) -> Option<String> {
+        match self {
+            Self::String(s) => Some(s.clone()),
+            Self::Value(v) => v.as_string(),
+            _ => None,
+        }
+    }
+    fn field(&self, key: &str) -> Option<Self> {
+        match self {
+            Self::Value(v) => v.field(key).map(Self::Value),
+            _ => None,
+        }
+    }
+    type List = Recorded;
+    fn as_list(&self) -> Option<Recorded> {
+        match self {
+            Self::Value(v) => Recorded::new(v.as_list()?).ok(),
+            _ => None,
+        }
+    }
+    fn entries(&self) -> Vec<(String, Self)> {
+        match self {
+            Self::Value(v) => v
+                .entries()
+                .into_iter()
+                .map(|(k, v)| (k, Self::Value(v)))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+    fn truthy(&self) -> bool {
+        match self {
+            Self::Bool(b) => *b,
+            Self::Number(n) => *n != 0.0 && !n.is_nan(),
+            Self::String(s) => !s.is_empty(),
+            Self::Value(v) => v.truthy(),
+        }
+    }
+    fn node(&self) -> Option<u32> {
+        match self {
+            Self::Value(v) => v.node(),
+            _ => None,
+        }
+    }
+    fn animated_node(&self) -> Option<u32> {
+        match self {
+            Self::Value(v) => v.animated_node(),
+            _ => None,
+        }
+    }
 }
 pub(super) fn call(host: &Bindings, op: u32, args: &Value) -> Result<Value, PropError> {
     match op {

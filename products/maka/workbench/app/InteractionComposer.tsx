@@ -33,6 +33,7 @@ import { cleanup, effect, inputAction, platform, signal, Scroll, Text, View } fr
 import { Input } from 'nsh/base';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
+import { hasOpenModalSurface } from './ModalDialog';
 import type { RootClient } from './rootClient';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
@@ -699,24 +700,22 @@ export function InteractionComposer({
       sourceJSON: sourceIdentity(),
       requestJSON: responseIdentity(),
     });
-  let unbindKeys = () => {};
-  cleanup(() => unbindKeys());
-  const attach = (node: ViewRef) => {
-    unbindKeys();
-    const bindings = [
-      keymap.bind('mod+enter', submit, { when: 'always', within: node }),
-      keymap.bind('mod+r', () => void refresh(), { when: 'always', within: node }),
-      keymap.bind('d', deny, { when: 'notEditing', within: node }),
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('mod+enter', submit, { when: 'always' }));
+    cleanup(keymap.bind('mod+r', () => void refresh(), { when: 'always' }));
+    cleanup(keymap.bind('d', deny, { when: 'notEditing' }));
+    cleanup(
       keymap.bind(
         'escape',
         () => {
           if (alive) focusComposer();
         },
-        { when: 'always', within: node },
+        { when: 'always' },
       ),
-    ];
-    unbindKeys = () => bindings.forEach((remove) => remove());
-  };
+    );
+  });
   // Start once after construction, without tracking refresh's loading guards
   // as effect dependencies (which would create a request loop).
   effect(() => {
@@ -741,7 +740,9 @@ export function InteractionComposer({
   };
   return (
     <View
-      ref={attach}
+      focusable
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       accessibilityLabel={tr('Pending request')}
       style={{
         minHeight: 0,
