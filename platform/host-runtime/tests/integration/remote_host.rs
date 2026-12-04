@@ -1179,8 +1179,7 @@ async fn status_queries_wait_for_remote_access_bootstrap_without_blocking_host_s
     };
 
     let (dir, host, _) = logs_host().await;
-    let socket = dir.path().join("host.sock");
-    let local = LocalListener::bind(&socket).unwrap();
+    let (socket, local) = local_listener(dir.path());
     let epoch = host.epoch();
     let control = host.remote_access_commands().unwrap();
     let cancel = CancellationToken::new();
@@ -1269,8 +1268,7 @@ async fn status_queries_unblock_when_bootstrap_aborts_or_host_closes() {
     // 1. Supervisor drops control before completing bootstrap: waiters fail cleanly.
     {
         let (dir, host, _) = logs_host().await;
-        let socket = dir.path().join("abort.sock");
-        let local = LocalListener::bind(&socket).unwrap();
+        let (socket, local) = local_listener(dir.path());
         let epoch = host.epoch();
         let control = host.remote_access_commands().unwrap();
         let cancel = CancellationToken::new();
@@ -1305,9 +1303,7 @@ async fn status_queries_unblock_when_bootstrap_aborts_or_host_closes() {
     // 2. Host shuts down while a status query is waiting on bootstrap: no shutdown deadlock.
     {
         let (dir, host, _) = logs_host().await;
-        let socket = dir.path().join("close.sock");
-        let local = LocalListener::bind(&socket).unwrap();
-        let epoch = host.epoch();
+        let (_socket, local) = local_listener(dir.path());
         let _control = host.remote_access_commands().unwrap();
         let cancel = CancellationToken::new();
         let server = tokio::spawn({
@@ -1316,21 +1312,19 @@ async fn status_queries_unblock_when_bootstrap_aborts_or_host_closes() {
             async move { host.serve_with_peers(local, None, None, cancel).await }
         });
 
-        let mut query = tokio::spawn({
-            let socket = socket.clone();
-            async move { Client::builtin_server_status(&socket, epoch).await }
-        });
+        let query = host.builtin_server_status();
+        tokio::pin!(query);
         assert!(
-            tokio::time::timeout(Duration::from_millis(50), &mut query)
+            std::future::poll_fn(|cx| std::task::Poll::Ready(query.as_mut().poll(cx)))
                 .await
-                .is_err()
+                .is_pending(),
+            "builtin_server_status must wait until remote-access bootstrap completes"
         );
         cancel.cancel();
 
         let err = tokio::time::timeout(Duration::from_secs(5), query)
             .await
             .expect("query hung during Host shutdown")
-            .unwrap()
             .unwrap_err();
         assert!(err.contains("closing"), "{err}");
         wait_for_server(server).await;
