@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, platform, signal, Text, View } from 'nsh';
-import { Button, ContextMenu, Input, MenuItem } from 'nsh/base';
+import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
@@ -44,6 +44,8 @@ import {
 } from './roomMessage';
 import { createJumpHighlightValue, runJumpHighlight, useLiveMessageStyle } from './roomMotion';
 import {
+  ActionButton,
+  Button,
   C,
   captionTextStyle,
   controlFocusStyle,
@@ -157,7 +159,6 @@ export function RoomMessageRow(props: {
           borderRadius: radius(4),
           alignSelf: 'stretch',
         }}
-        hoverStyle={{ backgroundColor: stateLayer('hover') }}
       >
         <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
           {formatRoomPreviewText(props.repliedMessage()?.content.text ?? '') ||
@@ -198,20 +199,8 @@ export function RoomMessageRow(props: {
             }}
           />
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Button
-              accessibilityLabel={tr('Save')}
-              onPress={props.onSaveEdit}
-              style={{ ...controlStyle(), backgroundColor: C.surface }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Save')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Cancel')}
-              onPress={props.onCancelEdit}
-              style={controlStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
+            <ActionButton label={tr('Save')} tone="primary" onPress={props.onSaveEdit} />
+            <ActionButton label={tr('Cancel')} tone="quiet" onPress={props.onCancelEdit} />
           </View>
         </View>
       </If>
@@ -501,6 +490,7 @@ export function RoomMessageRow(props: {
                         marginTop: 1,
                       }}
                       hoverStyle={{ opacity: 0.9 }}
+                      activeStyle={{ opacity: 0.78 }}
                       focusStyle={controlFocusStyle()}
                     >
                       <Text
@@ -522,6 +512,7 @@ export function RoomMessageRow(props: {
                           accessibilityLabel={props.name(authorId()!)}
                           onPress={() => authorId() && props.onOpenAgent(authorId()!)}
                           hoverStyle={{ opacity: 0.8 }}
+                          activeStyle={{ opacity: 0.65 }}
                         >
                           <Text
                             style={{

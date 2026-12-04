@@ -18,7 +18,6 @@
  */
 
 import { inputAction, platform, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   CodeLanguage,
   ThinkingLevel,
@@ -45,6 +44,7 @@ import {
   settingsInset,
 } from './SettingsPage';
 import {
+  Button,
   C,
   captionTextStyle,
   controlDisabledStyle,

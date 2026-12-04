@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, inputAction, List, Scroll, signal, Text, View, type JSX } from 'nsh';
-import { Button, ContextMenu, Menu } from 'nsh/base';
+import { ContextMenu, Menu } from 'nsh/base';
 import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
 import type { AgentSession, AgentSessionPage } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
@@ -31,6 +31,7 @@ import { InlineSkeletonLine } from './Loading';
 import { sessionStatusCaption } from './sessionStatus';
 import type { SessionActionTarget } from './sessionLifecycle';
 import {
+  Button,
   C,
   bodyTextStyle,
   captionTextStyle,
@@ -255,7 +256,6 @@ export function SessionTree(props: {
                           disabled={!interactive()}
                           onPress={inputAction(() => load(parent().id, true), null)}
                           style={controlStyle()}
-                          hoverStyle={controlHoverStyle()}
                           focusStyle={quietFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
@@ -278,7 +278,6 @@ export function SessionTree(props: {
                             disabled={!interactive()}
                             onPress={inputAction(() => load(parent().id), null)}
                             style={controlStyle()}
-                            hoverStyle={controlHoverStyle()}
                             focusStyle={quietFocusStyle()}
                             disabledStyle={controlDisabledStyle}
                           >
@@ -383,7 +382,6 @@ export function SessionTree(props: {
                               alignItems: 'center',
                               justifyContent: 'center',
                             }}
-                            hoverStyle={controlHoverStyle()}
                             focusStyle={quietFocusStyle()}
                             disabledStyle={controlDisabledStyle}
                           >
@@ -408,7 +406,6 @@ export function SessionTree(props: {
                             paddingHorizontal: 8,
                             justifyContent: 'center',
                           }}
-                          hoverStyle={controlHoverStyle()}
                           focusStyle={quietFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >
@@ -444,7 +441,6 @@ export function SessionTree(props: {
                                 alignItems: 'center',
                                 justifyContent: 'center',
                               }}
-                              hoverStyle={controlHoverStyle()}
                               focusStyle={quietFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >

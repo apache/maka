@@ -29,7 +29,6 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { tr } from './locale';
@@ -45,7 +44,7 @@ import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } fro
 import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
-import { C, lineWidth, PILL, radius, stateLayer, fontSizes } from './ui';
+import { Button, C, lineWidth, PILL, radius, stateLayer, fontSizes } from './ui';
 
 const KEY = 'maka.quick-launcher.commands';
 const LAUNCHER_KEY = 'maka.quick-launcher.shortcut';
@@ -172,7 +171,6 @@ function ShortcutRecorder(props: {
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={{ backgroundColor: stateLayer('hover') }}
       >
         <Text
           style={{

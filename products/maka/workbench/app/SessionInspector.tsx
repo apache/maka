@@ -19,7 +19,7 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 
 import type {
   WorkspacePullRequestTarget,
@@ -40,6 +40,7 @@ import {
   type GitWorktreeEntry,
 } from './reviewState';
 import {
+  Button,
   C,
   captionTextStyle,
   IconButton,
@@ -333,7 +334,6 @@ export function SessionInspector(props: {
                           paddingVertical: 0,
                           alignItems: 'baseline',
                         }}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Text
@@ -453,7 +453,6 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="refresh" size={12} color={C.muted} />
@@ -543,7 +542,6 @@ export function SessionInspector(props: {
                         paddingVertical: 0,
                         alignItems: 'center',
                       }}
-                      hoverStyle={quietHoverStyle()}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="more" size={14} color={C.muted} />
@@ -559,7 +557,6 @@ export function SessionInspector(props: {
                           props.openFiles?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon name="folder" size={14} color={C.muted} />
@@ -574,7 +571,6 @@ export function SessionInspector(props: {
                           props.openLaunchpad?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon name="globe" size={14} color={C.muted} />
@@ -739,7 +735,6 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="plus" size={14} color={C.muted} />
@@ -812,7 +807,6 @@ export function SessionInspector(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('View all')}</Text>

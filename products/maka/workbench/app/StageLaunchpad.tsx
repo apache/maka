@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { AgentFileEntry, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
 import type { WorkspacePullRequestTarget } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { useHost } from './host';
@@ -34,6 +34,7 @@ import {
   type ReviewStore,
 } from './reviewState';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -322,7 +323,6 @@ export function StageLaunchpad(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="close" size={12} color={C.muted} />
@@ -370,7 +370,6 @@ export function StageLaunchpad(props: {
                     alignItems: 'center',
                     gap: 8,
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="pullRequest" size={14} color={C.accentText} />
@@ -400,7 +399,6 @@ export function StageLaunchpad(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon
@@ -437,7 +435,6 @@ export function StageLaunchpad(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="gitBranch" size={14} color={C.secondary} />
@@ -479,7 +476,6 @@ export function StageLaunchpad(props: {
                         alignItems: 'center',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="file" size={14} color={C.muted} />

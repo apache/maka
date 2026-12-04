@@ -18,7 +18,7 @@
  */
 
 import { cleanup, keymap, List, openUrl, signal, Text, View, type ListRef } from 'nsh';
-import { Button, Menu, MenuItem } from 'nsh/base';
+import { Menu, MenuItem } from 'nsh/base';
 import { compactTranscriptSize, CompactInputBar } from './QuickBar';
 import type { createQuickQuestion } from './quickQuestion';
 import { MessageRow } from './MessageRow';
@@ -27,6 +27,7 @@ import { InlineCallout } from './Feedback';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import {
+  Button,
   C,
   controlStyle,
   floatingStyle,
@@ -113,7 +114,6 @@ export function QuickQuestionPanel(props: {
                     paddingHorizontal: 8,
                     alignItems: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="more" color={C.secondary} />

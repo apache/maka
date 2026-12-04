@@ -29,7 +29,7 @@ import {
   signal,
   type JSX,
 } from 'nsh';
-import { Button, ContextMenu, Input, Menu, Tab, Tabs } from 'nsh/base';
+import { ContextMenu, Input, Menu, Tab, Tabs } from 'nsh/base';
 import { inlineTitleBar, topChromeBar } from './chrome';
 import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createHost, HostProvider, type Host } from './host';
@@ -70,6 +70,7 @@ import {
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
+  Button,
   C,
   compact,
   controlDisabledStyle,
@@ -479,6 +480,7 @@ export function RootSidebar(props: {
             justifyContent: 'center',
             gap: 2,
           }}
+          hoverStyle={undefined}
           activeStyle={{ backgroundColor: stateLayer('press') }}
           focusStyle={quietFocusStyle()}
         >
@@ -602,7 +604,6 @@ export function RootSidebar(props: {
                   borderRadius: radius(8),
                   opacity: actionsShown() ? 1 : 0,
                 }}
-                hoverStyle={controlHoverStyle()}
                 focusStyle={controlFocusStyle()}
               >
                 <Icon name="more" size={16} color={C.muted} />
@@ -818,6 +819,7 @@ export function RootSidebar(props: {
                         paddingRight: canRooms() ? 4 : 8,
                         borderRadius: radius(8),
                       }}
+                      hoverStyle={undefined}
                       activeStyle={{ backgroundColor: stateLayer('press') }}
                       focusStyle={quietFocusStyle()}
                     >
@@ -1131,7 +1133,6 @@ export function RootSidebar(props: {
                             justifyContent: 'center',
                             borderRadius: radius(8),
                           }}
-                          hoverStyle={controlHoverStyle()}
                           focusStyle={controlFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >

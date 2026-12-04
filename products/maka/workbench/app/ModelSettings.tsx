@@ -35,7 +35,7 @@ import {
   type Signal,
   type JSX,
 } from 'nsh';
-import { Button, TitleBar } from 'nsh/base';
+import { TitleBar } from 'nsh/base';
 import type {
   UiContext,
   UiContributionRef,
@@ -72,6 +72,7 @@ import {
   settingsWideColumnWidth,
 } from './SettingsPage';
 import {
+  Button,
   C,
   compact,
   captionTextStyle,

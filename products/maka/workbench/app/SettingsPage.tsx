@@ -31,23 +31,25 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef } from 'nsh';
-import { Button, Input, Select, Switch } from 'nsh/base';
+import { Input, Select, Switch } from 'nsh/base';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
 import {
-  actionFocusStyle,
+  ActionButton,
+  Button,
   C,
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  filledActiveStyle,
+  filledHoverStyle,
   floatingStyle,
   focusRingColor,
   inputBorderRadius,
   inputTextStyle,
   ink,
   isDark,
-  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowStyle,
@@ -56,7 +58,6 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
-  raisedControlStyle,
   raisedShadow,
   sheetStyle,
   stateLayer,
@@ -119,8 +120,8 @@ const belowRowStyle = {
 const labelStyle = { fontSize: fontSizes.body, lineHeight: terminal ? 16 : 20 };
 const textGap = terminal ? 0 : 2;
 export const cardRaisedHoverStyle = () =>
-  terminal ? { backgroundColor: C.pressed } : { backgroundColor: layered(C.cardRaised, 'hover') };
-export const cardRaisedActiveStyle = () => ({ backgroundColor: layered(C.cardRaised, 'press') });
+  terminal ? { backgroundColor: C.pressed } : filledHoverStyle(C.cardRaised);
+export const cardRaisedActiveStyle = () => filledActiveStyle(C.cardRaised);
 
 function SettingsFooter(props: { render: () => JSX.Element | undefined; constrained?: boolean }) {
   const content = props.render();
@@ -1216,106 +1217,7 @@ export function SettingsTextArea(props: {
 }
 
 /** A command in a section header, a row or the footer. */
-export function SettingsButton(props: {
-  label: string;
-  accessibilityLabel?: string;
-  onPress(): void;
-  disabled?: boolean;
-  selected?: boolean;
-  tone?: 'primary' | 'quiet' | 'danger';
-  icon?: 'edit' | 'plus' | 'refresh' | 'trash';
-  /** Shows only the icon; the label still names the button. */
-  iconOnly?: boolean;
-  autoFocus?: boolean;
-}) {
-  const primary = () => props.tone === 'primary';
-  const primaryFill = () => primary() && !(terminal && props.disabled);
-  const terminalDisabled = () => terminal && Boolean(props.disabled);
-  const quiet = () => props.tone === 'quiet';
-  const segment = () => !terminal && Boolean(props.selected) && !primary() && !quiet();
-  return (
-    <Button
-      ref={(node) => {
-        if (props.autoFocus) node.focus();
-      }}
-      accessibilityLabel={props.accessibilityLabel ?? props.label}
-      tooltip={
-        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
-      }
-      disabled={props.disabled}
-      selected={props.selected}
-      onPress={props.onPress}
-      style={{
-        ...controlStyle(),
-        minHeight: terminal ? controlStyle().minHeight : 28,
-        paddingVertical: terminal ? controlStyle().paddingVertical : 4,
-        paddingHorizontal: quiet() ? 8 : 12,
-        flexDirection: 'row',
-        alignItems: 'center',
-        gap: 6,
-        flexShrink: 0,
-        backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
-        ...(primaryFill() ? raisedShadow() : {}),
-        // A segment's selected choice: the white key of a segmented control.
-        ...(segment() ? raisedControlStyle() : {}),
-      }}
-      hoverStyle={
-        primary()
-          ? { backgroundColor: C.actionHover }
-          : segment()
-            ? undefined
-            : quiet()
-              ? { backgroundColor: stateLayer('hover') }
-              : cardRaisedHoverStyle()
-      }
-      activeStyle={
-        primary()
-          ? { backgroundColor: C.actionHover }
-          : segment()
-            ? undefined
-            : quiet()
-              ? { backgroundColor: stateLayer('press') }
-              : cardRaisedActiveStyle()
-      }
-      focusStyle={
-        primary()
-          ? actionFocusStyle()
-          : terminal && !quiet()
-            ? { backgroundColor: C.pressed }
-            : quietFocusStyle()
-      }
-      disabledStyle={controlDisabledStyle}
-    >
-      <If when={props.icon}>
-        <Icon
-          name={props.icon!}
-          color={primaryFill() ? C.onAction : terminalDisabled() ? C.muted : C.secondary}
-          size={14}
-        />
-      </If>
-      <If when={!props.iconOnly}>
-        <Text
-          style={{
-            ...captionTextStyle,
-            lineHeight: terminal ? 16 : 20,
-            fontWeight: primary() ? fontWeights.medium : undefined,
-            color: primaryFill()
-              ? C.onAction
-              : terminalDisabled()
-                ? C.muted
-                : props.tone === 'danger'
-                  ? C.danger
-                  : quiet()
-                    ? C.secondary
-                    : C.text,
-          }}
-        >
-          {props.label}
-        </Text>
-      </If>
-    </Button>
-  );
-}
+export const SettingsButton = ActionButton;
 
 /** Editors close on Cancel. An in-place discard keeps the settings section open. */
 export function SettingsFormFooter(

@@ -17,8 +17,8 @@
  * under the License.
  */
 import { Text, View, type ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import {
+  Button,
   actionFocusStyle,
   bodyTextStyle,
   C,

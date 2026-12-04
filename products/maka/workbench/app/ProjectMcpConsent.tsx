@@ -18,9 +18,9 @@
  */
 
 import { inputAction, Scroll, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { InlineCallout } from './Feedback';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -121,7 +121,8 @@ export function ProjectMcp(props: { owner: Owner }) {
                 borderColor: C.line,
                 backgroundColor: C.raised,
               }}
-              hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+              surface="filled"
+              fill={C.raised}
               focusStyle={{ backgroundColor: layered(C.raised, 'hover'), borderColor: C.accent }}
               disabledStyle={controlDisabledStyle}
             >
@@ -136,7 +137,6 @@ export function ProjectMcp(props: { owner: Owner }) {
               accessibilityLabel={tr("Don't load")}
               onPress={inputAction(owner.decline, proposal().revision)}
               style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >

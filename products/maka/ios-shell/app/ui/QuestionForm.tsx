@@ -18,7 +18,7 @@
  */
 
 import { signal, Text, token, View } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { InteractionAnswer } from '../../../../../packages/plugin-sdk/src/generated/runtime';
 import type { AgentQuestionItem } from '../bridge';
 import { formatCount, tr } from '../locale';
@@ -27,6 +27,8 @@ import { spacing, type } from '../theme/tokens';
 import { ActionButton } from './ActionButton';
 import { Icon } from './Icon';
 import { GroupDivider } from './InsetGroup';
+
+import { Button } from './Button';
 
 type QuestionAnswer = Extract<InteractionAnswer, { kind: 'question' }>;
 

@@ -19,7 +19,6 @@
 
 import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { host, platform, signal, Storage, View, type JSX } from 'nsh';
-import { Button } from 'nsh/base';
 import {
   SettingsBody,
   SettingsButton,
@@ -31,7 +30,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { C } from '../../../products/maka/workbench/app/ui';
+import { Button, C } from '../../../products/maka/workbench/app/ui';
 
 const KEY = 'maka.screenshot.preferences';
 
@@ -118,6 +117,7 @@ function Swatches(props: { value: string; change(color: string): void }) {
           const hex = entry();
           return (
             <Button
+              surface="bare"
               accessibilityLabel={hex}
               selected={props.value === hex}
               onPress={() => props.change(hex)}

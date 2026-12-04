@@ -42,7 +42,6 @@ import type {
   QuoteRef,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { SideAskCard, SideCardFrame } from './SideQuestionCard';
-import { Button } from 'nsh/base';
 import type { UiModule, UiRootProps } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type {
   ModelSelection,
@@ -103,6 +102,7 @@ import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
+  Button,
   durations,
   bodyTextStyle,
   C,
@@ -1247,7 +1247,7 @@ function App(
                 : { backgroundColor: 'transparent' }),
               borderRadius: radius(PILL),
             }}
-            hoverStyle={workspaceMode() === mode() ? {} : controlHoverStyle()}
+            surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
             focusStyle={quietFocusStyle()}
           >
             <Text

@@ -17,12 +17,11 @@
  * under the License.
  */
 
-import { textTooltip } from './ui';
+import { Button, textTooltip } from './ui';
 import { errorText, message as uiMessage, renderText, type UiText } from './text';
 import { tr } from './locale';
 import { cleanup, computed, effect, inputAction, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import { Clipboard } from 'nsh';
 import { platform } from 'nsh';
@@ -333,7 +332,6 @@ export function createMessagesDock(
               tooltip={textTooltip(() => tr('Dismiss error'))}
               onPress={inputAction(clearError, null)}
               style={actionStyle()}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="close" color={C.muted} />
@@ -412,7 +410,6 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('edit'))}
                         style={actionStyle()}
-                        hoverStyle={quietHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon name="edit" color={C.muted} />
@@ -425,7 +422,6 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('retract'))}
                         style={actionStyle()}
-                        hoverStyle={quietHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon name="close" color={C.muted} />
@@ -438,7 +434,6 @@ export function createMessagesDock(
                         disabled={!connected() || busy() !== null || editing() !== null}
                         onPress={inputAction(act, request('promote'))}
                         style={actionStyle()}
-                        hoverStyle={quietHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon name="send" color={C.muted} />
@@ -546,7 +541,6 @@ export function createMessagesDock(
                       }
                       onPress={inputAction(save, null)}
                       style={controlStyle()}
-                      hoverStyle={quietHoverStyle()}
                       focusStyle={quietFocusStyle()}
                     >
                       <Text style={{ color: C.accentText }}>{tr('Save')}</Text>

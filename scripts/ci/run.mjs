@@ -734,6 +734,7 @@ export function executor(
     } else if (id === 'native' && process.platform === 'darwin') {
       await nextest(id, false, filter, extra);
     } else if (id === 'contracts') {
+      await node(['scripts/ui-button-imports.mjs']);
       await node(['packages/plugin-sdk/scripts/generate.mjs', 'check']);
       await node([
         'node_modules/typescript/bin/tsc',

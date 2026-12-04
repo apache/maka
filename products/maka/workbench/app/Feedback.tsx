@@ -31,7 +31,7 @@ import {
   type JSX,
   type ViewStyle,
 } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import { PANEL_INSET, TOASTER_TOP } from './chrome';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -43,6 +43,7 @@ import {
   type ToastTone,
 } from './toastStore';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -755,9 +756,8 @@ export function RegionEmptyError(props: {
                 borderColor: C.line,
                 backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               }}
-              hoverStyle={{
-                backgroundColor: layered(props.surface === 'chrome' ? C.raised : C.card, 'hover'),
-              }}
+              surface="filled"
+              fill={props.surface === 'chrome' ? C.raised : C.card}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -782,9 +782,8 @@ export function RegionEmptyError(props: {
                 borderColor: C.line,
                 backgroundColor: props.surface === 'chrome' ? C.raised : C.card,
               }}
-              hoverStyle={{
-                backgroundColor: layered(props.surface === 'chrome' ? C.raised : C.card, 'hover'),
-              }}
+              surface="filled"
+              fill={props.surface === 'chrome' ? C.raised : C.card}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >

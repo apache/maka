@@ -33,7 +33,7 @@ import {
   type JSX,
   type ScrollRef,
 } from 'nsh';
-import { Button, ContextMenu, Input, MenuItem } from 'nsh/base';
+import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type {
   AgentCreated,
   AgentRoomHistoryPage,
@@ -52,8 +52,10 @@ import { Icon } from './Icon';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { tr, currentLocale } from './locale';
 import {
+  Button,
   durations,
   easeOut,
+  ActionButton,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -589,7 +591,7 @@ export function createRoomWorkspace(options: {
             padding: 10,
             borderRadius: radius(10),
           }}
-          hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+          surface="subtle"
           focusStyle={quietFocusStyle()}
         >
           <Icon name="plus" color={C.secondary} />
@@ -638,7 +640,8 @@ export function createRoomWorkspace(options: {
               borderRadius: radius(PILL),
               backgroundColor: C.surface,
             }}
-            hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+            surface="filled"
+            fill={C.surface}
           >
             <Icon name="back" size={12} color={C.secondary} />
             <Text style={{ ...captionTextStyle, color: C.secondary }}>
@@ -682,6 +685,7 @@ export function createRoomWorkspace(options: {
                         selected() === session().id ? 'selected' : 'quiet',
                       ),
                     }}
+                    activeStyle={{ backgroundColor: stateLayer('press') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <SidebarRoomGlyph
@@ -749,7 +753,7 @@ export function createRoomWorkspace(options: {
                 marginTop: 6,
                 borderRadius: radius(8),
               }}
-              hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+              surface="subtle"
               focusStyle={quietFocusStyle()}
             >
               <Icon name="archive" size={13} color={C.muted} />
@@ -772,7 +776,7 @@ export function createRoomWorkspace(options: {
               padding: 10,
               borderRadius: radius(10),
             }}
-            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+            surface="subtle"
             focusStyle={quietFocusStyle()}
           >
             <Icon name="settings" color={C.secondary} />
@@ -795,7 +799,8 @@ export function createRoomWorkspace(options: {
               accessibilityLabel={tr('New room')}
               onPress={newRoom}
               style={{ ...controlStyle(), paddingHorizontal: 16, backgroundColor: C.surface }}
-              hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+              surface="filled"
+              fill={C.surface}
             >
               <Text style={{ ...bodyTextStyle, color: C.text }}>{tr('New room')}</Text>
             </Button>
@@ -880,7 +885,6 @@ export function createRoomWorkspace(options: {
                 accessibilityLabel={tr('Change workspace')}
                 onPress={() => choosingWorkspace.set(true)}
                 style={controlStyle()}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ ...captionTextStyle, color: C.accentText }}>
                   {createWorkspace() ? tr('Change workspace') : tr('Choose workspace')}
@@ -892,22 +896,18 @@ export function createRoomWorkspace(options: {
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
           </If>
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
               onPress={() => creating.set(false)}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('New room')}
+            />
+            <ActionButton
+              label={tr('New room')}
+              tone="primary"
               onPress={() => void submitCreate()}
               disabled={createBusy() || !createTitle().trim()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.accentText }}>{tr('New room')}</Text>
-            </Button>
+            />
           </DialogFooter>
         </ModalDialog>
       </If>
@@ -961,22 +961,18 @@ export function createRoomWorkspace(options: {
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
           </If>
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
               onPress={() => renaming.set(null)}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Save')}
+            />
+            <ActionButton
+              label={tr('Save')}
+              tone="primary"
               onPress={() => void rename()}
               disabled={createBusy() || !renameTitle().trim()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
-            </Button>
+            />
           </DialogFooter>
         </ModalDialog>
       </If>
@@ -996,22 +992,20 @@ export function createRoomWorkspace(options: {
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
           </If>
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
+              autoFocus
               onPress={() => removing.set(null)}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
+            />
+            <ActionButton
+              label={tr('Delete')}
               accessibilityLabel={tr('Confirm delete room')}
+              tone="danger"
               onPress={() => void remove()}
               disabled={createBusy()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.danger }}>{tr('Delete')}</Text>
-            </Button>
+            />
           </DialogFooter>
         </ModalDialog>
       </If>
@@ -1688,7 +1682,6 @@ export function RoomTimeline(props: {
                 disabled={loadingEarlier()}
                 onPress={() => void earlier()}
                 style={{ ...controlStyle(), alignSelf: 'center', marginBottom: 12 }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('Earlier messages')}
@@ -1769,7 +1762,6 @@ export function RoomTimeline(props: {
                 disabled={loadingNewer()}
                 onPress={() => void newer()}
                 style={{ ...controlStyle(), alignSelf: 'center', marginTop: 12 }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ ...captionTextStyle, color: C.secondary }}>
                   {tr('Newer messages')}
@@ -1802,7 +1794,8 @@ export function RoomTimeline(props: {
               justifyContent: 'center',
               gap: 4,
             }}
-            hoverStyle={{ backgroundColor: layered(C.floating, 'hover') }}
+            surface="filled"
+            fill={C.floating}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="latest" size={14} color={unseenCount() > 0 ? C.accentText : C.secondary} />
@@ -1886,20 +1879,12 @@ export function RoomTimeline(props: {
             }}
           />
           <DialogFooter>
-            <Button
-              accessibilityLabel={tr('Cancel')}
+            <ActionButton
+              label={tr('Cancel')}
+              tone="quiet"
               onPress={() => editingTopic.set(false)}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Save')}
-              onPress={() => void saveTopic()}
-              style={controlStyle()}
-            >
-              <Text style={{ color: C.accentText }}>{tr('Save')}</Text>
-            </Button>
+            />
+            <ActionButton label={tr('Save')} tone="primary" onPress={() => void saveTopic()} />
           </DialogFooter>
         </ModalDialog>
       </If>
