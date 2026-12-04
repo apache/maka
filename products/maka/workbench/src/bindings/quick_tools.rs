@@ -627,7 +627,7 @@ pub async fn application_action(path: String, pid: i32, action: String) -> Resul
                 .then_some(())
                 .ok_or_else(|| "Finder could not reveal the application".into());
         }
-        let restart = action == "restart";
+        let restart = (action == "restart").then(|| target.clone());
         blocking(move || -> Result<(), String> {
             use objc2_app_kit::NSRunningApplication;
             if pid <= 0 || pid as u32 == std::process::id() {
@@ -668,8 +668,15 @@ pub async fn application_action(path: String, pid: i32, action: String) -> Resul
             Ok(())
         })
         .await??;
-        if restart {
-            open_local_path(path).await?;
+        if let Some(target) = restart {
+            let status = Command::new("/usr/bin/open")
+                .arg(target)
+                .status()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !status.success() {
+                return Err("Could not restart the application".into());
+            }
         }
         Ok(())
     }
