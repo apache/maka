@@ -50,7 +50,7 @@ function rustupLlvmBinDir() {
   try {
     const sysroot = execFileSync('rustc', ['--print', 'sysroot'], { encoding: 'utf8' }).trim();
     const hostTuple = execFileSync('rustc', ['-vV'], { encoding: 'utf8' }).match(
-      /^host:s*(S+)/m,
+      /^host:\s*(\S+)/m,
     )?.[1];
     if (!hostTuple) return null;
     const candidate = join(sysroot, 'lib', 'rustlib', hostTuple, 'bin');
@@ -75,7 +75,8 @@ for (const key of [
 const llvmDir = rustupLlvmBinDir();
 if (llvmDir) {
   const sep = process.platform === 'win32' ? ';' : ':';
-  env.PATH = `${llvmDir}${sep}${env.PATH || ''}`;
+  const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
+  env[pathKey] = `${llvmDir}${sep}${env[pathKey] || ''}`;
 }
 
 const wbAssetsDir = resolve(appDir, '../workbench/app/assets');
