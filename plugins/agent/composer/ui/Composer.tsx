@@ -378,60 +378,52 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           .at(-1) ?? path)
       : tr('Choose workspace');
   };
-  const workspaceControl = () => (
-    <If
-      when={props.workspacePicker}
-      else={
-        <Button
-          accessibilityLabel={tr('Choose composer workspace')}
-          tooltip={textTooltip(() => props.session()?.workspace() || tr('Choose workspace'))}
-          onPress={props.chooseWorkspace}
-          style={
-            narrowToolbar()
-              ? { ...composerIconSlot, borderRadius: radius(8) }
-              : {
-                  ...(platform.idiom === 'terminal'
-                    ? controlStyle()
-                    : composerToolbarControlStyle()),
-                  flexDirection: 'row',
-                  alignItems: 'center',
-                  maxWidth: '100%',
-                  minWidth: 0,
-                  flexShrink: 1,
-                  gap: platform.idiom === 'terminal' ? 8 : 4,
-                }
-          }
-          hoverStyle={{
-            backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
-          }}
-          focusStyle={quietFocusStyle()}
-        >
+  const workspaceControl = () =>
+    props.workspacePicker || (
+      <Button
+        accessibilityLabel={tr('Choose composer workspace')}
+        tooltip={textTooltip(() => props.session()?.workspace() || tr('Choose workspace'))}
+        onPress={props.chooseWorkspace}
+        style={
+          narrowToolbar()
+            ? { ...composerIconSlot, borderRadius: radius(8) }
+            : {
+                ...(platform.idiom === 'terminal' ? controlStyle() : composerToolbarControlStyle()),
+                flexDirection: 'row',
+                alignItems: 'center',
+                maxWidth: '100%',
+                minWidth: 0,
+                flexShrink: 1,
+                gap: platform.idiom === 'terminal' ? 8 : 4,
+              }
+        }
+        hoverStyle={{
+          backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
+        }}
+        focusStyle={quietFocusStyle()}
+      >
+        <Icon
+          name="folder"
+          size={composerToolbarIconSize}
+          color={platform.idiom === 'terminal' ? C.secondary : C.muted}
+        />
+        <If when={!narrowToolbar()}>
+          <Text
+            style={[
+              { ...captionTextStyle, color: C.secondary, minWidth: 0, flexShrink: 1 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
+            ]}
+          >
+            {workspaceLabel()}
+          </Text>
           <Icon
-            name="folder"
-            size={composerToolbarIconSize}
+            name="down"
+            size={composerToolbarChevronSize}
             color={platform.idiom === 'terminal' ? C.secondary : C.muted}
           />
-          <If when={!narrowToolbar()}>
-            <Text
-              style={[
-                { ...captionTextStyle, color: C.secondary, minWidth: 0, flexShrink: 1 },
-                { numberOfLines: 1, textOverflow: 'ellipsis' },
-              ]}
-            >
-              {workspaceLabel()}
-            </Text>
-            <Icon
-              name="down"
-              size={composerToolbarChevronSize}
-              color={platform.idiom === 'terminal' ? C.secondary : C.muted}
-            />
-          </If>
-        </Button>
-      }
-    >
-      {props.workspacePicker}
-    </If>
-  );
+        </If>
+      </Button>
+    );
   const primaryButton = () => (
     <View
       role="button"
@@ -1212,12 +1204,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       }
                       if (slot === 'usage') {
                         return (
-                          <If
-                            when={
-                              props.usageLimits !== undefined &&
-                              (props.session() !== null || pending() !== null)
-                            }
-                          >
+                          <If when={props.session() !== null || pending() !== null}>
                             {props.usageLimits}
                           </If>
                         );
@@ -1233,7 +1220,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         return (
                           <If
                             when={
-                              props.role !== undefined &&
                               composerToolbar.rolePicker() &&
                               (props.session() !== null || pending() !== null)
                             }
