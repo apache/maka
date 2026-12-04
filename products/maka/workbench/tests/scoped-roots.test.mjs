@@ -168,7 +168,6 @@ test('one logical repository preserves each Root and checkout and leaves unident
   );
   assert.deepEqual(groups[0].checkouts, [
     { rootId: 'desk', path: '/code/maka', projectId: 'p' },
-    { rootId: 'laptop', path: '/mnt/worktree/maka', projectId: null },
     { rootId: 'laptop', path: '/mnt/code/maka', projectId: 'p' },
   ]);
   assert.deepEqual(ids(groups[0].sessions), [
@@ -179,6 +178,64 @@ test('one logical repository preserves each Root and checkout and leaves unident
     groups.slice(1).map((group) => group.checkouts[0].rootId),
     ['desk', 'laptop'],
   );
+});
+
+test('sessions from deleted or unidentified worktrees roll up into their registered project group', () => {
+  const rows = [
+    row('host', session('main', 40, { path: '/Users/dev/maka', projectId: 'p-maka' })),
+    row(
+      'host',
+      session('deleted-wt', 39, {
+        path: '/Users/dev/maka/.worktrees/old-pr',
+        projectId: 'p-maka',
+      }),
+    ),
+    row(
+      'host',
+      session('deleted-wt-2', 38, {
+        path: '/Users/dev/maka',
+        worktree: '/Users/dev/maka/.worktrees/other-pr',
+        projectId: 'p-maka',
+      }),
+    ),
+    row('host', session('non-git-a', 37, { path: '/Users/dev/notes', projectId: 'p-notes' })),
+    row('host', session('non-git-b', 36, { path: '/Users/dev/notes/sub', projectId: 'p-notes' })),
+  ];
+  const projects = new Map([
+    [
+      'host',
+      [
+        project('p-maka', 'maka', '/Users/dev/maka'),
+        project('p-notes', 'notes', '/Users/dev/notes'),
+      ],
+    ],
+  ]);
+  // Main repo resolved, deleted worktrees failed (null), non-git project has no remote.
+  const identities = new Map([
+    [checkoutKey('host', '/Users/dev/maka'), 'github.com/apache/maka'],
+    [checkoutKey('host', '/Users/dev/maka/.worktrees/old-pr'), null],
+    [checkoutKey('host', '/Users/dev/maka/.worktrees/other-pr'), null],
+    [checkoutKey('host', '/Users/dev/notes'), null],
+  ]);
+  const groups = groupLogicalProjects(rows, projects, identities);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].name, 'maka');
+  assert.deepEqual(groups[0].checkouts, [
+    { rootId: 'host', path: '/Users/dev/maka', projectId: 'p-maka' },
+  ]);
+  assert.deepEqual(ids(groups[0].sessions), [
+    ['host', 'main'],
+    ['host', 'deleted-wt'],
+    ['host', 'deleted-wt-2'],
+  ]);
+  assert.equal(groups[1].name, 'notes');
+  assert.deepEqual(groups[1].checkouts, [
+    { rootId: 'host', path: '/Users/dev/notes', projectId: 'p-notes' },
+  ]);
+  assert.deepEqual(ids(groups[1].sessions), [
+    ['host', 'non-git-a'],
+    ['host', 'non-git-b'],
+  ]);
 });
 
 test('sidebar auto-load triggers near bottom or when content is shorter than viewport', () => {

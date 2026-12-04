@@ -92,47 +92,7 @@ export function createPreviewDialog(props: {
   return open;
 }
 
-/** The button and the temporary sidebar share one hover region across their gap. */
-export function createSidebarHover(available: () => boolean) {
-  const shown = signal(false);
-  let waitForExit = false;
-  let inside = false;
-  let held = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const cancel = () => clearTimeout(timer);
-  const close = () => {
-    cancel();
-    shown.set(false);
-  };
-  cleanup(cancel);
-  effect(() => {
-    if (!available()) close();
-  });
-  return {
-    shown,
-    close,
-    suppressUntilExit() {
-      waitForExit = true;
-    },
-    hold(active: boolean) {
-      held = Math.max(0, held + (active ? 1 : -1));
-      if (held > 0) cancel();
-      else if (!inside && shown()) timer = setTimeout(close, 180);
-    },
-    hover(entered: boolean) {
-      inside = entered;
-      if (!entered) waitForExit = false;
-      if (waitForExit) return;
-      cancel();
-      if (platform.idiom !== 'desktop' || !available()) return;
-      if (entered) shown.set(true);
-      else if (held === 0) timer = setTimeout(close, 180);
-    },
-  };
-}
-
 export function Workbench(props: {
-  sidebarHover?: ReturnType<typeof createSidebarHover>;
   expanded(): boolean;
   closeDrawer?(): void;
   previewShown(): boolean;
@@ -141,7 +101,7 @@ export function Workbench(props: {
   floatingComposer?(): JSX.Element | null;
   previewDialog(): boolean;
   closePreview(): void;
-  navigation(temporary?: boolean): JSX.Element;
+  navigation(): JSX.Element;
   preview(docked: boolean): JSX.Element;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
   sides?(): readonly { render(): JSX.Element }[];
@@ -342,7 +302,7 @@ export function Workbench(props: {
               overflow: 'hidden',
             }}
           >
-            {props.navigation(false)}
+            {props.navigation()}
           </View>
           <View
             onPress={() => props.closeDrawer?.()}
@@ -351,23 +311,6 @@ export function Workbench(props: {
               backgroundColor: C.scrim,
             }}
           />
-        </View>
-      </If>
-      <If when={!isCompactViewport() && props.sidebarHover?.shown() && !browser() && !fullscreen()}>
-        <View
-          onMouseEnter={() => props.sidebarHover?.hover(true)}
-          onMouseLeave={() => props.sidebarHover?.hover(false)}
-          style={{
-            position: 'absolute',
-            left: 0,
-            top: 0,
-            bottom: 0,
-            width: Math.min(preferredWidth(), available()),
-            backgroundColor: C.chrome,
-            overflow: 'hidden',
-          }}
-        >
-          {props.navigation(true)}
         </View>
       </If>
       <If when={props.previewDialog()}>

@@ -264,8 +264,6 @@ export function RootSidebar(props: {
   local(): void;
   toggle(): void;
   dialog?: boolean;
-  pin?: () => void;
-  suppressHover(): void;
 }) {
   let alive = true;
   const collapsed = signal<Set<string>>(new Set());
@@ -641,11 +639,7 @@ export function RootSidebar(props: {
       }}
     >
       <If when={inlineTitleBar && !props.dialog}>
-        <SidebarTitleRow
-          toggle={props.toggle}
-          pin={props.pin}
-          suppressHover={props.suppressHover}
-        />
+        <SidebarTitleRow toggle={props.toggle} />
       </If>
 
       <View style={{ gap: 2 }}>
