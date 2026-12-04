@@ -25,7 +25,7 @@ pub use maka_config::remote_access::{
 };
 use serde::{Deserialize, Serialize};
 use std::sync::{Mutex, OnceLock};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 pub fn normalize_relay_url(url: String) -> Option<String> {
@@ -298,10 +298,34 @@ pub enum RemoteAccessCommand {
     },
 }
 
+/// Supervisor-side handle returned by [`Host::remote_access_commands`].
+///
+/// Status queries wait until [`Self::into_commands`] is called after initial
+/// remote-access and built-in server bootstrap finishes, or fail if the
+/// handle is dropped before bootstrap completes.
+pub struct RemoteAccessControl {
+    commands: mpsc::Receiver<RemoteAccessCommand>,
+    ready: watch::Sender<bool>,
+}
+
+impl RemoteAccessControl {
+    /// Publish that initial remote-access and built-in server state is populated
+    /// and transition into the steady-state command loop.
+    pub fn into_commands(self) -> mpsc::Receiver<RemoteAccessCommand> {
+        self.ready.send_replace(true);
+        self.commands
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Runtime {
-    apply: OnceLock<mpsc::Sender<RemoteAccessCommand>>,
+    supervisor: OnceLock<SupervisorChannel>,
     state: Mutex<RuntimeState>,
+}
+
+struct SupervisorChannel {
+    apply: mpsc::Sender<RemoteAccessCommand>,
+    ready: watch::Receiver<bool>,
 }
 
 #[derive(Default)]
@@ -382,13 +406,36 @@ pub struct RemoteAccessStatus {
 }
 
 impl Host {
-    pub fn remote_access_commands(&self) -> Result<mpsc::Receiver<RemoteAccessCommand>> {
-        let (send, receive) = mpsc::channel(1);
+    pub fn remote_access_commands(&self) -> Result<RemoteAccessControl> {
+        let (apply, commands) = mpsc::channel(1);
+        let (ready_tx, ready) = watch::channel(false);
         self.remote_access
-            .apply
-            .set(send)
+            .supervisor
+            .set(SupervisorChannel { apply, ready })
             .map_err(|_| "remote access transport control already installed")?;
-        Ok(receive)
+        Ok(RemoteAccessControl {
+            commands,
+            ready: ready_tx,
+        })
+    }
+
+    async fn wait_for_remote_access_ready(&self) -> Result<()> {
+        let Some(supervisor) = self.remote_access.supervisor.get() else {
+            return Ok(());
+        };
+        if *supervisor.ready.borrow() {
+            return Ok(());
+        }
+        let mut ready = supervisor.ready.clone();
+        tokio::select! {
+            biased;
+            () = self.accept_closed.cancelled() => Err("Host is closing".into()),
+            result = ready.wait_for(|ready| *ready) => {
+                result
+                    .map(|_| ())
+                    .map_err(|_| "remote access transport is stopping".into())
+            }
+        }
     }
 
     pub async fn remote_transport_config(&self) -> Result<RemoteTransport> {
@@ -435,13 +482,15 @@ impl Host {
         self.remote_access.state.lock().unwrap().external_server = status;
     }
 
-    pub fn builtin_server_status(&self) -> BuiltinServerStatus {
-        self.remote_access
+    pub async fn builtin_server_status(&self) -> Result<BuiltinServerStatus> {
+        self.wait_for_remote_access_ready().await?;
+        Ok(self
+            .remote_access
             .state
             .lock()
             .unwrap()
             .builtin_server
-            .clone()
+            .clone())
     }
 
     pub(super) fn clear_peer_sas(&self, peer: &PeerId) {
@@ -531,11 +580,12 @@ impl Host {
         &self,
         update: RemoteAccessUpdate,
     ) -> Result<RemoteAccessConfig> {
-        let apply = self
+        let apply = &self
             .remote_access
-            .apply
+            .supervisor
             .get()
-            .ok_or("this Host does not accept remote access updates")?;
+            .ok_or("this Host does not accept remote access updates")?
+            .apply;
         let (reply, receive) = oneshot::channel();
         apply
             .send(RemoteAccessCommand::Update { update, reply })
@@ -547,11 +597,12 @@ impl Host {
     }
 
     pub(super) async fn request_server_join(&self, request: JoinServer) -> Result<JoinedServer> {
-        let apply = self
+        let apply = &self
             .remote_access
-            .apply
+            .supervisor
             .get()
-            .ok_or("this Host does not accept Maka Server enrollment")?;
+            .ok_or("this Host does not accept Maka Server enrollment")?
+            .apply;
         let (reply, receive) = oneshot::channel();
         apply
             .send(RemoteAccessCommand::Join { request, reply })
@@ -563,11 +614,12 @@ impl Host {
     }
 
     pub(super) async fn request_server_leave(&self) -> Result<()> {
-        let apply = self
+        let apply = &self
             .remote_access
-            .apply
+            .supervisor
             .get()
-            .ok_or("this Host does not accept Maka Server changes")?;
+            .ok_or("this Host does not accept Maka Server changes")?
+            .apply;
         let (reply, receive) = oneshot::channel();
         apply
             .send(RemoteAccessCommand::LeaveServer { reply })
@@ -582,11 +634,12 @@ impl Host {
         &self,
         config: BuiltinServerConfig,
     ) -> Result<BuiltinServerStatus> {
-        let apply = self
+        let apply = &self
             .remote_access
-            .apply
+            .supervisor
             .get()
-            .ok_or("this Host does not support a built-in Maka Server")?;
+            .ok_or("this Host does not support a built-in Maka Server")?
+            .apply;
         let (reply, receive) = oneshot::channel();
         apply
             .send(RemoteAccessCommand::UpdateBuiltinServer { config, reply })
@@ -601,11 +654,12 @@ impl Host {
         &self,
         request: BuiltinServerInviteRequest,
     ) -> Result<BuiltinServerInvite> {
-        let apply = self
+        let apply = &self
             .remote_access
-            .apply
+            .supervisor
             .get()
-            .ok_or("this Host does not support a built-in Maka Server")?;
+            .ok_or("this Host does not support a built-in Maka Server")?
+            .apply;
         let (reply, receive) = oneshot::channel();
         apply
             .send(RemoteAccessCommand::BuiltinServerInvite { request, reply })
@@ -620,6 +674,7 @@ impl Host {
         &self,
         invite_id: Option<String>,
     ) -> Result<RemoteAccessStatus> {
+        self.wait_for_remote_access_ready().await?;
         let config = self
             .access
             .remote_access_config()
