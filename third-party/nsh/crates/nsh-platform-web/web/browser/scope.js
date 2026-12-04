@@ -26,6 +26,121 @@ export function configureAPIs(nsh, modules, dom, active, env, page = {}) {
     if (typeof callback !== "function") throw new TypeError("nextTick: callback must be a function");
     queueMicrotask(() => { if (active()) callback(...args); });
   };
+  const JSON_DEPTH = 64;
+  const JSON_ENTRIES = 1048576;
+  const JSON_BYTES = 8 * 1024 * 1024;
+  const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+  const utf8ByteLength = (str) => (utf8Encoder ? utf8Encoder.encode(str).byteLength : str.length);
+  const chargeBudget = (budget, addEntries, addBytes) => {
+    if (addEntries > JSON_ENTRIES - budget.entries) {
+      throw new RangeError("inputAction: captured JSON exceeds 1048576 entries");
+    }
+    budget.entries += addEntries;
+    if (addBytes > JSON_BYTES - budget.bytes) {
+      throw new RangeError("inputAction: captured JSON exceeds 8 MiB");
+    }
+    budget.bytes += addBytes;
+  };
+  const chargeString = (budget, str) => {
+    const rawBytes = utf8ByteLength(str);
+    let escapes = 0;
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code === 0x22 || code === 0x5c || code === 0x08 || code === 0x09 || code === 0x0a || code === 0x0c || code === 0x0d) {
+        escapes += 1;
+      } else if (code < 0x20) {
+        escapes += 5;
+      }
+    }
+    chargeBudget(budget, 0, rawBytes + 2 + escapes);
+    return str;
+  };
+  const freezeCapture = (value, depth, budget) => {
+    if (depth > JSON_DEPTH) throw new RangeError("inputAction: captured JSON exceeds 64 levels");
+    if (value === null) {
+      chargeBudget(budget, 0, 4);
+      return null;
+    }
+    if (typeof value === "boolean") {
+      chargeBudget(budget, 0, value ? 4 : 5);
+      return value;
+    }
+    if (typeof value === "number") {
+      if (!Number.isFinite(value)) {
+        chargeBudget(budget, 0, 4);
+        return null;
+      }
+      const normalized = Object.is(value, -0) ? 0 : value;
+      chargeBudget(budget, 0, String(normalized).length);
+      return normalized;
+    }
+    if (typeof value === "string") {
+      return chargeString(budget, value);
+    }
+    if (Array.isArray(value)) {
+      const len = value.length;
+      chargeBudget(budget, len, 2 + Math.max(0, len - 1));
+      const out = new Array(len);
+      for (let i = 0; i < len; i++) {
+        const item = value[i];
+        if (item === undefined || typeof item === "function" || typeof item === "symbol") {
+          chargeBudget(budget, 0, 4);
+          out[i] = null;
+        } else if (typeof item === "bigint") {
+          throw new TypeError("inputAction: bigint is not supported");
+        } else {
+          out[i] = freezeCapture(item, depth + 1, budget);
+        }
+      }
+      return Object.freeze(out);
+    }
+    if (typeof value === "object") {
+      const keys = Object.keys(value);
+      chargeBudget(budget, keys.length, 2);
+      keys.sort();
+      const out = {};
+      let fieldCount = 0;
+      for (let i = 0; i < keys.length; i++) {
+        const key = keys[i];
+        const desc = Object.getOwnPropertyDescriptor(value, key);
+        if (!desc || !desc.enumerable) continue;
+        const item = "value" in desc ? desc.value : value[key];
+        if (item === undefined || typeof item === "function" || typeof item === "symbol") continue;
+        if (typeof item === "bigint") throw new TypeError("inputAction: bigint is not supported");
+        chargeBudget(budget, 0, 1 + (fieldCount > 0 ? 1 : 0));
+        chargeString(budget, key);
+        out[key] = freezeCapture(item, depth + 1, budget);
+        fieldCount += 1;
+      }
+      return Object.freeze(out);
+    }
+    chargeBudget(budget, 0, 4);
+    return null;
+  };
+  const INPUT_ACTION_TAG = Symbol("nsh.inputAction");
+  nsh.inputAction = function inputAction(handler, args) {
+    if (typeof handler !== "function" || handler[INPUT_ACTION_TAG]) {
+      throw new TypeError("inputAction: handler must be a function other than an inputAction");
+    }
+    if (
+      arguments.length < 2 ||
+      args === undefined ||
+      typeof args === "function" ||
+      typeof args === "symbol" ||
+      typeof args === "bigint"
+    ) {
+      throw new TypeError("inputAction: unsupported captured argument");
+    }
+    const budget = { entries: 0, bytes: 0 };
+    const snapshot = freezeCapture(args, 0, budget);
+    const serialized = JSON.stringify(snapshot);
+    if (typeof serialized !== "string" || utf8ByteLength(serialized) > JSON_BYTES) {
+      throw new RangeError("inputAction: captured JSON exceeds 8 MiB");
+    }
+    const wrapped = () => handler(snapshot);
+    wrapped[INPUT_ACTION_TAG] = true;
+    return wrapped;
+  };
   const process = modules.exports.get("process");
   if (process) { process.nextTick = nsh.nextTick; if (process.default) process.default.nextTick = nsh.nextTick; }
   const desktop = modules.exports.get("nsh/desktop");
