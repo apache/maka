@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, effect, platform, Scroll, signal, Text, View, type JSX } from 'nsh';
 import { Input, Menu, Popover } from 'nsh/base';
 import type {
   AgentCreated,
@@ -54,6 +54,7 @@ import {
   captionTextStyle,
   controlStyle,
   floatingStyle,
+  inputBorderRadius,
   inputTextStyle,
   layered,
   lineWidth,
@@ -285,6 +286,9 @@ export function RoomHeaderControls(props: {
                 height: 26,
                 width: 26,
                 paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
                 position: 'relative',
                 backgroundColor: pinnedOpen() ? stateLayer('selected') : 'transparent',
               }}
@@ -350,7 +354,16 @@ export function RoomHeaderControls(props: {
                   <Button
                     accessibilityLabel={tr('Unpin message')}
                     onPress={() => props.onUnpin(msg().id)}
-                    style={{ ...controlStyle(), minHeight: 22, width: 22, paddingHorizontal: 0 }}
+                    style={{
+                      ...controlStyle(),
+                      minHeight: 22,
+                      height: 22,
+                      width: 22,
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
                   >
                     <Icon name="close" size={11} color={C.muted} />
                   </Button>
@@ -389,6 +402,9 @@ export function RoomHeaderControls(props: {
               height: 26,
               width: 26,
               paddingHorizontal: 0,
+              paddingVertical: 0,
+              alignItems: 'center',
+              justifyContent: 'center',
               backgroundColor: searchOpen() ? stateLayer('selected') : 'transparent',
             }}
             focusStyle={quietFocusStyle()}
@@ -969,7 +985,7 @@ export function RoomMembersModal(props: {
   return (
     <ModalDialog size="form" onCancel={props.onClose}>
       <DialogHeader title={tr('Room members')} />
-      <View style={{ gap: 12 }}>
+      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={activeMembers().length === 0}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No members yet')}</Text>
         </If>
@@ -1085,9 +1101,12 @@ export function RoomMembersModal(props: {
               ...inputTextStyle,
               color: C.text,
               backgroundColor: C.raised,
-              borderRadius: radius(8),
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
               padding: 8,
             }}
+            focusStyle={{ borderColor: C.accent }}
           />
           <Each
             of={addableSessions()}
@@ -1216,7 +1235,7 @@ export function RoomMembersModal(props: {
         <If when={Boolean(error())}>
           <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
         </If>
-      </View>
+      </Scroll>
       <DialogFooter>
         <InteractionAction label={tr('Close')} disabled={busy()} onPress={props.onClose} />
       </DialogFooter>

@@ -2034,7 +2034,6 @@ function AutomationDetailPane(props: {
                 <ActionButton
                   label={tr('Run now')}
                   icon="play"
-                  tone="primary"
                   disabled={
                     props.pending() || Boolean(summary().pendingFire) || !summary().approved
                   }
@@ -3153,7 +3152,7 @@ export function Automations(props: AutomationsProps) {
         commands={props.commands}
         browser={props.browserHeader()}
         actions={
-          <If when={!editor() && !globalEmpty()}>
+          <If when={!editor() && counts().all > 0}>
             <ActionButton
               label={tr('New automation')}
               icon="plus"

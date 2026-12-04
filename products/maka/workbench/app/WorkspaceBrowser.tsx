@@ -2233,7 +2233,13 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
               chooseFilter,
               browser.filter() === 'archived' ? 'all' : 'archived',
             )}
-            style={{ ...controlStyle(), width: 32, alignItems: 'center', justifyContent: 'center' }}
+            style={{
+              ...controlStyle(),
+              width: 32,
+              paddingHorizontal: 0,
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
             selectedStyle={{ backgroundColor: stateLayer('selected') }}
             surface="subtle"
             focusStyle={quietFocusStyle()}

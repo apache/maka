@@ -49,9 +49,10 @@ import {
   controlStyle,
   controlHoverStyle,
   controlDisabledStyle,
-  layered,
+  lineWidth,
   quietFocusStyle,
   shortcut,
+  stateLayer,
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
@@ -517,10 +518,13 @@ export function WorkspacePicker(props: {
                     color: C.text,
                     height: compact() ? 32 : 40,
                     backgroundColor: C.background,
+                    borderWidth: lineWidth(),
+                    borderColor: C.line,
                     borderRadius: inputBorderRadius(),
                     paddingHorizontal: 12,
                     fontSize: fontSizes.body,
                   }}
+                  focusStyle={{ borderColor: C.accent }}
                 />
               </View>
               <List
@@ -588,13 +592,9 @@ export function WorkspacePicker(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 12,
-                      backgroundColor: isSelected(entry())
-                        ? layered(C.surface, 'selected')
-                        : C.surface,
+                      backgroundColor: isSelected(entry()) ? stateLayer('selected') : 'transparent',
                     }}
-                    surface="filled"
-                    fill={C.surface}
-                    focusStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+                    focusStyle={{ backgroundColor: stateLayer('hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name="folder" color={C.muted} />
@@ -614,12 +614,23 @@ export function WorkspacePicker(props: {
                 style={{
                   flexDirection: 'row',
                   justifyContent: 'flex-end',
+                  alignItems: 'center',
+                  gap: 8,
                   paddingHorizontal: 16,
                   paddingVertical: 12,
                   borderTopWidth: 1,
                   borderTopColor: C.lineSoft,
                 }}
               >
+                <Button
+                  accessibilityLabel={tr('Cancel')}
+                  onPress={inputAction(props.close, props.instance)}
+                  style={controlStyle()}
+                  hoverStyle={controlHoverStyle()}
+                  focusStyle={quietFocusStyle()}
+                >
+                  <Text style={{ color: C.secondary, ...captionTextStyle }}>{tr('Cancel')}</Text>
+                </Button>
                 <Button
                   disabled={!currentDirectory(read) || !!error()}
                   accessibilityLabel={
@@ -648,7 +659,7 @@ export function WorkspacePicker(props: {
                 >
                   <Text
                     style={{
-                      color: currentDirectory(read) && !error() ? C.onAction : C.muted,
+                      color: C.onAction,
                       ...captionTextStyle,
                       fontWeight: fontWeights.medium,
                     }}
