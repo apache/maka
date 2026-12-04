@@ -79,6 +79,7 @@ import {
   QUICK_ROW_HEIGHT,
   QUICK_SECTION_HEIGHT,
   QuickFooter,
+  QuickKeycap,
   QuickRow,
   QuickSectionTitle,
   quickBarStyle,
@@ -112,10 +113,12 @@ import { errorText, renderText } from './text';
 import {
   bodyTextStyle,
   C,
-  controlHoverStyle,
+  controlDisabledStyle,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
+  isDark,
+  layered,
   lineWidth,
   menuDetailTextStyle,
   menuLabelStyle,
@@ -123,8 +126,13 @@ import {
   menuRowStyle,
   menuSeparatorStyle,
   PILL,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
   radius,
+  selectedRowStyle,
   textTooltip,
+  titleTextStyle,
   fontSizes,
   fontWeights,
   secondaryTextStyle,
@@ -132,6 +140,7 @@ import {
 
 const MAX_HEIGHT = 560;
 const MAX_LIST_HEIGHT = 360;
+const LIST_PADDING_Y = 4;
 /** Settings pages scroll inside a fixed height, so the popup does not jump with their content. */
 const SETTINGS_HEIGHT = 440;
 const USAGE_KEY = 'maka.quick-launcher.usage';
@@ -151,10 +160,13 @@ type Navigation = {
 
 const frameStyle = () =>
   ({
-    backgroundColor: C.panel,
-    borderRadius: radius(12),
+    backgroundColor: C.floating,
+    borderRadius: radius(16),
     borderWidth: lineWidth(),
-    borderColor: C.line,
+    borderColor: C.lineSoft,
+    ...(platform.idiom === 'terminal'
+      ? {}
+      : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}` }),
     overflow: 'hidden',
   }) as const;
 
@@ -266,18 +278,32 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         flex: 1,
         minWidth: 0,
         padding: 16,
-        gap: 10,
-        borderLeftWidth: 1,
+        gap: 12,
+        backgroundColor: C.chrome,
+        borderLeftWidth: lineWidth(),
         borderColor: C.lineSoft,
       }}
     >
       <If when={props.value !== undefined}>
-        <View style={{ flex: 1, minHeight: 0 }}>
+        <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
           <If when={props.value?.image}>
-            <Image
-              src={props.value!.image!}
-              style={[{ flex: 1, minHeight: 0, width: '100%' }, { objectFit: 'contain' }]}
-            />
+            <View
+              style={{
+                flex: 1,
+                minHeight: 0,
+                width: '100%',
+                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
+                backgroundColor: C.sheet,
+                overflow: 'hidden',
+              }}
+            >
+              <Image
+                src={props.value!.image!}
+                style={[{ flex: 1, minHeight: 0, width: '100%' }, { objectFit: 'contain' }]}
+              />
+            </View>
           </If>
           <If when={props.value?.text}>
             <Scroll style={{ maxHeight: props.value?.image ? 48 : '100%' }}>
@@ -287,16 +313,51 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             </Scroll>
           </If>
         </View>
-        <View style={{ gap: 5, paddingTop: 9, borderTopWidth: 1, borderColor: C.lineSoft }}>
-          <Each of={props.value?.fields ?? []} key={(f: QuickPreview['fields'][number]) => f.label}>
-            {(field) => (
-              <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-                <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{field().label}</Text>
-                <Text style={{ fontSize: fontSizes.small, color: C.text }}>{field().value}</Text>
-              </View>
-            )}
-          </Each>
-        </View>
+        <If when={(props.value?.fields?.length ?? 0) > 0}>
+          <View
+            style={{
+              gap: 4,
+              paddingTop: 12,
+              borderTopWidth: lineWidth(),
+              borderColor: C.lineSoft,
+            }}
+          >
+            <Each
+              of={props.value?.fields ?? []}
+              key={(f: QuickPreview['fields'][number]) => f.label}
+            >
+              {(field) => (
+                <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 12 }}>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      color: C.muted,
+                      flexShrink: 0,
+                    }}
+                  >
+                    {field().label}
+                  </Text>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      fontWeight: fontWeights.medium,
+                      color: C.secondary,
+                      flexShrink: 1,
+                      minWidth: 0,
+                      textAlign: 'right',
+                      numberOfLines: 1,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {field().value}
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
       </If>
     </View>
   );
@@ -320,9 +381,9 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
           alignItems: 'center',
           gap: 8,
           height: 52,
-          paddingLeft: 10,
+          paddingLeft: 12,
           paddingRight: 16,
-          borderBottomWidth: 1,
+          borderBottomWidth: lineWidth(),
           borderBottomColor: C.lineSoft,
         }}
       >
@@ -334,21 +395,23 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
           style={{
             width: 28,
             height: 28,
-            borderRadius: radius(6),
+            borderRadius: radius(PILL),
             alignItems: 'center',
             justifyContent: 'center',
           }}
-          hoverStyle={controlHoverStyle()}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={quietFocusStyle()}
+          disabledStyle={controlDisabledStyle}
         >
-          <Icon name="back" color={C.secondary} size={16} />
+          <Icon name="back" color={C.muted} size={16} />
         </Button>
         <Text
           style={[
             {
-              ...bodyTextStyle,
+              ...titleTextStyle,
               flex: 1,
               minWidth: 0,
-              fontWeight: fontWeights.semibold,
               color: C.text,
             },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
@@ -361,10 +424,25 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             accessibilityLabel={action()!.label}
             disabled={busy() || action()!.disabled === true}
             onPress={() => action()!.run()}
-            style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(PILL) }}
-            hoverStyle={controlHoverStyle()}
+            style={{
+              height: 28,
+              paddingHorizontal: 12,
+              borderRadius: radius(PILL),
+              justifyContent: 'center',
+            }}
+            hoverStyle={quietHoverStyle()}
+            activeStyle={quietActiveStyle()}
+            focusStyle={quietFocusStyle()}
+            disabledStyle={controlDisabledStyle}
           >
-            <Text style={{ fontSize: fontSizes.secondary, lineHeight: 18, color: C.accentText }}>
+            <Text
+              style={{
+                fontSize: fontSizes.secondary,
+                lineHeight: 18,
+                fontWeight: fontWeights.medium,
+                color: C.accentText,
+              }}
+            >
               {action()!.label}
             </Text>
           </Button>
@@ -579,16 +657,23 @@ export function Launcher(props: {
   // Where each listed row sits; a section's first row reveals its title with it.
   const placement = computed(() => {
     const spans: { top: number; bottom: number }[] = [];
-    let y = 0;
-    for (const section of sections()) {
+    const current = sections();
+    if (!current.length) return { spans, height: 0 };
+    let y = LIST_PADDING_Y;
+    for (const section of current) {
       const top = y;
       if (section.title !== null) y += QUICK_SECTION_HEIGHT;
       section.rows.forEach((_, index) => {
         y += QUICK_ROW_HEIGHT;
-        spans.push({ top: index === 0 ? top : y - QUICK_ROW_HEIGHT, bottom: y });
+        spans.push({
+          top: index === 0 ? (top === LIST_PADDING_Y ? 0 : top) : y - QUICK_ROW_HEIGHT,
+          bottom: y,
+        });
       });
     }
-    return { spans, height: y };
+    const height = y + LIST_PADDING_Y;
+    if (spans.length) spans[spans.length - 1]!.bottom = height;
+    return { spans, height };
   });
   const listHeight = computed(() => Math.min(placement().height, MAX_LIST_HEIGHT));
   let list: ScrollRef | undefined;
@@ -600,8 +685,9 @@ export function Launcher(props: {
   effect(() => {
     const span = placement().spans[selected()];
     if (span === undefined) return;
+    const viewport = previewer() ? MAX_LIST_HEIGHT : listHeight();
     if (span.top < scrolled) reveal(span.top);
-    else if (span.bottom > scrolled + listHeight()) reveal(span.bottom - listHeight());
+    else if (span.bottom > scrolled + viewport) reveal(span.bottom - viewport);
   });
   const confirm = signal<QuickAction | null>(null);
   const menuOpen = signal(false);
@@ -909,18 +995,47 @@ export function Launcher(props: {
             <MakaMark />
           </View>
           <If when={props.scope() !== null}>
-            <View style={{ height: 24, marginTop: 8, justifyContent: 'center' }}>
-              <Text
-                style={{
-                  ...secondaryTextStyle,
-                  paddingHorizontal: 8,
-                  borderRadius: radius(6),
-                  backgroundColor: C.raised,
-                  color: C.text,
+            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+              <Button
+                accessibilityLabel={props.scope()!.entry.title}
+                onPress={() => {
+                  props.leave();
+                  refocus();
                 }}
+                style={{
+                  height: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(PILL),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                  backgroundColor: C.card,
+                  borderWidth: lineWidth(),
+                  borderColor: C.lineSoft,
+                }}
+                hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                activeStyle={{ backgroundColor: layered(C.card, 'press') }}
+                focusStyle={quietFocusStyle()}
               >
-                {props.scope()!.entry.title}
-              </Text>
+                <If
+                  when={props.scope()!.entry.icon === 'maka'}
+                  else={
+                    <Icon name={props.scope()!.entry.icon as QuickIcon} size={14} color={C.muted} />
+                  }
+                >
+                  <MakaMark size={14} />
+                </If>
+                <Text
+                  style={{
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
+                    fontWeight: fontWeights.medium,
+                    color: C.text,
+                  }}
+                >
+                  {props.scope()!.entry.title}
+                </Text>
+              </Button>
             </View>
           </If>
           <Input
@@ -979,44 +1094,82 @@ export function Launcher(props: {
             style={{ ...quickInputStyle(), flex: 1, minWidth: 0, marginTop: 8 }}
           />
           <If when={voiceAvailable()}>
-            <Button
-              accessibilityLabel={voiceLabel()}
-              tooltip={textTooltip(() =>
-                voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel(),
-              )}
-              onPress={useVoice}
-              style={{
-                height: QUICK_BAR_SLOT,
-                paddingHorizontal: 6,
-                flexDirection: 'row',
-                alignItems: 'center',
-                gap: 5,
-              }}
-            >
-              <Icon
-                name="mic"
-                size={16}
-                color={voice.phase() === 'recording' ? C.danger : C.secondary}
-              />
-              <If when={voice.phase() !== 'idle'}>
-                <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
-                  {voiceLabel()}
-                </Text>
-              </If>
-            </Button>
+            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+              <Button
+                accessibilityLabel={voiceLabel()}
+                tooltip={textTooltip(() =>
+                  voice.phase() === 'recording' ? tr('Finish and transcribe') : voiceLabel(),
+                )}
+                selected={voice.phase() !== 'idle'}
+                onPress={useVoice}
+                style={{
+                  height: 28,
+                  minWidth: 28,
+                  paddingHorizontal: voice.phase() !== 'idle' ? 8 : 0,
+                  borderRadius: radius(PILL),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  gap: 4,
+                }}
+                selectedStyle={selectedRowStyle()}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+              >
+                <Icon
+                  name="mic"
+                  size={16}
+                  filled={voice.phase() === 'recording'}
+                  color={voice.phase() === 'recording' ? C.danger : C.muted}
+                />
+                <If when={voice.phase() !== 'idle'}>
+                  <Text
+                    style={{
+                      color: C.text,
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      fontWeight: fontWeights.medium,
+                    }}
+                  >
+                    {voiceLabel()}
+                  </Text>
+                </If>
+              </Button>
+            </View>
           </If>
           <If
             when={conversationCommands()?.askQuestion && props.scope() === null && !!query().trim()}
           >
-            <Button
-              accessibilityLabel={tr('Quick question')}
-              onPress={() => conversationCommands()?.askQuestion?.(query().trim())}
-              style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', paddingHorizontal: 8 }}
-            >
-              <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
-                {keymap.label('mod+enter')} {tr('Quick question')}
-              </Text>
-            </Button>
+            <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
+              <Button
+                accessibilityLabel={tr('Quick question')}
+                onPress={() => conversationCommands()?.askQuestion?.(query().trim())}
+                style={{
+                  height: 28,
+                  paddingHorizontal: 8,
+                  borderRadius: radius(PILL),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 4,
+                }}
+                hoverStyle={quietHoverStyle()}
+                activeStyle={quietActiveStyle()}
+                focusStyle={quietFocusStyle()}
+              >
+                <Text
+                  style={{
+                    color: C.secondary,
+                    fontSize: fontSizes.small,
+                    lineHeight: 16,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
+                  {tr('Quick question')}
+                </Text>
+                <QuickKeycap label={keymap.label('mod+enter')} />
+              </Button>
+            </View>
           </If>
         </View>
         <View
@@ -1030,12 +1183,12 @@ export function Launcher(props: {
                     visibleActions().filter(({ action }) => action.startsGroup).length * 9,
                 )
               : 0,
-            borderTopWidth: 1,
+            borderTopWidth: lineWidth(),
             borderTopColor: C.lineSoft,
             flexDirection: previewer() ? 'row' : 'column',
           }}
         >
-          <View style={{ width: previewer() ? 260 : '100%' }}>
+          <View style={{ width: previewer() ? 264 : '100%' }}>
             <Scroll
               ref={(node) => {
                 list = node;
@@ -1044,6 +1197,10 @@ export function Launcher(props: {
                 scrolled = offset.y;
               }}
               style={{ height: previewer() ? MAX_LIST_HEIGHT : listHeight() }}
+              contentStyle={{
+                paddingHorizontal: 8,
+                paddingVertical: sections().length ? LIST_PADDING_Y : 0,
+              }}
             >
               <Each of={sections()} key={(section: Section) => section.key}>
                 {(section) => (
@@ -1068,13 +1225,22 @@ export function Launcher(props: {
               </Each>
             </Scroll>
             <If when={pinned() !== null}>
-              <LauncherRow
-                row={pinned()!}
-                shortcut={menuOpen() ? undefined : shortcut(listed().length)}
-                selected={selected() === listed().length}
-                pressed={refocus}
-                activate={executeRow}
-              />
+              <View
+                style={{
+                  paddingHorizontal: 8,
+                  paddingVertical: 4,
+                  borderTopWidth: sections().length ? lineWidth() : 0,
+                  borderTopColor: C.lineSoft,
+                }}
+              >
+                <LauncherRow
+                  row={pinned()!}
+                  shortcut={menuOpen() ? undefined : shortcut(listed().length)}
+                  selected={selected() === listed().length}
+                  pressed={refocus}
+                  activate={executeRow}
+                />
+              </View>
             </If>
           </View>
           <If when={previewer() !== undefined}>
@@ -1082,7 +1248,7 @@ export function Launcher(props: {
           </If>
         </View>
         <If when={problem() !== null}>
-          <View style={{ paddingHorizontal: 12, paddingTop: 8 }}>
+          <View style={{ paddingHorizontal: 16, paddingVertical: 8 }}>
             <InlineCallout
               tone="danger"
               message={renderText(problem()!)}
@@ -1095,9 +1261,9 @@ export function Launcher(props: {
           else={
             <Text
               style={{
-                ...bodyTextStyle,
+                ...secondaryTextStyle,
                 paddingHorizontal: 16,
-                paddingVertical: 12,
+                paddingVertical: 20,
                 color: C.muted,
               }}
             >
@@ -1109,12 +1275,27 @@ export function Launcher(props: {
           }
         >
           <If when={confirm() !== null}>
-            <View style={{ padding: 12, gap: 8 }}>
-              <Text style={{ ...bodyTextStyle, color: C.text }}>{confirm()?.confirm}</Text>
+            <View
+              style={{
+                paddingHorizontal: 16,
+                paddingVertical: 12,
+                gap: 12,
+                backgroundColor: C.chrome,
+                borderTopWidth: lineWidth(),
+                borderTopColor: C.lineSoft,
+              }}
+            >
+              <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
+                {confirm()?.confirm}
+              </Text>
               <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-                <SettingsButton label={tr('Cancel')} onPress={() => confirm.set(null)} />
                 <SettingsButton
-                  label={tr('Confirm')}
+                  label={tr('Cancel')}
+                  tone="quiet"
+                  onPress={() => confirm.set(null)}
+                />
+                <SettingsButton
+                  label={confirm()!.title}
                   tone="danger"
                   onPress={() => {
                     const action = confirm();
@@ -1137,18 +1318,38 @@ export function Launcher(props: {
                   if (!actionComposing()) setMenu(open);
                 }}
                 popupStyle={{ ...floatingStyle(), width: 224 }}
-                offset={-30}
+                offset={-32}
                 margin={0}
                 placement="top"
                 align="end"
                 trigger={
                   <Button
                     accessibilityLabel={tr('Launcher actions')}
-                    style={{ paddingHorizontal: 8, justifyContent: 'center', height: 28 }}
+                    selected={menuOpen()}
+                    style={{
+                      height: 28,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(PILL),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                    }}
+                    selectedStyle={selectedRowStyle()}
+                    hoverStyle={quietHoverStyle()}
+                    activeStyle={quietActiveStyle()}
+                    focusStyle={quietFocusStyle()}
                   >
-                    <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
-                      {tr('Launcher actions')} {keymap.label('mod+k')}
+                    <Text
+                      style={{
+                        color: C.secondary,
+                        fontSize: fontSizes.small,
+                        lineHeight: 16,
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
+                      {tr('Launcher actions')}
                     </Text>
+                    <QuickKeycap label={keymap.label('mod+k')} />
                   </Button>
                 }
               >
@@ -1179,7 +1380,7 @@ export function Launcher(props: {
                       paddingRight: 8,
                       color: C.text,
                       placeholderColor: C.muted,
-                      backgroundColor: C.panel,
+                      backgroundColor: C.background,
                       borderWidth: lineWidth(),
                       borderColor: C.line,
                       borderRadius: inputBorderRadius(),
@@ -1194,46 +1395,53 @@ export function Launcher(props: {
                   <Text style={menuLabelStyle()}>{tr('No matches.')}</Text>
                 </If>
                 <Each of={visibleActions()} key={(item) => item.slot}>
-                  {(item, index) => (
-                    <>
-                      <If when={item().action.startsGroup}>
-                        <MenuSeparator style={menuSeparatorStyle()} />
-                      </If>
-                      <MenuItem
-                        ref={(node) =>
-                          effect(() => {
-                            if (activeAction() === index()) node.reveal({ vertical: 'nearest' });
-                          })
-                        }
-                        accessibilityLabel={item().action.title}
-                        style={{
-                          ...menuRowStyle(),
-                          minWidth: 184,
-                          ...(activeAction() === index() ? menuRowHoverStyle() : {}),
-                        }}
-                        hoverStyle={menuRowHoverStyle()}
-                        focusStyle={menuRowHoverStyle()}
-                        onSelect={() => selectAction(item().action)}
-                      >
-                        <Icon
-                          name={item().action.icon ?? 'command'}
-                          size={16}
-                          color={C.secondary}
-                        />
-                        <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>
-                          {item().action.title}
-                          {item().action.confirm ? '…' : ''}
-                        </Text>
-                        <If
-                          when={activeAction() === index() || shortcut(item().slot) !== undefined}
-                        >
-                          <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
-                            {shortcut(item().slot) ?? '↵'}
-                          </Text>
+                  {(item, index) => {
+                    const destructive = () => Boolean(item().action.confirm);
+                    const active = () => activeAction() === index();
+                    return (
+                      <>
+                        <If when={item().action.startsGroup}>
+                          <MenuSeparator style={menuSeparatorStyle()} />
                         </If>
-                      </MenuItem>
-                    </>
-                  )}
+                        <MenuItem
+                          ref={(node) =>
+                            effect(() => {
+                              if (activeAction() === index()) node.reveal({ vertical: 'nearest' });
+                            })
+                          }
+                          accessibilityLabel={item().action.title}
+                          style={{
+                            ...menuRowStyle(),
+                            minWidth: 184,
+                            ...(active() ? menuRowHoverStyle() : {}),
+                          }}
+                          hoverStyle={menuRowHoverStyle()}
+                          focusStyle={menuRowHoverStyle()}
+                          onSelect={() => selectAction(item().action)}
+                        >
+                          <Icon
+                            name={item().action.icon ?? 'command'}
+                            size={16}
+                            filled={active()}
+                            color={destructive() ? C.danger : active() ? C.text : C.muted}
+                          />
+                          <Text
+                            style={{
+                              ...menuDetailTextStyle,
+                              color: destructive() ? C.danger : C.text,
+                              flex: 1,
+                            }}
+                          >
+                            {item().action.title}
+                            {item().action.confirm ? '…' : ''}
+                          </Text>
+                          <If when={active() || shortcut(item().slot) !== undefined}>
+                            <QuickKeycap label={shortcut(item().slot) ?? '↵'} />
+                          </If>
+                        </MenuItem>
+                      </>
+                    );
+                  }}
                 </Each>
               </Menu>
             }
@@ -1248,20 +1456,61 @@ export function Launcher(props: {
 function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
   return (
-    <View style={[frameStyle(), { height: 380, padding: 14, gap: 10 }]}>
-      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-        <SettingsButton label={tr('Back')} onPress={props.back} />
-        <Text style={{ color: C.text, fontSize: fontSizes.title }}>{props.editor.title}</Text>
+    <View style={[frameStyle(), { height: 380 }]}>
+      <View
+        style={{
+          flexDirection: 'row',
+          alignItems: 'center',
+          gap: 8,
+          height: 52,
+          paddingLeft: 12,
+          paddingRight: 16,
+          borderBottomWidth: lineWidth(),
+          borderBottomColor: C.lineSoft,
+        }}
+      >
+        <Button
+          accessibilityLabel={tr('Back')}
+          tooltip={textTooltip(() => tr('Back'))}
+          onPress={props.back}
+          style={{
+            width: 28,
+            height: 28,
+            borderRadius: radius(PILL),
+            alignItems: 'center',
+            justifyContent: 'center',
+          }}
+          hoverStyle={quietHoverStyle()}
+          activeStyle={quietActiveStyle()}
+          focusStyle={quietFocusStyle()}
+        >
+          <Icon name="back" color={C.muted} size={16} />
+        </Button>
+        <Text
+          style={[
+            {
+              ...titleTextStyle,
+              flex: 1,
+              minWidth: 0,
+              color: C.text,
+            },
+            { numberOfLines: 1, textOverflow: 'ellipsis' },
+          ]}
+        >
+          {props.editor.title}
+        </Text>
       </View>
-      <SettingsEditor
-        autoFocus
-        label={tr('Content')}
-        value={props.editor.value()}
-        change={(value) => props.editor.change(value)}
-      />
-      <If when={Boolean(props.editor.error())}>
-        <InlineCallout tone="danger" message={props.editor.error() ?? ''} />
-      </If>
+      <View style={{ flex: 1, minHeight: 0, padding: 16, gap: 12 }}>
+        <SettingsEditor
+          autoFocus
+          label={tr('Content')}
+          value={props.editor.value()}
+          change={(value) => props.editor.change(value)}
+        />
+        <If when={Boolean(props.editor.error())}>
+          <InlineCallout tone="danger" message={props.editor.error() ?? ''} />
+        </If>
+      </View>
     </View>
   );
 }
