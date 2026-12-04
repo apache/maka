@@ -840,8 +840,10 @@ fn next_file_scan(elapsed: std::time::Duration) -> tokio::time::Instant {
 }
 
 fn require_local_reveal(identity: &maka_capabilities::call::Identity) -> Result<(), String> {
+    use maka_capabilities::call::Identity;
     match identity {
-        maka_capabilities::call::Identity::Native => Ok(()),
+        // The local desktop Workbench reaches the Host via Application Transport.
+        Identity::Native | Identity::Remote { .. } => Ok(()),
         _ => Err("Only the local workspace client may reveal a file.".into()),
     }
 }
@@ -856,15 +858,34 @@ fn reveal_policy(
 }
 
 #[test]
-fn reveal_requires_native_client_and_local_workspace() {
+fn reveal_requires_workspace_client_and_local_workspace() {
     use maka_capabilities::call::Identity;
     assert!(require_local_reveal(&Identity::Native).is_ok());
     assert!(
         require_local_reveal(&Identity::Remote {
             request_id: uuid::Uuid::nil()
         })
-        .is_err()
+        .is_ok()
     );
+    for identity in [
+        Identity::Agent {
+            execution: maka_agent_facts::durable::ExecutionIdentity {
+                session_id: "session".into(),
+                turn_id: "turn".into(),
+                run_id: maka_agent_facts::durable::RunId::new(),
+            },
+            operation_id: None,
+        },
+        Identity::Background {
+            grant: maka_capabilities::authorization::Id(uuid::Uuid::nil()),
+        },
+        Identity::BrowserLease {
+            session_id: "session".into(),
+            turn_id: "turn".into(),
+        },
+    ] {
+        assert!(require_local_reveal(&identity).is_err());
+    }
     assert!(reveal_policy(&maka_sandbox::Sandbox::Disabled).is_ok());
     assert!(
         matches!(reveal_policy(&maka_sandbox::Sandbox::External { network: maka_sandbox::Network::Allowed }), Err(e) if e.contains("file manager"))

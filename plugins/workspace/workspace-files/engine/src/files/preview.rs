@@ -206,10 +206,9 @@ impl Directory {
             return Err(error("files_private"));
         }
         let canonical = dunce::canonicalize(&absolute)?;
-        // Windows can return the on-disk spelling rather than the requested
-        // spelling. Check the resolved entry against the same access boundaries.
-        if (!cfg!(windows) && canonical != absolute)
-            || canonical.parent() != Some(target.path.as_path())
+        // On case-insensitive filesystems the leaf spelling may change.
+        // Check the resolved entry against the same access boundaries.
+        if canonical.parent() != Some(target.path.as_path())
             || canonical
                 .file_name()
                 .is_none_or(|name| parent.excluded_child(&target.path, name))
