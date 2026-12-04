@@ -1877,6 +1877,24 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
 
         drop(client_3);
         stop(host_child_3).await;
+
+        // Cold restart while the saved built-in server port is occupied must immediately report
+        // Error (not stale default Stopped) on the first status query after Host ready.
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", api_port)).unwrap();
+        let (host_child_4, ready_4, client_4) = start_host(&sandbox).await;
+        let socket_4 = Path::new(ready_4["socketPath"].as_str().unwrap());
+        let epoch_4 = client_4.epoch();
+        let failed_on_launch = Client::builtin_server_status(socket_4, epoch_4)
+            .await
+            .unwrap();
+        assert_eq!(failed_on_launch.state, BuiltinServerState::Error);
+        assert!(
+            failed_on_launch.error.is_some(),
+            "port conflict on cold launch must report an error message"
+        );
+        drop(occupied);
+        drop(client_4);
+        stop(host_child_4).await;
     })
     .await
     .expect("builtin_server_enables_web_ui_enrolls_local_host_persists_across_restart_and_stops timed out");

@@ -360,7 +360,7 @@ async fn listen_with_routing(
 ) -> Result<(), HostError> {
     let host = &product.host;
     let (sender, ingress) = HostPeerTransport::ingress();
-    let commands = host.remote_access_commands()?;
+    let control = host.remote_access_commands()?;
     let serving = host.serve_with_peers(
         endpoint.listener,
         websocket,
@@ -371,7 +371,7 @@ async fn listen_with_routing(
         product,
         &endpoint.path,
         sender,
-        commands,
+        control,
         cancellation.clone(),
         routing,
         router,

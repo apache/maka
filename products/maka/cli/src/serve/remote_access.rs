@@ -32,7 +32,7 @@ use maka_host_runtime::{
         AuthenticatedPeerStream, Host, PeerAccessSync,
         remote_access::{
             BuiltinServerBlockedReason, BuiltinServerConfig, BuiltinServerState,
-            BuiltinServerStatus, RemoteAccessCommand, RemoteTransport,
+            BuiltinServerStatus, RemoteAccessCommand, RemoteAccessControl, RemoteTransport,
         },
     },
 };
@@ -73,7 +73,7 @@ pub(super) async fn supervise(
     product: &crate::application::ProductHost,
     socket: &Path,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
-    mut commands: mpsc::Receiver<RemoteAccessCommand>,
+    control: RemoteAccessControl,
     stop: CancellationToken,
     routing: ReadyRouting,
     router: Arc<DirectoryRouter>,
@@ -269,6 +269,7 @@ pub(super) async fn supervise(
             ActiveRouting::Override(Running { cancel, task })
         }
     };
+    let mut commands = control.into_commands();
     loop {
         enum LoopEvent {
             Command(Box<RemoteAccessCommand>),
