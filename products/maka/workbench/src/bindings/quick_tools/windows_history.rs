@@ -175,120 +175,91 @@ fn file_picture(files: &[String]) -> Option<DynamicImage> {
 
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
 };
 
 const REQUIRES_RECALL: u32 = FILE_ATTRIBUTE_OFFLINE.0
     | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
     | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
 
-fn local_attributes(info: FILE_ATTRIBUTE_TAG_INFO) -> bool {
-    use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK};
-    info.FileAttributes & REQUIRES_RECALL == 0
-        && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
-            || info.ReparseTag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD)
-}
-
-fn open_local_file(path: &Path) -> Option<std::fs::File> {
-    use std::{
-        fs::OpenOptions,
-        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
-        path::{Component, PathBuf, Prefix},
-    };
+fn local_drive_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
     use windows::{
         Win32::{
-            Foundation::HANDLE,
-            Storage::FileSystem::{
-                FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
-                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-                FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
-                FileAttributeTagInfo, GetDriveTypeW, GetFileAttributesW,
-                GetFileInformationByHandleEx, GetFileType,
-            },
+            Storage::FileSystem::GetDriveTypeW,
             System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
         },
         core::PCWSTR,
     };
 
     let mut parts = path.components();
-    let Component::Prefix(prefix) = parts.next()? else {
-        return None;
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return false;
     };
-    let Prefix::Disk(letter) = prefix.kind() else {
-        return None;
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
     };
-    if parts.next()? != Component::RootDir {
-        return None;
+    if parts.next() != Some(Component::RootDir) || !parts.all(|c| matches!(c, Component::Normal(name) if name.to_str().is_some_and(|s| !s.contains([':', '\0'])))) {
+        return false;
     }
     let root = [letter.into(), b':'.into(), b'\\'.into(), 0];
-    // SAFETY: root is a NUL-terminated drive root, never a UNC or device path.
-    if !matches!(
+    // SAFETY: root is a terminated drive root.
+    matches!(
         unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
         DRIVE_FIXED | DRIVE_REMOVABLE
-    ) {
+    )
+}
+
+fn open_local_file(path: &Path) -> Option<std::fs::File> {
+    use std::{
+        ffi::OsString,
+        os::windows::{
+            ffi::OsStringExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        },
+    };
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_NO_RECALL, FILE_NAME_NORMALIZED,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+                GetFileAttributesW, GetFileType, GetFinalPathNameByHandleW,
+            },
+        },
+        core::HSTRING,
+    };
+
+    if !local_drive_path(path) {
         return None;
     }
-
-    let flags = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0;
-    let mut current = PathBuf::from(format!(r"\\?\{}:\", char::from(letter)));
-    let mut directories = Vec::new();
-    let mut parts = parts.peekable();
-    while let Some(part) = parts.next() {
-        let Component::Normal(name) = part else {
-            return None;
-        };
-        if name.to_str()?.contains([':', '\0']) {
-            return None; // No alternate data streams.
-        }
-        current.push(name);
-        // Query attributes without opening the content stream of a cloud placeholder.
-        let name = windows::core::HSTRING::from(current.as_os_str());
-        // SAFETY: name is NUL-terminated and lives through the call.
-        if unsafe { GetFileAttributesW(&name) } & REQUIRES_RECALL != 0 {
-            return None; // Includes INVALID_FILE_ATTRIBUTES (all bits set).
-        }
-        let directory = parts.peek().is_some();
-        let mut options = OpenOptions::new();
-        let shared = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
-        if directory {
-            options
-                .access_mode(FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0)
-                .share_mode(shared)
-                .custom_flags(flags | FILE_FLAG_BACKUP_SEMANTICS.0);
-        } else {
-            options
-                .read(true)
-                .share_mode(shared | FILE_SHARE_DELETE.0)
-                .custom_flags(flags);
-        }
-        let handle = options.open(&current).ok()?;
-        let raw = HANDLE(handle.as_raw_handle());
-        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
-        // SAFETY: raw is borrowed from the live file; info matches the class and buffer size.
-        unsafe {
-            if !directory && GetFileType(raw) != FILE_TYPE_DISK {
-                return None;
-            }
-            GetFileInformationByHandleEx(
-                raw,
-                FileAttributeTagInfo,
-                (&raw mut info).cast(),
-                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
-            )
-            .ok()?;
-        }
-        if !local_attributes(info)
-            || directory != (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
-        {
-            return None;
-        }
-        if !directory {
-            return Some(handle);
-        }
-        // Pin parents against replacement/redirection until we have the file handle.
-        directories.push(handle);
+    let name = HSTRING::from(path.as_os_str());
+    // SAFETY: name owns a terminated path. INVALID_FILE_ATTRIBUTES also fails this check.
+    if unsafe { GetFileAttributesW(&name) } & REQUIRES_RECALL != 0 {
+        return None;
     }
-    None
+    let file = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
+        .open(path)
+        .ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: file owns the handle throughout both queries.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK
+        || file.metadata().ok()?.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY.0 | REQUIRES_RECALL)
+            != 0
+    {
+        return None;
+    }
+    let mut resolved = vec![0u16; 32768];
+    // SAFETY: resolved is writable and the API receives its capacity as a slice.
+    let n =
+        unsafe { GetFinalPathNameByHandleW(handle, &mut resolved, FILE_NAME_NORMALIZED) } as usize;
+    if n == 0 || n >= resolved.len() {
+        return None;
+    }
+    local_drive_path(Path::new(&OsString::from_wide(&resolved[..n]))).then_some(file)
 }
 
 fn entry(copy: Copy) -> Option<ClipboardEntry> {
@@ -499,37 +470,35 @@ mod tests {
     }
 
     #[test]
-    fn only_resident_cloud_reparse_points_are_eligible() {
-        use windows::Win32::System::SystemServices::{
-            IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_F, IO_REPARSE_TAG_MOUNT_POINT,
-            IO_REPARSE_TAG_SYMLINK,
-        };
-        let eligible = |tag, extra| {
-            local_attributes(FILE_ATTRIBUTE_TAG_INFO {
-                FileAttributes: FILE_ATTRIBUTE_REPARSE_POINT.0 | extra,
-                ReparseTag: tag,
-            })
-        };
-        for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_F] {
-            assert!(eligible(tag, 0));
-            for attr in [
-                FILE_ATTRIBUTE_OFFLINE,
-                FILE_ATTRIBUTE_RECALL_ON_OPEN,
-                FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-            ] {
-                assert!(!eligible(tag, attr.0));
-            }
-        }
-        for tag in [IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK] {
-            assert!(!eligible(tag, 0));
-        }
+    fn verbatim_long_local_path_gets_thumbnail() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("a".repeat(120))
+            .join("b".repeat(120))
+            .join("pictures");
+        let path = dir.join("image.png");
+        assert!(path.to_str().unwrap().starts_with(r"\\?\"));
+        assert!(path.as_os_str().len() > 260);
+        std::fs::create_dir_all(dir).unwrap();
+        DynamicImage::new_rgb8(3, 2).save(&path).unwrap();
+        assert!(
+            entry(Copy::Files(vec![path.to_str().unwrap().into()]))
+                .unwrap()
+                .thumbnail
+                .is_some()
+        );
     }
 
     #[test]
-    fn does_not_follow_directory_junction() {
+    fn local_directory_junction_gets_thumbnail() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::create_dir(temp.path().join("target")).unwrap();
-        std::fs::write(temp.path().join(r"target\image.png"), b"image").unwrap();
+        DynamicImage::new_rgb8(3, 2)
+            .save(temp.path().join(r"target\image.png"))
+            .unwrap();
         let status = std::process::Command::new("cmd.exe")
             .current_dir(temp.path())
             .args(["/d", "/c", "mklink", "/J", "junction", "target"])
@@ -538,7 +507,12 @@ mod tests {
         assert!(status.success());
         let linked = temp.path().join(r"junction\image.png");
         assert!(linked.is_file());
-        assert!(open_local_file(&linked).is_none());
+        assert!(
+            entry(Copy::Files(vec![linked.to_str().unwrap().into()]))
+                .unwrap()
+                .thumbnail
+                .is_some()
+        );
     }
 
     #[test]
@@ -561,7 +535,6 @@ mod tests {
             .unwrap();
         let mut cases = vec![
             vec![format!(r"\\.\{valid}")],
-            vec![format!(r"\\?\{valid}")],
             vec![r"C:picture.png".into()],
             vec![path(r"dir.png\..\picture.png")],
             vec![valid.clone(), valid.clone()],
@@ -584,17 +557,6 @@ mod tests {
         // SAFETY: name owns the terminated path to our temporary file.
         unsafe { SetFileAttributesW(&name, FILE_ATTRIBUTE_OFFLINE) }.unwrap();
         cases.push(vec![offline]);
-        std::fs::create_dir(path("offline-dir")).unwrap();
-        std::fs::copy(&valid, path(r"offline-dir\picture.png")).unwrap();
-        let directory = windows::core::HSTRING::from(path("offline-dir"));
-        // SAFETY: directory owns the terminated path to our temporary directory.
-        unsafe { SetFileAttributesW(&directory, FILE_ATTRIBUTE_OFFLINE) }.unwrap();
-        cases.push(vec![path(r"offline-dir\picture.png")]);
-        match std::os::windows::fs::symlink_file(&valid, path("link.png")) {
-            Ok(()) => cases.push(vec![path("link.png")]),
-            Err(e) if e.raw_os_error() == Some(1314) => (), // Symlink privilege not held.
-            Err(e) => panic!("{e}"),
-        }
         for paths in cases {
             let item = entry(Copy::Files(paths.clone())).unwrap();
             assert_eq!(item.format, FILES);
