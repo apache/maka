@@ -55,8 +55,6 @@ export interface ConversationShell {
   openSession(sessionId: string | null): Promise<boolean>;
   openSettings(model?: ModelSelection, page?: string): void;
   sidebarShown(): boolean;
-  sidebarHover?(inside: boolean): void;
-  suppressSidebarHover?(): void;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -95,14 +93,12 @@ export interface SideQuestionRequest {
   discard(sessionId: string): Promise<void>;
 }
 
-/** Active workspace's sidebar visibility, toggle, and hover-peek controls for the global chrome bar. */
+/** Active workspace's sidebar visibility and toggle controls for the global chrome bar. */
 export interface SidebarControl {
   /** True when the sidebar is currently shown (docked or as a floating drawer). */
   shown(): boolean;
   /** Toggles the sidebar (docks/collapses when room allows, else toggles the floating drawer). */
-  toggle(options?: { suppressHover?: boolean }): void;
-  /** Drives temporary hover-peek while the sidebar is not docked or shown as a drawer. */
-  hover(inside: boolean): void;
+  toggle(): void;
 }
 
 export interface ConversationSessionHandle {
@@ -243,9 +239,6 @@ export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
   openRooms?: (() => void) | undefined;
   openComputers?: (() => void) | undefined;
-  pinSidebar?: (() => void) | undefined;
-  suppressSidebarHover?: (() => void) | undefined;
-  holdSidebarHover?: ((active: boolean) => void) | undefined;
   /** Reserved generic type parameter kept for source compatibility with older callers. */
   readonly _element?: Element;
 }

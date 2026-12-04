@@ -185,11 +185,15 @@ export function groupLogicalProjects(
   const registrations = new Map<string, CatalogProject>();
   const added = new Set<string>();
 
-  const groupFor = (checkout: ProjectCheckout, name?: string) => {
+  const groupFor = (
+    checkout: ProjectCheckout,
+    repo: string | null | undefined,
+    fallbackKey: string,
+    name?: string,
+  ) => {
     const { rootId, path, projectId } = checkout;
     const checkoutId = checkoutKey(rootId, path);
-    const repo = identities.get(checkoutId);
-    const key = repo ? `repo:${repo}` : `checkout:${checkoutId}`;
+    const key = repo ? `repo:${repo}` : fallbackKey;
     let group = groups.get(key);
     if (!group) {
       group = { key, name: repo?.split('/').at(-1) ?? name ?? path, checkouts: [], sessions: [] };
@@ -209,16 +213,35 @@ export function groupLogicalProjects(
   }
   for (const row of rows) {
     const { rootId } = row.ref;
-    const path = checkoutPath(row.session);
+    const rawPath = checkoutPath(row.session);
     const id = row.session.workspace.projectId;
     const project = id == null ? undefined : registrations.get(checkoutKey(rootId, id));
+    // Sessions belonging to a registered project roll up to that project's checkout
+    // instead of spawning duplicate project groups/checkouts for ephemeral or deleted worktrees.
+    const path = project?.path ?? rawPath;
     const projectId = project?.path === path && project.available ? (id ?? null) : null;
-    groupFor({ rootId, path, projectId }, project?.name).sessions.push(row);
+    const repo =
+      identities.get(checkoutKey(rootId, path)) ??
+      (rawPath !== path ? identities.get(checkoutKey(rootId, rawPath)) : undefined) ??
+      (row.session.workspace.path !== path && row.session.workspace.path !== rawPath
+        ? identities.get(checkoutKey(rootId, row.session.workspace.path))
+        : undefined);
+    const fallbackKey =
+      id != null ? `project:${checkoutKey(rootId, id)}` : `checkout:${checkoutKey(rootId, path)}`;
+    groupFor({ rootId, path, projectId }, repo, fallbackKey, project?.name).sessions.push(row);
   }
   for (const [rootId, list] of projects) {
     for (const project of list) {
-      if (project.path !== null && project.available && !project.archived)
-        groupFor({ rootId, path: project.path, projectId: project.reference.id }, project.name);
+      if (project.path !== null && project.available && !project.archived) {
+        const repo = identities.get(checkoutKey(rootId, project.path));
+        const fallbackKey = `project:${checkoutKey(rootId, project.reference.id)}`;
+        groupFor(
+          { rootId, path: project.path, projectId: project.reference.id },
+          repo,
+          fallbackKey,
+          project.name,
+        );
+      }
     }
   }
   return [...groups.values()];

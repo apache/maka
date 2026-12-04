@@ -564,11 +564,7 @@ export function createRoomWorkspace(options: {
     </>
   );
 
-  const navigationView = (
-    modeSwitch: JSX.Element,
-    pin?: () => void,
-    suppressHover?: () => void,
-  ) => (
+  const navigationView = (modeSwitch: JSX.Element) => (
     <HostProvider value={host}>
       <View
         style={{
@@ -580,12 +576,8 @@ export function createRoomWorkspace(options: {
           gap: 8,
         }}
       >
-        <If when={inlineTitleBar && (options.browser().navigationDocked || !!pin)}>
-          <SidebarTitleRow
-            toggle={options.browser().toggle}
-            pin={pin}
-            suppressHover={suppressHover}
-          />
+        <If when={inlineTitleBar && options.browser().navigationDocked}>
+          <SidebarTitleRow toggle={options.browser().toggle} />
         </If>
         <Button
           accessibilityLabel={tr('New room')}

@@ -111,9 +111,7 @@ import { SidebarUpdateButton } from './SidebarUpdateButton';
 export type WorkspaceBrowserProps = {
   openRooms?: (() => void) | undefined;
   openComputers?: (() => void) | undefined;
-  pinSidebar?: (() => void) | undefined;
-  suppressSidebarHover?: (() => void) | undefined;
-  holdSidebarHover?: ((active: boolean) => void) | undefined;
+
   docked(): boolean;
   connectionLost(): boolean;
   browsing: Browsing;
@@ -300,7 +298,7 @@ function branchCaption(session: AgentSession): string {
 }
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
-  const titleBarRow = () => inlineTitleBar && (props.docked() || !!props.pinSidebar);
+  const titleBarRow = () => inlineTitleBar && props.docked();
   const navIcon = () => (platform.idiom === 'terminal' ? C.secondary : C.muted);
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
@@ -342,24 +340,8 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const choosingWorkspace = signal(false);
 
   const moreFeaturesOpen = signal(false);
-  const projectMenusOpen = signal(0);
   const addingProject = () => Boolean(props.addingProject?.());
-  let holdingHover = false;
-  const syncHoverHold = (active: boolean) => {
-    if (holdingHover !== active) {
-      holdingHover = active;
-      props.holdSidebarHover?.(active);
-    }
-  };
   const setMoreFeaturesOpen = (open: boolean) => moreFeaturesOpen.set(open);
-  effect(() =>
-    syncHoverHold(
-      moreFeaturesOpen() ||
-        addingProject() ||
-        Boolean(props.projectActionBusy?.()) ||
-        projectMenusOpen() > 0,
-    ),
-  );
   const sortByTime = () =>
     platform.idiom !== 'terminal' &&
     browser.filter() === 'all' &&
@@ -402,7 +384,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   cleanup(() => {
     alive = false;
     removeEscape();
-    syncHoverHold(false);
   });
   const scopeLabel = () => {
     const scope = browser.scope();
@@ -804,11 +785,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
         </View>
       </If>
       <If when={platform.idiom !== 'terminal' && titleBarRow()}>
-        <SidebarTitleRow
-          toggle={inputAction(props.collapse, props.selected())}
-          pin={props.pinSidebar}
-          suppressHover={props.suppressSidebarHover}
-        />
+        <SidebarTitleRow toggle={inputAction(props.collapse, props.selected())} />
       </If>
       <View style={{ gap: platform.idiom === 'terminal' ? 8 : 2 }}>
         <Button
@@ -1654,13 +1631,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                 const canRemove = () =>
                   projectRow() && Boolean(props.removeProject) && removeTarget() !== null;
                 const hasMenu = () => projectRow() && (canCreate() || canRename() || canRemove());
-                let menuOpen = false;
-                const setMenuOpen = (next: boolean) => {
-                  if (menuOpen === next) return;
-                  menuOpen = next;
-                  projectMenusOpen.set(Math.max(0, projectMenusOpen() + (next ? 1 : -1)));
-                };
-                cleanup(() => setMenuOpen(false));
                 const row = (
                   <View
                     style={{
@@ -1757,7 +1727,6 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     offset={4}
                     margin={8}
                     popupStyle={floatingStyle()}
-                    onOpenChange={({ open }) => setMenuOpen(open)}
                     trigger={row}
                   >
                     <ProjectMenuItems
@@ -2259,7 +2228,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             <Icon name="archive" color={navIcon()} />
           </Button>
         </If>
-        <SidebarUpdateButton holdSidebarHover={props.holdSidebarHover} />
+        <SidebarUpdateButton />
       </View>
 
       <Each of={actions() ? [actions()!] : []} key={(target) => target}>

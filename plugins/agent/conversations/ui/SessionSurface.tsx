@@ -2407,11 +2407,7 @@ export function createConversationUi(
   const sidebarShown = () =>
     overlay()?.kind === 'sessions' ||
     (sidebarExpanded() && ((shell()?.sidebarDocked() ?? false) || isCompactViewport()));
-  const toggleSidebar = (request: {
-    sessionId: string | null;
-    expanded: boolean;
-    suppressHover?: boolean;
-  }) => {
+  const toggleSidebar = (request: { sessionId: string | null; expanded: boolean }) => {
     if (
       !alive ||
       !(shell()?.visible() ?? false) ||
@@ -2423,16 +2419,12 @@ export function createConversationUi(
     const current = overlay();
     if (current && current.kind !== 'sessions') return;
     if (!request.expanded) {
-      shell()?.sidebarHover?.(false);
       open({ kind: 'sessions', sessionId: request.sessionId });
       return;
     }
     if (current) closeOverlay(current.instance);
     if (current?.kind === 'sessions') handle()?.focus();
-    else {
-      if (request.suppressHover) shell()?.suppressSidebarHover?.();
-      closeSidebar();
-    }
+    else closeSidebar();
   };
   const navigationDocked = () =>
     (shell()?.sidebarShown() ?? false) &&
@@ -2443,9 +2435,6 @@ export function createConversationUi(
     previewDocked: shell()?.previewDocked() ?? false,
     expanded: sidebarShown(),
     hidden: overlay()?.kind === 'sessions' && !foreground,
-    sidebarHover: (inside) => {
-      if (!overlay()) shell()?.sidebarHover?.(inside);
-    },
     toggle: inputAction(toggleSidebar, { sessionId, expanded: sidebarShown() }),
     close: shell()?.closePane,
   });
@@ -2960,15 +2949,11 @@ export function createConversationUi(
     title: () => (automationsOpen() ? tr('Automations') : (handle()?.title() ?? null)),
     sidebar: {
       shown: sidebarShown,
-      toggle: (options) =>
+      toggle: () =>
         toggleSidebar({
           sessionId: selected(),
           expanded: sidebarShown(),
-          suppressHover: options?.suppressHover,
         }),
-      hover: (inside) => {
-        if (!overlay() || !inside) shell()?.sidebarHover?.(inside);
-      },
     },
     appendToDraft(text) {
       const owner = handle();
@@ -3161,9 +3146,6 @@ export function createConversationUi(
           {...browserProps}
           openRooms={input.openRooms}
           openComputers={input.openComputers}
-          pinSidebar={input.pinSidebar}
-          suppressSidebarHover={input.suppressSidebarHover}
-          holdSidebarHover={input.holdSidebarHover}
         />
       );
     },

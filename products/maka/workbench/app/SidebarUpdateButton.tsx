@@ -37,27 +37,16 @@ import {
   fontWeights,
 } from './ui';
 
-export function SidebarUpdateButton(props: {
-  holdSidebarHover?: ((active: boolean) => void) | undefined;
-}) {
+export function SidebarUpdateButton() {
   appUpdater.init();
   const open = signal(false);
   let alive = true;
-  let holdingHover = false;
   const setOpen = (next: boolean) => {
     if (!alive) return;
     open.set(next);
-    if (holdingHover !== next) {
-      holdingHover = next;
-      props.holdSidebarHover?.(next);
-    }
   };
   cleanup(() => {
     alive = false;
-    if (holdingHover) {
-      holdingHover = false;
-      props.holdSidebarHover?.(false);
-    }
   });
   effect(() => {
     if (!appUpdater.sidebarVisible() || appUpdater.snapshot()?.status === 'installing') {
