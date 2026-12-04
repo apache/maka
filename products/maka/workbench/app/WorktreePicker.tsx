@@ -29,12 +29,13 @@ import {
   windowSize,
   type ScrollRef,
 } from 'nsh';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { formatCount } from './numberFormat';
 import type { GitWorktreeEntry } from './reviewState';
 import {
+  Button,
   C,
   captionTextStyle,
   floatingStyle,
@@ -147,7 +148,8 @@ export function WorktreePicker(props: {
               justifyContent: 'flex-start',
               gap: 8,
             }}
-            hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+            surface="filled"
+            fill={C.raised}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="gitBranch" size={14} color={isOverridden() ? C.accentText : C.secondary} />
@@ -212,7 +214,8 @@ export function WorktreePicker(props: {
               justifyContent: 'flex-start',
               gap: 6,
             }}
-            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+            surface="filled"
+            fill={C.card}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="gitBranch" size={13} color={isOverridden() ? C.accentText : C.secondary} />
@@ -428,7 +431,6 @@ function WorktreeMenu(props: {
               justifyContent: 'center',
               flexShrink: 0,
             }}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="close" size={11} color={C.muted} />
@@ -501,7 +503,6 @@ function WorktreeMenu(props: {
                         paddingVertical: 6,
                         backgroundColor: focusedRow() ? stateLayer('hover') : undefined,
                       }}
-                      hoverStyle={menuRowHoverStyle()}
                       focusStyle={menuRowHoverStyle()}
                     >
                       <Icon

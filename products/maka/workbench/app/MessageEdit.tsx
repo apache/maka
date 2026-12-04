@@ -22,7 +22,7 @@ import { tr } from './locale';
 import { toast } from './toastStore';
 import { cleanup, computed, effect, inputAction, keymap, signal, Text, untracked, View } from 'nsh';
 import type { Signal } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { useHost } from './host';
 import {
   canRegenerateFromText,
@@ -36,6 +36,7 @@ import type { MessageMenu } from './messageMenu';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import { Icon } from './Icon';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -392,7 +393,6 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               disabled={current().sending}
               onPress={inputAction(cancel, null)}
               style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -403,7 +403,6 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               disabled={!sendable()}
               onPress={inputAction(send, target())}
               style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
-              hoverStyle={controlHoverStyle()}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -503,7 +502,6 @@ export function TurnRetry(props: {
           disabled={pending()}
           onPress={inputAction(retry, target())}
           style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
-          hoverStyle={controlHoverStyle()}
           focusStyle={controlFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >

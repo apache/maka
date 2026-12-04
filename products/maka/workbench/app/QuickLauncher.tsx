@@ -38,7 +38,7 @@ import {
   type ScrollRef,
   type Signal,
 } from 'nsh';
-import { Button, Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
+import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
 import type {
   AgentCreated,
   AgentSession,
@@ -110,6 +110,7 @@ import {
 } from './quick-results';
 import { errorText, renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   controlHoverStyle,
@@ -338,7 +339,6 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             alignItems: 'center',
             justifyContent: 'center',
           }}
-          hoverStyle={controlHoverStyle()}
         >
           <Icon name="back" color={C.secondary} size={16} />
         </Button>
@@ -362,7 +362,6 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             disabled={busy() || action()!.disabled === true}
             onPress={() => action()!.run()}
             style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(PILL) }}
-            hoverStyle={controlHoverStyle()}
           >
             <Text style={{ fontSize: fontSizes.secondary, lineHeight: 18, color: C.accentText }}>
               {action()!.label}

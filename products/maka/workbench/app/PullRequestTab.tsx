@@ -19,7 +19,7 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Button, Input, Popover, TextView } from 'nsh/base';
+import { Input, Popover, TextView } from 'nsh/base';
 import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -39,7 +39,9 @@ import {
   type ReviewStore,
 } from './reviewState';
 import { errorText, renderText } from './text';
+import { toast } from './toastStore';
 import {
+  Button,
   actionFocusStyle,
   bodyTextStyle,
   C,
@@ -362,10 +364,21 @@ export function PullRequestTab(props: {
     const url = detail()?.htmlUrl;
     if (!url) return;
     try {
-      await Clipboard.writeText(url);
+      if ((await Clipboard.writeText(url)) === 'failed') {
+        toast.show({
+          id: 'pr-link.copy',
+          tone: 'danger',
+          message: tr('Could not copy to the clipboard.'),
+        });
+        return;
+      }
       copiedLink.set(true);
-    } catch {
-      // Ignore clipboard failure
+    } catch (reason) {
+      toast.show({
+        id: 'pr-link.copy',
+        tone: 'danger',
+        message: renderText(errorText(reason, 'Could not copy to the clipboard.')),
+      });
     }
   };
 
@@ -515,10 +528,8 @@ export function PullRequestTab(props: {
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  hoverStyle={{
-                    backgroundColor:
-                      pendingDrafts().length > 0 ? C.actionHover : layered(C.card, 'hover'),
-                  }}
+                  surface={pendingDrafts().length > 0 ? 'action' : 'filled'}
+                  fill={C.card}
                   focusStyle={pendingDrafts().length > 0 ? actionFocusStyle() : quietFocusStyle()}
                 >
                   <Text
@@ -580,7 +591,6 @@ export function PullRequestTab(props: {
                         accessibilityLabel={ev().label}
                         onPress={() => reviewEvent.set(ev().id)}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon
@@ -616,7 +626,7 @@ export function PullRequestTab(props: {
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.actionHover }}
+                  surface="action"
                   focusStyle={actionFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
@@ -665,7 +675,6 @@ export function PullRequestTab(props: {
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon
@@ -713,7 +722,8 @@ export function PullRequestTab(props: {
                         backgroundColor: C.raised,
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+                      surface="filled"
+                      fill={C.raised}
                       focusStyle={quietFocusStyle()}
                     >
                       <Text style={{ ...captionTextStyle, color: C.danger }}>
@@ -732,7 +742,7 @@ export function PullRequestTab(props: {
                       backgroundColor: C.action,
                       justifyContent: 'center',
                     }}
-                    hoverStyle={{ backgroundColor: C.actionHover }}
+                    surface="action"
                     focusStyle={actionFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
@@ -762,7 +772,6 @@ export function PullRequestTab(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon
@@ -777,7 +786,16 @@ export function PullRequestTab(props: {
                 tooltip={textTooltip(() => tr('Open on GitHub'))}
                 onPress={() => {
                   const url = detail()?.htmlUrl;
-                  if (url) void host.openBrowser(url);
+                  if (!url) return;
+                  void host.openBrowser(url).catch((reason) => {
+                    toast.show({
+                      id: 'pr-link.open',
+                      tone: 'danger',
+                      message: tr('Could not open link: {reason}', {
+                        reason: reason instanceof Error ? reason.message : String(reason),
+                      }),
+                    });
+                  });
                 }}
                 style={{
                   width: 24,
@@ -786,7 +804,6 @@ export function PullRequestTab(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="arrow" size={13} color={C.secondary} />
@@ -804,7 +821,6 @@ export function PullRequestTab(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="refresh" size={13} color={C.secondary} />
@@ -1006,7 +1022,8 @@ export function PullRequestTab(props: {
                               alignItems: 'stretch',
                               gap: 8,
                             }}
-                            hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
+                            surface="filled"
+                            fill={C.sheet}
                             focusStyle={quietFocusStyle()}
                           >
                             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -1091,7 +1108,7 @@ export function PullRequestTab(props: {
                             borderRadius: radius(PILL),
                             backgroundColor: C.action,
                           }}
-                          hoverStyle={{ backgroundColor: C.actionHover }}
+                          surface="action"
                           focusStyle={actionFocusStyle()}
                           disabledStyle={controlDisabledStyle}
                         >

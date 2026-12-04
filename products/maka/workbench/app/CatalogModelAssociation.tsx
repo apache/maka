@@ -18,7 +18,7 @@
  */
 
 import { cleanup, inputAction, keymap, List, signal, Text, windowSize, type ListRef } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import type { CatalogModelReference } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ModelAction, ModelSettingsOwner } from './settings';
@@ -27,6 +27,7 @@ import { tr } from './locale';
 import { errorText, renderText } from './text';
 import { SettingsButton, SettingsRow } from './SettingsPage';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,

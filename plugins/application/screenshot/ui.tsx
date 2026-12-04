@@ -28,9 +28,10 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { Icon } from '../../../products/maka/workbench/app/Icon';
 import {
+  Button,
   actionFocusStyle,
   C,
   layered,
@@ -130,9 +131,8 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
         borderRadius: radius(PILL),
         backgroundColor: props.primary ? C.action : C.floatingRaised,
       }}
-      hoverStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'hover'),
-      }}
+      surface={props.primary ? 'action' : 'filled'}
+      fill={C.floatingRaised}
       focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
       <Text
@@ -170,7 +170,6 @@ function ToolButton(props: {
         justifyContent: 'center',
         backgroundColor: props.selected ? stateLayer('selected') : 'transparent',
       }}
-      hoverStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <Icon
         name={props.icon}
@@ -306,6 +305,7 @@ function Toolbar(props: {
               const hex = entry();
               return (
                 <Button
+                  surface="bare"
                   accessibilityLabel={hex}
                   selected={color() === hex}
                   onPress={() => {

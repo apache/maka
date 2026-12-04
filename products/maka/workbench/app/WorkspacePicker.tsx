@@ -18,6 +18,7 @@
  */
 
 import {
+  Button,
   actionFocusStyle,
   textTooltip,
   fontSizes,
@@ -30,7 +31,6 @@ import { tr } from './locale';
 import { batch, cleanup, computed, effect, inputAction, signal, Text, View, List } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, Signal } from 'nsh';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
 import { host as shell } from 'nsh';
@@ -427,7 +427,6 @@ export function WorkspacePicker(props: {
                     paddingHorizontal: 8,
                     alignItems: 'center',
                   }}
-                  hoverStyle={controlHoverStyle()}
                   focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
@@ -443,7 +442,6 @@ export function WorkspacePicker(props: {
                   tooltip={textTooltip(() => shortcut(tr('Parent folder'), 'alt+up'))}
                   onPress={inputAction(back, { location: read.id })}
                   style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  hoverStyle={controlHoverStyle()}
                   focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
@@ -457,7 +455,6 @@ export function WorkspacePicker(props: {
                   accessibilityLabel={tr('Workspace locations')}
                   onPress={inputAction(back, { location: read.id, roots: true })}
                   style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  hoverStyle={controlHoverStyle()}
                   focusStyle={quietFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
@@ -475,7 +472,6 @@ export function WorkspacePicker(props: {
                       managing.set(true);
                     }, null)}
                     style={controlStyle()}
-                    hoverStyle={controlHoverStyle()}
                     focusStyle={quietFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
@@ -496,7 +492,6 @@ export function WorkspacePicker(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={controlHoverStyle()}
                     focusStyle={quietFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
@@ -620,7 +615,8 @@ export function WorkspacePicker(props: {
                         ? layered(C.surface, 'selected')
                         : C.surface,
                     }}
-                    hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+                    surface="filled"
+                    fill={C.surface}
                     focusStyle={{ backgroundColor: layered(C.surface, 'hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
@@ -669,7 +665,7 @@ export function WorkspacePicker(props: {
                       : undefined
                   }
                   style={{ ...controlStyle(), backgroundColor: C.action }}
-                  hoverStyle={{ backgroundColor: C.actionHover }}
+                  surface="action"
                   focusStyle={actionFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >

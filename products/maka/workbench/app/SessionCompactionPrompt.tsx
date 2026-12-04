@@ -19,7 +19,6 @@
 
 import { LoadingState } from './Loading';
 import { cleanup, inputAction, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { useHost } from './host';
 import { tr } from './locale';
 import { SettingsEditor } from './SettingsField';
@@ -29,6 +28,7 @@ import { createText, errorText } from './text';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import {
+  Button,
   C,
   bodyTextStyle,
   captionTextStyle,
@@ -188,7 +188,6 @@ export function SessionCompactionPrompt(props: {
               onPress={inputAction(inherit, null)}
               style={controlStyle()}
               selectedStyle={{ backgroundColor: stateLayer('selected') }}
-              hoverStyle={controlHoverStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >

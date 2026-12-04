@@ -28,7 +28,6 @@ import {
   inputAction,
   windowSize,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   AgentScheduledDetail,
   AgentScheduledSummary,
@@ -67,6 +66,7 @@ import { LoadingIndicator } from './Loading';
 import { readSettingsModels, settingsModelKey } from './settings';
 import { accessLabel } from './SessionPermissionsSelect';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -201,7 +201,6 @@ export function DiscoveryPanel(props: Props) {
         tooltip={textTooltip(() => tr('Proactive discovery'))}
         style={{ ...toolbarControlStyle(), flexDirection: 'row', gap: 6, alignItems: 'center' }}
         onPress={inputAction(() => open.set(true), null)}
-        hoverStyle={{ backgroundColor: stateLayer('hover') }}
         focusStyle={quietFocusStyle()}
       >
         <Icon name="activity" color={C.secondary} />

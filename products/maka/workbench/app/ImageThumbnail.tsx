@@ -17,11 +17,19 @@
  * under the License.
  */
 
-import { lineWidth, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
+import {
+  Button,
+  lineWidth,
+  quietActiveStyle,
+  quietFocusStyle,
+  quietHoverStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+} from './ui';
 import { Tooltip } from 'nsh/base';
 import { createText } from './text';
 import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
-import { Button } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
@@ -195,8 +203,9 @@ export function ImageThumbnail(props: {
                 gap: 8,
               }
         }
-        hoverStyle={small ? { borderColor: C.secondary } : {}}
-        focusStyle={small ? { borderColor: C.accent } : {}}
+        hoverStyle={small ? { borderColor: C.secondary } : quietHoverStyle()}
+        activeStyle={small ? { borderColor: C.text, opacity: 0.9 } : quietActiveStyle()}
+        focusStyle={small ? { borderColor: C.accent } : quietFocusStyle()}
       >
         <If when={!small}>
           <Text style={{ ...captionTextStyle, color: size() ? C.accentText : C.muted }}>
@@ -275,7 +284,6 @@ export function ImageThumbnail(props: {
           <Button
             onPress={inputAction(retry, action)}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ color: C.accentText }}>{tr('Retry image')}</Text>

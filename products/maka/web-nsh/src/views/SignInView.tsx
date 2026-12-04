@@ -18,7 +18,6 @@
  */
 
 import { Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { parseServerInviteLink } from '../../../../../plugins/shared/makaServer.ts';
 import { Icon } from '../../../workbench/app/Icon';
 import { tr } from '../../../workbench/app/locale';

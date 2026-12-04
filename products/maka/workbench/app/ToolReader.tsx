@@ -19,11 +19,12 @@
 
 import { tr } from './locale';
 import { platform, Scroll, signal, Text, View } from 'nsh';
-import { Button, DiffView } from 'nsh/base';
+import { DiffView } from 'nsh/base';
 import { ToolCopyButton as Copy, ToolFieldDivider, type ToolSource } from './ToolSource';
 import { TokenCount } from './TokenCount';
 import type { ToolChange, ToolProcess, ToolProjection, ToolRead, ToolSection } from './toolCards';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,

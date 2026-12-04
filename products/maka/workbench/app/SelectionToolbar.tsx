@@ -18,11 +18,11 @@
  */
 
 import { Overlay, platform, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { Icon, type IconName } from './Icon';
 import { tr } from './locale';
 import type { MessageSelection } from './messageSelection';
 import {
+  Button,
   C,
   captionTextStyle,
   floatingStyle,
@@ -56,7 +56,6 @@ function ToolbarAction(props: {
         alignItems: 'center',
         gap: 5,
       }}
-      hoverStyle={quietHoverStyle()}
       focusStyle={quietFocusStyle()}
       {...press}
     >

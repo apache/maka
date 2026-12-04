@@ -26,6 +26,7 @@ import type {
   SettingsProvider,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { showToast } from '../../state/hostPool';
+import { hapticSelection } from '../../state/preferences';
 import { tr } from '../../locale';
 import { GroupRow, InsetGroup } from '../../ui';
 import {
@@ -419,7 +420,20 @@ export function ConnectionFormScreen(
               title={tr('Copy code')}
               tone="primary"
               divider
-              onPress={() => void Clipboard.writeText(login()!.userCode)}
+              onPress={() => {
+                const code = login()?.userCode;
+                if (!code) return;
+                hapticSelection();
+                void Clipboard.writeText(code).then(
+                  (result) =>
+                    showToast(
+                      result === 'failed'
+                        ? tr('Copy code') + ' · ' + tr('Unavailable')
+                        : tr('Copied'),
+                    ),
+                  () => showToast(tr('Copy code') + ' · ' + tr('Unavailable')),
+                );
+              }}
             />
             <GroupRow
               title={tr('Open sign-in page')}

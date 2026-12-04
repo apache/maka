@@ -28,7 +28,6 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
 import {
   inlineTitleBar,
@@ -59,6 +58,7 @@ import {
   PersonalTerminals,
 } from '../../../../products/maka/workbench/app/Terminals';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -226,7 +226,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               paddingVertical: 0,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -246,7 +245,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               paddingVertical: 0,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -310,6 +308,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         maxWidth: 176,
                       }}
                       hoverStyle={{ opacity: 0.9 }}
+                      activeStyle={{ opacity: 0.78 }}
                       focusStyle={{ backgroundColor: C.pressed }}
                     >
                       <Icon name={meta().icon} size={13} color={selected() ? C.text : C.muted} />
@@ -342,7 +341,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
@@ -401,6 +399,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         maxWidth: 192,
                       }}
                       hoverStyle={{ opacity: 0.9 }}
+                      activeStyle={{ opacity: 0.78 }}
                       focusStyle={{ backgroundColor: C.pressed }}
                     >
                       <Icon
@@ -443,7 +442,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
@@ -604,7 +602,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               backgroundColor: personal() ? stateLayer('selected') : 'transparent',
               justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text
@@ -631,7 +628,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               alignItems: 'center',
               gap: 4,
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="bot" size={14} color={agent() ? C.text : C.muted} />
@@ -752,7 +748,6 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         gap: 4,
                         alignItems: 'center',
                       }}
-                      hoverStyle={controlHoverStyle()}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="back" size={14} color={C.muted} />

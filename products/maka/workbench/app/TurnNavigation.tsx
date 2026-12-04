@@ -18,7 +18,7 @@
  */
 
 import type { HistoryRowAddress, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
-import { durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
+import { Button, durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   Canvas,
   cleanup,
@@ -33,7 +33,7 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ViewRef } from 'nsh';
-import { Button, Popover, Tooltip } from 'nsh/base';
+import { Popover, Tooltip } from 'nsh/base';
 import { pixelRatio, platform, windowSize } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 
@@ -559,7 +559,8 @@ export function TurnNavigation(props: {
               justifyContent: 'center',
               backgroundColor: C.card,
             }}
-            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+            surface="filled"
+            fill={C.card}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.secondary} />
@@ -599,7 +600,7 @@ export function ReturnToLatest(props: { visible: boolean; paused?: boolean; acti
             gap: 8,
             backgroundColor: C.cardRaised,
           }}
-          hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+          surface="filled"
           focusStyle={quietFocusStyle()}
         >
           <If when={!props.paused}>

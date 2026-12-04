@@ -21,6 +21,7 @@ import { Text, View, token } from 'nsh';
 import { Input } from 'nsh/base';
 import { tr } from '../locale';
 import { spacing, type } from '../theme/tokens';
+import { Button } from './Button';
 import { Icon } from './Icon';
 
 export function SearchField(props: {
@@ -60,10 +61,10 @@ export function SearchField(props: {
         }}
       />
       <If when={props.value.length > 0}>
-        <View
-          role="button"
+        <Button
           accessibilityLabel={tr('Clear search')}
           onPress={() => props.onChange('')}
+          hitSlop={8}
           style={{
             width: 28,
             height: 28,
@@ -72,7 +73,7 @@ export function SearchField(props: {
           }}
         >
           <Icon name="close" color={token('muted-foreground')} size={15} />
-        </View>
+        </Button>
       </If>
     </View>
   );

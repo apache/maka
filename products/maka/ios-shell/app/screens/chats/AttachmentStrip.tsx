@@ -18,7 +18,7 @@
  */
 
 import { fontScale, Image, Scroll, Text, View, token } from 'nsh';
-import { Button, MenuButton, type MenuButtonItem } from 'nsh/base';
+import { MenuButton, type MenuButtonItem } from 'nsh/base';
 import { formatCount, tr } from '../../locale';
 import type { AgentAttachmentImageSource } from '../../state/attachmentPreview';
 import {
@@ -30,7 +30,7 @@ import {
   type ReadyAttachment,
 } from '../../state/attachments';
 import { spacing, type } from '../../theme/tokens';
-import { glassSurfaceStyle, Icon } from '../../ui';
+import { Button, glassSurfaceStyle, Icon } from '../../ui';
 
 const attachmentStripHeight = 56;
 const attachmentStripGap = 8;

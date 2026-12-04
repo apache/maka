@@ -18,10 +18,9 @@
  */
 
 import { inputAction, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import { displayText, tr } from '../locale';
 import { Icon } from '../Icon';
-import { C, controlStyle, captionTextStyle } from '../ui';
+import { Button, C, controlStyle, captionTextStyle } from '../ui';
 import { inlineTitleBar, windowDrag } from '../chrome';
 import { PluginView } from './PluginView';
 import type { WorkbenchPlugins } from './context';

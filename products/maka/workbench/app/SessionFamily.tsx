@@ -18,7 +18,7 @@
  */
 
 import { effect, keymap, Scroll, signal, Text, View, type JSX } from 'nsh';
-import { Button, ContextMenu, Menu, Popover } from 'nsh/base';
+import { ContextMenu, Menu, Popover } from 'nsh/base';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -28,6 +28,7 @@ import { sessionActionTarget, type SessionActionTarget } from './sessionLifecycl
 import { sessionStatusCaption } from './sessionStatus';
 import { familySummary, sortFamilySessions, workspaceDifferenceLabel } from './sessionFamilyState';
 import {
+  Button,
   C,
   captionTextStyle,
   controlHoverStyle,
@@ -236,6 +237,7 @@ function FamilyPopover(props: {
                             alignItems: 'flex-start',
                             gap: 10,
                           }}
+                          hoverStyle={undefined}
                           activeStyle={quietActiveStyle()}
                           focusStyle={quietFocusStyle()}
                         >
@@ -387,7 +389,6 @@ function FamilyPopover(props: {
                                     borderRadius: radius(6),
                                     opacity: actionsShown() ? 1 : 0,
                                   }}
-                                  hoverStyle={controlHoverStyle()}
                                   focusStyle={{ opacity: 1 }}
                                 >
                                   <Icon name="more" color={C.muted} />

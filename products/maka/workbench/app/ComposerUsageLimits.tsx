@@ -18,13 +18,14 @@
  */
 
 import { Canvas, platform, Scroll, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import type { ComposerBackend } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar, useToolbarCompact } from './composerToolbar';
 import { summarizeComposerUsage, type ComposerUsageSummary } from './composerUsageSummary';
 import { tr } from './locale';
 import { formatDecimal } from './numberFormat';
 import {
+  Button,
   C,
   captionTextStyle,
   composerToolbarControlStyle,

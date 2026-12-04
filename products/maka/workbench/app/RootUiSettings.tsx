@@ -19,12 +19,13 @@
 
 import { inputAction, List, platform, signal, Text, View, windowSize } from 'nsh';
 import { cardRaisedActiveStyle, cardRaisedHoverStyle, SettingsRow } from './SettingsPage';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { rootUiTitle, type RootUiSettingsOwner } from './rootUiSettingsState';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -144,7 +145,6 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
                     alignItems: 'center',
                   }}
                   selectedStyle={menuRowHoverStyle()}
-                  hoverStyle={menuRowHoverStyle()}
                   focusStyle={menuRowHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >

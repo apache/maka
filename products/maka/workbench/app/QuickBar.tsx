@@ -18,10 +18,11 @@
  */
 
 import { Canvas, Image, Path2D, signal, type InputRef, Text, View, type JSX } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
 import {
+  Button,
   bodyTextStyle,
   C,
   controlHoverStyle,
@@ -95,7 +96,6 @@ export function QuickRow(props: {
       onPress={props.onPress}
       style={[quickRowStyle, { height: QUICK_ROW_HEIGHT, paddingVertical: 0 }]}
       selectedStyle={{ backgroundColor: stateLayer('selected') }}
-      hoverStyle={controlHoverStyle()}
       focusStyle={quietFocusStyle()}
     >
       <If

@@ -31,7 +31,6 @@ import {
   type JSX,
 } from 'nsh';
 import {
-  Button,
   ContextMenu,
   EmojiPicker,
   HoverCard,
@@ -54,6 +53,7 @@ import { tr } from './locale';
 import { roomAvatarColor, roomAvatarInitial } from './roomMessage';
 import { motionEnabled, popupMotionProps, ROOM_SPRING } from './roomMotion';
 import {
+  Button,
   durations,
   easeOut,
   C,
@@ -443,7 +443,6 @@ export function RoomEmojiPickerPopover(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
           >
             <Text style={{ fontSize: fontSizes.body }}>
               {SKIN_TONES.find((t) => t.tone === tone())?.hand ?? '✋'}
@@ -480,7 +479,6 @@ export function RoomEmojiPickerPopover(props: {
                     backgroundColor:
                       activeGroup() === g().id ? stateLayer('selected') : 'transparent',
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                 >
                   <Text style={{ fontSize: fontSizes.body }}>{g().glyph}</Text>
                 </Button>
@@ -639,7 +637,6 @@ export function RoomQuickReactBar(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={controlFocusStyle()}
           >
             <Icon name="smilePlus" size={13} color={C.secondary} />
@@ -658,7 +655,6 @@ export function RoomQuickReactBar(props: {
           alignItems: 'center',
           justifyContent: 'center',
         }}
-        hoverStyle={{ backgroundColor: stateLayer('hover') }}
         focusStyle={controlFocusStyle()}
       >
         <Icon name="reply" size={13} color={C.secondary} />
@@ -826,6 +822,7 @@ function RoomReactionPill(props: {
           transform: [{ scale }],
         }}
         hoverStyle={{ backgroundColor: mine() ? C.accent + '30' : layered(C.surface, 'hover') }}
+        activeStyle={{ backgroundColor: mine() ? C.accent + '42' : layered(C.surface, 'press') }}
         focusStyle={controlFocusStyle()}
       >
         <Text
@@ -925,7 +922,6 @@ function RoomReactionPill(props: {
                   paddingVertical: 2,
                   borderRadius: radius(6),
                 }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <MiniActorAvatar actor={actor()} name={props.name} size={16} />
                 <Text
@@ -1016,7 +1012,8 @@ export function RoomReactionStrip(props: {
                 justifyContent: 'center',
                 backgroundColor: C.surface,
               }}
-              hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+              surface="filled"
+              fill={C.surface}
               focusStyle={controlFocusStyle()}
             >
               <Icon name="smilePlus" size={12} color={C.secondary} />

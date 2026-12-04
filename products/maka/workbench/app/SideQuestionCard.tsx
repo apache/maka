@@ -27,7 +27,7 @@ import {
   type InputRef,
   type JSX,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { AgentSession, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   hasComposerContent,
@@ -43,6 +43,7 @@ import { motionEnabled, ROOM_SPRING } from './roomMotion';
 import { sideFollowUps, type SideFollowUp } from './sideQuestions';
 import { errorText, renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
