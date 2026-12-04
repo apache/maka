@@ -289,12 +289,18 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const loadSkills = async (location: RoleLocation) => {
     const read = ++skillRead;
     const current = work.fence();
+    skillCatalog.set([]);
     skillsLoading.set(true);
     skillsLoaded.set(false);
     skillsError.set('');
     try {
-      const page = await readSkills(rpc, skillWorkspaceFor(location), '');
-      if (!current() || read !== skillRead) return;
+      const page = await readSkills(
+        rpc,
+        skillWorkspaceFor(location),
+        '',
+        () => current() && read === skillRead,
+      );
+      if (!page || !current() || read !== skillRead) return;
       skillCatalog.set(page.entries.filter((entry) => !entry.shadowedBy));
       skillsLoaded.set(true);
     } catch {
@@ -429,7 +435,15 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       .filter((entry) => {
         if (!entry.valid) return false;
         if (terms.length === 0) return true;
-        const hay = (entry.name + ' ' + entry.description + ' ' + entry.source).toLowerCase();
+        const hay = (
+          entry.reference +
+          ' ' +
+          entry.source +
+          ' ' +
+          entry.name +
+          ' ' +
+          entry.description
+        ).toLowerCase();
         return terms.every((term) => hay.includes(term));
       })
       .sort((a, b) => skillScopeRank(a) - skillScopeRank(b));
@@ -828,6 +842,7 @@ function RoleSkillsSheet(props: {
                 <GroupRow
                   title={item().name}
                   value={item().status}
+                  selected
                   trailing={<Icon name="check" color={token('accent')} size={18} />}
                   divider={index() < props.unavailableSelected().length - 1}
                   onPress={() => props.onRemove(item().name)}
@@ -844,6 +859,7 @@ function RoleSkillsSheet(props: {
                   title={entry().name}
                   subtitle={entry().description || undefined}
                   value={skillRowMeta(entry())}
+                  selected={props.isSelected(entry())}
                   trailing={
                     <If when={props.isSelected(entry())}>
                       <Icon name="check" color={token('accent')} size={18} />

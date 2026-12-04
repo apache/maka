@@ -832,17 +832,38 @@ test('role skill picker loads scoped skills, hides shadowed duplicates, supports
       };
     },
   };
-  const scope = { workspace: () => ({ path: '/repo', name: 'repo' }) };
+  const box = (initial) => {
+    let value = initial;
+    const read = () => value;
+    read.set = (next) => {
+      value = next;
+    };
+    return read;
+  };
+  const projectWorkspace = { path: '/repo', projectId: 'proj-1' };
+  const scope = { workspace: box(projectWorkspace) };
   const operations = operationsFor(host);
   const owner = createRoleSettings(host, operations, scope);
   owner.activate();
   await settled();
   await owner.open(null);
-  assert.deepEqual(skillQueries, [{ kind: 'directory', path: '/repo' }]);
+  await settled();
+  // skills.list expects AgentWorkspace (no WorkspaceSelection.kind discriminator).
+  assert.deepEqual(skillQueries, [projectWorkspace]);
+  assert.equal('kind' in skillQueries[0], false);
   assert.deepEqual(
     owner.availableSkills().map((entry) => entry.name),
     ['repo-lint', 'deep-code-review', 'maka-theme'],
   );
+
+  // Full reference search matches the installed skill row instead of dead-ending.
+  owner.skillQuery.set('project:1:maka:repo-lint');
+  assert.deepEqual(
+    owner.availableSkills().map((entry) => entry.name),
+    ['repo-lint'],
+  );
+  assert.equal(owner.canAddCustomSkill(), null);
+  owner.skillQuery.set('');
 
   owner.toggleSkill(projectSkill);
   owner.toggleSkill(userSkill);
@@ -862,7 +883,7 @@ test('role skill picker loads scoped skills, hides shadowed duplicates, supports
   // Switching to personal scope reloads with workspace=null and flags the project skill unavailable without dropping it.
   owner.change('location', 'user:maka');
   await settled();
-  assert.deepEqual(skillQueries, [{ kind: 'directory', path: '/repo' }, null]);
+  assert.deepEqual(skillQueries, [projectWorkspace, null]);
   assert.deepEqual(
     owner.availableSkills().map((entry) => entry.name),
     ['deep-code-review', 'maka-theme'],
@@ -871,25 +892,216 @@ test('role skill picker loads scoped skills, hides shadowed duplicates, supports
   owner.removeSkill('repo-lint');
   owner.change('name', 'Reviewer');
   await owner.save();
+  assert.deepEqual(writes[0].input.workspace, {
+    kind: 'project',
+    projectId: 'proj-1',
+    path: '/repo',
+  });
   assert.deepEqual(writes[0].input.skills, ['deep-code-review', 'team-playbook']);
 });
 
-test('skill catalog load failures do not block role saving or falsely flag existing skills missing', async () => {
-  const { owner, operations, host, writes } = await roles();
+test('pending or failed skill catalog loads do not block role saving and scope switches clear stale rows', async () => {
+  const { operations, host, writes } = await roles();
+  const pendingSkills = [];
   const baseQuery = host.query;
   host.query = (endpoint, method, input) => {
     if (endpoint === 'skills' && method === 'list') {
-      return Promise.reject(new Error('skills offline'));
+      return new Promise((resolve, reject) => pendingSkills.push({ input, resolve, reject }));
+    }
+    if (endpoint === 'agent' && method === 'roles') {
+      return Promise.resolve({
+        revision: 1,
+        roles: [],
+        writableLocations: ['project:maka', 'user:maka'],
+      });
     }
     return baseQuery(endpoint, method, input);
   };
+  const projectWs = { path: '/repo', projectId: 'proj-1' };
+  const scope = { workspace: () => projectWs };
+  const owner = createRoleSettings(host, operations, scope);
+  owner.activate();
+  await settled();
+
   await owner.open({ slug: 'reviewer', location: 'user:maka' });
-  owner.addCustomSkill('custom-skill');
+  // Editor is immediately interactive and saveable while skills.list is still in flight.
+  assert.equal(owner.loading(), false);
+  assert.equal(owner.skillsLoading(), true);
+  assert.equal(owner.skillStatus('deep-code-review'), null);
+  owner.change('description', 'Edited while skills load');
+  await owner.save();
+  assert.equal(writes[0].input.description, 'Edited while skills load');
+  assert.deepEqual(writes[0].input.skills, ['deep-code-review']);
+
+  // Open a new project role, populate project catalog, then switch to personal while personal query is pending.
+  await owner.open(null);
+  assert.equal(owner.editor().values.location, 'project:maka');
+  assert.deepEqual(pendingSkills.at(-1).input.workspace, projectWs);
+  pendingSkills.at(-1).resolve({
+    kind: 'page',
+    writable: true,
+    targets: [],
+    preferencesWritable: true,
+    preferenceRevision: 1,
+    revision: 's1',
+    entries: [
+      {
+        bundled: false,
+        location: 'project:maka',
+        path: '/repo/.maka/skills/project-only/SKILL.md',
+        installation: null,
+        preference: { enabled: true, pinned: false },
+        reference: 'project:1:maka:project-only',
+        source: 'project',
+        name: 'project-only',
+        description: 'Only in project',
+        valid: true,
+        shadowedBy: null,
+        issues: [],
+      },
+    ],
+    after: null,
+    diagnostics: [],
+  });
+  await settled();
+  assert.deepEqual(
+    owner.availableSkills().map((entry) => entry.name),
+    ['project-only'],
+  );
+
+  // Switching to personal scope immediately clears stale project-only rows before the personal query settles.
+  owner.change('location', 'user:maka');
+  assert.equal(pendingSkills.at(-1).input.workspace, null);
+  assert.deepEqual(owner.availableSkills(), []);
+  assert.equal(owner.skillsLoading(), true);
+
+  // Rejecting skills.list keeps operations.error clear and does not mark existing skills missing.
+  owner.addCustomSkill('existing-skill');
+  pendingSkills.at(-1).reject(new Error('skills offline'));
+  await settled();
   assert.equal(operations.error(), '');
   assert.notEqual(owner.skillsError(), '');
   assert.equal(owner.skillsLoaded(), false);
-  assert.equal(owner.skillStatus('deep-code-review'), null);
-  assert.equal(owner.skillStatus('custom-skill'), null);
-  await owner.save();
-  assert.deepEqual(writes[0].input.skills, ['deep-code-review', 'custom-skill']);
+  assert.equal(owner.skillStatus('existing-skill'), null);
+});
+
+test('role snapshot restore migrates legacy skillsText drafts and preserves project workspace across reload', async () => {
+  const skillQueries = [];
+  const projectWorkspace = { path: '/repo', projectId: 'proj-1' };
+  const writes = [];
+  const host = {
+    async query(endpoint, method, input) {
+      if (endpoint === 'skills' && method === 'list') {
+        skillQueries.push(input.workspace);
+        return {
+          kind: 'page',
+          writable: true,
+          targets: [],
+          preferencesWritable: true,
+          preferenceRevision: 1,
+          revision: 's1',
+          entries: [],
+          after: null,
+          diagnostics: [],
+        };
+      }
+      if (method === 'roles') {
+        return { revision: 1, roles: [], writableLocations: ['project:maka', 'user:maka'] };
+      }
+      if (method === 'models') {
+        return { kind: 'ready', revision: 'm1', next: null, choices: [] };
+      }
+      throw Error(endpoint + ':' + method);
+    },
+    async settingsMutation(endpoint, method, input) {
+      writes.push({ endpoint, method, input });
+      return {
+        reply: {
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: {
+                kind: 'success',
+                value: {
+                  kind: 'saved',
+                  role: {
+                    summary: {
+                      slug: input.slug,
+                      location: input.location,
+                      scope: 'project',
+                      path: '/repo/.maka/agents/reviewer.md',
+                      name: input.name,
+                      description: input.description,
+                      enabled: input.enabled,
+                      backend: null,
+                      backendDisplay: null,
+                      permissions: input.permissions,
+                      workspace: input.workspaceMode,
+                      skills: input.skills,
+                      availability: { kind: 'available' },
+                      overridden: false,
+                    },
+                    instruction: input.instruction,
+                    digest: 'd2',
+                  },
+                },
+              },
+            },
+          },
+        },
+      };
+    },
+  };
+
+  // 1) Legacy snapshot carrying skillsText instead of skills[] migrates at restore boundary.
+  const legacyValues = {
+    slug: 'reviewer',
+    location: 'project:maka',
+    name: 'Reviewer',
+    description: 'Old draft',
+    instruction: 'Check',
+    backend: null,
+    permissions: 'inherit',
+    workspaceMode: 'same',
+    skillsText: 'deep-code-review, simplify-audit',
+    enabled: true,
+  };
+  let scopeVal = null;
+  const freshScope = {
+    workspace: Object.assign(() => scopeVal, {
+      set: (next) => {
+        scopeVal = next;
+      },
+    }),
+  };
+  const operations = operationsFor(host);
+  const restored = createRoleSettings(host, operations, freshScope, {
+    editor: {
+      original: null,
+      values: { ...legacyValues, description: 'Edited before reload' },
+      slugTouched: true,
+      conflictDigest: null,
+    },
+    opened: legacyValues,
+    workspace: projectWorkspace,
+  });
+  restored.activate();
+  await settled();
+  assert.deepEqual(freshScope.workspace(), projectWorkspace);
+  assert.deepEqual(skillQueries, [projectWorkspace]);
+  assert.deepEqual(restored.editor().values.skills, ['deep-code-review', 'simplify-audit']);
+  restored.addCustomSkill('extra-skill');
+  assert.deepEqual(restored.editor().values.skills, [
+    'deep-code-review',
+    'simplify-audit',
+    'extra-skill',
+  ]);
+  await restored.save();
+  assert.deepEqual(writes[0].input.workspace, {
+    kind: 'project',
+    projectId: 'proj-1',
+    path: '/repo',
+  });
+  assert.deepEqual(writes[0].input.skills, ['deep-code-review', 'simplify-audit', 'extra-skill']);
 });

@@ -64,6 +64,7 @@ export type RoleEditor = {
 export type RoleSettingsSnapshot = {
   editor: RoleEditor | null;
   opened: RoleDraftValues | null;
+  workspace?: AgentWorkspace | null;
 };
 
 export type RolePrefill = {
@@ -190,15 +191,49 @@ function skillScopeRank(entry: SkillLibraryEntry): number {
   return 1;
 }
 
+function restoreDraftValues(raw: RoleDraftValues & { skillsText?: unknown }): RoleDraftValues {
+  const { skillsText, ...rest } = raw;
+  let skills: string[];
+  if (Array.isArray(raw.skills)) {
+    skills = [...raw.skills];
+  } else if (typeof skillsText === 'string') {
+    const seen = new Set<string>();
+    skills = [];
+    for (const part of skillsText.split(/[,\n]+/)) {
+      const trimmed = part.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        skills.push(trimmed);
+      }
+    }
+  } else {
+    skills = [];
+  }
+  return { ...rest, skills };
+}
+
+function workspaceSelectionFor(ws: AgentWorkspace | null) {
+  if (!ws) return null;
+  return ws.projectId
+    ? { kind: 'project' as const, projectId: ws.projectId, path: ws.path }
+    : { kind: 'directory' as const, path: ws.path };
+}
+
 export function createRoleSettings(
   host: Host,
   operations: SettingsOperations,
   configurationWorkspace?: ConfigurationWorkspace,
   restored?: RoleSettingsSnapshot,
 ) {
+  const initialEditor = restored?.editor
+    ? { ...restored.editor, values: restoreDraftValues(restored.editor.values) }
+    : null;
+  if (restored?.workspace && configurationWorkspace && !configurationWorkspace.workspace()) {
+    configurationWorkspace.workspace.set(restored.workspace);
+  }
   const rows = signal<RoleSummary[] | null>(null);
   const writableLocations = signal<RoleLocation[]>(['user:maka']);
-  const editor = signal<RoleEditor | null>(restored?.editor ?? null);
+  const editor = signal<RoleEditor | null>(initialEditor);
   const deleting = signal<RoleDetail | null>(null);
   const models = signal<AgentModelChoice[]>([]);
   const loading = signal(false);
@@ -214,7 +249,9 @@ export function createRoleSettings(
   let modelRead = 0;
   let selectedRead = 0;
   let skillRead = 0;
-  let opened = restored?.opened ?? null;
+  let opened = restored?.opened ? restoreDraftValues(restored.opened) : null;
+  let editorWorkspace: AgentWorkspace | null =
+    restored?.workspace ?? (initialEditor ? (configurationWorkspace?.workspace() ?? null) : null);
   let alive = true;
   let active = false;
   let generation = 0;
@@ -239,13 +276,15 @@ export function createRoleSettings(
   const busy = () =>
     operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
 
-  const workspaceInput = () => {
-    const path = configurationWorkspace?.workspace()?.path;
-    return path ? { kind: 'directory' as const, path } : null;
-  };
+  const workspaceInput = () => workspaceSelectionFor(configurationWorkspace?.workspace() ?? null);
+
+  const editorWorkspaceTarget = () =>
+    editorWorkspace ?? configurationWorkspace?.workspace() ?? null;
+
+  const editorWorkspaceInput = () => workspaceSelectionFor(editorWorkspaceTarget());
 
   const skillWorkspaceFor = (location: RoleLocation): AgentWorkspace | null =>
-    location.startsWith('project:') ? workspaceInput() : null;
+    location.startsWith('project:') ? editorWorkspaceTarget() : null;
 
   const applyView = (view: Output<'agent', 'roles'>) => {
     rows.set(view.roles);
@@ -254,6 +293,7 @@ export function createRoleSettings(
 
   const close = () => {
     editor.set(null);
+    editorWorkspace = null;
     deleting.set(null);
     ++modelRead;
     ++selectedRead;
@@ -411,6 +451,7 @@ export function createRoleSettings(
   const loadSkills = async (location: RoleLocation) => {
     const read = ++skillRead;
     const workspace = skillWorkspaceFor(location);
+    skillCatalog.set([]);
     skillsLoading.set(true);
     skillsLoaded.set(false);
     skillsError.set('');
@@ -455,13 +496,18 @@ export function createRoleSettings(
   const open = async (
     target: { slug: string; location?: RoleLocation } | null,
     prefill?: RolePrefill,
+    workspaceOverride?: AgentWorkspace | null,
   ) => {
     if (busy() || loading()) return;
     const read = ++generation;
     loading.set(true);
     operations.error.set('');
     try {
-      const ws = workspaceInput();
+      const targetWorkspace =
+        workspaceOverride !== undefined
+          ? workspaceOverride
+          : (configurationWorkspace?.workspace() ?? null);
+      const ws = workspaceSelectionFor(targetWorkspace);
       const detail = target
         ? await host.query('agent', 'role', {
             slug: target.slug,
@@ -499,6 +545,7 @@ export function createRoleSettings(
             enabled: true,
           };
       opened = values;
+      editorWorkspace = targetWorkspace;
       editor.set({
         original: detail,
         values,
@@ -508,7 +555,8 @@ export function createRoleSettings(
       selectedModel.set(null);
       query.set('');
       skillQuery.set('');
-      await Promise.all([loadModels(true), readSelectedModel(), loadSkills(values.location)]);
+      void loadSkills(values.location);
+      await Promise.all([loadModels(true), readSelectedModel()]);
     } catch (error) {
       if (alive && read === generation) operations.report(error);
     } finally {
@@ -579,7 +627,11 @@ export function createRoleSettings(
   const reloadCurrent = async () => {
     const draft = editor();
     if (!draft?.original) return;
-    await open({ slug: draft.original.summary.slug, location: draft.original.summary.location });
+    await open(
+      { slug: draft.original.summary.slug, location: draft.original.summary.location },
+      undefined,
+      editorWorkspaceTarget(),
+    );
   };
 
   const save = () => {
@@ -588,7 +640,7 @@ export function createRoleSettings(
     return operations.run(async () => {
       const { original, values } = draft;
       const slug = values.slug.trim() || slugFromRoleName(values.name);
-      const ws = workspaceInput();
+      const ws = editorWorkspaceInput();
       const result = await operations.mutate('agent', 'saveRole', {
         slug,
         location: values.location,
@@ -661,7 +713,8 @@ export function createRoleSettings(
         .filter((entry) => {
           if (!entry.valid) return false;
           if (terms.length === 0) return true;
-          const hay = `${entry.name} ${entry.description} ${entry.source}`.toLowerCase();
+          const hay =
+            `${entry.reference} ${entry.source} ${entry.name} ${entry.description}`.toLowerCase();
           return terms.every((term) => hay.includes(term));
         })
         .sort((a, b) => skillScopeRank(a) - skillScopeRank(b));
@@ -860,20 +913,17 @@ export function createRoleSettings(
           configurationWorkspace.workspace.set(intent.workspace);
         }
         if (intent.kind === 'edit') {
-          void open({ slug: intent.slug, location: intent.location });
+          void open({ slug: intent.slug, location: intent.location }, undefined, intent.workspace);
         } else {
-          void open(null, intent.prefill);
+          void open(null, intent.prefill, intent.workspace);
         }
         return;
       }
       if (!editor()) startWatch();
       else {
         const current = editor()!;
-        void Promise.all([
-          loadModels(true),
-          readSelectedModel(),
-          loadSkills(current.values.location),
-        ]);
+        void loadSkills(current.values.location);
+        void Promise.all([loadModels(true), readSelectedModel()]);
       }
     },
     deactivate: () => {
@@ -890,12 +940,16 @@ export function createRoleSettings(
     },
     navigation: () =>
       `${editor()?.original?.summary.location ?? 'new'}:${editor()?.original?.summary.slug ?? 'new'}:${!!editor()}:${!!deleting()}`,
-    snapshot: (): RoleSettingsSnapshot => ({ editor: editor(), opened }),
+    snapshot: (): RoleSettingsSnapshot => ({
+      editor: editor(),
+      opened,
+      workspace: editorWorkspace,
+    }),
     recovered,
     remove: () => {
       const role = deleting();
       if (!role) return Promise.resolve();
-      const ws = workspaceInput();
+      const ws = editor() ? editorWorkspaceInput() : workspaceInput();
       return operations.run(async () =>
         recovered(
           await operations.mutate('agent', 'deleteRole', {

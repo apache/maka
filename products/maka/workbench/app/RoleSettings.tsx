@@ -610,6 +610,7 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                     return (
                       <Button
                         accessibilityLabel={entry().name}
+                        selected={selected()}
                         style={{
                           ...menuRowStyle(),
                           alignItems: 'flex-start',

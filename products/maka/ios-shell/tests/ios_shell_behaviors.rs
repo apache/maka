@@ -11622,6 +11622,8 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
         "installation":{"source":{"kind":"directory","path":"/src"},"directory":"check"}});
     let bad_launch = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let bad_launch_q = bad_launch.clone();
+    let skill_list_changed_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let skill_list_changed_q = skill_list_changed_once.clone();
     let (discovery_tx, mut discoveries) = mpsc::unbounded_channel();
     let source_q = source.clone();
     let package_q = package.clone();
@@ -11692,8 +11694,14 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
                     {"name":"mcp-fixture","configuration":{"type":"stdio","command":"fixture-command","passEnv":["TOKEN"]}}
                 ]}]})
             }
-            ("skills", "list") => json!({"kind":"page","revision":"skill-basis","preferenceRevision":3,
-                "entries":[skill],"targets":[{"location":"user:agents","path":"/skills"}],"writable":true}),
+            ("skills", "list") => {
+                if skill_list_changed_q.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    json!({"kind":"changed"})
+                } else {
+                    json!({"kind":"page","revision":"skill-basis","preferenceRevision":3,
+                        "entries":[skill],"targets":[{"location":"user:agents","path":"/skills"}],"writable":true})
+                }
+            }
             ("skills", "discoverSource") => {
                 discovery_tx.send(data["input"]["source"].clone()).unwrap();
                 json!({"source":{"kind":"directory","path":"/skills"},"skills":[]})
