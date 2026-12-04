@@ -34,6 +34,8 @@ enum RecorderMode {
     FailStart,
     RetryThenSucceed,
     NoAudioRecorded,
+    NoMicrophone,
+    WindowsDenied,
 }
 
 #[nsh_core::element::class]
@@ -47,8 +49,11 @@ impl FixtureDictation {
         &self,
         _connection: Option<serde_json::Value>,
         _quick_launcher: Option<bool>,
-    ) -> bool {
-        true
+    ) -> Result<bool, String> {
+        if matches!(self.mode, RecorderMode::WindowsDenied) {
+            return Err("dictation.error.microphone_permission_denied".into());
+        }
+        Ok(true)
     }
 
     pub fn level(&self) -> f64 {
@@ -60,6 +65,7 @@ impl FixtureDictation {
     pub fn finish(&self) -> Result<String, String> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         match self.mode {
+            RecorderMode::NoMicrophone => Err("dictation.error.no_microphone".into()),
             RecorderMode::NoAudioRecorded => Err("dictation.error.no_audio_recorded".into()),
             RecorderMode::RetryThenSucceed if attempt == 0 => Err("Offline".into()),
             _ => Ok(" dictated".into()),
@@ -81,6 +87,9 @@ impl NoticesHost {
     }
 
     pub fn dictation_microphone_status(&self) -> String {
+        if matches!(self.recorder_mode, RecorderMode::WindowsDenied) {
+            return "checkOnStart".into();
+        }
         if self.granted.load(Ordering::SeqCst) {
             "granted"
         } else if self.requested.get() {
@@ -164,7 +173,11 @@ fn start_with_host(
     let config = nsh_engine::EngineConfig {
         viewport: Size::new(px(900.0), px(700.0)),
         environment: Environment {
-            os: Os::MacOs,
+            os: if matches!(recorder_mode, RecorderMode::WindowsDenied) {
+                Os::Windows
+            } else {
+                Os::MacOs
+            },
             idiom,
             ..Environment::default()
         },
@@ -318,6 +331,7 @@ fn microphone_permission_keeps_composer_editable_and_sendable() {
     let mut app = start_with_microphone(Idiom::Desktop, granted.clone());
     app.wait_for("label:Send message").unwrap();
     app.press_key("f9").unwrap();
+    app.wait_for("label:Dictate a message").unwrap();
     app.type_text("label:Message composer", " draft").unwrap();
     app.press_key("mod+left").unwrap();
     app.press_key("right").unwrap();
@@ -402,6 +416,7 @@ fn dictation_retry_keeps_composer_unblocked_and_allows_retry_or_send() {
     let mut app = start_with_host(Idiom::Desktop, granted, RecorderMode::RetryThenSucceed);
     app.wait_for("label:Send message").unwrap();
     app.press_key("f9").unwrap();
+    app.wait_for("label:Dictate a message").unwrap();
 
     // Start recording and finish -> first transcription fails into non-blocking retry shelf.
     app.press("label:Dictate a message").unwrap();
@@ -430,31 +445,51 @@ fn dictation_retry_keeps_composer_unblocked_and_allows_retry_or_send() {
 }
 
 #[test]
-fn dictation_no_audio_error_returns_to_idle_with_dismissible_shelf() {
-    let granted = Arc::new(AtomicBool::new(true));
-    let mut app = start_with_host(Idiom::Desktop, granted, RecorderMode::NoAudioRecorded);
+fn dictation_windows_denial_offers_settings_for_desktop_apps() {
+    let mut app = start_with_host(Idiom::Desktop, Arc::default(), RecorderMode::WindowsDenied);
     app.wait_for("label:Send message").unwrap();
     app.press_key("f9").unwrap();
-
+    app.wait_for("label:Dictate a message").unwrap();
     app.press("label:Dictate a message").unwrap();
-    app.wait_for("label:Finish and transcribe").unwrap();
-    app.press("label:Finish and transcribe").unwrap();
-
-    // No-audio errors return directly to idle with a dismissible ComposerShelf error (not retry).
-    app.wait_for("text:No microphone audio was recorded.")
+    app.wait_for("text:Allow desktop apps to access your microphone in Settings.")
         .unwrap();
-    assert!(!app.screen().matches("text:Transcription failed").unwrap());
-    assert!(!app.screen().matches("label:Retry transcription").unwrap());
-    assert!(app.screen().enabled("label:Send message").unwrap());
-    assert!(app.screen().enabled("label:Dictate a message").unwrap());
+    assert!(app.screen().enabled("label:Open settings").unwrap());
+    assert!(!app.screen().matches("label:Open System Settings").unwrap());
+}
 
-    app.press("label:Dismiss").unwrap();
-    assert!(app.settle());
-    assert!(
-        !app.screen()
-            .matches("text:No microphone audio was recorded.")
-            .unwrap()
-    );
+#[test]
+fn dictation_capture_error_returns_to_idle_with_dismissible_shelf() {
+    for (mode, message) in [
+        (
+            RecorderMode::NoAudioRecorded,
+            "text:No microphone audio was recorded.",
+        ),
+        (
+            RecorderMode::NoMicrophone,
+            "text:No microphone is connected.",
+        ),
+    ] {
+        let granted = Arc::new(AtomicBool::new(true));
+        let mut app = start_with_host(Idiom::Desktop, granted, mode);
+        app.wait_for("label:Send message").unwrap();
+        app.press_key("f9").unwrap();
+        app.wait_for("label:Dictate a message").unwrap();
+
+        app.press("label:Dictate a message").unwrap();
+        app.wait_for("label:Finish and transcribe").unwrap();
+        app.press("label:Finish and transcribe").unwrap();
+
+        // No-audio errors return directly to idle with a dismissible ComposerShelf error (not retry).
+        app.wait_for(message).unwrap();
+        assert!(!app.screen().matches("text:Transcription failed").unwrap());
+        assert!(!app.screen().matches("label:Retry transcription").unwrap());
+        assert!(app.screen().enabled("label:Send message").unwrap());
+        assert!(app.screen().enabled("label:Dictate a message").unwrap());
+
+        app.press("label:Dismiss").unwrap();
+        assert!(app.settle());
+        assert!(!app.screen().matches(message).unwrap());
+    }
 }
 
 #[test]
@@ -463,6 +498,7 @@ fn dictation_retry_after_transcribe_and_send_only_inserts_without_autosending() 
     let mut app = start_with_host(Idiom::Desktop, granted, RecorderMode::RetryThenSucceed);
     app.wait_for("label:Send message").unwrap();
     app.press_key("f9").unwrap();
+    app.wait_for("label:Dictate a message").unwrap();
 
     // Clear the initial draft so expected === "" when dictation starts.
     app.type_text("label:Message composer", " ").unwrap();

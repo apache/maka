@@ -18,9 +18,12 @@
  */
 
 import { host } from 'maka/host';
-import { signal, Storage } from 'nsh';
+import { platform, signal, Storage } from 'nsh';
 import type { ConnectionVersionBasis } from '../../../../packages/plugin-sdk/src/index.js';
 import { tr } from './locale';
+
+export const supportsDictation = () =>
+  (platform.os === 'macos' || platform.os === 'windows') && platform.idiom !== 'terminal';
 
 type Preference = 'enabled' | 'connection' | 'listenOnOpen' | 'microphone';
 type Connection = { name: string; basis: ConnectionVersionBasis };

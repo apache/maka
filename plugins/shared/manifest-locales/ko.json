@@ -49,7 +49,7 @@
   "pkg.maka.composer.displayName": "메시지 입력",
   "pkg.maka.conversations.description": "대화를 탐색하고 기록을 읽으며 세션 작업을 조율합니다.",
   "pkg.maka.conversations.displayName": "대화",
-  "pkg.maka.dictation.description": "macOS의 빠른 도구에서 음성으로 검색하거나 질문합니다.",
+  "pkg.maka.dictation.description": "빠른 도구에서 음성으로 검색하거나 질문합니다.",
   "pkg.maka.dictation.displayName": "받아쓰기",
   "pkg.maka.file-search.description": "macOS 및 Windows의 빠른 실행기에서 \"파일\" 또는 f와 이름을 입력해 선택한 폴더에서 파일을 찾습니다.",
   "pkg.maka.file-search.displayName": "파일 검색",

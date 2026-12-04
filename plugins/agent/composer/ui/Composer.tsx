@@ -87,11 +87,15 @@ import {
 import { FileDropHint } from '../../../../products/maka/workbench/app/FileDropHint';
 import { DraftQuotes } from './DraftQuotes';
 import { ComposerCompletion, createComposerCompletion } from './ComposerCompletion';
-import { dictationPreferences } from '../../../../products/maka/workbench/app/dictationPreferences';
+import {
+  dictationPreferences,
+  supportsDictation,
+} from '../../../../products/maka/workbench/app/dictationPreferences';
 import {
   attachDictation,
   DictationBar,
   dictationRetryStatus,
+  microphonePermissionKey,
 } from '../../../../products/maka/workbench/app/InlineDictation';
 import {
   createText,
@@ -116,7 +120,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
   });
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
   const dictationError = createText();
-  if (desktopAvailable && platform.os === 'macos' && platform.idiom !== 'terminal') {
+  if (desktopAvailable && supportsDictation()) {
     void dictationPreferences.initialize();
     cleanup(
       currentWindow().on('focusChange', ({ focused }) => {
@@ -557,11 +561,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     const request = permission === 'request';
     return {
       tone: 'info',
-      message: tr(
-        request ? 'dictation.permission.required' : 'dictation.error.microphone_permission_denied',
-      ),
+      message: tr(request ? 'dictation.permission.required' : microphonePermissionKey()),
       action: {
-        label: tr(request ? 'Allow' : 'Open System Settings'),
+        label: tr(
+          request ? 'Allow' : platform.os === 'windows' ? 'Open settings' : 'Open System Settings',
+        ),
         disabled: state.authorizing(),
         onPress: () => void state.authorize(),
       },
@@ -795,7 +799,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               const path = signal('');
               const editor = signal<ComposerEditor | null>(null);
               const selection = signal({ start: 0, end: 0 });
-              if (platform.os === 'macos' && platform.idiom !== 'terminal' && (owner || local)) {
+              if (supportsDictation() && (owner || local)) {
                 const target = attachDictation(owner?.sessionId ?? local!.id, {
                   editor,
                   selection,

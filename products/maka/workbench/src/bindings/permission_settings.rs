@@ -115,7 +115,12 @@ pub(super) fn dictation_microphone_status() -> &'static str {
     unsafe {
         microphone_state(maka_microphone_status())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // WASAPI enforces desktop microphone access when opening the stream.
+        "checkOnStart"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         "unknown"
     }
@@ -216,6 +221,13 @@ async fn request_microphone(
 pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
+        #[cfg(windows)]
+        if action == "open" && grant == "microphone" {
+            return tokio::task::spawn_blocking(|| ::open::that("ms-settings:privacy-microphone"))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string());
+        }
         let _ = (action, grant);
         Err("Requires macOS".into())
     }
