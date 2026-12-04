@@ -623,6 +623,7 @@ mod tests {
                 CanonicalAction::FinalAnswer {
                     text: "scenario continued".into(),
                     expect_markers: Vec::new(),
+                    then_user_message: None,
                 },
             );
         let server = MockAiBuilder::new()
@@ -694,6 +695,7 @@ mod tests {
                 CanonicalAction::FinalAnswer {
                     text: "continued after compaction".into(),
                     expect_markers: Vec::new(),
+                    then_user_message: None,
                 },
             );
         let server = MockAiBuilder::new()
@@ -783,6 +785,7 @@ mod tests {
                 CanonicalAction::FinalAnswer {
                     text: "verified result".into(),
                     expect_markers: vec!["verified".into()],
+                    then_user_message: None,
                 },
             )
             .with_fault(ScheduledFault {
@@ -1087,6 +1090,7 @@ mod tests {
                 CanonicalAction::FinalAnswer {
                     text: "verified".into(),
                     expect_markers: vec!["verified".into()],
+                    then_user_message: None,
                 },
             );
         let server = MockAiBuilder::new()
@@ -1220,6 +1224,7 @@ mod tests {
                 CanonicalAction::FinalAnswer {
                     text: "verified".into(),
                     expect_markers: vec!["verified".into()],
+                    then_user_message: None,
                 },
             );
         let server = MockAiBuilder::new()

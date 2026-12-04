@@ -230,9 +230,9 @@ function hostCalls(endpoint, { epoch, session, catalogue, consumers, source }) {
         return expectReply(outcome.result, 'success', operation).value;
       });
     },
-    watch(sessionId, run) {
-      // A fresh session has no events to skip before its only submission.
-      return call('agent', 'watch', { sessionId, after: 0 }, async (channel, operation) => {
+    watch(sessionId, after, run) {
+      // Events up to `after` belong to the session's earlier messages.
+      return call('agent', 'watch', { sessionId, after }, async (channel, operation) => {
         expectReply(await channel.receive(), 'subscribed', operation);
         let terminal = false;
         const pull = async () => {
@@ -293,8 +293,8 @@ function readWork(host, sessionId, target, cursor = null) {
   return host.query('agent', 'work', { sessionId, target, cursor });
 }
 
-function followRun(host, sessionId, messageId) {
-  return host.watch(sessionId, async pull => {
+function followRun(host, sessionId, messageId, after) {
+  return host.watch(sessionId, after, async pull => {
     let queued = true;
     let runId;
     while (true) {
@@ -366,10 +366,17 @@ async function runLane(host, backends, lane) {
   });
   if (created.kind === 'rejected') throw new Error(`agent.create rejected: ${created.reason}`);
   const sessionId = expectReply(created, 'created', 'agent.create').session.id;
-  const sent = await host.mutate('send', { sessionId, message: lane.prompt, delivery: 'queue' });
-  if (sent.kind === 'rejected') throw new Error(`agent.send rejected: ${sent.reason}`);
-  expectReply(sent, 'queued', 'agent.send');
-  return readAnswer(host, sessionId, await followRun(host, sessionId, sent.messageId));
+  const answers = [];
+  let after = 0;
+  for (const message of [lane.prompt, ...(lane.followUps ?? [])]) {
+    const sent = await host.mutate('send', { sessionId, message, delivery: 'queue' });
+    if (sent.kind === 'rejected') throw new Error(`agent.send rejected: ${sent.reason}`);
+    expectReply(sent, 'queued', 'agent.send');
+    const run = await followRun(host, sessionId, sent.messageId, after);
+    answers.push(await readAnswer(host, sessionId, run));
+    after = run.through ?? after;
+  }
+  return answers.join('\n');
 }
 
 function writeOutput(output) {
@@ -387,6 +394,10 @@ export async function runMakaHostIpc({ root, lanes, batch }) {
   const fields = ['logicalLane', 'model', 'prompt', 'workspace'];
   if (lanes.some(lane => fields.some(field => typeof lane?.[field] !== 'string' || !lane[field].trim()))) {
     throw new TypeError('Every lane requires logicalLane, model, prompt and workspace');
+  }
+  if (lanes.some(({ followUps = [] }) => !Array.isArray(followUps)
+      || followUps.some(message => typeof message !== 'string' || !message.trim()))) {
+    throw new TypeError('Lane follow-up messages must be nonempty strings');
   }
   if (new Set(lanes.map(lane => lane.logicalLane)).size !== lanes.length) {
     throw new TypeError('Maka benchmark lane slugs must be unique');

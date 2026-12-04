@@ -37,7 +37,9 @@ use crate::plan::{
     CompactionOutput, FinishReason, HttpErrorSpec, ToolCallPayload, ToolCallSpec, TurnEvent,
     TurnPlan,
 };
-use crate::protocol::{NormalizedMessageKind, NormalizedRequest, NormalizedRole, Protocol};
+use crate::protocol::{
+    NormalizedMessage, NormalizedMessageKind, NormalizedRequest, NormalizedRole, Protocol,
+};
 use crate::schema_synth::{
     WirePoisonConfig, context_overflow_error, overloaded_error, payload_too_large_error,
     previous_response_not_found_error, rate_limit_error,
@@ -119,6 +121,10 @@ pub enum CanonicalAction {
         text: String,
         #[serde(default)]
         expect_markers: Vec<String>,
+        /// The client sends a user message containing this text in the same
+        /// conversation after this answer; the scenario continues with the next step.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        then_user_message: Option<String>,
     },
 }
 
@@ -446,16 +452,27 @@ impl ScenarioSpec {
                     Action::FinalAnswer {
                         text,
                         expect_markers,
+                        then_user_message,
                     } => {
-                        if index + 1 != self.steps.len()
+                        let last = index + 1 == self.steps.len();
+                        if last == then_user_message.is_some()
                             || text.trim().is_empty()
                             || expect_markers
                                 .iter()
                                 .any(|marker| marker.is_empty() || !text.contains(marker))
                         {
                             return Err(fail(
-                                "final answer must be last and contain every expected marker",
+                                "only the last final answer has no next user message, and each contains its expected markers",
                             ));
+                        }
+                        if let Some(message) = then_user_message {
+                            let next_is_final =
+                                matches!(self.steps[index + 1].action, Action::FinalAnswer { .. });
+                            if message.trim().is_empty() || index == 0 || next_is_final {
+                                return Err(fail(
+                                    "a next user message must be nonempty, and every message needs a tool step before its final answer",
+                                ));
+                            }
                         }
                     }
                     Action::BadToolCall { .. } | Action::UnknownTool { .. } => {}
@@ -463,6 +480,42 @@ impl ScenarioSpec {
                 }
             }
             edit_hunks.push(hunks);
+        }
+
+        let finals = self
+            .steps
+            .iter()
+            .filter_map(|step| match &step.action {
+                Action::FinalAnswer {
+                    text,
+                    expect_markers,
+                    ..
+                } => Some((text, expect_markers)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        if finals.len() > 1 {
+            // A replayed earlier answer must never pass the check of a later message.
+            let ambiguous = finals.iter().enumerate().any(|(i, (_, markers))| {
+                markers.is_empty()
+                    || finals.iter().enumerate().any(|(j, (other, _))| {
+                        i != j && markers.iter().any(|marker| other.contains(marker.as_str()))
+                    })
+            });
+            if ambiguous {
+                return Err(invalid(
+                    "each final answer needs expected markers that no other final answer contains",
+                ));
+            }
+            if self
+                .steps
+                .iter()
+                .any(|step| matches!(step.action, Action::TriggerCompaction { .. }))
+            {
+                return Err(invalid(
+                    "a scenario with several user messages cannot trigger compaction",
+                ));
+            }
         }
 
         let mut faults = HashMap::new();
@@ -697,6 +750,7 @@ pub struct ScenarioRequest<'a> {
     pub protocol: Protocol,
     pub parent_response_id: Option<&'a str>,
     pub turn_boundary: Option<&'a str>,
+    pub messages: &'a [NormalizedMessage],
     pub receipts: &'a [ToolReceipt<'a>],
     pub checkpoint: Option<CheckpointReceipt<'a>>,
     pub tool_choice: &'a Value,
@@ -715,6 +769,7 @@ impl<'a> ScenarioRequest<'a> {
             protocol,
             parent_response_id: None,
             turn_boundary: None,
+            messages: &[],
             receipts: &[],
             checkpoint: None,
             tool_choice: &Value::Null,
@@ -1037,6 +1092,7 @@ impl ScenarioEngine {
         loop {
             let mut proposal = session.inner.lock().unwrap().propose(
                 session,
+                &self.spec.steps,
                 &request,
                 &receipts,
                 boundary,
@@ -2048,6 +2104,7 @@ impl SessionData {
     fn propose<'a>(
         &self,
         session: &Session,
+        steps: &[ScenarioStep],
         request: &ScenarioRequest<'_>,
         receipts: &[PreparedReceipt<'a>],
         turn_boundary_key: u64,
@@ -2141,6 +2198,11 @@ impl SessionData {
                 issue(self.step + 1)
             }
             ScenarioSessionState::AwaitingCheckpoint(checkpoint) => replay(checkpoint.revision),
+            ScenarioSessionState::FinalIssued(_)
+                if next_user_message_arrived(&steps[self.step].action, request, receipts) =>
+            {
+                issue(self.step + 1)
+            }
             ScenarioSessionState::FinalIssued(final_receipt) => replay(final_receipt.revision),
             ScenarioSessionState::Verified(_) => replay(Revision(self.decisions.len())),
             ScenarioSessionState::RunnerTerminated { .. } => {
@@ -2341,6 +2403,29 @@ impl SessionData {
             checkpoint_accepted,
         }
     }
+}
+
+/// The next user message continues this conversation only when the request still
+/// carries its earlier tool results or response chain. A new conversation that repeats
+/// the text has lost the history the benchmark is meant to measure.
+fn next_user_message_arrived(
+    action: &CanonicalAction,
+    request: &ScenarioRequest<'_>,
+    receipts: &[PreparedReceipt<'_>],
+) -> bool {
+    let CanonicalAction::FinalAnswer {
+        then_user_message: Some(text),
+        ..
+    } = action
+    else {
+        return false;
+    };
+    (!receipts.is_empty() || request.parent_response_id.is_some())
+        && request.messages.iter().any(|message| {
+            message.kind == NormalizedMessageKind::Message
+                && message.role == NormalizedRole::User
+                && message.text.contains(text.as_str())
+        })
 }
 
 fn call_scope(id: &str) -> Option<&str> {
@@ -2793,6 +2878,7 @@ impl ScenarioEngine {
             .or(checkpoint);
         input.dsh_history = request.harness_is("dsh");
         input.parent_response_id = parent;
+        input.messages = &request.messages;
         input.turn_boundary = request
             .headers
             .get("x-maka-bench-turn")
@@ -3052,6 +3138,7 @@ mod tests {
         CanonicalAction::FinalAnswer {
             text: "proof: files complete".into(),
             expect_markers: vec!["files complete".into()],
+            then_user_message: None,
         }
     }
 
@@ -4673,6 +4760,105 @@ steps:
             )
             .unwrap();
             assert_eq!(parsed.steps[0].id, "done");
+        }
+    }
+
+    fn answer(text: &str, marker: &str, then: Option<&str>) -> CanonicalAction {
+        CanonicalAction::FinalAnswer {
+            text: text.into(),
+            expect_markers: vec![marker.into()],
+            then_user_message: then.map(Into::into),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_user_message_continues_only_with_the_conversation_history() {
+        let engine = engine(
+            spec()
+                .with_step("read-a", read("a.txt", "alpha"))
+                .with_step(
+                    "first",
+                    answer("first: alpha-ok", "alpha-ok", Some("next-2b7f")),
+                )
+                .with_step("read-b", read("b.txt", "beta"))
+                .with_step("second", answer("second: beta-ok", "beta-ok", None)),
+        );
+        let evaluate = async |messages: Value| {
+            let body = json!({"tools": [{"type": "function", "function": read_decl()}], "messages": messages});
+            let request = normalize(Protocol::OpenaiChatCompletions, Transport::Http, body);
+            engine
+                .evaluate_normalized("session-a", &request)
+                .await
+                .unwrap()
+        };
+        let text = |evaluation: &ScenarioEvaluation| match &evaluation.plan.events[0] {
+            TurnEvent::Text { text, .. } => text.clone(),
+            other => panic!("expected text, got {other:?}"),
+        };
+        let start = json!({"role": "user", "content": "start"});
+        let read_a = evaluate(json!([start])).await;
+        let result_a = json!({"role": "tool", "tool_call_id": read_a.decision.calls[0].call_id, "content": "alpha"});
+        let first = evaluate(json!([start, result_a])).await;
+        assert_eq!(text(&first), "first: alpha-ok");
+
+        let next = json!({"role": "user", "content": "Please continue: next-2b7f"});
+        let fresh = evaluate(json!([next])).await;
+        assert_eq!(
+            text(&fresh),
+            "first: alpha-ok",
+            "a new conversation has no history"
+        );
+        let reply = json!({"role": "assistant", "content": "first: alpha-ok"});
+        let read_b = evaluate(json!([start, result_a, reply, next])).await;
+        assert_eq!(read_b.decision.calls[0].tool_name, "Read");
+        let result_b = json!({"role": "tool", "tool_call_id": read_b.decision.calls[0].call_id, "content": "beta"});
+        let second = evaluate(json!([start, result_a, reply, next, result_b])).await;
+        assert_eq!(text(&second), "second: beta-ok");
+    }
+
+    #[test]
+    fn several_user_messages_need_distinct_markers_and_a_tool_step_each() {
+        let build = |steps: Vec<(&str, CanonicalAction)>| {
+            steps
+                .into_iter()
+                .fold(spec(), |spec, (id, action)| spec.with_step(id, action))
+                .validate()
+        };
+        let read_a = || read("a.txt", "alpha");
+        let read_b = || read("b.txt", "beta");
+        assert!(
+            build(vec![
+                ("a", read_a()),
+                ("one", answer("one: m1", "m1", Some("go"))),
+                ("b", read_b()),
+                ("two", answer("two: m2", "m2", None)),
+            ])
+            .is_ok()
+        );
+        for invalid in [
+            vec![
+                ("a", read_a()),
+                ("one", answer("one: m1", "m1", Some("go"))),
+            ],
+            vec![
+                ("a", read_a()),
+                ("one", answer("one: m1", "m1", None)),
+                ("b", read_b()),
+                ("two", answer("two: m2", "m2", None)),
+            ],
+            vec![
+                ("a", read_a()),
+                ("one", answer("one: m1", "m1", Some("go"))),
+                ("two", answer("two: m2", "m2", None)),
+            ],
+            vec![
+                ("a", read_a()),
+                ("one", answer("one: m1", "m1", Some("go"))),
+                ("b", read_b()),
+                ("two", answer("two: m1 again", "m1 again", None)),
+            ],
+        ] {
+            assert!(build(invalid).is_err());
         }
     }
 }

@@ -23,12 +23,13 @@ export function stressParameters(suite, {
   turns = { 'deep-grind': 1000, 'burst-flood': 20, 'cliff-ramp': 24, 'chaos-storm': 48, firehose: 80 }[suite],
   parallel = suite === 'burst-flood' ? 64 : 16,
   outputBytes = { 'deep-grind': 524_288, 'burst-flood': 1_048_576, 'chaos-storm': 524_288, 'cliff-ramp': 131_072 }[suite] ?? 16_384,
+  messages = 1,
 } = {}) {
-  return { turns, parallel, outputBytes };
+  return { turns, parallel, outputBytes, ...(suite === 'deep-grind' ? { messages } : {}) };
 }
 
 export function generateStressScenario(suite, options) {
-  const { turns, parallel, outputBytes } = stressParameters(suite, options);
+  const { turns, parallel, outputBytes, messages = 1 } = stressParameters(suite, options);
   const spec = {
     version: 1, scenario: suite, seed: 42, fixture: suite + '-v1', track: 'native',
     fixtures: {}, steps: [], faults: [],
@@ -113,6 +114,13 @@ export function generateStressScenario(suite, options) {
     }
   }
   const text = suite === 'firehose' ? '東京🦀 café '.repeat(128) + marker : marker;
+  // Split the turns evenly across user messages; later messages start with the full earlier history.
+  for (let part = messages - 1; part >= 1; part--) {
+    const partMarker = marker.replace(/_OK$/, '_PART_' + part + '_OK');
+    spec.steps.splice(Math.floor(turns * part / messages), 0, { id: 'message-' + part, finalAnswer: {
+      text: partMarker, expectMarkers: [partMarker], thenUserMessage: 'Continue the benchmark task with part ' + (part + 1) + '.',
+    } });
+  }
   spec.steps.push({ id: 'done', finalAnswer: { text, expectMarkers: [marker] } });
   return spec;
 }

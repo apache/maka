@@ -142,7 +142,8 @@ function mcpServer({ mcpServerCmd, mcpAuditPath, workspace, resumeAfterKill }) {
 
 function adapter({ id, harness = id, binary = harness, protocol = chat, supportedTracks = native,
   defaultModel = 'gpt-4.1', installHint, prepare, start, shared, batch, locate, version, aliasOf,
-  configuredContextWindow = 'default', persistenceMode = 'none', launchMode = shared ? 'shared-daemon' : 'cold-cli' }) {
+  configuredContextWindow = 'default', persistenceMode = 'none', launchMode = shared ? 'shared-daemon' : 'cold-cli',
+  multiMessage = false }) {
   const commandPath = locate ?? ((env, repoRoot) => findBinary(binary, env, repoRoot));
   const requireCommand = async (env, repoRoot) => {
     const command = await commandPath(env, repoRoot);
@@ -153,6 +154,9 @@ function adapter({ id, harness = id, binary = harness, protocol = chat, supporte
     const { track, env: source = process.env } = options;
     if (!supportedTracks.includes(track)) {
       throw new Error(`${id} does not support track ${JSON.stringify(track)}`);
+    }
+    if (options.followUps?.length && !multiMessage) {
+      throw new Error(`${id} cannot send later user messages in the same session`);
     }
     if (!options.apiKey) throw new Error(`${id} requires a mock API key`);
     const model = options.model ?? defaultModel;
@@ -171,7 +175,7 @@ function adapter({ id, harness = id, binary = harness, protocol = chat, supporte
     return { ...options, model, base, v1: base + '/v1', isolatedDir, workspace, repoRoot, source, command, env, mcp };
   }
   return Object.freeze({
-    id, harness, protocol, launchMode, persistenceMode, configuredContextWindow, aliasOf,
+    id, harness, protocol, launchMode, persistenceMode, configuredContextWindow, aliasOf, multiMessage,
     supportedTracks, defaultModel, shared: shared ?? [], versionKey: version ? harness : binary,
     async probe({ env = process.env, repoRoot = defaultRepoRoot } = {}) {
       const result = { id, available: false, installHint };
@@ -396,6 +400,7 @@ function makaAdapter(id, codeMode, aliasOf, { transport = 'ipc', codeLanguage = 
   if (!spec) throw new Error('Unsupported Maka benchmark protocol: ' + protocol);
   return adapter({
     id, harness: 'maka', protocol, supportedTracks: tracks, shared: tracks, aliasOf, persistenceMode: 'host-store',
+    multiMessage: true,
     configuredContextWindow: millionTokenWindow,
     installHint: 'cargo build --release -p maka-cli',
     async start(ctx, lanes = [ctx]) {
@@ -447,8 +452,8 @@ function makaIpcInvocation(ctx, lanes, batch = false) {
     env: { ...ctx.env, TMPDIR: host.tempDir },
     stdinText: JSON.stringify({
       root: host.value, batch,
-      lanes: lanes.map(({ logicalLane, model, prompt, workspace }) => ({
-        logicalLane, model: model ?? ctx.model, prompt, workspace,
+      lanes: lanes.map(({ logicalLane, model, prompt, followUps, workspace }) => ({
+        logicalLane, model: model ?? ctx.model, prompt, followUps, workspace,
       })),
     }),
   };
@@ -461,7 +466,7 @@ function makaAcpInvocation(ctx, lanes, batch = false) {
     env: { ...ctx.env, TMPDIR: host.tempDir },
     stdinText: JSON.stringify({
       command: ctx.command, root: host.value, batch,
-      lanes: lanes.map(({ logicalLane, prompt, workspace, mcp }) => ({ logicalLane, prompt, workspace, mcp })),
+      lanes: lanes.map(({ logicalLane, prompt, followUps, workspace, mcp }) => ({ logicalLane, prompt, followUps, workspace, mcp })),
     }),
   };
 }
@@ -518,7 +523,7 @@ async function runMakaAcp() {
     });
   }
 
-  async function runLane({ logicalLane, prompt, workspace, mcp }) {
+  async function runLane({ logicalLane, prompt, followUps = [], workspace, mcp }) {
     const { sessionId, configOptions } = await rpc('session/new', {
       cwd: workspace, mcpServers: mcp ? [{ name: 'bench', ...mcp, env: [] }] : [],
     });
@@ -529,12 +534,17 @@ async function runMakaAcp() {
     const chunks = [];
     answers.set(sessionId, chunks);
     try {
-      const result = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text: prompt }] });
-      const answer = chunks.join('');
-      if (result.stopReason !== 'end_turn' || !answer.trim()) {
-        throw new Error('Maka ACP prompt did not return an answer: ' + JSON.stringify(result));
+      const replies = [];
+      for (const text of [prompt, ...followUps]) {
+        chunks.length = 0;
+        const result = await rpc('session/prompt', { sessionId, prompt: [{ type: 'text', text }] });
+        const answer = chunks.join('');
+        if (result.stopReason !== 'end_turn' || !answer.trim()) {
+          throw new Error('Maka ACP prompt did not return an answer: ' + JSON.stringify(result));
+        }
+        replies.push(answer);
       }
-      return answer;
+      return replies.join('\n');
     } finally {
       answers.delete(sessionId);
     }
@@ -1029,7 +1039,7 @@ function kimiAdapter(id, protocol, type) {
 }
 
 const refAgent = adapter({
-  id: 'ref-agent', supportedTracks: both, persistenceMode: 'none', locate: () => process.execPath,
+  id: 'ref-agent', supportedTracks: both, persistenceMode: 'none', multiMessage: true, locate: () => process.execPath,
   installHint: 'Built in. Uses Node.js 26.',
   prepare(ctx) {
     const protocol = ctx.protocol ?? chat;
@@ -1039,7 +1049,7 @@ const refAgent = adapter({
       args: [script, '--ref-agent'],
       stdinText: JSON.stringify({
         endpoint: ctx.v1 + (protocol === anthropic ? '/messages' : '/chat/completions'),
-        protocol, model: ctx.model, prompt: ctx.prompt, mcp: ctx.mcp, stream: ctx.stream,
+        protocol, model: ctx.model, prompt: ctx.prompt, followUps: ctx.followUps, mcp: ctx.mcp, stream: ctx.stream,
         checkpoint: ctx.resumeAfterKill ? join(ctx.isolatedDir, 'ref-checkpoint.json') : undefined,
       }),
     };
@@ -1527,7 +1537,9 @@ export async function runRefAgentCli() {
       }
       if (!text.trim()) throw new Error('Model returned an empty final answer');
       process.stdout.write(text + '\n');
-      return;
+      if (!config.followUps?.length) return;
+      history.push(message, { role: 'user', content: config.followUps.shift() });
+      round = -1; // Each user message has its own turn budget.
     }
     throw new Error('Reference agent exceeded its 1024-turn budget');
   } finally {

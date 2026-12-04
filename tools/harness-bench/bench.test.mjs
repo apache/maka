@@ -311,7 +311,7 @@ test('matrix rotates candidates and distinguishes an unavailable compatible adap
   await mkdir(bin);
   await symlink('/bin/ps', join(bin, 'ps'));
   const { stdout } = await invoke([
-    'matrix', '--scenarios', 'smoke-edit,mcp-smoke-edit', '--harnesses', 'pi,ref-agent',
+    'matrix', '--scenarios', 'smoke-edit,mcp-smoke-edit,multi-message', '--harnesses', 'pi,ref-agent',
     '--runs', '2', '--allow-unavailable', '--mock-bin', mockBinary, '--output', output,
   ], { env: { ...process.env, PATH: [bin, '/usr/bin', '/bin'].join(delimiter) }, expectedCode: 1 });
   assert.match(stdout, /\| mcp-smoke-edit \| sharedMcp \| pi \| N\/A \(unsupported track\) \|/);
@@ -319,6 +319,13 @@ test('matrix rotates candidates and distinguishes an unavailable compatible adap
   assert.match(report, /\| smoke-edit \| native \| pi \| 0\/2 passed \|/);
   assert.match(report, /\| mcp-smoke-edit \| sharedMcp \| pi \| N\/A \(unsupported track\) \|/);
   assert.match(report, /\| mcp-smoke-edit \| sharedMcp \| ref-agent \| 2\/2 passed \|/);
+  assert.match(report, /\| multi-message \| native \| pi \| N\/A \(single message only\) \|/);
+  assert.match(report, /\| multi-message \| native \| ref-agent \| 2\/2 passed \|/);
+  for (const lane of (await readJson(join(output, 'scenario-3', 'results.json'))).lanes) {
+    const messages = lane.turnLatencyCurve.byMessage;
+    assert.deepEqual(messages.map(({ message, intervalsMs }) => [message, intervalsMs.length]), [[1, 1], [2, 2], [3, 1]]);
+    assert.ok(messages.slice(1).every(({ openingMs }) => openingMs >= 0));
+  }
   for (const scenario of ['smoke-edit | native', 'mcp-smoke-edit | sharedMcp']) {
     assert.deepEqual(report.split('\n').filter(line => line.startsWith('| ' + scenario + ' |'))
       .map(line => line.split(' | ')[2]), ['ref-agent', 'pi']);
@@ -407,7 +414,7 @@ test('deep-grind generates real filesystem work and measures history growth', as
   const [lane] = results.lanes;
   const { dir, detail } = await laneEvidence(output, lane, ['DEEP_GRIND_OK']);
   const { stress } = await readJson(join(output, 'manifest.json'));
-  assert.deepEqual(stress, { suite: 'deep-grind', turns: 10, parallel: 16, outputBytes: 16384,
+  assert.deepEqual(stress, { suite: 'deep-grind', turns: 10, parallel: 16, outputBytes: 16384, messages: 1,
     timeoutMs: 240000, rssRailGiB: 16, tiers: [4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048, 4096] });
   assert.deepEqual([lane.largeOutputTurns.completed, lane.largeOutputTurns.total], [2, 10]);
   const lastMain = detail.attribution.promptBytesTrajectory.findLast(item => item.purpose === 'main');
