@@ -348,7 +348,11 @@ export async function searchSessions(
   return page.sessions;
 }
 
-const hostContext = context<Host | null>(null);
+// Independent UI bundles share the context key so embedded plugin views (such as
+// composer's attachment thumbnails/viewer) inherit their enclosing HostProvider.
+const HOST_CONTEXT = Symbol.for('maka.hostContext');
+const sharedHost = globalThis as { [HOST_CONTEXT]?: ReturnType<typeof context<Host | null>> };
+const hostContext = (sharedHost[HOST_CONTEXT] ??= context<Host | null>(null));
 export const HostProvider = hostContext.Provider;
 export function useHost(): Host {
   const host = hostContext();
