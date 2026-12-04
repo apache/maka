@@ -1078,20 +1078,26 @@ fn observed_modifiers(
     focused: impl Fn() -> bool,
     down: impl Fn(VIRTUAL_KEY) -> bool,
 ) -> Option<Modifiers> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_RCONTROL};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    };
     match msg {
-        WM_DESTROY | WM_KILLFOCUS => return Some(Modifiers::default()),
+        WM_ACTIVATE if key & 0xffff == 0 => return Some(Modifiers::default()),
+        WM_DESTROY | WM_KILLFOCUS | WM_CANCELMODE | WM_ENTERMENULOOP => {
+            return Some(Modifiers::default());
+        }
         WM_SHOWWINDOW if key == 0 => return Some(Modifiers::default()),
-        WM_SETFOCUS => {}
+        WM_SETFOCUS | WM_EXITMENULOOP if focused() => {}
+        WM_SETFOCUS => return Some(Modifiers::default()),
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_NSH_KEYDOWN
         | WM_NSH_SYSKEYDOWN
             if crate::input::is_modifier(key as u16) && focused() => {}
         _ => return None,
     }
     Some(Modifiers {
-        ctrl: down(VK_LCONTROL) || down(VK_RCONTROL),
-        alt: down(VK_MENU),
-        shift: down(VK_SHIFT),
+        ctrl: down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL),
+        alt: down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU),
+        shift: down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT),
         meta: down(VK_LWIN) || down(VK_RWIN),
     })
 }
@@ -2611,7 +2617,7 @@ mod tests {
 
     #[test]
     fn launcher_modifier_messages_resample_both_sides_and_clear_on_blur_or_hide() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_RCONTROL};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_RCONTROL, VK_RMENU};
         let sample = |msg, key, focused, keys: &[VIRTUAL_KEY]| {
             observed_modifiers(msg, key, || focused, |vk| keys.contains(&vk))
         };
@@ -2631,13 +2637,18 @@ mod tests {
         assert_eq!(sample(WM_KILLFOCUS, 0, false, &[VK_RCONTROL]), none);
         assert_eq!(sample(WM_SHOWWINDOW, 0, false, &[VK_RCONTROL]), none);
         assert_eq!(sample(WM_KEYDOWN, key, false, &[VK_LCONTROL]), None);
-        let altgr = sample(
-            WM_SYSKEYDOWN,
-            usize::from(VK_MENU.0),
-            true,
-            &[VK_LCONTROL, VK_MENU],
-        )
-        .unwrap();
+        for msg in [WM_CANCELMODE, WM_ENTERMENULOOP, WM_DESTROY] {
+            assert_eq!(sample(msg, 0, true, &[VK_CONTROL]), none);
+        }
+        assert_eq!(sample(WM_ACTIVATE, 1 << 16, true, &[VK_CONTROL]), none);
+        assert_eq!(sample(WM_ACTIVATE, 1, true, &[]), None);
+        assert_eq!(sample(WM_EXITMENULOOP, 0, true, &[VK_CONTROL]), ctrl);
+        assert_eq!(sample(WM_EXITMENULOOP, 0, false, &[VK_CONTROL]), None);
+        assert_eq!(sample(WM_SETFOCUS, 0, false, &[VK_CONTROL]), none);
+        assert_eq!(sample(WM_SHOWWINDOW, 1, true, &[]), None);
+        assert_eq!(sample(WM_KEYDOWN, 0x41, true, &[VK_CONTROL]), None);
+        assert_eq!(sample(WM_NSH_KEYDOWN, key, true, &[VK_CONTROL]), ctrl);
+        let altgr = sample(WM_KEYDOWN, key, true, &[VK_LCONTROL, VK_RMENU]).unwrap();
         assert!(altgr.ctrl && altgr.alt);
     }
 

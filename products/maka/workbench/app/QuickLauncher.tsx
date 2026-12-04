@@ -393,6 +393,7 @@ export function Launcher(props: {
   usage: UsageStore;
   visible(): boolean;
   focused(): boolean;
+  windowsCommandHeld?(): boolean;
   overlay: Signal<boolean>;
   listenOnOpen: Signal<VoiceRequest>;
   history(): string[];
@@ -415,15 +416,12 @@ export function Launcher(props: {
       if (props.visible()) popup.focus();
     });
   }
-  const commandHeld = signal(false);
-  const watchCommand = () => cleanup(watchLauncherCommand(shell, (held) => commandHeld.set(held)));
-  if (platform.os === 'macos') watchCommand();
-  if (platform.os === 'windows') {
-    effect(() => {
-      if (props.focused()) watchCommand();
-      else commandHeld.set(false);
-    });
+  const macCommandHeld = signal(false);
+  if (platform.os === 'macos') {
+    cleanup(watchLauncherCommand(shell, (held) => macCommandHeld.set(held)).close);
   }
+  const commandHeld =
+    platform.os === 'windows' ? () => props.windowsCommandHeld?.() : macCommandHeld;
   const shortcut = (index: number) =>
     commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
   const { query, failure, selection } = props;
@@ -1475,6 +1473,16 @@ export function QuickLauncher(
     else ++loadingLibrary;
   });
   const editor = signal<QuickTextEditor | null>(null);
+  const focused = () => props.opened() && !panelBlurred();
+  const windowsCommandHeld = signal(false);
+  if (platform.os === 'windows') {
+    const watcher = watchLauncherCommand(shell, (held) => windowsCommandHeld.set(held), false);
+    cleanup(watcher.close);
+    effect(() =>
+      watcher.focus(focused() && quick.enabled() && !reading() && !props.conversing() && !editor()),
+    );
+  }
+
   const enter = (entry: ToolEntry, text: string) =>
     batch(() => {
       const previous = tool()?.previous ?? {
@@ -1763,7 +1771,8 @@ export function QuickLauncher(
                         quick={quick}
                         usage={usage}
                         visible={props.opened}
-                        focused={() => props.opened() && !panelBlurred()}
+                        focused={focused}
+                        windowsCommandHeld={windowsCommandHeld}
                         listenOnOpen={listenOnOpen}
                         query={query}
                         failure={failure}

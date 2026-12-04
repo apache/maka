@@ -272,6 +272,14 @@ pub(crate) fn run_wsl(
     }
 }
 
+fn launcher_ctrl_transition(
+    held: &std::sync::atomic::AtomicBool,
+    keys: nsh_core::keymap::Modifiers,
+) -> Option<bool> {
+    let next = keys.ctrl && !(keys.alt || keys.shift || keys.cmd);
+    (held.swap(next, std::sync::atomic::Ordering::AcqRel) != next).then_some(next)
+}
+
 fn window_options(shell: &Shell) -> AppOptions {
     let held = shell.launcher_ctrl.clone();
     let events = shell.events.clone();
@@ -281,8 +289,7 @@ fn window_options(shell: &Shell) -> AppOptions {
         window_modifiers: Some(nsh_platform_windows::WindowModifiers {
             id: "quick-launcher".into(),
             changed: std::sync::Arc::new(move |keys| {
-                let next = keys.ctrl && !(keys.alt || keys.shift || keys.cmd);
-                if held.swap(next, std::sync::atomic::Ordering::AcqRel) != next
+                if let Some(next) = launcher_ctrl_transition(&held, keys)
                     && let Some(host) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
                 {
                     let _ = host.send("quickLauncher.commandChanged", JsonValue::Bool(next));
@@ -548,6 +555,14 @@ mod tests {
             ctrl: true,
             ..Default::default()
         };
+        let held = Default::default();
+        assert_eq!(launcher_ctrl_transition(&held, ctrl), Some(true));
+        assert_eq!(launcher_ctrl_transition(&held, ctrl), None);
+        assert_eq!(
+            launcher_ctrl_transition(&held, Modifiers::default()),
+            Some(false)
+        );
+        assert_eq!(launcher_ctrl_transition(&held, Modifiers::default()), None);
         for other in [
             Modifiers { alt: true, ..ctrl },
             Modifiers {

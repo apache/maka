@@ -21,13 +21,17 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { watchLauncherCommand } from '../app/launcherCommand.ts';
 
-function open() {
-  const initial = Promise.withResolvers();
+function open(active = true) {
+  const requests = [];
   const values = [];
   let changed;
-  const close = watchLauncherCommand(
+  const { close, focus } = watchLauncherCommand(
     {
-      call: () => initial.promise,
+      call: () => {
+        const request = Promise.withResolvers();
+        requests.push(request);
+        return request.promise;
+      },
       on: (_, handler) => {
         changed = handler;
         return () => {
@@ -36,8 +40,17 @@ function open() {
       },
     },
     (held) => values.push(held),
+    active,
   );
-  return { values, resolve: initial.resolve, change: (held) => changed?.(held), close };
+  return {
+    values,
+    focus,
+    requests,
+    subscribed: () => changed !== undefined,
+    resolve: (value) => requests[0].resolve(value),
+    change: (held) => changed?.(held),
+    close,
+  };
 }
 
 test('opening with Control held shows hints until release', async () => {
@@ -62,4 +75,31 @@ test('release and blur cannot be undone by a delayed initial snapshot', async ()
   reopened.resolve(true);
   await Promise.resolve();
   assert.deepEqual(reopened.values, []);
+});
+
+test('blur consumes transitions and refocus queries a fresh snapshot', async () => {
+  const launcher = open(false);
+  launcher.change(true);
+  assert.equal(launcher.requests.length, 0);
+  launcher.focus(true);
+  launcher.change(true);
+  launcher.focus(false);
+  assert.equal(launcher.subscribed(), true);
+  for (let i = 0; i < 300; i++) launcher.change(i % 2 === 0);
+  launcher.focus(true);
+  launcher.requests[1].resolve(true);
+  launcher.requests[0].resolve(false);
+  await Promise.resolve();
+  assert.deepEqual(launcher.values, [true, false, true]);
+  launcher.close();
+});
+
+test('an unavailable snapshot is silent and leaves the event listener usable', async () => {
+  const launcher = open();
+  launcher.requests[0].reject(new Error('unavailable'));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(launcher.values, []);
+  launcher.change(true);
+  assert.deepEqual(launcher.values, [true]);
+  launcher.close();
 });

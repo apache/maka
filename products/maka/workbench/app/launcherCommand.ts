@@ -19,24 +19,38 @@
 
 import type { host } from 'nsh';
 
-// Subscribe before querying: a newer transition (or blur) wins over a late reply.
+// Keep consuming host events while inactive; only a focused launcher owns hints.
 export function watchLauncherCommand(
   shell: Pick<typeof host, 'call' | 'on'>,
   set: (held: boolean) => void,
+  active = true,
 ) {
-  let awaitingInitial = true;
+  let revision = 0;
+  const snapshot = (at: number) => {
+    void shell.call<boolean>('quickLauncher.commandHeld', {}).then(
+      (held) => {
+        if (at === revision) set(held);
+      },
+      () => {},
+    );
+  };
   const off = shell.on('quickLauncher.commandChanged', (held: boolean) => {
-    awaitingInitial = false;
-    set(held);
+    revision++;
+    if (active) set(held);
   });
-  void shell
-    .call<boolean>('quickLauncher.commandHeld', {})
-    .then((held) => {
-      if (awaitingInitial) set(held);
-    })
-    .catch(() => {});
-  return () => {
-    awaitingInitial = false;
-    off();
+  // Even an event delivered synchronously during subscription wins.
+  if (active) snapshot(0);
+  return {
+    focus(next: boolean) {
+      if (active === next) return;
+      active = next;
+      revision++;
+      if (active) snapshot(revision);
+      else set(false);
+    },
+    close() {
+      revision++;
+      off();
+    },
   };
 }
