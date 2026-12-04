@@ -2888,17 +2888,19 @@ mod tests {
         );
 
         app.press("role:switch[Claude Code]").unwrap();
+        app.wait_for("role:alertdialog[Enable Claude Code]")
+            .unwrap();
         app.wait_for("text:Confirm permissions and enable").unwrap();
-        assert_eq!(
+        assert!(
             app.screen()
-                .press_target("text:I understand and accept these permissions")
-                .unwrap(),
-            None
+                .matches("role:checkbox[I understand and accept the external agent permissions]")
+                .unwrap()
         );
         assert!(
             app.screen()
-                .matches("role:switch[I understand and accept the external agent permissions]")
+                .press_target("text:I understand and accept these permissions")
                 .unwrap()
+                .is_some()
         );
         press_all(
             &mut app,
@@ -3794,16 +3796,41 @@ mod tests {
             app.screen().id("role:tablist[Connection method]").unwrap(),
             tabs_id
         );
-        press_all(
-            &mut app,
-            "^f11|role:switch[Codex]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:Retry|?role:tab[Codex]|^f11|text:Retry|?role:switch[Codex]|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?text:I understand the account risk",
+        let codex_callout = app
+            .screen()
+            .layout("text:/native full-access mode/")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let codex_switch = app
+            .screen()
+            .layout("role:switch[Codex]")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            codex_switch.origin.y - (codex_callout.origin.y + codex_callout.size.height) < px(60.0),
+            "unexpected ghost gap between warning callout and Codex card"
         );
-        assert!(!app.screen().enabled("text:Save and sign in").unwrap());
-        app.press("label:I understand the account risk").unwrap();
-        assert!(app.screen().enabled("text:Save and sign in").unwrap());
         press_all(
             &mut app,
-            "^escape|?text:Account restriction risk|^escape|?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
+            "^f11|role:switch[Codex]|?role:alertdialog[Enable Codex]|role:checkbox[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:Retry|?role:tab[Codex]|^f11|text:Retry|?role:switch[Codex]|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?role:alertdialog[ChatGPT sign-in]|?role:checkbox[I understand the account risk]",
+        );
+        assert!(
+            !app.screen()
+                .enabled("role:alertdialog[ChatGPT sign-in] >> text:Save and sign in")
+                .unwrap()
+        );
+        app.press("role:checkbox[I understand the account risk]")
+            .unwrap();
+        assert!(
+            app.screen()
+                .enabled("role:alertdialog[ChatGPT sign-in] >> text:Save and sign in")
+                .unwrap()
+        );
+        press_all(
+            &mut app,
+            "^escape|!role:alertdialog[ChatGPT sign-in]|?text:Account restriction risk|^escape|?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
         );
         assert!(!app.screen().selected("label:Connect OpenAI").unwrap());
         press_all(
@@ -3821,7 +3848,7 @@ mod tests {
         );
         press_all(
             &mut app,
-            "label:Back from connection settings|text:Discard changes|~qwen|?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers|~chatgpt|label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings|~claude code|label:Connect Anthropic|role:switch[Claude Code]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected|~zzzz-missing|?text:No matching providers.",
+            "label:Back from connection settings|text:Discard changes|~qwen|?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers|~chatgpt|label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings|~claude code|label:Connect Anthropic|role:switch[Claude Code]|?role:alertdialog[Enable Claude Code]|role:checkbox[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected|~zzzz-missing|?text:No matching providers.",
         );
         let sid = app.screen().id("label:Search providers").unwrap();
         let before = app.screen().commands().len();

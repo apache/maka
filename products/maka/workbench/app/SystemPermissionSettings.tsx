@@ -259,7 +259,7 @@ export function SystemPermissionSettings({
               <SettingsLede>{desktop()!.bundlePath!}</SettingsLede>
             </If>
           }
-          trailing={<If when={desktop()?.canReveal}>{finder('desktop')}</If>}
+          trailing={desktop()?.canReveal ? finder('desktop') : undefined}
         >
           <If when={desktopAvailable}>
             <NotificationPermissionRow owner={owner} />
@@ -294,7 +294,7 @@ export function SystemPermissionSettings({
             </If>
           </>
         }
-        trailing={<If when={owner.host()?.local && host()?.bundlePath}>{finder('host')}</If>}
+        trailing={owner.host()?.local && host()?.bundlePath ? finder('host') : undefined}
       >
         <If when={owner.hostError()}>
           <SettingsProblem message={owner.hostError()} retry={owner.refresh} />

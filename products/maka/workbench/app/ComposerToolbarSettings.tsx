@@ -184,7 +184,7 @@ export function ComposerToolbarSettings() {
       <SettingsSection
         title={tr('Composer')}
         trailing={
-          <If when={!isDefaultComposerToolbarLayout(composerToolbar.layout())}>
+          !isDefaultComposerToolbarLayout(composerToolbar.layout()) ? (
             <SettingsButton
               label={tr('Reset')}
               tone="quiet"
@@ -193,7 +193,7 @@ export function ComposerToolbarSettings() {
                 composerToolbar.resetLayout();
               }}
             />
-          </If>
+          ) : undefined
         }
       >
         <View
@@ -433,7 +433,9 @@ export function ComposerToolbarSettings() {
         <SettingsAnchor id="role-picker">
           <SettingsSwitch
             label={tr('Role selector')}
-            description={tr('Show the Agent Role selector in the composer toolbar for new conversations.')}
+            description={tr(
+              'Show the Agent Role selector in the composer toolbar for new conversations.',
+            )}
             checked={composerToolbar.rolePicker()}
             onPress={() => composerToolbar.setRolePicker(!composerToolbar.rolePicker())}
           />
