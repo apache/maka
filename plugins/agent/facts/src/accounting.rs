@@ -90,6 +90,12 @@ pub enum AuxiliarySource {
     SessionTitle {
         execution: ExecutionIdentity,
     },
+    MemoryExtraction {
+        execution: ExecutionIdentity,
+        operation: Uuid,
+        claim_attempt: u32,
+        attempt: u32,
+    },
     Agent {
         execution: ExecutionIdentity,
         operation_id: String,

@@ -77,6 +77,11 @@ static MIGRATIONS: &[Migration] = &[
         "directory-managed Host peer access",
         include_str!("../migrations/0007_peer_access_directory.sql"),
     ),
+    Migration::sql(
+        8,
+        "memory epoch",
+        include_str!("../migrations/0008_memory_epoch.sql"),
+    ),
 ];
 
 pub(crate) fn unsigned(value: i64) -> Result<u64> {

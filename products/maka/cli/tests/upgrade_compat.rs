@@ -97,6 +97,8 @@ const VERIFY_ENV: &str = "MAKA_COMPAT_VERIFY_CAPSULE";
 const BIN_ENV: &str = "MAKA_COMPAT_BIN";
 const ATTACHMENT_BYTES: &[u8] = "compat capsule attachment — 兼容性附件\n".as_bytes();
 const COMPACTION_PROMPT: &str = "Preserve upgrade compatibility markers across restarts.";
+const AUTOMATIC_MEMORY_PROMPT: &str = "Compatibility fixture for automatic memory.";
+const AUTOMATIC_USAGE_PROMPT: &str = "Record this preference for the upgrade usage check.";
 const PRESET_NAME: &str = "Compat Reviewer";
 const COMPAT_PEER_GRANT: &str = "compat-host-publication";
 const COMPAT_PAIRING_HASH: [u8; 32] = [31; 32];
@@ -185,6 +187,8 @@ struct CapsuleManifest {
     preset_id: String,
     memory_id: String,
     memory_body: String,
+    #[serde(default)]
+    automatic_memory: Option<AutomaticMemoryCapsule>,
     checkpoint_revision: Value,
     portable_archive: String,
     session_data_key: String,
@@ -219,6 +223,14 @@ struct CapsuleManifest {
     remote_relay_configured: bool,
     #[serde(default)]
     maka_server: Option<maka_server_compat::Fixture>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AutomaticMemoryCapsule {
+    session_id: String,
+    status: Value,
+    authorization: Value,
 }
 
 struct FixtureSecret;
@@ -515,6 +527,57 @@ enum MockMode {
 
 fn handle_model_request(body: &Value, mode: &MockMode) -> TurnPlan {
     let messages = body["messages"].as_array().expect("messages array");
+    let last_user = messages
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user");
+    if let Some(message) = last_user.filter(|message| {
+        message["content"]
+            .to_string()
+            .contains(AUTOMATIC_USAGE_PROMPT)
+    }) {
+        let response = TurnPlan::new().with_response_id("compat-memory-usage");
+        if body["tools"].as_array().is_none_or(Vec::is_empty) {
+            let proposal: Value =
+                serde_json::from_str(message["content"].as_str().unwrap()).unwrap();
+            assert!(
+                proposal["sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|source| source == AUTOMATIC_USAGE_PROMPT)
+            );
+            return response
+                .push_text(r#"{"candidates":[]}"#)
+                .with_usage(Usage::new(23, 6))
+                .finish(FinishReason::Stop);
+        }
+        if let Some(result) = messages
+            .iter()
+            .find(|message| message["tool_call_id"] == "compat-memory-marker")
+        {
+            assert!(
+                result["content"].as_str().unwrap().ends_with("true"),
+                "{result}"
+            );
+            return response.push_text("Done.").finish(FinishReason::Stop);
+        }
+        return response.push_tool_call("compat-memory-marker", "exec", json!({
+            "code":"text(await tools.RequestMemoryExtraction({}));","yield_time_ms":15000,"max_output_tokens":1000
+        })).finish(FinishReason::ToolCalls);
+    }
+    if messages.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .to_string()
+                .contains(AUTOMATIC_MEMORY_PROMPT)
+    }) {
+        return TurnPlan::new()
+            .with_response_id("compat-automatic-memory")
+            .push_text("Automatic memory compatibility answer.")
+            .with_usage(Usage::new(120, 20))
+            .finish(FinishReason::Stop);
+    }
     let has_exec = body["tools"]
         .as_array()
         .is_some_and(|tools| tools.iter().any(|t| t["function"]["name"] == "exec"));
@@ -789,6 +852,28 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                         serde_json::from_slice(&bytes).expect("invalid publication manifest");
                     assert_eq!(manifest.publication.to_string(), id);
                 }
+            }
+            if has_runs > 0 && versions.contains(&76) {
+                let remaining: u32 = conn.query_row(
+                    "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'agent_memory_automatic_*'",
+                    [], |row| row.get(0),
+                ).unwrap();
+                assert_eq!(
+                    remaining, 0,
+                    "unexpected automatic memory triggers in {rel}"
+                );
+                let idle_deadlines: u64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM agent_memory_automatic_sessions
+                     WHERE pending_through IS NULL AND retry_at != 0",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    idle_deadlines, 0,
+                    "idle automatic memory has a retry deadline in {rel}"
+                );
             }
             if has_runs > 0 && versions.contains(&70) {
                 let mismatches: i64 = conn.query_row(
@@ -1819,6 +1904,53 @@ async fn produce_capsule(
         let memory_id = memory["id"].as_str().unwrap().to_owned();
         let _ = recall_search(&client, &nonce).await;
 
+        let prefs = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
+        let memory_enabled = call(
+            &client,
+            "settings",
+            "updateAssistantPreferences",
+            json!({
+                "expectedRevision": prefs["revision"],
+                "mutation": {"kind": "memory", "value": {"enabled": true, "agentReadEnabled": true}}
+            }),
+            Attachments::new(),
+        ).await;
+        assert_eq!(memory_enabled["kind"], "committed", "{memory_enabled}");
+        let automatic_session = call(
+            &client,
+            "agent",
+            "create",
+            json!({
+                "title": "Compat automatic memory", "automaticTitle": false, "labels": [],
+                "workspace": {"kind": "directory", "path": dirs.workspace},
+                "backend": {"kind":"model", "connectionId":connection_id, "modelId":"gpt-4.1", "thinkingLevel":null}
+            }),
+            Attachments::new(),
+        ).await;
+        assert_eq!(automatic_session["kind"], "created", "{automatic_session}");
+        let session_id = automatic_session["session"]["id"].as_str().unwrap().to_owned();
+        let seeded = call(
+            &client, "agent", "submitMessage",
+            json!({"sessionId": session_id, "message": AUTOMATIC_MEMORY_PROMPT}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(seeded["kind"], "queued", "{seeded}");
+        wait_run_completed(&client, &session_id, seeded["messageId"].as_str().unwrap()).await;
+        let (status, authorization) = call_with_ref(
+            &client, "agent", "setAutomaticMemory",
+            json!({"sessionId": session_id, "enabled": true}),
+            Attachments::new(),
+        ).await;
+        assert_eq!(status["enabled"], true, "{status}");
+        assert!(status["settledThrough"].as_u64().unwrap() > 0, "{status}");
+        assert!(status["pendingThrough"].is_null(), "{status}");
+        assert_eq!(status["receipts"][0]["outcome"]["kind"], "skipped", "{status}");
+        let automatic_memory = Some(AutomaticMemoryCapsule {
+            session_id,
+            status,
+            authorization: authorization.unwrap(),
+        });
+
         // 7. Workspace Checkpoint + Portable archive export.
         let preview = call(
             &client,
@@ -2018,6 +2150,7 @@ async fn produce_capsule(
             preset_id,
             memory_id,
             memory_body,
+            automatic_memory,
             checkpoint_revision,
             portable_archive: portable_archive_name,
             session_data_key: "compat_capsule_state".into(),
@@ -2642,6 +2775,27 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         ).await;
         assert_eq!(evidence["evidence"][0]["source"], version["source"]);
 
+        if let Some(automatic) = &manifest.automatic_memory {
+            let restored = call(
+                &client,
+                "agent",
+                "automaticMemory",
+                json!({"sessionId": automatic.session_id}),
+                Attachments::new(),
+            ).await;
+            for field in ["enabled", "epoch", "settledThrough", "pendingThrough", "receipts"] {
+                assert_eq!(restored[field], automatic.status[field], "{restored}");
+            }
+            let authorization = call(
+                &client,
+                "receipts",
+                "read",
+                automatic.authorization.clone(),
+                Attachments::new(),
+            ).await;
+            assert_eq!(authorization["receipt"]["outcome"]["result"]["value"], automatic.status);
+        }
+
         // Recall sweep.
         let pre_recall = recall_search(&client, &manifest.nonce).await;
         let pre_recall_json = serde_json::to_string(&pre_recall).unwrap();
@@ -2723,6 +2877,70 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         )
         .await;
         assert_eq!(enabled["kind"], "committed", "{enabled}");
+        let legacy_automatic = call(
+            &client,
+            "agent",
+            "automaticMemory",
+            json!({"sessionId": manifest.primary_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(legacy_automatic["enabled"], false);
+        assert!(legacy_automatic["pendingThrough"].is_null());
+        assert_eq!(legacy_automatic["receipts"], json!([]));
+        if let Some(automatic) = &manifest.automatic_memory {
+            let continued = call(
+                &client, "agent", "submitMessage",
+                json!({"sessionId": automatic.session_id, "message": format!("{AUTOMATIC_MEMORY_PROMPT} Continue after upgrade.")}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(continued["kind"], "queued", "{continued}");
+            wait_run_completed(&client, &automatic.session_id, continued["messageId"].as_str().unwrap()).await;
+            let after_continuation = call(
+                &client, "agent", "automaticMemory",
+                json!({"sessionId": automatic.session_id}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(after_continuation["settledThrough"], automatic.status["settledThrough"]);
+            assert!(after_continuation["pendingThrough"].is_null());
+            let marked = call(
+                &client, "agent", "submitMessage",
+                json!({"sessionId": automatic.session_id, "message": AUTOMATIC_USAGE_PROMPT}), Attachments::new(),
+            ).await;
+            wait_run_completed(&client, &automatic.session_id, marked["messageId"].as_str().unwrap()).await;
+            let receipt = tokio::time::timeout(Duration::from_secs(30), async {
+                loop {
+                    let state = call(&client, "agent", "automaticMemory", json!({"sessionId":automatic.session_id}), Attachments::new()).await;
+                    if let Some(row) = state["receipts"].as_array().unwrap().iter().find(|r| r["operationId"].is_string()
+                        && r["throughSequence"].as_u64().unwrap() > after_continuation["settledThrough"].as_u64().unwrap()) {
+                        break row.clone();
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }).await.expect("automatic usage did not settle after upgrade");
+            assert_eq!(receipt["outcome"]["kind"], "empty", "{receipt}");
+            let range = json!({"from":0,"to":9_007_199_254_740_991_u64,"sessionId":automatic.session_id,"through":null});
+            let usage = call(&client, "settings", "usage", json!({
+                "range":range, "selection":{"kind":"model","status":null,"search":""}, "cursor":null
+            }), Attachments::new()).await;
+            let attempts: Vec<_> = usage["attempts"].as_array().unwrap().iter().map(|row| &row["attempt"])
+                .filter(|row| row["origin"]["source"]["operation"] == receipt["operationId"]).collect();
+            assert_eq!(attempts.len(), 1, "{usage}");
+            assert_eq!(attempts[0]["outcome"], "success");
+            assert_eq!(attempts[0]["usage"]["input_tokens"], 23);
+            let report = call(&client, "settings", "usageSummary", json!({
+                "range":range, "group":"byModel", "cursor":null
+            }), Attachments::new()).await;
+            assert_eq!(report["summary"]["pending"]["models"], 0, "{report}");
+            let disabled = call(
+                &client, "agent", "setAutomaticMemory",
+                json!({"sessionId": automatic.session_id, "enabled": false}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(disabled["enabled"], false);
+            assert!(disabled["epoch"].as_u64().unwrap() > automatic.status["epoch"].as_u64().unwrap());
+            assert!(disabled["settledThrough"].as_u64().unwrap() > automatic.status["settledThrough"].as_u64().unwrap());
+        }
         let extraction_session = call(
             &client, "agent", "create",
             json!({
@@ -3143,6 +3361,41 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             }),
             "recall did not index post-upgrade continuation: {post_recall}"
         );
+
+        if let Some(automatic) = &manifest.automatic_memory {
+            let grant = call(
+                &client, "agent", "setAutomaticMemory",
+                json!({"sessionId": automatic.session_id, "enabled": true}),
+                Attachments::new(),
+            ).await;
+            assert_eq!(grant["enabled"], true, "{grant}");
+            let project = call(
+                &client, "agent", "projects",
+                json!({"kind":"directory","path":dirs.workspace}), Attachments::new(),
+            ).await;
+            assert_eq!(project["kind"], "directory", "{project}");
+            let destination = dirs.workspace.join(format!("relocated-{post_nonce}"));
+            fs::create_dir(&destination).unwrap();
+            let relocated = call(
+                &client, "agent", "project",
+                json!({"kind":"relocate","project":project["location"]["project"]["reference"],
+                       "path":destination,"destination":null}), Attachments::new(),
+            ).await;
+            assert_eq!(relocated["kind"], "committed", "{relocated}");
+            let revoked = call(
+                &client, "agent", "automaticMemory",
+                json!({"sessionId":automatic.session_id}), Attachments::new(),
+            ).await;
+            assert_eq!(revoked["enabled"], false, "{revoked}");
+            assert!(revoked["pendingThrough"].is_null(), "{revoked}");
+            assert_eq!(revoked["receipts"], grant["receipts"]);
+            let rebound = call(
+                &client, "agent", "setAutomaticMemory",
+                json!({"sessionId":automatic.session_id,"enabled":true}), Attachments::new(),
+            ).await;
+            assert_eq!(rebound["enabled"], true, "{rebound}");
+            assert!(rebound["epoch"].as_u64().unwrap() > grant["epoch"].as_u64().unwrap());
+        }
 
         // The mirror can briefly hold its own local session during replay.
         host.retire(&mut client, &address).await.expect("Host retire");

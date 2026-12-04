@@ -519,6 +519,11 @@ pub const MIGRATIONS: &[maka_event_log::migration::Migration] = &[
         configure: None,
         data: Some(migrate_applied_preset_to_role),
     },
+    maka_event_log::migration::Migration::sql(
+        76,
+        "durable automatic memory coverage and requests",
+        include_str!("../migrations/0076_automatic_memory.sql"),
+    ),
 ];
 
 fn strip_agent_recaps(value: &mut serde_json::Value) -> bool {
@@ -729,7 +734,7 @@ mod migration_tests {
             .chain(super::MIGRATIONS)
             .copied()
             .collect();
-        for through in [0, 41].into_iter().chain(46..=69) {
+        for through in [0, 41].into_iter().chain(46..=75) {
             let directory = tempfile::tempdir().unwrap();
             let path = directory.path().join("root.sqlite");
             let db = rusqlite::Connection::open(&path).unwrap();

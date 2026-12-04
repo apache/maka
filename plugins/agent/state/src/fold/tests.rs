@@ -75,6 +75,7 @@ fn spec(backend: BackendSpec, reference: &ContentRef) -> RunSpec {
         allowed_tools: None,
         mcp_revision: None,
         compaction_prompt: None,
+        automatic_memory_epoch: None,
         memory_admission: Default::default(),
         memory_projection: None,
         system_prompt: reference.clone(),

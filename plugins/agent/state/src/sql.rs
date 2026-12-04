@@ -1851,6 +1851,15 @@ pub(crate) fn admit(c: &Connection, admission: Admission) -> Result<(Commit, boo
         &[(&recorded, sequence)],
     )?;
     persist_known(c, &view, sequence, &owner_json)?;
+    if !matches!(view.spec.backend, BackendSpec::Model { .. })
+        && crate::session_catalog::sets_message_backend(&view.spec)
+    {
+        crate::memory::automatic::revocation::implicit_backend(
+            c,
+            &owner_json,
+            &view.spec.session_id,
+        )?;
+    }
     crate::usage::index_fact(c, &view.spec, &recorded, sequence)?;
     // A compaction or handoff continues earlier work; what waits after a user
     // Stop waits for a Run that starts new work.
@@ -2492,8 +2501,13 @@ fn commit_changes(
                     crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
                 }
             }
-            Fact::RunTerminated { .. } if matches!(view.spec.origin, RunOrigin::Local) => {
+            Fact::RunTerminated { terminal, .. }
+                if matches!(view.spec.origin, RunOrigin::Local) =>
+            {
                 crate::queue::release_steering(c, &view.spec.session_id, run, recorded.at)?;
+                if view.spec.automatic_memory_epoch.is_some() {
+                    crate::memory::automatic::terminate(c, run, terminal, sequence, recorded.at.0)?;
+                }
             }
             _ => {}
         }

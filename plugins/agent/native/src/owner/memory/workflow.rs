@@ -18,10 +18,17 @@
  */
 
 use super::*;
-use maka_event_log::{applications::operations::OperationDispatchScope, root_store::DataWriter};
+use maka_event_log::{
+    StoreError, applications::operations::OperationDispatchScope, connection::Query,
+    root_store::DataWriter,
+};
+use stored::automatic;
 use stored::resolution::{self, ExtractionCommit, ExtractionGuard};
 
-/// Each stage has one accounting identity within this application operation.
+pub(super) const AUTOMATIC_INPUT_EXCEEDED: &str = "automatic memory input budget exceeded";
+pub(super) const AUTOMATIC_INPUT_TOKENS: u64 = 8192;
+
+/// Each stage has one accounting identity within the extraction attempt.
 #[derive(Clone, Copy)]
 pub(super) enum ExtractionStage {
     Proposal = 1,
@@ -39,10 +46,19 @@ pub(super) struct ExtractionAuthority {
     agent_requested: bool,
     pub(super) instruction: Option<String>,
     route: Arc<std::sync::OnceLock<crate::model::AcceptedModel>>,
+    automatic: Option<Arc<automatic::Work>>,
     pub(super) deadline: tokio::time::Instant,
 }
 
 impl ExtractionAuthority {
+    pub(super) fn automatic_budget(&self) -> Option<u64> {
+        self.automatic.as_ref().map(|_| AUTOMATIC_INPUT_TOKENS)
+    }
+
+    pub(super) fn automatic_model(&self) -> Option<&crate::model::AcceptedModel> {
+        self.automatic.as_ref().and_then(|_| self.route.get())
+    }
+
     pub(super) fn authorize_route(
         &self,
         selected: &crate::model::AcceptedModel,
@@ -59,31 +75,76 @@ impl ExtractionAuthority {
     }
 
     pub(super) async fn check(&self) -> Result<(), String> {
-        let policy = self
-            .config
-            .runtime_policy()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !policy.policy.memory.enabled
-            || (self.agent_requested && !policy.policy.memory.agent_read_enabled)
-        {
-            return Err("agent_memory_extraction_policy_changed".into());
+        if self.automatic.is_none() {
+            let policy = self
+                .config
+                .runtime_policy()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !policy.policy.memory.enabled
+                || (self.agent_requested && !policy.policy.memory.agent_read_enabled)
+            {
+                return Err("agent_memory_extraction_policy_changed".into());
+            }
+        }
+        self.project
+            .verify_location(&self.guard.source.location)
+            .await?;
+        if let Some(work) = &self.automatic {
+            let (enabled, epoch) = self
+                .config
+                .memory_state()
+                .await
+                .map_err(|e| e.to_string())?;
+            if !enabled || epoch != work.master_epoch {
+                return Err("agent_memory_extraction_policy_changed".into());
+            }
         }
         self.writer
-            .query(self.guard.clone())
+            .query(ProviderGuard {
+                extraction: self.guard.clone(),
+                automatic: self.automatic.clone(),
+            })
             .await
-            .map_err(|e| e.to_string())?;
-        let project = self.project.clone();
-        let location = self.guard.source.location.clone();
-        tokio::task::spawn_blocking(move || project.verify(&location))
-            .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct ProviderGuard {
+    extraction: ExtractionGuard,
+    automatic: Option<Arc<automatic::Work>>,
+}
+
+impl Query for ProviderGuard {
+    type Output = ();
+
+    fn execute(self, c: &rusqlite::Connection) -> Result<(), StoreError> {
+        if let Some(work) = self.automatic {
+            automatic::Check {
+                work: (*work).clone(),
+            }
+            .execute(c)?;
+        }
+        self.extraction.execute(c)
     }
 }
 
 pub(super) struct ConversationCommand {
     pub(super) model: crate::model::AcceptedModel,
     pub(super) organize_instruction: Option<String>,
+}
+
+pub(super) enum ExtractionRequest {
+    Application {
+        origin: MemoryGenerationOrigin,
+        command: Option<ConversationCommand>,
+    },
+    Automatic {
+        work: Arc<automatic::Work>,
+        model: crate::model::AcceptedModel,
+        execution: ExecutionIdentity,
+        observed: (stored::Scope, Arc<MemoryProject>),
+    },
 }
 
 impl Owner {
@@ -120,26 +181,35 @@ impl Owner {
         scope: &Scope,
         dispatch: OperationDispatchScope,
     ) -> Result<NativeMutation<MemoryBatchResult>, String> {
-        let operation = operation.clone();
+        let origin = MemoryGenerationOrigin::application(operation.clone(), dispatch);
         self.resource_work(scope, move |owner, call| {
             Box::pin(async move {
-                owner
-                    .prepare_extraction(input, writer, command, &operation, &call, dispatch)
-                    .await
+                let commit = owner
+                    .prepare_extraction(
+                        input,
+                        &writer,
+                        ExtractionRequest::Application { origin, command },
+                        &call,
+                    )
+                    .await?;
+                let change =
+                    tokio::task::spawn_blocking(move || writer.prepare_result(|_| Ok(commit)))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?;
+                Ok(NativeMutation::Computed { change })
             })
         })
         .await
     }
 
-    async fn prepare_extraction(
+    pub(super) async fn prepare_extraction(
         self: &Arc<Self>,
         input: ExtractMemories,
-        writer: DataWriter,
-        command: Option<ConversationCommand>,
-        operation: &RecoveryRef,
+        writer: &DataWriter,
+        request: ExtractionRequest,
         call: &Scope,
-        dispatch: OperationDispatchScope,
-    ) -> Result<NativeMutation<MemoryBatchResult>, String> {
+    ) -> Result<ExtractionCommit, String> {
         if matches!(&input.scope, MemoryScope::Project {session_id} if session_id != &input.session_id)
         {
             return Err("agent_memory_evidence_scope".into());
@@ -158,19 +228,55 @@ impl Owner {
         {
             return Err("agent_memory_ordinary_session_required".into());
         }
-        let policy = self
-            .configuration
-            .runtime_policy()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !policy.policy.memory.enabled
-            || (call.identity.agent().is_some() && !policy.policy.memory.agent_read_enabled)
-        {
-            return Err("agent_memory_disabled".into());
-        }
-        let (source, project) = self
-            .observed_project_scope(&input.session_id, config)
-            .await?;
+        let agent_requested = call.identity.agent().is_some();
+        let (origin, command, automatic, (source, project)) = match request {
+            ExtractionRequest::Application { origin, command } => {
+                let policy = self
+                    .configuration
+                    .runtime_policy()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !policy.policy.memory.enabled
+                    || (agent_requested && !policy.policy.memory.agent_read_enabled)
+                {
+                    return Err("agent_memory_disabled".into());
+                }
+                let (source, project) = self
+                    .observed_project_scope(&input.session_id, config)
+                    .await?;
+                (origin, command, None, (source, Arc::new(project)))
+            }
+            ExtractionRequest::Automatic {
+                work,
+                model,
+                execution,
+                observed,
+            } => {
+                let (enabled, epoch) = self
+                    .configuration
+                    .memory_state()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !enabled || epoch != work.master_epoch {
+                    return Err("agent_memory_extraction_policy_changed".into());
+                }
+                writer
+                    .query(automatic::Check {
+                        work: (*work).clone(),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if config.permission_basis() != work.permission_basis {
+                    return Err("agent_memory_workspace_changed".into());
+                }
+                let origin = MemoryGenerationOrigin::Automatic {
+                    execution,
+                    operation: work.operation,
+                    claim_attempt: work.attempt,
+                };
+                (origin, None, Some((work, model)), observed)
+            }
+        };
         let destination = match input.scope {
             MemoryScope::Personal => self.memory_scope(MemoryScope::Personal).await?,
             MemoryScope::Project { .. } => source.clone(),
@@ -180,16 +286,27 @@ impl Owner {
             .with_data_writer(writer.clone())
             .map_err(|e| e.to_string())?
             .session_history(self.run_owner(), input.session_id.clone());
-        let cut = history
-            .capture_at(input.range.through_sequence)
-            .await
-            .map_err(|e| e.to_string())?;
+        let (cut, route, automatic) = match automatic {
+            Some((work, model)) => (
+                work.cut.clone(),
+                std::sync::OnceLock::from(model),
+                Some(work),
+            ),
+            None => (
+                history
+                    .capture_at(input.range.through_sequence)
+                    .await
+                    .map_err(|e| e.to_string())?,
+                std::sync::OnceLock::new(),
+                None,
+            ),
+        };
         let after = input.range.after_sequence;
         if after > cut.through_sequence {
             return Err("agent_memory_invalid_range".into());
         }
         maka_agent_state::recall::ensure_session_caught_up_through(
-            &writer,
+            writer,
             &cut.owner,
             &cut.session,
             Some(cut.through_sequence),
@@ -202,14 +319,14 @@ impl Owner {
                 std::sync::OnceLock::from(command.model),
                 command.organize_instruction,
             ),
-            None => (std::sync::OnceLock::new(), None),
+            None => (route, None),
         };
         // Older steering records identify the sender, but a former Bot's background Run
         // cannot prove it received the message during the Session's ordinary lifetime.
         let background_steering_basis =
             (!self.has_bot_history(&input.session_id).await?).then(|| config.permission_basis());
         let mut authority = ExtractionAuthority {
-            project: Arc::new(project),
+            project,
             guard: ExtractionGuard {
                 source,
                 destination,
@@ -218,23 +335,24 @@ impl Owner {
                     cut,
                     after,
                     background_steering_basis,
+                    automatic: automatic.as_ref().map(|work| work.source()),
                 },
             },
             config: self.configuration.clone(),
             writer: writer.clone(),
-            agent_requested: call.identity.agent().is_some(),
+            agent_requested,
             instruction,
             route: Arc::new(route),
+            automatic,
             deadline: tokio::time::Instant::now() + Duration::from_secs(120),
         };
         let generation = extraction::Generation {
             owner: self,
             call,
             input: &input,
-            operation,
-            dispatch: &dispatch,
+            origin: &origin,
         };
-        let reviewed = generation.extract(&mut authority, &writer).await?;
+        let reviewed = generation.extract(&mut authority, writer).await?;
         let (writes, grants): (Vec<_>, Vec<_>) = reviewed.into_iter().unzip();
         let plan = if writes.is_empty() {
             None
@@ -280,7 +398,7 @@ impl Owner {
                 decisions: comparisons.complete(judgments).map_err(|e| e.to_string())?,
                 snapshot,
                 writes,
-                operation: operation.operation,
+                operation: origin.operation(),
                 at: i64::try_from(now()).map_err(|e| e.to_string())?,
             })
         };
@@ -290,7 +408,7 @@ impl Owner {
         }
         let location = authority.guard.source.location.clone();
         let project = authority.project;
-        let commit = ExtractionCommit {
+        Ok(ExtractionCommit {
             verify_project: Box::new(move || {
                 project
                     .verify(&location)
@@ -300,11 +418,6 @@ impl Owner {
             grants,
             guard: authority.guard,
             cancellation: call.cancellation.clone(),
-        };
-        let change = tokio::task::spawn_blocking(move || writer.prepare_result(|_| Ok(commit)))
-            .await
-            .map_err(|e| e.to_string())?
-            .map_err(|e| e.to_string())?;
-        Ok(NativeMutation::Computed { change })
+        })
     }
 }

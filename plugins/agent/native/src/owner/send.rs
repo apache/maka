@@ -243,6 +243,7 @@ pub(super) enum PinCapture {
     Excluded,
     Queued,
     NewRun,
+    Continuation,
 }
 
 impl Owner {
@@ -258,12 +259,31 @@ impl Owner {
         if parent.cancellation.is_cancelled() || self.stop.is_cancelled() {
             return Err("agent_closed".into());
         }
-        if self
-            .rooms()?
-            .exists(id)
+        let (snapshot, master_epoch) = self
+            .configuration
+            .runtime_policy_with_memory_epoch()
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|_| "agent_preferences_unavailable")?;
+        let (room, automatic_grant) = if matches!(pins, PinCapture::NewRun | PinCapture::Queued)
+            && snapshot.policy.memory.enabled
+            && self.store.checkpoint_execution().is_none()
         {
+            self.store
+                .data_writer()
+                .map_err(|e| e.to_string())?
+                .query(maka_agent_state::memory::automatic::SendState {
+                    owner: self.run_owner(),
+                    session: id.to_owned(),
+                })
+                .await
+                .map_err(|e| e.to_string())?
+        } else {
+            (
+                self.rooms()?.exists(id).await.map_err(|e| e.to_string())?,
+                None,
+            )
+        };
+        if room {
             return Err("agent_room_has_no_backend".into());
         }
         if self.settings.bot {
@@ -330,11 +350,6 @@ impl Owner {
         let host_bridge = executor
             .as_ref()
             .is_some_and(|executor| executor.selection.executor == "external");
-        let snapshot = self
-            .configuration
-            .runtime_policy()
-            .await
-            .map_err(|_| "agent_preferences_unavailable")?;
         let language = self.resolve_language(&snapshot);
         let mcp_floor = self
             .capture_sandbox(&session.configuration, parent.sandbox_floor())
@@ -391,15 +406,56 @@ impl Owner {
             );
         let memory_admission =
             self.memory_admission(id, &session.configuration, user_run, &snapshot);
-        let memory = if matches!(pins, PinCapture::NewRun)
+        let pinned = if matches!(pins, PinCapture::NewRun | PinCapture::Continuation)
             && memory_admission == maka_agent_facts::memory::MemoryAdmission::Enabled
         {
-            self.capture_pinned(id, &session.configuration, snapshot.revision)
-                .await?
+            Some(
+                self.pin_capture(id, &session.configuration, snapshot.revision)
+                    .await?,
+            )
         } else {
             None
         };
+        let automatic_memory_epoch = if automatic_grant.is_some()
+            && matches!(
+                memory_admission,
+                maka_agent_facts::memory::MemoryAdmission::Enabled
+                    | maka_agent_facts::memory::MemoryAdmission::Disabled
+            ) {
+            match self
+                .capture_automatic_memory_epoch(
+                    id,
+                    &session.configuration,
+                    automatic_grant,
+                    master_epoch,
+                    pinned
+                        .as_ref()
+                        .map(|capture| capture.scopes.project.location.as_str()),
+                )
+                .await
+            {
+                Ok(epoch) => epoch,
+                Err(error) => {
+                    tracing::warn!(session=id, %error, "Automatic memory capture unavailable");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let memory = match pinned {
+            Some(capture) => self
+                .store
+                .data_writer()
+                .map_err(|e| e.to_string())?
+                .query(capture)
+                .await
+                .map_err(|e| e.to_string())?
+                .map(Arc::new),
+            None => None,
+        };
         let basis = CapturedRun {
+            automatic_memory_epoch,
             memory_admission,
             memory,
             mcp_revision: selected_catalog.revision.clone(),

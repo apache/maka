@@ -372,6 +372,23 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "setAutomaticMemory" => handler_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .set_automatic_memory(decode(input)?, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
+            "requestMemoryExtraction" => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    let _: RequestMemoryExtraction = decode(input)?;
+                    context.operation().ok_or("agent_mutation_required")?;
+                    owner
+                        .mark_automatic_memory(context.scope())
+                        .await?
+                        .complete(&context)
+                })
+            }
             "rememberConversation" => handler_rpc(&mut args, |owner, input, context| async move {
                 let request = decode(input)?;
                 let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -827,6 +844,13 @@ impl Handler for Agent {
                 )
             }),
             // automation
+            "automaticMemory" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .automatic_memory(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "memorySource" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.memory_source(decode(input)?, context.scope()).await?)
             }),

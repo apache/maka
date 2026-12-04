@@ -218,3 +218,49 @@ async fn prediction_settings_survive_reopening_the_store() {
     );
     reopened.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn automatic_memory_authority_orders_independent_connections_and_survives_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let owner = root(temp.path());
+    let reader = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let writer = ConfigurationStore::for_root(owner.clone()).await.unwrap();
+    let initial = reader.memory_authority().await.unwrap();
+    assert!(initial.enabled);
+    let initial_epoch = initial.epoch;
+
+    let policy = |enabled, agent_read_enabled| MemoryPolicy {
+        enabled,
+        agent_read_enabled,
+    };
+    let mut disable = Box::pin(writer.set_memory(0, policy(false, true)));
+    assert!(
+        disable
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    drop(initial);
+    disable.await.unwrap();
+    let disabled = reader.memory_authority().await.unwrap();
+    assert!(!disabled.enabled);
+    assert_ne!(disabled.epoch, initial_epoch);
+    let disabled_epoch = disabled.epoch;
+    drop(disabled);
+
+    writer.set_memory(1, policy(false, false)).await.unwrap();
+    assert_eq!(
+        reader.memory_authority().await.unwrap().epoch,
+        disabled_epoch
+    );
+    writer.set_memory(2, policy(true, false)).await.unwrap();
+    let epoch = reader.memory_authority().await.unwrap().epoch;
+    assert_ne!(epoch, disabled_epoch);
+    assert_ne!(epoch, initial_epoch);
+    reader.close().await.unwrap();
+    writer.close().await.unwrap();
+    let reopened = ConfigurationStore::for_root(owner).await.unwrap();
+    let current = reopened.memory_authority().await.unwrap();
+    assert!(current.enabled);
+    assert_eq!(epoch, current.epoch);
+}

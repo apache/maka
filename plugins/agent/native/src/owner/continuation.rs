@@ -204,7 +204,7 @@ impl Owner {
                 &session_id,
                 Some(preference),
                 operation.fingerprint.clone(),
-                crate::owner::send::PinCapture::NewRun,
+                crate::owner::send::PinCapture::Continuation,
                 parent,
             )
             .await?;

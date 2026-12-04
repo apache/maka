@@ -181,6 +181,9 @@ pub struct RunSpec {
         skip_serializing_if = "crate::memory::MemoryAdmission::is_unknown"
     )]
     pub memory_admission: crate::memory::MemoryAdmission,
+    /// Session authorization when this original request was frozen, including queued input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automatic_memory_epoch: Option<u64>,
     pub system_prompt: ContentRef,
     pub tool_selection: ContentRef,
     pub input: ContentRef,

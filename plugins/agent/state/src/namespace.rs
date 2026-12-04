@@ -1189,6 +1189,7 @@ mod tests {
         let req_run = PreparedRequest {
             id: RequestId("req-run".into()),
             message_id: "m-run".into(),
+            enqueue_memory_epoch: queued_spec.automatic_memory_epoch,
             spec: queued_spec.clone(),
             source: run_src_msg.reference().clone(),
             resources: empty_res.reference().clone(),
@@ -1197,6 +1198,7 @@ mod tests {
         let req_step = PreparedRequest {
             id: RequestId("req-step".into()),
             message_id: "m-step".into(),
+            enqueue_memory_epoch: queued_spec.automatic_memory_epoch,
             spec: queued_spec,
             source: step_src_msg.reference().clone(),
             resources: empty_res.reference().clone(),

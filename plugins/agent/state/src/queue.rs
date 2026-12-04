@@ -53,6 +53,9 @@ pub struct PreparedRequest {
     pub id: RequestId,
     pub message_id: String,
     pub spec: RunSpec,
+    /// Original enqueue grant. Edits can narrow the grant on the current spec.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enqueue_memory_epoch: Option<u64>,
     /// Exact RootSourceMessage, including trusted attribution and submission digest.
     pub source: ContentRef,
     /// Native-owned immutable resource recovery descriptors, never live handles.
