@@ -1075,6 +1075,17 @@ impl ApplicationHost {
         execute(owner, quick_tools::search_file_names(query)).await
     }
 
+    pub async fn file_search_folders(this: Instance<Self>) -> Result<Vec<String>, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, async {
+            tokio::task::spawn_blocking(file_search::personal_folders)
+                .await
+                .map_err(|err| err.to_string())
+        })
+        .await
+    }
+
     pub async fn scoped_file_search(
         this: Instance<Self>,
         query: String,
@@ -1141,9 +1152,22 @@ impl ApplicationHost {
     }
 
     pub async fn open_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
-        let owner = this.with(|host| host.owner.clone());
+        #[cfg(windows)]
+        {
+            drop(this);
+            nsh_core::element::open_path(path).await
+        }
+        #[cfg(not(windows))]
+        {
+            let owner = this.with(|host| host.owner.clone());
+            drop(this);
+            execute(owner, quick_tools::open_local_path(path)).await
+        }
+    }
+
+    pub async fn reveal_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
         drop(this);
-        execute(owner, quick_tools::open_local_path(path)).await
+        nsh_core::element::reveal_path(path).await
     }
 
     pub async fn clipboard_text_change(

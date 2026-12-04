@@ -270,6 +270,7 @@ pub async fn search_file_names(query: String) -> Result<Vec<String>, String> {
     Ok(document_paths(&output, &home))
 }
 
+#[cfg(not(windows))]
 pub async fn open_local_path(path: String) -> Result<(), String> {
     if !Path::new(&path).is_absolute() {
         return Err("Only absolute paths can be opened.".into());

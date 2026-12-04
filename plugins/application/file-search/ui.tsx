@@ -28,6 +28,7 @@ import {
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { UiError } from '../../../products/maka/workbench/app/text';
 import { createScopes, ScopeSettings, statusLabel } from './settings';
+import { pathLabel, supportsFileSearch } from './paths';
 import { afterKeyword } from '../../shared/quick-search';
 
 const keywords = () => localizedKeywords(['f', 'file'], 'launcher.keywords.file_search');
@@ -75,11 +76,9 @@ function FileSearch(props: {
     emptyMessage: () => hint(),
     items: () =>
       found().map((path): QuickItem => {
-        const slash = path.lastIndexOf('/');
         return {
           id: path,
-          title: path.slice(slash + 1),
-          detail: path.slice(0, slash).replace(/^\/Users\/[^/]+/, '~'),
+          ...pathLabel(path, platform.os),
           icon: 'file',
           source: tr('File'),
           action: tr('Open'),
@@ -87,6 +86,12 @@ function FileSearch(props: {
           run: () => void host.openLocalPath(path).then(input.close, input.report),
           actions: () =>
             Promise.resolve([
+              {
+                icon: 'folder',
+                title:
+                  platform.os === 'windows' ? tr('Show in File Explorer') : tr('Reveal in Finder'),
+                run: () => void host.revealLocalPath(path).then(input.close, input.report),
+              },
               {
                 icon: 'copy',
                 title: tr('Copy path'),
@@ -111,7 +116,7 @@ function FileSearch(props: {
 
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = context.application as ApplicationHost;
-  const settings = createScopes();
+  const settings = createScopes(host);
   return {
     exports: {
       preferences: {
@@ -122,7 +127,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         kind: 'view',
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
-          platform.os === 'macos' ? (
+          supportsFileSearch(platform.os) ? (
             <FileSearch input={input} host={host} settings={settings} />
           ) : null,
       },

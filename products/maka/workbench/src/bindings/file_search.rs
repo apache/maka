@@ -36,8 +36,37 @@ const PERSONAL: &[&str] = &[
     "Documents",
     "Pictures",
     "Music",
+    #[cfg(not(windows))]
     "Movies",
+    #[cfg(windows)]
+    "Videos",
 ];
+
+#[cfg(not(windows))]
+pub(super) fn personal_folders() -> Vec<String> {
+    PERSONAL
+        .iter()
+        .map(|name| format!("~/{name}"))
+        .chain(std::iter::once("~".into()))
+        .collect()
+}
+
+#[cfg(windows)]
+pub(super) fn personal_folders() -> Vec<String> {
+    [
+        dirs::download_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::picture_dir(),
+        dirs::audio_dir(),
+        dirs::video_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|path| path.into_os_string().into_string().ok())
+    .collect()
+}
+
 #[derive(Clone, JsObject)]
 pub struct ScopeStatus {
     pub root: String,
@@ -58,6 +87,7 @@ struct Entry {
 struct Listing {
     modified: Option<SystemTime>,
     entries: Vec<Entry>,
+    partial: bool,
 }
 #[derive(Default)]
 struct Catalog {
@@ -73,11 +103,46 @@ struct Scope {
 }
 static SCOPES: LazyLock<Mutex<HashMap<String, Arc<Scope>>>> = LazyLock::new(Default::default);
 
-fn read_listing(dir: &Path, home_remainder: bool) -> io::Result<Listing> {
-    let modified = fs::metadata(dir)?.modified().ok();
+fn excluded_directory(name: &str) -> bool {
+    const COMMON: &[&str] = &["node_modules", "target", "Caches", "__pycache__"];
+    #[cfg(windows)]
+    return COMMON
+        .iter()
+        .chain(&["AppData", "$RECYCLE.BIN", "System Volume Information"])
+        .any(|excluded| name.eq_ignore_ascii_case(excluded));
+    #[cfg(not(windows))]
+    COMMON.contains(&name)
+}
+
+fn directory_metadata(dir: &Path) -> io::Result<fs::Metadata> {
+    #[cfg(windows)]
+    {
+        let meta = fs::symlink_metadata(dir)?;
+        if crate::host::is_reparse_point(&meta) {
+            return Err(io::Error::other("Not scanning a reparse point"));
+        }
+        Ok(meta)
+    }
+    #[cfg(not(windows))]
+    fs::metadata(dir)
+}
+
+fn read_listing(
+    dir: &Path,
+    home_remainder: bool,
+    modified: Option<SystemTime>,
+) -> io::Result<Listing> {
     let mut entries = Vec::new();
+    let mut partial = false;
     for item in fs::read_dir(dir)? {
-        let item = item?;
+        let item = match item {
+            Ok(item) => item,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                partial = true;
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         let Ok(name) = item.file_name().into_string() else {
             continue;
         };
@@ -86,29 +151,40 @@ fn read_listing(dir: &Path, home_remainder: bool) -> io::Result<Listing> {
         {
             continue;
         }
-        let directory = match item.file_type() {
-            Ok(kind) => kind.is_dir(),
+        #[cfg(windows)]
+        let kind = item
+            .metadata()
+            .map(|meta| (!crate::host::is_reparse_point(&meta)).then(|| meta.file_type()));
+        #[cfg(not(windows))]
+        let kind = item.file_type().map(Some);
+        let directory = match kind {
+            Ok(Some(kind)) => kind.is_dir(),
+            Ok(None) => continue,
+            Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                partial = true;
+                continue;
+            }
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-        if directory
-            && matches!(
-                name.as_str(),
-                "node_modules" | "target" | "Caches" | "__pycache__"
-            )
-        {
+        if directory && excluded_directory(&name) {
             continue;
         }
         entries.push(Entry {
             lower: name.to_lowercase(),
             directory: directory
-                && ![".app", ".photoslibrary", ".bundle", ".framework"]
-                    .iter()
-                    .any(|suffix| name.ends_with(suffix)),
+                && (cfg!(windows)
+                    || ![".app", ".photoslibrary", ".bundle", ".framework"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix))),
             name,
         });
     }
-    Ok(Listing { modified, entries })
+    Ok(Listing {
+        modified,
+        entries,
+        partial,
+    })
 }
 
 fn failure(err: &io::Error) -> &'static str {
@@ -128,15 +204,20 @@ fn scan(scope: &Scope, root: &Path, home_remainder: bool) {
             return;
         }
         let old = scope.catalog.lock().unwrap().dirs.get(&dir).cloned();
-        let result = fs::metadata(&dir).and_then(|meta| {
+        let result = directory_metadata(&dir).and_then(|meta| {
             let modified = meta.modified().ok();
-            if let Some(old) = old.filter(|old| modified.is_some() && modified == old.modified) {
+            if let Some(old) =
+                old.filter(|old| !old.partial && modified.is_some() && modified == old.modified)
+            {
                 return Ok(old);
             }
-            read_listing(&dir, home_remainder && dir == root).map(Arc::new)
+            read_listing(&dir, home_remainder && dir == root, modified).map(Arc::new)
         });
         match result {
             Ok(list) => {
+                if list.partial {
+                    state = "partial";
+                }
                 for entry in &list.entries {
                     if entry.directory {
                         pending.push_back(dir.join(&entry.name));
@@ -163,6 +244,10 @@ fn scan(scope: &Scope, root: &Path, home_remainder: bool) {
 fn expand(raw: &str, home: &Path) -> Option<PathBuf> {
     if raw == "~" {
         return Some(home.to_owned());
+    }
+    #[cfg(windows)]
+    if let Some(path) = raw.strip_prefix(r"~\") {
+        return Some(home.join(path));
     }
     if let Some(path) = raw.strip_prefix("~/") {
         return Some(home.join(path));
@@ -196,7 +281,7 @@ fn collect(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
         let Some(root) = expand(&key, &home) else {
             continue;
         };
-        let meta = fs::metadata(&root);
+        let meta = directory_metadata(&root);
         let mut catalog = scope.catalog.lock().unwrap();
         if let Err(err) = meta {
             catalog.dirs.clear();
@@ -274,15 +359,21 @@ fn collect(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
             }
         }
     }
-    let mut volumes = Vec::new();
-    if let Ok(entries) = fs::read_dir("/Volumes") {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir()) {
-                volumes.push(entry.path().to_string_lossy().into_owned());
+    #[cfg(target_os = "macos")]
+    let volumes = {
+        let mut volumes = Vec::new();
+        if let Ok(entries) = fs::read_dir("/Volumes") {
+            for entry in entries.flatten() {
+                if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                    volumes.push(entry.path().to_string_lossy().into_owned());
+                }
             }
         }
-    }
-    volumes.sort();
+        volumes.sort();
+        volumes
+    };
+    #[cfg(not(target_os = "macos"))]
+    let volumes = Vec::new();
     Ok(SearchResult {
         paths: matches
             .into_iter()
@@ -352,6 +443,49 @@ mod tests {
         assert_eq!(settled("port", &[key]).paths.len(), 1);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn windows_scopes_skip_private_directories_and_junctions_even_on_refresh() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("Documents");
+        fs::create_dir(&root).unwrap();
+        assert_eq!(expand(r"~\Documents", temp.path()), Some(root.clone()));
+        for name in [
+            "appdata",
+            "$Recycle.Bin",
+            "System Volume Information",
+            "NODE_MODULES",
+        ] {
+            fs::create_dir(root.join(name)).unwrap();
+        }
+        let child = root.join("资料");
+        fs::create_dir(&child).unwrap();
+        let scope = Scope::default();
+        scan(&scope, &root, false);
+        let first = scope.catalog.lock().unwrap().dirs[&root].clone();
+        assert_eq!(first.entries.len(), 1);
+        scan(&scope, &root, false);
+        assert!(Arc::ptr_eq(
+            &first,
+            &scope.catalog.lock().unwrap().dirs[&root]
+        ));
+
+        fs::remove_dir(&child).unwrap();
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/d", "/c", "mklink", "/J"])
+                .arg(&child)
+                .arg(&root)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(directory_metadata(&child).is_err());
+        scan(&scope, &root, false);
+        assert_eq!(scope.catalog.lock().unwrap().dirs.len(), 1);
+        fs::remove_dir(child).unwrap();
+    }
+
     #[test]
     fn home_remainder_excludes_independently_selectable_and_private_folders() {
         let temp = tempfile::tempdir().unwrap();
@@ -365,7 +499,7 @@ mod tests {
         ] {
             fs::create_dir(temp.path().join(name)).unwrap();
         }
-        let list = read_listing(temp.path(), true).unwrap();
+        let list = read_listing(temp.path(), true, None).unwrap();
         assert_eq!(
             list.entries.iter().map(|e| &e.name).collect::<Vec<_>>(),
             ["Projects"]
