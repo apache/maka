@@ -94,8 +94,8 @@ pub use windows;
 pub use crate::app::set_root;
 pub use crate::{
     app::{
-        AppOptions, AppSource, AppView, debug_output, fatal_error, quit_app, run_app,
-        run_app_with_config, set_components, set_ui_sets, with_running_view,
+        AppOptions, AppSource, AppView, WindowModifiers, debug_output, fatal_error, quit_app,
+        run_app, run_app_with_config, set_components, set_ui_sets, with_running_view,
     },
     compose::Placement,
     image::AssetBase,

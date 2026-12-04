@@ -116,6 +116,23 @@ pub enum AppSource {
     DevServer(String),
 }
 
+/// Observes the modifiers of one named app window. Losing the keyboard clears them.
+#[derive(Clone)]
+pub struct WindowModifiers {
+    /// The declarative window id.
+    pub id: String,
+    /// Runs on the UI thread, without consuming the key.
+    pub changed: Arc<dyn Fn(nsh_core::keymap::Modifiers) + Send + Sync>,
+}
+
+impl std::fmt::Debug for WindowModifiers {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WindowModifiers")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Options of an [`AppView`] and [`run_app`].
 #[derive(Debug, Clone)]
 pub struct AppOptions {
@@ -157,6 +174,8 @@ pub struct AppOptions {
     /// The native components apps can use (`nsh/native`); shared by the
     /// views made with these options. See [`AppView::register_component`].
     pub components: crate::native::Components,
+    /// The embedding app's optional window-local modifier observer.
+    pub window_modifiers: Option<WindowModifiers>,
     /// The app's appearance until it sets one (`nsh.json` `"appearance"`,
     /// which the bundle sets again when it starts): known before the
     /// first frame, the window opens in it rather than flashing the
@@ -240,6 +259,7 @@ impl Default for AppOptions {
             transparent: false,
             skip_taskbar: false,
             components: Default::default(),
+            window_modifiers: None,
             appearance: Appearance::System,
             limits: Limits::default(),
             data_dir: None,
@@ -321,6 +341,9 @@ impl AppView {
         }
         register_app_components(&options.components);
         surface.native.set_components(options.components.clone());
+        if let Some(observer) = options.window_modifiers.clone() {
+            let _ = surface.window_modifiers.set(observer);
+        }
         surface.native.set_app_id(&options.app_id);
         let transparent = options.transparent && parent.is_none();
         let composed = (composed || transparent) && parent.is_none();

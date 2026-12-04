@@ -395,6 +395,13 @@ fn open(surface: &Rc<Surface>, view: &NshView, open: &OpenWindow) {
         Ok(hwnd) => hwnd,
         Err(err) => return log::error!("window: cannot create a window: {err}"),
     };
+    if let Some(observer) = surface
+        .window_modifiers
+        .get()
+        .filter(|watch| watch.id == options.id)
+    {
+        crate::window::observe_modifiers(hwnd, observer.clone());
+    }
     let composition = if composed {
         match crate::compose::Composition::new(hwnd) {
             Ok(c) => Some(c),

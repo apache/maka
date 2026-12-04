@@ -47,6 +47,7 @@ import type {
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { roomResult } from './roomMessage';
 import { createQuickQuestion, type QuickThread } from './quickQuestion';
+import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
 import { dictationPreferences } from './dictationPreferences';
@@ -392,6 +393,7 @@ export function Launcher(props: {
   usage: UsageStore;
   visible(): boolean;
   focused(): boolean;
+  commandHeld(): boolean;
   overlay: Signal<boolean>;
   listenOnOpen: Signal<VoiceRequest>;
   history(): string[];
@@ -414,26 +416,8 @@ export function Launcher(props: {
       if (props.visible()) popup.focus();
     });
   }
-  const commandHeld = signal(false);
-  if (platform.os === 'macos') {
-    let awaitingInitial = true;
-    const off = shell.on('quickLauncher.commandChanged', (held: boolean) => {
-      awaitingInitial = false;
-      commandHeld.set(held);
-    });
-    void shell
-      .call<boolean>('quickLauncher.commandHeld', {})
-      .then((held) => {
-        if (awaitingInitial) commandHeld.set(held);
-      })
-      .catch(() => {});
-    cleanup(() => {
-      awaitingInitial = false;
-      off();
-    });
-  }
   const shortcut = (index: number) =>
-    commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
+    props.commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
   const { query, failure, selection } = props;
   const problem = () => failure() ?? props.usage.failure();
 
@@ -667,7 +651,7 @@ export function Launcher(props: {
     if (row) executeRow(row);
     refocus();
   };
-  /** Cmd+1 to Cmd+9 run the row with that number, counting from the top. */
+  /** Mod+1 to Mod+9 run the row with that number, counting from the top. */
   const runNumbered = (index: number) => {
     const row = rows()[index];
     if (!row) return;
@@ -1483,6 +1467,16 @@ export function QuickLauncher(
     else ++loadingLibrary;
   });
   const editor = signal<QuickTextEditor | null>(null);
+  const focused = () => props.opened() && !panelBlurred();
+  const commandHeld = signal(false);
+  if (supportsLauncherCommand(platform.os)) {
+    const watcher = watchLauncherCommand(shell, (held) => commandHeld.set(held), false);
+    cleanup(watcher.close);
+    effect(() =>
+      watcher.focus(focused() && quick.enabled() && !reading() && !props.conversing() && !editor()),
+    );
+  }
+
   const enter = (entry: ToolEntry, text: string) =>
     batch(() => {
       const previous = tool()?.previous ?? {
@@ -1771,7 +1765,8 @@ export function QuickLauncher(
                         quick={quick}
                         usage={usage}
                         visible={props.opened}
-                        focused={() => props.opened() && !panelBlurred()}
+                        focused={focused}
+                        commandHeld={commandHeld}
                         listenOnOpen={listenOnOpen}
                         query={query}
                         failure={failure}

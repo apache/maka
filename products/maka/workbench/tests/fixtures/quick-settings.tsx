@@ -104,6 +104,7 @@ function Fixture() {
           when={!launcher()}
           else={
             <Launcher
+              commandHeld={() => false}
               quick={quick}
               visible={() => true}
               focused={() => false}
