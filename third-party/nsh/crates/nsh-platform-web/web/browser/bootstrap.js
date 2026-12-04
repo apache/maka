@@ -2772,7 +2772,7 @@
 		imports(memory) {
 			const encoder = new TextEncoder();
 			const decoder = new TextDecoder();
-			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;

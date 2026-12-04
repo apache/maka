@@ -44,10 +44,74 @@ import {
 import { errorMessage, UiError } from './text';
 
 const PAGE_SIZE = 32;
-type Window = {
+export type RootCatalogWindow = {
   page: { revision: string; after: string | null };
   sessions: CatalogSession[];
+  /** Number of leading sessions fetched authoritatively for `page.revision`. */
+  fetchedCount: number;
+  /** Number of sessions belonging to the head page of `page.revision`. */
+  headSize: number;
 };
+
+/**
+ * Merges a fresh head-page update from the live catalog subscription while preserving
+ * already-loaded tail pages beyond Page 1, avoiding unmount/remount storms and redundant
+ * `agent:list` fetches on every revision bump.
+ */
+export function mergeRootCatalogHead(
+  previous: RootCatalogWindow | undefined,
+  page: { revision: string; after: string | null; sessions: CatalogSession[] },
+): RootCatalogWindow {
+  if (!previous || page.after === null || previous.sessions.length <= previous.headSize) {
+    return {
+      page,
+      sessions: page.sessions,
+      fetchedCount: page.sessions.length,
+      headSize: page.sessions.length,
+    };
+  }
+  const headIds = new Set(page.sessions.map((session) => session.id));
+  const preservedTail = previous.sessions
+    .slice(previous.headSize)
+    .filter((session) => !headIds.has(session.id));
+  return {
+    page,
+    sessions: preservedTail.length > 0 ? [...page.sessions, ...preservedTail] : page.sessions,
+    fetchedCount: page.sessions.length,
+    headSize: page.sessions.length,
+  };
+}
+
+/**
+ * Appends an authoritative `after` page onto the current revision prefix while retaining
+ * any deduplicated tail pages that still follow `next` when `next.after !== null`.
+ */
+export function mergeRootCatalogPage(
+  previous: RootCatalogWindow,
+  next: { revision: string; after: string | null; sessions: CatalogSession[] },
+): RootCatalogWindow {
+  const authoritative = [...previous.sessions.slice(0, previous.fetchedCount), ...next.sessions];
+  if (next.after === null || previous.sessions.length <= previous.fetchedCount) {
+    return {
+      page: next,
+      sessions: authoritative,
+      fetchedCount: authoritative.length,
+      headSize: previous.headSize,
+    };
+  }
+  const authIds = new Set(authoritative.map((session) => session.id));
+  const remainingTail = previous.sessions
+    .slice(previous.fetchedCount)
+    .filter((session) => !authIds.has(session.id));
+  return {
+    page: next,
+    sessions: remainingTail.length > 0 ? [...authoritative, ...remainingTail] : authoritative,
+    fetchedCount: authoritative.length,
+    headSize: previous.headSize,
+  };
+}
+
+type Window = RootCatalogWindow;
 type RootRead = {
   root: RootInfo;
   filter: AgentSessionFilter;
@@ -190,7 +254,12 @@ export function createRootCatalog(
         if (!owns(read)) return;
       }
       if (result.reply.kind !== 'ready') {
-        read.window = { page: { revision: 'mirror', after: null }, sessions: [] };
+        read.window = {
+          page: { revision: 'mirror', after: null },
+          sessions: [],
+          fetchedCount: 0,
+          headSize: 0,
+        };
         publish();
         return;
       }
@@ -202,6 +271,8 @@ export function createRootCatalog(
       read.window = {
         page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
         sessions,
+        fetchedCount: sessions.length,
+        headSize: sessions.length,
       };
       read.catalogError = undefined;
     } catch (reason) {
@@ -226,7 +297,7 @@ export function createRootCatalog(
         if (!owns(read)) return;
         if (page === null) throw new UiError('Conversation updates ended. Refresh to reconnect.');
         if (read.window?.page.revision === page.revision) continue;
-        read.window = { page, sessions: page.sessions };
+        read.window = mergeRootCatalogHead(read.window, page);
         read.catalogError = undefined;
         read.cursors.clear();
         publish();
@@ -317,16 +388,24 @@ export function createRootCatalog(
         if (!current()) return;
         if (reply.kind !== 'ready') {
           read.mirrorCursor = null;
-          read.window = { page: { revision: 'mirror', after: null }, sessions: previous.sessions };
+          read.window = {
+            page: { revision: 'mirror', after: null },
+            sessions: previous.sessions,
+            fetchedCount: previous.sessions.length,
+            headSize: previous.headSize,
+          };
           return;
         }
         const value = reply.value as MirrorSessions;
         read.mirrorCursor = value.nextCursor;
         const base = restarted ? [] : previous.sessions;
         const added = toMirroredSessions(read, value.sessions, base.length);
+        const sessions = [...base, ...added];
         read.window = {
           page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
-          sessions: [...base, ...added],
+          sessions,
+          fetchedCount: sessions.length,
+          headSize: restarted ? added.length : previous.headSize,
         };
       } catch (reason) {
         if (current()) read.catalogError = reason;
@@ -355,7 +434,7 @@ export function createRootCatalog(
       )
         throw new UiError('Conversation paging did not advance. Refresh to continue.');
       read.cursors.add(cursor);
-      read.window = { page: next, sessions: [...previous.sessions, ...next.sessions] };
+      read.window = mergeRootCatalogPage(previous, next);
     } catch (reason) {
       if (!current()) return;
       if (errorMessage(reason).endsWith('agent_catalog_changed')) read.superseded = previous;

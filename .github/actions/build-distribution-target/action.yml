@@ -61,7 +61,10 @@ runs:
 
     - name: Update Rust
       shell: bash
-      run: rustup update stable --no-self-update
+      run: |
+        rustup update stable --no-self-update
+        rustup target add wasm32-unknown-unknown
+        rustup component add llvm-tools
 
     - uses: actions/setup-python@v7
       with:

@@ -277,3 +277,134 @@ test('catalog updates referencing an unknown project id reload projects once wit
   await flush();
   assert.equal(harness.projectReads, 2);
 });
+
+test('page-1-only catalog updates do not trigger background list queries when new sessions shift the tail', async () => {
+  const listCalls = [];
+  const harness = setup();
+  const baseQuery = harness.host.query;
+  harness.host.query = async (endpoint, method, input) => {
+    if (method === 'list') {
+      listCalls.push(input);
+      throw new Error('unexpected agent:list call for page-1-only catalog');
+    }
+    return baseQuery(endpoint, method, input);
+  };
+
+  const browser = createBrowsing(harness.host);
+  await flush();
+
+  harness.streams[0].push({
+    revision: 'rev-1',
+    sessions: [session('s1'), session('s2')],
+    needsYouCount: 0,
+    before: null,
+    after: 'cursor-2',
+  });
+  await flush();
+  assert.deepEqual(
+    browser.sessions().map((entry) => entry.id),
+    ['s1', 's2'],
+  );
+
+  // A brand-new session s0 pushes s2 onto Page 2; without an explicit loadMore(),
+  // browsing stays on Page 1 and sends zero agent:list queries.
+  harness.streams[0].push({
+    revision: 'rev-2',
+    sessions: [session('s0'), session('s1')],
+    needsYouCount: 0,
+    before: null,
+    after: 'cursor-1',
+  });
+  await flush();
+  assert.deepEqual(
+    browser.sessions().map((entry) => entry.id),
+    ['s0', 's1'],
+  );
+  assert.equal(listCalls.length, 0);
+});
+
+test('loadMore racing with agent_catalog_changed on page 1 extends by one page on the next revision', async () => {
+  const listCalls = [];
+  const harness = setup();
+  const baseQuery = harness.host.query;
+  harness.host.query = async (endpoint, method, input) => {
+    if (method === 'list') {
+      listCalls.push(input.position);
+      if (input.position.kind === 'after' && input.position.revision === 'rev-1') {
+        throw new Error('agent_catalog_changed');
+      }
+      if (input.position.kind === 'after' && input.position.revision === 'rev-2') {
+        return {
+          revision: 'rev-2',
+          sessions: [session('s3'), session('s4')],
+          needsYouCount: 0,
+          before: null,
+          after: 'cursor-4',
+        };
+      }
+      if (input.position.kind === 'at' && input.position.cursor === 's4') {
+        return {
+          revision: 'rev-3',
+          sessions: [session('s3'), session('s4')],
+          needsYouCount: 0,
+          before: null,
+          after: 'cursor-4',
+        };
+      }
+      if (input.position.kind === 'after' && input.position.revision === 'rev-3') {
+        return {
+          revision: 'rev-3',
+          sessions: [session('s3'), session('s4')],
+          needsYouCount: 0,
+          before: null,
+          after: 'cursor-4',
+        };
+      }
+    }
+    return baseQuery(endpoint, method, input);
+  };
+
+  const browser = createBrowsing(harness.host);
+  await flush();
+
+  harness.streams[0].push({
+    revision: 'rev-1',
+    sessions: [session('s1'), session('s2')],
+    needsYouCount: 0,
+    before: null,
+    after: 'cursor-2',
+  });
+  await flush();
+
+  const status = await browser.loadMore();
+  assert.equal(status, 'waiting');
+
+  // Next catalog revision honors the pending extend by fetching exactly one additional page.
+  harness.streams[0].push({
+    revision: 'rev-2',
+    sessions: [session('s0'), session('s1')],
+    needsYouCount: 0,
+    before: null,
+    after: 'cursor-1',
+  });
+  await flush();
+  assert.deepEqual(
+    browser.sessions().map((entry) => entry.id),
+    ['s0', 's1', 's3', 's4'],
+  );
+  assert.equal(listCalls.length, 2);
+
+  // Subsequent updates preserve the user's extended boundary (s4).
+  harness.streams[0].push({
+    revision: 'rev-3',
+    sessions: [session('s0', 'Updated'), session('s1')],
+    needsYouCount: 0,
+    before: null,
+    after: 'cursor-1',
+  });
+  await flush();
+  assert.deepEqual(
+    browser.sessions().map((entry) => entry.id),
+    ['s0', 's1', 's3', 's4'],
+  );
+});
