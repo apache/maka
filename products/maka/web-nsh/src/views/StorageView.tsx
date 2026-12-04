@@ -377,6 +377,12 @@ export function StorageView() {
         <SettingsProblem message={error()} retry={() => void load()} />
       </If>
 
+      <If when={loading() && overview() === null && !error()}>
+        <SettingsSection title={tr('Storage')}>
+          <SettingsRow label={tr('Loading…')} tone="muted" />
+        </SettingsSection>
+      </If>
+
       <If when={overview() !== null}>
         <SettingsSection title={tr('Storage')}>
           <SettingsRow

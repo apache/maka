@@ -88,7 +88,6 @@ import {
 } from './chrome';
 import {
   createPreviewDialog,
-  createSidebarHover,
   Workbench,
   canDockBrowser,
   canDockPreview,
@@ -1147,8 +1146,6 @@ function App(
       });
     },
     sidebarShown: sidebarExpanded,
-    sidebarHover: (inside) => sidebarHover.hover(inside),
-    suppressSidebarHover: () => sidebarHover.suppressUntilExit(),
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
     previewDocked: () =>
       sideCardBudget() > 0 ||
@@ -1188,9 +1185,6 @@ function App(
   };
   const conversationSidebarDocked = () =>
     sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
-  const sidebarHover = createSidebarHover(
-    () => !conversationSidebarDocked() && conversationPaneVisible() && !blocked(),
-  );
   const topChromeSidebar = createTopChromeSidebar({
     mode: workspaceMode,
     blocked,
@@ -1200,27 +1194,12 @@ function App(
       showComputers() && !canDockBrowser(previewShown(), sideCardBudget())
         ? {
             shown: computersDialog,
-            toggle: () => {
-              sidebarHover.close();
-              computersDialog.set(!computersDialog());
-            },
-            hover: (inside) => {
-              if (!computersDialog() || !inside) sidebarHover.hover(inside);
-            },
+            toggle: () => computersDialog.set(!computersDialog()),
           }
         : null,
     fallback: {
       shown: conversationSidebarDocked,
-      hover: (inside) => sidebarHover.hover(inside),
-      toggle: (options) => {
-        if (sidebarExpanded()) {
-          if (options?.suppressHover) sidebarHover.suppressUntilExit();
-          sidebarExpanded.set(false);
-        } else {
-          sidebarHover.close();
-          sidebarExpanded.set(true);
-        }
-      },
+      toggle: () => sidebarExpanded.set(!sidebarExpanded()),
     },
   });
   const switchWorkspace = (mode: 'conversations' | 'rooms') => {
@@ -1420,7 +1399,7 @@ function App(
       openRooms={openRemoteRooms}
     />
   );
-  const fleetSidebar = (temporary?: boolean, dialog?: boolean) => (
+  const fleetSidebar = (dialog?: boolean) => (
     <RootSidebar
       roots={roots}
       catalog={rootCatalog}
@@ -1480,8 +1459,6 @@ function App(
       }}
       toggle={shell.hideSidebar}
       dialog={dialog}
-      pin={temporary ? shell.showSidebar : undefined}
-      suppressHover={sidebarHover.suppressUntilExit}
     />
   );
   cleanup(
@@ -1537,11 +1514,7 @@ function App(
             </Text>
           </View>
           <If when={!settingsOpened()}>
-            <SidebarToggle
-              expanded={topChromeSidebar.shown()}
-              hover={topChromeSidebar.hover}
-              toggle={topChromeSidebar.toggle}
-            />
+            <SidebarToggle expanded={topChromeSidebar.shown()} toggle={topChromeSidebar.toggle} />
           </If>
           <View style={{ flex: 1, minWidth: 0 }} />
         </View>
@@ -1571,7 +1544,6 @@ function App(
         <Workbench
           expanded={sidebarExpanded}
           closeDrawer={() => sidebarExpanded.set(false)}
-          sidebarHover={sidebarHover}
           previewShown={previewShown}
           previewFullscreen={previewFullscreen}
           togglePreviewFullscreen={() => {
@@ -1583,7 +1555,7 @@ function App(
           closePreview={closePreview}
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
-          navigation={(temporary) => (
+          navigation={() => (
             <If
               when={showComputers()}
               else={runtime.renderView(
@@ -1593,14 +1565,11 @@ function App(
                   shell,
                   openRooms: () => void switchWorkspace('rooms'),
                   openComputers,
-                  suppressSidebarHover: sidebarHover.suppressUntilExit,
-                  holdSidebarHover: temporary ? sidebarHover.hold : undefined,
-                  pinSidebar: temporary ? shell.showSidebar : undefined,
                 },
                 { loading: () => <SidebarListSkeleton /> },
               )}
             >
-              {fleetSidebar(temporary)}
+              {fleetSidebar()}
             </If>
           )}
           preview={(docked) =>
@@ -1871,7 +1840,7 @@ function App(
       <If when={computersDialog()}>
         <ModalDialog size="form" height={560} onCancel={() => computersDialog.set(false)}>
           <DialogHeader title={tr('All computers')} />
-          {fleetSidebar(false, true)}
+          {fleetSidebar(true)}
           <DialogFooter>
             <InteractionAction label={tr('Close')} onPress={() => computersDialog.set(false)} />
           </DialogFooter>

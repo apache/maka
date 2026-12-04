@@ -453,9 +453,25 @@ export function createRootCatalog(
   function identifyCheckouts() {
     if (!alive || !active() || filter() !== 'all') return;
     for (const { ref, session } of merged().rows) {
-      if (sources.get(ref.rootId)?.mirrored) continue;
-      const key = checkoutKey(ref.rootId, checkoutPath(session));
-      if (identities.has(key) || inFlight.has(key)) continue;
+      const read = sources.get(ref.rootId);
+      if (read?.mirrored) continue;
+      const rawPath = checkoutPath(session);
+      const projectPath =
+        session.workspace.projectId != null
+          ? (read?.projects?.find((project) => project.reference.id === session.workspace.projectId)
+              ?.path ?? null)
+          : null;
+      const projectKey = projectPath !== null ? checkoutKey(ref.rootId, projectPath) : null;
+      const key = checkoutKey(ref.rootId, rawPath);
+      if (
+        identities.has(key) ||
+        inFlight.has(key) ||
+        (projectKey !== null &&
+          projectKey !== key &&
+          (identities.get(projectKey) != null || inFlight.has(projectKey)))
+      ) {
+        continue;
+      }
       inFlight.add(key);
       void rootClient(ref.rootId)
         .query('agent', 'gitRevisions', { sessionId: ref.sessionId })
@@ -465,6 +481,7 @@ export function createRootCatalog(
           if (!alive) return;
           const identity = remote ? normalizeRepositoryIdentity(remote) : null;
           identities.set(key, identity);
+          if (projectKey !== null && identity !== null) identities.set(projectKey, identity);
           for (const { path } of result?.worktrees ?? [])
             identities.set(checkoutKey(ref.rootId, path), identity);
         })

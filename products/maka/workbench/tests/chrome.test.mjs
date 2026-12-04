@@ -152,7 +152,7 @@ test('Header suppresses SidebarToggle on main panes under topChromeBar but keeps
   assert.equal(mac.headerShowsSidebarToggle({ navigationDocked: false, expanded: true }), true);
 });
 
-test('top chrome sidebar controller routes narrow-window drawer toggling, blocked guard, hover-peek, and Rooms mode', async (t) => {
+test('top chrome sidebar controller routes narrow-window drawer toggling, blocked guard, and Rooms mode', async (t) => {
   const chrome = await loadChrome(t, {
     platform: { os: 'windows', desktop: true, idiom: 'desktop' },
     titleBar: { left: 0, right: 138, height: 38 },
@@ -171,19 +171,17 @@ test('top chrome sidebar controller routes narrow-window drawer toggling, blocke
     blocked: () => blocked,
     conversations: () => ({
       shown: () => convDrawerOpen,
-      toggle: (options) => {
+      toggle: () => {
         convDrawerOpen = !convDrawerOpen;
-        events.push(['conv:toggle', convDrawerOpen, Boolean(options?.suppressHover)]);
+        events.push(['conv:toggle', convDrawerOpen]);
       },
-      hover: (inside) => events.push(['conv:hover', inside]),
     }),
     rooms: () => ({
       shown: () => roomDrawerOpen,
-      toggle: (options) => {
+      toggle: () => {
         roomDrawerOpen = !roomDrawerOpen;
-        events.push(['room:toggle', roomDrawerOpen, Boolean(options?.suppressHover)]);
+        events.push(['room:toggle', roomDrawerOpen]);
       },
-      hover: (inside) => events.push(['room:hover', inside]),
     }),
     computersDrawer: () =>
       useComputersDrawer
@@ -193,46 +191,35 @@ test('top chrome sidebar controller routes narrow-window drawer toggling, blocke
               computersOpen = !computersOpen;
               events.push(['computers:toggle', computersOpen]);
             },
-            hover: (inside) => events.push(['computers:hover', inside]),
           }
         : null,
     fallback: {
       shown: () => false,
       toggle: () => events.push(['fallback:toggle']),
-      hover: (inside) => events.push(['fallback:hover', inside]),
     },
   });
 
-  // Narrow conversation window: hover triggers peek, click opens floating drawer with suppressHover=true
+  // Narrow conversation window: click opens floating drawer
   assert.equal(controller.shown(), false);
-  controller.hover(true);
   controller.toggle();
   assert.equal(controller.shown(), true);
-  assert.deepEqual(events, [
-    ['conv:hover', true],
-    ['conv:toggle', true, true],
-  ]);
+  assert.deepEqual(events, [['conv:toggle', true]]);
 
   // Blocked guard prevents toggling while blocked
   blocked = true;
   controller.toggle();
   assert.equal(controller.shown(), true);
   blocked = false;
-  controller.hover(false);
   controller.toggle();
   assert.equal(controller.shown(), false);
 
-  // Switching to Rooms routes both hover-peek and toggle exclusively to RoomView
+  // Switching to Rooms routes toggle exclusively to RoomView
   events.length = 0;
   mode = 'rooms';
   assert.equal(controller.shown(), false);
-  controller.hover(true);
   controller.toggle();
   assert.equal(controller.shown(), true);
-  assert.deepEqual(events, [
-    ['room:hover', true],
-    ['room:toggle', true, true],
-  ]);
+  assert.deepEqual(events, [['room:toggle', true]]);
 
   // Narrow computers drawer takes precedence in conversations mode
   events.length = 0;
