@@ -19,6 +19,10 @@
 
 import type { host } from 'nsh';
 
+export function supportsLauncherCommand(os: string) {
+  return os === 'macos' || os === 'windows';
+}
+
 // Keep consuming host events while inactive; only a focused launcher owns hints.
 export function watchLauncherCommand(
   shell: Pick<typeof host, 'call' | 'on'>,

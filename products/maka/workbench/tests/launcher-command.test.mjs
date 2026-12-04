@@ -19,7 +19,13 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { watchLauncherCommand } from '../app/launcherCommand.ts';
+import { supportsLauncherCommand, watchLauncherCommand } from '../app/launcherCommand.ts';
+
+test('macOS and Windows both use the persistent launcher command watcher', () => {
+  assert.equal(supportsLauncherCommand('macos'), true);
+  assert.equal(supportsLauncherCommand('windows'), true);
+  assert.equal(supportsLauncherCommand('linux'), false);
+});
 
 function open(active = true) {
   const requests = [];
