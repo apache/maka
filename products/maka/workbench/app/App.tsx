@@ -92,6 +92,7 @@ import {
   Workbench,
   canDockBrowser,
   canDockPreview,
+  isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
 } from './Workbench';
@@ -276,7 +277,17 @@ function App(
     const root = target();
     return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
   };
-  const sidebarExpanded = signal(saved?.sidebarExpanded ?? true);
+  const sidebarExpanded = signal(
+    saved?.sidebarExpanded ?? !(platform.os === 'web' && isCompactViewport()),
+  );
+  let wasCompact = isCompactViewport();
+  effect(() => {
+    const compactNow = isCompactViewport();
+    if (compactNow && !wasCompact && untracked(sidebarExpanded)) {
+      sidebarExpanded.set(false);
+    }
+    wasCompact = compactNow;
+  });
   const workspaceMode = computed(() =>
     selection().kind === 'room' ? ('rooms' as const) : ('conversations' as const),
   );
@@ -1420,10 +1431,12 @@ function App(
       choose={selectComputer}
       open={(ref) => {
         computersDialog.set(false);
+        if (isCompactViewport()) sidebarExpanded.set(false);
         void openScoped(ref);
       }}
       newConversation={() => {
         computersDialog.set(false);
+        if (isCompactViewport()) sidebarExpanded.set(false);
         newScoped();
       }}
       creating={targetCreating}
@@ -1557,6 +1570,7 @@ function App(
       <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'conversations'}>
         <Workbench
           expanded={sidebarExpanded}
+          closeDrawer={() => sidebarExpanded.set(false)}
           sidebarHover={sidebarHover}
           previewShown={previewShown}
           previewFullscreen={previewFullscreen}
@@ -1658,7 +1672,7 @@ function App(
             />
           </If>
         </Workbench>
-        <If when={!shell.sidebarDocked()}>
+        <If when={!shell.sidebarDocked() && !isCompactViewport() && platform.os !== 'web'}>
           <View style={{ alignItems: 'flex-end', paddingHorizontal: 8, paddingBottom: 4 }}>
             <InteractionAction label={tr('All computers')} onPress={openComputers} />
           </View>

@@ -415,7 +415,7 @@ async function withProduct(root, action, options) {
     run(
       process.execPath,
       [
-        'products/maka/web/scripts/build.mjs',
+        'products/maka/web-nsh/scripts/build.mjs',
         '--outDir',
         join(stage, 'web-dist'),
         '--inputsOut',

@@ -195,6 +195,7 @@ import {
 import { workspaceSessions } from '../../../../products/maka/workbench/app/sessionNesting';
 import { sidebarPreferences } from '../../../../products/maka/workbench/app/sidebarPreferences';
 import { Automations } from '../../../../products/maka/workbench/app/Automations';
+import { isCompactViewport } from '../../../../products/maka/workbench/app/Workbench';
 import {
   WorkspaceBrowser,
   type WorkspaceBrowserProps,
@@ -977,7 +978,7 @@ export function createConversationUi(
         browserFocus.set(true);
         return;
       }
-      if (shell()?.sidebarDocked()) {
+      if (shell()?.sidebarDocked() || isCompactViewport()) {
         overlay.set(null);
         sidebarExpanded.set(true);
         browserFocus.set(true);
@@ -2404,7 +2405,8 @@ export function createConversationUi(
     handle()?.focus();
   };
   const sidebarShown = () =>
-    overlay()?.kind === 'sessions' || (sidebarExpanded() && (shell()?.sidebarDocked() ?? false));
+    overlay()?.kind === 'sessions' ||
+    (sidebarExpanded() && ((shell()?.sidebarDocked() ?? false) || isCompactViewport()));
   const toggleSidebar = (request: {
     sessionId: string | null;
     expanded: boolean;
