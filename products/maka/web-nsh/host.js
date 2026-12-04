@@ -26,17 +26,7 @@ function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-function base64ToBytes(b64) {
-  const binary = atob(b64);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) {
-    bytes[i] = binary.charCodeAt(i);
-  }
-  return bytes;
-}
-
 export async function createHost(player) {
-  const blobUrls = new Set();
   const onHashChange = () => {
     player.hostEvent('hashChanged', { hash: location.hash || '' });
   };
@@ -148,19 +138,6 @@ export async function createHost(player) {
           }
           return true;
         }
-        case 'createBlobUrl': {
-          const bytes = base64ToBytes(String(args?.dataBase64 || ''));
-          const url = URL.createObjectURL(
-            new Blob([bytes], { type: String(args?.mimeType || 'application/octet-stream') }),
-          );
-          blobUrls.add(url);
-          return url;
-        }
-        case 'revokeBlobUrl': {
-          const url = String(args?.url || '');
-          if (blobUrls.delete(url)) URL.revokeObjectURL(url);
-          return true;
-        }
         default:
           throw new Error(`unknown web host method: ${name}`);
       }
@@ -170,8 +147,6 @@ export async function createHost(player) {
       window.removeEventListener('hashchange', onHashChange);
       window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
-      for (const url of blobUrls) URL.revokeObjectURL(url);
-      blobUrls.clear();
     },
   };
 }

@@ -78,6 +78,26 @@ if (llvmDir) {
   const pathKey = Object.keys(env).find((key) => key.toLowerCase() === 'path') ?? 'PATH';
   env[pathKey] = `${llvmDir}${sep}${env[pathKey] || ''}`;
 }
+if (process.platform === 'darwin' && !env.CC_wasm32_unknown_unknown) {
+  const probe = spawnSync(
+    'clang',
+    ['--target=wasm32-unknown-unknown', '-x', 'c', '-c', '/dev/null', '-o', '/dev/null'],
+    { stdio: 'ignore', env },
+  );
+  if (probe.status !== 0) {
+    for (const candidate of ['/opt/homebrew/opt/llvm/bin', '/usr/local/opt/llvm/bin']) {
+      const clangBin = join(candidate, 'clang');
+      if (existsSync(clangBin)) {
+        env.CC_wasm32_unknown_unknown = clangBin;
+        const arBin = join(candidate, 'llvm-ar');
+        if (!env.AR_wasm32_unknown_unknown && existsSync(arBin)) {
+          env.AR_wasm32_unknown_unknown = arBin;
+        }
+        break;
+      }
+    }
+  }
+}
 
 const wbAssetsDir = resolve(appDir, '../workbench/app/assets');
 const webAssetsDir = resolve(appDir, 'assets');

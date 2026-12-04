@@ -306,7 +306,15 @@ test('SessionOperationStore preserves draft & unsettled send across drop, reconc
           kind: 'recorded',
           outcome: {
             kind: 'returned',
-            result: { kind: 'success', value: { kind: 'accepted', runId: 'run-1' } },
+            result: {
+              kind: 'success',
+              value: {
+                kind: 'started',
+                sessionId: 'sess-1',
+                messageId: 'msg-1',
+                runId: '11111111-1111-4111-8111-111111111111',
+              },
+            },
           },
         },
       };
@@ -384,7 +392,10 @@ test('SessionOperationStore preserves draft & unsettled send across drop, reconc
   const reconciled = await reopened.confirmSend(opId);
   assert.equal(sendCalls, 1, 'must NOT dispatch a duplicate send');
   assert.equal(receiptQueries, 1, 'must observe original receipt');
-  assert.equal(reconciled.reply.receipt.outcome.result.value.runId, 'run-1');
+  assert.equal(
+    reconciled.reply.receipt.outcome.result.value.runId,
+    '11111111-1111-4111-8111-111111111111',
+  );
   assert.deepEqual(await reopened.pending(), []);
 });
 
@@ -589,4 +600,319 @@ test('SessionOperationStore preserves Room mentions and replyTo and refuses to c
   assert.deepEqual(sentPayload.mentions, ['session-alice']);
   assert.equal(sentPayload.replyTo, 'msg-99');
   assert.equal(sentPayload.delivery, 'queue');
+});
+
+test('SessionOperationStore preserves rejected/queued sends, tracks queued delivery via queueMessage, shares hydration, serializes per-key CAS, and consumes settledUploads', async () => {
+  const kv = new Map();
+  let getDelayResolve = null;
+  let failSet = false;
+  let failGet = false;
+  const storage = {
+    get: async (k) => {
+      if (failGet) throw new Error('StorageReadError');
+      if (getDelayResolve) {
+        await new Promise((resolve) => {
+          getDelayResolve = resolve;
+        });
+      }
+      return kv.get(k) ?? null;
+    },
+    set: async (k, v) => {
+      if (failSet) throw new Error('QuotaExceededError');
+      kv.set(k, v);
+    },
+    remove: async (k) => {
+      kv.delete(k);
+    },
+  };
+
+  let sendReplyValue = { kind: 'rejected', reason: 'workspace_unavailable' };
+  const queueReplies = [
+    { kind: 'revision_conflict', actual: 5 },
+    { kind: 'ready' },
+    { kind: 'missing', reason: 'delivered' },
+  ];
+  const rpc = {
+    async query(_endpoint, method, input) {
+      assert.equal(method, 'queueMessage');
+      const next = queueReplies.shift();
+      assert.ok(next, `unexpected queueMessage call for revision ${input.expectedRevision}`);
+      return next;
+    },
+    async mutateWithReceipt(_endpoint, method, _input, options) {
+      if (method === 'uploadAttachment') {
+        return {
+          reference: { op: 'up-1' },
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: {
+                kind: 'success',
+                value: {
+                  kind: 'uploaded',
+                  attachment: {
+                    sessionId: 'sess-q',
+                    id: 'att-9',
+                    name: 'a.txt',
+                    mimeType: 'text/plain',
+                    bytes: 3,
+                  },
+                },
+              },
+            },
+          },
+        };
+      }
+      await options?.onPrepared?.({ op: 'send-q-1' });
+      return {
+        reference: { op: 'send-q-1' },
+        receipt: {
+          kind: 'recorded',
+          outcome: {
+            kind: 'returned',
+            result: { kind: 'success', value: sendReplyValue },
+          },
+        },
+      };
+    },
+    async readReceipt() {
+      return null;
+    },
+  };
+
+  const store = new SessionOperationStore(storage);
+  const scope = store.createSessionScope({
+    authScope: 'user-q',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-q',
+    getRpc: async () => rpc,
+  });
+
+  // 1. Upload attachment, adopt & settle it in saveDraft, then remove it -> reopened watchUploads must NOT resurrect it.
+  await scope.uploadBrowserFiles([
+    {
+      name: 'a.txt',
+      mimeType: 'text/plain',
+      bytes: 3,
+      dataBase64: bytesToBase64(new TextEncoder().encode('abc')),
+    },
+  ]);
+  const w1 = scope.watchUploads();
+  const initialUploads = await w1.next();
+  assert.equal(initialUploads.length, 1);
+  const uploadOpId = initialUploads[0].id;
+  w1.close();
+
+  // If saveDraft storage fails, settledUploads must NOT be consumed.
+  failSet = true;
+  await assert.rejects(
+    scope.saveDraft(0, {
+      text: 'draft',
+      attachments: [{ id: 'att-9', name: 'a.txt', mimeType: 'text/plain', bytes: 3 }],
+      settledUploads: [uploadOpId],
+    }),
+    /QuotaExceededError/,
+  );
+  failSet = false;
+
+  // Concurrent saveDraft with same expected revision: exactly one succeeds, one rejects with revision conflict.
+  const [r1, r2] = await Promise.allSettled([
+    scope.saveDraft(0, {
+      text: 'first',
+      attachments: [{ id: 'att-9', name: 'a.txt', mimeType: 'text/plain', bytes: 3 }],
+      settledUploads: [uploadOpId],
+    }),
+    scope.saveDraft(0, { text: 'second' }),
+  ]);
+  assert.equal(r1.status, 'fulfilled');
+  assert.equal(r2.status, 'rejected');
+  assert.match(String(r2.reason), /revision conflict/);
+
+  // Reopen watchUploads after settledUploads consumed -> empty!
+  const w2 = scope.watchUploads();
+  assert.deepEqual(await w2.next(), []);
+  w2.close();
+
+  // 2. Host returns returned/success { kind: 'rejected' } -> pending stays intact with draft & draft.revision!
+  const rejOpId = await scope.reserveSend(1, { mode: 'workspace_write' });
+  await scope.confirmSend(rejOpId);
+  const pendingRejected = await scope.pending();
+  assert.equal(pendingRejected.length, 1);
+  assert.equal(pendingRejected[0].draft.revision, 1);
+  assert.equal(pendingRejected[0].correlation.draft.text, 'first');
+
+  // Restore draft from rejected send brings back original text & attachments.
+  const restored = await scope.restoreSend(rejOpId, 2);
+  assert.equal(restored.text, 'first');
+  assert.equal(restored.attachments.length, 1);
+  assert.deepEqual(await scope.pending(), []);
+
+  // 3. Host returns returned/success { kind: 'queued' } -> stays in pending, sendDelivery queries queueMessage!
+  sendReplyValue = { kind: 'queued', sessionId: 'sess-q', messageId: 'msg-q1', revision: 4 };
+  const qOpId = await scope.reserveSend(3, { delivery: 'queue' });
+  await scope.confirmSend(qOpId);
+  assert.equal((await scope.pending()).length, 1);
+  assert.equal(await scope.sendDelivery(qOpId), 'accepted');
+  assert.equal((await scope.pending()).length, 1);
+
+  // 4. Concurrent loadDraft + pending after reload share hydration (first call sees pending immediately).
+  const reloadedStore = new SessionOperationStore(storage);
+  const reloadedScope = reloadedStore.createSessionScope({
+    authScope: 'user-q',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-q',
+    getRpc: async () => rpc,
+  });
+  let releaseGet;
+  getDelayResolve = () => {};
+  const loadPromise = reloadedScope.loadDraft();
+  const pendingPromise = reloadedScope.pending();
+  // Release delayed storage.get
+  releaseGet = getDelayResolve;
+  getDelayResolve = null;
+  releaseGet();
+  const [, concurrentPending] = await Promise.all([loadPromise, pendingPromise]);
+  assert.equal(concurrentPending.length, 1);
+  assert.equal(concurrentPending[0].id, qOpId);
+
+  // Delivered from queueMessage dismisses the queued pending send.
+  assert.equal(await reloadedScope.sendDelivery(qOpId), 'delivered');
+  assert.deepEqual(await reloadedScope.pending(), []);
+
+  // 5. Storage read failure propagates instead of being swallowed as empty.
+  failGet = true;
+  const failingStore = new SessionOperationStore(storage);
+  const failingScope = failingStore.createSessionScope({
+    authScope: 'user-q',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-q',
+    getRpc: async () => rpc,
+  });
+  await assert.rejects(failingScope.loadDraft(), /StorageReadError/);
+});
+
+test('openSubscription propagates protocol/Host errors instead of turning them into EOF null', async () => {
+  const client = await MakaWebRpcClient.connect(
+    {
+      async requestWebTicket() {
+        return { status: 'ready', websocketPath: '/ws?ticket=sub-err' };
+      },
+    },
+    'root-err',
+    {
+      origin: 'http://127.0.0.1:3341',
+      createWebSocket: () =>
+        new MockWebSocket((msg, sock) => {
+          if (msg.request?.kind === 'connect') {
+            sock.deliver({
+              kind: 'connected',
+              value: {
+                version: msg.version,
+                epoch: 1,
+                session: 's-err',
+                source: { stateDomain: 'web', deployment: 'd1', revision: 1 },
+                consumers: { agent: 'c-agent' },
+                catalogue: { endpoints: { agent: { registration_epoch: 1 } } },
+              },
+            });
+          } else if (msg.request?.kind === 'call') {
+            sock.deliver({ kind: 'accepted' });
+          } else if (typeof msg === 'object' && !('kind' in msg) && !('endpoint' in msg)) {
+            sock.deliver({ kind: 'ready' });
+            sock.deliver({ kind: 'subscribed' });
+          } else if (msg.kind === 'pull') {
+            sock.deliver({
+              kind: 'finished',
+              result: { Err: 'agent_observation_cancelled' },
+              cleanup: { Ok: null },
+            });
+          }
+        }),
+    },
+  );
+
+  const sub = await client.openSubscription('agent', 'catalog', {});
+  await assert.rejects(sub.next(), /agent_observation_cancelled/);
+  client.close();
+});
+
+test('openMutation rejects on preparation abort without fabricating a receipt and forwards real cleanupError', async () => {
+  let mode = 'abort_prepare';
+  const client = await MakaWebRpcClient.connect(
+    {
+      async requestWebTicket() {
+        return { status: 'ready', websocketPath: '/ws?ticket=mut-cleanup' };
+      },
+    },
+    'root-mut',
+    {
+      origin: 'http://127.0.0.1:3341',
+      createWebSocket: () =>
+        new MockWebSocket((msg, sock) => {
+          if (msg.request?.kind === 'connect') {
+            sock.deliver({
+              kind: 'connected',
+              value: {
+                version: msg.version,
+                epoch: 1,
+                session: 's-mut',
+                source: { stateDomain: 'web', deployment: 'd1', revision: 1 },
+                consumers: { settings: 'c-settings' },
+                catalogue: { endpoints: { settings: { registration_epoch: 1 } } },
+              },
+            });
+          } else if (msg.request?.kind === 'call') {
+            sock.deliver({ kind: 'accepted' });
+          } else if (typeof msg === 'object' && !('kind' in msg) && !('endpoint' in msg)) {
+            sock.deliver({ kind: 'ready' });
+            if (mode === 'abort_prepare') {
+              sock.deliver({ kind: 'aborted', reason: 'not permitted' });
+            } else {
+              sock.deliver({ kind: 'prepared', reference: { op: 'mut-cleanup-1' } });
+            }
+          } else if (msg.kind === 'confirm') {
+            sock.deliver({
+              kind: 'mutation',
+              reply: {
+                reference: { op: 'mut-cleanup-1' },
+                receipt: {
+                  kind: 'recorded',
+                  outcome: { kind: 'returned', result: { kind: 'success', value: { ok: true } } },
+                  cleanup: { kind: 'unconfirmed' },
+                },
+              },
+              cleanup: { Err: 'cleanup disk full' },
+            });
+          }
+        }),
+    },
+  );
+
+  await assert.rejects(
+    client.openMutation('settings', 'save', {}),
+    (err) => err instanceof HostMutationRejectedError && /not permitted/.test(err.message),
+  );
+
+  mode = 'cleanup_err';
+  let settledCleanup = null;
+  const handle = await client.openMutation(
+    'settings',
+    'save',
+    {},
+    {
+      onSettled: (_reply, cleanupError) => {
+        settledCleanup = cleanupError;
+      },
+    },
+  );
+  const ev = await handle.next();
+  assert.equal(ev.kind, 'finished');
+  assert.equal(ev.cleanupError, 'cleanup disk full');
+  assert.equal(settledCleanup, 'cleanup disk full');
+  assert.equal(ev.reply.receipt.cleanup.kind, 'failed');
+  client.close();
 });

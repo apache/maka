@@ -192,10 +192,17 @@ export function createHost(application: UiHost) {
     };
   }
 
+  const nativeResolveImageUri = (
+    nativeHost as unknown as { resolveImageUri?: (uri: string) => Promise<string> }
+  ).resolveImageUri;
+
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
   return {
     assetUri: (uri: string) => nativeHost.assetUri(uri),
+    resolveImageUri: nativeResolveImageUri
+      ? (uri: string) => nativeResolveImageUri(uri)
+      : undefined,
     markdownSource,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
     async openLink(target: string, sessionId: string) {
@@ -204,7 +211,16 @@ export function createHost(application: UiHost) {
         await nativeHost.openBrowser(source.uri);
         return null;
       }
-      if (source.kind === 'image') return source;
+      if (source.kind === 'image') {
+        if (
+          nativeResolveImageUri &&
+          (source.uri.startsWith('asset:/tool-image/') ||
+            source.uri.startsWith('asset:/attachment-image/'))
+        ) {
+          source.uri = await nativeResolveImageUri(source.uri);
+        }
+        return source;
+      }
       if ('absolute' in source.path) {
         const stream = await readFile({ sessionId, path: source.path });
         try {

@@ -28,6 +28,7 @@ import type {
 import {
   mirrorPage,
   type MirrorProjects,
+  type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
@@ -149,9 +150,12 @@ export function createRootCatalog(
       }));
   };
 
-  const loadMirrored = async (read: RootRead) => {
+  const loadMirrored = async (
+    read: RootRead,
+    readProjects: () => Promise<MirrorReply> = () => readMirror({ kind: 'projects' }),
+  ) => {
     try {
-      const projectsReply = await readMirror({ kind: 'projects' });
+      const projectsReply = await readProjects();
       if (!owns(read)) return;
       const projectNames = new Map<string, string>();
       const mirroredProjects: CatalogProject[] = [];
@@ -228,15 +232,15 @@ export function createRootCatalog(
         if (page === null) throw new UiError('Conversation updates ended. Refresh to reconnect.');
         if (read.window?.page.revision === page.revision) continue;
         // Assemble the currently visible page range on this single revision before replacing
-        // the mounted window, so rows never shrink/unmount or mix two revisions.
-        const targetCount = read.window
-          ? Math.min(extent(), read.window.sessions.length)
-          : PAGE_SIZE;
+        // the mounted window, re-checking the live window count after every await so an
+        // in-flight extension on the previous revision cannot cause a shrink on swap.
+        const targetCount = () =>
+          read.window ? Math.min(extent(), read.window.sessions.length) : PAGE_SIZE;
         let tail = page;
         const rows = new Map(page.sessions.map((session) => [session.id, session]));
         const seenCursors = new Set<string>();
         let conflicted = false;
-        while (rows.size < targetCount && tail.after) {
+        while (rows.size < targetCount() && tail.after) {
           const cursor = tail.after;
           try {
             const next = await rootClient(read.root.rootId).query(
@@ -332,6 +336,8 @@ export function createRootCatalog(
         existing.root = next.root;
       }
     }
+    let batchProjects: Promise<MirrorReply> | null = null;
+    const readBatchProjects = () => (batchProjects ??= readMirror({ kind: 'projects' }));
     for (const [rootId, entry] of desired) {
       if (sources.has(rootId)) continue;
       const read: RootRead = {
@@ -343,7 +349,7 @@ export function createRootCatalog(
       };
       sources.set(rootId, read);
       if (entry.mirrored) {
-        void loadMirrored(read);
+        void loadMirrored(read, readBatchProjects);
       } else {
         void watch(read);
         if (currentFilter === 'all') void loadProjects(read);

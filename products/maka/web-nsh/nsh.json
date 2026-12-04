@@ -18,9 +18,7 @@
       "systemLocale",
       "hashGet",
       "hashSet",
-      "hashReplace",
-      "createBlobUrl",
-      "revokeBlobUrl"
+      "hashReplace"
     ]
   },
   "resolve": {

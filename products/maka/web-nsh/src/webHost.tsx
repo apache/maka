@@ -34,12 +34,12 @@ import {
   MakaWebRpcClient,
   MutationUnsettledError,
   type MutationOperationReply,
+  randomUuid,
 } from './lib/webRpc';
 import {
   browserStorageGet,
   browserStorageRemove,
   browserStorageSet,
-  createBrowserBlobUrl,
   getBrowserLocale,
   openBrowserUrl,
   type PickedBrowserFile,
@@ -104,6 +104,154 @@ export function parseMarkdownLink(target: string):
     endLine: null,
     column: null,
   };
+}
+
+const TOOL_IMAGE_PREFIX = 'asset:/tool-image/';
+const ATTACHMENT_IMAGE_PREFIX = 'asset:/attachment-image/';
+const IMAGE_PAGE_BYTES = 32 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+]);
+const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+export function settingsSecretAttachments(
+  endpoint: string,
+  method: string,
+  input: unknown,
+  secret?: string | null,
+): Record<string, string> | undefined {
+  let required = false;
+  let error = 'only Settings credential mutations accept a required secret';
+  if (endpoint === 'web' && method === 'saveKey') {
+    required = true;
+    error = 'web.saveKey requires a secret';
+  } else if (endpoint === 'settings' && method === 'updateNetwork') {
+    const credential =
+      input && typeof input === 'object' ? (input as { credential?: unknown }).credential : null;
+    if (credential === 'replace') {
+      required = true;
+    } else if (credential !== 'keep' && credential !== 'delete') {
+      throw new Error('settings network credential action is invalid');
+    }
+    error = 'settings.updateNetwork accepts a required secret only when replacing its credential';
+  } else if (
+    endpoint === 'settings' &&
+    (method === 'saveCredential' || method === 'saveUsageCredential')
+  ) {
+    required = true;
+  }
+  const hasSecret = typeof secret === 'string';
+  if (required && hasSecret) return { secret };
+  if (!required && !hasSecret) return undefined;
+  throw new Error(error);
+}
+
+export function isHostOperationSettled(
+  receipt: MutationOperationReply['receipt'] | null,
+  cleanupError: string | null = null,
+): boolean {
+  if (cleanupError !== null) return false;
+  if (!receipt || receipt.kind !== 'recorded') return false;
+  const outcomeKnown =
+    receipt.outcome.kind === 'returned' || receipt.outcome.kind === 'not_executed';
+  if (!outcomeKnown) return false;
+  return receipt.cleanup?.kind === 'confirmed';
+}
+
+function decodeBase64UrlJson(encoded: string): Record<string, unknown> {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const bytes = base64ToBytes(padded + '='.repeat(padLen));
+  const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid image asset selector.');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function resolveHostImageUri(
+  rpc: Pick<MakaWebRpcClient, 'query'>,
+  uri: string,
+): Promise<string> {
+  let method: 'toolImage' | 'attachmentImage';
+  let read: Record<string, unknown>;
+  let expectedKeys: string[];
+  if (uri.startsWith(TOOL_IMAGE_PREFIX)) {
+    method = 'toolImage';
+    read = decodeBase64UrlJson(uri.slice(TOOL_IMAGE_PREFIX.length));
+    expectedKeys = ['through', 'position'];
+  } else if (uri.startsWith(ATTACHMENT_IMAGE_PREFIX)) {
+    method = 'attachmentImage';
+    read = decodeBase64UrlJson(uri.slice(ATTACHMENT_IMAGE_PREFIX.length));
+    expectedKeys = ['source'];
+  } else {
+    return uri;
+  }
+
+  let totalBytes: number | null = null;
+  let mimeType: string | null = null;
+  let digest: string | null = null;
+  let combined: Uint8Array | null = null;
+  let offset = 0;
+
+  for (;;) {
+    const page = (await rpc.query('agent', method, { ...read, offset })) as Record<
+      string,
+      unknown
+    > | null;
+    if (
+      !page ||
+      typeof page !== 'object' ||
+      page.kind !== 'ready' ||
+      page.offset !== offset ||
+      typeof page.totalBytes !== 'number' ||
+      !Number.isInteger(page.totalBytes) ||
+      page.totalBytes <= 0 ||
+      offset >= page.totalBytes ||
+      typeof page.mimeType !== 'string' ||
+      !ALLOWED_IMAGE_MIMES.has(page.mimeType) ||
+      typeof page.digest !== 'string' ||
+      !SHA256_DIGEST_RE.test(page.digest) ||
+      typeof page.data !== 'string' ||
+      page.data.length > 43692
+    ) {
+      throw new Error('The original image could not be verified.');
+    }
+    for (const key of expectedKeys) {
+      if (JSON.stringify(page[key]) !== JSON.stringify(read[key])) {
+        throw new Error('The original image could not be verified.');
+      }
+    }
+    if (totalBytes === null) {
+      totalBytes = page.totalBytes;
+      mimeType = page.mimeType;
+      digest = page.digest;
+      combined = new Uint8Array(totalBytes);
+    } else if (
+      page.totalBytes !== totalBytes ||
+      page.mimeType !== mimeType ||
+      page.digest !== digest
+    ) {
+      throw new Error('The original image could not be verified.');
+    }
+    const chunk = base64ToBytes(page.data);
+    const expectedLen = Math.min(IMAGE_PAGE_BYTES, totalBytes - offset);
+    if (chunk.byteLength !== expectedLen) {
+      throw new Error('The original image page has an invalid length.');
+    }
+    combined!.set(chunk, offset);
+    offset += chunk.byteLength;
+    if (offset === totalBytes) {
+      if (contentDigest(combined!) !== digest) {
+        throw new Error('The original image digest does not match.');
+      }
+      return `data:${mimeType};base64,${bytesToBase64(combined!)}`;
+    }
+  }
 }
 
 function createIdleSubscription<T>(): RpcStream<T> {
@@ -188,7 +336,6 @@ class WebHostRuntime {
     this.rootSelectionListeners.add(listener);
     return () => this.rootSelectionListeners.delete(listener);
   }
-  private readonly blobCache = new Map<string, string>();
   private readonly uiModuleLoaders = new Map<string, () => Promise<unknown>>();
   private uiCatalogProvider: (() => unknown) | null = null;
   private recentModelCache: unknown = null;
@@ -235,29 +382,46 @@ class WebHostRuntime {
     }
   }
 
-  private async activateToken(token: string): Promise<WhoAmI> {
-    const clean = token.trim();
-    const epoch = ++this.authEpoch;
+  private async publishSignedIn(
+    clean: string,
+    client: MakaServerApi,
+    info: WhoAmI,
+    epoch: number,
+  ): Promise<WhoAmI> {
     this.closeAllRpc();
     this.rootWrites.clear();
     this.hostOperations.clear();
     this.sessionOps.clearAll();
-    const client = new MakaServerApi(clean);
-    const info = await client.whoami();
-    if (epoch !== this.authEpoch) {
-      throw new HostOfflineError('disconnected', 'Authentication session changed.');
-    }
     this.token = clean;
     this.authScope = contentDigest(new TextEncoder().encode(clean)).slice(7, 23);
     this.api = client;
     this.whoami.set(info);
     await this.refreshDirectory();
+    if (epoch !== this.authEpoch) {
+      throw new HostOfflineError('disconnected', 'Authentication session changed.');
+    }
     return info;
+  }
+
+  private async activateToken(token: string): Promise<WhoAmI> {
+    const clean = token.trim();
+    const epoch = ++this.authEpoch;
+    const client = new MakaServerApi(clean);
+    const info = await client.whoami();
+    if (epoch !== this.authEpoch) {
+      throw new HostOfflineError('disconnected', 'Authentication session changed.');
+    }
+    return this.publishSignedIn(clean, client, info, epoch);
   }
 
   async signIn(token: string, persist = true): Promise<WhoAmI> {
     const clean = token.trim();
-    const info = await this.activateToken(clean);
+    const epoch = ++this.authEpoch;
+    const client = new MakaServerApi(clean);
+    const info = await client.whoami();
+    if (epoch !== this.authEpoch) {
+      throw new HostOfflineError('disconnected', 'Authentication session changed.');
+    }
     if (persist) {
       await browserStorageSet(STORAGE_TOKEN_KEY, clean, false);
       await browserStorageRemove(STORAGE_TOKEN_KEY, true);
@@ -265,7 +429,10 @@ class WebHostRuntime {
       await browserStorageSet(STORAGE_TOKEN_KEY, clean, true);
       await browserStorageRemove(STORAGE_TOKEN_KEY, false);
     }
-    return info;
+    if (epoch !== this.authEpoch) {
+      throw new HostOfflineError('disconnected', 'Authentication session changed.');
+    }
+    return this.publishSignedIn(clean, client, info, epoch);
   }
 
   setServerConsoleOpener(opener: ((section?: 'fleet' | 'config' | 'storage') => void) | null) {
@@ -416,14 +583,6 @@ class WebHostRuntime {
     );
   }
 
-  async resolveAssetBlobUrl(key: string, mimeType: string, dataBase64: string): Promise<string> {
-    const existing = this.blobCache.get(key);
-    if (existing) return existing;
-    const url = await createBrowserBlobUrl(mimeType, dataBase64);
-    if (url) this.blobCache.set(key, url);
-    return url ?? '';
-  }
-
   loadUiModule(moduleId: string, packageId: string): Promise<unknown> {
     const loader = this.uiModuleLoaders.get(packageId) ?? this.uiModuleLoaders.get(moduleId);
     if (!loader) {
@@ -467,11 +626,6 @@ class WebHostRuntime {
       return rpc.openSubscription(endpoint, method, input);
     };
 
-    const isSettledSuccess = (receipt: MutationOperationReply['receipt'] | null) =>
-      receipt?.kind === 'recorded' &&
-      receipt.outcome.kind === 'returned' &&
-      receipt.outcome.result.kind === 'success';
-
     const toClientHostOperation = (item: TrackedHostOperation) => ({
       id: item.id,
       host: { stateDomain: 'web', deployment: item.rootId, revision: 0 },
@@ -489,10 +643,11 @@ class WebHostRuntime {
       endpoint: string,
       method: string,
       input: unknown,
+      utf8Attachments?: Record<string, string>,
     ) => {
       const rootId = resolveRoot();
       const epoch = this.authEpoch;
-      const operationId = crypto.randomUUID();
+      const operationId = randomUuid();
       const rpc = await this.getRpc(rootId);
       const tracked: TrackedHostOperation = {
         id: operationId,
@@ -507,16 +662,17 @@ class WebHostRuntime {
       };
       return rpc.openMutation(endpoint, method, input, {
         requestId: operationId,
+        utf8Attachments,
         onPrepared: (reference) => {
           if (epoch !== this.authEpoch) return;
           tracked.reference = reference;
           this.hostOperations.set(operationId, tracked);
         },
-        onSettled: (reply) => {
+        onSettled: (reply, cleanupError) => {
           if (epoch !== this.authEpoch) return;
           tracked.reference = reply.reference ?? tracked.reference;
           tracked.receipt = reply.receipt;
-          if (isSettledSuccess(reply.receipt)) {
+          if (isHostOperationSettled(reply.receipt, cleanupError)) {
             this.hostOperations.delete(operationId);
           } else {
             this.hostOperations.set(operationId, tracked);
@@ -560,7 +716,7 @@ class WebHostRuntime {
       }
       if (observed.receipt.kind !== 'not_recorded') {
         item.receipt = observed.receipt;
-        if (isSettledSuccess(observed.receipt)) {
+        if (isHostOperationSettled(observed.receipt)) {
           this.hostOperations.delete(id);
         }
       }
@@ -583,7 +739,7 @@ class WebHostRuntime {
     ) => {
       const rootId = resolveRoot();
       const epoch = this.authEpoch;
-      const operationId = crypto.randomUUID();
+      const operationId = randomUuid();
       const rpc = await this.getRpc(rootId);
       const tracked: TrackedHostOperation = {
         id: operationId,
@@ -607,7 +763,7 @@ class WebHostRuntime {
       });
       tracked.reference = reply.reference ?? tracked.reference;
       tracked.receipt = reply.receipt;
-      if (isSettledSuccess(reply.receipt)) {
+      if (isHostOperationSettled(reply.receipt)) {
         this.hostOperations.delete(operationId);
       }
       return { operationId, reply };
@@ -656,10 +812,27 @@ class WebHostRuntime {
         recordedMutation('mutation', endpoint, method, input),
       beginMutation: (endpoint: string, method: string, input: unknown) =>
         beginTrackedMutation('mutation', endpoint, method, input),
-      settingsMutation: (endpoint: string, method: string, input: unknown) =>
-        recordedMutation('setting', endpoint, method, input),
-      beginSetting: (endpoint: string, method: string, input: unknown) =>
-        beginTrackedMutation('setting', endpoint, method, input),
+      settingsMutation: (
+        endpoint: string,
+        method: string,
+        input: unknown,
+        secret?: string | null,
+      ) =>
+        recordedMutation(
+          'setting',
+          endpoint,
+          method,
+          input,
+          settingsSecretAttachments(endpoint, method, input, secret),
+        ),
+      beginSetting: (endpoint: string, method: string, input: unknown, secret?: string | null) =>
+        beginTrackedMutation(
+          'setting',
+          endpoint,
+          method,
+          input,
+          settingsSecretAttachments(endpoint, method, input, secret),
+        ),
       recoverSetting: (id: string) => recoverFor('setting', id),
       abandonSetting: async (id: string) => dismissFor('setting', id),
       pendingSettings: async () => pendingFor('setting'),
@@ -687,10 +860,8 @@ class WebHostRuntime {
           readFile: () =>
             collectCapturedFile(sub, {
               expectedVersion,
-              createImageUri: async (mimeType, bytes) => {
-                const key = `file:${contentDigest(bytes)}:${mimeType}`;
-                return this.resolveAssetBlobUrl(key, mimeType, bytesToBase64(bytes));
-              },
+              createImageUri: async (mimeType, bytes) =>
+                `data:${mimeType};base64,${bytesToBase64(bytes)}`,
             }),
           close: () => sub.close(),
         };
@@ -704,6 +875,10 @@ class WebHostRuntime {
           typeof content === 'string' ? { content } : undefined,
         ),
       assetUri: (uri: string) => uri,
+      resolveImageUri: async (uri: string) => {
+        const rpc = await this.getRpc(resolveRoot());
+        return resolveHostImageUri(rpc, uri);
+      },
       markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
       diagramImage: async () => null,

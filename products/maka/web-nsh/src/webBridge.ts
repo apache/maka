@@ -103,20 +103,6 @@ export async function replaceBrowserHash(hash: string): Promise<void> {
   await nshHost.call('hashReplace', { hash });
 }
 
-export async function createBrowserBlobUrl(
-  mimeType: string,
-  dataBase64: string,
-): Promise<string | null> {
-  if (!canCall()) return null;
-  const url = await nshHost.call('createBlobUrl', { mimeType, dataBase64 });
-  return typeof url === 'string' ? url : null;
-}
-
-export async function revokeBrowserBlobUrl(url: string): Promise<void> {
-  if (!canCall()) return;
-  await nshHost.call('revokeBlobUrl', { url });
-}
-
 export function onBrowserEvent(event: string, listener: (payload: unknown) => void): () => void {
   if (!canCall()) return () => {};
   return nshHost.on(event, listener);

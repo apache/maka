@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { randomUUID } from 'crypto';
 import { Clipboard, computed, openUrl, signal, Storage, type JSX } from 'nsh';
 import type {
   UiEmbeddedViewProps,
@@ -183,7 +184,7 @@ function LibraryTool(props: { input: QuickToolInput; library: Library; kind: Lib
         action: tr('Create note'),
         match: 0,
         run: () => {
-          const item: LibraryItem = { id: crypto.randomUUID(), kind, name: scoped, value: '' };
+          const item: LibraryItem = { id: randomUUID(), kind, name: scoped, value: '' };
           library.save([...(library.items() ?? []), item]);
           edit(item);
         },

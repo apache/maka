@@ -29,6 +29,7 @@ import {
   type ViewStyle,
 } from 'nsh';
 import { Button, Input } from 'nsh/base';
+import { randomUuid } from './lib/webRpc';
 import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
 
 export type ComposerInputState = {
@@ -261,7 +262,7 @@ export function AttachmentPicker(props: {
       .catch((cause) => {
         props.onStatus?.({
           kind: 'failed',
-          operationId: crypto.randomUUID(),
+          operationId: randomUuid(),
           name: 'attachment',
           error: cause instanceof Error ? cause.message : String(cause),
         });

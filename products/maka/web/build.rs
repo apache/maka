@@ -43,7 +43,14 @@ fn main() {
     watch_path(&web_nsh_dir.join("host.js"));
     watch_path(&web_nsh_dir.join("scripts/build.mjs"));
     watch_tree(&repo_root.join("products/maka/workbench/app/assets"));
+    watch_path(&repo_root.join("third-party/nsh/Cargo.lock"));
+    watch_path(&repo_root.join("third-party/nsh/crates/nsh-platform-web/Cargo.toml"));
+    watch_tree(&repo_root.join("third-party/nsh/crates/nsh-platform-web/src"));
     watch_tree(&repo_root.join("third-party/nsh/crates/nsh-platform-web/web"));
+    watch_path(&repo_root.join("third-party/nsh/crates/nsh-core/Cargo.toml"));
+    watch_tree(&repo_root.join("third-party/nsh/crates/nsh-core/src"));
+    watch_path(&repo_root.join("third-party/nsh/crates/nsh-engine/Cargo.toml"));
+    watch_tree(&repo_root.join("third-party/nsh/crates/nsh-engine/src"));
     watch_tree(&repo_root.join("third-party/nsh/crates/nsh-cli/src"));
 
     let dist_dir = out_dir.join("dist");

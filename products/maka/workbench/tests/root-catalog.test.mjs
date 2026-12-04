@@ -80,6 +80,8 @@ globalThis.__testRootClient = (rootId) => {
   if (!handler) throw new Error(`unexpected rootClient(${rootId})`);
   return handler;
 };
+let mirrorHandler = async () => ({ kind: 'unavailable' });
+globalThis.__testReadMirror = (req) => mirrorHandler(req);
 
 const stubs = {
   nsh: `const r = globalThis.__testReactive;
@@ -88,9 +90,9 @@ const stubs = {
     export const effect = r.effect;
     export const cleanup = r.cleanup;
     export const platform = { idiom: 'desktop' };`,
-  rootClient: `export const readMirror = async () => ({ kind: 'unavailable' });
+  rootClient: `export const readMirror = (req) => globalThis.__testReadMirror(req);
     export const rootClient = (id) => globalThis.__testRootClient(id);`,
-  makaServer: `export const mirrorPage = async () => ({ reply: { kind: 'unavailable' }, restarted: false });`,
+  makaServer: `export const mirrorPage = async (read, req) => ({ reply: await read(req), restarted: false });`,
   locale: `export const tr = (key) => key;`,
 };
 
@@ -372,5 +374,158 @@ test('createRootCatalog reconciles root topology incrementally without restartin
   assert.equal(streamsB[0].closed, true);
   assert.equal(streamsA.length, 1);
   assert.equal(streamsA[0].closed, false);
+  reactive.dispose();
+});
+
+test('createRootCatalog does not shrink when an in-flight old-revision extend finishes while a new revision is assembling', async () => {
+  clientHandlers.clear();
+  const stream = makeStream();
+  const pendingQueries = [];
+
+  clientHandlers.set('root-1', {
+    subscribe: async () => stream,
+    query: async (_endpoint, method, input) => {
+      if (method === 'projects') {
+        return { kind: 'projects', revision: 'p1', projects: [], next: null };
+      }
+      if (method === 'list') {
+        return new Promise((resolve, reject) => {
+          pendingQueries.push({
+            revision: input.position?.revision,
+            cursor: input.position?.cursor,
+            resolve,
+            reject,
+          });
+        });
+      }
+      return { remotes: [], worktrees: [] };
+    },
+  });
+
+  const active = reactive.signal(true);
+  const roots = reactive.signal([
+    { rootId: 'root-1', kind: 'local', name: 'Host 1', connected: true, endpoints: ['agent'] },
+  ]);
+  const catalog = createRootCatalog(active, roots, () => {});
+  await flush();
+
+  const p1 = Array.from({ length: 32 }, (_, i) => session(`s${i + 1}`, 1000 - i));
+  const p2 = Array.from({ length: 32 }, (_, i) => session(`s${i + 33}`, 900 - i));
+  const p3 = Array.from({ length: 32 }, (_, i) => session(`s${i + 65}`, 800 - i));
+
+  // Page 1 -> Page 2 (64 rows)
+  stream.push({ revision: 'rev-1', sessions: p1, needsYouCount: 0, before: null, after: 'c1' });
+  await flush();
+  catalog.more();
+  await flush();
+  pendingQueries
+    .shift()
+    .resolve({ revision: 'rev-1', sessions: p2, needsYouCount: 0, before: 'c1', after: 'c2' });
+  await flush();
+  assert.equal(catalog.merged().rows.length, 64);
+
+  // User requests Page 3 on rev-1 (in flight) AND rev-2 starts assembling Page 2 concurrently!
+  catalog.more();
+  await flush();
+  assert.equal(pendingQueries.length, 1);
+  assert.equal(pendingQueries[0].revision, 'rev-1');
+
+  stream.push({
+    revision: 'rev-2',
+    sessions: [session('X', 2000), ...p1.slice(0, 31)],
+    needsYouCount: 0,
+    before: null,
+    after: 'r2-c1',
+  });
+  await flush();
+  assert.equal(pendingQueries.length, 2);
+  assert.equal(pendingQueries[1].revision, 'rev-2');
+
+  // Old rev-1 Page 3 completes FIRST -> visible window grows to 96 rows!
+  pendingQueries[0].resolve({
+    revision: 'rev-1',
+    sessions: p3,
+    needsYouCount: 0,
+    before: 'c2',
+    after: 'c3',
+  });
+  await flush();
+  assert.equal(catalog.merged().rows.length, 96);
+
+  // Now rev-2 Page 2 completes -> MUST NOT shrink 96 -> 64; must request rev-2 Page 3 before swapping!
+  pendingQueries[1].resolve({
+    revision: 'rev-2',
+    sessions: [p1[31], ...p2.slice(0, 31)],
+    needsYouCount: 0,
+    before: 'r2-c1',
+    after: 'r2-c2',
+  });
+  await flush();
+  assert.equal(catalog.merged().rows.length, 96, 'must not shrink from 96 back to 64');
+  assert.equal(pendingQueries.length, 3);
+  assert.equal(pendingQueries[2].revision, 'rev-2');
+
+  // rev-2 Page 3 completes -> atomic swap at 96 rows!
+  pendingQueries[2].resolve({
+    revision: 'rev-2',
+    sessions: [p2[31], ...p3.slice(0, 31)],
+    needsYouCount: 0,
+    before: 'r2-c2',
+    after: null,
+  });
+  await flush();
+  assert.equal(catalog.merged().rows.length, 96);
+  assert.equal(catalog.merged().rows[0].session.id, 'X');
+  reactive.dispose();
+});
+
+test('createRootCatalog shares one mirror projects query across multiple offline roots in the same topology batch', async () => {
+  clientHandlers.clear();
+  let projectsQueries = 0;
+  let sessionQueries = 0;
+  mirrorHandler = async (req) => {
+    if (req.kind === 'projects') {
+      projectsQueries += 1;
+      return { kind: 'ready', value: { projects: [] } };
+    }
+    sessionQueries += 1;
+    return { kind: 'ready', value: { sessions: [], coverage: [], nextCursor: null } };
+  };
+
+  const active = reactive.signal(true);
+  const roots = reactive.signal([
+    {
+      rootId: 'off-1',
+      kind: 'remote',
+      name: 'Off 1',
+      connected: false,
+      mirrored: true,
+      endpoints: [],
+    },
+    {
+      rootId: 'off-2',
+      kind: 'remote',
+      name: 'Off 2',
+      connected: false,
+      mirrored: true,
+      endpoints: [],
+    },
+    {
+      rootId: 'off-3',
+      kind: 'remote',
+      name: 'Off 3',
+      connected: false,
+      mirrored: true,
+      endpoints: [],
+    },
+  ]);
+  createRootCatalog(active, roots, () => {});
+  await flush();
+  assert.equal(
+    projectsQueries,
+    1,
+    '3 offline roots in one batch must share 1 mirror projects query',
+  );
+  assert.equal(sessionQueries, 3, 'each offline root still reads its own sessions');
   reactive.dispose();
 });
