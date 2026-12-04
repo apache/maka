@@ -116,20 +116,18 @@ function FileSearch(props: {
 
 export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const host = context.application as ApplicationHost;
-  const settings = createScopes(host);
+  const settings = supportsFileSearch(platform.os) ? createScopes(host) : null;
   return {
     exports: {
       preferences: {
         kind: 'settings',
-        render: () => <ScopeSettings settings={settings} app={host} />,
+        render: () => (settings ? <ScopeSettings settings={settings} app={host} /> : null),
       },
       tool: {
         kind: 'view',
         contract: quickToolView.id,
         render: ({ input }: UiEmbeddedViewProps<QuickToolInput, JSX.Element>) =>
-          supportsFileSearch(platform.os) ? (
-            <FileSearch input={input} host={host} settings={settings} />
-          ) : null,
+          settings ? <FileSearch input={input} host={host} settings={settings} /> : null,
       },
     },
   };

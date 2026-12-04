@@ -65,6 +65,8 @@ test('file search exposes only native tools and preserves drive, share and macOS
   ]) {
     assert.deepEqual(pathLabel(path, 'windows'), { title: '报告', detail });
   }
+  for (const os of ['windows', 'macos'])
+    assert.deepEqual(pathLabel('README', os), { title: 'README', detail: '' });
   assert.deepEqual(pathLabel('/Users/me/docs/a\\b', 'macos'), { title: 'a\\b', detail: '~/docs' });
 });
 

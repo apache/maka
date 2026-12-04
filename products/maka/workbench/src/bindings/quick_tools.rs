@@ -270,25 +270,6 @@ pub async fn search_file_names(query: String) -> Result<Vec<String>, String> {
     Ok(document_paths(&output, &home))
 }
 
-#[cfg(not(windows))]
-pub async fn open_local_path(path: String) -> Result<(), String> {
-    if !Path::new(&path).is_absolute() {
-        return Err("Only absolute paths can be opened.".into());
-    }
-    let status = Command::new("/usr/bin/open")
-        .arg(&path)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .await
-        .map_err(|error| format!("Could not open {path}: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("Could not open {path}."))
-    }
-}
-
 #[cfg(any(target_os = "macos", test))]
 fn is_private_clipboard(types: &[String]) -> bool {
     types

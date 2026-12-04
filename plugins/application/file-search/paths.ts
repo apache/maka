@@ -24,7 +24,7 @@ export function supportsFileSearch(os: string) {
 export function pathLabel(path: string, os: string) {
   const windows = os === 'windows';
   const slash = Math.max(path.lastIndexOf('/'), windows ? path.lastIndexOf('\\') : -1);
-  const parent = path.slice(0, slash);
+  const parent = slash < 0 ? '' : path.slice(0, slash);
   return {
     title: path.slice(slash + 1),
     detail: windows

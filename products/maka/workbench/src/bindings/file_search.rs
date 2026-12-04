@@ -30,16 +30,14 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
+#[cfg(not(windows))]
 const PERSONAL: &[&str] = &[
     "Downloads",
     "Desktop",
     "Documents",
     "Pictures",
     "Music",
-    #[cfg(not(windows))]
     "Movies",
-    #[cfg(windows)]
-    "Videos",
 ];
 
 #[cfg(not(windows))]
@@ -98,38 +96,45 @@ struct Catalog {
 }
 #[derive(Default)]
 struct Scope {
+    independent: Vec<PathBuf>,
     catalog: Mutex<Catalog>,
     cancelled: AtomicBool,
 }
 static SCOPES: LazyLock<Mutex<HashMap<String, Arc<Scope>>>> = LazyLock::new(Default::default);
 
-fn excluded_directory(name: &str) -> bool {
+fn excluded_directory(_parent: &Path, name: &str) -> bool {
     const COMMON: &[&str] = &["node_modules", "target", "Caches", "__pycache__"];
     #[cfg(windows)]
     return COMMON
         .iter()
         .chain(&["AppData", "$RECYCLE.BIN", "System Volume Information"])
-        .any(|excluded| name.eq_ignore_ascii_case(excluded));
+        .any(|excluded| name.eq_ignore_ascii_case(excluded))
+        || (_parent.parent().is_none()
+            && [
+                "Windows",
+                "ProgramData",
+                "Program Files",
+                "Program Files (x86)",
+            ]
+            .iter()
+            .any(|excluded| name.eq_ignore_ascii_case(excluded)));
     #[cfg(not(windows))]
     COMMON.contains(&name)
 }
 
 fn directory_metadata(dir: &Path) -> io::Result<fs::Metadata> {
-    #[cfg(windows)]
-    {
-        let meta = fs::symlink_metadata(dir)?;
-        if crate::host::is_reparse_point(&meta) {
-            return Err(io::Error::other("Not scanning a reparse point"));
-        }
-        Ok(meta)
+    let meta = fs::symlink_metadata(dir)?;
+    // On Windows is_symlink checks the name-surrogate tag (including junctions),
+    // not the reparse attribute also used by OneDrive placeholders.
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(io::Error::other("Not scanning a link or non-directory"));
     }
-    #[cfg(not(windows))]
-    fs::metadata(dir)
+    Ok(meta)
 }
 
 fn read_listing(
     dir: &Path,
-    home_remainder: bool,
+    independent: &[PathBuf],
     modified: Option<SystemTime>,
 ) -> io::Result<Listing> {
     let mut entries = Vec::new();
@@ -146,20 +151,13 @@ fn read_listing(
         let Ok(name) = item.file_name().into_string() else {
             continue;
         };
-        if name.starts_with('.')
-            || (home_remainder && (name == "Library" || PERSONAL.contains(&name.as_str())))
+        if name.starts_with('.') || (!independent.is_empty() && independent.contains(&item.path()))
         {
             continue;
         }
-        #[cfg(windows)]
-        let kind = item
-            .metadata()
-            .map(|meta| (!crate::host::is_reparse_point(&meta)).then(|| meta.file_type()));
-        #[cfg(not(windows))]
-        let kind = item.file_type().map(Some);
-        let directory = match kind {
-            Ok(Some(kind)) => kind.is_dir(),
-            Ok(None) => continue,
+        let directory = match item.file_type() {
+            Ok(kind) if kind.is_symlink() => continue,
+            Ok(kind) => kind.is_dir(),
             Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
                 partial = true;
                 continue;
@@ -167,7 +165,7 @@ fn read_listing(
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(err),
         };
-        if directory && excluded_directory(&name) {
+        if directory && excluded_directory(dir, &name) {
             continue;
         }
         entries.push(Entry {
@@ -195,7 +193,7 @@ fn failure(err: &io::Error) -> &'static str {
     }
 }
 
-fn scan(scope: &Scope, root: &Path, home_remainder: bool) {
+fn scan(scope: &Scope, root: &Path) {
     let mut pending = VecDeque::from([root.to_owned()]);
     let mut visited = std::collections::HashSet::new();
     let mut state = "ready";
@@ -211,7 +209,7 @@ fn scan(scope: &Scope, root: &Path, home_remainder: bool) {
             {
                 return Ok(old);
             }
-            read_listing(&dir, home_remainder && dir == root, modified).map(Arc::new)
+            read_listing(&dir, &scope.independent, modified).map(Arc::new)
         });
         match result {
             Ok(list) => {
@@ -255,6 +253,31 @@ fn expand(raw: &str, home: &Path) -> Option<PathBuf> {
     Path::new(raw).is_absolute().then(|| PathBuf::from(raw))
 }
 
+fn home_exclusions(home: &Path, roots: &[String]) -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        // Only skip selected nested scopes. Known folders can be redirected
+        // below OneDrive, and a home-only scan must still include them.
+        let mut nested: Vec<_> = roots
+            .iter()
+            .filter_map(|r| expand(r, home))
+            .filter(|r| r != home && r.starts_with(home))
+            .collect();
+        nested.sort();
+        nested.dedup();
+        nested
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = roots;
+        PERSONAL
+            .iter()
+            .chain(&["Library"])
+            .map(|name| home.join(name))
+            .collect()
+    }
+}
+
 fn collect(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
     let home = std::env::home_dir().ok_or("Home folder unavailable")?;
     let needle = query.trim().to_lowercase();
@@ -269,10 +292,24 @@ fn collect(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
             }
             keep
         });
+        let independent = home_exclusions(&home, &roots);
         roots
             .into_iter()
             .map(|root| {
-                let scope = active.entry(root.clone()).or_default().clone();
+                let entry = active.entry(root.clone()).or_default();
+                let excluded = if expand(&root, &home).as_ref() == Some(&home) {
+                    independent.as_slice()
+                } else {
+                    &[]
+                };
+                if entry.independent != excluded {
+                    entry.cancelled.store(true, Ordering::Relaxed);
+                    *entry = Arc::new(Scope {
+                        independent: excluded.to_vec(),
+                        ..Scope::default()
+                    });
+                }
+                let scope = entry.clone();
                 (root, scope)
             })
             .collect::<Vec<_>>()
@@ -305,8 +342,7 @@ fn collect(query: String, roots: Vec<String>) -> Result<SearchResult, String> {
             catalog.running = true;
             let worker = scope.clone();
             let root = root.clone();
-            let remainder = key == "~";
-            std::thread::spawn(move || scan(&worker, &root, remainder));
+            std::thread::spawn(move || scan(&worker, &root));
         }
         let state = if catalog.running {
             "indexing"
@@ -445,6 +481,20 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn system_directories_excluded_only_at_drive_root() {
+        for name in [
+            "WINDOWS",
+            "ProgramData",
+            "Program Files",
+            "Program Files (x86)",
+        ] {
+            assert!(excluded_directory(Path::new(r"C:\"), name));
+            assert!(!excluded_directory(Path::new(r"C:\Projects"), name));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_scopes_skip_private_directories_and_junctions_even_on_refresh() {
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path().join("Documents");
@@ -461,10 +511,10 @@ mod tests {
         let child = root.join("资料");
         fs::create_dir(&child).unwrap();
         let scope = Scope::default();
-        scan(&scope, &root, false);
+        scan(&scope, &root);
         let first = scope.catalog.lock().unwrap().dirs[&root].clone();
         assert_eq!(first.entries.len(), 1);
-        scan(&scope, &root, false);
+        scan(&scope, &root);
         assert!(Arc::ptr_eq(
             &first,
             &scope.catalog.lock().unwrap().dirs[&root]
@@ -481,9 +531,40 @@ mod tests {
                 .success()
         );
         assert!(directory_metadata(&child).is_err());
-        scan(&scope, &root, false);
+        scan(&scope, &root);
         assert_eq!(scope.catalog.lock().unwrap().dirs.len(), 1);
         fs::remove_dir(child).unwrap();
+    }
+
+    #[test]
+    fn redirected_known_folder_is_excluded_at_its_actual_parent() {
+        let temp = tempfile::tempdir().unwrap();
+        let cloud = temp.path().join("OneDrive");
+        let redirected = cloud.join("Work docs");
+        fs::create_dir_all(&redirected).unwrap();
+        fs::create_dir(temp.path().join("Work docs")).unwrap();
+        let independent = [redirected];
+        #[cfg(windows)]
+        {
+            assert!(home_exclusions(temp.path(), &[]).is_empty());
+            assert_eq!(
+                home_exclusions(temp.path(), &[independent[0].display().to_string()]),
+                independent
+            );
+        }
+        assert_eq!(
+            read_listing(temp.path(), &independent, None)
+                .unwrap()
+                .entries
+                .len(),
+            2
+        );
+        assert!(
+            read_listing(&cloud, &independent, None)
+                .unwrap()
+                .entries
+                .is_empty()
+        );
     }
 
     #[test]
@@ -499,7 +580,9 @@ mod tests {
         ] {
             fs::create_dir(temp.path().join(name)).unwrap();
         }
-        let list = read_listing(temp.path(), true, None).unwrap();
+        let independent =
+            ["Downloads", "Desktop", "Documents", "Library"].map(|s| temp.path().join(s));
+        let list = read_listing(temp.path(), &independent, None).unwrap();
         assert_eq!(
             list.entries.iter().map(|e| &e.name).collect::<Vec<_>>(),
             ["Projects"]
