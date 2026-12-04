@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   groupLatestIsThought,
+  groupLatestToolPresentation,
   groupThought,
   orderProcessRows,
   projectProcessGroups,
@@ -1127,4 +1128,105 @@ test('older follow fence defers newer settlements, and returning from a non-tail
     20,
   );
   assert.equal(rows2.byId.get(stableRowId(t2Call))?.tool?.result?.isError, true);
+});
+
+test('groupLatestToolPresentation resolves a tool icon for folded multi-tool groups ending in a thought', () => {
+  const req = row('req', 'Inspect the repo', 1, { role: 'user', field: 'body' });
+  const lookup = (list) => {
+    const map = new Map(list.map((item) => [stableRowId(item), item]));
+    return (id) => map.get(id);
+  };
+  const workSummary = (id, seq, work) =>
+    row(id, '', seq, {
+      role: 'assistant',
+      field: 'body',
+      work: {
+        end: row('', '', seq + 5).position,
+        lastCall: null,
+        lastThought: null,
+        thoughts: 1,
+        tools: 2,
+        messages: 0,
+        imageCount: 0,
+        images: [],
+        ...work,
+      },
+    });
+
+  // Folded multi-tool group ending in a thought (steps not paged yet): must not return undefined.
+  const multiToolFolded = workSummary('w-multi', 2, {
+    last: { kind: 'thought' },
+    kinds: [
+      { kind: 'tool', presentation: 'read_file' },
+      { kind: 'thought' },
+      { kind: 'tool', presentation: 'run_command' },
+    ],
+  });
+  const multiProjected = projectProcessGroups({
+    rows: [req, multiToolFolded],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const multiGroup = multiProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(
+    groupLatestToolPresentation(multiGroup, lookup([req, multiToolFolded])),
+    'run_command',
+  );
+
+  // Generic tool without presentation key returns null (maps to fallback activity icon), not undefined.
+  const genericToolFolded = workSummary('w-generic', 10, {
+    last: { kind: 'thought' },
+    kinds: [
+      { kind: 'tool', presentation: 'read_file' },
+      { kind: 'tool', presentation: null },
+    ],
+  });
+  const genericProjected = projectProcessGroups({
+    rows: [req, genericToolFolded],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const genericGroup = genericProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(groupLatestToolPresentation(genericGroup, lookup([req, genericToolFolded])), null);
+
+  // Thinking-only group wears no icon (returns undefined).
+  const thoughtOnly = workSummary('w-thought', 20, {
+    last: { kind: 'thought' },
+    kinds: [{ kind: 'thought' }],
+    tools: 0,
+  });
+  const thoughtProjected = projectProcessGroups({
+    rows: [req, thoughtOnly],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const thoughtGroup = thoughtProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(groupLatestToolPresentation(thoughtGroup, lookup([req, thoughtOnly])), undefined);
+
+  // Once step rows are loaded, the latest loaded tool row takes precedence over work.kinds order.
+  const loadedTool = row('t-edit', '', 4, {
+    role: 'assistant',
+    field: 'body',
+    tool: {
+      toolUseId: 'tu-edit',
+      call: {
+        position: row('', '', 4).position,
+        name: 'edit_file',
+        origin: 'executor',
+        ancestorToolUseIds: [],
+        presentation: 'edit_file',
+      },
+      result: null,
+    },
+  });
+  const expandedProjected = projectProcessGroups({
+    rows: [req, multiToolFolded, loadedTool],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const expandedGroup = expandedProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(
+    groupLatestToolPresentation(expandedGroup, lookup([req, multiToolFolded, loadedTool])),
+    'edit_file',
+  );
 });

@@ -172,6 +172,29 @@ export function groupLatestIsThought(
   return Boolean(lastRow && !lastRow.tool && lastRow.field === 'thinking');
 }
 
+/**
+ * Tool presentation key for a process group's icon, or `undefined` when the group has no tool
+ * (thoughts wear no icon). Returns `null` when a tool is present without a presentation key.
+ */
+export function groupLatestToolPresentation(
+  group: ProcessGroup,
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+): string | null | undefined {
+  for (let at = group.rowIds.length - 1; at >= 0; at -= 1) {
+    const item = row(group.rowIds[at]);
+    if (item?.tool) return item.tool.call?.presentation ?? null;
+  }
+  const work = group.workRowId ? row(group.workRowId)?.work : undefined;
+  if (!work) return undefined;
+  if (work.last.kind === 'tool') return work.last.presentation ?? null;
+  if (work.lastCall) return work.lastCall.presentation ?? null;
+  // Folded multi-tool groups that end with a thought have not paged their step rows yet;
+  // fall back to the last tool presentation recorded in `work.kinds` so the group renders
+  // a tool icon before being expanded instead of leaving an empty leading slot.
+  const lastTool = work.kinds.findLast((kind) => kind.kind === 'tool');
+  return lastTool ? (lastTool.presentation ?? null) : undefined;
+}
+
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {
   if (row.order) return row.order;
   const sequence = row.startSequence ?? row.sequence;
