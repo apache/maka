@@ -247,9 +247,11 @@ export class SessionOperationStore {
     string,
     Set<(operations: TrackedUploadOperation[]) => void>
   >();
+  private readonly uploadClosers = new Set<() => void>();
   private readonly hydratedKeys = new Set<string>();
   private readonly hydrating = new Map<string, Promise<void>>();
   private readonly commitChains = new Map<string, Promise<void>>();
+  private readonly priorGenerationIo = new Map<string, Promise<void>>();
   private readonly storage?: OperationStorage;
   private generation = 0;
 
@@ -267,15 +269,25 @@ export class SessionOperationStore {
 
   clearAll() {
     this.generation += 1;
+    for (const [key, chain] of this.commitChains) {
+      const prev = this.priorGenerationIo.get(key);
+      const combined = prev
+        ? Promise.all([prev, chain]).then(
+            () => undefined,
+            () => undefined,
+          )
+        : chain;
+      this.priorGenerationIo.set(key, combined);
+    }
     this.drafts.clear();
     this.sends.clear();
     this.uploads.clear();
     this.hydratedKeys.clear();
     this.hydrating.clear();
     this.commitChains.clear();
-    for (const listeners of this.uploadListeners.values()) {
-      for (const listener of listeners) listener([]);
-    }
+    for (const close of [...this.uploadClosers]) close();
+    this.uploadClosers.clear();
+    this.uploadListeners.clear();
   }
 
   private commitForKey<T>(skey: string, action: () => Promise<T>): Promise<T> {
@@ -311,6 +323,16 @@ export class SessionOperationStore {
     const existing = this.hydrating.get(skey);
     if (existing) return existing;
     const promise = (async () => {
+      const prior = this.priorGenerationIo.get(skey);
+      if (prior) {
+        await prior;
+        if (this.priorGenerationIo.get(skey) === prior) {
+          this.priorGenerationIo.delete(skey);
+        }
+      }
+      if (expectedGeneration !== this.generation) {
+        throw new HostOfflineError('disconnected', 'Authentication session changed.');
+      }
       const raw = await this.storage!.get(this.storageKey(authScope, rootId, sessionId));
       if (expectedGeneration !== this.generation) {
         throw new HostOfflineError('disconnected', 'Authentication session changed.');
@@ -422,9 +444,21 @@ export class SessionOperationStore {
       }
     };
 
-    const hydrateScope = () => {
+    const hydrateScope = async () => {
       assertLiveScope();
-      return this.hydrate(authScope, authEpoch, rootId, sessionId, scopeGeneration);
+      await this.hydrate(authScope, authEpoch, rootId, sessionId, scopeGeneration);
+      assertLiveScope();
+    };
+
+    const persistAndPublish = async (
+      draft: SessionDraftState | undefined,
+      sends: TrackedSendOperation[],
+      publish: () => void,
+    ) => {
+      assertLiveScope();
+      await this.persistSnapshot(authScope, rootId, sessionId, draft, sends);
+      assertLiveScope();
+      publish();
     };
 
     const getLiveRpc = async () => {
@@ -510,12 +544,13 @@ export class SessionOperationStore {
           .filter(
             (item): item is TrackedSendOperation => item !== null && item.status !== 'settled',
           );
-        await this.persistSnapshot(authScope, rootId, sessionId, this.drafts.get(skey), nextSends);
-        if (!next || next.status === 'settled') {
-          this.sends.delete(opId);
-        } else {
-          this.sends.set(opId, next);
-        }
+        await persistAndPublish(this.drafts.get(skey), nextSends, () => {
+          if (!next || next.status === 'settled') {
+            this.sends.delete(opId);
+          } else {
+            this.sends.set(opId, next);
+          }
+        });
       });
 
     const observeQueuedDelivery = async (
@@ -623,18 +658,19 @@ export class SessionOperationStore {
             ...(replyTo !== undefined ? { replyTo } : {}),
             consumed: false,
           };
-          await this.persistSnapshot(authScope, rootId, sessionId, next, pendingList());
-          this.drafts.set(skey, next);
-          if (settledUploads.length > 0) {
-            const uploadMap = this.uploads.get(skey);
-            if (uploadMap) {
-              let removed = false;
-              for (const uploadId of settledUploads) {
-                if (uploadMap.delete(uploadId)) removed = true;
+          await persistAndPublish(next, pendingList(), () => {
+            this.drafts.set(skey, next);
+            if (settledUploads.length > 0) {
+              const uploadMap = this.uploads.get(skey);
+              if (uploadMap) {
+                let removed = false;
+                for (const uploadId of settledUploads) {
+                  if (uploadMap.delete(uploadId)) removed = true;
+                }
+                if (removed) this.notifyUploads(skey);
               }
-              if (removed) this.notifyUploads(skey);
             }
-          }
+          });
           return cloneDraft(next);
         }),
       reserveSend: (expectedRevision: number, selection: Record<string, unknown>) =>
@@ -679,12 +715,10 @@ export class SessionOperationStore {
             ...(cur.replyTo !== undefined ? { replyTo: null } : {}),
             consumed: true,
           };
-          await this.persistSnapshot(authScope, rootId, sessionId, clearedDraft, [
-            ...pendingList(),
-            record,
-          ]);
-          this.sends.set(opId, record);
-          this.drafts.set(skey, clearedDraft);
+          await persistAndPublish(clearedDraft, [...pendingList(), record], () => {
+            this.sends.set(opId, record);
+            this.drafts.set(skey, clearedDraft);
+          });
           return opId;
         }),
       confirmSend: async (opId: string) => {
@@ -872,15 +906,10 @@ export class SessionOperationStore {
             createdAt: Date.now(),
           };
           const nextSends = [...pendingList().filter((item) => item.id !== opId), nextRecord];
-          await this.persistSnapshot(
-            authScope,
-            rootId,
-            sessionId,
-            this.drafts.get(skey),
-            nextSends,
-          );
-          this.sends.delete(opId);
-          this.sends.set(newId, nextRecord);
+          await persistAndPublish(this.drafts.get(skey), nextSends, () => {
+            this.sends.delete(opId);
+            this.sends.set(newId, nextRecord);
+          });
           return newId;
         });
       },
@@ -953,9 +982,10 @@ export class SessionOperationStore {
             consumed: false,
           };
           const nextSends = pendingList().filter((item) => item.id !== opId);
-          await this.persistSnapshot(authScope, rootId, sessionId, restored, nextSends);
-          this.drafts.set(skey, restored);
-          this.sends.delete(opId);
+          await persistAndPublish(restored, nextSends, () => {
+            this.drafts.set(skey, restored);
+            this.sends.delete(opId);
+          });
           return cloneDraft(restored);
         }),
       dismissSend: (opId: string) =>
@@ -968,14 +998,9 @@ export class SessionOperationStore {
             record.sessionId === sessionId
           ) {
             const nextSends = pendingList().filter((item) => item.id !== opId);
-            await this.persistSnapshot(
-              authScope,
-              rootId,
-              sessionId,
-              this.drafts.get(skey),
-              nextSends,
-            );
-            this.sends.delete(opId);
+            await persistAndPublish(this.drafts.get(skey), nextSends, () => {
+              this.sends.delete(opId);
+            });
           }
         }),
       sendDelivery: async (opId: string) => {
@@ -1030,16 +1055,16 @@ export class SessionOperationStore {
             status: 'abandoned',
           };
           const nextSends = pendingList().map((item) => (item.id === opId ? updated : item));
-          await this.persistSnapshot(
-            authScope,
-            rootId,
-            sessionId,
-            this.drafts.get(skey),
-            nextSends,
-          );
-          this.sends.set(opId, updated);
+          await persistAndPublish(this.drafts.get(skey), nextSends, () => {
+            this.sends.set(opId, updated);
+          });
           return toClientSendOperation(updated);
         }),
+      findUpload: async (opId: string) => {
+        assertLiveScope();
+        const op = this.uploads.get(skey)?.get(opId);
+        return op ? { ...op } : null;
+      },
       recoverUpload: async (opId: string) => {
         assertLiveScope();
         const op = this.uploads.get(skey)?.get(opId);
@@ -1064,6 +1089,12 @@ export class SessionOperationStore {
         return op;
       },
       watchUploads: () => {
+        if (scopeGeneration !== this.generation) {
+          return {
+            next: () => Promise.resolve(null),
+            close() {},
+          };
+        }
         const queue: TrackedUploadOperation[][] = [];
         let closed = false;
         let waiter: ((value: TrackedUploadOperation[] | null) => void) | null = null;
@@ -1085,7 +1116,19 @@ export class SessionOperationStore {
           listeners = new Set();
           this.uploadListeners.set(skey, listeners);
         }
+        const closeWatcher = () => {
+          if (closed) return;
+          closed = true;
+          listeners?.delete(push);
+          this.uploadClosers.delete(closeWatcher);
+          if (waiter) {
+            const resolve = waiter;
+            waiter = null;
+            resolve(null);
+          }
+        };
         listeners.add(push);
+        this.uploadClosers.add(closeWatcher);
         // Emit initial snapshot so attachmentDraft exits its restoring state.
         const current = this.uploads.get(skey);
         push(current ? [...current.values()] : []);
@@ -1098,15 +1141,7 @@ export class SessionOperationStore {
               waiter = resolve;
             });
           },
-          close() {
-            closed = true;
-            listeners?.delete(push);
-            if (waiter) {
-              const resolve = waiter;
-              waiter = null;
-              resolve(null);
-            }
-          },
+          close: closeWatcher,
         };
       },
       uploadBrowserFiles: async (files: PickedBrowserFile[], onStatus?: UploadStatusCallback) => {

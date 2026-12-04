@@ -1172,10 +1172,127 @@ test('stale SessionOperationStore scope after clearAll cannot poison hydration o
   );
   const watch = newScope.watchUploads();
   const uploads = await watch.next();
-  watch.close();
   assert.equal(uploads.length, 1);
   assert.equal(uploads[0].abandoned, true);
   assert.equal(uploads[0].receipt, null);
+
+  // findUpload returns the tracked record for existing IDs and null for missing IDs.
+  assert.equal((await newScope.findUpload(uploads[0].id))?.abandoned, true);
+  assert.equal(await newScope.findUpload('nonexistent-upload-id'), null);
+
+  // clearAll() terminates existing upload watchers and prevents stale scopes from registering new ones.
+  const nextWatchPromise = watch.next();
+  store.clearAll();
+  assert.equal(await nextWatchPromise, null);
+  const staleWatch = newScope.watchUploads();
+  assert.equal(await staleWatch.next(), null);
+  await assert.rejects(newScope.findUpload('any'), /Authentication session changed/);
+});
+
+test('in-flight reserveSend and loadDraft across clearAll cannot corrupt new generation or erase persisted pending sends', async () => {
+  const kv = new Map();
+  let holdSet = false;
+  let releaseSet = null;
+  let holdGet = false;
+  let releaseGet = null;
+  const storage = {
+    get: async (k) => {
+      if (holdGet) {
+        await new Promise((resolve) => {
+          releaseGet = resolve;
+        });
+      }
+      return kv.get(k) ?? null;
+    },
+    set: async (k, v) => {
+      kv.set(k, v);
+      if (holdSet) {
+        await new Promise((resolve) => {
+          releaseSet = resolve;
+        });
+      }
+    },
+    remove: async (k) => {
+      kv.delete(k);
+    },
+  };
+  const rpc = {
+    async mutateWithReceipt() {
+      throw new Error('unused');
+    },
+    async readReceipt() {
+      return null;
+    },
+  };
+
+  const store = new SessionOperationStore(storage);
+  const oldScope = store.createSessionScope({
+    authScope: 'same-user',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-inflight',
+    getRpc: async () => rpc,
+  });
+
+  await oldScope.saveDraft(0, { text: 'original unsent' });
+
+  // Pause reserveSend right after writing to storage, then trigger clearAll() (re-login).
+  holdSet = true;
+  const oldReservePromise = oldScope.reserveSend(1, { delivery: 'steer' });
+  for (let i = 0; i < 10 && !releaseSet; i += 1) await Promise.resolve();
+  assert.ok(releaseSet, 'expected storage.set to be in flight');
+
+  store.clearAll();
+
+  // Start new scope pending() BEFORE old storage.set resolves -> must wait for prior I/O!
+  const newScope = store.createSessionScope({
+    authScope: 'same-user',
+    authEpoch: 2,
+    rootId: 'root-1',
+    sessionId: 'sess-inflight',
+    getRpc: async () => rpc,
+  });
+  const newPendingPromise = newScope.pending();
+
+  // Release old storage.set -> old reserveSend must reject, newScope must see the persisted send!
+  holdSet = false;
+  releaseSet();
+  await assert.rejects(oldReservePromise, /Authentication session changed/);
+  const newPending = await newPendingPromise;
+  assert.equal(newPending.length, 1);
+  assert.equal(newPending[0].correlation.draft.text, 'original unsent');
+
+  // Saving a follow-up draft on newScope must preserve the persisted pending send in storage.
+  await newScope.saveDraft(1, { text: 'follow-up' });
+  const persisted = JSON.parse(kv.get('maka.web.sessionOps.v1:same-user:root-1:sess-inflight'));
+  assert.equal(persisted.sends.length, 1);
+  assert.equal(persisted.draft.text, 'follow-up');
+
+  // Also verify an in-flight loadDraft across clearAll cannot initialize an empty draft over disk state.
+  store.clearAll();
+  const scope2 = store.createSessionScope({
+    authScope: 'same-user',
+    authEpoch: 3,
+    rootId: 'root-1',
+    sessionId: 'sess-inflight',
+    getRpc: async () => rpc,
+  });
+  holdGet = true;
+  const oldLoadPromise = scope2.loadDraft();
+  for (let i = 0; i < 10 && !releaseGet; i += 1) await Promise.resolve();
+  store.clearAll();
+  holdGet = false;
+  releaseGet();
+  await assert.rejects(oldLoadPromise, /Authentication session changed/);
+
+  const scope3 = store.createSessionScope({
+    authScope: 'same-user',
+    authEpoch: 4,
+    rootId: 'root-1',
+    sessionId: 'sess-inflight',
+    getRpc: async () => rpc,
+  });
+  assert.equal((await scope3.loadDraft()).text, 'follow-up');
 });
 
 test('pre-ready aborted throws HostMutationRejectedError, query rejects on cleanup.Err, and mutate rejects on unconfirmed receipt cleanup', async () => {
