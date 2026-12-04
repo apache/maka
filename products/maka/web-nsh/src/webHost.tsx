@@ -292,7 +292,7 @@ type TrackedHostOperation = {
   correlation: unknown;
   reference?: unknown;
   receipt: MutationOperationReply['receipt'] | null;
-  cleanupError?: string | null;
+  outerCleanupError?: string | null;
   inFlight: boolean;
   abandoned: boolean;
 };
@@ -711,12 +711,12 @@ class WebHostRuntime {
           tracked.reference = reference;
           this.hostOperations.set(operationId, tracked);
         },
-        onSettled: (reply, cleanupError, wireCleanupConfirmed) => {
+        onSettled: (reply, cleanupError, wireCleanupConfirmed, wireCleanupError) => {
           tracked.inFlight = false;
           if (epoch !== this.authEpoch) return;
           tracked.reference = reply.reference ?? tracked.reference;
           tracked.receipt = reply.receipt;
-          tracked.cleanupError = cleanupError;
+          tracked.outerCleanupError = wireCleanupError;
           if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
             this.hostOperations.delete(operationId);
           } else {
@@ -772,14 +772,19 @@ class WebHostRuntime {
       if (!observed) {
         throw new Error('Operation receipt recovery is unavailable on this Host.');
       }
+      const receiptCleanupError =
+        observed.receipt.kind === 'recorded' && observed.receipt.cleanup?.kind === 'failed'
+          ? observed.receipt.cleanup.diagnostic
+          : null;
+      const cleanupError = item.outerCleanupError ?? receiptCleanupError;
       if (observed.receipt.kind !== 'not_recorded') {
         item.receipt = observed.receipt;
-        if (!item.inFlight && isHostOperationSettled(observed.receipt, item.cleanupError ?? null)) {
+        if (!item.inFlight && isHostOperationSettled(observed.receipt, cleanupError)) {
           this.hostOperations.delete(id);
         }
       }
-      if (item.cleanupError) {
-        throw new MutationUnsettledError(item.cleanupError, observed.reference ?? item.reference);
+      if (cleanupError !== null) {
+        throw new MutationUnsettledError(cleanupError, observed.reference ?? item.reference);
       }
       return observed;
     };
@@ -815,11 +820,8 @@ class WebHostRuntime {
         abandoned: false,
       };
       try {
-        const { reply, cleanupError, wireCleanupConfirmed } = await rpc.executeMutation(
-          endpoint,
-          method,
-          input,
-          {
+        const { reply, cleanupError, wireCleanupError, wireCleanupConfirmed } =
+          await rpc.executeMutation(endpoint, method, input, {
             requestId: operationId,
             utf8Attachments,
             onPrepared: (reference) => {
@@ -827,12 +829,11 @@ class WebHostRuntime {
               tracked.reference = reference;
               this.hostOperations.set(operationId, tracked);
             },
-          },
-        );
+          });
         tracked.inFlight = false;
         tracked.reference = reply.reference ?? tracked.reference;
         tracked.receipt = reply.receipt;
-        tracked.cleanupError = cleanupError;
+        tracked.outerCleanupError = wireCleanupError;
         if (epoch === this.authEpoch) {
           if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
             this.hostOperations.delete(operationId);

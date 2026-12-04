@@ -620,7 +620,11 @@ export class SessionOperationStore {
       sessionId,
       loadDraft: async () => {
         await hydrateScope();
-        return cloneDraft(this.getOrInitDraft(skey));
+        assertLiveScope();
+        const existing = this.drafts.get(skey);
+        return existing
+          ? cloneDraft(existing)
+          : { revision: 0, text: '', attachments: [], quotes: [] };
       },
       saveDraft: (expectedRevision: number, edit: Record<string, unknown>) =>
         commitScope(async () => {
@@ -842,6 +846,7 @@ export class SessionOperationStore {
       },
       pending: async () => {
         await hydrateScope();
+        assertLiveScope();
         return pendingList().map(toClientSendOperation);
       },
       retrySend: async (opId: string, selection: Record<string, unknown>) => {

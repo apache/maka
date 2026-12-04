@@ -1293,6 +1293,20 @@ test('in-flight reserveSend and loadDraft across clearAll cannot corrupt new gen
     getRpc: async () => rpc,
   });
   assert.equal((await scope3.loadDraft()).text, 'follow-up');
+
+  // Fast-path loadDraft (already hydrated): clearAll() firing right after hydrateScope() resolves
+  // must reject the stale loadDraft and NEVER seed an empty draft into the new generation.
+  const fastLoadPromise = scope3.loadDraft();
+  store.clearAll();
+  await assert.rejects(fastLoadPromise, /Authentication session changed/);
+  const scope4 = store.createSessionScope({
+    authScope: 'same-user',
+    authEpoch: 5,
+    rootId: 'root-1',
+    sessionId: 'sess-inflight',
+    getRpc: async () => rpc,
+  });
+  assert.equal((await scope4.loadDraft()).text, 'follow-up');
 });
 
 test('pre-ready aborted throws HostMutationRejectedError, query rejects on cleanup.Err, and mutate rejects on unconfirmed receipt cleanup', async () => {

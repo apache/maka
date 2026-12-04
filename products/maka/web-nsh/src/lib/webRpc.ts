@@ -363,6 +363,7 @@ function extractWireCleanup(cleanup: WireCleanup | undefined): {
 export interface MutationExecutionResult {
   reply: MutationOperationReply;
   cleanupError: string | null;
+  wireCleanupError: string | null;
   wireCleanupConfirmed: boolean;
 }
 
@@ -378,6 +379,7 @@ function inspectWireCleanup(
   return {
     reply,
     cleanupError: wire.error ?? receiptCleanupError,
+    wireCleanupError: wire.error,
     wireCleanupConfirmed: wire.confirmed,
   };
 }
@@ -1114,6 +1116,7 @@ export class MakaWebRpcClient {
         reply: MutationOperationReply,
         cleanupError: string | null,
         wireCleanupConfirmed: boolean,
+        wireCleanupError: string | null,
       ) => void;
     },
   ): Promise<{
@@ -1184,6 +1187,7 @@ export class MakaWebRpcClient {
             immediateSettled.reply,
             immediateSettled.cleanupError,
             immediateSettled.wireCleanupConfirmed,
+            immediateSettled.wireCleanupError,
           );
           return {
             kind: 'finished',
@@ -1238,7 +1242,12 @@ export class MakaWebRpcClient {
               );
             }
             const settled = inspectWireCleanup(reply.reply, reply.cleanup);
-            options?.onSettled?.(settled.reply, settled.cleanupError, settled.wireCleanupConfirmed);
+            options?.onSettled?.(
+              settled.reply,
+              settled.cleanupError,
+              settled.wireCleanupConfirmed,
+              settled.wireCleanupError,
+            );
             return {
               kind: 'finished',
               reply: settled.reply,
