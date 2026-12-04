@@ -249,17 +249,20 @@ export function AttachmentPicker(props: {
   const pick = () => {
     if (props.disabled || busy()) return;
     busy.set(true);
+    let reportedByUpload = false;
     void pickBrowserFiles({ multiple: true })
       .then(async (files) => {
         if (files.length === 0) return;
         props.onPick?.(files);
         if (props.client?.uploadBrowserFiles) {
           await props.client.uploadBrowserFiles(files, (status) => {
+            if (status.kind === 'failed') reportedByUpload = true;
             props.onStatus?.(status);
           });
         }
       })
       .catch((cause) => {
+        if (reportedByUpload) return;
         props.onStatus?.({
           kind: 'failed',
           operationId: randomUuid(),

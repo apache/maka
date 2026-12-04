@@ -140,8 +140,9 @@ export function settingsSecretAttachments(
     }
     error = 'settings.updateNetwork accepts a required secret only when replacing its credential';
   } else if (
-    endpoint === 'settings' &&
-    (method === 'saveCredential' || method === 'saveUsageCredential')
+    (endpoint === 'settings' &&
+      (method === 'saveCredential' || method === 'saveUsageCredential')) ||
+    (endpoint === 'agent' && method === 'saveGitHubToken')
   ) {
     required = true;
   }
@@ -291,6 +292,7 @@ type TrackedHostOperation = {
   correlation: unknown;
   reference?: unknown;
   receipt: MutationOperationReply['receipt'] | null;
+  cleanupError?: string | null;
   abandoned: boolean;
 };
 
@@ -311,9 +313,11 @@ class WebHostRuntime {
   readonly directory = signal<DirectorySnapshot | null>(null);
   readonly activeRootId = signal<string | null>(null);
   readonly locale = signal('en');
+  readonly authRevision = signal(0);
 
   private authEpoch = 0;
   private authAttemptSeq = 0;
+  private authCommitChain: Promise<void> = Promise.resolve();
   private origin = '';
   private token = '';
   private api: MakaServerApi | null = null;
@@ -389,16 +393,22 @@ class WebHostRuntime {
     }
   }
 
-  private async publishSignedIn(
+  private runAuthCommit<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.authCommitChain.catch(() => {}).then(action);
+    this.authCommitChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private commitSignedInSync(
     clean: string,
     client: MakaServerApi,
     info: WhoAmI,
-    attempt: number,
-  ): Promise<WhoAmI> {
-    if (attempt !== this.authAttemptSeq) {
-      throw new HostOfflineError('disconnected', 'Authentication session changed.');
-    }
-    const epoch = ++this.authEpoch;
+    dir: DirectorySnapshot,
+  ): WhoAmI {
+    this.authEpoch += 1;
     this.closeAllRpc();
     this.rootWrites.clear();
     this.hostOperations.clear();
@@ -406,11 +416,15 @@ class WebHostRuntime {
     this.token = clean;
     this.authScope = contentDigest(new TextEncoder().encode(clean)).slice(7, 23);
     this.api = client;
-    this.whoami.set(info);
-    await this.refreshDirectory();
-    if (epoch !== this.authEpoch) {
-      throw new HostOfflineError('disconnected', 'Authentication session changed.');
+    this.directory.set(dir);
+    if (dir.hosts.length > 0) {
+      const online = dir.hosts.find((h) => h.online && h.revokedAtMs === null);
+      this.activeRootId.set((online ?? dir.hosts[0])!.rootId);
+    } else {
+      this.activeRootId.set(null);
     }
+    this.whoami.set(info);
+    this.authRevision.update((v) => v + 1);
     return info;
   }
 
@@ -419,27 +433,43 @@ class WebHostRuntime {
     const attempt = ++this.authAttemptSeq;
     const client = new MakaServerApi(clean);
     const info = await client.whoami();
-    return this.publishSignedIn(clean, client, info, attempt);
+    if (attempt !== this.authAttemptSeq) {
+      throw new HostOfflineError('disconnected', 'Authentication session changed.');
+    }
+    const dir = await client.directory();
+    return this.runAuthCommit(async () => {
+      if (attempt !== this.authAttemptSeq) {
+        throw new HostOfflineError('disconnected', 'Authentication session changed.');
+      }
+      return this.commitSignedInSync(clean, client, info, dir);
+    });
   }
 
   async signIn(token: string, persist = true): Promise<WhoAmI> {
     const clean = token.trim();
     const attempt = ++this.authAttemptSeq;
     const client = new MakaServerApi(clean);
+    // Validate identity and initial directory BEFORE touching storage or runtime state.
     const info = await client.whoami();
     if (attempt !== this.authAttemptSeq) {
       throw new HostOfflineError('disconnected', 'Authentication session changed.');
     }
-    // Clear the non-selected store first and install the candidate token last so a storage
-    // failure never leaves an uncommitted candidate token recoverable on reload.
-    if (persist) {
-      await browserStorageRemove(STORAGE_TOKEN_KEY, true);
-      await browserStorageSet(STORAGE_TOKEN_KEY, clean, false);
-    } else {
-      await browserStorageRemove(STORAGE_TOKEN_KEY, false);
-      await browserStorageSet(STORAGE_TOKEN_KEY, clean, true);
-    }
-    return this.publishSignedIn(clean, client, info, attempt);
+    const dir = await client.directory();
+    return this.runAuthCommit(async () => {
+      if (attempt !== this.authAttemptSeq) {
+        throw new HostOfflineError('disconnected', 'Authentication session changed.');
+      }
+      // Clear the non-selected store first, install the candidate token last, and immediately
+      // publish synchronously so persisted credentials and runtime identity never diverge.
+      if (persist) {
+        await browserStorageRemove(STORAGE_TOKEN_KEY, true);
+        await browserStorageSet(STORAGE_TOKEN_KEY, clean, false);
+      } else {
+        await browserStorageRemove(STORAGE_TOKEN_KEY, false);
+        await browserStorageSet(STORAGE_TOKEN_KEY, clean, true);
+      }
+      return this.commitSignedInSync(clean, client, info, dir);
+    });
   }
 
   setServerConsoleOpener(opener: ((section?: 'fleet' | 'config' | 'storage') => void) | null) {
@@ -453,24 +483,27 @@ class WebHostRuntime {
   }
 
   async signOut(): Promise<void> {
-    // Clear persisted credentials from both stores before reporting a completed sign-out;
-    // if either store refuses deletion, propagate the error so reload cannot silently resurrect it.
-    await Promise.all([
-      browserStorageRemove(STORAGE_TOKEN_KEY, true),
-      browserStorageRemove(STORAGE_TOKEN_KEY, false),
-    ]);
     this.authAttemptSeq += 1;
-    this.authEpoch += 1;
-    this.closeAllRpc();
-    this.rootWrites.clear();
-    this.hostOperations.clear();
-    this.sessionOps.clearAll();
-    this.authScope = 'anon';
-    this.token = '';
-    this.api = null;
-    this.whoami.set(null);
-    this.directory.set(null);
-    this.activeRootId.set(null);
+    await this.runAuthCommit(async () => {
+      // Clear persisted credentials from both stores before reporting a completed sign-out;
+      // if either store refuses deletion, propagate the error so reload cannot silently resurrect it.
+      await Promise.all([
+        browserStorageRemove(STORAGE_TOKEN_KEY, true),
+        browserStorageRemove(STORAGE_TOKEN_KEY, false),
+      ]);
+      this.authEpoch += 1;
+      this.closeAllRpc();
+      this.rootWrites.clear();
+      this.hostOperations.clear();
+      this.sessionOps.clearAll();
+      this.authScope = 'anon';
+      this.token = '';
+      this.api = null;
+      this.whoami.set(null);
+      this.directory.set(null);
+      this.activeRootId.set(null);
+      this.authRevision.update((v) => v + 1);
+    });
   }
 
   apiClient(): MakaServerApi | null {
@@ -680,6 +713,7 @@ class WebHostRuntime {
           if (epoch !== this.authEpoch) return;
           tracked.reference = reply.reference ?? tracked.reference;
           tracked.receipt = reply.receipt;
+          tracked.cleanupError = cleanupError;
           if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
             this.hostOperations.delete(operationId);
           } else {
@@ -711,10 +745,7 @@ class WebHostRuntime {
       if (item.reference === undefined) {
         return {
           reference: id,
-          receipt: item.receipt ?? {
-            kind: 'recorded',
-            outcome: { kind: 'unknown', diagnostic: 'No receipt recorded yet.' },
-          },
+          receipt: item.receipt ?? { kind: 'not_recorded' },
         };
       }
       const rpc = await this.getRpc(rootId);
@@ -724,9 +755,12 @@ class WebHostRuntime {
       }
       if (observed.receipt.kind !== 'not_recorded') {
         item.receipt = observed.receipt;
-        if (isHostOperationSettled(observed.receipt)) {
+        if (isHostOperationSettled(observed.receipt, item.cleanupError ?? null)) {
           this.hostOperations.delete(id);
         }
+      }
+      if (item.cleanupError) {
+        throw new MutationUnsettledError(item.cleanupError, observed.reference ?? item.reference);
       }
       return observed;
     };
@@ -776,20 +810,30 @@ class WebHostRuntime {
       );
       tracked.reference = reply.reference ?? tracked.reference;
       tracked.receipt = reply.receipt;
+      tracked.cleanupError = cleanupError;
       if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
         this.hostOperations.delete(operationId);
+      }
+      if (cleanupError !== null) {
+        throw new MutationUnsettledError(cleanupError, reply.reference ?? operationId);
       }
       return { operationId, reply };
     };
 
     const getOrCreateSessionScope = (sessionId: string) => {
       const rootId = resolveRoot();
+      const scopeEpoch = this.authEpoch;
       return this.sessionOps.createSessionScope({
         authScope: this.authScope,
-        authEpoch: this.authEpoch,
+        authEpoch: scopeEpoch,
         rootId,
         sessionId,
-        getRpc: () => this.getRpc(rootId),
+        getRpc: async () => {
+          if (scopeEpoch !== this.authEpoch) {
+            throw new HostOfflineError('disconnected', 'Authentication session changed.');
+          }
+          return this.getRpc(rootId);
+        },
       });
     };
 

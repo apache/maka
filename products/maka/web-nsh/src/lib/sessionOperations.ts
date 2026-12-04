@@ -299,15 +299,22 @@ export class SessionOperationStore {
     authEpoch: number,
     rootId: string,
     sessionId: string,
+    expectedGeneration: number,
   ): Promise<void> {
+    if (expectedGeneration !== this.generation) {
+      return Promise.reject(
+        new HostOfflineError('disconnected', 'Authentication session changed.'),
+      );
+    }
     const skey = this.scopeKey(authScope, rootId, sessionId);
     if (this.hydratedKeys.has(skey) || !this.storage) return Promise.resolve();
     const existing = this.hydrating.get(skey);
     if (existing) return existing;
-    const gen = this.generation;
     const promise = (async () => {
       const raw = await this.storage!.get(this.storageKey(authScope, rootId, sessionId));
-      if (gen !== this.generation) return;
+      if (expectedGeneration !== this.generation) {
+        throw new HostOfflineError('disconnected', 'Authentication session changed.');
+      }
       if (raw) {
         const parsed = JSON.parse(raw) as {
           draft?: SessionDraftState;
@@ -406,7 +413,36 @@ export class SessionOperationStore {
     getRpc: () => Promise<SessionRpcAdapter>;
   }) {
     const { authScope, authEpoch, rootId, sessionId, getRpc } = params;
+    const scopeGeneration = this.generation;
     const skey = this.scopeKey(authScope, rootId, sessionId);
+
+    const assertLiveScope = () => {
+      if (scopeGeneration !== this.generation) {
+        throw new HostOfflineError('disconnected', 'Authentication session changed.');
+      }
+    };
+
+    const hydrateScope = () => {
+      assertLiveScope();
+      return this.hydrate(authScope, authEpoch, rootId, sessionId, scopeGeneration);
+    };
+
+    const getLiveRpc = async () => {
+      assertLiveScope();
+      const rpc = await getRpc();
+      assertLiveScope();
+      return rpc;
+    };
+
+    const commitScope = async <T>(action: () => Promise<T>): Promise<T> => {
+      assertLiveScope();
+      return this.commitForKey(skey, async () => {
+        assertLiveScope();
+        await hydrateScope();
+        assertLiveScope();
+        return action();
+      });
+    };
 
     const pendingList = (): TrackedSendOperation[] =>
       [...this.sends.values()].filter(
@@ -458,8 +494,7 @@ export class SessionOperationStore {
         next: TrackedSendOperation | null;
       },
     ): Promise<void> =>
-      this.commitForKey(skey, async () => {
-        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+      commitScope(async () => {
         const current = this.sends.get(opId);
         if (
           !current ||
@@ -483,12 +518,51 @@ export class SessionOperationStore {
         }
       });
 
+    const observeQueuedDelivery = async (
+      opId: string,
+      queued: { messageId: string; revision: number },
+    ): Promise<'accepted' | 'delivered' | 'cancelled' | 'unknown'> => {
+      const rpc = await getLiveRpc();
+      if (typeof rpc.query !== 'function') return 'unknown';
+      let revision = queued.revision;
+      for (;;) {
+        const reply = (await rpc.query('agent', 'queueMessage', {
+          sessionId,
+          messageId: queued.messageId,
+          expectedRevision: revision,
+        })) as Record<string, unknown> | null;
+        assertLiveScope();
+        if (!reply || typeof reply !== 'object') {
+          throw new Error('Invalid message delivery result.');
+        }
+        if (reply.kind === 'ready') return 'accepted';
+        if (reply.kind === 'revision_conflict') {
+          if (typeof reply.actual !== 'number' || !Number.isInteger(reply.actual)) {
+            throw new Error('Invalid queue revision.');
+          }
+          revision = reply.actual;
+          continue;
+        }
+        if (reply.kind === 'missing') {
+          if (reply.reason === 'delivered') {
+            await commitSendUpdate(opId, () => ({ next: null }));
+            return 'delivered';
+          }
+          if (reply.reason === 'cancelled') return 'cancelled';
+          if (reply.reason === 'unknown') return 'unknown';
+          throw new Error('Invalid message delivery reason.');
+        }
+        throw new Error('Invalid message delivery result.');
+      }
+    };
+
     const reconcileSend = async (
       record: TrackedSendOperation,
     ): Promise<MutationOperationReply | null> => {
       if (record.reference === undefined) return null;
-      const rpc = await getRpc();
+      const rpc = await getLiveRpc();
       const observed = await rpc.readReceipt(record.reference);
+      assertLiveScope();
       if (!observed) return null;
       if (observed.receipt.kind !== 'not_recorded') {
         const nextStatus = classifySendReceipt(observed.receipt, sessionId);
@@ -510,12 +584,11 @@ export class SessionOperationStore {
     return {
       sessionId,
       loadDraft: async () => {
-        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        await hydrateScope();
         return cloneDraft(this.getOrInitDraft(skey));
       },
       saveDraft: (expectedRevision: number, edit: Record<string, unknown>) =>
-        this.commitForKey(skey, async () => {
-          await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        commitScope(async () => {
           const cur = this.getOrInitDraft(skey);
           if (expectedRevision !== cur.revision) {
             throw new Error(
@@ -565,8 +638,7 @@ export class SessionOperationStore {
           return cloneDraft(next);
         }),
       reserveSend: (expectedRevision: number, selection: Record<string, unknown>) =>
-        this.commitForKey(skey, async () => {
-          await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        commitScope(async () => {
           const cur = this.getOrInitDraft(skey);
           if (expectedRevision !== cur.revision) {
             throw new Error(
@@ -616,7 +688,7 @@ export class SessionOperationStore {
           return opId;
         }),
       confirmSend: async (opId: string) => {
-        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        await hydrateScope();
         const record = this.sends.get(opId);
         if (
           !record ||
@@ -675,7 +747,7 @@ export class SessionOperationStore {
           payload.replyTo = record.draft.replyTo;
         }
 
-        const rpc = await getRpc();
+        const rpc = await getLiveRpc();
         let wasPrepared = false;
         try {
           const reply = await rpc.mutateWithReceipt('agent', 'send', payload, {
@@ -735,11 +807,11 @@ export class SessionOperationStore {
         }
       },
       pending: async () => {
-        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        await hydrateScope();
         return pendingList().map(toClientSendOperation);
       },
       retrySend: async (opId: string, selection: Record<string, unknown>) => {
-        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        await hydrateScope();
         const initial = this.sends.get(opId);
         if (
           !initial ||
@@ -759,45 +831,17 @@ export class SessionOperationStore {
             );
           }
           // Check Host queue ledger OUTSIDE the storage commit chain so RPCs are never serialized.
-          const rpc = await getRpc();
-          if (typeof rpc.query !== 'function') {
-            throw new MutationUnsettledError(
-              'Original send must be confirmed unsent before retrying.',
-              initial.reference,
-            );
-          }
-          let revision = queued.revision;
-          for (;;) {
-            const reply = (await rpc.query('agent', 'queueMessage', {
-              sessionId,
-              messageId: queued.messageId,
-              expectedRevision: revision,
-            })) as Record<string, unknown> | null;
-            if (!reply || typeof reply !== 'object') {
-              throw new Error('Invalid message delivery result.');
-            }
-            if (reply.kind === 'revision_conflict') {
-              if (typeof reply.actual !== 'number' || !Number.isInteger(reply.actual)) {
-                throw new Error('Invalid queue revision.');
-              }
-              revision = reply.actual;
-              continue;
-            }
-            if (reply.kind === 'missing' && reply.reason === 'cancelled') {
-              cancelledProof = true;
-              break;
-            }
-            if (reply.kind === 'missing' && reply.reason === 'delivered') {
-              await commitSendUpdate(opId, () => ({ next: null }));
-            }
+          const delivery = await observeQueuedDelivery(opId, queued);
+          if (delivery === 'cancelled') {
+            cancelledProof = true;
+          } else {
             throw new MutationUnsettledError(
               'Original send must be confirmed unsent before retrying.',
               initial.reference,
             );
           }
         }
-        return this.commitForKey(skey, async () => {
-          await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        return commitScope(async () => {
           const prev = this.sends.get(opId);
           if (
             !prev ||
@@ -841,8 +885,7 @@ export class SessionOperationStore {
         });
       },
       restoreSend: (opId: string, expectedRevision: number) =>
-        this.commitForKey(skey, async () => {
-          await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        commitScope(async () => {
           const record = this.sends.get(opId);
           if (
             !record ||
@@ -916,8 +959,7 @@ export class SessionOperationStore {
           return cloneDraft(restored);
         }),
       dismissSend: (opId: string) =>
-        this.commitForKey(skey, async () => {
-          await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        commitScope(async () => {
           const record = this.sends.get(opId);
           if (
             record &&
@@ -937,7 +979,7 @@ export class SessionOperationStore {
           }
         }),
       sendDelivery: async (opId: string) => {
-        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        await hydrateScope();
         const record = this.sends.get(opId);
         if (!record) return 'unknown';
         const queued = queuedSendInfo(record);
@@ -945,40 +987,10 @@ export class SessionOperationStore {
           if (isDispatchedTerminalSend(record.receipt, sessionId)) return 'delivered';
           return 'unknown';
         }
-        const rpc = await getRpc();
-        if (typeof rpc.query !== 'function') return 'unknown';
-        let revision = queued.revision;
-        for (;;) {
-          const reply = (await rpc.query('agent', 'queueMessage', {
-            sessionId,
-            messageId: queued.messageId,
-            expectedRevision: revision,
-          })) as Record<string, unknown> | null;
-          if (!reply || typeof reply !== 'object') {
-            throw new Error('Invalid message delivery result.');
-          }
-          if (reply.kind === 'ready') return 'accepted';
-          if (reply.kind === 'revision_conflict') {
-            if (typeof reply.actual !== 'number' || !Number.isInteger(reply.actual)) {
-              throw new Error('Invalid queue revision.');
-            }
-            revision = reply.actual;
-            continue;
-          }
-          if (reply.kind === 'missing') {
-            if (reply.reason === 'delivered') {
-              await commitSendUpdate(opId, () => ({ next: null }));
-              return 'delivered';
-            }
-            if (reply.reason === 'cancelled') return 'cancelled';
-            if (reply.reason === 'unknown') return 'unknown';
-            throw new Error('Invalid message delivery reason.');
-          }
-          throw new Error('Invalid message delivery result.');
-        }
+        return observeQueuedDelivery(opId, queued);
       },
       recover: async (opId: string) => {
-        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        await hydrateScope();
         const record = this.sends.get(opId);
         if (
           !record ||
@@ -992,15 +1004,11 @@ export class SessionOperationStore {
         if (observed) return observed;
         return {
           reference: record.reference ?? opId,
-          receipt: record.receipt ?? {
-            kind: 'recorded',
-            outcome: { kind: 'unknown', diagnostic: 'No receipt recorded yet.' },
-          },
+          receipt: record.receipt ?? { kind: 'not_recorded' },
         };
       },
       abandonUnprepared: (opId: string) =>
-        this.commitForKey(skey, async () => {
-          await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        commitScope(async () => {
           const record = this.sends.get(opId);
           if (
             !record ||
@@ -1033,11 +1041,13 @@ export class SessionOperationStore {
           return toClientSendOperation(updated);
         }),
       recoverUpload: async (opId: string) => {
+        assertLiveScope();
         const op = this.uploads.get(skey)?.get(opId);
         if (!op) throw new Error(`Unknown upload operation: ${opId}`);
         if (op.reference !== undefined && !op.receipt) {
-          const rpc = await getRpc();
+          const rpc = await getLiveRpc();
           const observed = await rpc.readReceipt(op.reference);
+          assertLiveScope();
           if (observed && observed.receipt.kind !== 'not_recorded') {
             op.receipt = observed.receipt;
             this.notifyUploads(skey);
@@ -1046,6 +1056,7 @@ export class SessionOperationStore {
         return op;
       },
       abandonUpload: async (opId: string) => {
+        assertLiveScope();
         const op = this.uploads.get(skey)?.get(opId);
         if (!op) throw new Error(`Unknown upload operation: ${opId}`);
         op.abandoned = true;
@@ -1099,13 +1110,16 @@ export class SessionOperationStore {
         };
       },
       uploadBrowserFiles: async (files: PickedBrowserFile[], onStatus?: UploadStatusCallback) => {
+        assertLiveScope();
         let map = this.uploads.get(skey);
         if (!map) {
           map = new Map();
           this.uploads.set(skey, map);
         }
         const results: MutationOperationReply[] = [];
+        let firstError: unknown = null;
         for (const file of files) {
+          assertLiveScope();
           const opId = randomUuid();
           const bytes = base64ToBytes(file.dataBase64);
           const digest = contentDigest(bytes);
@@ -1123,7 +1137,7 @@ export class SessionOperationStore {
           onStatus?.({ kind: 'reading', operationId: opId, name: file.name });
           onStatus?.({ kind: 'uploading', operationId: opId, name: file.name });
           try {
-            const rpc = await getRpc();
+            const rpc = await getLiveRpc();
             const reply = await rpc.mutateWithReceipt(
               'agent',
               'uploadAttachment',
@@ -1132,24 +1146,29 @@ export class SessionOperationStore {
                 requestId: opId,
                 binaryAttachments: { file: bytes },
                 onPrepared: (reference) => {
+                  assertLiveScope();
                   op.reference = reference;
                 },
               },
             );
+            assertLiveScope();
             op.reference = reply.reference ?? op.reference;
             op.receipt = reply.receipt;
             this.notifyUploads(skey);
             onStatus?.({ kind: 'complete', operationId: opId, name: file.name });
             results.push(reply);
           } catch (cause) {
+            if (scopeGeneration !== this.generation) throw cause;
             const msg = cause instanceof Error ? cause.message : String(cause);
             if (cause instanceof HostMutationRejectedError && op.reference === undefined) {
               op.abandoned = true;
             }
             this.notifyUploads(skey);
             onStatus?.({ kind: 'failed', operationId: opId, name: file.name, error: msg });
+            if (firstError === null) firstError = cause;
           }
         }
+        if (firstError !== null) throw firstError;
         return results;
       },
       terminal: () => ({

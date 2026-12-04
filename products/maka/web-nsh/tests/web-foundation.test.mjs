@@ -204,8 +204,10 @@ test('MakaWebRpcClient throws MutationUnsettledError with prepared reference on 
                   kind: 'returned',
                   result: { kind: 'failure', diagnostic: 'invalid revision' },
                 },
+                cleanup: { kind: 'confirmed' },
               },
             },
+            cleanup: { Ok: null },
           });
         }
       }
@@ -1092,5 +1094,160 @@ test('openSubscription throws on finished cleanup.Err, executeMutation preserves
   assert.equal(exec.cleanupError, 'outer finish failed');
   assert.equal(exec.wireCleanupConfirmed, false);
   assert.equal(exec.reply.receipt.cleanup.kind, 'confirmed');
+  client.close();
+});
+
+test('stale SessionOperationStore scope after clearAll cannot poison hydration or erase persisted pending sends, and upload rejection throws', async () => {
+  const kv = new Map();
+  const storage = {
+    get: async (k) => kv.get(k) ?? null,
+    set: async (k, v) => {
+      kv.set(k, v);
+    },
+    remove: async (k) => {
+      kv.delete(k);
+    },
+  };
+  const rpc = {
+    async mutateWithReceipt(_endpoint, method) {
+      if (method === 'uploadAttachment') {
+        throw new HostMutationRejectedError('upload_not_permitted');
+      }
+      throw new HostMutationRejectedError('aborted');
+    },
+    async readReceipt() {
+      return null;
+    },
+  };
+
+  const store = new SessionOperationStore(storage);
+  const oldScope = store.createSessionScope({
+    authScope: 'same-user',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-relogin',
+    getRpc: async () => rpc,
+  });
+
+  await oldScope.saveDraft(0, { text: 'unsent original' });
+  const opId = await oldScope.reserveSend(1, { mode: 'workspace_write' });
+  assert.equal((await oldScope.pending()).length, 1);
+
+  // Re-login with same token clears store and advances generation.
+  store.clearAll();
+
+  // Old scope must reject instead of hydrating the same storage key with stale authEpoch!
+  await assert.rejects(oldScope.pending(), /Authentication session changed/);
+  await assert.rejects(oldScope.loadDraft(), /Authentication session changed/);
+  await assert.rejects(oldScope.saveDraft(1, { text: 'stale' }), /Authentication session changed/);
+
+  // New scope bound to new epoch hydrates cleanly and preserves the pending send across a new saveDraft!
+  const newScope = store.createSessionScope({
+    authScope: 'same-user',
+    authEpoch: 2,
+    rootId: 'root-1',
+    sessionId: 'sess-relogin',
+    getRpc: async () => rpc,
+  });
+  const pendingAfterRelogin = await newScope.pending();
+  assert.equal(pendingAfterRelogin.length, 1);
+  assert.equal(pendingAfterRelogin[0].id, opId);
+
+  await newScope.saveDraft(1, { text: 'follow-up text' });
+  const stillPending = await newScope.pending();
+  assert.equal(stillPending.length, 1);
+  assert.equal(stillPending[0].id, opId);
+
+  // Upload preparation rejection rejects the Promise AND marks abandoned without fabricating receipt.
+  await assert.rejects(
+    newScope.uploadBrowserFiles([
+      {
+        name: 'bad.txt',
+        mimeType: 'text/plain',
+        bytes: 2,
+        dataBase64: bytesToBase64(new TextEncoder().encode('no')),
+      },
+    ]),
+    (e) => e instanceof HostMutationRejectedError && /upload_not_permitted/.test(e.message),
+  );
+  const watch = newScope.watchUploads();
+  const uploads = await watch.next();
+  watch.close();
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].abandoned, true);
+  assert.equal(uploads[0].receipt, null);
+});
+
+test('pre-ready aborted throws HostMutationRejectedError, query rejects on cleanup.Err, and mutate rejects on unconfirmed receipt cleanup', async () => {
+  let activeMethod = '';
+  const client = await MakaWebRpcClient.connect(
+    {
+      async requestWebTicket() {
+        return { status: 'ready', websocketPath: '/ws?ticket=r3-wire' };
+      },
+    },
+    'root-r3',
+    {
+      origin: 'http://127.0.0.1:3341',
+      createWebSocket: () =>
+        new MockWebSocket((msg, sock) => {
+          if (msg.request?.kind === 'connect') {
+            sock.deliver({
+              kind: 'connected',
+              value: {
+                version: msg.version,
+                epoch: 1,
+                session: 's-r3',
+                source: { stateDomain: 'web', deployment: 'd1', revision: 1 },
+                consumers: { agent: 'c-agent' },
+                catalogue: { endpoints: { agent: { registration_epoch: 1 } } },
+              },
+            });
+          } else if (msg.request?.kind === 'call') {
+            sock.deliver({ kind: 'accepted' });
+          } else if ('endpoint' in msg) {
+            activeMethod = msg.method;
+          } else if (typeof msg === 'object' && !('kind' in msg) && !('endpoint' in msg)) {
+            if (activeMethod === 'send') {
+              // Aborted BEFORE ready (e.g. registration changed)
+              sock.deliver({ kind: 'aborted', reason: 'registration_changed' });
+            } else if (activeMethod === 'queueMessage') {
+              sock.deliver({ kind: 'ready' });
+              sock.deliver({
+                kind: 'finished',
+                result: { Ok: { kind: 'missing', reason: 'cancelled' } },
+                cleanup: { Err: 'query cleanup failed' },
+              });
+            } else {
+              sock.deliver({ kind: 'ready' });
+              sock.deliver({ kind: 'prepared', reference: { op: 'mut-unconf' } });
+            }
+          } else if (msg.kind === 'confirm') {
+            sock.deliver({
+              kind: 'mutation',
+              reply: {
+                reference: { op: 'mut-unconf' },
+                receipt: {
+                  kind: 'recorded',
+                  outcome: { kind: 'returned', result: { kind: 'success', value: { ok: true } } },
+                  cleanup: { kind: 'unconfirmed' },
+                },
+              },
+              cleanup: { Ok: null },
+            });
+          }
+        }),
+    },
+  );
+
+  await assert.rejects(
+    client.executeMutation('agent', 'send', {}),
+    (e) => e instanceof HostMutationRejectedError && /registration_changed/.test(e.message),
+  );
+  await assert.rejects(client.query('agent', 'queueMessage', {}), /query cleanup failed/);
+  await assert.rejects(
+    client.mutate('agent', 'changeSession', {}),
+    (e) => e instanceof MutationUnsettledError && /unconfirmed/i.test(e.message),
+  );
   client.close();
 });

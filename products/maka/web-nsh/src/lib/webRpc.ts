@@ -802,6 +802,9 @@ export class MakaWebRpcClient {
         throw new HostOfflineError('disconnected', 'Connection to computer is closed.');
       }
       if (ready.kind !== 'ready') {
+        if (ready.kind === 'aborted' || ready.kind === 'binding_retired') {
+          throw new HostMutationRejectedError(ready.reason ?? 'Host call aborted.');
+        }
         throw new Error(ready.reason ?? `Host call rejected (${ready.kind})`);
       }
       for (const [, encoding, bytes] of allEntries) {
@@ -824,6 +827,9 @@ export class MakaWebRpcClient {
         const reply = await socket.read<TransportReply>();
         if (reply.kind === 'progress') continue;
         if (reply.kind === 'finished' && reply.result) {
+          if (reply.cleanup && 'Err' in reply.cleanup) {
+            throw new Error(reply.cleanup.Err);
+          }
           if ('Ok' in reply.result) return reply.result.Ok as T;
           throw new Error(reply.result.Err);
         }
@@ -973,17 +979,28 @@ export class MakaWebRpcClient {
     requestId?: string,
     onPrepared?: (reference: unknown) => void | Promise<void>,
   ): Promise<T> {
-    const { reply, cleanupError } = await this.executeMutation(endpoint, method, input, {
-      onProgress,
-      utf8Attachments,
-      binaryAttachments,
-      requestId,
-      onPrepared,
-    });
+    const { reply, cleanupError, wireCleanupConfirmed } = await this.executeMutation(
+      endpoint,
+      method,
+      input,
+      {
+        onProgress,
+        utf8Attachments,
+        binaryAttachments,
+        requestId,
+        onPrepared,
+      },
+    );
     if (cleanupError !== null) {
       throw new MutationUnsettledError(cleanupError, reply.reference);
     }
     const receipt = reply.receipt;
+    if (
+      receipt.kind === 'recorded' &&
+      (receipt.cleanup?.kind === 'unconfirmed' || (!receipt.cleanup && !wireCleanupConfirmed))
+    ) {
+      throw new MutationUnsettledError('Host mutation cleanup is unconfirmed.', reply.reference);
+    }
     if (receipt.kind === 'recorded') {
       if (receipt.outcome.kind === 'returned') {
         if (receipt.outcome.result.kind === 'success') {

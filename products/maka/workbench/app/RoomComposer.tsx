@@ -478,6 +478,11 @@ export function RoomComposer(props: {
     busy.set(true);
     error.set('');
     try {
+      if (original.abandoned) {
+        const id = await retrySend(client, original.id, { delivery: delivery() });
+        await accept((await confirmSend(client, id)).reply);
+        return;
+      }
       const reply = await recoverSend(client, original.id);
       const receipt = reply.receipt;
       const result =

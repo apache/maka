@@ -488,7 +488,9 @@ export default function App() {
               }
             >
               <View style={{ flex: 1, minHeight: 0 }}>
-                <WorkbenchSurface />
+                <Each of={[webHostRuntime.authRevision()]} key={(rev) => rev}>
+                  {() => <WorkbenchSurface />}
+                </Each>
               </View>
             </If>
           </View>
