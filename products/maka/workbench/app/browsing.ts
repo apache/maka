@@ -47,6 +47,7 @@ export type Browsing = {
   projects(): BrowserProject[];
   hasMore(): boolean;
   loading(): boolean;
+  waitingForRevision(): boolean;
   error(): string;
   projectError(): string;
   setScope(scope: BrowserScope): void;
@@ -86,6 +87,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
   const projects = signal<BrowserProject[]>([]);
   const hasMore = signal(false);
   const loading = signal(true);
+  const waitingForRevision = signal(false);
   const error = createText();
   const projectError = createText();
   let alive = true;
@@ -173,6 +175,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     continuation = null;
     batch(() => {
       loading.set(clear || sessions().length === 0);
+      waitingForRevision.set(false);
       error.set('');
       if (clear) {
         sessions.set([]);
@@ -251,6 +254,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
               hasMore.set(tail.after !== null);
               needsYouCount.set(next.needsYouCount);
               loading.set(false);
+              waitingForRevision.set(false);
               error.set('');
             });
             syncMissingProjects(snapshot);
@@ -284,6 +288,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
             errorText(reason, 'Conversation list is temporarily unavailable. Try reconnecting.'),
           );
           loading.set(false);
+          waitingForRevision.set(false);
         });
       })
       .finally(() => close(read));
@@ -295,12 +300,18 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     const original = page;
     if (!read || !owns(read) || error()) return 'complete';
     if (!original) {
-      if (read.extent !== null) read.extend = true;
+      if (read.extent !== null) {
+        read.extend = true;
+        waitingForRevision.set(true);
+      }
       return 'waiting';
     }
     if (!original.after) return 'complete';
     read.extend = true;
-    if (continuation || loading()) return 'waiting';
+    if (continuation || loading()) {
+      if (continuation) waitingForRevision.set(true);
+      return 'waiting';
+    }
     continuation = original;
     loading.set(true);
     let waitForCatalog = false;
@@ -321,6 +332,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
       if (!owns(read) || continuation !== original) return 'waiting';
       if (errorMessage(reason) === 'agent_catalog_changed') {
         waitForCatalog = true;
+        waitingForRevision.set(true);
         return 'waiting';
       }
       error.set(errorText(reason, 'Could not update the conversation.'));
@@ -426,6 +438,7 @@ export function createBrowsing(host: Host, kind: AgentSessionKind = 'agent'): Br
     projects,
     hasMore,
     loading,
+    waitingForRevision,
     error,
     projectError,
     setScope,

@@ -90,10 +90,20 @@ runs:
       with:
         tool: cargo-zigbuild
 
-    - name: Select libclang on macOS
+    - name: Select libclang and wasm32 C toolchain on macOS
       if: runner.os == 'macOS'
       shell: bash
-      run: echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+      run: |
+        echo "LIBCLANG_PATH=$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" >> "$GITHUB_ENV"
+        if ! clang --target=wasm32-unknown-unknown -x c -c /dev/null -o /dev/null 2>/dev/null; then
+          LLVM_BIN="$(brew --prefix llvm 2>/dev/null || true)/bin"
+          if [ ! -x "$LLVM_BIN/clang" ]; then
+            HOMEBREW_NO_AUTO_UPDATE=1 brew install llvm
+            LLVM_BIN="$(brew --prefix llvm)/bin"
+          fi
+          echo "CC_wasm32_unknown_unknown=$LLVM_BIN/clang" >> "$GITHUB_ENV"
+          echo "AR_wasm32_unknown_unknown=$LLVM_BIN/llvm-ar" >> "$GITHUB_ENV"
+        fi
 
     - name: Configure Windows build environment
       if: runner.os == 'Windows'

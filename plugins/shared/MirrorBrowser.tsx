@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, effect, keymap, platform, Scroll, signal, Text, View, type JSX } from 'nsh';
+import {
+  cleanup,
+  effect,
+  keymap,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  type JSX,
+} from 'nsh';
 import { Button, Input } from 'nsh/base';
 import {
   formatCompactTime,
@@ -93,11 +104,23 @@ export function MirrorBrowser(props: {
   const title = signal('');
   const failure = signal('');
   const busy = signal(false);
-  const scrollMetrics = signal({ offsetY: 0, contentHeight: 0, viewportHeight: 0 });
+  const renderedItemCount = () => (props.session() ? messages().length : sessions().length);
+  const scrollMetrics = signal({
+    offsetY: 0,
+    contentHeight: 0,
+    viewportHeight: 0,
+    measuredItems: -1,
+  });
   effect(() => {
     if (searched() || cursor() === null || busy() || failure()) return;
-    const { offsetY, contentHeight, viewportHeight } = scrollMetrics();
-    if (viewportHeight > 0 && contentHeight - viewportHeight - offsetY <= 240) {
+    const itemCount = renderedItemCount();
+    const { offsetY, contentHeight, viewportHeight, measuredItems } = scrollMetrics();
+    if (
+      viewportHeight > 0 &&
+      contentHeight > 0 &&
+      measuredItems === itemCount &&
+      contentHeight - viewportHeight - offsetY <= 240
+    ) {
       void load(true);
     }
   });
@@ -162,7 +185,10 @@ export function MirrorBrowser(props: {
         failure.set(props.labels().tooLarge);
         return;
       }
-      if (result.reply.kind !== 'ready') return;
+      if (result.reply.kind !== 'ready') {
+        failure.set(props.labels().loadFailed);
+        return;
+      }
       const append = more && !result.restarted && attempt === 0;
       if (session) {
         const value = result.reply.value as MirrorTranscript;
@@ -555,20 +581,38 @@ export function MirrorBrowser(props: {
       <Scroll
         style={{ flex: 1, minHeight: 0 }}
         onLayout={({ bounds: frame }) =>
-          scrollMetrics.update((prev) => ({ ...prev, viewportHeight: frame.size.height }))
+          scrollMetrics.update((prev) =>
+            prev.viewportHeight === frame.size.height
+              ? prev
+              : { ...prev, viewportHeight: frame.size.height },
+          )
         }
         onScroll={(event) => {
-          scrollMetrics.set({
-            offsetY: event.offset.y,
-            contentHeight: event.contentSize.height,
-            viewportHeight: event.size.height,
-          });
+          const measuredItems = untracked(renderedItemCount);
+          scrollMetrics.update((prev) =>
+            prev.offsetY === event.offset.y &&
+            prev.contentHeight === event.contentSize.height &&
+            prev.viewportHeight === event.size.height &&
+            prev.measuredItems === measuredItems
+              ? prev
+              : {
+                  offsetY: event.offset.y,
+                  contentHeight: event.contentSize.height,
+                  viewportHeight: event.size.height,
+                  measuredItems,
+                },
+          );
         }}
       >
         <View
-          onLayout={({ bounds: frame }) =>
-            scrollMetrics.update((prev) => ({ ...prev, contentHeight: frame.size.height }))
-          }
+          onLayout={({ bounds: frame }) => {
+            const measuredItems = untracked(renderedItemCount);
+            scrollMetrics.update((prev) =>
+              prev.contentHeight === frame.size.height && prev.measuredItems === measuredItems
+                ? prev
+                : { ...prev, contentHeight: frame.size.height, measuredItems },
+            );
+          }}
         >
           <If
             when={props.session()}
