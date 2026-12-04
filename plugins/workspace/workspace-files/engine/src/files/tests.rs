@@ -112,6 +112,28 @@ fn markdown_paths_refer_to_the_bound_workspace_and_follow_its_read_policy() {
     );
 }
 
+#[cfg(windows)]
+#[test]
+fn reveal_returns_the_on_disk_leaf_spelling() {
+    let f = Fixture::new();
+    let dir = f.open(None).unwrap();
+    let actual = f.root.join("README.md");
+    fs::write(&actual, []).unwrap();
+    let path = WorkspacePath::from_bytes(b"readme.md").unwrap();
+    assert_eq!(
+        dir.reveal_target(&path, None, &AtomicBool::new(false))
+            .unwrap(),
+        dunce::canonicalize(actual).unwrap()
+    );
+    for private in [b"CONTROL".as_slice(), b"BUSINESS-ROOT"] {
+        let path = WorkspacePath::from_bytes(private).unwrap();
+        assert!(
+            dir.reveal_target(&path, None, &AtomicBool::new(false))
+                .is_err()
+        );
+    }
+}
+
 #[test]
 fn reveal_requires_an_existing_permitted_workspace_entry() {
     use maka_sandbox::filesystem::{Access, Policy};

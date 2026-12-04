@@ -596,14 +596,26 @@ mod tests {
         );
         let button = "role:button[Reveal in Finder]";
         app.wait_for("text:/Binary file/").unwrap();
-        assert_eq!(app.screen().count(button).unwrap(), 2);
-        app.press("role:button[Reveal in Finder] >> nth=1").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 1);
+        app.press(button).unwrap();
         app.wait_for("text:original:YS53YXY=").unwrap();
         app.wait_for("text:This directory cannot be previewed.")
             .unwrap();
-        assert_eq!(app.screen().count(button).unwrap(), 2);
-        app.press("role:button[Reveal in Finder] >> nth=0").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 1);
+        app.press(button).unwrap();
         app.wait_for("text:This file no longer exists.").unwrap();
+        for (kind, count) in [
+            ("image", 1),
+            ("changed", 1),
+            ("loading", 0),
+            ("error", 0),
+            ("absent", 0),
+            ("unsupported", 0),
+        ] {
+            app.press("id:next").unwrap();
+            app.wait_for(&format!("text:state:{kind}")).unwrap();
+            assert_eq!(app.screen().count(button).unwrap(), count, "{kind}");
+        }
         app.press("id:code").unwrap();
         app.wait_for("role:button[Find in file]").unwrap();
         assert_eq!(app.screen().count(button).unwrap(), 1);

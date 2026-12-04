@@ -27,6 +27,22 @@ mount(() => {
   const local = signal(true);
   const status = signal('');
   const state = signal<ReturnType<CurrentFileModel['state']>>({ kind: 'binary', bytes: 32 });
+  const states: ReturnType<CurrentFileModel['state']>[] = [
+    {
+      kind: 'image',
+      uri: 'data:image/png;base64,',
+      mimeType: 'image/png',
+      bytes: 0,
+      digest: 'image',
+      version: '1',
+    },
+    { kind: 'changed' },
+    { kind: 'loading', previous: { kind: 'changed' } },
+    { kind: 'error', message: 'Read failed', previous: { kind: 'changed' } },
+    { kind: 'absent' },
+    { kind: 'unsupported', fileKind: 'symlink' },
+  ];
+  let step = 0;
   const target = {
     sessionId: 'original',
     path: { bytesBase64: 'YS53YXY=' },
@@ -50,6 +66,16 @@ mount(() => {
   return (
     <View style={{ flex: 1 }}>
       <Text>{status()}</Text>
+      <View
+        testID="next"
+        onPress={() => {
+          const next = states[step++];
+          state.set(next);
+          status.set('state:' + next.kind);
+        }}
+      >
+        <Text>Next state</Text>
+      </View>
       <View
         testID="code"
         onPress={() =>

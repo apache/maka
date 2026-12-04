@@ -139,9 +139,19 @@ mod tests {
         std::fs::remove_file(canonical.join("probe.txt")).unwrap();
         assert!(open(&canonical, &observed).is_ok());
 
-        std::fs::rename(&canonical, temp.path().join("moved")).unwrap();
+        let moved = temp.path().join("moved");
+        assert!(observed.matches(&directory).unwrap());
+        #[cfg(windows)]
+        {
+            // cap-std's live directory handle denies delete sharing on Windows.
+            // Release it before replacing the directory at the observed path.
+            drop(directory);
+        }
+        std::fs::rename(&canonical, &moved).unwrap();
         std::fs::create_dir(&canonical).unwrap();
         assert!(open(&canonical, &observed).is_err());
+        assert!(open(&moved, &observed).is_ok());
+        #[cfg(not(windows))]
         assert!(observed.matches(&directory).unwrap());
     }
 

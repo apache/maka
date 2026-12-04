@@ -532,7 +532,9 @@ export function CurrentFile(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
-      <If when={model.reveal && view()?.kind !== 'text'}>
+      <If
+        when={model.reveal && (model.state().kind === 'image' || model.state().kind === 'changed')}
+      >
         <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
           <RevealFile model={model} />
         </View>
@@ -712,7 +714,7 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
     platform.os === 'macos'
       ? tr('Reveal in Finder')
       : platform.os === 'windows'
-        ? tr('Reveal in File Explorer')
+        ? tr('Show in File Explorer')
         : tr('Reveal in file manager');
   return (
     <FileAction
@@ -949,7 +951,9 @@ function SourceEditorView(props: {
       <View
         style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
       >
-        <RevealFile model={model} />
+        <If when={model.state().kind === 'text'}>
+          <RevealFile model={model} />
+        </If>
         <If when={markdown}>
           <FileAction
             icon={formatted() ? 'code' : 'markdown'}

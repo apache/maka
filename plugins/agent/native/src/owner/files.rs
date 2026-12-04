@@ -188,20 +188,14 @@ impl Owner {
         input: WorkspaceFileReveal,
         scope: &Scope,
     ) -> Result<String, String> {
-        if !matches!(
-            scope.identity,
-            maka_capabilities::call::Identity::Native
-                | maka_capabilities::call::Identity::Remote { .. }
-        ) {
-            return Err("Only the workspace client may reveal a file.".into());
-        }
+        require_local_reveal(&scope.identity)?;
         let (original, directory) = self.file_directory(&input.session_id, None, scope).await?;
         let sandbox = self
             .capture_sandbox(&original, scope.sandbox_floor())
             .await?;
         let selected = worktrees::blocking(scope, &self.stop, move |cancel| {
             directory
-                .reveal_target(&input.path, read_policy(&sandbox)?.as_ref(), &cancel)
+                .reveal_target(&input.path, reveal_policy(&sandbox)?.as_ref(), &cancel)
                 .map_err(|e| {
                     if e.kind() == io::ErrorKind::NotFound {
                         "agent_reveal_missing".to_owned()
@@ -843,6 +837,38 @@ fn next_file_scan(elapsed: std::time::Duration) -> tokio::time::Instant {
     // consuming a core continuously; native hints remain active between scans.
     let pause = std::time::Duration::from_secs(1).max(elapsed.saturating_mul(9));
     tokio::time::Instant::now() + pause
+}
+
+fn require_local_reveal(identity: &maka_capabilities::call::Identity) -> Result<(), String> {
+    match identity {
+        maka_capabilities::call::Identity::Native => Ok(()),
+        _ => Err("Only the local workspace client may reveal a file.".into()),
+    }
+}
+
+fn reveal_policy(
+    sandbox: &maka_sandbox::Sandbox,
+) -> Result<Option<maka_sandbox::filesystem::Compiled>, String> {
+    if matches!(sandbox, maka_sandbox::Sandbox::External { .. }) {
+        return Err("Revealing a file in the file manager requires a local workspace.".into());
+    }
+    read_policy(sandbox)
+}
+
+#[test]
+fn reveal_requires_native_client_and_local_workspace() {
+    use maka_capabilities::call::Identity;
+    assert!(require_local_reveal(&Identity::Native).is_ok());
+    assert!(
+        require_local_reveal(&Identity::Remote {
+            request_id: uuid::Uuid::nil()
+        })
+        .is_err()
+    );
+    assert!(reveal_policy(&maka_sandbox::Sandbox::Disabled).is_ok());
+    assert!(
+        matches!(reveal_policy(&maka_sandbox::Sandbox::External { network: maka_sandbox::Network::Allowed }), Err(e) if e.contains("file manager"))
+    );
 }
 
 fn read_policy(

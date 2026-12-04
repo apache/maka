@@ -202,14 +202,23 @@ impl Directory {
         let target = parent.anchors.last().expect("file parent");
         let absolute = target.path.join(&name);
         let meta = target.directory.symlink_metadata(&name)?;
-        if meta.file_type().is_symlink()
-            || !(meta.is_file() || meta.is_dir())
-            || dunce::canonicalize(&absolute)? != absolute
+        if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
+            return Err(error("files_private"));
+        }
+        let canonical = dunce::canonicalize(&absolute)?;
+        // Windows can return the on-disk spelling rather than the requested
+        // spelling. Check the resolved entry against the same access boundaries.
+        if (!cfg!(windows) && canonical != absolute)
+            || canonical.parent() != Some(target.path.as_path())
+            || canonical
+                .file_name()
+                .is_none_or(|name| parent.excluded_child(&target.path, name))
+            || policy.is_some_and(|p| !p.access(&canonical).can_read())
         {
             return Err(error("files_private"));
         }
         parent.validate_inner()?;
-        Ok(absolute)
+        Ok(canonical)
     }
 
     fn file_parent(
