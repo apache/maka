@@ -41,3 +41,64 @@ export function bytesToBase64(bytes: Uint8Array): string {
   }
   return binary ? btoa(binary) : '';
 }
+
+const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F-\u009F]/g;
+
+/**
+ * Decode a Host WorkspacePath (`{ bytesBase64 }`) into a display string,
+ * matching Desktop's `bindings/files.rs::path_label`.
+ */
+export function decodeWorkspacePathLabel(path: unknown): string {
+  if (typeof path === 'string') {
+    return path.replace(CONTROL_CHARS_RE, '\uFFFD');
+  }
+  if (!path || typeof path !== 'object' || !('bytesBase64' in path)) {
+    throw new Error('Invalid workspace path');
+  }
+  const encoded = (path as { bytesBase64?: unknown }).bytesBase64;
+  if (typeof encoded !== 'string') {
+    throw new Error('Invalid workspace path');
+  }
+  let bytes: Uint8Array;
+  try {
+    bytes = base64ToBytes(encoded);
+  } catch {
+    throw new Error('Invalid workspace path');
+  }
+  return new TextDecoder('utf-8', { fatal: false })
+    .decode(bytes)
+    .replace(CONTROL_CHARS_RE, '\uFFFD');
+}
+
+export function svgToDataUri(svg: string): string {
+  const bytes = new TextEncoder().encode(svg);
+  return `data:image/svg+xml;base64,${bytesToBase64(bytes)}`;
+}
+
+/**
+ * Restore the original line-ending convention (`\r\n` / `\r` / `\n`) after a browser
+ * `<textarea>` normalizes line breaks to `\n`, matching `CurrentFile.tsx::sourceLineEndings`.
+ */
+export function preserveLineEndings(previous: string, edited: string): string {
+  if (!previous.includes('\r')) return edited;
+  const endings = previous.match(/\r\n|[\r\n]/g);
+  if (!endings) return edited;
+  const before = previous.split(/\r\n|[\r\n]/);
+  const after = edited.split('\n');
+  let tail = 0;
+  while (
+    tail < Math.min(before.length, after.length) &&
+    before[before.length - 1 - tail] === after[after.length - 1 - tail]
+  ) {
+    tail += 1;
+  }
+  const delta = after.length - before.length;
+  const changedEnd = after.length - tail;
+  return after
+    .map((line, i) => {
+      if (i === after.length - 1) return line;
+      const old = i >= changedEnd - 1 ? i - delta : i;
+      return line + (endings[old] ?? endings[Math.max(0, changedEnd - delta - 1)] ?? endings[0]);
+    })
+    .join('');
+}

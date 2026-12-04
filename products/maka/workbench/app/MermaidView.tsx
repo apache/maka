@@ -28,12 +28,19 @@ let mermaidModule: Promise<{ diagramSvg: typeof DiagramSvgFn }> | null = null;
 
 function loadDiagramSvg() {
   if (!mermaidModule) {
-    mermaidModule = importModule<{ diagramSvg: typeof DiagramSvgFn }>(MERMAID_CHUNK_ID).catch(
-      (error) => {
-        mermaidModule = null;
-        throw error;
-      },
-    );
+    const hostLoader = (
+      host as unknown as {
+        loadDiagramSvg?: () => Promise<{ diagramSvg: typeof DiagramSvgFn }>;
+      }
+    ).loadDiagramSvg;
+    const loader =
+      typeof hostLoader === 'function'
+        ? hostLoader()
+        : importModule<{ diagramSvg: typeof DiagramSvgFn }>(MERMAID_CHUNK_ID);
+    mermaidModule = loader.catch((error) => {
+      mermaidModule = null;
+      throw error;
+    });
   }
   return mermaidModule;
 }

@@ -46,7 +46,10 @@ type Props = {
   onFocus?(): void;
   onBlur?(): void;
   onEscape?(): void;
-  onFileDrop?(event: { uris: string[] }): void;
+  onFileDrop?(event: {
+    uris: string[];
+    files?: { file: File | null; name: string; type: string; size: number; status?: string }[];
+  }): void;
   onFileDragEnter?(): void;
   onFileDragLeave?(): void;
 };

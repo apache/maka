@@ -120,6 +120,7 @@ export interface ComposerAttachmentTarget {
 export interface ComposerPaste {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
+  tooLarge?: { name: string }[];
 }
 
 /**

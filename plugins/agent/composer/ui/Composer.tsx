@@ -849,7 +849,16 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                 : null;
               if (local && paste) {
                 paste.bindClipboard();
-                const drop = (event: { uris: string[] }) => paste.drop(local, event);
+                const drop = (event: {
+                  uris: string[];
+                  files?: {
+                    file: File | null;
+                    name: string;
+                    type: string;
+                    size: number;
+                    status?: string;
+                  }[];
+                }) => paste.drop(local, event);
                 pendingDrop = drop;
                 cleanup(() => {
                   if (pendingDrop === drop) pendingDrop = null;
