@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { UiError } from './text';
-import { tr } from './locale';
+import { message as uiMessage, UiError } from './text';
+import { tr, type MessageKey } from './locale';
 import type { AgentSession, AgentForkPosition } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ConversationSessionHandle } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import type { Control } from '../../../../plugins/agent/conversations/ui/Conversation';
@@ -69,6 +69,45 @@ export const forkTitle = (title: string) => {
   const name = title || tr('Untitled conversation');
   return hasForkPrefix(name) ? name : tr('Fork · {title}', { title: name });
 };
+
+const SESSION_CONTROL_LABELS: Readonly<Partial<Record<string, MessageKey>>> = {
+  changeSession: 'Update conversation',
+  fork: 'Fork conversation',
+  metadata: 'Update conversation',
+  setCompactionPrompt: 'Save compaction instructions',
+};
+
+/**
+ * Unwraps a native Host `control()` OperationReply into its business result,
+ * matching SessionSurface's receipt contract (never treating unknown/pending
+ * receipts as confirmed success or inventing a raw mutate bypass).
+ */
+export function unwrapControlReceipt(method: string, reply: unknown): any {
+  const receipt = (reply as { receipt?: any } | null | undefined)?.receipt;
+  const label = SESSION_CONTROL_LABELS[method];
+  if (receipt?.kind === 'recorded' && receipt.outcome?.kind === 'unknown') {
+    if (label) {
+      throw new UiError('Could not confirm the result of “{action}”.', {
+        action: uiMessage(label),
+      });
+    }
+    throw new Error(`Could not confirm conversation control ${method}`);
+  }
+  if (receipt?.kind === 'recorded' && receipt.outcome?.kind === 'not_executed') {
+    if (label) {
+      throw new UiError('{action} did not run. Try again.', { action: uiMessage(label) });
+    }
+    throw new Error(`Conversation control ${method} did not run`);
+  }
+  if (receipt?.kind !== 'recorded' || receipt.outcome?.kind !== 'returned') {
+    throw new UiError('Another conversation action is still in progress.');
+  }
+  const result = receipt.outcome.result;
+  if (result?.kind === 'failure') {
+    throw new Error(typeof result.diagnostic === 'string' ? result.diagnostic : `${method} failed`);
+  }
+  return result?.value;
+}
 
 // The captured Session is the user's original revision and labels. A conflict
 // requires another explicit action; never silently replace its CAS identity.
