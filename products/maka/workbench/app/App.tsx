@@ -23,6 +23,7 @@ import {
   computed,
   createAnimatedValue,
   effect,
+  Image,
   keymap,
   platform,
   reduceMotion,
@@ -64,6 +65,7 @@ import {
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { currentWindow } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
   createQuickTools,
@@ -71,7 +73,19 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { ownTitleBar, routeRootCreation, windowTitle } from './chrome';
+import logo from './assets/maka.png';
+import {
+  controlsLeft,
+  controlsRight,
+  createTopChromeSidebar,
+  ownTitleBar,
+  routeRootCreation,
+  TOP_CHROME_HEIGHT,
+  topChromeBar,
+  topChromeEdgePadding,
+  windowDrag,
+  windowTitle,
+} from './chrome';
 import {
   createPreviewDialog,
   createSidebarHover,
@@ -100,7 +114,9 @@ import {
   quietFocusStyle,
   radius,
   raisedControlStyle,
+  SidebarToggle,
   fontSizes,
+  fontWeights,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { InteractionAction } from './InteractionComposer';
@@ -1086,6 +1102,7 @@ function App(
     },
     sidebarShown: sidebarExpanded,
     sidebarHover: (inside) => sidebarHover.hover(inside),
+    suppressSidebarHover: () => sidebarHover.suppressUntilExit(),
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
     previewDocked: () =>
       sideCardBudget() > 0 ||
@@ -1123,9 +1140,43 @@ function App(
     sessionRemoved,
     sessionChanged,
   };
+  const conversationSidebarDocked = () =>
+    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
   const sidebarHover = createSidebarHover(
-    () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
+    () => !conversationSidebarDocked() && conversationPaneVisible() && !blocked(),
   );
+  const topChromeSidebar = createTopChromeSidebar({
+    mode: workspaceMode,
+    blocked,
+    rooms: () => roomWorkspace()?.sidebar ?? null,
+    conversations: () => session()?.sidebar ?? null,
+    computersDrawer: () =>
+      showComputers() && !canDockBrowser(previewShown(), sideCardBudget())
+        ? {
+            shown: computersDialog,
+            toggle: () => {
+              sidebarHover.close();
+              computersDialog.set(!computersDialog());
+            },
+            hover: (inside) => {
+              if (!computersDialog() || !inside) sidebarHover.hover(inside);
+            },
+          }
+        : null,
+    fallback: {
+      shown: conversationSidebarDocked,
+      hover: (inside) => sidebarHover.hover(inside),
+      toggle: (options) => {
+        if (sidebarExpanded()) {
+          if (options?.suppressHover) sidebarHover.suppressUntilExit();
+          sidebarExpanded.set(false);
+        } else {
+          sidebarHover.close();
+          sidebarExpanded.set(true);
+        }
+      },
+    },
+  });
   const switchWorkspace = (mode: 'conversations' | 'rooms') => {
     if (mode === workspaceMode()) {
       settingsOpened.set(false);
@@ -1396,6 +1447,46 @@ function App(
         backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
       }}
     >
+      <If when={topChromeBar}>
+        <View
+          testID="top-chrome-bar"
+          desktop={windowDrag}
+          style={{
+            height: TOP_CHROME_HEIGHT,
+            flexShrink: 0,
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingLeft: topChromeEdgePadding(controlsLeft(true)),
+            paddingRight: topChromeEdgePadding(controlsRight(true)),
+            gap: 8,
+            backgroundColor: C.chrome,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <Image
+              src={appIcons.preview() ?? logo}
+              style={[{ width: 18, height: 18 }, { objectFit: 'contain' }]}
+            />
+            <Text
+              style={{
+                fontSize: fontSizes.caption,
+                fontWeight: fontWeights.semibold,
+                color: C.text,
+              }}
+            >
+              Maka
+            </Text>
+          </View>
+          <If when={!settingsOpened()}>
+            <SidebarToggle
+              expanded={topChromeSidebar.shown()}
+              hover={topChromeSidebar.hover}
+              toggle={topChromeSidebar.toggle}
+            />
+          </If>
+          <View style={{ flex: 1, minWidth: 0 }} />
+        </View>
+      </If>
       <If when={ownTitleBar}>
         <QuickLauncher
           quick={props.quick}

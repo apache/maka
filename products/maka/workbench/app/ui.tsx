@@ -33,10 +33,12 @@ import {
 import { Icon } from './Icon';
 import {
   controlsLeft,
-  controlsRight,
-  ownTitleBar,
+  headerShowsSidebarToggle,
+  inlineTitleBar,
+  PANEL_HEADER_HEIGHT,
   PANEL_INSET,
   TITLE_BAR_HEIGHT,
+  topChromeBar,
   windowDrag,
 } from './chrome';
 import { appearance } from './appearance';
@@ -80,9 +82,14 @@ export const tooltipTextStyle = () => ({
   numberOfLines: 4,
 });
 
-export function textTooltip(text: () => string | undefined): JSX.Element {
+export type TooltipPlacement = 'top' | 'bottom' | 'left' | 'right';
+
+export function textTooltip(
+  text: () => string | undefined,
+  placement?: TooltipPlacement,
+): JSX.Element {
   return (
-    <Tooltip disabled={!text()} style={tooltipStyle()}>
+    <Tooltip disabled={!text()} placement={placement} style={tooltipStyle()}>
       <Text style={tooltipTextStyle()}>{text()}</Text>
     </Tooltip>
   );
@@ -830,7 +837,7 @@ export function SidebarToggle(props: {
         class="group/sidebar-toggle"
         onPress={props.toggle}
         accessibilityLabel={label()}
-        tooltip={textTooltip(label)}
+        tooltip={textTooltip(label, 'bottom')}
         selected={props.expanded}
         style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
         hoverStyle={
@@ -931,32 +938,27 @@ export function Header(props: {
         .at(-1) || path
     );
   };
-  // The docked sidebar's title bar row holds the desktop's toggle.
-  const toggle = () =>
-    !props.browser.close && !(desktop && ownTitleBar && props.browser.navigationDocked);
-  // The desktop's panel is inset from the window's edges, so window controls
-  // over it need only what reaches past that inset.
+  const toggle = () => headerShowsSidebarToggle(props.browser);
+  // On macOS (inlineTitleBar), the panel is inset from the window's edges, so
+  // left traffic lights over it need only what reaches past that inset.
   const paddingLeft = () =>
     !desktop
-      ? 16 + controlsLeft(!props.browser.navigationDocked)
+      ? 16
       : toggle()
-        ? Math.max(8, controlsLeft(!props.browser.navigationDocked) - PANEL_INSET)
+        ? Math.max(8, controlsLeft(inlineTitleBar && !props.browser.navigationDocked) - PANEL_INSET)
         : 16;
-  const paddingRight = () =>
-    desktop
-      ? Math.max(8, controlsRight(!props.browser.previewDocked) - PANEL_INSET)
-      : 16 + controlsRight(!props.browser.previewDocked);
+  const paddingRight = () => (desktop ? 8 : 16);
   return (
     <View
       accessibilityElementsHidden={props.browser.hidden}
-      desktop={windowDrag}
+      desktop={inlineTitleBar ? windowDrag : undefined}
       style={{
         opacity: props.browser.hidden ? 0 : 1,
         flexDirection: 'row',
         alignItems: 'center',
         paddingLeft: paddingLeft(),
         paddingRight: paddingRight(),
-        height: desktop ? 32 : ownTitleBar ? TITLE_BAR_HEIGHT : compact() ? 32 : 48,
+        height: desktop ? (topChromeBar ? PANEL_HEADER_HEIGHT : 32) : compact() ? 32 : 48,
         gap: desktop ? 4 : 8,
         borderBottomWidth: desktop ? 0 : 1,
         borderBottomColor: C.line,
@@ -974,7 +976,7 @@ export function Header(props: {
         <Button
           onPress={props.commands}
           accessibilityLabel={tr('Open commands')}
-          tooltip={textTooltip(() => shortcut(tr('Commands'), 'mod+p'))}
+          tooltip={textTooltip(() => shortcut(tr('Commands'), 'mod+p'), 'bottom')}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
           hoverStyle={{ backgroundColor: C.surface }}
           focusStyle={{ backgroundColor: C.raised }}
@@ -1019,7 +1021,7 @@ export function Header(props: {
       <If when={props.files && (!desktop || Boolean(props.workspace))}>
         <Button
           accessibilityLabel={tr('Browse workspace files')}
-          tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'))}
+          tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'), 'bottom')}
           ref={props.filesOpener}
           onPress={props.files}
           style={{
@@ -1056,7 +1058,7 @@ export function Header(props: {
       <If when={props.role}>
         <Button
           accessibilityLabel={tr('Applied role')}
-          tooltip={textTooltip(() => `${tr('Applied role')}: ${props.role!.name}`)}
+          tooltip={textTooltip(() => `${tr('Applied role')}: ${props.role!.name}`, 'bottom')}
           onPress={() => props.role?.open()}
           style={{
             ...toolbarControlStyle(),
@@ -1095,7 +1097,7 @@ export function Header(props: {
       <If when={desktop && props.inspector !== undefined}>
         <Button
           accessibilityLabel={tr('Toggle session details')}
-          tooltip={textTooltip(() => tr('Toggle session details'))}
+          tooltip={textTooltip(() => tr('Toggle session details'), 'bottom')}
           selected={props.inspector!.open}
           onPress={props.inspector!.toggle}
           style={{
@@ -1125,7 +1127,7 @@ export function Header(props: {
         <Button
           class="group/stage-toggle"
           accessibilityLabel={tr('Toggle workspace pane')}
-          tooltip={textTooltip(() => tr('Toggle workspace pane'))}
+          tooltip={textTooltip(() => tr('Toggle workspace pane'), 'bottom')}
           selected={props.stage!.open}
           onPress={props.stage!.toggle}
           style={{
@@ -1172,7 +1174,7 @@ export function Header(props: {
         <Button
           onPress={props.browser.close}
           accessibilityLabel={tr('Close side pane')}
-          tooltip={textTooltip(() => tr('Close side pane'))}
+          tooltip={textTooltip(() => tr('Close side pane'), 'bottom')}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}

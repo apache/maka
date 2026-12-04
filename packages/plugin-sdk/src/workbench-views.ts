@@ -56,6 +56,7 @@ export interface ConversationShell {
   openSettings(model?: ModelSelection, page?: string): void;
   sidebarShown(): boolean;
   sidebarHover?(inside: boolean): void;
+  suppressSidebarHover?(): void;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -94,12 +95,24 @@ export interface SideQuestionRequest {
   discard(sessionId: string): Promise<void>;
 }
 
+/** Active workspace's sidebar visibility, toggle, and hover-peek controls for the global chrome bar. */
+export interface SidebarControl {
+  /** True when the sidebar is currently shown (docked or as a floating drawer). */
+  shown(): boolean;
+  /** Toggles the sidebar (docks/collapses when room allows, else toggles the floating drawer). */
+  toggle(options?: { suppressHover?: boolean }): void;
+  /** Drives temporary hover-peek while the sidebar is not docked or shown as a drawer. */
+  hover(inside: boolean): void;
+}
+
 export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
   leave(): Promise<boolean>;
   /** Finds or creates the Maka Bot conversation and returns its id. */
   openBot(): Promise<string>;
+  /** Sidebar controls for the global top chrome bar. */
+  sidebar?: SidebarControl;
   /** Floating mini-conversation and composer overlaid when the workspace stage is fullscreen. */
   floatingComposer?(): unknown;
   /** Adds text to the end of the selected conversation's draft and focuses it. */
@@ -287,6 +300,8 @@ export interface RoomWorkspaceHandle {
   title(): string;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
+  /** Sidebar controls for the global top chrome bar. */
+  sidebar?: SidebarControl;
   /** Agent conversation currently inspected beside the room, if any. */
   agentPane?(): {
     sessionId(): string | null;
