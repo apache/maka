@@ -10567,6 +10567,7 @@ dependencies = [
  "cc",
  "clipboard-rs 0.3.5 (registry+https://github.com/rust-lang/crates.io-index)",
  "clipboard-win",
+ "dirs 7.0.0",
  "image",
  "maka-agent-api",
  "maka-agent-facts",

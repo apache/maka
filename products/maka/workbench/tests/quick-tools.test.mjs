@@ -51,6 +51,25 @@ import {
   recordable,
 } from '../app/quick-commands.ts';
 
+import {
+  pathLabel,
+  supportsFileSearch,
+} from '../../../../plugins/application/file-search/paths.ts';
+
+test('file search exposes only native tools and preserves drive, share and macOS paths', () => {
+  assert.deepEqual(['windows', 'macos', 'linux'].map(supportsFileSearch), [true, true, false]);
+  for (const [path, detail] of [
+    ['C:\\报告', 'C:\\'],
+    ['C:/Users/me\\报告', 'C:/Users/me'],
+    ['\\\\server\\share\\报告', '\\\\server\\share'],
+  ]) {
+    assert.deepEqual(pathLabel(path, 'windows'), { title: '报告', detail });
+  }
+  for (const os of ['windows', 'macos'])
+    assert.deepEqual(pathLabel('README', os), { title: 'README', detail: '' });
+  assert.deepEqual(pathLabel('/Users/me/docs/a\\b', 'macos'), { title: 'a\\b', detail: '~/docs' });
+});
+
 const names = (item) => [item];
 const find = (items, query) =>
   ranked(

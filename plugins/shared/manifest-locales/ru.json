@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "Диалоги",
   "pkg.maka.dictation.description": "Говорите в «Быстрых инструментах», чтобы выполнить поиск или задать вопрос в macOS.",
   "pkg.maka.dictation.displayName": "Диктовка",
-  "pkg.maka.file-search.description": "Введите «f» и имя в быстром запуске, чтобы найти файлы в выбранных папках на macOS.",
+  "pkg.maka.file-search.description": "Введите «f» и имя в быстром запуске, чтобы найти файлы в выбранных папках на macOS и Windows.",
   "pkg.maka.file-search.displayName": "Поиск файлов",
   "pkg.maka.quick-library.description": "Фрагменты, заметки и ссылки из «Настроек», доступные в один запрос через быстрый запуск.",
   "pkg.maka.quick-library.displayName": "Быстрая библиотека",
