@@ -33,11 +33,17 @@ import { Icon } from '../../../products/maka/workbench/app/Icon';
 import {
   actionFocusStyle,
   C,
+  dialogElevation,
+  floatingElevation,
+  inputTextStyle,
   layered,
+  lineWidth,
   PILL,
+  quietActiveStyle,
   quietFocusStyle,
+  quietHoverStyle,
   radius,
-  stateLayer,
+  selectedRowStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -104,20 +110,21 @@ type Tool = (typeof TOOLS)[number][0];
 
 const BAR = 38;
 const INK_BAR = 34;
-const GAP = 6;
-const EDGE = 4;
+const GAP = 8;
+const EDGE = 8;
 const plate = () =>
   ({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 2,
     padding: 4,
-    borderRadius: 8,
-    borderWidth: 1,
+    borderRadius: radius(12),
+    borderWidth: lineWidth(),
     borderColor: C.lineSoft,
     backgroundColor: C.floating,
+    ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingElevation() }),
   }) as const;
-const hint = () => ({ fontSize: fontSizes.small, lineHeight: 18, color: C.muted });
+const hint = () => ({ fontSize: fontSizes.small, lineHeight: 16, color: C.muted });
 
 function CardButton(props: { label: string; primary?: boolean; onPress(): void }) {
   return (
@@ -125,13 +132,17 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
       accessibilityLabel={props.label}
       onPress={props.onPress}
       style={{
-        paddingVertical: 5,
+        height: 28,
         paddingHorizontal: 12,
         borderRadius: radius(PILL),
-        backgroundColor: props.primary ? C.action : C.floatingRaised,
+        justifyContent: 'center',
+        backgroundColor: props.primary ? C.action : C.cardRaised,
       }}
       hoverStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'hover'),
+        backgroundColor: props.primary ? C.actionHover : layered(C.cardRaised, 'hover'),
+      }}
+      activeStyle={{
+        backgroundColor: props.primary ? C.actionHover : layered(C.cardRaised, 'press'),
       }}
       focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
@@ -165,17 +176,21 @@ function ToolButton(props: {
       style={{
         width: 30,
         height: 30,
-        borderRadius: 6,
+        borderRadius: radius(8),
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: props.selected ? stateLayer('selected') : 'transparent',
+        backgroundColor: props.accent ? C.action : 'transparent',
       }}
-      hoverStyle={{ backgroundColor: stateLayer('hover') }}
+      selectedStyle={props.accent ? undefined : selectedRowStyle()}
+      hoverStyle={props.accent ? { backgroundColor: C.actionHover } : quietHoverStyle()}
+      activeStyle={props.accent ? { backgroundColor: C.actionHover } : quietActiveStyle()}
+      focusStyle={props.accent ? actionFocusStyle() : quietFocusStyle()}
     >
       <Icon
         name={props.icon}
-        size={17}
-        color={props.selected || props.accent ? C.accentText : C.secondary}
+        size={16}
+        filled={props.selected}
+        color={props.accent ? C.onAction : props.selected ? C.text : C.muted}
       />
     </Button>
   );
@@ -186,8 +201,8 @@ function Divider() {
     <View
       style={{
         width: 1,
-        height: 18,
-        marginHorizontal: 3,
+        height: 16,
+        marginHorizontal: 4,
         backgroundColor: C.lineSoft,
       }}
     />
@@ -266,7 +281,7 @@ function Toolbar(props: {
         <ToolButton label={tr('Copy')} icon="check" accent onPress={() => command('copy')} />
       </View>
       <If when={inked()}>
-        <View style={[plate(), { height: INK_BAR, gap: 6, paddingHorizontal: 8 }]}>
+        <View style={[plate(), { height: INK_BAR, gap: 4, paddingHorizontal: 8 }]}>
           <Each of={SIZES} key={(entry: (typeof SIZES)[number]) => entry[0]}>
             {(entry) => {
               const [name, label, dot] = entry();
@@ -280,13 +295,16 @@ function Toolbar(props: {
                     command('ink', { size: name });
                   }}
                   style={{
-                    width: 22,
-                    height: 22,
-                    borderRadius: 4,
+                    width: 24,
+                    height: 24,
+                    borderRadius: radius(PILL),
                     alignItems: 'center',
                     justifyContent: 'center',
-                    backgroundColor: size() === name ? stateLayer('selected') : 'transparent',
                   }}
+                  selectedStyle={selectedRowStyle()}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietFocusStyle()}
                 >
                   <View
                     style={{
@@ -315,11 +333,14 @@ function Toolbar(props: {
                   style={{
                     width: 18,
                     height: 18,
-                    borderRadius: 9,
+                    borderRadius: radius(PILL),
                     borderWidth: 2,
                     borderColor: color() === hex ? C.text : C.line,
                     backgroundColor: hex,
                   }}
+                  hoverStyle={{ borderColor: C.text }}
+                  activeStyle={{ borderColor: C.text }}
+                  focusStyle={quietFocusStyle()}
                 />
               );
             }}
@@ -487,11 +508,18 @@ function Overlay(props: {
             position: 'absolute',
             left: Math.max(0, Math.min(textAt()!.x, props.screen.width - 220)),
             top: Math.max(0, Math.min(textAt()!.y, props.screen.height - 52)),
+            ...inputTextStyle,
             width: 220,
             height: 52,
+            padding: 8,
+            borderRadius: radius(8),
+            borderWidth: lineWidth(),
+            borderColor: C.line,
             backgroundColor: C.floating,
             color: C.text,
+            ...(platform.idiom === 'terminal' ? {} : { boxShadow: floatingElevation() }),
           }}
+          focusStyle={{ borderColor: C.accent }}
         />
       </If>
       <If when={selection() !== null && failure() === null}>
@@ -510,7 +538,7 @@ function Overlay(props: {
             { pointerEvents: 'box-none' },
           ]}
         >
-          <View style={[plate(), { gap: 10, paddingVertical: 6, paddingHorizontal: 12 }]}>
+          <View style={[plate(), { gap: 8, paddingVertical: 4, paddingHorizontal: 12 }]}>
             <Text style={hint()}>
               {tr('Allow Accessibility to snap to the controls inside windows.')}
             </Text>
@@ -528,13 +556,13 @@ function Overlay(props: {
           <View
             style={{
               maxWidth: 420,
-              gap: 6,
-              paddingVertical: 14,
-              paddingHorizontal: 18,
-              borderRadius: 10,
-              borderWidth: 1,
+              gap: 8,
+              padding: 16,
+              borderRadius: radius(16),
+              borderWidth: lineWidth(),
               borderColor: C.lineSoft,
               backgroundColor: C.floating,
+              ...(platform.idiom === 'terminal' ? {} : { boxShadow: dialogElevation() }),
             }}
           >
             <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
@@ -545,7 +573,7 @@ function Overlay(props: {
                 : tr('The screenshot failed: {reason}', { reason: failure()!.message })}
             </Text>
             <If when={failure()!.permission}>
-              <View style={{ gap: 6 }}>
+              <View style={{ gap: 8 }}>
                 <Text style={hint()}>
                   {tr('Desktop features') + ' → ' + tr('Screen & System Audio Recording')}
                 </Text>

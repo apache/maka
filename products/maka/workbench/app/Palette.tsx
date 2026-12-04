@@ -30,11 +30,13 @@ import {
   captionTextStyle,
   compact,
   controlDisabledStyle,
-  controlHoverStyle,
   lineWidth,
   menuSeparatorStyle,
+  quietActiveStyle,
+  quietHoverStyle,
   radius,
   secondaryTextStyle,
+  selectedRowStyle,
   fontSizes,
   fontWeights,
 } from './ui';
@@ -145,9 +147,10 @@ export function Palette(props: {
                   selected={matches()[index()]?.id === entry().id}
                   onPress={entry().run}
                   style={rowStyle()}
-                  selectedStyle={controlHoverStyle()}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlHoverStyle()}
+                  selectedStyle={selectedRowStyle()}
+                  hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                  focusStyle={quietHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <View style={[{ flex: 1, minWidth: 0 }, { pointerEvents: 'none' }]}>
@@ -180,14 +183,15 @@ export function Palette(props: {
                       style={[
                         {
                           ...captionTextStyle,
-                          color: C.muted,
+                          color: C.secondary,
                           fontSize: fontSizes.caption,
+                          fontWeight: fontWeights.medium,
                           paddingHorizontal: 6,
                           paddingVertical: 2,
                           borderWidth: lineWidth(),
-                          borderColor: C.line,
+                          borderColor: C.lineSoft,
                           borderRadius: radius(4),
-                          backgroundColor: C.background,
+                          backgroundColor: C.card,
                           flexShrink: 0,
                         },
                         { pointerEvents: 'none' },
