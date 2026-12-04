@@ -44,7 +44,17 @@ import { SettingsButton, SettingsInlineInput, SettingsRow, SettingsSection } fro
 import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
-import { Button, C, lineWidth, PILL, radius, stateLayer, fontSizes } from './ui';
+import {
+  Button,
+  C,
+  lineWidth,
+  PILL,
+  radius,
+  selectedRowStyle,
+  stateLayer,
+  fontSizes,
+  fontWeights,
+} from './ui';
 
 const KEY = 'maka.quick-launcher.commands';
 const LAUNCHER_KEY = 'maka.quick-launcher.shortcut';
@@ -164,18 +174,23 @@ function ShortcutRecorder(props: {
         style={{
           minWidth: 120,
           height: 28,
-          paddingHorizontal: 10,
+          paddingHorizontal: 12,
           borderRadius: radius(PILL),
           borderWidth: lineWidth(),
           borderColor: props.recording ? C.accent : C.line,
           alignItems: 'center',
           justifyContent: 'center',
         }}
+        selectedStyle={selectedRowStyle()}
       >
         <Text
           style={{
             fontSize: fontSizes.secondary,
             lineHeight: 18,
+            fontWeight:
+              props.recording || props.shortcut === undefined
+                ? fontWeights.regular
+                : fontWeights.medium,
             color: props.recording || props.shortcut === undefined ? C.muted : C.text,
           }}
         >

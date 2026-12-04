@@ -30,7 +30,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { Button, C } from '../../../products/maka/workbench/app/ui';
+import { Button, C, PILL, radius, swatchFocusStyle } from '../../../products/maka/workbench/app/ui';
 
 const KEY = 'maka.screenshot.preferences';
 
@@ -124,11 +124,14 @@ function Swatches(props: { value: string; change(color: string): void }) {
               style={{
                 width: 20,
                 height: 20,
-                borderRadius: 10,
+                borderRadius: radius(PILL),
                 borderWidth: 2,
                 borderColor: props.value === hex ? C.text : C.line,
                 backgroundColor: hex,
               }}
+              hoverStyle={{ borderColor: C.text }}
+              activeStyle={{ borderColor: C.text }}
+              focusStyle={swatchFocusStyle()}
             />
           );
         }}

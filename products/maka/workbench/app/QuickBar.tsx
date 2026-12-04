@@ -25,11 +25,13 @@ import {
   Button,
   bodyTextStyle,
   C,
-  controlHoverStyle,
   lineWidth,
+  PILL,
   quietFocusStyle,
   radius,
-  stateLayer,
+  secondaryTextStyle,
+  sectionHeaderTextStyle,
+  selectedRowStyle,
   fontSizes,
   fontWeights,
 } from './ui';
@@ -37,36 +39,64 @@ import {
 /** The height controls in the bar center on, however tall its input grows. */
 export const QUICK_BAR_SLOT = 40;
 /** Fixed, so the launcher can place the selection without measuring rows. */
-export const QUICK_ROW_HEIGHT = 40;
+export const QUICK_ROW_HEIGHT = 36;
 export const QUICK_SECTION_HEIGHT = 28;
 
 export const quickBarStyle = {
   flexDirection: 'row',
   alignItems: 'flex-start',
-  gap: 10,
-  minHeight: 60,
-  paddingVertical: 10,
-  paddingLeft: 16,
-  paddingRight: 12,
-} as const;
-
-export const quickRowStyle = {
-  flexDirection: 'row',
-  alignItems: 'center',
-  gap: 10,
-  paddingVertical: 10,
+  gap: 8,
+  minHeight: 56,
+  paddingVertical: 8,
   paddingHorizontal: 16,
 } as const;
+
+export const quickRowStyle = () =>
+  ({
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 8,
+    borderRadius: radius(8),
+  }) as const;
+
+export function QuickKeycap(props: { label: string }) {
+  return (
+    <View
+      style={{
+        paddingHorizontal: 6,
+        paddingVertical: 2,
+        borderRadius: radius(4),
+        backgroundColor: C.card,
+        borderWidth: lineWidth(),
+        borderColor: C.lineSoft,
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+      }}
+    >
+      <Text
+        style={{
+          fontSize: fontSizes.caption,
+          lineHeight: 16,
+          fontWeight: fontWeights.medium,
+          color: C.secondary,
+        }}
+      >
+        {props.label}
+      </Text>
+    </View>
+  );
+}
 
 export function QuickSectionTitle(props: { title: string }) {
   return (
     <Text
       style={{
+        ...sectionHeaderTextStyle(),
         height: QUICK_SECTION_HEIGHT,
         lineHeight: QUICK_SECTION_HEIGHT,
-        paddingHorizontal: 16,
-        fontSize: fontSizes.small,
-        color: C.muted,
+        paddingHorizontal: 8,
       }}
     >
       {props.title}
@@ -94,8 +124,8 @@ export function QuickRow(props: {
       accessibilityLabel={props.label}
       selected={props.selected}
       onPress={props.onPress}
-      style={[quickRowStyle, { height: QUICK_ROW_HEIGHT, paddingVertical: 0 }]}
-      selectedStyle={{ backgroundColor: stateLayer('selected') }}
+      style={[quickRowStyle(), { height: QUICK_ROW_HEIGHT, paddingVertical: 0 }]}
+      selectedStyle={selectedRowStyle()}
       focusStyle={quietFocusStyle()}
     >
       <If
@@ -103,7 +133,14 @@ export function QuickRow(props: {
         else={
           <If
             when={props.icon === 'maka'}
-            else={<Icon name={props.icon as QuickIcon} color={C.secondary} size={16} />}
+            else={
+              <Icon
+                name={props.icon as QuickIcon}
+                color={props.selected ? C.text : C.muted}
+                size={16}
+                filled={props.selected}
+              />
+            }
           >
             <MakaMark />
           </If>
@@ -112,7 +149,13 @@ export function QuickRow(props: {
         <Image
           src={props.image!}
           style={[
-            { width: 20, height: 20, marginHorizontal: -2, flexShrink: 0 },
+            {
+              width: 20,
+              height: 20,
+              marginHorizontal: -2,
+              borderRadius: radius(4),
+              flexShrink: 0,
+            },
             { objectFit: 'contain' },
           ]}
         />
@@ -123,8 +166,8 @@ export function QuickRow(props: {
           flexShrink: 1,
           minWidth: 0,
           maxWidth: props.pluginName ? '50%' : props.previewRow ? '86%' : '60%',
-          fontWeight: fontWeights.medium,
-          color: props.previewRow && props.selected ? C.accentText : C.text,
+          fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
+          color: C.text,
           numberOfLines: 1,
           textOverflow: 'ellipsis',
         }}
@@ -135,7 +178,7 @@ export function QuickRow(props: {
         <Text
           style={{
             fontSize: fontSizes.small,
-            lineHeight: 18,
+            lineHeight: 16,
             color: C.muted,
             maxWidth: '24%',
             flexShrink: 1,
@@ -149,7 +192,7 @@ export function QuickRow(props: {
       </If>
       <Text
         style={{
-          ...bodyTextStyle,
+          ...secondaryTextStyle,
           flex: 1,
           minWidth: 0,
           color: C.muted,
@@ -171,23 +214,10 @@ export function QuickRow(props: {
         />
       </If>
       <If when={props.badge !== undefined}>
-        <Text
-          style={{
-            fontSize: fontSizes.small,
-            lineHeight: 18,
-            flexShrink: 0,
-            paddingHorizontal: 6,
-            borderRadius: radius(4),
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            color: C.secondary,
-          }}
-        >
-          {props.badge}
-        </Text>
+        <QuickKeycap label={props.badge!} />
       </If>
       <If when={props.trailing !== undefined}>
-        <Text style={{ fontSize: fontSizes.small, lineHeight: 18, flexShrink: 0, color: C.muted }}>
+        <Text style={{ fontSize: fontSizes.small, lineHeight: 16, flexShrink: 0, color: C.muted }}>
           {props.trailing}
         </Text>
       </If>
@@ -203,32 +233,55 @@ export function QuickFooter(props: {
   onAction?: (() => void) | undefined;
 }) {
   // Read when drawn: the theme can change while the launcher is open.
-  const hint = () => ({ fontSize: fontSizes.small, lineHeight: 18, color: C.muted });
+  const hint = () => ({ fontSize: fontSizes.small, lineHeight: 16, color: C.muted });
   return (
     <View
       style={{
         flexDirection: 'row',
         justifyContent: 'flex-end',
         alignItems: 'center',
-        gap: 16,
-        height: 32,
+        gap: 8,
+        height: 36,
         paddingLeft: 16,
         paddingRight: props.menuOpen ? 0 : 16,
-        borderTopWidth: 1,
+        backgroundColor: C.chrome,
+        borderTopWidth: lineWidth(),
         borderTopColor: C.lineSoft,
       }}
     >
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>
         {props.title}
       </Text>
-      <If when={props.onAction} else={<Text style={hint()}>{`${props.action} ↵`}</Text>}>
+      <If
+        when={props.onAction}
+        else={
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+            <Text style={hint()}>{props.action}</Text>
+            <QuickKeycap label="↵" />
+          </View>
+        }
+      >
         <Button
           accessibilityLabel={props.action}
           onPress={() => props.onAction?.()}
-          style={{ paddingHorizontal: 8, height: 26, justifyContent: 'center' }}
+          style={{
+            height: 28,
+            paddingHorizontal: 8,
+            borderRadius: radius(PILL),
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 4,
+          }}
+          focusStyle={quietFocusStyle()}
         >
-          <Text style={{ ...hint(), color: C.secondary }}>{`${props.action} ↵`}</Text>
+          <Text style={{ ...hint(), fontWeight: fontWeights.medium, color: C.secondary }}>
+            {props.action}
+          </Text>
+          <QuickKeycap label="↵" />
         </Button>
+      </If>
+      <If when={Boolean(props.menu)}>
+        <View style={{ width: 1, height: 12, backgroundColor: C.lineSoft }} />
       </If>
       {props.menu}
     </View>
