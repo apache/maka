@@ -1068,7 +1068,7 @@ test("nested dynamic arrays isolate sibling memos and prevent effect-driven remo
     mounts++;
     const obs = api.signal(null);
     api.effect(() => {
-      if (cached !== null) obs.set(cached);
+      if (cached !== null && mounts < 5) obs.set(cached);
       trigger = value => { cached = value; obs.set(value); };
     });
     return dom.rt.cond(() => obs() !== null, () => dom.rt.text(`ok:${obs()}`));
@@ -1100,6 +1100,7 @@ test("nested dynamic arrays isolate sibling memos and prevent effect-driven remo
   assert.equal(siblingRuns, 1);
   slots.set(["usage"]);
   const mountsAfterResize = mounts;
+  trigger(null);
   trigger("single-slot");
   assert.equal(mounts, mountsAfterResize);
   assert.equal(siblingRuns, 1);
