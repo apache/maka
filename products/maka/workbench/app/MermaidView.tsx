@@ -19,7 +19,7 @@
 
 import { cleanup, effect, Image, importModule, platform, signal, Text, View } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { Button, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import { host } from 'maka/host';
 import type { DiagramPalette, diagramSvg as DiagramSvgFn } from './mermaid';
 
@@ -49,6 +49,7 @@ import { Icon } from './Icon';
 import { ImageViewer, type ViewerImage } from './ImageViewer';
 import { tr } from './locale';
 import {
+  Button,
   C,
   captionTextStyle,
   controlHoverStyle,
@@ -237,7 +238,6 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
                 accessibilityLabel={tr('Open diagram full screen')}
                 tooltip={textTooltip(() => tr('Open full screen'))}
                 style={{ padding: 4, alignItems: 'center', justifyContent: 'center' }}
-                hoverStyle={controlHoverStyle()}
                 focusStyle={quietFocusStyle()}
                 onPress={() => {
                   const current = state();
@@ -250,7 +250,6 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
             <Button
               accessibilityLabel={sourceLabel()}
               style={{ padding: 4, borderRadius: radius(PILL) }}
-              hoverStyle={controlHoverStyle()}
               focusStyle={quietFocusStyle()}
               onPress={() => sourceShown.set(!sourceShown())}
             >
@@ -288,6 +287,7 @@ export function MermaidView(props: { source(): string; editable?: boolean }) {
               ref={(node) => {
                 diagramButton = node;
               }}
+              surface="bare"
               accessibilityLabel={tr('Mermaid diagram')}
               tooltip={textTooltip(() => tr('Open full screen'))}
               style={{

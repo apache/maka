@@ -19,13 +19,13 @@
 
 import { Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import type { FormField } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { FormDraft, FormRequest as Request } from './interaction-form';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { tr } from './locale';
 import { renderText, type UiText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -65,6 +65,7 @@ function Choice(props: {
         backgroundColor: props.selected ? layered(C.card, 'selected') : C.card,
       }}
       hoverStyle={{ backgroundColor: layered(C.card, props.selected ? 'selected' : 'hover') }}
+      activeStyle={{ backgroundColor: layered(C.card, 'press') }}
       focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >

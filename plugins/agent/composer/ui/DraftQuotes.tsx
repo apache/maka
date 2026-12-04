@@ -18,12 +18,13 @@
  */
 
 import { effect, Scroll, signal, Text, View } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -291,7 +292,6 @@ export function DraftQuotes(props: {
                 alignItems: 'center',
                 gap: 5,
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="ask" size={12} color={C.accentText} />

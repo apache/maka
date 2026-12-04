@@ -18,7 +18,6 @@
  */
 
 import { inputAction, platform, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ComposerSendStatus,
   ComposerSession,
@@ -28,6 +27,7 @@ import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
+  Button,
   C,
   captionTextStyle,
   controlStyle,
@@ -100,7 +100,6 @@ export function PendingMessage(props: {
             accessibilityLabel={tr('Edit message in composer')}
             onPress={inputAction(session.editSend, props.message.id)}
             style={controlStyle()}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Edit in composer')}</Text>
@@ -112,7 +111,6 @@ export function PendingMessage(props: {
             onPress={inputAction(session.retrySend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
             style={controlStyle()}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
@@ -124,7 +122,6 @@ export function PendingMessage(props: {
             onPress={inputAction(session.checkSend, props.message.id)}
             disabled={!session.connected() || props.message.busy}
             style={controlStyle()}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Check status')}</Text>
@@ -142,7 +139,6 @@ export function PendingMessage(props: {
               justifyContent: 'center',
               borderRadius: 16,
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.muted} />

@@ -30,13 +30,13 @@ import {
 } from 'nsh';
 import { useHost } from './host';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
-import { Button } from 'nsh/base';
 import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
 import { WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { createText } from './text';
 import {
+  Button,
   C,
   captionTextStyle,
   controlFocusStyle,
@@ -69,6 +69,7 @@ const darkControlStyle = () =>
     alignItems: 'center',
   }) as const;
 const darkHoverStyle = { backgroundColor: DARK.line };
+const darkActiveStyle = { backgroundColor: DARK.pressed };
 const darkFocusStyle = { backgroundColor: DARK.line, borderColor: DARK.accent };
 
 // The mounted resource owns this URI and its original selector. This viewer
@@ -98,7 +99,6 @@ export function ImageViewerButton(props: { image: ViewerImage; open: OpenImageVi
       tooltip={textTooltip(() => tr('Open full screen'))}
       onPress={inputAction(show, image)}
       style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-      hoverStyle={controlHoverStyle()}
       focusStyle={controlFocusStyle()}
     >
       <Icon name="expand" color={C.secondary} />
@@ -488,6 +488,7 @@ export function ImageViewer(props: {
               backgroundColor: DARK.raised,
             }}
             hoverStyle={darkHoverStyle}
+            activeStyle={darkActiveStyle}
             focusStyle={darkFocusStyle}
           >
             <Icon name="close" color={DARK.text} />
@@ -527,6 +528,7 @@ export function ImageViewer(props: {
                     backgroundColor: DARK.raised,
                   }}
                   hoverStyle={darkHoverStyle}
+                  activeStyle={darkActiveStyle}
                   focusStyle={darkFocusStyle}
                 >
                   <Icon name={item().icon} color={DARK.text} />
@@ -585,6 +587,7 @@ export function ImageViewer(props: {
                   onPress={inputAction(control, { uri: image().uri, kind: item().kind })}
                   style={{ ...darkControlStyle(), minWidth: 36, paddingHorizontal: 12 }}
                   hoverStyle={darkHoverStyle}
+                  activeStyle={darkActiveStyle}
                   focusStyle={darkFocusStyle}
                 >
                   <Text style={{ ...captionTextStyle, color: DARK.text }}>{item().caption()}</Text>

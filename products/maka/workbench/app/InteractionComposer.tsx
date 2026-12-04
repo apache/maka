@@ -19,7 +19,7 @@
 
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
-import { actionFocusStyle, lineWidth, radius, textTooltip, fontWeights } from './ui';
+import { actionFocusStyle, Button, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   createText,
   UiError,
@@ -36,7 +36,7 @@ import { useHost } from './host';
 import type { RootClient } from './rootClient';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
-import { Button } from 'nsh/base';
+
 import type {
   InteractionAnswer,
   AgentInteractionRespond,
@@ -121,11 +121,9 @@ export function InteractionAction(props: {
             ? layered(C.card, 'selected')
             : C.card,
       }}
-      hoverStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.card, 'hover'),
-      }}
+      surface={props.primary ? 'action' : 'filled'}
+      fill={C.card}
       focusStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
-      disabledStyle={controlDisabledStyle}
     >
       <If when={props.kind}>
         <ChoiceIndicator kind="radio" checked={!!props.selected} disabled={props.disabled} />
@@ -985,7 +983,8 @@ export function InteractionComposer({
                                     ? layered(C.card, 'selected')
                                     : C.card,
                               }}
-                              hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                              surface="filled"
+                              fill={C.card}
                               focusStyle={cardFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >

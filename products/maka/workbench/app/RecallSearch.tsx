@@ -20,7 +20,6 @@
 import { batch, cleanup, computed, inputAction, List, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import type {
   AgentRecallPage,
@@ -35,6 +34,7 @@ import { createText, errorText, renderText, UiError, type UiText } from './text'
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { ModalDialog } from './ModalDialog';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -329,7 +329,6 @@ export function RecallSearch(props: {
                 disabled={opening()}
                 onPress={inputAction(widen, value())}
                 style={{ ...controlStyle(), paddingHorizontal: 10 }}
-                hoverStyle={controlHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Text
@@ -464,7 +463,8 @@ export function RecallSearch(props: {
                         backgroundColor:
                           index() === row.index ? layered(C.surface, 'selected') : C.surface,
                       }}
-                      hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+                      surface="filled"
+                      fill={C.surface}
                       focusStyle={quietFocusStyle()}
                     >
                       <If when={!row.within}>

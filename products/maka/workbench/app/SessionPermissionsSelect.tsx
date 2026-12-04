@@ -17,9 +17,9 @@
  * under the License.
  */
 
-import { PILL, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
+import { Button, PILL, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
 import { inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type {
   AgentSession,
@@ -226,7 +226,6 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                   gap: 4,
                 }
           }
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
@@ -274,7 +273,6 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                       change: { kind: 'access', value: access() },
                     })}
                     style={menuRowStyle()}
-                    hoverStyle={menuRowHoverStyle()}
                     focusStyle={menuRowHoverStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
@@ -309,7 +307,6 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 change: { kind: 'requests', value: !asking() },
               })}
               style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
               focusStyle={menuRowHoverStyle()}
               disabledStyle={controlDisabledStyle}
             >

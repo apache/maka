@@ -225,6 +225,7 @@ export const suites = {
       'products/maka/terminal-shell/tests/real_host',
       'products/maka/web',
       'products/maka/web-nsh',
+      'scripts/ui-button-imports.mjs',
       'skills/maka-plugin-authoring/assets',
     ],
   },

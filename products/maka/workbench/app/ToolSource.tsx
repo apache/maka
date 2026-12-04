@@ -21,13 +21,13 @@ import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/inde
 import { createText, UiError, errorText } from './text';
 import { tr } from './locale';
 import { cleanup, Clipboard, computed, inputAction, platform, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { AgentHistorySourceRead } from '../../../../packages/plugin-sdk/src/index.js';
 import { sameValue } from '../../../../plugins/shared/value';
 import type { Host } from './host';
 import { messageBytes } from './history';
 import { Icon } from './Icon';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
@@ -249,7 +249,6 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
         <Button
           disabled={!source.error()}
           style={controlStyle()}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           focusStyle={quietFocusStyle()}
           onPress={inputAction(source.read, {
             sessionId: source.original.sessionId,

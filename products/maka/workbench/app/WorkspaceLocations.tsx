@@ -21,7 +21,6 @@ import { DialogHeader, dialogCardStyle } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
 import { cleanup, inputAction, List, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type {
   DirectoryRootSpec,
@@ -33,6 +32,7 @@ import { createSettingsOperations } from './settingsOperations';
 import { UiError } from './text';
 import { createPendingRecovery } from './pendingRecovery';
 import {
+  Button,
   C,
   controlStyle,
   controlHoverStyle,
@@ -126,13 +126,9 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
   });
   const button = () => ({
     style: controlStyle(),
-    get hoverStyle() {
-      return controlHoverStyle();
-    },
     get focusStyle() {
       return controlFocusStyle();
     },
-    disabledStyle: controlDisabledStyle,
   });
   const inputStyle = () => ({
     height: 36,

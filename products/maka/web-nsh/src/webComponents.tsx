@@ -34,10 +34,12 @@ import {
   type ViewRef,
   type ViewStyle,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { preserveLineEndings } from './lib/contentDigest';
 import { randomUuid } from './lib/webRpc';
 import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
+
+import { Button } from '../../workbench/app/ui';
 
 const MAX_COMPOSER_HEIGHT = 176;
 

@@ -20,7 +20,7 @@
 import { activityTitle } from './toolActivityPresentation';
 import { computed, inputAction, PanResponder, platform, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
 import type { Row } from './history';
@@ -38,6 +38,7 @@ import {
   trajectoryZoom,
 } from './trajectory';
 import {
+  Button,
   C,
   captionTextStyle,
   controlStyle,
@@ -249,6 +250,7 @@ function TimelineLane(props: {
                 borderRadius: radius(2),
               }}
               hoverStyle={{ opacity: 0.65 }}
+              activeStyle={{ opacity: 0.45 }}
               focusStyle={{ backgroundColor: C.text }}
             >
               <If when={latency() !== undefined}>
@@ -537,7 +539,8 @@ export function TrajectoryRequest(props: {
         borderBottomWidth: 1,
         borderBottomColor: C.lineSoft,
       }}
-      hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+      surface="filled"
+      fill={C.surface}
       focusStyle={quietFocusStyle()}
     >
       <Icon name="bot" color={C.muted} />
@@ -700,7 +703,8 @@ export function TrajectoryRecord(props: {
           alignItems: 'center',
           gap: 8,
         }}
-        hoverStyle={{ backgroundColor: layered(C.background, 'hover') }}
+        surface="filled"
+        fill={C.background}
         focusStyle={quietFocusStyle()}
       >
         <Text

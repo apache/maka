@@ -19,13 +19,12 @@
 
 import { cleanup, inputAction, signal, Text, View, Image } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import type { TextViewImage } from 'nsh/base';
 import { useHost, type Host } from './host';
 import { ImageViewer } from './ImageViewer';
 import { createText, errorText, UiError } from './text';
 import { tr } from './locale';
-import { C, captionTextStyle, quietFocusStyle } from './ui';
+import { Button, C, captionTextStyle, quietFocusStyle } from './ui';
 
 type Reading = { stream: Awaited<ReturnType<Host['readFile']>> | null };
 const close = async (reading: Reading | null) => {
@@ -179,6 +178,7 @@ export function MarkdownImageView(props: {
           ref={(node) => {
             button = node;
           }}
+          surface="bare"
           accessibilityLabel={tr(error() ? 'Retry image: {name}' : 'View full image: {name}', {
             name: name(),
           })}

@@ -20,11 +20,12 @@
 import { SettingsAnchor } from './SettingsAnchor';
 import { ModelSourceIcon } from './BrandIcon';
 import { Scroll, signal, Text, View, windowSize } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import { Icon } from './Icon';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { ConfigurationScope } from './ConfigurationScope';
 import {
+  Button,
   C,
   captionTextStyle,
   controlStyle,
@@ -431,7 +432,6 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
           accessibilityLabel={tr('Choose model')}
           disabled={props.disabled}
           style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >

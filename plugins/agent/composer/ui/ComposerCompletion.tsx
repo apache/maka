@@ -20,7 +20,6 @@
 import { cleanup, effect, inputAction, List, Overlay, platform, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { Bounds, CaretEvent, InputRef, ListRef, ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -43,6 +42,7 @@ import {
 } from './composerCompletionSyntax.ts';
 import type { CompletionToken, Selection } from './composerCompletionSyntax.ts';
 import {
+  Button,
   C,
   captionTextStyle,
   controlDisabledStyle,
@@ -451,10 +451,7 @@ export function createComposerCompletion(options: Options) {
           kind: 'insert',
           insert: `[@${role.name.replace(/([\[\]\\])/g, '\\$1')}](maka://role/${role.slug}) `,
           title: role.name,
-          detail:
-            role.description ||
-            role.backendDisplay?.label ||
-            `@${role.slug}`,
+          detail: role.description || role.backendDisplay?.label || `@${role.slug}`,
           get heading() {
             return tr('Roles');
           },
@@ -1136,7 +1133,6 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                     height: ROW,
                     backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
                   }}
-                  hoverStyle={menuRowHoverStyle()}
                   focusStyle={menuRowHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >

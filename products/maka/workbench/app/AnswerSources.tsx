@@ -17,10 +17,10 @@
  * under the License.
  */
 
-import { Button } from 'nsh/base';
 import { cleanup, Text, View, type ViewRef } from 'nsh';
 import type { AnswerSource } from './answerCitations';
 import {
+  Button,
   C,
   captionTextStyle,
   layered,
@@ -72,8 +72,8 @@ function SourceLink(props: { source(): AnswerSource; chip?: boolean; openLink: O
             }
           : { alignSelf: 'flex-start', maxWidth: '100%', paddingVertical: 2 }
       }
-      hoverStyle={props.chip ? { backgroundColor: layered(C.raised, 'hover') } : quietHoverStyle()}
-      focusStyle={quietFocusStyle()}
+      surface={props.chip ? 'filled' : 'quiet'}
+      fill={C.raised}
     >
       <Text
         style={

@@ -22,10 +22,10 @@ import { cleanup, computed, signal, Text, View, List } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, ViewStyle } from 'nsh';
 import { keymap } from 'nsh';
-import { Button } from 'nsh/base';
 import { Icon } from './Icon';
 import type { CommandEntry } from './composerCommands';
 import {
+  Button,
   C,
   captionTextStyle,
   compact,
@@ -146,7 +146,6 @@ export function Palette(props: {
                   onPress={entry().run}
                   style={rowStyle()}
                   selectedStyle={controlHoverStyle()}
-                  hoverStyle={controlHoverStyle()}
                   focusStyle={controlHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >

@@ -18,7 +18,7 @@
  */
 
 import { Clipboard, keyboardFrame, effect, Scroll, signal, Text, View, token } from 'nsh';
-import { Button, Input, Sheet, type SheetDetent } from 'nsh/base';
+import { Input, Sheet, type SheetDetent } from 'nsh/base';
 import { tr } from '../../locale';
 import {
   closeAdvancedConnectSheet,
@@ -31,7 +31,7 @@ import {
 } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
+import { Button, ActionButton, BannerNotice, GroupDivider, Icon, InsetGroup } from '../../ui';
 import { confirmDiscard, SheetHeader, sheetInsets } from '../../ui/SheetHeader';
 
 export function AdvancedConnectSheet(props: { onTicketReady: () => void }) {

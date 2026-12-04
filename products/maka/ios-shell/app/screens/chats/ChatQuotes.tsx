@@ -19,7 +19,7 @@
 
 import { trimHostWhitespace } from '../../hostText';
 import { Clipboard, computed, openUrl, Scroll, signal, Text, token, View, type ViewRef } from 'nsh';
-import { Button, ContextMenu, TextView } from 'nsh/base';
+import { ContextMenu, TextView } from 'nsh/base';
 import type { AgentHistoryChunk } from '../../bridge';
 import { tr } from '../../locale';
 import {
@@ -32,7 +32,7 @@ import {
 import { showToast } from '../../state/hostPool';
 import { hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { glassSurfaceStyle, ActionButton, Icon } from '../../ui';
+import { Button, glassSurfaceStyle, ActionButton, Icon } from '../../ui';
 
 function isQuotable(row: HistoryRow) {
   return !row.first.sourceCitation && Boolean(trimHostWhitespace(row.text));

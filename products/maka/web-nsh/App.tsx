@@ -18,7 +18,7 @@
  */
 
 import { cleanup, mount, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
+
 import { initializeAppearance } from '../workbench/app/appearance';
 import { PANEL_INSET } from '../workbench/app/chrome';
 import { initializeComposerToolbar } from '../workbench/app/composerToolbar';
@@ -31,6 +31,7 @@ import { SidebarNavRow } from '../workbench/app/RootSidebar';
 import { SettingsButton } from '../workbench/app/SettingsPage';
 import { initializeSidebarPreferences } from '../workbench/app/sidebarPreferences';
 import {
+  Button,
   C,
   captionTextStyle,
   fontSizes,
@@ -289,6 +290,7 @@ export default function App() {
                   {authError()}
                 </Text>
                 <Button
+                  surface="subtle"
                   accessibilityLabel={tr('Dismiss')}
                   onPress={() => authError.set('')}
                   style={{
@@ -298,8 +300,6 @@ export default function App() {
                     alignItems: 'center',
                     justifyContent: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('quiet') }}
-                  focusStyle={quietFocusStyle()}
                 >
                   <Text style={{ fontSize: fontSizes.caption, color: C.secondary }}>
                     {tr('Dismiss')}
@@ -342,6 +342,7 @@ export default function App() {
                           }}
                         >
                           <Button
+                            surface="subtle"
                             accessibilityLabel={tr('Back to app')}
                             onPress={() => navigate('chat')}
                             style={{
@@ -352,9 +353,6 @@ export default function App() {
                               alignItems: 'center',
                               gap: 6,
                             }}
-                            hoverStyle={{ backgroundColor: stateLayer('quiet') }}
-                            activeStyle={{ backgroundColor: stateLayer('press') }}
-                            focusStyle={quietFocusStyle()}
                           >
                             <Icon name="back" size={16} color={C.secondary} />
                             <Text

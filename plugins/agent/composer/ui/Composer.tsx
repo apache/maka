@@ -18,6 +18,7 @@
  */
 
 import {
+  Button,
   actionFocusStyle,
   composerFieldStyle,
   composerTrayStyle,
@@ -35,7 +36,6 @@ import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
 import { ContextMenu, Input, MenuItem } from 'nsh/base';
 import type { JSX, ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import { platform, windowSize } from 'nsh';
 import { keymap } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
@@ -400,6 +400,9 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         hoverStyle={{
           backgroundColor: platform.idiom === 'terminal' ? C.card : stateLayer('hover'),
         }}
+        activeStyle={{
+          backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
+        }}
         focusStyle={quietFocusStyle()}
       >
         <Icon
@@ -680,7 +683,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   alignItems: 'center',
                   gap: 8,
                 }}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
                 focusStyle={quietFocusStyle()}
               >
                 <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
@@ -714,7 +716,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   gap: 8,
                   backgroundColor: C.action,
                 }}
-                hoverStyle={{ backgroundColor: C.actionHover }}
+                surface="action"
                 focusStyle={actionFocusStyle()}
               >
                 <Text
@@ -950,6 +952,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                           }}
                         />
                         <Button
+                          accessibilityLabel={tr('Upload selected file')}
+                          disabled={!path().trim()}
                           onPress={() => {
                             if (path().trim())
                               local?.intake({ kind: 'files', paths: [path().trim()] });
@@ -1273,7 +1277,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       ...composerIconSlot,
                       borderRadius: composerIconSlot.height / 2,
                     }}
-                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />

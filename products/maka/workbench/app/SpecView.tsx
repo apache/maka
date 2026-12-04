@@ -19,7 +19,7 @@
 
 import type { Spec } from '@json-render/core';
 import { cleanup, effect, signal, Text, untracked, View } from 'nsh';
-import { Button, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import { tr } from './locale';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { mermaidExtensions } from './MermaidView';
@@ -27,7 +27,15 @@ import { themeExtensions } from './ThemeCard';
 import { specComponentRegistry } from './spec/components.tsx';
 import { SpecRenderer } from './spec/runtime.tsx';
 import { SpecSession, type SpecFrame } from './spec/session.ts';
-import { C, captionTextStyle, controlHoverStyle, PILL, quietFocusStyle, radius } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  controlHoverStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
+} from './ui';
 
 export const specExtensions = [{ name: 'spec', language: 'spec' }];
 export const markdownExtensions = [...mermaidExtensions, ...specExtensions, ...themeExtensions];
@@ -102,7 +110,6 @@ export function SpecView(props: {
         <Button
           accessibilityLabel={sourceLabel()}
           style={{ padding: 4, borderRadius: radius(PILL) }}
-          hoverStyle={controlHoverStyle()}
           focusStyle={quietFocusStyle()}
           onPress={() => sourceShown.set(!sourceShown())}
         >

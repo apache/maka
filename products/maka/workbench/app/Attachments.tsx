@@ -18,11 +18,10 @@
  */
 
 import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import { lineWidth, radius, textTooltip } from './ui';
+import { Button, lineWidth, radius, textTooltip } from './ui';
 import { tr } from './locale';
 import { Image, inputAction, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import type { AgentHistoryAttachment } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
 
@@ -130,6 +129,7 @@ export function StagedAttachments(props: {
                         overflow: 'hidden',
                       }}
                       hoverStyle={{ borderColor: C.secondary }}
+                      activeStyle={{ borderColor: C.text, opacity: 0.9 }}
                       focusStyle={{ borderColor: C.accent }}
                     >
                       <Image
@@ -157,7 +157,8 @@ export function StagedAttachments(props: {
                       ...removeStyle(),
                       ...(thumbnail() ? { right: undefined, left: 36 } : {}),
                     }}
-                    hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+                    surface="filled"
+                    fill={C.raised}
                     focusStyle={{ borderColor: C.accent }}
                   >
                     <Icon name="close" color={C.secondary} />
@@ -186,7 +187,6 @@ export function DraftAttachments(props: {
             accessibilityLabel={tr('Close attachment picker')}
             onPress={inputAction(owner.open, { owner: owner.sessionId, value: false })}
             style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.secondary} />
@@ -241,7 +241,8 @@ export function DraftAttachments(props: {
                         ...removeStyle(),
                         ...(image(original.mimeType) ? { right: undefined, left: 36 } : {}),
                       }}
-                      hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+                      surface="filled"
+                      fill={C.raised}
                       focusStyle={{ borderColor: C.accent }}
                     >
                       <Icon name="close" color={C.secondary} />
@@ -287,7 +288,6 @@ export function DraftAttachments(props: {
                     id: row().id,
                   })}
                   style={controlStyle()}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text style={{ color: C.muted }}>{tr('Remove')}</Text>
