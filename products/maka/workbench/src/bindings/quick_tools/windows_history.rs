@@ -138,12 +138,127 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
     bounded(reader.into_decoder().ok()?)
 }
 
+fn file_picture(files: &[String]) -> Option<DynamicImage> {
+    use std::io::Read;
+
+    let [file] = files else { return None };
+    let path = Path::new(file);
+    let ext = path.extension()?.to_str()?;
+    if !["png", "jpg", "jpeg", "webp", "gif", "bmp"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        return None;
+    }
+    let file = open_local_file(path)?;
+    let size = file.metadata().ok()?.len();
+    if size > MAX_BINARY as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_BINARY as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_BINARY {
+        return None;
+    }
+    decode(&bytes)
+}
+
+fn open_local_file(path: &Path) -> Option<std::fs::File> {
+    use std::{
+        fs::OpenOptions,
+        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        path::{Component, PathBuf, Prefix},
+    };
+    use windows::{
+        Win32::{
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
+                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
+                FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetDriveTypeW, GetFileAttributesW,
+            },
+            System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
+        },
+        core::PCWSTR,
+    };
+
+    let mut parts = path.components();
+    let Component::Prefix(prefix) = parts.next()? else {
+        return None;
+    };
+    let Prefix::Disk(letter) = prefix.kind() else {
+        return None;
+    };
+    if parts.next()? != Component::RootDir {
+        return None;
+    }
+    let root = [letter.into(), b':'.into(), b'\\'.into(), 0];
+    // SAFETY: root is a NUL-terminated drive root, never a UNC or device path.
+    if !matches!(
+        unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
+        DRIVE_FIXED | DRIVE_REMOVABLE
+    ) {
+        return None;
+    }
+
+    let skip = FILE_ATTRIBUTE_REPARSE_POINT.0
+        | FILE_ATTRIBUTE_OFFLINE.0
+        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0;
+    let mut current = PathBuf::from(format!(r"\\?\{}:\", char::from(letter)));
+    let mut directories = Vec::new();
+    let mut parts = parts.peekable();
+    while let Some(part) = parts.next() {
+        let Component::Normal(name) = part else {
+            return None;
+        };
+        if name.to_str()?.contains([':', '\0']) {
+            return None; // No alternate data streams.
+        }
+        current.push(name);
+        // Query attributes without opening the content stream of a cloud placeholder.
+        let name = windows::core::HSTRING::from(current.as_os_str());
+        // SAFETY: name is NUL-terminated and lives through the call.
+        if unsafe { GetFileAttributesW(&name) } & skip != 0 {
+            return None; // Includes INVALID_FILE_ATTRIBUTES (all bits set).
+        }
+        let directory = parts.peek().is_some();
+        let mut options = OpenOptions::new();
+        options.share_mode(FILE_SHARE_READ.0);
+        if directory {
+            options
+                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .custom_flags(flags | FILE_FLAG_BACKUP_SEMANTICS.0);
+        } else {
+            options.read(true).custom_flags(flags);
+        }
+        let handle = options.open(&current).ok()?;
+        let meta = handle.metadata().ok()?;
+        if meta.file_attributes() & skip != 0 {
+            return None;
+        }
+        if !directory {
+            return meta.is_file().then_some(handle);
+        }
+        if !meta.is_dir() {
+            return None;
+        }
+        // Pin parents against replacement/redirection until we have the file handle.
+        directories.push(handle);
+    }
+    None
+}
+
 fn entry(copy: Copy) -> Option<ClipboardEntry> {
     let mut paths = Vec::new();
     let mut picture = None;
     let (format, data) = match copy {
         Copy::Text(text) => (TEXT, text),
         Copy::Files(files) => {
+            picture = file_picture(&files);
             paths = files;
             (FILES, String::new())
         }
@@ -268,6 +383,88 @@ mod tests {
     use windows_sys::Win32::System::StationsAndDesktops::{
         CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
     };
+
+    #[test]
+    fn single_image_file_keeps_paths_and_adds_bounded_previews() {
+        let temp = tempfile::tempdir().unwrap();
+        for ext in ["PNG", "JPG", "JPEG", "GIF", "WEBP", "BMP"] {
+            let path = temp.path().join(format!("picture.{ext}"));
+            DynamicImage::new_rgb8(800, 400).save(&path).unwrap();
+            let paths = vec![path.to_str().unwrap().to_owned()];
+            let item = entry(Copy::Files(paths.clone())).unwrap();
+            assert_eq!(item.format, FILES);
+            assert_eq!(item.paths, paths);
+            assert!(item.data.is_empty());
+            assert_eq!(item.dimensions.as_deref(), Some("800 × 400"));
+            for (url, side) in [(item.thumbnail, 40), (item.preview, 640)] {
+                let url = url.unwrap();
+                let bytes = STANDARD
+                    .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+                    .unwrap();
+                let image = image::load_from_memory_with_format(&bytes, ImageFormat::Png).unwrap();
+                assert_eq!((image.width(), image.height()), (side, side / 2));
+            }
+        }
+    }
+
+    #[test]
+    fn skipped_files_keep_the_original_file_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name).to_str().unwrap().to_owned();
+        let valid = path("picture.png");
+        DynamicImage::new_rgb8(2, 2).save(&valid).unwrap();
+        std::fs::copy(&valid, path("picture.txt")).unwrap();
+        std::fs::write(path("bad.png"), b"not a PNG").unwrap();
+        std::fs::create_dir(path("dir.png")).unwrap();
+        std::fs::copy(&valid, path("large.png")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path("large.png"))
+            .unwrap()
+            .set_len(MAX_BINARY as u64 + 1)
+            .unwrap();
+        let mut cases = vec![
+            vec![valid.clone(), valid.clone()],
+            vec![r"\\localhost\C$\picture.png".into()],
+            vec![r"\\?\UNC\localhost\C$\picture.png".into()],
+        ];
+        for name in [
+            "absent.png",
+            "bad.png",
+            "picture.txt",
+            "dir.png",
+            "large.png",
+        ] {
+            cases.push(vec![path(name)]);
+        }
+        let offline = path("offline.png");
+        std::fs::copy(&valid, &offline).unwrap();
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        let name = windows::core::HSTRING::from(&offline);
+        // SAFETY: name owns the terminated path to our temporary file.
+        unsafe { SetFileAttributesW(&name, FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+        cases.push(vec![offline]);
+        std::fs::create_dir(path("offline-dir")).unwrap();
+        std::fs::copy(&valid, path(r"offline-dir\picture.png")).unwrap();
+        let directory = windows::core::HSTRING::from(path("offline-dir"));
+        // SAFETY: directory owns the terminated path to our temporary directory.
+        unsafe { SetFileAttributesW(&directory, FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+        cases.push(vec![path(r"offline-dir\picture.png")]);
+        match std::os::windows::fs::symlink_file(&valid, path("link.png")) {
+            Ok(()) => cases.push(vec![path("link.png")]),
+            Err(e) if e.raw_os_error() == Some(1314) => (), // Symlink privilege not held.
+            Err(e) => panic!("{e}"),
+        }
+        for paths in cases {
+            let item = entry(Copy::Files(paths.clone())).unwrap();
+            assert_eq!(item.format, FILES);
+            assert_eq!(item.paths, paths);
+            assert!(item.data.is_empty());
+            assert!(
+                item.thumbnail.is_none() && item.preview.is_none() && item.dimensions.is_none()
+            );
+        }
+    }
 
     #[test]
     fn isolated_windows_history_round_trip() {
