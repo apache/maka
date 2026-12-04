@@ -183,6 +183,7 @@ test('one logical repository preserves each Root and checkout and leaves unident
 
 test('sidebar auto-load triggers near bottom or when content is shorter than viewport', () => {
   assert.equal(shouldAutoLoadMore(0, 1000, 0), false);
+  assert.equal(shouldAutoLoadMore(0, 0, 600), false);
   assert.equal(shouldAutoLoadMore(0, 2000, 600), false);
   assert.equal(shouldAutoLoadMore(1159, 2000, 600), false);
   assert.equal(shouldAutoLoadMore(1160, 2000, 600), true);

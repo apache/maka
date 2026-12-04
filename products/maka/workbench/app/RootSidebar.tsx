@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { cleanup, effect, Scroll, Text, View, platform, reduceMotion, signal, type JSX } from 'nsh';
+import {
+  cleanup,
+  effect,
+  Scroll,
+  Text,
+  untracked,
+  View,
+  platform,
+  reduceMotion,
+  signal,
+  type JSX,
+} from 'nsh';
 import { Button, ContextMenu, Input, Menu, Tab, Tabs } from 'nsh/base';
 import { inlineTitleBar, topChromeBar } from './chrome';
 import type { UiHost } from '../../../../packages/plugin-sdk/src/workbench.js';
@@ -264,6 +275,7 @@ export function RootSidebar(props: {
     offsetY: 0,
     contentHeight: 0,
     viewportHeight: 0,
+    measuredVisibleItems: -1,
   });
   let relativeTick: ReturnType<typeof setTimeout> | null = null;
   const scheduleRelativeTick = () => {
@@ -340,6 +352,17 @@ export function RootSidebar(props: {
     }
   };
 
+  const visibleRenderedItems = () => {
+    if (props.catalog.filter() !== 'all') return props.catalog.merged().rows.length;
+    const collapsedSet = collapsed();
+    let count = 0;
+    for (const group of props.catalog.groups()) {
+      count += 1;
+      if (!collapsedSet.has(group.key)) count += group.sessions.length;
+    }
+    return count;
+  };
+
   // Automatically fetch the next page when scrolled near the bottom or when visible rows do not
   // yet fill the sidebar viewport, driven by visible-row progress rather than unbounded loops.
   let lastAutoLoadedRows = -1;
@@ -349,8 +372,12 @@ export function RootSidebar(props: {
     const merged = props.catalog.merged();
     const groups = props.catalog.groups();
     const collapsedSet = collapsed();
-    const { offsetY, contentHeight, viewportHeight } = scrollMetrics();
+    const visibleItems = visibleRenderedItems();
+    const { offsetY, contentHeight, viewportHeight, measuredVisibleItems } = scrollMetrics();
     if (!merged.hasMore || merged.loading || merged.waitingFor !== null) return;
+    // Wait for layout to measure the currently rendered rows before evaluating scroll extent;
+    // otherwise newly mounted pages are judged against the previous stale contentHeight.
+    if (measuredVisibleItems !== visibleItems) return;
     if (!shouldAutoLoadMore(offsetY, contentHeight, viewportHeight)) {
       lastAutoLoadedRows = -1;
       return;
@@ -658,26 +685,46 @@ export function RootSidebar(props: {
       <Scroll
         style={{ flex: 1, minHeight: 0, marginTop: 8 }}
         onLayout={({ bounds: frame }) =>
-          scrollMetrics.update((prev) => ({
-            ...prev,
-            viewportHeight: frame.size.height,
-          }))
+          scrollMetrics.update((prev) =>
+            prev.viewportHeight === frame.size.height
+              ? prev
+              : {
+                  ...prev,
+                  viewportHeight: frame.size.height,
+                },
+          )
         }
         onScroll={(event) => {
-          scrollMetrics.set({
-            offsetY: event.offset.y,
-            contentHeight: event.contentSize.height,
-            viewportHeight: event.size.height,
-          });
+          const measuredVisibleItems = untracked(visibleRenderedItems);
+          scrollMetrics.update((prev) =>
+            prev.offsetY === event.offset.y &&
+            prev.contentHeight === event.contentSize.height &&
+            prev.viewportHeight === event.size.height &&
+            prev.measuredVisibleItems === measuredVisibleItems
+              ? prev
+              : {
+                  offsetY: event.offset.y,
+                  contentHeight: event.contentSize.height,
+                  viewportHeight: event.size.height,
+                  measuredVisibleItems,
+                },
+          );
         }}
       >
         <View
-          onLayout={({ bounds: frame }) =>
-            scrollMetrics.update((prev) => ({
-              ...prev,
-              contentHeight: frame.size.height,
-            }))
-          }
+          onLayout={({ bounds: frame }) => {
+            const measuredVisibleItems = untracked(visibleRenderedItems);
+            scrollMetrics.update((prev) =>
+              prev.contentHeight === frame.size.height &&
+              prev.measuredVisibleItems === measuredVisibleItems
+                ? prev
+                : {
+                    ...prev,
+                    contentHeight: frame.size.height,
+                    measuredVisibleItems,
+                  },
+            );
+          }}
           style={{ gap: 4, paddingBottom: 8 }}
         >
           <View

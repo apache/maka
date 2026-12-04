@@ -232,7 +232,7 @@ export function shouldAutoLoadMore(
   viewportHeight: number,
   threshold = SIDEBAR_AUTO_LOAD_THRESHOLD,
 ): boolean {
-  if (viewportHeight <= 0) return false;
+  if (viewportHeight <= 0 || contentHeight <= 0) return false;
   return contentHeight - viewportHeight - offsetY <= threshold;
 }
 
