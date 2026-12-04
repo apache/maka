@@ -1,0 +1,33 @@
+{
+  "name": "Maka",
+  "id": "org.apache.maka.web",
+  "capabilities": {
+    "windows": true,
+    "clipboard": true,
+    "openUrl": {
+      "schemes": ["https", "http"]
+    },
+    "host": [
+      "pickFiles",
+      "openBrowser",
+      "storageGet",
+      "storageSet",
+      "storageRemove",
+      "copyText",
+      "serverOrigin",
+      "systemLocale",
+      "hashGet",
+      "hashSet",
+      "createBlobUrl",
+      "revokeBlobUrl"
+    ]
+  },
+  "resolve": {
+    "alias": {
+      "maka/host": "./src/webHost.tsx"
+    }
+  },
+  "web": {
+    "host": "./host.js"
+  }
+}
