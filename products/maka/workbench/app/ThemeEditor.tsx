@@ -31,7 +31,7 @@ import {
   Text,
   View,
 } from 'nsh';
-import { Button, ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from 'nsh/base';
+import { ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from 'nsh/base';
 import { tr } from './locale';
 import { appearance, colorThemes } from './appearance';
 import {
@@ -82,6 +82,7 @@ import { errorText, renderText } from './text';
 import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
 import { Specimen } from './ThemeSpecimen';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
@@ -387,6 +388,7 @@ function ThemeStatus() {
         opacity: disabled() ? 0.5 : 1,
       }}
       hoverStyle={{ backgroundColor: fixed().raised }}
+      activeStyle={{ backgroundColor: fixed().pressed }}
     >
       <Text style={{ ...captionTextStyle, color: fixed().text }}>{label}</Text>
     </Button>
@@ -584,7 +586,6 @@ function ColorWell(props: {
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
           >
             <Text style={{ ...captionTextStyle, ...codeTextStyle, color: C.secondary }}>
               {props.value}

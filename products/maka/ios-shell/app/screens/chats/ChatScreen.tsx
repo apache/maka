@@ -41,7 +41,6 @@ import {
   type ListRef,
 } from 'nsh';
 import {
-  Button,
   ContextMenu,
   Input,
   MenuButton,
@@ -119,6 +118,7 @@ import {
 } from '../../state/sideQuestions';
 import { spacing, type } from '../../theme/tokens';
 import {
+  Button,
   ActionButton,
   ApprovalCard,
   BannerNotice,

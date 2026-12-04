@@ -19,13 +19,13 @@
 
 import { tr } from './locale';
 import { computed, inputAction, List, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
 import { terminalRunning, terminalStatus, type TerminalsModel } from './terminalState';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { SettingsButton } from './SettingsPage';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
@@ -77,7 +77,6 @@ export function PersonalTerminals(props: {
                       alignItems: 'center',
                     }}
                     selectedStyle={selectedRowStyle()}
-                    hoverStyle={controlHoverStyle()}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="terminal" size={14} color={C.muted} />
@@ -189,7 +188,6 @@ export function AgentTerminals(props: {
                         alignItems: 'center',
                         gap: 6,
                       }}
-                      hoverStyle={controlHoverStyle()}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.muted} />
@@ -232,7 +230,6 @@ function AgentTerminalRow(props: { entry: ResourceUpdate; open(entry: ResourceUp
         alignItems: 'center',
         gap: 8,
       }}
-      hoverStyle={controlHoverStyle()}
       focusStyle={quietFocusStyle()}
     >
       <Icon name="terminal" size={16} color={C.muted} />

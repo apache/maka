@@ -29,7 +29,7 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { Button, Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlockLook';
@@ -38,8 +38,12 @@ import { MarkdownImageView } from '../MarkdownImage';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
 import { SettingsSwitchControl } from '../SettingsPage';
 import {
+  Button,
+  actionActiveStyle,
   actionFocusStyle,
+  actionHoverStyle,
   bodyTextStyle,
+  filledActiveStyle,
   C,
   captionTextStyle,
   codeTextStyle,
@@ -908,7 +912,6 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
                       }
                     }}
                     style={cellStyle()}
-                    hoverStyle={quietHoverStyle()}
                     focusStyle={quietFocusStyle()}
                   >
                     <Text
@@ -1293,7 +1296,7 @@ function renderTabs(ctx: SpecElementRenderContext): JSX.Element {
                     backgroundColor: selected() ? C.cardRaised : 'transparent',
                     ...(selected() && !terminal ? raisedControlStyle() : {}),
                   }}
-                  hoverStyle={selected() ? undefined : quietHoverStyle()}
+                  surface={selected() ? 'bare' : 'quiet'}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text
@@ -1389,7 +1392,6 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
                   justifyContent: 'space-between',
                   gap: 8,
                 }}
-                hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Text
@@ -1450,7 +1452,6 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
           justifyContent: 'space-between',
           gap: 8,
         }}
-        hoverStyle={quietHoverStyle()}
         focusStyle={quietFocusStyle()}
       >
         <Text
@@ -1495,7 +1496,6 @@ function renderOverlaySheet(ctx: SpecElementRenderContext, size: 'form' | 'edito
             accessibilityLabel={tr('Close')}
             onPress={close}
             style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Close')}</Text>
@@ -1523,7 +1523,8 @@ function renderPopover(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={filledHoverStyle(C.card)}
+          surface="filled"
+          fill={C.card}
           focusStyle={filledFocusStyle(C.card)}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{String(p().trigger ?? '')}</Text>
@@ -1624,7 +1625,6 @@ function renderCarousel(ctx: SpecElementRenderContext): JSX.Element {
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -1644,7 +1644,6 @@ function renderCarousel(ctx: SpecElementRenderContext): JSX.Element {
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -1951,7 +1950,8 @@ function renderNumberInput(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={filledHoverStyle(C.card)}
+          surface="filled"
+          fill={C.card}
           focusStyle={filledFocusStyle(C.card)}
           disabledStyle={controlDisabledStyle}
         >
@@ -2007,7 +2007,8 @@ function renderNumberInput(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={filledHoverStyle(C.card)}
+          surface="filled"
+          fill={C.card}
           focusStyle={filledFocusStyle(C.card)}
           disabledStyle={controlDisabledStyle}
         >
@@ -2179,7 +2180,8 @@ function renderMultiSelect(ctx: SpecElementRenderContext): JSX.Element {
                   borderColor: checked() ? C.accent : C.line,
                   backgroundColor: checked() ? layered(C.background, 'selected') : C.background,
                 }}
-                hoverStyle={filledHoverStyle(C.background)}
+                surface="filled"
+                fill={C.background}
                 focusStyle={filledFocusStyle(C.background)}
                 disabledStyle={controlDisabledStyle}
               >
@@ -2225,7 +2227,6 @@ function renderCheckbox(ctx: SpecElementRenderContext): JSX.Element {
           gap: 8,
           paddingVertical: 4,
         }}
-        hoverStyle={quietHoverStyle()}
         focusStyle={quietFocusStyle()}
         disabledStyle={controlDisabledStyle}
       >
@@ -2286,7 +2287,6 @@ function renderRadio(ctx: SpecElementRenderContext): JSX.Element {
                   gap: 8,
                   paddingVertical: 4,
                 }}
-                hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
                 disabledStyle={controlDisabledStyle}
               >
@@ -2436,12 +2436,21 @@ function renderButton(ctx: SpecElementRenderContext): JSX.Element {
       }}
       hoverStyle={
         isPrimary()
-          ? { backgroundColor: C.actionHover }
+          ? actionHoverStyle()
           : variant() === 'danger'
             ? { opacity: 0.9 }
             : variant() === 'secondary'
               ? filledHoverStyle(look().bg)
               : controlHoverStyle()
+      }
+      activeStyle={
+        isPrimary()
+          ? actionActiveStyle()
+          : variant() === 'danger'
+            ? { opacity: 0.8 }
+            : variant() === 'secondary'
+              ? filledActiveStyle(look().bg)
+              : quietActiveStyle()
       }
       focusStyle={
         isPrimary()
@@ -2507,6 +2516,7 @@ function renderButtonGroup(ctx: SpecElementRenderContext): JSX.Element {
                 borderColor: isCurrent() ? C.accent : C.line,
               }}
               hoverStyle={isCurrent() ? { opacity: 0.9 } : filledHoverStyle(C.card)}
+              activeStyle={isCurrent() ? { opacity: 0.8 } : filledActiveStyle(C.card)}
               focusStyle={filledFocusStyle(isCurrent() ? C.accent : C.card)}
               disabledStyle={controlDisabledStyle}
             >
@@ -2555,7 +2565,6 @@ function renderToggle(ctx: SpecElementRenderContext): JSX.Element {
         borderWidth: lineWidth(),
         borderColor: pressed() ? C.accent : C.line,
       }}
-      hoverStyle={controlHoverStyle()}
       focusStyle={controlFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
@@ -2621,7 +2630,8 @@ function renderToggleGroup(ctx: SpecElementRenderContext): JSX.Element {
                 borderWidth: lineWidth(),
                 borderColor: active() ? C.accent : C.line,
               }}
-              hoverStyle={filledHoverStyle(C.background)}
+              surface="filled"
+              fill={C.background}
               focusStyle={filledFocusStyle(C.background)}
             >
               <Text
@@ -2668,7 +2678,8 @@ function renderDropdownMenu(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={filledHoverStyle(C.card)}
+          surface="filled"
+          fill={C.card}
           focusStyle={filledFocusStyle(C.card)}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{String(p().label ?? '')}</Text>
@@ -2688,7 +2699,6 @@ function renderDropdownMenu(ctx: SpecElementRenderContext): JSX.Element {
                 ctx.emit('select');
               }}
               style={menuRowStyle()}
-              hoverStyle={menuRowHoverStyle()}
               focusStyle={menuRowHoverStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -2733,7 +2743,8 @@ function renderPagination(ctx: SpecElementRenderContext): JSX.Element {
           borderColor: C.line,
           backgroundColor: C.card,
         }}
-        hoverStyle={filledHoverStyle(C.card)}
+        surface="filled"
+        fill={C.card}
         focusStyle={filledFocusStyle(C.card)}
         disabledStyle={controlDisabledStyle}
       >
@@ -2754,7 +2765,8 @@ function renderPagination(ctx: SpecElementRenderContext): JSX.Element {
           borderColor: C.line,
           backgroundColor: C.card,
         }}
-        hoverStyle={filledHoverStyle(C.card)}
+        surface="filled"
+        fill={C.card}
         focusStyle={filledFocusStyle(C.card)}
         disabledStyle={controlDisabledStyle}
       >
@@ -2806,7 +2818,6 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
             borderWidth: lineWidth(),
             borderColor: C.line,
           }}
-          hoverStyle={controlHoverStyle()}
           focusStyle={controlFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{cancelLabel()}</Text>
@@ -2823,7 +2834,7 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
             paddingVertical: 4,
             backgroundColor: C.action,
           }}
-          hoverStyle={{ backgroundColor: C.actionHover }}
+          surface="action"
           focusStyle={actionFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.onAction, fontWeight: fontWeights.medium }}>
@@ -2863,7 +2874,6 @@ function renderLink(ctx: SpecElementRenderContext): JSX.Element {
         }
       }}
       style={{ alignSelf: 'flex-start', paddingVertical: 2 }}
-      hoverStyle={quietHoverStyle()}
       focusStyle={quietFocusStyle()}
     >
       <Text

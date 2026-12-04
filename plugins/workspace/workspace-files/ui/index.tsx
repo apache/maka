@@ -18,7 +18,6 @@
  */
 
 import { cleanup, effect, inputAction, type JSX, keymap, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   UiActivation,
   UiCommandContext,
@@ -43,6 +42,7 @@ import { createHost, HostProvider, useHost } from '../../../../products/maka/wor
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import {
+  Button,
   bodyTextStyle,
   C,
   controlHoverStyle,
@@ -94,7 +94,6 @@ function DiffPanel(props: UiViewProps) {
           accessibilityLabel={tr('Changes')}
           onPress={() => props.context.openPanel('changes')}
           style={controlStyle()}
-          hoverStyle={controlHoverStyle()}
           focusStyle={quietFocusStyle()}
         >
           <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Changes')}</Text>

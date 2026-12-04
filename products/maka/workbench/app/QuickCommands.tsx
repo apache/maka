@@ -29,7 +29,6 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { QuickEntry } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { tr } from './locale';
@@ -46,12 +45,10 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { createSettingsList } from './settingsList';
 import type { InputRef } from 'nsh';
 import {
+  Button,
   C,
   lineWidth,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
   radius,
   selectedRowStyle,
   stateLayer,
@@ -185,9 +182,6 @@ function ShortcutRecorder(props: {
           justifyContent: 'center',
         }}
         selectedStyle={selectedRowStyle()}
-        hoverStyle={quietHoverStyle()}
-        activeStyle={quietActiveStyle()}
-        focusStyle={quietFocusStyle()}
       >
         <Text
           style={{

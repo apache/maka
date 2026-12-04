@@ -18,7 +18,7 @@
  */
 
 import { effect, signal, Text, View, windowSize, type JSX } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -26,6 +26,7 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
+  Button,
   actionFocusStyle,
   bodyTextStyle,
   C,
@@ -133,7 +134,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
           focusStyle={quietFocusStyle()}
         >
           <Icon name={minimized() ? 'up' : 'minus'} size={14} color={C.muted} />
@@ -196,7 +196,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
           focusStyle={quietFocusStyle()}
         >
           <Icon name="minimize" size={14} color={C.muted} />
@@ -255,7 +254,6 @@ export function StageFloatingComposer(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="plus" size={15} color={C.muted} />
@@ -309,9 +307,7 @@ export function StageFloatingComposer(props: {
               justifyContent: 'center',
               backgroundColor: running() || canSend() ? C.action : stateLayer('hover'),
             }}
-            hoverStyle={{
-              backgroundColor: running() || canSend() ? C.actionHover : stateLayer('hover'),
-            }}
+            surface={running() || canSend() ? 'action' : 'quiet'}
             focusStyle={actionFocusStyle()}
           >
             <Icon

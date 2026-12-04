@@ -22,7 +22,6 @@ import { currentLocale, tr } from './locale';
 import { formatDuration } from './duration';
 import { TokenCount } from './TokenCount';
 import { cleanup, computed, inputAction, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type {
   ExecutorTurnUsage,
   PromptCacheUsage,
@@ -33,7 +32,7 @@ import type {
   UsageModelAttempt,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
-import { C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
+import { Button, C, controlStyle, controlHoverStyle, quietFocusStyle } from './ui';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 
@@ -283,7 +282,6 @@ export function TurnUsage(props: {
             <Button
               accessibilityLabel={tr('Retry original turn usage')}
               style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
               focusStyle={quietFocusStyle()}
               onPress={inputAction(read, {
                 sessionId: props.sessionId,

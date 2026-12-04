@@ -38,7 +38,7 @@ import {
   type ScrollRef,
   type Signal,
 } from 'nsh';
-import { Button, Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
+import { Input, Menu, MenuItem, MenuSeparator } from 'nsh/base';
 import type {
   AgentCreated,
   AgentSession,
@@ -111,13 +111,12 @@ import {
 } from './quick-results';
 import { errorText, renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
-  controlDisabledStyle,
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
-  layered,
   lineWidth,
   menuDetailTextStyle,
   menuLabelStyle,
@@ -125,9 +124,6 @@ import {
   menuRowStyle,
   menuSeparatorStyle,
   PILL,
-  quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
   radius,
   selectedRowStyle,
   textTooltip,
@@ -397,10 +393,6 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             alignItems: 'center',
             justifyContent: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
-          disabledStyle={controlDisabledStyle}
         >
           <Icon name="back" color={C.muted} size={16} />
         </Button>
@@ -428,10 +420,6 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
               borderRadius: radius(PILL),
               justifyContent: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
-            activeStyle={quietActiveStyle()}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
           >
             <Text
               style={{
@@ -996,6 +984,8 @@ export function Launcher(props: {
             <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
               <Button
                 focusable={false}
+                surface="filled"
+                fill={C.floatingRaised}
                 accessibilityLabel={`${props.scope()!.entry.title} · ${tr('Back')}`}
                 tooltip={textTooltip(() => `${tr('Back')} (${keymap.label('escape')})`)}
                 onPress={() => {
@@ -1013,8 +1003,6 @@ export function Launcher(props: {
                   borderWidth: lineWidth(),
                   borderColor: C.lineSoft,
                 }}
-                hoverStyle={{ backgroundColor: layered(C.floatingRaised, 'hover') }}
-                activeStyle={{ backgroundColor: layered(C.floatingRaised, 'press') }}
               >
                 <If
                   when={props.scope()!.entry.image?.() !== undefined}
@@ -1130,9 +1118,6 @@ export function Launcher(props: {
                   gap: 4,
                 }}
                 selectedStyle={selectedRowStyle()}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
               >
                 <Icon
                   name="mic"
@@ -1170,9 +1155,6 @@ export function Launcher(props: {
                   alignItems: 'center',
                   gap: 4,
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
               >
                 <Text
                   style={{
@@ -1352,9 +1334,6 @@ export function Launcher(props: {
                       gap: 4,
                     }}
                     selectedStyle={selectedRowStyle()}
-                    hoverStyle={quietHoverStyle()}
-                    activeStyle={quietActiveStyle()}
-                    focusStyle={quietFocusStyle()}
                   >
                     <Text
                       style={{
@@ -1499,9 +1478,6 @@ function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
             alignItems: 'center',
             justifyContent: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="back" color={C.muted} size={16} />
         </Button>

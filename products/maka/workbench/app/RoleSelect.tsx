@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, Scroll, signal, Text, View, windowSize } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import type { AgentWorkspaceSelection } from '../../../../packages/plugin-sdk/src/index.js';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -26,6 +26,7 @@ import { tr } from './locale';
 import { recentRoleSlugs, type RoleSummary } from './roleSettingsState';
 import { useToolbarCompact } from './composerToolbar';
 import {
+  Button,
   C,
   captionTextStyle,
   composerToolbarChevronSize,
@@ -190,7 +191,6 @@ export function RoleSelect(props: {
           alignItems: 'center',
           gap: 8,
         }}
-        hoverStyle={menuRowHoverStyle()}
         focusStyle={menuRowHoverStyle()}
         disabledStyle={controlDisabledStyle}
       >
@@ -251,7 +251,6 @@ export function RoleSelect(props: {
             gap: 5,
             maxWidth: 180,
           }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
@@ -285,7 +284,6 @@ export function RoleSelect(props: {
                     open.set(false);
                   }}
                   style={menuRowStyle()}
-                  hoverStyle={menuRowHoverStyle()}
                   focusStyle={menuRowHoverStyle()}
                 >
                   <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
@@ -334,7 +332,6 @@ export function RoleSelect(props: {
                 props.createFromCurrent();
               }}
               style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 6 }}
-              hoverStyle={menuRowHoverStyle()}
               focusStyle={menuRowHoverStyle()}
             >
               <Icon name="plus" size={13} color={C.accentText} />

@@ -18,8 +18,7 @@
  */
 
 import { type JSX, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
-import { C, captionTextStyle, radius, textTooltip } from './ui';
+import { Button, C, captionTextStyle, radius, textTooltip } from './ui';
 
 export function SettingsPresetGrid(props: { children: JSX.Element }) {
   return (
@@ -44,7 +43,7 @@ export function SettingsPreset(props: {
       selected={props.selected}
       disabled={props.disabled}
       onPress={props.onPress}
-      style={{ width: 112, gap: 6, alignItems: 'center' }}
+      style={{ width: 120, padding: 4, borderRadius: radius(10), gap: 6, alignItems: 'center' }}
     >
       <View
         style={{

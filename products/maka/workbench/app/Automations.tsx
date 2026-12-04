@@ -33,7 +33,7 @@ import {
   type ViewRef,
   type ViewStyle,
 } from 'nsh';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import type { ServiceMethods } from '../../../../packages/plugin-sdk/src/generated/methods';
 import type {
   AgentScheduleChange,
@@ -84,17 +84,14 @@ import { Icon, type IconName } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { hasOpenModalSurface } from './ModalDialog';
 import { currentLocale, tr, type MessageKey } from './locale';
-import {
-  SettingsDiscard,
-  SettingsSwitchControl,
-  cardRaisedActiveStyle,
-  cardRaisedHoverStyle,
-} from './SettingsPage';
+import { SettingsDiscard, SettingsSwitchControl } from './SettingsPage';
 import { settingsValue } from './settingsOperations';
 import { createText, errorText, message, renderText } from './text';
 import { toast } from './toastStore';
 import {
+  ActionButton,
   bodyTextStyle,
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
@@ -326,87 +323,6 @@ function StatusDot(props: {
   );
 }
 
-function ActionButton(props: {
-  label: string;
-  icon?: IconName;
-  iconOnly?: boolean;
-  tone?: 'primary' | 'default' | 'quiet' | 'danger';
-  selected?: boolean;
-  disabled?: boolean;
-  onPress(): void;
-  style?: ViewStyle;
-}) {
-  const tone = () => props.tone ?? 'default';
-  const primary = () => tone() === 'primary';
-  const quiet = () => tone() === 'quiet';
-  const danger = () => tone() === 'danger';
-  const bg = () => {
-    if (primary()) return C.action;
-    if (props.selected) return quiet() ? stateLayer('selected') : C.cardRaised;
-    if (quiet()) return undefined;
-    return C.cardRaised;
-  };
-  const fg = () => {
-    if (primary()) return C.onAction;
-    if (danger()) return C.danger;
-    return props.selected ? C.text : C.secondary;
-  };
-  return (
-    <Button
-      accessibilityLabel={props.label}
-      tooltip={props.iconOnly ? textTooltip(() => props.label) : undefined}
-      disabled={props.disabled}
-      selected={props.selected}
-      onPress={props.onPress}
-      style={{
-        ...controlStyle(),
-        minHeight: terminal ? controlStyle().minHeight : 28,
-        paddingVertical: terminal ? controlStyle().paddingVertical : 4,
-        paddingHorizontal: props.iconOnly ? 6 : quiet() ? 8 : 10,
-        flexDirection: 'row',
-        alignItems: 'center',
-        justifyContent: 'center',
-        gap: 6,
-        flexShrink: 0,
-        backgroundColor: bg(),
-        ...(primary() ? raisedShadow() : {}),
-        ...props.style,
-      }}
-      hoverStyle={
-        primary()
-          ? { backgroundColor: C.actionHover }
-          : quiet()
-            ? { backgroundColor: stateLayer('hover') }
-            : cardRaisedHoverStyle()
-      }
-      activeStyle={
-        primary()
-          ? { backgroundColor: C.actionHover }
-          : quiet()
-            ? { backgroundColor: stateLayer('press') }
-            : cardRaisedActiveStyle()
-      }
-      focusStyle={primary() ? { backgroundColor: C.actionHover } : quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
-    >
-      <If when={props.icon}>
-        <Icon name={props.icon!} color={fg()} size={14} />
-      </If>
-      <If when={!props.iconOnly}>
-        <Text
-          style={{
-            ...captionTextStyle,
-            color: fg(),
-            fontWeight: primary() || props.selected ? fontWeights.medium : undefined,
-          }}
-        >
-          {props.label}
-        </Text>
-      </If>
-    </Button>
-  );
-}
-
 function SegmentedBar<T extends string>(props: {
   value: T;
   options: readonly { value: T; label: string; count?: number }[];
@@ -456,7 +372,7 @@ function SegmentedBar<T extends string>(props: {
                 backgroundColor: active() ? C.card : 'transparent',
                 ...(active() ? (terminal ? raisedShadow() : raisedControlStyle()) : {}),
               }}
-              hoverStyle={active() ? undefined : { backgroundColor: stateLayer('hover') }}
+              surface={active() ? 'bare' : 'quiet'}
               focusStyle={
                 terminal ? { backgroundColor: active() ? C.card : C.pressed } : quietFocusStyle()
               }
@@ -551,7 +467,8 @@ function QuickChip(props: {
         borderColor: props.active ? C.accent : C.line,
         backgroundColor: props.active ? layered(C.background, 'selected') : C.background,
       }}
-      hoverStyle={{ backgroundColor: layered(C.background, 'hover') }}
+      surface="filled"
+      fill={C.background}
       focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
@@ -647,7 +564,8 @@ function SessionPicker(props: {
               gap: 8,
               height: 34,
             }}
-            hoverStyle={{ backgroundColor: layered(C.background, 'hover') }}
+            surface="filled"
+            fill={C.background}
             focusStyle={{ borderColor: C.accent }}
             disabledStyle={controlDisabledStyle}
           >
@@ -726,7 +644,6 @@ function SessionPicker(props: {
                     gap: 8,
                     backgroundColor: selected() ? stateLayer('selected') : 'transparent',
                   }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   focusStyle={{ backgroundColor: stateLayer('hover') }}
                 >
                   <View style={[{ flex: 1, minWidth: 0, gap: 1 }, { pointerEvents: 'none' }]}>
@@ -828,7 +745,8 @@ function TimeZonePicker(props: {
                 gap: 8,
                 height: 32,
               }}
-              hoverStyle={{ backgroundColor: layered(C.background, 'hover') }}
+              surface="filled"
+              fill={C.background}
               focusStyle={{ borderColor: C.accent }}
               disabledStyle={controlDisabledStyle}
             >
@@ -876,7 +794,6 @@ function TimeZonePicker(props: {
                       justifyContent: 'space-between',
                       backgroundColor: active() ? stateLayer('selected') : 'transparent',
                     }}
-                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={{ backgroundColor: stateLayer('hover') }}
                   >
                     <Text style={{ ...captionTextStyle, color: C.text }}>{zone()}</Text>
@@ -2611,7 +2528,6 @@ export function SessionAutomationsBadge(props: { sessionId: string; open(): void
           gap: 4,
           paddingHorizontal: 7,
         }}
-        hoverStyle={{ backgroundColor: stateLayer('hover') }}
         focusStyle={quietFocusStyle()}
       >
         <Icon name="activity" color={hasError() ? C.danger : C.secondary} size={14} />
@@ -3532,7 +3448,7 @@ export function Automations(props: AutomationsProps) {
                           borderRadius: radius(8),
                           gap: 3,
                         }}
-                        hoverStyle={active() ? undefined : { backgroundColor: stateLayer('quiet') }}
+                        surface={active() ? 'bare' : 'subtle'}
                         focusStyle={quietFocusStyle()}
                       >
                         <View

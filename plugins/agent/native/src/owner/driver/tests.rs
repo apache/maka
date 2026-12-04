@@ -1218,6 +1218,7 @@ impl Rig {
             original_cleanup: Default::default(),
             conversation: Default::default(),
             replay_cache: Default::default(),
+            handoffs: owner.prompt_handoffs.clone(),
             preview: tokio::sync::watch::channel(None).0,
         };
         self.ordinary = Some(effects::OriginalEffects::new(
@@ -10742,7 +10743,8 @@ mod model_recovery {
                     PrepareStepFor::Dispatch,
                 )
                 .await?;
-            rig.finish_model_request(run1_attempt2, Some("Run 1 done."))
+            // Facts after Run 1's last prompt prefix, which Run 2 must replay on top of it.
+            record_accepted_local_tool(&rig, run1_attempt2, "run1-call-2", "RUN1_TAIL_OUTPUT")
                 .await?;
             rig.append(
                 vec![Fact::RunTerminated {
@@ -10813,6 +10815,7 @@ mod model_recovery {
                 original_cleanup: Default::default(),
                 conversation: Default::default(),
                 replay_cache: Default::default(),
+                handoffs: owner.prompt_handoffs.clone(),
                 preview: tokio::sync::watch::channel(None).0,
             };
             let driver2 = Arc::new(NativeDriver::new(
@@ -10830,16 +10833,65 @@ mod model_recovery {
                 workers2,
             ));
             rig.driver = Some(driver2);
-            drop(run1_driver);
 
             let driver = rig.driver.as_ref().unwrap();
             let model = driver.model()?;
 
-            // Run 2 Step 1 (cold): projects Run 1 (through_sequence > 0) and seeds prompt + wire prefixes.
-            let (step2_1, attempt2_1, _) = rig
-                .record_model_request_for(Preparation::Initial, PrepareStepFor::Dispatch)
+            // Run 2 Step 1 extends Run 1's last prompt prefix instead of replaying the session.
+            // A full replay before the hand-off is the oracle for its wire body.
+            let view2_step1 = driver.state.frontier(run2_id).await?;
+            let mut cold2_1 = model
+                .prepare_step(
+                    &view2_step1,
+                    Preparation::Initial,
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
                 .await?;
-            let req2_1 = driver.state.request(run2_id, step2_1.step).await?;
+            let cold_prompt = cold2_1
+                .prompt
+                .take()
+                .ok_or("missing cold dispatch prompt")?;
+            let cold_wire = cold_prompt
+                .model()
+                .wire(WireFormat::ChatCompletions)
+                .ok_or("missing cold wire")?
+                .clone();
+            let cold_items = read_wire_items(cold_wire.source).await?;
+            cold_prompt.close().await?;
+            model.clear_prompt_prefix();
+            model1.hand_off_prompt_prefix();
+            drop(run1_driver);
+            let hot2_1 = model
+                .prepare_step(
+                    &view2_step1,
+                    Preparation::Initial,
+                    driver,
+                    PrepareStepFor::Dispatch,
+                )
+                .await?;
+            let s1 = model.prefix_reuse_stats();
+            assert_eq!(s1.inherited_hits, 1);
+            assert_eq!(s1.prompt_hits, 0);
+            assert_eq!(
+                hot2_1.request.source_capture,
+                cold2_1.request.source_capture
+            );
+            assert_eq!(hot2_1.request.provenance, cold2_1.request.provenance);
+            let hot_wire = hot2_1
+                .prompt
+                .as_ref()
+                .ok_or("missing hot dispatch prompt")?
+                .model()
+                .wire(WireFormat::ChatCompletions)
+                .ok_or("missing hot wire")?
+                .clone();
+            assert_eq!(read_wire_items(hot_wire.source).await?, cold_items);
+            let step2_1 = hot2_1.request.step;
+            let (attempt2_1, _) =
+                commit_hot_and_assert_wire_matches_cold(&rig, hot2_1, WireFormat::ChatCompletions)
+                    .await?;
+            let req2_1 = driver.state.request(run2_id, step2_1).await?;
             let capture2_1: RequestSource = serde_json::from_slice(
                 &driver.state.content(run2_id, req2_1.source_capture).await?,
             )?;
@@ -10847,9 +10899,6 @@ mod model_recovery {
                 capture2_1.cut.through_sequence > 0,
                 "Run 2 must have non-empty prior session history cut"
             );
-            let s1 = model.prefix_reuse_stats();
-            assert_eq!(s1.prompt_misses, 1);
-            assert_eq!(s1.prompt_hits, 0);
             record_accepted_local_tool(&rig, attempt2_1, "run2-call-1", "RUN2_ROUND_1_OK").await?;
 
             // Run 2 Step 2 (warm): MUST hit BOTH prompt and wire prefix caches with through_sequence > 0
@@ -10871,7 +10920,8 @@ mod model_recovery {
                 s2.prompt_hits, 1,
                 "Run 2 Step 2 must reuse prompt prefix when through_sequence > 0"
             );
-            assert_eq!(s2.prompt_misses, 1);
+            // The oracle and the inherited opening both missed the in-Run prefix.
+            assert_eq!(s2.prompt_misses, 2);
             assert_eq!(
                 s2.wire_hits, 1,
                 "Run 2 Step 2 must also reuse frozen wire prefix when through_sequence > 0"
@@ -10887,6 +10937,7 @@ mod model_recovery {
                 .collect::<Vec<_>>()
                 .join("\n");
             assert!(joined2_2.contains("RUN1_HISTORICAL_OUTPUT_LINE"));
+            assert!(joined2_2.contains("RUN1_TAIL_OUTPUT"));
             assert!(joined2_2.contains("RUN2_ROUND_1_OK"));
 
             Ok::<(), Box<dyn Error + Send + Sync>>(())

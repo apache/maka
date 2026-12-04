@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
-import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
@@ -38,6 +38,7 @@ import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { createMessageSelection } from './messageSelection';
 import {
+  Button,
   C,
   captionTextStyle,
   chatBodyTextStyle,
@@ -408,7 +409,6 @@ export function BotWaiting(props: {
         <Button
           accessibilityLabel={toggleLabel()}
           style={{ alignSelf: 'flex-start' }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           focusStyle={quietFocusStyle()}
           onPress={() => expanded.set(!expanded())}
         >

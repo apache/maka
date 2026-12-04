@@ -28,7 +28,7 @@ import {
   token,
   windowSize,
 } from 'nsh';
-import { Button, NavPage } from 'nsh/base';
+import { NavPage } from 'nsh/base';
 import { AppSettings } from 'nsh/mobile';
 import { CodeScanner } from '../../CodeScanner';
 import {
@@ -46,7 +46,7 @@ import {
 } from '../../state/hostPool';
 import { hapticNotification, hapticSelection } from '../../state/preferences';
 import { spacing, type } from '../../theme/tokens';
-import { ActionButton, Icon, ScreenHeader } from '../../ui';
+import { Button, ActionButton, Icon, ScreenHeader } from '../../ui';
 import { glassSurfaceStyle } from '../../ui/Glass';
 
 type ScannerState = 'initializing' | 'ready' | 'denied' | 'restricted' | 'unavailable' | 'error';

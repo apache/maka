@@ -23,12 +23,20 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import type { HistoryTool, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
 import { ImageThumbnail } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
 import { tr } from './locale';
-import { C, captionTextStyle, PILL, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+} from './ui';
 import { activityTitle } from './toolActivityPresentation';
 import type { ImagePreview } from './ImageThumbnail';
 export type { ImagePreview } from './ImageThumbnail';
@@ -240,7 +248,6 @@ export function ToolImageStrip(props: {
             justifyContent: 'center',
             borderRadius: radius(PILL),
           }}
-          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           focusStyle={quietFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.muted }}>{`+${hidden()}`}</Text>

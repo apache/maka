@@ -38,7 +38,7 @@ import {
   type Signal,
   type JSX,
 } from 'nsh';
-import { Button, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import { WindowDialog } from '../../../../products/maka/workbench/app/ModalDialog';
 import { CompactComposer } from './CompactComposer';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';

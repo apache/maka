@@ -18,12 +18,13 @@
  */
 
 import { cleanup, effect, platform, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import { appUpdater } from './appUpdater';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr } from './locale';
 import {
+  Button,
   actionFocusStyle,
   C,
   captionTextStyle,
@@ -180,7 +181,6 @@ export function SidebarUpdateButton() {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Later')}</Text>

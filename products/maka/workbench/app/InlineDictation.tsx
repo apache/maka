@@ -20,11 +20,11 @@
 import { dictationPreferences } from './dictationPreferences';
 import { host } from 'maka/host';
 import { signal, View, Text } from 'nsh';
-import { Button } from 'nsh/base';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
 import {
+  Button,
   actionFocusStyle,
   C,
   composerIconSlot,
@@ -360,13 +360,8 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
         borderRadius: composerIconSlot.height / 2,
         backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
       }}
-      hoverStyle={
-        name === 'send'
-          ? { backgroundColor: C.actionHover }
-          : name === 'close'
-            ? quietHoverStyle()
-            : { backgroundColor: layered(C.pressed, 'hover') }
-      }
+      surface={name === 'send' ? 'action' : name === 'close' ? 'quiet' : 'filled'}
+      fill={C.pressed}
       focusStyle={name === 'send' ? actionFocusStyle() : quietFocusStyle()}
     >
       <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />

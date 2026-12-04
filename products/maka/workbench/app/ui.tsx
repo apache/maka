@@ -19,8 +19,8 @@
 
 import { tr } from './locale';
 import { Text, View } from 'nsh';
-import type { JSX, ViewRef } from 'nsh';
-import { Button, TitleBar, Tooltip } from 'nsh/base';
+import type { JSX, ViewRef, ViewStyle } from 'nsh';
+import { Button as BaseButton, TitleBar, Tooltip } from 'nsh/base';
 import {
   colorScheme,
   computed,
@@ -28,6 +28,7 @@ import {
   LayoutAnimation,
   platform,
   reduceMotion,
+  split,
   windowSize,
 } from 'nsh';
 import { Icon } from './Icon';
@@ -649,6 +650,200 @@ export const menuSeparatorStyle = () => ({
   marginHorizontal: 8,
 });
 export const quietActiveStyle = () => ({ backgroundColor: stateLayer('press') });
+/** Hover/press layers for a button that owns its own solid fill. */
+export const filledHoverStyle = (fill: string) => ({ backgroundColor: layered(fill, 'hover') });
+export const filledActiveStyle = (fill: string) => ({ backgroundColor: layered(fill, 'press') });
+/** `action` pressed: one step further toward `onAction` than `actionHover`. */
+export const actionPressColor = () =>
+  platform.idiom === 'terminal'
+    ? C.pressed
+    : mix(C.actionHover, C.onAction, isDark() ? 0.14 : 0.12);
+export const actionHoverStyle = () => ({ backgroundColor: C.actionHover });
+export const actionActiveStyle = () => ({ backgroundColor: actionPressColor() });
+
+export type ButtonSurface = 'quiet' | 'subtle' | 'filled' | 'action' | 'bare';
+
+type BaseButtonProps = Parameters<typeof BaseButton>[0];
+type ButtonForwardProps = Omit<BaseButtonProps, 'hoverStyle' | 'activeStyle'>;
+
+export type ButtonProps = ButtonForwardProps & {
+  /**
+   * Visual feedback surface (default `'quiet'`).
+   * - `'quiet'`: transparent at rest, `stateLayer('hover' | 'press')`.
+   * - `'subtle'`: sidebar/navigation rows, `stateLayer('quiet' | 'press')`.
+   * - `'filled'`: solid fill (`fill`, default `C.cardRaised`), `layered(fill, 'hover' | 'press')`.
+   * - `'action'`: primary action fill (`C.actionHover` / `actionPressColor()`).
+   * - `'bare'`: opt-out for image/diagram/swatch targets; keeps focus-visible & disabled states.
+   */
+  surface?: ButtonSurface;
+  /** Base fill color used with `surface="filled"` (defaults to `C.cardRaised`). */
+  fill?: string;
+} & (
+    | { hoverStyle?: undefined; activeStyle?: undefined }
+    | { hoverStyle: BaseButtonProps['hoverStyle']; activeStyle: BaseButtonProps['activeStyle'] }
+  );
+
+/**
+ * Maka's unified button primitive over `nsh/base` `Button`.
+ * Supplies hover, active, focus, and disabled feedback by default so interactive controls
+ * cannot silently ship without visual feedback; custom hover/active styles must be paired.
+ */
+export function Button(props: ButtonProps) {
+  const [own, rest] = split(props as BaseButtonProps & { surface?: ButtonSurface; fill?: string }, [
+    'surface',
+    'fill',
+    'hoverStyle',
+    'activeStyle',
+    'focusVisibleStyle',
+    'disabledStyle',
+    'children',
+  ]);
+  const surface = () => own.surface ?? 'quiet';
+  const defaultHover = () => {
+    switch (surface()) {
+      case 'bare':
+        return undefined;
+      case 'subtle':
+        return { backgroundColor: stateLayer('quiet') };
+      case 'filled':
+        return filledHoverStyle(own.fill ?? C.cardRaised);
+      case 'action':
+        return actionHoverStyle();
+      case 'quiet':
+        return quietHoverStyle();
+    }
+  };
+  const defaultActive = () => {
+    switch (surface()) {
+      case 'bare':
+        return undefined;
+      case 'subtle':
+      case 'quiet':
+        return quietActiveStyle();
+      case 'filled':
+        return filledActiveStyle(own.fill ?? C.cardRaised);
+      case 'action':
+        return actionActiveStyle();
+    }
+  };
+  const hasExplicitFocus = () =>
+    props.focusStyle !== undefined || own.focusVisibleStyle !== undefined;
+  return (
+    <BaseButton
+      {...rest}
+      hoverStyle={'hoverStyle' in props ? own.hoverStyle : defaultHover()}
+      activeStyle={'activeStyle' in props ? own.activeStyle : defaultActive()}
+      focusVisibleStyle={
+        hasExplicitFocus()
+          ? own.focusVisibleStyle
+          : surface() === 'action'
+            ? actionFocusStyle()
+            : quietFocusStyle()
+      }
+      disabledStyle={own.disabledStyle ?? controlDisabledStyle}
+    >
+      {own.children}
+    </BaseButton>
+  );
+}
+
+/** A command button in a dialog footer, section header, row, or toolbar. */
+export function ActionButton(props: {
+  label: string;
+  accessibilityLabel?: string;
+  onPress(): void;
+  disabled?: boolean;
+  selected?: boolean;
+  tone?: 'primary' | 'default' | 'quiet' | 'danger';
+  icon?: Parameters<typeof Icon>[0]['name'];
+  /** Shows only the icon; the label still names the button. */
+  iconOnly?: boolean;
+  autoFocus?: boolean;
+  style?: ViewStyle;
+}) {
+  const terminal = platform.idiom === 'terminal';
+  const primary = () => props.tone === 'primary';
+  const primaryFill = () => primary() && !(terminal && props.disabled);
+  const terminalDisabled = () => terminal && Boolean(props.disabled);
+  const quiet = () => props.tone === 'quiet';
+  const segment = () => !terminal && Boolean(props.selected) && !primary() && !quiet();
+  const fg = () =>
+    primaryFill()
+      ? C.onAction
+      : terminalDisabled()
+        ? C.muted
+        : props.tone === 'danger'
+          ? C.danger
+          : quiet()
+            ? C.secondary
+            : C.text;
+  return (
+    <Button
+      ref={(node) => {
+        if (props.autoFocus) node.focus();
+      }}
+      surface={segment() ? 'bare' : primary() ? 'action' : quiet() ? 'quiet' : 'filled'}
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      tooltip={
+        props.iconOnly ? textTooltip(() => props.accessibilityLabel ?? props.label) : undefined
+      }
+      disabled={props.disabled}
+      selected={props.selected}
+      onPress={props.onPress}
+      style={{
+        ...controlStyle(),
+        minHeight: terminal ? controlStyle().minHeight : 28,
+        paddingVertical: terminal ? controlStyle().paddingVertical : 4,
+        paddingHorizontal: props.iconOnly ? 6 : quiet() ? 8 : 12,
+        flexDirection: 'row',
+        alignItems: 'center',
+        justifyContent: 'center',
+        gap: 6,
+        flexShrink: 0,
+        backgroundColor: primaryFill() ? C.action : quiet() ? undefined : C.cardRaised,
+        ...(primaryFill() ? raisedShadow() : {}),
+        // A segment's selected choice: the white key of a segmented control.
+        ...(segment() ? raisedControlStyle() : {}),
+        ...props.style,
+      }}
+      focusVisibleStyle={
+        primary()
+          ? actionFocusStyle()
+          : terminal && !quiet()
+            ? { backgroundColor: C.pressed }
+            : quietFocusStyle()
+      }
+    >
+      <If when={props.icon}>
+        <Icon
+          name={props.icon!}
+          color={
+            primaryFill()
+              ? C.onAction
+              : terminalDisabled()
+                ? C.muted
+                : props.tone === 'danger'
+                  ? C.danger
+                  : C.secondary
+          }
+          size={14}
+        />
+      </If>
+      <If when={!props.iconOnly}>
+        <Text
+          style={{
+            ...captionTextStyle,
+            lineHeight: terminal ? 16 : 20,
+            fontWeight: primary() ? fontWeights.medium : undefined,
+            color: fg(),
+          }}
+        >
+          {props.label}
+        </Text>
+      </If>
+    </Button>
+  );
+}
 
 export function IconButton(props: {
   compact?: boolean;
@@ -679,10 +874,6 @@ export function IconButton(props: {
         alignItems: 'center',
         flexShrink: 0,
       }}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
-      disabledStyle={controlDisabledStyle}
     >
       <Icon
         name={props.icon}
@@ -838,6 +1029,7 @@ export function SidebarToggle(props: { expanded: boolean; toggle(): void }) {
       hoverStyle={
         platform.idiom === 'terminal' ? { backgroundColor: C.surface } : controlHoverStyle()
       }
+      activeStyle={quietActiveStyle()}
       focusStyle={platform.idiom === 'terminal' ? { backgroundColor: C.raised } : quietFocusStyle()}
     >
       <View
@@ -1024,7 +1216,7 @@ export function Header(props: {
             flexShrink: desktop ? 2 : 1,
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
-          activeStyle={desktop ? quietActiveStyle() : undefined}
+          activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="folder" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
@@ -1059,7 +1251,7 @@ export function Header(props: {
             flexShrink: 2,
           }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
-          activeStyle={desktop ? quietActiveStyle() : undefined}
+          activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="bot" color={desktop ? C.muted : C.secondary} size={desktop ? 14 : 16} />
@@ -1165,6 +1357,7 @@ export function Header(props: {
           tooltip={textTooltip(() => tr('Close side pane'), 'bottom')}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
           hoverStyle={desktop ? quietHoverStyle() : { backgroundColor: C.surface }}
+          activeStyle={quietActiveStyle()}
           focusStyle={desktop ? quietFocusStyle() : { backgroundColor: C.raised }}
         >
           <Icon name="close" color={desktop ? C.muted : C.secondary} />

@@ -34,7 +34,7 @@ import {
   windowSize,
   type ListRef,
 } from 'nsh';
-import { Button, Input, Popover } from 'nsh/base';
+import { Input, Popover } from 'nsh/base';
 import type { AgentModelsPage } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ConversationHandle } from '../../../../plugins/agent/conversations/ui/Conversation';
 import { delayed } from './delayed';
@@ -62,6 +62,7 @@ import { SettingsSegmented } from './SettingsPage';
 import { createText, errorText, UiError } from './text';
 import { useToolbarCompact } from './composerToolbar';
 import {
+  Button,
   C,
   captionTextStyle,
   composerToolbarChevronSize,
@@ -579,7 +580,6 @@ function ModelMenu(props: {
                           ? stateLayer('hover')
                           : undefined,
                     }}
-                    hoverStyle={menuRowHoverStyle()}
                     focusStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
@@ -662,7 +662,6 @@ function ModelMenu(props: {
               backgroundColor:
                 effortOpen() && hasEffortControls() ? stateLayer('hover') : undefined,
             }}
-            hoverStyle={menuRowHoverStyle()}
             focusStyle={menuRowHoverStyle()}
             disabledStyle={!hasEffortControls() || saving() ? controlDisabledStyle : undefined}
           >
@@ -707,7 +706,6 @@ function ModelMenu(props: {
                           level: level(),
                         })}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={menuRowHoverStyle()}
                         disabledStyle={saving() ? controlDisabledStyle : undefined}
                       >
@@ -743,7 +741,6 @@ function ModelMenu(props: {
                       ),
                     )}
                     style={menuRowStyle()}
-                    hoverStyle={menuRowHoverStyle()}
                     focusStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
@@ -781,7 +778,6 @@ function ModelMenu(props: {
         accessibilityLabel={tr('Manage models')}
         onPress={inputAction(props.manage, null)}
         style={menuRowStyle()}
-        hoverStyle={menuRowHoverStyle()}
         focusStyle={menuRowHoverStyle()}
         disabledStyle={saving() ? controlDisabledStyle : undefined}
       >
@@ -797,7 +793,6 @@ function ModelMenu(props: {
           onPress={retryPolicy}
           accessibilityLabel={tr('Retry model policy')}
           style={menuRowStyle()}
-          hoverStyle={menuRowHoverStyle()}
           focusStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >
@@ -818,7 +813,6 @@ function ModelMenu(props: {
           onPress={retryCatalog}
           accessibilityLabel={tr('Retry model catalog')}
           style={menuRowStyle()}
-          hoverStyle={menuRowHoverStyle()}
           focusStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >

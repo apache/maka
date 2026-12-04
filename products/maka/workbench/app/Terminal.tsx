@@ -18,7 +18,7 @@
  */
 
 import { FloatingNoticeCapsule, RegionEmptyError } from './Feedback';
-import { radius, textTooltip, fontSizes, fontWeights } from './ui';
+import { Button, radius, textTooltip, fontSizes, fontWeights } from './ui';
 import { errorText, renderText } from './text';
 import { toast } from './toastStore';
 import {
@@ -38,7 +38,6 @@ import {
   type ViewRef,
 } from 'nsh';
 import { Input } from 'nsh/base';
-import { Button } from 'nsh/base';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
 import { Clipboard } from 'nsh';
@@ -401,7 +400,6 @@ export function Terminal(props: { model: TerminalModel }) {
             selected={model.control() === 'held'}
             style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
             selectedStyle={{ backgroundColor: stateLayer('selected') }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -413,7 +411,6 @@ export function Terminal(props: { model: TerminalModel }) {
             onPress={inputAction(model.release, null)}
             tooltip={textTooltip(() => tr('Release terminal input · Ctrl+Shift+Space'))}
             style={controlStyle()}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Release input')}</Text>
@@ -437,7 +434,6 @@ export function Terminal(props: { model: TerminalModel }) {
             copied() ? tr('Copied') : tr('Copy visible terminal · Ctrl+Shift+C'),
           )}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-          hoverStyle={controlHoverStyle()}
           focusStyle={controlFocusStyle()}
         >
           <Icon name={copied() ? 'check' : 'copy'} color={copied() ? C.accentText : C.secondary} />
@@ -451,7 +447,6 @@ export function Terminal(props: { model: TerminalModel }) {
               model.stopping() ? tr('Stopping process…') : tr('Stop terminal process'),
             )}
             style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >

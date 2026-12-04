@@ -35,7 +35,6 @@ import {
   type ViewRef,
 } from 'nsh';
 import {
-  Button,
   ContextMenu,
   Editor,
   type EditorDecoration,
@@ -79,6 +78,7 @@ import {
   type UiText,
 } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -694,7 +694,6 @@ function FileAction(props: {
               justifyContent: 'center',
             }
       }
-      hoverStyle={controlHoverStyle()}
       focusStyle={controlFocusStyle()}
     >
       <If when={props.icon || props.iconInMenu}>
@@ -979,7 +978,6 @@ function SourceEditorView(props: {
               accessibilityLabel={tr('File actions')}
               tooltip={textTooltip(() => tr('File actions'))}
               style={{ width: 28, height: 28, alignItems: 'center', justifyContent: 'center' }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="more" size={15} color={C.secondary} />
@@ -1095,7 +1093,6 @@ function SourceEditorView(props: {
               paddingHorizontal: 6,
               backgroundColor: caseSensitive() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
@@ -1113,7 +1110,6 @@ function SourceEditorView(props: {
               paddingHorizontal: 6,
               backgroundColor: wholeWord() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
@@ -1130,7 +1126,6 @@ function SourceEditorView(props: {
               paddingHorizontal: 4,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="up" size={13} color={C.secondary} />
@@ -1145,7 +1140,6 @@ function SourceEditorView(props: {
               paddingHorizontal: 4,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="down" size={13} color={C.secondary} />
@@ -1160,7 +1154,6 @@ function SourceEditorView(props: {
               paddingHorizontal: 4,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="close" size={13} color={C.muted} />
@@ -1448,7 +1441,7 @@ function SourceEditorView(props: {
                   paddingHorizontal: 8,
                   backgroundColor: C.cardRaised,
                 }}
-                hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                surface="filled"
                 focusStyle={{
                   backgroundColor: layered(C.cardRaised, 'hover'),
                   borderColor: C.accent,
@@ -1469,7 +1462,7 @@ function SourceEditorView(props: {
                   paddingHorizontal: 8,
                   backgroundColor: C.cardRaised,
                 }}
-                hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                surface="filled"
                 focusStyle={{
                   backgroundColor: layered(C.cardRaised, 'hover'),
                   borderColor: C.accent,
@@ -1498,7 +1491,8 @@ function RetryCurrentFile(props: { model: CurrentFileModel }) {
         gap: 8,
         backgroundColor: C.card,
       }}
-      hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+      surface="filled"
+      fill={C.card}
       focusStyle={cardFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >

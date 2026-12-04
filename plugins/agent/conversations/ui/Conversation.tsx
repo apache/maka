@@ -93,7 +93,7 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ReadonlyListSource, ViewRef } from 'nsh';
-import { Button, TextView } from 'nsh/base';
+import { TextView } from 'nsh/base';
 import {
   documentTargets,
   recentLinks,
@@ -119,6 +119,7 @@ import {
   type ScopedHost,
 } from '../../../../products/maka/workbench/app/host';
 import {
+  Button,
   animateDisclosure,
   Disclosure,
   IconButton,

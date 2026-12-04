@@ -20,7 +20,6 @@
 import { formatCount } from './numberFormat';
 import { cleanup, computed, effect, inputAction, keymap, Scroll, signal, Text, View } from 'nsh';
 import {
-  Button,
   DiffView,
   type DiffAnnotation,
   type DiffLineRange,
@@ -66,6 +65,7 @@ import {
 } from './reviewState';
 import { renderText } from './text';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -583,7 +583,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 borderRadius: radius(4),
                 alignItems: 'center',
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -615,7 +614,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 borderRadius: radius(4),
                 alignItems: 'center',
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -640,7 +638,8 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               gap: 4,
               backgroundColor: isViewed() ? C.added : C.card,
             }}
-            hoverStyle={{ backgroundColor: layered(isViewed() ? C.added : C.card, 'hover') }}
+            surface="filled"
+            fill={isViewed() ? C.added : C.card}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="check" size={12} color={isViewed() ? C.success : C.muted} />
@@ -688,7 +687,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 backgroundColor: 'transparent',
                 ...(layout() === 'split' ? raisedControlStyle() : {}),
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Text
@@ -712,7 +710,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 backgroundColor: 'transparent',
                 ...(layout() === 'unified' ? raisedControlStyle() : {}),
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Text
@@ -738,7 +735,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -756,7 +752,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -781,7 +776,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
                 alignItems: 'center',
                 backgroundColor: expandedAll() ? stateLayer('selected') : 'transparent',
               }}
-              hoverStyle={quietHoverStyle()}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="compaction" size={14} color={expandedAll() ? C.text : C.secondary} />
@@ -801,7 +795,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               alignItems: 'center',
               backgroundColor: softWrap() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon
@@ -888,7 +881,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               paddingHorizontal: 6,
               alignItems: 'center',
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="refresh" size={14} color={C.secondary} />
@@ -913,7 +905,6 @@ export function CurrentDiff(props: { model: CurrentDiffModel; review?: DiffRevie
               gap: 6,
               paddingVertical: 2,
             }}
-            hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
             <Icon name={showOutdated() ? 'down' : 'right'} size={13} color={C.muted} />

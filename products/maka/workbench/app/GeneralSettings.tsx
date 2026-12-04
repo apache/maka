@@ -25,7 +25,7 @@ import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
 import { dictationPreferences as dictation } from './dictationPreferences';
 import { colorScheme, Image, inputAction, platform, signal, Text, View } from 'nsh';
-import { Button, Menu, MenuItem } from 'nsh/base';
+import { Menu, MenuItem } from 'nsh/base';
 import type {
   LanguagePreference,
   ProfileAvatar as Avatar,
@@ -72,6 +72,7 @@ import {
   SettingsTextArea,
 } from './SettingsPage';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -462,7 +463,6 @@ function PreferenceEditor(props: { owner: GeneralSettingsOwner; request: General
                   accessibilityLabel={tr('Change avatar')}
                   disabled={owner.disabled()}
                   style={{ padding: 4, borderRadius: 24 }}
-                  hoverStyle={{ backgroundColor: stateLayer('hover') }}
                   focusStyle={quietFocusStyle()}
                 >
                   <ProfileAvatar name={name()} avatar={avatar()} size={40} />

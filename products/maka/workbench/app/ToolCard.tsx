@@ -32,7 +32,6 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import type { HistoryTool } from '../../../../packages/plugin-sdk/src/index.js';
 import type { Row } from './history';
 import type { MessageSenders } from './messageSenders';
@@ -65,6 +64,7 @@ import {
 import { ToolReader } from './ToolReader';
 import { ProviderSearchCard } from './ProviderSearchCard';
 import {
+  Button,
   C,
   captionTextStyle,
   controlFocusStyle,
@@ -419,7 +419,6 @@ function Field(props: {
               alignItems: 'center',
               gap: 6,
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
           >
             <Icon name="terminal" size={14} color={C.muted} />

@@ -18,17 +18,16 @@
  */
 
 import { Canvas, Image, Path2D, signal, type InputRef, Text, View, type JSX } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
 import {
+  Button,
   bodyTextStyle,
   C,
   lineWidth,
   PILL,
-  quietActiveStyle,
   quietFocusStyle,
-  quietHoverStyle,
   radius,
   secondaryTextStyle,
   sectionHeaderTextStyle,
@@ -127,8 +126,6 @@ export function QuickRow(props: {
       onPress={props.onPress}
       style={[quickRowStyle(), { height: QUICK_ROW_HEIGHT, paddingVertical: 0 }]}
       selectedStyle={selectedRowStyle()}
-      hoverStyle={quietHoverStyle()}
-      activeStyle={quietActiveStyle()}
       focusStyle={quietFocusStyle()}
     >
       <If
@@ -275,8 +272,6 @@ export function QuickFooter(props: {
             alignItems: 'center',
             gap: 4,
           }}
-          hoverStyle={quietHoverStyle()}
-          activeStyle={quietActiveStyle()}
           focusStyle={quietFocusStyle()}
         >
           <Text style={{ ...hint(), fontWeight: fontWeights.medium, color: C.secondary }}>

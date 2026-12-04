@@ -31,8 +31,15 @@ import {
   SettingsSection,
   settingsInset,
 } from './SettingsPage';
-import { Button } from 'nsh/base';
-import { C, captionTextStyle, controlHoverStyle, quietFocusStyle, radius, fontWeights } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  controlHoverStyle,
+  quietFocusStyle,
+  radius,
+  fontWeights,
+} from './ui';
 import { currentLocale, tr } from './locale';
 
 import type { PluginSettingsOwner } from './pluginSettingsState';
@@ -188,7 +195,6 @@ export function CommunityPlugins(props: { owner: PluginSettingsOwner }) {
                     borderBottomWidth: platform.idiom === 'terminal' ? 0 : 2,
                     borderBottomColor: selected() ? C.text : 'transparent',
                   }}
-                  hoverStyle={controlHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text

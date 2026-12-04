@@ -28,20 +28,18 @@ import {
   type JSX,
   type Signal,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { Icon } from '../../../products/maka/workbench/app/Icon';
 import {
+  Button,
   actionFocusStyle,
   C,
   dialogElevation,
   floatingElevation,
   inputTextStyle,
-  layered,
   lineWidth,
   PILL,
-  quietActiveStyle,
   quietFocusStyle,
-  quietHoverStyle,
   radius,
   selectedRowStyle,
   swatchFocusStyle,
@@ -142,12 +140,8 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
         justifyContent: 'center',
         backgroundColor: props.primary ? C.action : C.floatingRaised,
       }}
-      hoverStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'hover'),
-      }}
-      activeStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'press'),
-      }}
+      surface={props.primary ? 'action' : 'filled'}
+      fill={C.floatingRaised}
       focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
       <Text
@@ -185,9 +179,8 @@ function ToolButton(props: {
         justifyContent: 'center',
         backgroundColor: props.primary ? C.action : 'transparent',
       }}
+      surface={props.primary ? 'action' : 'quiet'}
       selectedStyle={props.primary ? undefined : selectedRowStyle()}
-      hoverStyle={props.primary ? { backgroundColor: C.actionHover } : quietHoverStyle()}
-      activeStyle={props.primary ? { backgroundColor: C.actionHover } : quietActiveStyle()}
       focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
       <Icon
@@ -307,8 +300,6 @@ function Toolbar(props: {
                     justifyContent: 'center',
                   }}
                   selectedStyle={selectedRowStyle()}
-                  hoverStyle={quietHoverStyle()}
-                  activeStyle={quietActiveStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <View
@@ -329,6 +320,7 @@ function Toolbar(props: {
               const hex = entry();
               return (
                 <Button
+                  surface="bare"
                   accessibilityLabel={hex}
                   selected={color() === hex}
                   onPress={() => {

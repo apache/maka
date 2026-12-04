@@ -32,7 +32,7 @@ import {
   type ScrollRef,
   type ViewRef,
 } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import type {
   AgentCreated,
   AgentRoomMember,
@@ -63,7 +63,10 @@ import { SkillInput } from './SkillInput';
 import type { ComposerEditor } from './ComposerEditor';
 import { Icon } from './Icon';
 import {
+  Button,
   actionFocusStyle,
+  actionHoverStyle,
+  actionPressColor,
   durations,
   easeOut,
   bodyTextStyle,
@@ -919,7 +922,6 @@ export function RoomComposer(props: {
                           backgroundColor:
                             index() === choice() ? stateLayer('hover') : 'transparent',
                         }}
-                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
                         focusStyle={controlFocusStyle()}
                       >
                         <If
@@ -1142,7 +1144,6 @@ export function RoomComposer(props: {
                   changed();
                 }}
                 style={controlStyle()}
-                hoverStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Icon name="close" color={C.muted} />
               </Button>
@@ -1176,7 +1177,8 @@ export function RoomComposer(props: {
                       borderRadius: radius(PILL),
                       backgroundColor: C.surface,
                     }}
-                    hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+                    surface="filled"
+                    fill={C.surface}
                     focusStyle={controlFocusStyle()}
                   >
                     <View
@@ -1242,7 +1244,6 @@ export function RoomComposer(props: {
               }
               disabled={!ready() || busy() || pending() !== null}
               style={controlStyle()}
-              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               focusStyle={controlFocusStyle()}
             >
               <Icon name="plus" color={C.secondary} />
@@ -1252,7 +1253,6 @@ export function RoomComposer(props: {
               onPress={openPicker}
               disabled={!ready() || busy() || pending() !== null}
               style={controlStyle()}
-              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               focusStyle={controlFocusStyle()}
             >
               <Text style={{ ...bodyTextStyle, color: choosing() ? C.accentText : C.secondary }}>
@@ -1277,10 +1277,8 @@ export function RoomComposer(props: {
                   borderWidth: lineWidth(),
                   borderColor: delivery() === 'queue' ? C.accent : C.line,
                 }}
-                hoverStyle={{
-                  backgroundColor:
-                    delivery() === 'queue' ? layered(C.surface, 'hover') : stateLayer('hover'),
-                }}
+                surface={delivery() === 'queue' ? 'filled' : 'quiet'}
+                fill={C.surface}
                 focusStyle={controlFocusStyle()}
               >
                 <Icon
@@ -1316,7 +1314,11 @@ export function RoomComposer(props: {
                 borderRadius: 17,
                 backgroundColor: canSend() ? C.action : stateLayer('hover'),
               }}
-              activeStyle={motionEnabled() ? { transform: [{ scale: 0.92 }] } : undefined}
+              hoverStyle={actionHoverStyle()}
+              activeStyle={{
+                backgroundColor: actionPressColor(),
+                ...(motionEnabled() ? { transform: [{ scale: 0.92 }] } : {}),
+              }}
               focusStyle={actionFocusStyle()}
             >
               <If
