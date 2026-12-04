@@ -345,7 +345,7 @@ export function createConversationUi(
   };
   const browsing = side?.browsing ?? createBrowsing(host);
   const nativeForeground = createForeground();
-  const paneWindow = ownTitleBar ? currentWindow() : null;
+  const paneWindow = desktopAvailable && ownTitleBar ? currentWindow() : null;
   const foreground = () =>
     nativeForeground() && (!paneWindow || paneWindow.state()?.focused === true);
   const selected = () => shell()?.sessionId() ?? null;
@@ -3092,7 +3092,8 @@ export function createConversationUi(
         service.subscribe('watchStage', { sessionId }) as Promise<UiSubscription<ComputerSnapshot>>,
     };
   });
-  const mainWindow = platform.desktop && platform.idiom !== 'terminal' ? currentWindow() : null;
+  const mainWindow =
+    desktopAvailable && platform.desktop && platform.idiom !== 'terminal' ? currentWindow() : null;
   const computerVisible = computed(() => {
     const state = mainWindow?.state();
     const surface = shell();
@@ -3792,46 +3793,46 @@ export function createConversationUi(
                   role={
                     <If when={selected() === null && pendingWorkspace() !== null}>
                       <RoleSelect
-                          workspace={pendingWorkspace}
-                          selected={pendingRole}
-                          disabled={() => pendingSending() || pendingFileBusy()}
-                          select={(role) => {
-                            if (pendingSending()) return;
-                            const patch: Partial<Omit<PendingDraft, 'revision'>> = { role };
-                            if (role.backendDisplay?.backend) {
-                              patch.backend = role.backendDisplay.backend;
-                              patch.backendLabel = role.backendDisplay.label;
-                              patch.modelChosen = true;
-                              patch.rememberedModel = false;
-                            }
-                            const clippedAccess = clipAccessByRole(draftAccess(), role);
-                            if (clippedAccess !== null && clippedAccess !== draftAccess()) {
-                              patch.access = clippedAccess;
-                            }
-                            updatePending(patch);
-                            if (role.backendDisplay?.backend) void pendingModel.refreshModel();
-                          }}
-                          clear={() => {
-                            if (pendingSending()) return;
-                            updatePending({ role: null });
-                          }}
-                          createFromCurrent={() => {
-                            const currentAccess = draftAccess();
-                            stageRoleNavigation({
-                              kind: 'create',
-                              prefill: {
-                                backend: pendingBackend(),
-                                permissions:
-                                  currentAccess === 'read_only'
-                                    ? 'read_only'
-                                    : currentAccess === 'workspace_write'
-                                      ? 'workspace_write'
-                                      : 'inherit',
-                              },
-                            });
-                            shell()?.openSettings(undefined, 'roles');
-                          }}
-                        />
+                        workspace={pendingWorkspace}
+                        selected={pendingRole}
+                        disabled={() => pendingSending() || pendingFileBusy()}
+                        select={(role) => {
+                          if (pendingSending()) return;
+                          const patch: Partial<Omit<PendingDraft, 'revision'>> = { role };
+                          if (role.backendDisplay?.backend) {
+                            patch.backend = role.backendDisplay.backend;
+                            patch.backendLabel = role.backendDisplay.label;
+                            patch.modelChosen = true;
+                            patch.rememberedModel = false;
+                          }
+                          const clippedAccess = clipAccessByRole(draftAccess(), role);
+                          if (clippedAccess !== null && clippedAccess !== draftAccess()) {
+                            patch.access = clippedAccess;
+                          }
+                          updatePending(patch);
+                          if (role.backendDisplay?.backend) void pendingModel.refreshModel();
+                        }}
+                        clear={() => {
+                          if (pendingSending()) return;
+                          updatePending({ role: null });
+                        }}
+                        createFromCurrent={() => {
+                          const currentAccess = draftAccess();
+                          stageRoleNavigation({
+                            kind: 'create',
+                            prefill: {
+                              backend: pendingBackend(),
+                              permissions:
+                                currentAccess === 'read_only'
+                                  ? 'read_only'
+                                  : currentAccess === 'workspace_write'
+                                    ? 'workspace_write'
+                                    : 'inherit',
+                            },
+                          });
+                          shell()?.openSettings(undefined, 'roles');
+                        }}
+                      />
                     </If>
                   }
                   models={

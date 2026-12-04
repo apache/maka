@@ -19,7 +19,15 @@
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -29,9 +37,14 @@ const repoRoot = resolve(appDir, '..', '..', '..');
 const nshRoot = join(repoRoot, 'third-party', 'nsh');
 
 const args = process.argv.slice(2);
-const outFlag = args.indexOf('--outDir');
-const outDir =
-  outFlag >= 0 && args[outFlag + 1] ? resolve(args[outFlag + 1]) : join(appDir, 'dist');
+function flagValue(name) {
+  const idx = args.indexOf(name);
+  return idx >= 0 && args[idx + 1] ? resolve(args[idx + 1]) : null;
+}
+
+const outDir = flagValue('--outDir') ?? join(appDir, 'dist');
+const inputsOut = flagValue('--inputsOut');
+const watchOut = flagValue('--watchOut');
 
 function rustupLlvmBinDir() {
   try {
@@ -48,26 +61,68 @@ function rustupLlvmBinDir() {
 }
 
 const env = { ...process.env };
+// Strip outer Cargo host-target flags when invoked from a Cargo build.rs so
+// nsh's nested wasm32-unknown-unknown runtime build does not inherit macOS/Linux rustflags.
+for (const key of [
+  'CARGO_ENCODED_RUSTFLAGS',
+  'RUSTFLAGS',
+  'CARGO_MAKEFLAGS',
+  'CARGO_BUILD_TARGET',
+  'CARGO_TARGET_DIR',
+]) {
+  delete env[key];
+}
 const llvmDir = rustupLlvmBinDir();
 if (llvmDir) {
   const sep = process.platform === 'win32' ? ';' : ':';
   env.PATH = `${llvmDir}${sep}${env.PATH || ''}`;
 }
 
-const nshBin =
-  process.env.NSH_BIN ||
-  join(nshRoot, 'target', 'debug', process.platform === 'win32' ? 'nsh.exe' : 'nsh');
-if (!existsSync(nshBin)) {
+const wbAssetsDir = resolve(appDir, '../workbench/app/assets');
+const webAssetsDir = resolve(appDir, 'assets');
+mkdirSync(webAssetsDir, { recursive: true });
+for (const entry of readdirSync(wbAssetsDir)) {
+  copyFileSync(join(wbAssetsDir, entry), join(webAssetsDir, entry));
+}
+
+const defaultNshBin = join(
+  nshRoot,
+  'target',
+  'debug',
+  process.platform === 'win32' ? 'nsh.exe' : 'nsh',
+);
+const nshBin = process.env.NSH_BIN || defaultNshBin;
+if (!process.env.NSH_BIN) {
+  // Always delegate to Cargo freshness so edits to nsh-cli / nsh-platform-web take effect.
   const buildCli = spawnSync(
     'cargo',
-    ['build', '--manifest-path', join(nshRoot, 'Cargo.toml'), '-p', 'nsh-cli'],
+    ['build', '--manifest-path', join(nshRoot, 'Cargo.toml'), '-p', 'nsh-cli', '--bin', 'nsh'],
     { stdio: 'inherit', env },
   );
   if (buildCli.status !== 0) process.exit(buildCli.status ?? 1);
 }
 
+const rawInputsPath = inputsOut ?? join(outDir, '.nsh-bundle-inputs.json');
+env.NSH_BUNDLE_INPUTS_OUT = rawInputsPath;
+
 const pkg = spawnSync(nshBin, ['package', appDir, '--target', 'web', '-o', outDir], {
   stdio: 'inherit',
   env,
 });
-process.exit(pkg.status ?? 1);
+if (pkg.status !== 0) process.exit(pkg.status ?? 1);
+
+let bundledInputs = [];
+if (existsSync(rawInputsPath)) {
+  const parsed = JSON.parse(readFileSync(rawInputsPath, 'utf8'));
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Expected array of bundled input paths in ${rawInputsPath}`);
+  }
+  bundledInputs = parsed;
+}
+if (watchOut) {
+  mkdirSync(dirname(watchOut), { recursive: true });
+  writeFileSync(watchOut, `${bundledInputs.join('\n')}\n`, 'utf8');
+}
+if (!inputsOut && existsSync(rawInputsPath)) {
+  rmSync(rawInputsPath, { force: true });
+}

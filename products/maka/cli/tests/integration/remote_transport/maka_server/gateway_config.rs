@@ -1379,15 +1379,17 @@ async fn web_flag_serves_embedded_ui_with_csp_spa_fallback_and_whoami() {
                 .contains("default-src 'self'")
         );
         let html = root_resp.text().await.unwrap();
-        assert!(html.contains("<div id=\"root\">"));
+        assert!(html.contains("<div id=\"app\">"));
 
         // Hashed bundle asset is served with immutable cache headers.
+        let asset_marker = "href=\"./";
         let asset_start = html
-            .find("/assets/")
-            .expect("index.html references a hashed /assets/ bundle");
+            .find(asset_marker)
+            .expect("index.html references a hashed bundle asset")
+            + asset_marker.len();
         let asset_rest = &html[asset_start..];
         let asset_end = asset_rest.find('"').expect("closing quote for asset URL");
-        let asset_path = &asset_rest[..asset_end];
+        let asset_path = format!("/{}", &asset_rest[..asset_end]);
         let asset_resp = http
             .get(format!("{server_url}{asset_path}"))
             .send()
@@ -1650,7 +1652,7 @@ async fn builtin_server_enables_web_ui_enrolls_local_host_persists_across_restar
         let http = reqwest::Client::new();
         let html = http.get(&web_url).send().await.unwrap();
         assert_eq!(html.status(), StatusCode::OK);
-        assert!(html.text().await.unwrap().contains(r#"<div id="root">"#));
+        assert!(html.text().await.unwrap().contains(r#"<div id="app">"#));
 
         // Local Host must automatically enroll and appear online in its own directory.
         let dir_url = format!("{}/api/v1/directory", server_url.trim_end_matches('/'));

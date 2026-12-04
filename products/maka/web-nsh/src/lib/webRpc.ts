@@ -508,7 +508,9 @@ export class MakaWebRpcClient {
     rootId: string,
     options: WebRpcOptions = {},
   ): Promise<MakaWebRpcClient> {
-    const origin = options.origin ?? globalThis.location?.origin ?? 'http://127.0.0.1';
+    const locOrigin = (globalThis as unknown as { location?: { origin?: string } }).location
+      ?.origin;
+    const origin = options.origin ?? locOrigin ?? 'http://127.0.0.1';
     const wsFactory =
       options.createWebSocket ?? ((url: string) => new WebSocket(url) as unknown as WebSocketLike);
     const anchor = await MakaWebRpcClient.openTicketSocket(tickets, rootId, origin, wsFactory);

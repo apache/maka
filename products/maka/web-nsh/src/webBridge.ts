@@ -40,7 +40,7 @@ export async function pickBrowserFiles(options?: {
 }): Promise<PickedBrowserFile[]> {
   if (!canCall()) return [];
   const files = await nshHost.call('pickFiles', options ?? {});
-  return Array.isArray(files) ? (files as PickedBrowserFile[]) : [];
+  return Array.isArray(files) ? (files as unknown as PickedBrowserFile[]) : [];
 }
 
 export async function openBrowserUrl(url: string): Promise<void> {
@@ -94,6 +94,11 @@ export async function getBrowserHash(): Promise<string> {
 export async function setBrowserHash(hash: string): Promise<void> {
   if (!canCall()) return;
   await nshHost.call('hashSet', { hash });
+}
+
+export async function replaceBrowserHash(hash: string): Promise<void> {
+  if (!canCall()) return;
+  await nshHost.call('hashReplace', { hash });
 }
 
 export async function createBrowserBlobUrl(
