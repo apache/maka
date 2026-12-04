@@ -165,6 +165,19 @@ impl ScheduleIndex {
             self.sessions.remove(&goal.session_id);
         }
     }
+
+    /// Deadlines strictly after `loaded_at`. Together with the `at <= loaded_at`
+    /// ready check this covers every `Due`, so a deadline crossed during a tick
+    /// schedules an immediate next tick instead of being lost between the two.
+    pub fn next_deadline(&self, loaded_at: u64) -> Option<u64> {
+        self.sessions
+            .values()
+            .filter_map(|entry| match entry {
+                Scheduled::Due { at } if *at > loaded_at => Some(*at),
+                _ => None,
+            })
+            .min()
+    }
 }
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now()
@@ -196,6 +209,7 @@ pub struct Goal<A = Id> {
     #[serde(default)]
     pub dismissed: bool,
     /// Consecutive failed iterations since the last completed one or a resume.
+    #[serde(default)]
     pub failures: u32,
     /// User-facing pause diagnostic kept separate from the model's checkpoint note.
     pub pause_reason: Option<String>,
@@ -212,6 +226,12 @@ pub struct IterationFailure {
     /// Waiting cannot fix it, for example rejected credentials or an exhausted quota.
     pub needs_user: bool,
 }
+
+pub enum BudgetLimit {
+    Inexact,
+    Exhausted,
+}
+
 impl<A> Goal<A> {
     pub fn keeps_host_awake(&self) -> bool {
         !self.authority_blocked
@@ -254,7 +274,8 @@ impl<A> Goal<A> {
     pub fn pause_for_settings(&mut self) {
         self.status = Status::Paused;
         self.authority_blocked = true;
-        self.note = maka_agent_facts::i18n::goal::pause_for_settings(self.arm.language).into();
+        self.pause_reason =
+            Some(maka_agent_facts::i18n::goal::pause_for_settings(self.arm.language).into());
     }
     pub fn settled(
         &mut self,
@@ -275,8 +296,7 @@ impl<A> Goal<A> {
             }
             _ => {}
         }
-        self.meter(total);
-        Ok(())
+        self.meter(total)
     }
     pub fn display_note(&self) -> &str {
         self.pause_reason.as_deref().unwrap_or(&self.note)
@@ -351,22 +371,46 @@ impl<A> Goal<A> {
             missing: total.missing.saturating_sub(self.baseline.missing),
         }
     }
-    pub fn meter(&mut self, total: Meter) {
-        self.consumed = self.observed_usage(total);
+    pub fn meter(&mut self, total: Meter) -> Result<(), String> {
+        if self.arm.token_budget.is_some() && total.known < self.baseline.known {
+            return Err("goal_meter_regressed".into());
+        }
+        let mut consumed = self.observed_usage(total);
+        consumed.known = consumed.known.max(self.consumed.known);
+        self.consumed = consumed;
         self.limit_budget();
+        Ok(())
     }
-    fn limit_budget(&mut self) {
-        if let Some(limit) = self.arm.token_budget
-            && self.status == Status::Active
-            && (self.consumed.missing > 0 || self.consumed.known >= limit)
-        {
-            self.status = Status::BudgetLimited;
-            self.note = if self.consumed.missing > 0 {
+    pub fn token_allowance(&self) -> Result<Option<u64>, BudgetLimit> {
+        let Some(limit) = self.arm.token_budget else {
+            return Ok(None);
+        };
+        if self.consumed.missing > 0 {
+            return Err(BudgetLimit::Inexact);
+        }
+        limit
+            .checked_sub(self.consumed.known)
+            .filter(|remaining| *remaining > 0)
+            .map(Some)
+            .ok_or(BudgetLimit::Exhausted)
+    }
+    fn budget_limited(&mut self, limit: BudgetLimit) {
+        self.status = Status::BudgetLimited;
+        self.note = match limit {
+            BudgetLimit::Inexact => {
                 maka_agent_facts::i18n::goal::budget_incomplete_usage(self.arm.language)
-            } else {
+            }
+            BudgetLimit::Exhausted => {
                 maka_agent_facts::i18n::goal::budget_reached(self.arm.language)
             }
-            .into();
+        }
+        .into();
+    }
+    fn limit_budget(&mut self) {
+        if self.status == Status::Active
+            && let Err(limit) = self.token_allowance()
+        {
+            self.budget_limited(limit);
         }
     }
 }
@@ -592,10 +636,17 @@ impl<A: Clone + Serialize + serde::de::DeserializeOwned> Repository<A> {
                 match Goal::<serde::de::IgnoredAny>::deserialize(value) {
                     Ok(goal) => index.update(&goal),
                     Err(_) => {
-                        let session = entry
-                            .key
-                            .strip_prefix("session/")
-                            .ok_or_else(|| invalid("invalid Goal record key"))?;
+                        // The scan key is `session/{sha256(session)}`; the index is
+                        // keyed by the Goal's session id, which dispatch later uses
+                        // to read the source record.
+                        let Some(session) =
+                            value.get("sessionId").and_then(serde_json::Value::as_str)
+                        else {
+                            continue;
+                        };
+                        if record_key(session) != entry.key {
+                            continue;
+                        }
                         index.sessions.insert(session.to_owned(), Scheduled::Ready);
                     }
                 }
@@ -714,6 +765,30 @@ mod tests {
         )
         .unwrap();
         assert!(!replacement.dismissed);
+    }
+
+    #[test]
+    fn goal_without_failure_fields_still_decodes() {
+        let (goal, _) = Repository::prepare_arm(
+            "s1",
+            sample_arm(Uuid::from_u128(12), true),
+            Meter::default(),
+            None,
+            None,
+            None,
+            ScheduleIndex::default(),
+        )
+        .unwrap();
+        let mut value = serde_json::to_value(&goal).unwrap();
+        let object = value.as_object_mut().unwrap();
+        // Goals persisted before #7047 predate both fields.
+        object.remove("failures");
+        object.remove("pauseReason");
+
+        let decoded: Goal<String> = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.failures, 0);
+        assert_eq!(decoded.pause_reason, None);
+        assert_eq!(decoded.session_id, goal.session_id);
     }
 
     #[test]
@@ -841,5 +916,216 @@ mod tests {
         assert_eq!(goal.status, Status::Paused);
         assert_eq!(goal.failures, 1);
         assert!(goal.display_note().contains("401 invalid API key"));
+    }
+
+    #[test]
+    fn next_deadline_is_strictly_after_loaded_at() {
+        let mut index = ScheduleIndex::default();
+        index
+            .sessions
+            .insert("at_10".into(), Scheduled::Due { at: 10 });
+        index
+            .sessions
+            .insert("at_20".into(), Scheduled::Due { at: 20 });
+        index
+            .sessions
+            .insert("at_30".into(), Scheduled::Due { at: 30 });
+        index.sessions.insert(
+            "waiting".into(),
+            Scheduled::Waiting {
+                run: maka_agent_facts::durable::RunId::new(),
+                stop: false,
+            },
+        );
+        index.sessions.insert("ready".into(), Scheduled::Ready);
+
+        assert_eq!(index.next_deadline(9), Some(10));
+        assert_eq!(index.next_deadline(19), Some(20));
+        // A deadline at `loaded_at` is handled as ready by this tick, so it must
+        // not also be scheduled as the next timer.
+        assert_eq!(index.next_deadline(20), Some(30));
+        assert_eq!(index.next_deadline(30), None);
+    }
+
+    #[test]
+    fn pause_for_settings_preserves_checkpoint_note_across_resume() {
+        let (mut goal, _) = Repository::prepare_arm(
+            "s1",
+            sample_arm(Uuid::from_u128(13), true),
+            Meter::default(),
+            None,
+            None,
+            None,
+            ScheduleIndex::default(),
+        )
+        .unwrap();
+        goal.report(Report {
+            status: ReportKind::Progress,
+            note: "verified schema migration, pending integration check".into(),
+        });
+
+        goal.pause_for_settings();
+        assert_eq!(goal.status, Status::Paused);
+        assert!(goal.authority_blocked);
+        assert_eq!(
+            goal.note,
+            "verified schema migration, pending integration check"
+        );
+        assert_eq!(
+            goal.display_note(),
+            maka_agent_facts::i18n::goal::pause_for_settings(Language::EN)
+        );
+
+        goal.control(Control::Resume).unwrap();
+        assert_eq!(goal.status, Status::Active);
+        assert_eq!(
+            goal.display_note(),
+            "verified schema migration, pending integration check"
+        );
+    }
+
+    #[derive(Default)]
+    struct MemoryStore(std::sync::Mutex<std::collections::BTreeMap<String, Record>>);
+
+    impl Store for MemoryStore {
+        fn scan(
+            &self,
+            query: maka_plugin_core::storage::Scan,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<
+                        Output = Result<maka_plugin_core::storage::Page, StoreError>,
+                    > + Send
+                    + '_,
+            >,
+        > {
+            let entries = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(key, _)| {
+                    key.starts_with(&query.prefix)
+                        && query
+                            .after
+                            .as_deref()
+                            .is_none_or(|after| key.as_str() > after)
+                })
+                .map(|(key, record)| maka_plugin_core::storage::Entry {
+                    key: key.clone(),
+                    record: record.clone(),
+                })
+                .collect();
+            Box::pin(std::future::ready(Ok(maka_plugin_core::storage::Page {
+                entries,
+                next_after: None,
+            })))
+        }
+
+        fn read(
+            &self,
+            key: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Option<Record>, StoreError>> + Send + '_>,
+        > {
+            let record = self.0.lock().unwrap().get(&key).cloned();
+            Box::pin(std::future::ready(Ok(record)))
+        }
+
+        fn batch(
+            &self,
+            mutations: Vec<Mutation>,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<Vec<Record>, StoreError>> + Send + '_>,
+        > {
+            let mut records = self.0.lock().unwrap();
+            let mut written = Vec::with_capacity(mutations.len());
+            for mutation in mutations {
+                let next_rev = records
+                    .get(&mutation.key)
+                    .map_or(1, |record| record.revision + 1);
+                let record = Record {
+                    revision: next_rev,
+                    data: mutation.data,
+                };
+                records.insert(mutation.key, record.clone());
+                written.push(record);
+            }
+            Box::pin(std::future::ready(Ok(written)))
+        }
+    }
+
+    fn poll_ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut future = std::pin::pin!(future);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("MemoryStore futures resolve immediately"),
+        }
+    }
+
+    #[test]
+    fn schedule_rebuild_keys_undecodable_records_by_session_id() {
+        let store = Arc::new(MemoryStore::default());
+        let repo = Repository::<String>::new(store.clone());
+
+        let valid_session = "session-undecodable";
+        let valid_key = record_key(valid_session);
+        let valid_hash = valid_key.strip_prefix("session/").unwrap();
+        let unnamed_key = record_key("session-unnamed");
+        let mismatched_owner = "session-key-owner";
+        let mismatched_payload = "session-other-owner";
+
+        {
+            let mut map = store.0.lock().unwrap();
+            map.insert(
+                valid_key.clone(),
+                Record {
+                    revision: 1,
+                    data: Data::Present(serde_json::json!({ "sessionId": valid_session })),
+                },
+            );
+            map.insert(
+                unnamed_key.clone(),
+                Record {
+                    revision: 1,
+                    data: Data::Present(serde_json::json!({ "unrelated": true })),
+                },
+            );
+            map.insert(
+                record_key(mismatched_owner),
+                Record {
+                    revision: 1,
+                    data: Data::Present(serde_json::json!({ "sessionId": mismatched_payload })),
+                },
+            );
+        }
+
+        let index = poll_ready(repo.schedule()).unwrap();
+        assert_eq!(index.sessions.len(), 1);
+        assert!(matches!(
+            index.sessions.get(valid_session),
+            Some(Scheduled::Ready)
+        ));
+        assert!(!index.sessions.contains_key(valid_hash));
+        assert!(!index.sessions.contains_key(mismatched_owner));
+        assert!(!index.sessions.contains_key(mismatched_payload));
+
+        let persisted: ScheduleIndex = serde_json::from_value(
+            store
+                .0
+                .lock()
+                .unwrap()
+                .get("schedule")
+                .and_then(|record| record.data.value())
+                .cloned()
+                .expect("rebuilt schedule persisted"),
+        )
+        .unwrap();
+        assert_eq!(persisted.sessions.len(), 1);
+        assert!(matches!(
+            persisted.sessions.get(valid_session),
+            Some(Scheduled::Ready)
+        ));
     }
 }

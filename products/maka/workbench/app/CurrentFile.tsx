@@ -89,13 +89,16 @@ import {
   controlHoverStyle,
   controlStyle,
   floatingStyle,
+  layered,
   menuRowHoverStyle,
   menuRowStyle,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
+  fontSizes,
 } from './ui';
 import type { WorkspaceFileAnchor, WorkspaceFileTarget } from './workspaceFileState';
 
@@ -126,6 +129,7 @@ export type CurrentFileModel = {
   stale(): boolean;
   activate(): void;
   suspend(): void;
+  reveal?: () => Promise<void>;
   refresh(): void;
   dispose(): void;
 };
@@ -348,6 +352,10 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const model: CurrentFileModel = {
     target,
     anchor,
+    reveal:
+      host.localFolderPicker && platform.idiom === 'desktop'
+        ? () => host.revealWorkspaceFile(target.sessionId, target.path)
+        : undefined,
     setAnchor(next) {
       anchor.set(next);
     },
@@ -510,6 +518,12 @@ export function CurrentFile(props: {
         return '';
     }
   };
+  const emptyReveal = () => {
+    const value = model.state();
+    return (
+      value.kind === 'binary' || (value.kind === 'unsupported' && value.fileKind === 'directory')
+    );
+  };
   const emptyMessage = () => {
     if (failed()) return error();
     if (model.state().kind === 'loading') return tr('Reading current file…');
@@ -518,6 +532,13 @@ export function CurrentFile(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      <If
+        when={model.reveal && (model.state().kind === 'image' || model.state().kind === 'changed')}
+      >
+        <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+          <RevealFile model={model} />
+        </View>
+      </If>
       <If when={!readable()}>
         <Scroll
           accessibilityLabel={tr('File preview status')}
@@ -565,6 +586,9 @@ export function CurrentFile(props: {
                 >
                   {emptyMessage()}
                 </Text>
+                <If when={emptyReveal()}>
+                  <RevealFile model={model} primary />
+                </If>
                 <If when={view()?.kind === 'changed' && model.state().kind !== 'loading'}>
                   <RetryCurrentFile model={model} />
                 </If>
@@ -680,6 +704,34 @@ function FileAction(props: {
         <Text style={{ ...captionTextStyle, color: C.text }}>{props.label}</Text>
       </If>
     </Button>
+  );
+}
+
+function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
+  const reveal = props.model.reveal;
+  if (!reveal) return null;
+  const label = () =>
+    platform.os === 'macos'
+      ? tr('Reveal in Finder')
+      : platform.os === 'windows'
+        ? tr('Show in File Explorer')
+        : tr('Reveal in file manager');
+  return (
+    <FileAction
+      label={label()}
+      icon={props.primary ? undefined : 'folder'}
+      onPress={inputAction(async () => {
+        try {
+          await reveal();
+        } catch (reason) {
+          toast.show({
+            id: 'current-file.reveal',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not reveal this item.')),
+          });
+        }
+      }, null)}
+    />
   );
 }
 
@@ -899,6 +951,9 @@ function SourceEditorView(props: {
       <View
         style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
       >
+        <If when={model.state().kind === 'text'}>
+          <RevealFile model={model} />
+        </If>
         <If when={markdown}>
           <FileAction
             icon={formatted() ? 'code' : 'markdown'}
@@ -1038,12 +1093,14 @@ function SourceEditorView(props: {
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
-              backgroundColor: caseSensitive() ? C.cardRaised : 'transparent',
+              backgroundColor: caseSensitive() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...codeTextStyle, fontSize: 11, color: C.secondary }}>Aa</Text>
+            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+              Aa
+            </Text>
           </Button>
           <Button
             accessibilityLabel={tr('Whole word')}
@@ -1054,12 +1111,14 @@ function SourceEditorView(props: {
               minHeight: 24,
               height: 24,
               paddingHorizontal: 6,
-              backgroundColor: wholeWord() ? C.cardRaised : 'transparent',
+              backgroundColor: wholeWord() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             focusStyle={quietFocusStyle()}
           >
-            <Text style={{ ...codeTextStyle, fontSize: 11, color: C.secondary }}>W</Text>
+            <Text style={{ ...codeTextStyle, fontSize: fontSizes.caption, color: C.secondary }}>
+              W
+            </Text>
           </Button>
           <Button
             accessibilityLabel={tr('Previous match')}
@@ -1369,7 +1428,7 @@ function SourceEditorView(props: {
                 alignItems: 'center',
                 gap: 6,
                 borderTopWidth: 1,
-                borderTopColor: C.line,
+                borderTopColor: C.lineSoft,
                 paddingTop: 6,
               }}
             >
@@ -1389,8 +1448,11 @@ function SourceEditorView(props: {
                   paddingHorizontal: 8,
                   backgroundColor: C.cardRaised,
                 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                focusStyle={{
+                  backgroundColor: layered(C.cardRaised, 'hover'),
+                  borderColor: C.accent,
+                }}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Definition')}</Text>
               </Button>
@@ -1407,8 +1469,11 @@ function SourceEditorView(props: {
                   paddingHorizontal: 8,
                   backgroundColor: C.cardRaised,
                 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+                focusStyle={{
+                  backgroundColor: layered(C.cardRaised, 'hover'),
+                  borderColor: C.accent,
+                }}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>{tr('References')}</Text>
               </Button>
@@ -1433,7 +1498,7 @@ function RetryCurrentFile(props: { model: CurrentFileModel }) {
         gap: 8,
         backgroundColor: C.card,
       }}
-      hoverStyle={{ backgroundColor: C.cardRaised }}
+      hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
       focusStyle={cardFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >

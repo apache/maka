@@ -23,7 +23,7 @@ import { tr } from './locale';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { SettingsButton } from './SettingsPage';
-import { C, textTooltip, toolbarControlStyle } from './ui';
+import { C, quietFocusStyle, stateLayer, textTooltip, toolbarControlStyle } from './ui';
 import { errorText, renderText } from './text';
 
 /**
@@ -64,8 +64,8 @@ export function BotRestart(props: { restart(): Promise<void> }) {
         tooltip={textTooltip(() => tr('Start the Bot over'))}
         onPress={inputAction(() => asking.set(true), null)}
         style={{ ...toolbarControlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-        hoverStyle={{ backgroundColor: C.card }}
-        focusStyle={{ backgroundColor: C.raised }}
+        hoverStyle={{ backgroundColor: stateLayer('hover') }}
+        focusStyle={quietFocusStyle()}
       >
         <Icon name="refresh" color={C.secondary} />
       </Button>

@@ -31,9 +31,18 @@ impl Fixture {
         Self::with_tools(server, &[]).await
     }
     async fn with_tools(server: &MockAiServer, extra: &[Value]) -> Self {
+        Self::configured(server, extra, false, false).await
+    }
+    async fn configured(
+        server: &MockAiServer,
+        extra: &[Value],
+        code_mode: bool,
+        tool_discovery: bool,
+    ) -> Self {
         let mut rig = Rig::new().unwrap();
         let base = rig.directory.path().to_path_buf();
         let boot = bootstrap_with(&base, server.base_url(), |config| {
+            config["toolDiscovery"] = json!(tool_discovery);
             config["bot"] = json!(true);
             config["scheduledTasks"] = json!(true);
             config["recall"] = json!(true);
@@ -77,7 +86,7 @@ impl Fixture {
         let catalog = call(client, "settings", "connections", json!({"kind":"start"}))
             .await
             .unwrap();
-        let connection=call(client,"settings","create",json!({"expectedCatalogRevision":catalog["revision"],"connection":{"slug":"discovery","name":"Discovery fixture","provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},"configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],"modelOverrides":{"llama3.2":{"codeMode":false,"apiProtocol":"openai-chat-completions"}}}})).await.unwrap();
+        let connection=call(client,"settings","create",json!({"expectedCatalogRevision":catalog["revision"],"connection":{"slug":"discovery","name":"Discovery fixture","provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},"configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],"modelOverrides":{"llama3.2":{"codeMode":code_mode,"apiProtocol":"openai-chat-completions"}}}})).await.unwrap();
         assert_eq!(connection["kind"], "committed");
         let model = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"llama3.2","thinkingLevel":null});
         let opened = call(
@@ -352,12 +361,26 @@ async fn next(server: &mut MockAiServer) -> (TurnHandle, Value) {
     (turn, body)
 }
 fn tool(turn: TurnHandle, name: &str, input: Value) {
+    let input = if ["DiscoveryComplete", "DiscoveryMemory"].contains(&name) {
+        json!({ "request": input })
+    } else {
+        input
+    };
     turn.send_plan(
         TurnPlan::new()
             .push_tool_call(format!("call_{}", Uuid::new_v4()), name, input)
             .with_usage(Usage::new(100, 10))
             .finish(FinishReason::ToolCalls),
     );
+}
+/// A worker must read something before `DiscoveryComplete` is accepted.
+async fn investigate(server: &mut MockAiServer, turn: TurnHandle) -> TurnHandle {
+    tool(turn, "Read", json!({"path":"discovery.txt"}));
+    next(server).await.0
+}
+async fn complete(server: &mut MockAiServer, turn: TurnHandle, input: Value) {
+    let turn = investigate(server, turn).await;
+    tool(turn, "DiscoveryComplete", input);
 }
 fn output(body: &Value) -> Value {
     let text = body["messages"]
@@ -399,13 +422,36 @@ async fn discovery_notification_receipt_is_idempotent_across_retry_and_reopen() 
     assert!(tools.iter().any(|tool| tool["function"]["name"] == "Read"));
     #[cfg(target_os = "macos")]
     assert!(tools.iter().any(|tool| tool["function"]["name"] == "Shell"));
+    // Azure-hosted and OpenAI function tools reject schemas that are not plain objects.
+    for tool in tools {
+        let schema = &tool["function"]["parameters"];
+        assert!(
+            schema["type"] == "object"
+                && schema.get("oneOf").is_none()
+                && schema.get("anyOf").is_none(),
+            "{tool}"
+        );
+    }
     let observation =
         json!({"text":"Evidence remains useful after notification.","references":["source.md"]});
     tool(
         turn,
         "DiscoveryComplete",
-        json!({"kind":"report","text":"A useful finding","notes":[observation]}),
+        json!({"kind":"no_report","note":"placeholder"}),
     );
+    let (turn, body) = next(&mut server).await;
+    assert!(
+        output(&body)
+            .to_string()
+            .contains("no investigation tool has returned anything"),
+        "{body}"
+    );
+    complete(
+        &mut server,
+        turn,
+        json!({"kind":"report","text":"A useful finding","notes":[observation]}),
+    )
+    .await;
     let (turn, _) = next(&mut server).await;
     let (turn, page) = memory(&mut server, turn, json!({"action":"list"})).await;
     let record = page["records"][0]["id"].clone();
@@ -545,11 +591,7 @@ async fn discovery_late_notification_keeps_the_original_outbox_and_quoted_feedba
     for subject in ["First finding", "Second finding"] {
         f.change(&task, "trigger_now").await;
         let (worker, _) = next(&mut server).await;
-        tool(
-            worker,
-            "DiscoveryComplete",
-            json!({"kind":"report","text":subject}),
-        );
+        complete(&mut server, worker, json!({"kind":"report","text":subject})).await;
         let (bot, _) = next(&mut server).await;
         let (bot, page) = memory(&mut server, bot, json!({"action":"list"})).await;
         records.push(page["records"][0]["id"].as_str().unwrap().to_owned());
@@ -721,7 +763,8 @@ async fn check_removed_credential(at_delivery: bool) {
         json!({"kind":"interval","everySeconds":3600,"startAt":maka_agent_authority::now()+3_600_000}), effect).await;
     let worker = if at_delivery {
         f.change(&task, "trigger_now").await;
-        Some(next(&mut server).await.0)
+        let (turn, _) = next(&mut server).await;
+        Some(investigate(&mut server, turn).await)
     } else {
         None
     };
@@ -768,11 +811,12 @@ async fn check_removed_credential(at_delivery: bool) {
     assert_eq!(f.outbox().await, json!([]));
     f.change(&healthy, "trigger_now").await;
     let (control, _) = next(&mut server).await;
-    tool(
+    complete(
+        &mut server,
         control,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Control ran"}),
-    );
+    )
+    .await;
     assert_eq!(
         f.settled(&healthy, 1).await["task"]["runs"][0]["outcome"],
         "ok"
@@ -804,6 +848,7 @@ async fn discovery_releases_the_slot_when_its_workspace_disappears() {
         if reporting {
             f.change(&task, "trigger_now").await;
             let (worker, _) = next(&mut server).await;
+            let worker = investigate(&mut server, worker).await;
             std::fs::rename(&workspace, &moved).unwrap();
             tool(
                 worker,
@@ -824,11 +869,12 @@ async fn discovery_releases_the_slot_when_its_workspace_disappears() {
     let healthy = f.create("Independent plan").await;
     f.change(&healthy, "trigger_now").await;
     let (control, _) = next(&mut server).await;
-    tool(
+    complete(
+        &mut server,
         control,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Control ran"}),
-    );
+    )
+    .await;
     assert_eq!(
         f.settled(&healthy, 1).await["task"]["runs"][0]["outcome"],
         "ok"
@@ -885,6 +931,7 @@ async fn discovery_invalidates_changed_model_routes_and_releases_the_slot() {
     let reporting = f.create("Route changes while investigating").await;
     f.change(&reporting, "trigger_now").await;
     let (turn, _) = next(&mut updated).await;
+    let turn = investigate(&mut updated, turn).await;
     f.change_model_endpoint(&original).await;
     tool(
         turn,
@@ -899,11 +946,12 @@ async fn discovery_invalidates_changed_model_routes_and_releases_the_slot() {
     assert_eq!(f.reapprove(&stale, "session").await["kind"], "committed");
     f.change(&stale, "trigger_now").await;
     let (turn, _) = next(&mut original).await;
-    tool(
+    complete(
+        &mut original,
         turn,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Checked after reapproval"}),
-    );
+    )
+    .await;
     assert_eq!(
         f.settled(&stale, 2).await["task"]["runs"][0]["outcome"],
         "ok"
@@ -935,6 +983,7 @@ async fn discovery_invalidates_unavailable_models_before_worker_and_report_admis
     .await;
     f.change(&reporting, "trigger_now").await;
     let (turn, _) = next(&mut server).await;
+    let turn = investigate(&mut server, turn).await;
     f.update_model_connection(ConnectionCatalogEntryUpdate {
         enabled_model_ids: Some(vec![]),
         ..Default::default()
@@ -958,11 +1007,12 @@ async fn discovery_invalidates_unavailable_models_before_worker_and_report_admis
     assert_eq!(f.reapprove(&waiting, "session").await["kind"], "committed");
     f.change(&waiting, "trigger_now").await;
     let (turn, _) = next(&mut server).await;
-    tool(
+    complete(
+        &mut server,
         turn,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Checked after enabling the model again"}),
-    );
+    )
+    .await;
     assert_eq!(
         f.settled(&waiting, 2).await["task"]["runs"][0]["outcome"],
         "ok"
@@ -999,11 +1049,12 @@ async fn discovery_pause_resume_cancels_only_the_original_fire_before_next_worke
     assert!(!body.to_string().contains("cancelled checkpoint"));
     let (turn, page) = memory(&mut server, turn, json!({"action":"list"})).await;
     assert_eq!(page["records"], json!([]));
-    tool(
+    complete(
+        &mut server,
         turn,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"B completed"}),
-    );
+    )
+    .await;
     f.settled(&second, 1).await;
     assert_eq!(f.outbox().await, json!([]));
     f.close().await;
@@ -1087,6 +1138,12 @@ async fn discovery_previews_and_enforces_the_bot_tool_ceiling() {
             .to_string()
             .contains("Use DiscoveryMemory to read")
     );
+    tool(
+        worker,
+        "ScheduledTask",
+        json!({"request":{"mode":"list","after":null}}),
+    );
+    let (worker, _) = next(&mut server).await;
     tool(
         worker,
         "DiscoveryComplete",
@@ -1311,11 +1368,12 @@ async fn discovery_standard_tools_pin_the_displayed_list_until_reapproved() {
     let original = names(&request);
     assert!(original.iter().any(|name| name == "Read"), "{original:?}");
     assert!(!original.iter().any(|name| name == "Write"), "{original:?}");
-    tool(
+    complete(
+        &mut server,
         turn,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Restricted search"}),
-    );
+    )
+    .await;
     assert_eq!(
         f.settled(&task, 1).await["task"]["runs"][0]["outcome"],
         "ok"
@@ -1343,11 +1401,12 @@ async fn discovery_standard_tools_pin_the_displayed_list_until_reapproved() {
         assert!(shell_result.contains("approved-shell"), "{shell_result}");
         turn
     };
-    tool(
+    complete(
+        &mut server,
         turn,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Updated scope"}),
-    );
+    )
+    .await;
     assert_eq!(
         f.settled(&task, 2).await["task"]["runs"][0]["outcome"],
         "ok"
@@ -1362,11 +1421,12 @@ async fn discovery_memory_tool_searches_record_text_and_relationships() {
     let task = f.create("Older useful record").await;
     f.change(&task, "trigger_now").await;
     let (turn, _) = next(&mut server).await;
-    tool(
+    complete(
+        &mut server,
         turn,
-        "DiscoveryComplete",
         json!({"kind":"report","text":"Migration original-search-marker"}),
-    );
+    )
+    .await;
     let (turn, _) = next(&mut server).await;
     let (turn, page) = memory(&mut server, turn, json!({"action":"list"})).await;
     let record = page["records"][0]["id"].clone();
@@ -1526,11 +1586,12 @@ async fn discovery_model_proposals_require_bot_identity_and_human_approval() {
     f.change(id, "resume").await;
     f.change(id, "trigger_now").await;
     let (worker, _) = next(&mut server).await;
-    tool(
+    complete(
+        &mut server,
         worker,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Checked after user approval"}),
-    );
+    )
+    .await;
     assert_eq!(f.settled(id, 1).await["task"]["runs"][0]["outcome"], "ok");
     f.close().await;
 }
@@ -1538,11 +1599,12 @@ async fn discovery_model_proposals_require_bot_identity_and_human_approval() {
 async fn report_to_bot(f: &Fixture, server: &mut MockAiServer, task: &str) -> (TurnHandle, Value) {
     f.change(task, "trigger_now").await;
     let (worker, request) = next(server).await;
-    tool(
+    complete(
+        server,
         worker,
-        "DiscoveryComplete",
         json!({"kind":"report","text":"Check the release date again after the update."}),
-    );
+    )
+    .await;
     let (bot, _) = next(server).await;
     (bot, request)
 }
@@ -1659,11 +1721,12 @@ async fn discovery_schedules_the_next_check_from_the_finished_investigation() {
         .await;
     f.change(&task, "trigger_now").await;
     let (worker, _) = next(&mut server).await;
-    tool(
+    complete(
+        &mut server,
         worker,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"Finished the manual check"}),
-    );
+    )
+    .await;
     let done = f.settled(&task, 1).await;
     let next_at = done["task"]["runs"][0]["at"].as_u64().unwrap() + delay;
     assert_eq!(done["task"]["nextFireAt"], json!(next_at));
@@ -1801,11 +1864,12 @@ async fn discovery_desktop_lists_only_its_plans_and_tracks_the_original_worker()
     assert_eq!(active["phase"], "investigating");
     assert_ne!(active["sessionId"], f.bot);
     assert!(!active["turnId"].as_str().unwrap().is_empty());
-    tool(
+    complete(
+        &mut server,
         turn,
-        "DiscoveryComplete",
         json!({"kind":"no_report","note":"No material change"}),
-    );
+    )
+    .await;
     tokio::time::timeout(Duration::from_secs(45), updates.changed())
         .await
         .unwrap()
@@ -1822,5 +1886,302 @@ async fn discovery_desktop_lists_only_its_plans_and_tracks_the_original_worker()
         "changed"
     );
     drop(owner);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn schedules_read_grant_cannot_run_test_schedule_script_and_mutation_enforces_sandbox_floor()
+{
+    let server = MockAiBuilder::new().interactive(2).start().await.unwrap();
+    let mut f = Fixture::new(&server).await;
+    let client = f.rig.client.as_ref().unwrap();
+
+    // A consumer granted only agent.schedules can read schedules & session counts...
+    let listed = call(
+        client,
+        "schedules_readonly",
+        "schedules",
+        json!({"kind": "list"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(listed["kind"], "page");
+    let count = call(
+        client,
+        "schedules_readonly",
+        "schedules",
+        json!({"kind": "session_count", "sessionId": f.bot}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count["kind"], "session_count");
+    assert_eq!(count["active"], 0);
+
+    // ...but MUST NOT be able to invoke testScheduleScript.
+    let denied = call(
+        client,
+        "schedules_readonly",
+        "testScheduleScript",
+        json!({
+            "sessionId": f.bot,
+            "source": "console.log(true);",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        denied
+            .to_string()
+            .contains("Application method is not granted"),
+        "unexpected error: {denied}"
+    );
+
+    // Authorized caller with testScheduleScript grant reaches execution (returns structured result, never denied by auth).
+    let ran = call(
+        client,
+        "agent",
+        "testScheduleScript",
+        json!({
+            "sessionId": f.bot,
+            "source": "console.log(true);",
+        }),
+    )
+    .await
+    .unwrap();
+    assert!(ran.get("ok").and_then(Value::as_bool).is_some(), "{ran}");
+
+    // Caller sandbox_floor is intersected with target/saved sandbox ceiling, and agent identity is rejected.
+    let owner = f.owner();
+    let workspace_path = f.rig.directory.path().join("workspace");
+    let issuer = maka_capabilities::call::Issuer::default();
+    let agent_scope = issuer
+        .issue(
+            maka_capabilities::call::Identity::Agent {
+                execution: maka_agent_facts::durable::ExecutionIdentity {
+                    session_id: f.bot.clone(),
+                    turn_id: "turn".into(),
+                    run_id: maka_agent_facts::durable::RunId::new(),
+                },
+                operation_id: None,
+            },
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+    let agent_err = owner
+        .test_schedule_script(
+            maka_agent_api::contract::ScheduleScriptTest {
+                session_id: f.bot.clone(),
+                source: "console.log(true);".into(),
+                task_id: None,
+            },
+            &agent_scope,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(agent_err, "scheduler_use_tool");
+
+    // Verify caller sandbox_floor narrowing takes effect when capturing the script sandbox.
+    let mut restricted_scope = issuer
+        .issue(
+            maka_capabilities::call::Identity::Native,
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .unwrap();
+    let canonical_ws = std::fs::canonicalize(&workspace_path).unwrap();
+    let denied_file = canonical_ws.join("discovery.txt");
+    restricted_scope
+        .restrict_sandbox(&maka_sandbox::Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy {
+                default: maka_sandbox::filesystem::Access::Write,
+                rules: vec![maka_sandbox::filesystem::Rule::exact(
+                    denied_file.clone(),
+                    maka_sandbox::filesystem::Access::Deny,
+                )],
+                deny_globs: vec![],
+            },
+            network: maka_sandbox::Network::Denied,
+        })
+        .unwrap();
+    let bot_session = owner.session(&f.bot).await.unwrap();
+    let captured = owner
+        .capture_sandbox(&bot_session.configuration, restricted_scope.sandbox_floor())
+        .await
+        .unwrap();
+    match captured {
+        maka_sandbox::Sandbox::Managed { filesystem, .. } => {
+            let compiled = filesystem.compile().unwrap();
+            assert_eq!(
+                compiled.access(&denied_file),
+                maka_sandbox::filesystem::Access::Deny
+            );
+        }
+        other => panic!("expected managed sandbox after floor intersection, got {other:?}"),
+    }
+
+    // Archived target session is rejected.
+    let created = call(
+        client,
+        "agent",
+        "create",
+        json!({
+            "workspace": {"kind": "directory", "path": workspace_path},
+            "title": "To archive",
+            "labels": []
+        }),
+    )
+    .await
+    .unwrap();
+    let sid = created["session"]["id"].as_str().unwrap().to_string();
+    let rev = created["session"]["revision"].as_u64().unwrap();
+    call(
+        client,
+        "agent",
+        "changeSession",
+        json!({
+            "sessionId": sid,
+            "expectedRevision": rev,
+            "action": "archive"
+        }),
+    )
+    .await
+    .unwrap();
+    let archived_err = call(
+        client,
+        "agent",
+        "testScheduleScript",
+        json!({
+            "sessionId": sid,
+            "source": "console.log(true);",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        archived_err
+            .to_string()
+            .contains("scheduler_authorization_changed"),
+        "unexpected archived error: {archived_err}"
+    );
+
+    drop(owner);
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_code_mode_completion_needs_a_tool_result_inside_exec() {
+    let mut server = MockAiBuilder::new().interactive(16).start().await.unwrap();
+    let mut f = Fixture::configured(&server, &[], true, false).await;
+    let task = f.create("Code mode evidence").await;
+    f.change(&task, "trigger_now").await;
+    let (worker, request) = next(&mut server).await;
+    assert!(model_tool_names(&request).contains(&"exec"), "{request}");
+    let refused = |body: &Value| output(body).to_string().contains("inside exec");
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(
+        worker,
+        "exec",
+        json!({"code":"throw new Error('no tool called')","yield_time_ms":30000}),
+    );
+    let (worker, _) = next(&mut server).await;
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(
+        worker,
+        "exec",
+        json!({"code":"text(JSON.stringify(await tools.DiscoveryMemory({request:{action:'list'}})))","yield_time_ms":30000}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(output(&body).to_string().contains("records"), "{body}");
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"Checked"}),
+    );
+    f.settled(&task, 1).await;
+
+    // A worker with no investigation tool may finish at once.
+    let mut effect = f.effect("session").await;
+    effect["selectedTools"] = json!({});
+    let schedule = json!({"kind":"interval","everySeconds":3600,"startAt":maka_agent_authority::now()+3_600_000});
+    let empty = f.create_effect("No tools", "", schedule, effect).await;
+    f.change(&empty, "trigger_now").await;
+    let (worker, _) = next(&mut server).await;
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"Nothing to inspect"}),
+    );
+    f.settled(&empty, 1).await;
+    f.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn discovery_completion_with_deferred_tools_needs_more_than_tool_search() {
+    let mut server = MockAiBuilder::new().interactive(16).start().await.unwrap();
+    let mut f = Fixture::configured(&server, &[
+        json!({"name":"OpenDocument","description":"Read a document.","input":"json","result":"image","confirmation":"preapproved","target":{"kind":"import","name":"files"},"method":"read"}),
+    ], false, true).await;
+    let mut effect = f.effect("session").await;
+    effect["selectedTools"] = json!({"OpenDocument":"read_files"});
+    let schedule = json!({"kind":"interval","everySeconds":3600,"startAt":maka_agent_authority::now()+3_600_000});
+    let task = f
+        .create_effect("Deferred tools", "", schedule, effect)
+        .await;
+    f.change(&task, "trigger_now").await;
+    let (worker, request) = next(&mut server).await;
+    assert!(
+        !model_tool_names(&request).contains(&"OpenDocument"),
+        "{request}"
+    );
+    let refused = |body: &Value| {
+        output(body)
+            .to_string()
+            .contains("no investigation tool has returned anything")
+    };
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(
+        worker,
+        "tool_search",
+        json!({"query":"OpenDocument","limit":1}),
+    );
+    let (worker, _) = next(&mut server).await;
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"placeholder"}),
+    );
+    let (worker, body) = next(&mut server).await;
+    assert!(refused(&body), "{body}");
+    tool(worker, "OpenDocument", json!({"path":"discovery.txt"}));
+    let (worker, body) = next(&mut server).await;
+    assert!(
+        output(&body)
+            .to_string()
+            .contains("Observed fixture evidence"),
+        "{body}"
+    );
+    tool(
+        worker,
+        "DiscoveryComplete",
+        json!({"kind":"no_report","note":"Checked"}),
+    );
+    f.settled(&task, 1).await;
     f.close().await;
 }

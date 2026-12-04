@@ -28,8 +28,10 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
   lineWidth,
-  radius,
+  sheetStyle,
+  fontWeights,
 } from './ui';
 import { tr } from './locale';
 import type { ComposerProjectMcp as Owner } from '../../../../packages/plugin-sdk/src/composer-view.js';
@@ -48,13 +50,10 @@ export function ProjectMcp(props: { owner: Owner }) {
             padding: 12,
             gap: 8,
             marginBottom: 8,
-            backgroundColor: C.card,
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            borderRadius: radius(12),
+            ...sheetStyle(12),
           }}
         >
-          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>
+          <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
             {tr('Trust project MCP configuration?')}
           </Text>
           <Text style={[{ ...captionTextStyle, color: C.muted }, { userSelect: 'text' }]}>
@@ -122,11 +121,13 @@ export function ProjectMcp(props: { owner: Owner }) {
                 borderColor: C.line,
                 backgroundColor: C.raised,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={{ backgroundColor: layered(C.raised, 'hover') }}
+              focusStyle={{ backgroundColor: layered(C.raised, 'hover'), borderColor: C.accent }}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ ...captionTextStyle, fontWeight: '500', color: C.accentText }}>
+              <Text
+                style={{ ...captionTextStyle, fontWeight: fontWeights.medium, color: C.accentText }}
+              >
                 {owner.pending() ? tr('Saving trust…') : tr('Trust configuration')}
               </Text>
             </Button>

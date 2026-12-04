@@ -52,6 +52,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
@@ -435,10 +436,42 @@ export function createComposerCompletion(options: Options) {
       true,
     );
   };
+  const lookupRoles = async (read: Read) => {
+    const queryRoles = read.owner.completion.roles;
+    if (!queryRoles) return;
+    const roles = (await queryRoles(read.inputQuery))
+      .filter((role) => !role.overridden && role.availability.kind === 'available')
+      .slice(0, 8);
+    if (roles.length === 0) return;
+    appendRows(
+      read,
+      roles.map((role) =>
+        row(read, {
+          id: `role:${role.location}:${role.slug}`,
+          kind: 'insert',
+          insert: `[@${role.name.replace(/([\[\]\\])/g, '\\$1')}](maka://role/${role.slug}) `,
+          title: role.name,
+          detail:
+            role.description ||
+            role.backendDisplay?.label ||
+            `@${role.slug}`,
+          get heading() {
+            return tr('Roles');
+          },
+          icon: 'bot',
+        }),
+      ),
+      true,
+    );
+  };
   const lookup = async (read: Read): Promise<void> => {
     if (read.source === 'files') return lookupFiles(read);
     if (read.source === 'references') {
-      for (const result of await Promise.allSettled([lookupSessions(read), lookupFiles(read)])) {
+      for (const result of await Promise.allSettled([
+        lookupRoles(read),
+        lookupSessions(read),
+        lookupFiles(read),
+      ])) {
         if (result.status === 'rejected') throw result.reason;
       }
       return;
@@ -1101,7 +1134,7 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   style={{
                     ...menuRowStyle(),
                     height: ROW,
-                    backgroundColor: state.index() === index() ? C.floatingRaised : undefined,
+                    backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
                   }}
                   hoverStyle={menuRowHoverStyle()}
                   focusStyle={menuRowHoverStyle()}

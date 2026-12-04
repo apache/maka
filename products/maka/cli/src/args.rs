@@ -45,11 +45,17 @@ enum Command {
     TerminalShell(crate::terminal_args::Args),
     /// Run a headless Agent prompt, or continue, wait on or answer its Session.
     Run(crate::run::Args),
+    /// Run or inspect one bounded Cloud Session activation.
+    #[command(subcommand)]
+    Activation(crate::activation::Command),
     /// Author, inspect and serve plugin applications.
     #[command(subcommand)]
     Application(crate::application::Command),
     /// Run a self-hosted relay for remote access.
     Relay(crate::relay::Relay),
+    /// Run or manage a self-hosted Maka Server.
+    #[command(subcommand)]
+    Server(crate::server::ServerCommand),
     /// Manage the native runtime host.
     #[command(subcommand)]
     Host(HostCommand),
@@ -78,6 +84,8 @@ enum HostCommand {
     Access(crate::access::Access),
     /// Initialize an empty native State Root, or verify its existing identity.
     Init(crate::initialize::Init),
+    /// Enroll a State Root with a self-hosted Maka Server.
+    Join(crate::server::HostJoin),
     /// Install this native executable as the root's managed Host.
     Install(crate::deployment::Install),
     /// Install or reuse native code, activate it, and optionally prepare Desktop pairing.
@@ -164,9 +172,11 @@ impl Cli {
                 Command::Host(_)
                     | Command::Application(crate::application::Command::Serve(_))
                     | Command::Relay(_)
+                    | Command::Server(_)
                     | Command::Code(_)
                     | Command::Acp(_)
                     | Command::Run(_)
+                    | Command::Activation(_)
             )
         )
     }
@@ -242,8 +252,10 @@ impl Cli {
                 command_exit(async move { args.run().await.map_err(Into::into) })
             }
             Command::Run(args) => Box::pin(args.run()),
+            Command::Activation(args) => Box::pin(args.run()),
             Command::Application(args) => command_exit(args.run()),
             Command::Relay(args) => command_exit(args.run()),
+            Command::Server(args) => command_exit(args.run()),
             Command::Sandbox(args) => Box::pin(args.run(self.timeout_ms)),
             Command::Host(HostCommand::Fetch(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Access(args)) => command_exit(args.run()),
@@ -268,6 +280,7 @@ impl Cli {
                 command_exit(args.run(crate::deployment::ControlAction::Uninstall))
             }
             Command::Host(HostCommand::Init(args)) => command_exit(args.run()),
+            Command::Host(HostCommand::Join(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Serve(args)) => command_exit(args.run()),
             Command::Host(HostCommand::ServiceRun(args)) => command_exit(args.run()),
             Command::Host(HostCommand::Status(args)) => command_exit(args.run()),

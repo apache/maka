@@ -88,15 +88,22 @@ impl Owner {
         })
         .await
         .map_err(failed)??;
-        let network = self
-            .configuration
-            .network_configuration()
+        let executor = if executor.sandbox().uses_network_route() {
+            let network = self
+                .configuration
+                .network_configuration()
+                .await
+                .map_err(failed)?;
+            let route = maka_network::Policy::from_host_settings(
+                &network.proxy,
+                network.password.as_deref(),
+            )
             .await
             .map_err(failed)?;
-        let route =
-            maka_network::Policy::from_host_settings(&network.proxy, network.password.as_deref())
-                .map_err(failed)?;
-        let executor = executor.with_network_route(route);
+            executor.with_network_route(route)
+        } else {
+            executor
+        };
         #[cfg(target_os = "linux")]
         let executor = executor.with_network_helper(self.helper.clone());
         #[cfg(windows)]
@@ -113,6 +120,48 @@ impl Owner {
             cancellation,
         )
         .await
+    }
+
+    pub(super) async fn test_script_preview(
+        &self,
+        config: &ResolvedConfiguration,
+        ceiling: &Sandbox,
+        source: String,
+        cancellation: CancellationToken,
+    ) -> Result<ScheduleScriptTestResult, String> {
+        TaskSchedule::Script {
+            source: source.clone(),
+            every_seconds: 60,
+            start_at: 0,
+        }
+        .validate()
+        .map_err(reason)?;
+        let start = Instant::now();
+        let execution = self
+            .check_automation(config, ceiling, source, None, cancellation)
+            .await
+            .map_err(reason)?;
+        let duration_ms = start.elapsed().as_millis() as u64;
+        let stdout = diagnostic(&execution.stdout).to_owned();
+        let stderr = diagnostic(&execution.stderr).to_owned();
+        Ok(match execution.result {
+            Ok(outcome) => ScheduleScriptTestResult {
+                ok: true,
+                triggered: Some(outcome.triggered),
+                stdout,
+                stderr,
+                error: None,
+                duration_ms,
+            },
+            Err(error) => ScheduleScriptTestResult {
+                ok: false,
+                triggered: None,
+                stdout,
+                stderr,
+                error: Some(error),
+                duration_ms,
+            },
+        })
     }
 
     pub(super) async fn test_script(

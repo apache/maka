@@ -220,7 +220,7 @@ export function createBotTranscriptCore(
         changed();
         return;
       }
-      for (let reconnects = 0; alive;) {
+      for (let reconnects = 0; alive; ) {
         let opened: Awaited<ReturnType<Subscribe>> | null = null;
         try {
           opened = await host.subscribe('agent', 'watchBotOutbox', { limit: 0 });
@@ -331,7 +331,7 @@ export function botTurnEnding(turn: {
  * finished a run: the Host marks the Turn's opening message with the worker as its origin.
  */
 export function reportedWorker(
-  rows: Iterable<{ turnId?: string; origin?: { kind: string; sessionId?: string } }>,
+  rows: Iterable<{ turnId?: string; origin?: { kind: string; sessionId?: string | null } }>,
   turnId: string,
 ): string | undefined {
   for (const row of rows)
@@ -341,7 +341,7 @@ export function reportedWorker(
         row.origin?.kind === 'discovery_report' ||
         row.origin?.kind === 'session_completion')
     )
-      return row.origin.sessionId;
+      return row.origin.sessionId ?? undefined;
   return undefined;
 }
 

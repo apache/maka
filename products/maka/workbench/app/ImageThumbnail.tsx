@@ -17,13 +17,14 @@
  * under the License.
  */
 
-import { lineWidth, radius, textTooltip } from './ui';
+import { lineWidth, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
 import { Tooltip } from 'nsh/base';
 import { createText } from './text';
-import { cleanup, inputAction, signal, Text, View, Image } from 'nsh';
+import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
 import { Button } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type { ViewRef } from 'nsh';
+import { useHost } from './host';
 import { C, captionTextStyle, controlStyle, richTooltipStyle, tooltipTextStyle } from './ui';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -56,11 +57,16 @@ export function ImageThumbnail(props: {
   tooltip?: string;
   preview(image: ImagePreview): void;
 }) {
+  const host = useHost();
   const source = props.source;
   const uri = props.uri;
   const small = props.compact || props.mini;
   const box = props.mini ? { width: 32, height: 24 } : { width: 64, height: 64 };
   const action = Object.freeze({ sessionId: source.read.sessionId, uri });
+  const needsAsyncResolve =
+    typeof host.resolveImageUri === 'function' &&
+    (uri.startsWith('asset:/tool-image/') || uri.startsWith('asset:/attachment-image/'));
+  const resolvedUri = signal<string | null>(needsAsyncResolve ? null : uri);
   const size = signal<{ width: number; height: number } | null>(null);
   const error = createText();
   const attempt = signal(0);
@@ -69,6 +75,22 @@ export function ImageThumbnail(props: {
   cleanup(() => {
     alive = false;
   });
+  if (needsAsyncResolve) {
+    effect(() => {
+      const currentAttempt = attempt();
+      resolvedUri.set(null);
+      void host.resolveImageUri!(uri)
+        .then((next) => {
+          if (alive && attempt() === currentAttempt) resolvedUri.set(next);
+        })
+        .catch((reason) => {
+          if (alive && attempt() === currentAttempt) {
+            size.set(null);
+            error.set(reason instanceof Error ? reason.message : String(reason));
+          }
+        });
+    });
+  }
   const owns = (selected: typeof action) =>
     selected.sessionId === action.sessionId && selected.uri === action.uri;
   const preview = (selected: typeof action) => {
@@ -129,8 +151,11 @@ export function ImageThumbnail(props: {
               }}
             >
               <View style={{ gap: 4 }}>
-                <If when={size()}>
-                  <Image src={uri} style={[{ ...hoverSize() }, { objectFit: 'contain' }]} />
+                <If when={size() && resolvedUri()}>
+                  <Image
+                    src={resolvedUri()!}
+                    style={[{ ...hoverSize() }, { objectFit: 'contain' }]}
+                  />
                 </If>
                 <Text style={tooltipTextStyle()}>{caption()}</Text>
               </View>
@@ -185,10 +210,13 @@ export function ImageThumbnail(props: {
                 : tr('Loading image…')}
           </Text>
         </If>
-        <Each of={[attempt()]} key={(value: number) => value}>
-          {() => (
+        <Each
+          of={resolvedUri() ? [{ attempt: attempt(), src: resolvedUri()! }] : []}
+          key={(item) => item.attempt}
+        >
+          {(item) => (
             <Image
-              src={uri}
+              src={item().src}
               onLoad={({ size: dimensions }) => {
                 if (alive) size.set(dimensions);
               }}
@@ -247,8 +275,8 @@ export function ImageThumbnail(props: {
           <Button
             onPress={inputAction(retry, action)}
             style={controlStyle()}
-            hoverStyle={{ backgroundColor: C.raised }}
-            focusStyle={{ backgroundColor: C.pressed }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
+            focusStyle={quietFocusStyle()}
           >
             <Text style={{ color: C.accentText }}>{tr('Retry image')}</Text>
           </Button>

@@ -38,6 +38,21 @@ pub enum TlsTrust {
     LeafSha256([u8; 32]),
 }
 
+impl TlsTrust {
+    /// Build an HTTPS client configuration with this trust policy scoped to the URL's host.
+    pub fn client_config(self, url: &url::Url) -> crate::Result<rustls::ClientConfig> {
+        let name = server_name(url)?;
+        let provider = provider();
+        let verifier =
+            ca_config(HashMap::from([(name, self)])).server_cert_verifier(provider.clone())?;
+        Ok(rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth())
+    }
+}
+
 pub(crate) fn ca_config(trust: HashMap<ServerName<'static>, TlsTrust>) -> CaTlsConfig {
     CaTlsConfig::custom_server_cert_verifier(Arc::new(move |provider| {
         let policies = trust
@@ -144,10 +159,8 @@ pub(crate) fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
-pub(crate) fn server_name(
-    url: &url::Url,
-) -> Result<ServerName<'static>, rustls::pki_types::InvalidDnsNameError> {
-    Ok(match url.host().expect("validated URL has a host") {
+pub(crate) fn server_name(url: &url::Url) -> crate::Result<ServerName<'static>> {
+    Ok(match url.host().ok_or("TLS URL must contain a host")? {
         url::Host::Domain(host) => ServerName::try_from(host.to_owned())?,
         url::Host::Ipv4(ip) => std::net::IpAddr::V4(ip).into(),
         url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip).into(),

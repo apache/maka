@@ -30,7 +30,18 @@ import {
 } from 'nsh';
 import { Button, Input } from 'nsh/base';
 import { Icon } from '../../../products/maka/workbench/app/Icon';
-import { C, textTooltip } from '../../../products/maka/workbench/app/ui';
+import {
+  actionFocusStyle,
+  C,
+  layered,
+  PILL,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+  fontSizes,
+  fontWeights,
+} from '../../../products/maka/workbench/app/ui';
 import { currentWindow, displays, Window, type WindowRef } from 'nsh/desktop';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
@@ -103,10 +114,10 @@ const plate = () =>
     padding: 4,
     borderRadius: 8,
     borderWidth: 1,
-    borderColor: C.line,
+    borderColor: C.lineSoft,
     backgroundColor: C.floating,
   }) as const;
-const hint = () => ({ fontSize: 12, lineHeight: 18, color: C.muted });
+const hint = () => ({ fontSize: fontSizes.small, lineHeight: 18, color: C.muted });
 
 function CardButton(props: { label: string; primary?: boolean; onPress(): void }) {
   return (
@@ -116,17 +127,20 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
       style={{
         paddingVertical: 5,
         paddingHorizontal: 12,
-        borderRadius: 6,
-        backgroundColor: props.primary ? C.accent : C.floatingRaised,
+        borderRadius: radius(PILL),
+        backgroundColor: props.primary ? C.action : C.floatingRaised,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.accentHover : C.line }}
+      hoverStyle={{
+        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'hover'),
+      }}
+      focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
       <Text
         style={{
-          fontSize: 13,
+          fontSize: fontSizes.secondary,
           lineHeight: 18,
-          fontWeight: '500',
-          color: props.primary ? C.onAccent : C.text,
+          fontWeight: fontWeights.medium,
+          color: props.primary ? C.onAction : C.text,
         }}
       >
         {props.label}
@@ -154,9 +168,9 @@ function ToolButton(props: {
         borderRadius: 6,
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: props.selected ? C.floatingRaised : 'transparent',
+        backgroundColor: props.selected ? stateLayer('selected') : 'transparent',
       }}
-      hoverStyle={{ backgroundColor: C.floatingRaised }}
+      hoverStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <Icon
         name={props.icon}
@@ -174,7 +188,7 @@ function Divider() {
         width: 1,
         height: 18,
         marginHorizontal: 3,
-        backgroundColor: C.line,
+        backgroundColor: C.lineSoft,
       }}
     />
   );
@@ -271,7 +285,7 @@ function Toolbar(props: {
                     borderRadius: 4,
                     alignItems: 'center',
                     justifyContent: 'center',
-                    backgroundColor: size() === name ? C.floatingRaised : 'transparent',
+                    backgroundColor: size() === name ? stateLayer('selected') : 'transparent',
                   }}
                 >
                   <View
@@ -519,11 +533,11 @@ function Overlay(props: {
               paddingHorizontal: 18,
               borderRadius: 10,
               borderWidth: 1,
-              borderColor: C.line,
+              borderColor: C.lineSoft,
               backgroundColor: C.floating,
             }}
           >
-            <Text style={{ fontSize: 14, lineHeight: 20, color: C.text }}>
+            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
               {failure()!.permission
                 ? tr('permissionSetup.enable', {
                     permission: tr('Screen & System Audio Recording'),

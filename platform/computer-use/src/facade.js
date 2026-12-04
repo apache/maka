@@ -713,6 +713,29 @@ const nativeClickOptions = (options) => {
   }
   return { ...options, mouseButton: value };
 };
+const nativeDragOptions = (options) => {
+  if (!options || options.button === undefined) return options;
+  let value = options.button;
+  if (nativePlatform === 'mac') {
+    if (typeof value === 'number') {
+      if (value === 0) value = 'left';
+      else if (value === 1) value = 'right';
+      else if (value === 2) value = 'middle';
+    } else if (typeof value === 'string') value = value.trim().toLowerCase();
+  }
+  switch (value) {
+    case 'l':
+      value = 'left';
+      break;
+    case 'r':
+      value = 'right';
+      break;
+    case 'm':
+      value = 'middle';
+      break;
+  }
+  return { ...options, button: value };
+};
 const bind = async (method, args, document = true) => {
   const result = await invoke(method, args);
   if (result === null) return undefined;
@@ -721,7 +744,18 @@ const bind = async (method, args, document = true) => {
     const value = await invoke('observe', { handle, kind, options });
     if (options.emit !== false) {
       if (value.state !== undefined) write(value.state);
-      if (value.image) await emitImage(value.image);
+      if (value.image) {
+        await emitImage(value.image);
+        if (value.imageDimensions?.width > 0 && value.imageDimensions?.height > 0) {
+          write(
+            'Screenshot: ' +
+              value.imageDimensions.width +
+              'x' +
+              value.imageDimensions.height +
+              ' px',
+          );
+        }
+      }
     }
     const screenshot = value.image ? decode(value.image.data) : undefined;
     if (kind === 'screenshot' && screenshot === undefined)
@@ -767,7 +801,8 @@ const bind = async (method, args, document = true) => {
     getScreenshot: (options) => observe('screenshot', options),
     getAXStateAndScreenshot: (options) => observe('both', options),
     click: (target, options = {}) => action('click', { target, options }),
-    drag: (from, to) => action('drag', { from, to }),
+    drag: (from, to, options = {}) =>
+      action('drag', { from, to, options: nativeDragOptions(options) }),
     scroll: (target, direction, distance) => action('scroll', { target, direction, distance }),
     setValue: (index, value) => action('setValue', { index, value }),
     selectText: (index, text, options = {}) => action('selectText', { index, text, options }),
@@ -813,7 +848,7 @@ const bind = async (method, args, document = true) => {
                 }
               },
               click: (position, options) => target.click(position, options),
-              drag: (from, to) => target.drag(from, to),
+              drag: (from, to, options) => target.drag(from, to, options),
               paste: (index, text, options) =>
                 target.paste(index, text, { format: options?.format }),
               performSecondaryAction: (index, name) => target.performSecondaryAction(index, name),

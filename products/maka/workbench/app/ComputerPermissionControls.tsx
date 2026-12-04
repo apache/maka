@@ -19,12 +19,16 @@
 import { Text, View, type ViewRef } from 'nsh';
 import { Button } from 'nsh/base';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  focusRingColor,
+  layered,
   lineWidth,
+  fontWeights,
 } from './ui';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
@@ -48,24 +52,31 @@ export function PermissionButton(props: {
         ...controlStyle(),
         borderWidth: lineWidth(),
         borderColor: C.line,
-        backgroundColor: props.primary ? C.accent : C.surface,
+        backgroundColor: props.primary ? C.action : C.surface,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.accentHover : C.raised }}
-      activeStyle={{ backgroundColor: props.primary ? C.accentHover : C.raised, opacity: 0.8 }}
-      focusStyle={{
-        outlineStyle: 'solid',
-        outlineWidth: 2,
-        outlineOffset: -2,
-        outlineColor: C.accent,
-        borderColor: props.primary ? C.text : C.accent,
+      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : layered(C.surface, 'hover') }}
+      activeStyle={{
+        backgroundColor: props.primary ? C.actionHover : layered(C.surface, 'press'),
+        opacity: 0.8,
       }}
+      focusStyle={
+        props.primary
+          ? actionFocusStyle()
+          : {
+              outlineStyle: 'solid',
+              outlineWidth: 2,
+              outlineOffset: -2,
+              outlineColor: focusRingColor(),
+              borderColor: C.accent,
+            }
+      }
       disabledStyle={controlDisabledStyle}
     >
       <Text
         style={{
           ...bodyTextStyle,
-          color: props.primary ? C.onAccent : C.text,
-          fontWeight: props.primary ? '600' : '400',
+          color: props.primary ? C.onAction : C.text,
+          fontWeight: props.primary ? fontWeights.medium : fontWeights.regular,
         }}
       >
         {props.label}
@@ -84,7 +95,10 @@ export function PermissionRow(props: {
   busy: boolean;
 }) {
   return (
-    <View class="flex-row gap-3 py-4" style={{ borderBottomWidth: 1, borderBottomColor: C.line }}>
+    <View
+      class="flex-row gap-3 py-4"
+      style={{ borderBottomWidth: 1, borderBottomColor: C.lineSoft }}
+    >
       <View
         class="size-8 items-center justify-center rounded-lg"
         style={{ backgroundColor: props.ready ? C.added : C.surface }}
@@ -98,7 +112,9 @@ export function PermissionRow(props: {
         </If>
       </View>
       <View class="flex-1 min-w-0 gap-1">
-        <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: '600' }}>{props.name}</Text>
+        <Text style={{ ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
+          {props.name}
+        </Text>
         <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.purpose}</Text>
         <View class="flex-row items-center gap-2 pt-1">
           <If when={props.busy}>

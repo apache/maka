@@ -31,7 +31,7 @@ import {
 } from 'nsh';
 import { Dialog } from 'nsh/base';
 import { dialogTop } from './chrome';
-import { C, floatingShadow, lineWidth, radius } from './ui';
+import { C, dialogElevation, lineWidth, radius, fontSizes, fontWeights } from './ui';
 
 const OPEN_MODAL_SURFACES_KEY = Symbol.for('maka.workbench.openModalSurfaces');
 type GlobalWithOpenModals = typeof globalThis & { [OPEN_MODAL_SURFACES_KEY]?: Signal<number> };
@@ -124,13 +124,15 @@ export function ModalDialog(props: {
 
 /** The card of a dialog that lays out its own scrim: `ModalDialog` uses it too. */
 export const dialogCardStyle = () => ({
-  backgroundColor: C.surface,
-  borderWidth: lineWidth(),
-  borderColor: C.line,
-  borderRadius: radius(12),
   ...(platform.idiom === 'terminal'
-    ? {}
-    : { boxShadow: floatingShadow(`0 16px 48px ${C.shadow}`) }),
+    ? { backgroundColor: C.surface, borderColor: C.line, borderRadius: radius(12) }
+    : {
+        backgroundColor: C.floating,
+        borderColor: C.lineSoft,
+        borderRadius: radius(24),
+        boxShadow: dialogElevation(),
+      }),
+  borderWidth: lineWidth(),
 });
 
 /** The decision and its object as the title; `detail` adds only what changes it. */
@@ -140,7 +142,7 @@ export function DialogHeader(props: { title: string; detail?: string; wrapTitle?
       <Text
         role="header"
         style={[
-          { ...textStyle, fontWeight: '600', color: C.text },
+          { ...textStyle, fontWeight: fontWeights.semibold, color: C.text },
           props.wrapTitle ? undefined : { numberOfLines: 2 },
         ]}
       >
@@ -170,4 +172,4 @@ export function DialogFooter(props: { children: JSX.Element }) {
   );
 }
 
-const textStyle = { fontSize: 14, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };
+const textStyle = { fontSize: fontSizes.body, lineHeight: platform.idiom === 'terminal' ? 16 : 20 };

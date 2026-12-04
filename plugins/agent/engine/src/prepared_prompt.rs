@@ -344,12 +344,16 @@ impl PreparedPrompt {
         {
             return Ok(None);
         }
-        self.wire = Some(maka_agent_facts::model::prompt_source::PreparedWire {
-            format: encoding.format(),
-            codec: encoding.codec().into(),
-            identity: wire.identity.into(),
-            source: wire.source,
-        });
+        wire::install(
+            self,
+            settings.provider,
+            maka_agent_facts::model::prompt_source::PreparedWire {
+                format: encoding.format(),
+                codec: encoding.codec().into(),
+                identity: wire.identity.into(),
+                source: wire.source,
+            },
+        );
         Ok(Some(prefix))
     }
 

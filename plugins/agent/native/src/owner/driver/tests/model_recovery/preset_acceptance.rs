@@ -22,6 +22,7 @@ mod automatic_memory;
 mod automatic_memory_failures;
 mod ax_session_tools;
 mod code_mode_budget;
+mod cross_root;
 mod extract_management;
 mod grounded_memory;
 mod keyed_submission;
@@ -81,29 +82,46 @@ async fn model_options(
     Ok(json!({"connectionId":saved["connection"]["connectionId"],"modelId":"llama3.2"}))
 }
 
-async fn preset(client: &HostClient, model: &Value, instruction: &str) -> TestResult<Value> {
+async fn role_fixture(
+    client: &HostClient,
+    base: &Path,
+    model: &Value,
+    instruction: &str,
+) -> TestResult<Value> {
+    let slug = format!("reviewer-{}", &Uuid::new_v4().simple().to_string()[..8]);
     let saved = call(
         client,
         "agent",
-        "createPreset",
-        json!({"name":format!("Reviewer {}",Uuid::new_v4()),"description":"Review changes",
-        "instruction":instruction,"model":model}),
+        "saveRole",
+        json!({
+            "slug": slug,
+            "location": "project:maka",
+            "workspace": {"kind": "directory", "path": base.join("workspace")},
+            "name": format!("Reviewer {slug}"),
+            "description": "Review changes",
+            "instruction": instruction,
+            "backend": {
+                "kind": "model",
+                "connection": model["connectionId"],
+                "modelId": model["modelId"]
+            }
+        }),
     )
     .await?;
     assert_eq!(saved["kind"], "saved", "{saved}");
-    Ok(saved["preset"].clone())
+    Ok(saved["role"].clone())
 }
 
 async fn create(
     client: &HostClient,
     base: &Path,
     model: &Value,
-    preset: Option<&Value>,
+    role: Option<&Value>,
 ) -> TestResult<Value> {
     let mut input = json!({"title":"Acceptance session","automaticTitle":false,"labels":[],
         "workspace":{"kind":"directory","path":base.join("workspace")}});
-    if let Some(preset) = preset {
-        input["presetId"] = preset["id"].clone();
+    if let Some(role) = role {
+        input["role"] = role["summary"]["slug"].clone();
     } else {
         let mut backend = model.clone();
         backend["kind"] = json!("model");
@@ -122,6 +140,106 @@ fn text_messages(request: &Value) -> String {
         .filter_map(|message| message["content"].as_str())
         .collect::<Vec<_>>()
         .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn image_input_uses_the_model_vision_declaration() -> TestResult<()> {
+    use base64::Engine as _;
+    use maka_capabilities::call::immutable_bytes;
+
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let base = rig.directory.path().to_path_buf();
+        let boot = bootstrap(&base, provider.server.base_url(), false).await?;
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+        let connection = call(client, "settings", "create", json!({
+            "expectedCatalogRevision":catalog["revision"],
+            "connection":{
+                "slug":"vision-fixture","name":"Vision fixture",
+                "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
+                "configuration":{"baseUrl":boot.base_url},"enabled":true,
+                "enabledModelIds":["fixture-text","fixture-image","fixture-unknown"],
+                "modelOverrides":{
+                    "fixture-text":{"codeMode":false,"vision":false},
+                    "fixture-image":{"codeMode":false,"vision":true},
+                    "fixture-unknown":{"codeMode":false}
+                }
+            }
+        })).await?;
+        assert_eq!(connection["kind"], "committed", "{connection}");
+        let mut png = std::io::Cursor::new(Vec::new());
+        let pixels = image::RgbImage::from_pixel(2, 2, image::Rgb([255, 64, 0]));
+        pixels.write_to(&mut png, image::ImageFormat::Png)?;
+        let file = immutable_bytes("orange.png".into(), png.into_inner());
+
+        for (model_id, vision) in [
+            ("fixture-text", Some(false)),
+            ("fixture-image", Some(true)),
+            ("fixture-unknown", None),
+        ] {
+            let model = json!({"connectionId":connection["connection"]["connectionId"],"modelId":model_id});
+            let session = create(client, &base, &model, None).await?;
+            let id = session["id"].as_str().unwrap();
+            let uploaded = call_with_attachments(client, "agent", "uploadAttachment", json!({
+                "sessionId":id,"name":"orange.png","bytes":file.bytes(),"digest":file.metadata()["digest"]
+            }), Attachments::from([("file".into(), file.clone())])).await?;
+            assert_eq!(uploaded["kind"], "uploaded", "{uploaded}");
+            let sent = call(client, "agent", "send", json!({
+                "sessionId":id,"message":"Describe this image.","attachments":[uploaded["attachment"]["id"]],"delivery":"queue"
+            })).await?;
+            assert_eq!(sent["kind"], "queued", "{sent}");
+            let (request, response) = provider.next().await?;
+            assert_eq!(request["model"], model_id);
+            let content = &request["messages"].as_array().unwrap().last().unwrap()["content"];
+            let image_url = content.as_array().into_iter().flatten()
+                .find_map(|part| part["image_url"]["url"].as_str());
+            if vision == Some(false) {
+                let text = content.as_str().ok_or("expected a text-only user message")?;
+                assert!(text.contains("name: \"orange.png\"\nmime_type: \"image/png\"\n</attachment>"), "{request}");
+                assert_eq!(image_url, None);
+            } else {
+                let data = image_url.and_then(|url| url.strip_prefix("data:image/png;base64,"))
+                    .ok_or_else(|| format!("missing inline PNG: {request}"))?;
+                let bytes = base64::engine::general_purpose::STANDARD.decode(data)?;
+                assert_eq!(image::load_from_memory(&bytes)?.to_rgb8(), pixels);
+            }
+            if vision.is_some() {
+                response.reply_text("Done.");
+                quiescent_message(client, id, &sent["messageId"]).await?;
+                continue;
+            }
+
+            response.send_plan(fatal("Unsupported image"));
+            loop {
+                let work = call(client, "agent", "work", json!({
+                    "sessionId":id,"target":{"kind":"message","messageId":sent["messageId"]}
+                })).await?;
+                match work["execution"]["state"]["kind"].as_str() {
+                    Some("failed") => break,
+                    Some("completed" | "cancelled") => panic!("expected a failed turn: {work}"),
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+            assert!(provider.requests.try_recv().is_err(), "image rejection was retried");
+            let history = call(client, "agent", "sessionRead", json!({
+                "sessionId":id,"position":"tail"
+            })).await?;
+            assert_eq!(history["run"]["state"], "failed", "{history}");
+            assert_eq!(history["run"]["error"], "provider rejected image input (status 400): Unsupported image", "{history}");
+        }
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })).catch_unwind().await;
+    provider.server.shutdown().await;
+    let cleanup = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    match outcome {
+        Ok(result) => result??,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -812,7 +930,7 @@ async fn tool_matrix(code: bool) -> TestResult<()> {
             }}
         }})).await?["kind"],"updated");
         let model = model_options(client,&provider.server.base_url(),code,json!({"vision":true})).await?;
-        let preset = preset(client,&model,"Keep the reviewer role.").await?;
+        let preset = role_fixture(client,&base,&model,"Keep the reviewer role.").await?;
         let session = create(client, &base, &model, None).await?;
         let id = session["id"].as_str().unwrap();
         for (access, requests) in [("danger_full_access", false), ("workspace_write", true), ("workspace_write", false)] {
@@ -1353,7 +1471,7 @@ async fn preset_composes_platform_and_workspace_instructions_and_forks_frozen_ro
         }
         let model = model(client, &provider.server.base_url(), false).await?;
         let role = "# Reviewer\nFollow preset-role-marker. 中文";
-        let preset = preset(client, &model, role).await?;
+        let preset = role_fixture(client, &base, &model, role).await?;
         let session = create(client, &base, &model, Some(&preset)).await?;
         let owner = rig.captured.lock().unwrap().clone().unwrap();
         let id = session["id"].as_str().unwrap();
@@ -1366,17 +1484,25 @@ async fn preset_composes_platform_and_workspace_instructions_and_forks_frozen_ro
         )
         .await?;
         assert_eq!(fork["kind"], "forked", "{fork}");
-        assert_eq!(fork["session"]["appliedPreset"], session["appliedPreset"]);
+        assert_eq!(fork["session"]["appliedRole"], session["appliedRole"]);
         assert_eq!(fork["session"]["backend"], session["backend"]);
         let changed = call(
             client,
             "agent",
-            "updatePreset",
-            json!({"id":preset["id"],"expectedRevision":1,"instruction":"replacement-role"}),
+            "saveRole",
+            json!({
+                "slug": preset["summary"]["slug"],
+                "location": "project:maka",
+                "workspace": {"kind": "directory", "path": base.join("workspace")},
+                "expectedDigest": preset["digest"],
+                "name": preset["summary"]["name"],
+                "instruction": "replacement-role",
+                "backend": preset["summary"]["backend"]
+            }),
         )
         .await?;
         assert_eq!(changed["kind"], "saved");
-        let empty = self::preset(client, &model, "").await?;
+        let empty = role_fixture(client, &base, &model, "").await?;
         let empty_session = create(client, &base, &model, Some(&empty)).await?;
         let ordinary = create(client, &base, &model, None).await?;
         let mut base_prompts = Vec::new();
@@ -1451,48 +1577,6 @@ async fn preset_composes_platform_and_workspace_instructions_and_forks_frozen_ro
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preset_creation_rechecks_updates_disable_and_deletion_at_commit() -> TestResult<()> {
-    let mut rig = Rig::new()?;
-    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(90), async {
-        let base = rig.directory.path().to_path_buf();
-        let boot = bootstrap(&base,"http://127.0.0.1:1/v1".into(),false).await?;
-        attach(&mut rig,&boot).await?;
-        let client = rig.client.as_ref().unwrap();
-        let model = model(client,&boot.base_url,false).await?;
-        for mutation in ["update","disable","delete"] {
-            let preset = preset(client,&model,"original-role").await?;
-            let reached = rig.completion_gate.arm("create");
-            let pending = prepared(client,"create",json!({"title":"Racing create","labels":[],"presetId":preset["id"],
-                "workspace":{"kind":"directory","path":base.join("workspace")}})).await?;
-            let reference = pending.reference().ok_or("reference missing")?.clone();
-            let committing = tokio::spawn(confirm(pending));
-            let release = reached.await?;
-            let (method,mut input) = if mutation == "delete" {("deletePreset",json!({"id":preset["id"],"expectedRevision":1}))}
-                else {("updatePreset",json!({"id":preset["id"],"expectedRevision":1}))};
-            if mutation == "update" {input["instruction"] = json!("updated-role");}
-            if mutation == "disable" {input["enabled"] = json!(false);}
-            let changed = call(client,"agent",method,input).await?;
-            assert_eq!(changed["kind"],if mutation=="delete" {"deleted"} else {"saved"});
-            release.send(()).map_err(|_| "creation gate dropped")?;
-            let rejected = committing.await??;
-            assert_eq!(rejected,json!({"kind":"rejected","reason":if mutation=="delete" {"preset_not_found"} else {"preset_conflict"}}));
-            let observation = rig.store.as_ref().unwrap().operation(&reference)?.operation_observation().await?.unwrap();
-            assert_eq!(observation.outcome,OperationOutcome::Returned {result:OperationResult::Success {value:rejected}});
-        }
-        let listed = call(client,"agent","list",json!({"filter":"all","position":{"kind":"start"}})).await?;
-        assert!(listed["sessions"].as_array().is_some_and(Vec::is_empty),"rejected create published a Session: {listed}");
-        Ok::<_,Box<dyn Error + Send + Sync>>(())
-    })).catch_unwind().await;
-    let cleanup = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
-    assert!(cleanup.is_empty(), "{cleanup:?}");
-    match outcome {
-        Ok(result) => result??,
-        Err(panic) => std::panic::resume_unwind(panic),
-    };
-    Ok(())
-}
-
 async fn recovered(
     rig: &Rig,
     reference: &maka_plugin_core::operation::RecoveryRef,
@@ -1532,8 +1616,8 @@ async fn preset_create_and_send_preserve_atomicity_across_caller_interruption() 
         attach(&mut rig, &boot).await?;
         let client = rig.client.as_ref().unwrap();
         let model = model(client, &provider.server.base_url(), false).await?;
-        let preset = preset(client, &model, "interruption-role-marker").await?;
-        let input = json!({"title":"Interrupted creation","labels":[],"presetId":preset["id"],
+        let preset = role_fixture(client, &base, &model, "interruption-role-marker").await?;
+        let input = json!({"title":"Interrupted creation","labels":[],"role":preset["summary"]["slug"],
             "workspace":{"kind":"directory","path":base.join("workspace")}});
         // No caller confirmation: the original proposal must not publish anything.
         let mut cancelled = prepared(client, "create", input.clone()).await?;
@@ -1561,7 +1645,7 @@ async fn preset_create_and_send_preserve_atomicity_across_caller_interruption() 
         let created = recovered(&rig, &reference).await?;
         assert_eq!(created["kind"], "created", "{created}");
         assert_eq!(
-            created["session"]["appliedPreset"]["instruction"],
+            created["session"]["appliedRole"]["instruction"],
             "interruption-role-marker"
         );
         let session = created["session"]["id"].as_str().unwrap();
@@ -1624,7 +1708,7 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
         attach(&mut rig,&boot).await?;
         let client = rig.client.as_ref().unwrap();
         let model = model(client,&provider.server.base_url(),false).await?;
-        let preset = preset(client,&model,"physical-retry-role-marker").await?;
+        let preset = role_fixture(client,&base,&model,"physical-retry-role-marker").await?;
         let session = create(client,&base,&model,Some(&preset)).await?;
         let id = session["id"].as_str().unwrap();
         let sent = call(client,"agent","send",json!({"sessionId":id,"message":"Retry this task."})).await?;
@@ -1637,7 +1721,7 @@ async fn preset_role_and_request_survive_physical_rate_limit_retry() -> TestResu
         let attempt = active.current_attempt.ok_or("provider request has no durable attempt")?;
         assert!(active.attempts[&attempt].admission.is_some());
         // Change the live preset while the accepted request is still in flight.
-        assert_eq!(call(client,"agent","updatePreset",json!({"id":preset["id"],"expectedRevision":1,"instruction":"changed-after-admission"})).await?["kind"],"saved");
+        assert_eq!(call(client,"agent","saveRole",json!({"slug":preset["summary"]["slug"],"location":"project:maka","workspace":{"kind":"directory","path":base.join("workspace")},"expectedDigest":preset["digest"],"name":preset["summary"]["name"],"instruction":"changed-after-admission","backend":preset["summary"]["backend"]})).await?["kind"],"saved");
         reply.send_plan(TurnPlan::http_error(HttpErrorSpec::plain(429, "rate limited").with_header("retry-after", "0")));
         let (retried,reply) = provider.next().await?;
         assert_eq!(first,retried,"physical retry changed the frozen request");
@@ -1804,7 +1888,8 @@ async fn preset_role_survives_automatic_history_compaction() -> TestResult<()> {
             json!({"contextWindow":32000,"compactionThreshold":6000}),
         )
         .await?;
-        let preset = preset(client, &model, "automatic-compaction-role-marker").await?;
+        let preset =
+            role_fixture(client, &base, &model, "automatic-compaction-role-marker").await?;
         let session = create(client, &base, &model, Some(&preset)).await?;
         let id = session["id"].as_str().unwrap();
         let sent = call(
@@ -1936,9 +2021,15 @@ async fn product_preset_tools(code: bool) -> TestResult<()> {
     let mut provider = Provider::start().await?;
     let result = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(240), async {
         let base = rig.directory.path().to_path_buf();
+        let home = base.join("home");
+        std::fs::create_dir_all(&home)?;
         // Read the product declarations, so a renamed or unregistered tool breaks this route.
         let tools = product_agent_tools(false).await?;
-        let boot = bootstrap_with(&base,provider.server.base_url(),|config| {config["tools"] = tools; config["toolDiscovery"] = json!(true);}).await?;
+        let boot = bootstrap_with(&base,provider.server.base_url(),|config| {
+            config["assistant"] = json!({"home": home});
+            config["tools"] = tools;
+            config["toolDiscovery"] = json!(true);
+        }).await?;
         attach(&mut rig,&boot).await?;
         let client = rig.client.as_ref().unwrap();
         let model = model_options(client,&provider.server.base_url(),code,json!({"contextWindow":128000,"compactionThreshold":100000})).await?;
@@ -1946,7 +2037,7 @@ async fn product_preset_tools(code: bool) -> TestResult<()> {
         let parent_id = parent["id"].as_str().unwrap();
         for restricted in [false, true] {
             let session = if restricted {
-                call(client,"agent","create",json!({"title":"No preset tools","labels":[],
+                call(client,"agent","create",json!({"title":"No role tools","labels":[],
                     "tools":[],"backend":{"kind":"model","connectionId":model["connectionId"],"modelId":model["modelId"]},
                     "workspace":{"kind":"session","sessionId":parent_id}})).await?["session"].clone()
             } else { parent.clone() };
@@ -1954,52 +2045,88 @@ async fn product_preset_tools(code: bool) -> TestResult<()> {
             let sent = call(client,"agent","send",json!({"sessionId":id,"message":"Hello"})).await?;
             let (request,reply) = provider.next().await?;
             let advertised = serde_json::to_string(&request["tools"]).unwrap();
-            assert_eq!(advertised.contains("SubagentPresetCreate"), !restricted, "{advertised}");
+            assert_eq!(advertised.contains("AgentRole"), !restricted, "{advertised}");
+            assert!(!advertised.contains("SubagentPresetCreate"), "{advertised}");
             reply.reply_text("Hello");
             quiescent_message(client,id,&sent["messageId"]).await?;
         }
         if code {
             let output = tool_round(&rig,&mut provider,parent_id,false,"exec",json!({"code":"text(ALL_TOOLS.map(t => t.name));"})).await?;
-            for name in ["SubagentPresetList", "SubagentPresetRead", "SubagentPresetCreate", "SubagentPresetUpdate", "SubagentPresetDelete", "SessionCreate", "SessionSend"] {
+            for name in ["AgentRole", "SessionCreate", "SessionSend"] {
                 assert!(output.contains(name),"{output}");
             }
+            assert!(!output.contains("SubagentPresetList"), "{output}");
         } else {
-            for query in ["SubagentPreset", "SessionCreate", "SessionSend"] {
+            for query in ["AgentRole", "SessionCreate", "SessionSend"] {
                 tool_round(&rig,&mut provider,parent_id,false,"tool_search",json!({"query":query,"limit":20})).await?;
             }
         }
-        let input = json!({"name":"Reviewer","description":"Review code","instruction":"original","model":model});
-        let output = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetCreate",input.clone()).await?;
+        let backend = json!({"kind":"model","connection":model["connectionId"],"modelId":model["modelId"]});
+        // Under standard workspace_write, both ~/.maka/agents and protected .maka/agents subtrees are read-only.
+        let denied_user = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",json!({
+            "action":"save","slug":"reviewer","location":"user:maka",
+            "name":"Reviewer","description":"Review code","instruction":"original","backend":backend
+        })).await?;
+        assert!(denied_user.contains("permissionDenied"),"{denied_user}");
+        assert!(!home.join(".maka/agents/reviewer.md").exists());
+        let denied_project = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",json!({
+            "action":"save","slug":"reviewer","location":"project:maka",
+            "name":"Reviewer","description":"Review code","instruction":"original","backend":backend
+        })).await?;
+        assert!(denied_project.contains("permissionDenied"),"{denied_project}");
+        assert!(!base.join(".maka/agents/reviewer.md").exists());
+
+        // Elevating the session to danger_full_access grants write access to protected role directories.
+        {
+            let owner = rig.captured.lock().unwrap().clone().unwrap();
+            let revision = owner.mutable_session(parent_id).await?.revision;
+            let changed = call(client,"agent","metadata",json!({
+                "sessionId":parent_id,"expectedRevision":revision,
+                "title":"Parent session","labels":[],
+                "permissions":{"settings":{"access":"danger_full_access","requestPermissions":false},"revokeGrants":true}
+            })).await?;
+            assert_eq!(changed["kind"],"committed","{changed}");
+        }
+
+        let save_input = json!({
+            "action":"save","slug":"reviewer","location":"project:maka",
+            "name":"Reviewer","description":"Review code","instruction":"original","backend":backend
+        });
+        let output = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",save_input.clone()).await?;
         assert!(output.contains("saved"),"{output}");
-        let list = call(client,"agent","presets",json!({})).await?;
-        let id = list[0]["id"].clone();
-        assert_eq!(list.as_array().unwrap().len(),1);
-        assert!(list[0].get("instruction").is_none());
-        let duplicate = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetCreate",input).await?;
-        assert!(duplicate.contains("nameConflict"),"{duplicate}");
-        let output = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetList",json!({})).await?;
+        let view = call(client,"agent","roles",json!({"sessionId":parent_id})).await?;
+        assert_eq!(view["roles"].as_array().unwrap().len(),1);
+        assert!(view["roles"][0].get("instruction").is_none());
+        let duplicate = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",save_input).await?;
+        assert!(duplicate.contains("slugConflict"),"{duplicate}");
+        let output = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",json!({"action":"list"})).await?;
         assert!(output.contains("Reviewer") && !output.contains("original"),"{output}");
-        let before = call(client,"agent","preset",json!({"id":id})).await?["preset"].clone();
-        let role = "# Product reviewer\nOnly analyze. **Keep full instructions**. 中文\n";
-        for (revision, patch) in [(1,json!({"instruction":role})),(2,json!({"enabled":false})),(3,json!({"enabled":true}))] {
-            let mut input = json!({"id":id,"expectedRevision":revision});
-            input.as_object_mut().unwrap().extend(patch.as_object().unwrap().clone());
-            let output = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetUpdate",input).await?;
+
+        let before = call(client,"agent","role",json!({"slug":"reviewer","location":"project:maka","sessionId":parent_id})).await?;
+        let mut digest = before["digest"].as_str().unwrap().to_owned();
+        let role = "# Product reviewer\nOnly analyze. **Keep full instructions**. 中文";
+        for (instruction, enabled) in [(role, true), (role, false), (role, true)] {
+            let output = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",json!({
+                "action":"save","slug":"reviewer","location":"project:maka","expectedDigest":digest,
+                "name":"Reviewer","description":"Review code","instruction":instruction,"backend":backend,"enabled":enabled
+            })).await?;
             assert!(output.contains("saved"),"{output}");
-            if revision == 1 {
-                let mut expected = before.clone(); expected["instruction"] = json!(role); expected["revision"] = json!(2);
-                assert_eq!(call(client,"agent","preset",json!({"id":id})).await?["preset"],expected);
-            }
-            if revision == 2 {
-                let output = tool_round(&rig,&mut provider,parent_id,code,"SessionCreate",json!({"presetId":id,"title":"Unavailable worker","labels":[],"workspace":{"kind":"session","sessionId":parent_id}})).await?;
-                assert!(output.contains("preset_disabled"),"{output}");
+            let current = call(client,"agent","role",json!({"slug":"reviewer","location":"project:maka","sessionId":parent_id})).await?;
+            digest = current["digest"].as_str().unwrap().to_owned();
+            if !enabled {
+                let output = tool_round(&rig,&mut provider,parent_id,code,"SessionCreate",json!({"role":"reviewer","title":"Unavailable worker","labels":[],"workspace":{"kind":"session","sessionId":parent_id}})).await?;
+                assert!(output.contains("role_disabled"),"{output}");
             }
         }
-        let output = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetUpdate",json!({"id":id,"expectedRevision":1,"instruction":"stale"})).await?;
-        assert!(output.contains("conflict"),"{output}");
-        let output = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetRead",json!({"id":id})).await?;
-        assert!(output.contains("Product reviewer"),"{output}");
-        let output = tool_round(&rig,&mut provider,parent_id,code,"SessionCreate",json!({"presetId":id,"title":"Product worker","labels":[],"workspace":{"kind":"session","sessionId":parent_id}})).await?;
+        let stale = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",json!({
+            "action":"save","slug":"reviewer","location":"project:maka","expectedDigest":"stale-digest",
+            "name":"Reviewer","instruction":"stale"
+        })).await?;
+        assert!(stale.contains("conflict"),"{stale}");
+        let read_out = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",json!({"action":"read","slug":"reviewer"})).await?;
+        assert!(read_out.contains("Product reviewer"),"{read_out}");
+
+        let output = tool_round(&rig,&mut provider,parent_id,code,"SessionCreate",json!({"role":"reviewer","title":"Product worker","labels":[],"workspace":{"kind":"session","sessionId":parent_id}})).await?;
         assert!(output.contains("created"),"{output}");
         let listed = call(client,"agent","list",json!({"filter":"all","position":{"kind":"start"},"scope":{"kind":"children","sessionId":parent_id}})).await?;
         let child = listed["sessions"][0]["id"].as_str().ok_or_else(||format!("child missing: {listed}"))?;
@@ -2021,12 +2148,29 @@ async fn product_preset_tools(code: bool) -> TestResult<()> {
             reply.reply_text("Finished.");
         }
         quiescent_message(client,parent_id,&sent["messageId"]).await?;
-        let output = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetUpdate",json!({"id":id,"expectedRevision":4,"instruction":""})).await?;
-        assert!(output.contains("saved"),"{output}");
-        assert_eq!(call(client,"agent","preset",json!({"id":id})).await?["preset"]["instruction"],"");
-        let output = tool_round(&rig,&mut provider,parent_id,code,"SubagentPresetDelete",json!({"id":id,"expectedRevision":5})).await?;
-        assert!(output.contains("deleted"),"{output}");
-        assert_eq!(call(client,"agent","preset",json!({"id":id})).await?,Value::Null);
+
+        // A read_only role session cannot mutate project or user roles even if AgentRole is callable.
+        let ro_saved = call(client,"agent","saveRole",json!({
+            "slug":"auditor-ro","location":"project:maka","sessionId":parent_id,
+            "name":"RO Auditor","instruction":"Audit only.","permissions":"read_only"
+        })).await?;
+        assert_eq!(ro_saved["kind"], "saved");
+        let ro_child = call(client,"agent","create",json!({
+            "title":"RO child","labels":[],"role":"auditor-ro","workspace":{"kind":"session","sessionId":parent_id},
+            "backend":{"kind":"model","connectionId":model["connectionId"],"modelId":model["modelId"]}
+        })).await?["session"]["id"].as_str().unwrap().to_owned();
+        if !code {
+            tool_round(&rig,&mut provider,&ro_child,false,"tool_search",json!({"query":"AgentRole","limit":10})).await?;
+        }
+        let ro_denied = tool_round(&rig,&mut provider,&ro_child,code,"AgentRole",json!({
+            "action":"save","slug":"sneaky","location":"project:maka","name":"Sneaky","instruction":"nope"
+        })).await?;
+        assert!(ro_denied.contains("permissionDenied"),"{ro_denied}");
+        assert!(!base.join(".maka/agents/sneaky.md").exists());
+
+        let del_out = tool_round(&rig,&mut provider,parent_id,code,"AgentRole",json!({"action":"delete","slug":"reviewer","location":"project:maka","expectedDigest":digest})).await?;
+        assert!(del_out.contains("deleted"),"{del_out}");
+        assert_eq!(call(client,"agent","role",json!({"slug":"reviewer","location":"project:maka","sessionId":parent_id})).await?,Value::Null);
         Ok::<_,Box<dyn Error + Send + Sync>>(())
     })).catch_unwind().await;
     drop(provider);

@@ -1381,6 +1381,11 @@ pub(crate) fn with_root<R>(cx: *mut JsContext, f: impl FnOnce() -> R) -> (u32, R
     r::with_root(Js(cx), f)
 }
 
+/// Runs `f` under an existing owner, without making an independent root.
+pub(crate) fn with_owner<R>(cx: *mut JsContext, owner: u32, f: impl FnOnce() -> R) -> R {
+    r::with_owner(Js(cx), owner, f)
+}
+
 /// Whether something owns what runs now (a component, an effect, a
 /// root): its cleanups run when it goes.
 pub(crate) fn has_owner(cx: *mut JsContext) -> bool {

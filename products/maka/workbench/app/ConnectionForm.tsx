@@ -38,6 +38,7 @@ import type { CredentialStatus } from '../../../../packages/plugin-sdk/src/gener
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import type { ConnectionEditor, ModelSettingsOwner } from './settings';
 import { ConnectionLogin } from './ConnectionLogin';
+import { baseUrlPlaceholder } from './connectionEndpoint';
 import { ExternalAgentSection } from './ExternalAgentSettings';
 import { InlineCallout } from './Feedback';
 import { useHost } from './host';
@@ -66,7 +67,18 @@ import {
   SettingsTextArea,
   settingsInset,
 } from './SettingsPage';
-import { C, captionTextStyle, isDark, menuDetailTextStyle, quietFocusStyle, radius } from './ui';
+import {
+  C,
+  captionTextStyle,
+  ink,
+  menuDetailTextStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
+  raisedControlStyle,
+  stateLayer,
+  fontWeights,
+} from './ui';
 
 const terminal = platform.idiom === 'terminal';
 const MODEL_FILTER_THRESHOLD = 8;
@@ -75,13 +87,6 @@ const modelViewportHeight = () =>
 
 const blocked = (o: ModelSettingsOwner) =>
   o.busy() || o.loading() || !!o.openingProvider() || !o.pendingKnown() || o.pending().length > 0;
-
-const baseUrlPlaceholder = (provider: ConnectionEditor['provider']) => {
-  const defaults = provider.descriptor.configurationDefaults as Record<string, unknown> | null;
-  return typeof defaults?.baseUrl === 'string' && defaults.baseUrl.trim()
-    ? defaults.baseUrl
-    : 'https://…';
-};
 
 const submitConnection = (owner: ModelSettingsOwner) => () => {
   const form = owner.editor();
@@ -105,12 +110,11 @@ function VariantMethodSwitch(p: {
         change={p.onChange}
       />
     );
-  const r6 = radius(6);
-  const bg = (sel: boolean, d: string, l: string) => (sel ? 'transparent' : isDark() ? d : l);
+  const pill = radius(PILL);
   const tabStyle = {
     minHeight: 24,
     paddingHorizontal: 10,
-    borderRadius: r6,
+    borderRadius: pill,
     justifyContent: 'center',
     transitionProperty: 'background-color',
   } as const;
@@ -126,15 +130,15 @@ function VariantMethodSwitch(p: {
             alignItems: 'center',
             padding: 2,
             gap: 2,
-            borderRadius: radius(8),
-            backgroundColor: isDark() ? C.surface : C.raised,
+            borderRadius: pill,
+            backgroundColor: ink(0.055),
             opacity: p.disabled ? 0.5 : 1,
           }}
           indicatorStyle={{
             top: 2,
             bottom: 2,
-            borderRadius: r6,
-            backgroundColor: isDark() ? C.pressed : C.background,
+            ...raisedControlStyle(),
+            borderRadius: pill,
           }}
         >
           <Each of={p.choices} key={(c) => c.value}>
@@ -143,7 +147,7 @@ function VariantMethodSwitch(p: {
               const color = () => (sel() ? C.text : C.secondary);
               const txt = () => ({
                 ...menuDetailTextStyle,
-                fontWeight: '500' as const,
+                fontWeight: fontWeights.medium,
                 color: color(),
                 numberOfLines: 1,
               });
@@ -153,8 +157,11 @@ function VariantMethodSwitch(p: {
                   disabled={p.disabled}
                   onPress={() => !p.disabled && !sel() && p.onChange(c().value)}
                   style={{ ...tabStyle, transitionDuration: reduceMotion() ? 0 : 120 }}
-                  hoverStyle={{ backgroundColor: bg(sel(), C.raised, C.surface) }}
-                  activeStyle={{ backgroundColor: bg(sel(), C.raised, C.pressed), opacity: 0.72 }}
+                  hoverStyle={{ backgroundColor: sel() ? 'transparent' : stateLayer('hover') }}
+                  activeStyle={{
+                    backgroundColor: sel() ? 'transparent' : stateLayer('press'),
+                    opacity: 0.72,
+                  }}
                   focusVisibleStyle={quietFocusStyle()}
                 >
                   <Text style={txt()}>{c().title}</Text>
@@ -182,19 +189,10 @@ export function ConnectionForm(props: {
   const variants = computed(() =>
     form().baseline ? [] : providerVendorVariants(form().provider.identity, o.providers()),
   );
-  let cached: { id: string; name: string } | null = null;
   const ext = () => {
     const id = !form().baseline ? providerExternalRuntimeId(form().provider.identity) : null;
-    if (!id) return (cached = null);
-    const hit = extOwner?.runtimes().find((r) => r.id === id);
-    if (hit) return (cached = { id: hit.id, name: hit.name });
-    const keep =
-      extOwner?.loading() ||
-      blocked(o) ||
-      o.selectedExternal() === id ||
-      !!extOwner?.failure() ||
-      !extOwner?.basis();
-    return cached?.id === id && keep ? cached : null;
+    if (!id) return null;
+    return extOwner?.runtimeOptions().find((r) => r.id === id) ?? null;
   };
   const activeExt = () => (ext() && o.selectedExternal() === ext()!.id ? ext() : null);
   const mode = () => providerVendorMode(form().provider.identity);
@@ -426,7 +424,7 @@ function ConnectionStandardForm(props: {
               label={tr('Base URL')}
               value={form().baseUrl}
               autoFocus={props.autoFocus() && !keyed()}
-              placeholder={baseUrlPlaceholder(form().provider)}
+              placeholder={baseUrlPlaceholder(form().provider.descriptor)}
               change={(text) => owner.edit('baseUrl', text)}
               onSubmit={submit}
               disabled={disabled()}
@@ -504,7 +502,7 @@ function ConnectionStandardForm(props: {
                 paddingRight: settingsInset,
                 paddingVertical: terminal ? 0 : 8,
                 borderBottomWidth: terminal ? 0 : 1,
-                borderBottomColor: C.line,
+                borderBottomColor: C.lineSoft,
               }}
             >
               <If when={showsModelFilter()}>
@@ -770,7 +768,7 @@ export function ConnectionAdvanced(props: { settings: ModelSettingsOwner }) {
           <SettingsInput
             label={tr('Base URL')}
             value={form().baseUrl}
-            placeholder={baseUrlPlaceholder(form().provider)}
+            placeholder={baseUrlPlaceholder(form().provider.descriptor)}
             change={(text) => owner.edit('baseUrl', text)}
             onSubmit={submit}
             disabled={disabled()}

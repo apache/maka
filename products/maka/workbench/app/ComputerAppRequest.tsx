@@ -24,14 +24,17 @@ import {
 } from './interaction-computer-app';
 import { tr } from './locale';
 import { renderText } from './text';
-import { bodyTextStyle, C, captionTextStyle, codeTextStyle } from './ui';
+import { bodyTextStyle, C, captionTextStyle, codeTextStyle, fontWeights } from './ui';
 
 export function ComputerAppRequest(props: { request: Request }) {
   return (
     <View style={{ gap: 16 }}>
       <View style={{ gap: 8 }}>
         <Text
-          style={[{ ...bodyTextStyle, color: C.text, fontWeight: '600' }, { userSelect: 'text' }]}
+          style={[
+            { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
+            { userSelect: 'text' },
+          ]}
         >
           {props.request.display.name}
         </Text>

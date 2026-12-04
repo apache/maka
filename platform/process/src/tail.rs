@@ -147,6 +147,16 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn capture_trims_a_partial_utf8_character_split_across_reads() {
+        let first = io::Cursor::new(b"dropped\xf0");
+        let second = io::Cursor::new(b"\x9f\x9a\x80tail");
+        let mut tail = capture(first.chain(second), CancellationToken::new(), 7, None).await;
+        assert_eq!(tail.text(), "tail");
+        assert!(tail.truncated());
+        assert!(tail.reached_eof);
+    }
+
+    #[tokio::test]
     async fn capture_distinguishes_prefix_overflow_from_incomplete_reads() {
         let mut overflow = capture(
             io::Cursor::new(b"dropped-line\n{\"trigger\":true}\n"),

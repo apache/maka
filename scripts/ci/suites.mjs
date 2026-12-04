@@ -143,6 +143,7 @@ export const suites = {
         inputs: sharedProductContractInputs,
         packages: [
           ...productConsumers,
+          'maka-server-web',
           'maka-i18n',
           'maka-agent-facts',
           'maka-computer-use',
@@ -151,7 +152,8 @@ export const suites = {
           'maka-skills-native',
         ],
       },
-      { inputs: uiProductInputs, packages: productConsumers },
+      { inputs: uiProductInputs, packages: [...productConsumers, 'maka-server-web'] },
+      { inputs: ['products/maka/web-nsh'], packages: ['maka-server-web', 'maka-cli'] },
       {
         inputs: [
           'packages/plugin-sdk',
@@ -221,6 +223,8 @@ export const suites = {
       'products/maka/ios-shell/app',
       'products/maka/ios-shell/locales',
       'products/maka/terminal-shell/tests/real_host',
+      'products/maka/web',
+      'products/maka/web-nsh',
       'skills/maka-plugin-authoring/assets',
     ],
   },
@@ -362,10 +366,22 @@ export const suites = {
   },
   'macos-desktop': {
     workspace: 'root',
-    packages: ['maka-desktop-shell'],
-    cargoArgs: ['--locked', '-p', 'maka-desktop-shell'],
-    targetArgs: ['--bin', 'maka-desktop-shell', '--test', 'open_directly'],
-    filter: 'package(=maka-desktop-shell)',
+    packages: ['maka-desktop-shell', 'maka-workbench'],
+    cargoArgs: [
+      '--locked',
+      '-p',
+      'maka-desktop-shell',
+      '-p',
+      'maka-workbench',
+      '--lib',
+      '--bin',
+      'maka-desktop-shell',
+      '--test',
+      'open_directly',
+    ],
+    targetArgs: ['--lib', '--bin', 'maka-desktop-shell', '--test', 'open_directly'],
+    filter:
+      'package(=maka-desktop-shell) | (package(=maka-workbench) & test(~bindings::app_icons::tests::))',
     extraInputs: [...productInputs, 'products/maka/cli/src/application/command_line.rs'],
   },
   'windows-desktop': {
@@ -398,7 +414,7 @@ export const suites = {
     ],
     filter:
       '(binary_id(=maka-cli::bin/maka) & test(=windows::tests::desktop_releases_only_its_private_console)) | ' +
-      'package(=maka-desktop-shell) | (package(=maka-workbench) & (test(=bindings::quick_tools::windows_history::tests::isolated_windows_history_round_trip) | test(~bindings::quick_tools::start_menu::tests::)))',
+      'package(=maka-desktop-shell) | (package(=maka-workbench) & (test(~bindings::app_icons::tests::) | test(~bindings::file_search::tests::) | test(=bindings::quick_tools::windows_history::tests::isolated_windows_history_round_trip) | test(~bindings::quick_tools::start_menu::tests::)))',
     extraInputs: productInputs,
   },
   'windows-skills': {
@@ -589,6 +605,8 @@ export const workers = [
       'maka-computer-use',
       '-p',
       'maka-python-runtime',
+      '-p',
+      'maka-workbench',
       '--features',
       'maka-cli/desktop-tests',
     ],

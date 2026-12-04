@@ -40,7 +40,18 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import { C, lineWidth, radius } from './ui';
+import {
+  C,
+  layered,
+  lineWidth,
+  PILL,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
+} from './ui';
 
 function widgetLabel(widget: ComposerToolbarWidget): string {
   switch (widget) {
@@ -52,6 +63,8 @@ function widgetLabel(widget: ComposerToolbarWidget): string {
       return tr('Usage');
     case 'context':
       return tr('Context');
+    case 'role':
+      return tr('Role');
     case 'model':
       return tr('Model');
   }
@@ -104,7 +117,8 @@ export function ComposerToolbarSettings() {
 
   const isOff = (widget: ComposerToolbarWidget) =>
     (widget === 'context' && composerToolbar.contextUsage() === 'off') ||
-    (widget === 'usage' && !composerToolbar.usageLimits());
+    (widget === 'usage' && !composerToolbar.usageLimits()) ||
+    (widget === 'role' && !composerToolbar.rolePicker());
 
   const dragController = createToolbarDragController({
     onPreview: (preview) => drag.set(preview),
@@ -190,10 +204,10 @@ export function ComposerToolbarSettings() {
           }}
         >
           <View style={{ gap: 2 }}>
-            <Text style={{ fontSize: 14, lineHeight: 20, color: C.text }}>
+            <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
               {tr('Toolbar layout')}
             </Text>
-            <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
               {tr('Drag widgets to change their order or move them across the spacer.')}
             </Text>
           </View>
@@ -247,7 +261,9 @@ export function ComposerToolbarSettings() {
                           borderWidth: lineWidth(),
                           borderStyle: 'dashed',
                           borderColor: drag()?.overSpacer ? C.accent : C.line,
-                          backgroundColor: drag()?.overSpacer ? C.cardRaised : 'transparent',
+                          backgroundColor: drag()?.overSpacer
+                            ? stateLayer('selected')
+                            : 'transparent',
                           alignItems: 'center',
                           justifyContent: 'center',
                           paddingHorizontal: 4,
@@ -257,7 +273,7 @@ export function ComposerToolbarSettings() {
                         <Text
                           style={[
                             {
-                              fontSize: 11,
+                              fontSize: fontSizes.caption,
                               lineHeight: 14,
                               color: drag()?.overSpacer ? C.accentText : C.muted,
                               flexShrink: 1,
@@ -302,7 +318,7 @@ export function ComposerToolbarSettings() {
                         height: 30,
                         paddingLeft: 6,
                         paddingRight: 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(PILL),
                         backgroundColor: C.card,
                         borderWidth: lineWidth(),
                         borderStyle: isOff(widget) ? 'dashed' : 'solid',
@@ -315,16 +331,15 @@ export function ComposerToolbarSettings() {
                         cursor: drag()?.widget === widget ? 'grabbing' : 'grab',
                         opacity: drag()?.widget === widget ? 0.35 : 1,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      focusStyle={{ borderColor: C.accent, backgroundColor: C.cardRaised }}
+                      hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <GripDots color={C.muted} />
                       <Text
                         style={[
                           {
-                            fontSize: 12,
-                            lineHeight: 16,
-                            fontWeight: '500',
+                            ...menuDetailTextStyle,
+                            fontWeight: fontWeights.medium,
                             color: isOff(widget) ? C.muted : C.text,
                             flexShrink: 1,
                             minWidth: 0,
@@ -366,10 +381,7 @@ export function ComposerToolbarSettings() {
             }}
           >
             <Text
-              style={[
-                { fontSize: 12, lineHeight: 16, color: C.muted, flex: 1 },
-                { numberOfLines: 1 },
-              ]}
+              style={[{ ...menuDetailTextStyle, color: C.muted, flex: 1 }, { numberOfLines: 1 }]}
             >
               {selectionNote()}
             </Text>
@@ -416,6 +428,14 @@ export function ComposerToolbarSettings() {
             description={tr('Show remaining usage when the selected model connection reports it.')}
             checked={composerToolbar.usageLimits()}
             onPress={() => composerToolbar.setUsageLimits(!composerToolbar.usageLimits())}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="role-picker">
+          <SettingsSwitch
+            label={tr('Role selector')}
+            description={tr('Show the Agent Role selector in the composer toolbar for new conversations.')}
+            checked={composerToolbar.rolePicker()}
+            onPress={() => composerToolbar.setRolePicker(!composerToolbar.rolePicker())}
           />
         </SettingsAnchor>
       </SettingsSection>

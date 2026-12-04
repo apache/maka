@@ -72,12 +72,31 @@ impl<T: serde::Serialize> NativeMutation<T> {
 pub(super) enum PreparedSend {
     Returned(SendResult),
     Ready {
-        value: SendResult,
+        value: QueuedSend,
         statement: Box<PreparedAgentSend>,
     },
 }
 
+#[derive(Clone)]
+pub(super) struct QueuedSend {
+    pub session_id: String,
+    pub message_id: String,
+    pub completion: Option<CompletionRegistration>,
+}
+
+impl QueuedSend {
+    pub(super) fn receipt(self, revision: u64) -> SendResult {
+        SendResult::Queued {
+            session_id: self.session_id,
+            message_id: self.message_id,
+            completion: self.completion,
+            revision,
+        }
+    }
+}
+
 pub(super) struct PreparedAgentSend {
+    pub independent_append: bool,
     pub queue: PreparedEnqueue,
     pub completion: Option<RegisterCompletion>,
     pub order: Option<Arc<runs::Ordered>>,
@@ -152,6 +171,9 @@ impl Statement for PreparedAgentSend {
         &self,
         connection: &rusqlite::Connection,
     ) -> Result<Prepared<Self::Value>, StoreError> {
+        if self.independent_append {
+            return self.execute_with_current_revision(connection);
+        }
         self.validate_workspace(connection)?;
         let mut queued = self.queue.execute(connection)?;
         if let Some(completion) = &self.completion {
@@ -278,7 +300,13 @@ impl Owner {
         )
         .await?;
         let mut selection = selection.or_else(|| session.configuration.backend.clone());
-        if session.configuration.applied_preset.is_none() {
+        if session
+            .configuration
+            .applied_role
+            .as_ref()
+            .and_then(|r| r.backend.as_ref())
+            .is_none()
+        {
             selection = self.use_bot_model(parent, selection).await?;
         }
         let selection = selection.ok_or(CaptureError::ModelUnavailable)?;
@@ -351,13 +379,18 @@ impl Owner {
             return Err("agent_executor_cannot_use_session_mcp".into());
         }
         let allowed_tools = self.admitted_tools(id, &session.configuration.tools);
+        let advertise_roles = allowed_tools
+            .as_deref()
+            .is_none_or(|names| names.iter().any(|name| name == "SessionCreate"));
         let behavior = self.bot_behavior(
             id,
             self.capture_behavior(
                 (!host_bridge).then_some(&session.configuration.workspace),
+                Some(&session.configuration.workspace),
                 &snapshot,
                 language,
-                session.configuration.applied_preset.as_ref(),
+                session.configuration.applied_role.as_ref(),
+                advertise_roles,
             )
             .await?,
             &snapshot,
@@ -483,10 +516,18 @@ impl Owner {
             .await?
         {
             PreparedSend::Returned(value) => Ok(NativeMutation::Returned(value)),
-            PreparedSend::Ready { value, statement } => Ok(NativeMutation::Commit {
-                value,
-                change: self.message_writer(parent)?.prepare(*statement),
-            }),
+            PreparedSend::Ready { value, statement } => {
+                let revision = statement
+                    .queue
+                    .command
+                    .expected_revision
+                    .checked_add(1)
+                    .ok_or("agent_queue_revision_exhausted")?;
+                Ok(NativeMutation::Commit {
+                    value: value.receipt(revision),
+                    change: self.message_writer(parent)?.prepare(*statement),
+                })
+            }
         }
     }
 
@@ -506,12 +547,13 @@ impl Owner {
                 parent,
             )
             .await?;
-        let origin = parent
-            .identity
-            .agent()
-            .map(|execution| MessageOrigin::Session {
+        let origin = match parent.identity.agent() {
+            Some(execution) => Some(MessageOrigin::Session {
                 execution: execution.clone(),
-            });
+                hop_count: self.caller_room_hop(execution, None).await?,
+            }),
+            None => None,
+        };
         self.prepare_agent_send(input, message, origin, key, operation, parent)
             .await
     }
@@ -717,6 +759,13 @@ impl Owner {
                 }));
             }
         };
+        let independent_append = matches!(
+            &origin,
+            Some(MessageOrigin::Room {
+                root_id: Some(_),
+                ..
+            })
+        );
         let source = RootSourceMessage {
             message: DeliveredMessage {
                 origin,
@@ -741,12 +790,16 @@ impl Owner {
         let (request, contents) = self
             .freeze_request(&id, source, &basis, required_tools, key, parent)
             .await?;
-        let revision = self
-            .durable
-            .queue()
-            .revision(id.clone())
-            .await
-            .map_err(|e| e.to_string())?;
+        // An independent wake binds the queue head inside its receipt transaction.
+        let revision = if independent_append {
+            0
+        } else {
+            self.durable
+                .queue()
+                .revision(id.clone())
+                .await
+                .map_err(|e| e.to_string())?
+        };
         let command = QueueCommand {
             id: self.control_id(operation, &format!("{key}:send")),
             at: UnixMillis(now().try_into().map_err(|_| "invalid clock")?),
@@ -769,6 +822,7 @@ impl Owner {
         )
         .then(|| Arc::new(admission.into_ordered()));
         let statement = PreparedAgentSend {
+            independent_append,
             queue: PreparedEnqueue {
                 session: id.clone(),
                 command,
@@ -780,13 +834,10 @@ impl Owner {
             order,
         };
         Ok(PreparedSend::Ready {
-            value: SendResult::Queued {
+            value: QueuedSend {
                 completion,
                 session_id: id,
                 message_id,
-                revision: revision
-                    .checked_add(1)
-                    .ok_or("agent_queue_revision_exhausted")?,
             },
             statement: Box::new(statement),
         })

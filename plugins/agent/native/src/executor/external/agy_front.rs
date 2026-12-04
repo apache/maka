@@ -86,7 +86,10 @@ pub(super) async fn open(
 
     let mut command = tokio::process::Command::new(owner.helper_executable());
     #[cfg(windows)]
-    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_BREAKAWAY_FROM_JOB);
+    {
+        use windows_sys::Win32::System::Threading::{CREATE_BREAKAWAY_FROM_JOB, CREATE_NO_WINDOW};
+        command.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW);
+    }
     let mut child = match command
         .arg(FRONT_HELPER)
         .stdin(Stdio::piped())

@@ -511,8 +511,8 @@ pub(crate) fn catalog(
                     "fork" => (Some(Kind::ForkSession), Group::Sessions),
                     "send" | "sessionSend" => (Some(Kind::SendSession), Group::Sessions),
                     "sessionList" | "sessionRead" => (None, Group::History),
-                    "sessionManage" | "respond" | "sessionStop" | "presets" | "preset"
-                    | "createPreset" | "updatePreset" | "deletePreset" => (None, Group::Sessions),
+                    "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
+                    | "saveRole" | "deleteRole" | "agentRole" => (None, Group::Sessions),
                     _ => (None, Group::Other),
                 }
             } else if contract == &process_contract {

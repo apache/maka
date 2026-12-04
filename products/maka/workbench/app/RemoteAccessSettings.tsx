@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, Text, View, platform } from 'nsh';
+import { Canvas, Text, View, platform, signal } from 'nsh';
 import { SettingsSkeleton } from './Loading';
 import { messageDateTime, tr } from './locale';
 import {
@@ -32,11 +32,17 @@ import {
   SettingsProblem,
   SettingsRow,
   SettingsSection,
+  SettingsSegmented,
   SettingsSelect,
   SettingsSwitch,
 } from './SettingsPage';
-import type { RemoteAccessSettingsOwner } from './remoteAccessSettingsState';
-import { C, captionTextStyle } from './ui';
+import {
+  builtinDraftUsesHttps,
+  type RemoteAccessMode,
+  type RemoteAccessSettingsOwner,
+  type ServerScope,
+} from './remoteAccessSettingsState';
+import { C, captionTextStyle, fontWeights, fontSizes } from './ui';
 
 type Props = { owner: RemoteAccessSettingsOwner };
 const shortPeerId = (id: string) => (id.length > 12 ? id.slice(0, 8) + '…' + id.slice(-4) : id);
@@ -67,6 +73,40 @@ export function RemoteAccessSettings({ owner }: Props) {
           onCancel={owner.cancelRevoke}
         />
       </If>
+      <If when={owner.confirmingLeave() && !owner.discarding.asking()}>
+        <SettingsConfirm
+          title={tr('Leave this Maka Server?')}
+          body={tr(
+            'This computer will disconnect from the server and stop syncing remote computers. Local conversations stay on this computer.',
+          )}
+          error={owner.joinError()}
+          confirm={tr('Leave Server')}
+          destructive
+          disabled={owner.joinBusy()}
+          onConfirm={() => void owner.leaveServer()}
+          onCancel={owner.cancelLeaveServer}
+        />
+      </If>
+      <If when={owner.serverRevokeTarget() && !owner.discarding.asking()}>
+        <SettingsConfirm
+          title={tr('Revoke access for {device}?', {
+            device: owner.serverRevokeTarget()?.displayName ?? '',
+          })}
+          body={
+            owner.serverRevokeTarget()?.kind === 'host'
+              ? tr(
+                  'This disconnects the computer and its companion desktop client immediately. To reconnect, issue a new invitation.',
+                )
+              : tr('This disconnects the device immediately. To reconnect, issue a new invitation.')
+          }
+          error={owner.serverRevokeError()}
+          confirm={tr('Revoke')}
+          destructive
+          disabled={owner.serverRevokeBusy()}
+          onConfirm={() => void owner.confirmServerRevoke()}
+          onCancel={owner.cancelServerRevoke}
+        />
+      </If>
       <If when={owner.discarding.asking()}>
         <SettingsDiscard
           name={tr('Remote Access')}
@@ -79,9 +119,11 @@ export function RemoteAccessSettings({ owner }: Props) {
 }
 
 function RemoteAccessForm({ owner }: Props) {
+  const showDirectAdvanced = signal(false);
   const live = () => owner.status()!;
   const draft = () => owner.draft()!;
   const disabled = () => owner.busy() || live().cliOverride || !!owner.loadError();
+  const mode = () => owner.mode();
   const statusLabel = () => {
     switch (live().status) {
       case 'connected':
@@ -106,260 +148,1211 @@ function RemoteAccessForm({ owner }: Props) {
       }
     >
       <SettingsBody
-        footerShown={owner.dirty()}
+        footerShown={owner.anyDirty()}
         footer={
           <SettingsFormFooter
             section={tr('Remote Access')}
             discard={owner.discard}
             saveLabel={tr('Save')}
             save={owner.save}
-            canSave={!disabled()}
-            busy={owner.busy()}
+            canSave={
+              !owner.anyBusy() &&
+              !owner.loadError() &&
+              ((owner.dirty() && !live().cliOverride) ||
+                (owner.builtinDirty() && !owner.builtinStatus()?.blockedReason))
+            }
+            busy={owner.anyBusy()}
           />
         }
       >
         <If when={owner.loadError()}>
           <SettingsProblem message={owner.loadError()} retry={owner.refresh} />
         </If>
+
         <SettingsAnchor id="connection-status">
-          <SettingsSection title={tr('Connection status')}>
+          <SettingsSection
+            title={tr('Remote Access')}
+            note={
+              owner.cliLaunchOverride()
+                ? tr('Relay settings are controlled by Host launch flags.')
+                : tr(
+                    'Connect your computers, browsers, and phones through a Maka Server so all your sessions stay reachable from one place.',
+                  )
+            }
+          >
             <SettingsAnchor id="remote-access">
+              <SettingsSegmented
+                label={tr('Mode')}
+                value={mode()}
+                disabled={owner.anyBusy() || owner.cliLaunchOverride()}
+                choices={[
+                  { value: 'off', title: tr('Off') },
+                  {
+                    value: 'builtin',
+                    title: tr('Host a Server'),
+                    disabled: Boolean(owner.builtinStatus()?.blockedReason),
+                  },
+                  {
+                    value: 'join',
+                    title: tr('Join a Server'),
+                    disabled: owner.builtinStatus()?.state === 'running',
+                  },
+                ]}
+                change={(value) => owner.setMode(value as RemoteAccessMode)}
+              />
+            </SettingsAnchor>
+            <If when={live().status !== 'disabled' || live().error}>
               <SettingsRow
-                label={tr('Remote Access')}
+                label={tr('Connection status')}
+                description={
+                  live().connectedRelays.length > 0
+                    ? live().connectedRelays.join(' · ')
+                    : undefined
+                }
                 trailing={
                   <Text
                     style={{
                       ...captionTextStyle,
-                      fontWeight: '600',
+                      fontWeight: fontWeights.medium,
                       color:
-                        live().status === 'error'
-                          ? C.danger
-                          : live().status === 'connected'
-                            ? C.success
-                            : C.muted,
+                        live().status === 'connected'
+                          ? C.success
+                          : live().status === 'error'
+                            ? C.danger
+                            : live().status === 'starting'
+                              ? C.warning
+                              : C.muted,
                     }}
                   >
                     {statusLabel()}
                   </Text>
                 }
               />
-            </SettingsAnchor>
+            </If>
             <If when={live().error}>
               <SettingsRow
-                label={tr('Relay')}
-                description={live().error ?? undefined}
+                label={tr('Error')}
+                description={live().error!}
                 tone="danger"
                 trailing={
-                  <If when={!live().cliOverride}>
-                    <SettingsButton
-                      label={tr('Retry')}
-                      disabled={disabled()}
-                      onPress={owner.retry}
-                    />
-                  </If>
-                }
-              />
-            </If>
-            <SettingsAnchor id="host-peer-id">
-              <SettingsRow
-                label={tr('Host Peer ID')}
-                detail={
-                  <Text style={{ ...peerIdStyle, color: C.muted }}>
-                    {shortPeerId(live().peerId)}
-                  </Text>
-                }
-                trailing={
                   <SettingsButton
-                    label={owner.copied() === 'peer' ? tr('Copied') : tr('Copy')}
-                    accessibilityLabel={tr('Copy Host Peer ID')}
-                    onPress={() => owner.copy('peer', live().peerId)}
+                    label={tr('Retry')}
+                    disabled={disabled()}
+                    onPress={owner.retry}
                   />
                 }
               />
-            </SettingsAnchor>
-            <SettingsAnchor id="connected-relays">
-              <SettingsRow
-                label={tr('Connected relays')}
-                description={live().connectedRelays.join(' · ') || tr('No relay connected')}
-              />
-            </SettingsAnchor>
+            </If>
           </SettingsSection>
         </SettingsAnchor>
-        <SettingsAnchor id="configuration">
-          <SettingsSection
-            title={tr('Configuration')}
-            note={
-              live().cliOverride
-                ? tr('Relay settings are controlled by Host launch flags.')
-                : undefined
+
+        <If when={mode() === 'builtin'}>
+          <BuiltinServerSection owner={owner} />
+          <If when={owner.builtinStatus()?.state === 'running'}>
+            <ServerMembersSection owner={owner} scope="builtin" />
+          </If>
+        </If>
+
+        <If when={mode() === 'join'}>
+          <JoinServerSection owner={owner} />
+          <If when={owner.fleetServer()?.serverUrl}>
+            <ServerMembersSection owner={owner} scope="external" />
+          </If>
+        </If>
+
+        <SettingsSection title={tr('Direct P2P & manual connection')}>
+          <SettingsRow
+            label={tr('Advanced direct connection options')}
+            description={tr(
+              'Manual relay URLs, legacy one-to-one device pairing, and direct WebSocket connections.',
+            )}
+            trailing={
+              <SettingsButton
+                label={showDirectAdvanced() ? tr('Hide') : tr('Show')}
+                tone="quiet"
+                onPress={() => showDirectAdvanced.set(!showDirectAdvanced())}
+              />
             }
-          >
-            <SettingsAnchor
-              id="enable-remote-access"
-              includes={draft().enabled ? [] : ['relay-only-disable-direct-p2p', 'relays']}
-            >
+          />
+          <If when={showDirectAdvanced()}>
+            <SettingsRow
+              label={tr('Device ID')}
+              detail={
+                <Text style={{ ...peerIdStyle, color: C.muted }}>
+                  {shortPeerId(live().peerId)}
+                </Text>
+              }
+              trailing={
+                <SettingsButton
+                  label={owner.copied() === 'peer' ? tr('Copied') : tr('Copy')}
+                  onPress={() => void owner.copy('peer', live().peerId)}
+                />
+              }
+            />
+            <SettingsAnchor id="enable-remote-access">
               <SettingsSwitch
                 label={tr('Enable Remote Access')}
                 checked={draft().enabled}
-                disabled={disabled()}
+                disabled={disabled() || owner.builtinStatus()?.state === 'running'}
                 onPress={() => owner.setEnabled(!draft().enabled)}
               />
             </SettingsAnchor>
             <If when={draft().enabled}>
-              <SettingsAnchor id="relay-only-disable-direct-p2p">
-                <SettingsSwitch
-                  label={tr('Relay only (disable direct P2P)')}
-                  checked={draft().relayOnly}
-                  disabled={disabled()}
-                  onPress={() => owner.setRelayOnly(!draft().relayOnly)}
+              <SettingsSwitch
+                label={tr('Relay only (disable direct P2P)')}
+                checked={draft().relayOnly}
+                disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                onPress={() => owner.setRelayOnly(!draft().relayOnly)}
+              />
+              <SettingsRow
+                label={tr('Relays')}
+                trailing={
+                  <SettingsButton
+                    label={tr('Add relay')}
+                    disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                    onPress={owner.addRelay}
+                  />
+                }
+              />
+              <Each of={draft().relays} key={(relay) => relay.id}>
+                {(relay, index) => (
+                  <View style={{ paddingTop: index() > 0 ? 12 : 0 }}>
+                    <If when={index() > 0}>
+                      <RowLine />
+                    </If>
+                    <SettingsRow
+                      label={tr('Relay {number}', { number: String(index() + 1) })}
+                      trailing={
+                        <If when={draft().relays.length > 1}>
+                          <SettingsButton
+                            label={tr('Remove')}
+                            tone="quiet"
+                            disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                            onPress={() => owner.removeRelay(relay().id)}
+                          />
+                        </If>
+                      }
+                    />
+                    <SettingsInput
+                      label={tr('Relay URL')}
+                      placeholder="https://relay.example.com"
+                      value={relay().url}
+                      disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                      error={
+                        relay().url.trim() && owner.urlError(relay())
+                          ? tr('Enter an HTTP or HTTPS relay URL.')
+                          : undefined
+                      }
+                      change={(url) => owner.editRelay(relay().id, { url })}
+                    />
+                    <SettingsInput
+                      label={tr('QUIC port (optional)')}
+                      placeholder="7840"
+                      value={relay().quicPort}
+                      disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                      error={
+                        owner.portError(relay()) ? tr('Enter a port from 1 to 65535.') : undefined
+                      }
+                      change={(quicPort) => owner.editRelay(relay().id, { quicPort })}
+                    />
+                    <SettingsInput
+                      label={tr('Certificate SHA-256 (optional)')}
+                      placeholder={tr('64 hex characters')}
+                      value={relay().certSha256}
+                      disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                      change={(certSha256) => owner.editRelay(relay().id, { certSha256 })}
+                    />
+                    <SettingsInput
+                      label={tr('CA certificate path (optional)')}
+                      placeholder="/path/to/ca.der"
+                      value={relay().caDerPath}
+                      disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                      change={(caDerPath) => owner.editRelay(relay().id, { caDerPath })}
+                    />
+                    <SettingsSelect
+                      label={tr('Bearer token')}
+                      value={owner.relayAuth(relay())}
+                      disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                      choices={[
+                        {
+                          value: 'keep',
+                          title: owner.hasSavedToken(relay())
+                            ? tr('Keep saved token')
+                            : tr('No token'),
+                        },
+                        { value: 'replace', title: tr('Set new token') },
+                        ...(owner.hasSavedToken(relay())
+                          ? [{ value: 'clear', title: tr('Remove token') }]
+                          : []),
+                      ]}
+                      change={(auth) =>
+                        owner.editRelay(relay().id, {
+                          auth: auth as 'keep' | 'clear' | 'replace',
+                          token: auth === 'replace' ? relay().token : '',
+                        })
+                      }
+                    />
+                    <If when={relay().auth === 'replace'}>
+                      <SettingsInput
+                        label={tr('New Bearer token')}
+                        placeholder={tr('Optional Bearer token')}
+                        masked
+                        value={relay().token}
+                        disabled={disabled() || owner.builtinStatus()?.state === 'running'}
+                        change={(token) => owner.editRelay(relay().id, { token })}
+                      />
+                    </If>
+                  </View>
+                )}
+              </Each>
+            </If>
+            <If when={owner.actionError() && !owner.confirming()}>
+              <SettingsRow label={tr('Error')} description={owner.actionError()} tone="danger" />
+            </If>
+
+            <If when={mode() === 'off'}>
+              <Pairing owner={owner} />
+            </If>
+
+            <SettingsAnchor id="paired-devices">
+              <SettingsRow
+                label={tr('Legacy paired devices')}
+                description={
+                  owner.devices().length === 0 ? tr('No paired devices') : undefined
+                }
+              />
+              <Each of={owner.devices()} key={(device) => device.peerId}>
+                {(device) => (
+                  <SettingsRow
+                    label={device().label || shortPeerId(device().peerId)}
+                    description={[
+                      shortPeerId(device().peerId),
+                      tr('Paired {time}', {
+                        time: messageDateTime(Date.parse(device().createdAt)),
+                      }),
+                      device().lastActiveAt
+                        ? tr('Last active {time}', {
+                            time: messageDateTime(Date.parse(device().lastActiveAt!)),
+                          })
+                        : tr('Never connected'),
+                    ].join(' · ')}
+                    trailing={
+                      <SettingsButton
+                        label={tr('Revoke')}
+                        tone="danger"
+                        disabled={owner.busy()}
+                        onPress={() => owner.confirmRevoke(device())}
+                      />
+                    }
+                  />
+                )}
+              </Each>
+            </SettingsAnchor>
+
+            <SettingsRow
+              label={tr('Connect computer manually (WebSocket)')}
+              description={tr('Direct wss:// connection using a provisioned Root ID and Bearer token.')}
+            />
+            <SettingsInput
+              label={tr('Root ID')}
+              placeholder={tr('64 hex characters')}
+              value={owner.manualRootId()}
+              disabled={owner.manualBusy()}
+              change={owner.setManualRootId}
+            />
+            <SettingsInput
+              label={tr('Endpoint URL')}
+              placeholder="wss://host.example.com/ws"
+              value={owner.manualEndpoint()}
+              disabled={owner.manualBusy()}
+              change={owner.setManualEndpoint}
+            />
+            <SettingsInput
+              label={tr('Bearer token')}
+              masked
+              placeholder={tr('Bearer token')}
+              value={owner.manualBearer()}
+              disabled={owner.manualBusy()}
+              change={owner.setManualBearer}
+            />
+            <SettingsInput
+              label={tr('Name (optional)')}
+              placeholder="Linux Workstation"
+              value={owner.manualName()}
+              disabled={owner.manualBusy()}
+              change={owner.setManualName}
+            />
+            <If when={owner.manualError()}>
+              <SettingsRow label={tr('Error')} description={owner.manualError()} tone="danger" />
+            </If>
+            <If when={owner.manualNotice()}>
+              <SettingsRow label={tr('Status')} description={owner.manualNotice()} />
+            </If>
+            <SettingsRow
+              label=""
+              trailing={
+                <SettingsButton
+                  label={owner.manualBusy() ? tr('Connecting…') : tr('Connect computer')}
+                  disabled={
+                    owner.manualBusy() ||
+                    !owner.manualRootId().trim() ||
+                    !owner.manualEndpoint().trim() ||
+                    !owner.manualBearer().trim()
+                  }
+                  onPress={() => void owner.connectManualComputer()}
                 />
-              </SettingsAnchor>
-              <SettingsAnchor id="relays">
+              }
+            />
+          </If>
+        </SettingsSection>
+      </SettingsBody>
+    </If>
+  );
+}
+
+function BuiltinServerSection({ owner }: Props) {
+  const showAdvanced = signal(false);
+  const revealedAdminToken = signal<string | null>(null);
+  const adminTokenShown = () => {
+    const token = live()?.adminToken;
+    return Boolean(token) && revealedAdminToken() === token;
+  };
+  const live = () => owner.builtinStatus();
+  const form = () => owner.builtinDraft();
+  const blocked = () => Boolean(live()?.blockedReason);
+  const disabled = () => owner.builtinBusy() || blocked();
+  const usesHttps = () => {
+    const f = form();
+    return f ? builtinDraftUsesHttps(f) : false;
+  };
+  const blockedNote = () => {
+    switch (live()?.blockedReason) {
+      case 'externalServer':
+        return tr('This computer is already joined to an external Maka Server.');
+      case 'invalidMembership':
+        return tr('Could not read Maka Server membership.');
+      case 'cliOverride':
+        return tr('Relay settings are controlled by Host launch flags.');
+      default:
+        return undefined;
+    }
+  };
+  const stateLabel = () => {
+    switch (live()?.state) {
+      case 'running':
+        return tr('Running');
+      case 'error':
+        return tr('Error');
+      default:
+        return tr('Off');
+    }
+  };
+  const validPort = (raw: string) =>
+    /^\d+$/.test(raw.trim()) && Number(raw) >= 1 && Number(raw) <= 65535;
+  const samePort = () => {
+    const f = form();
+    return (
+      !!f &&
+      validPort(f.apiPort) &&
+      validPort(f.relayPort) &&
+      Number(f.apiPort) === Number(f.relayPort)
+    );
+  };
+  const invite = () => owner.builtinInvite();
+  const qrModules = () => invite()?.qr;
+  const qrModuleSize = () =>
+    Math.max(2, Math.min(5, Math.floor(260 / ((qrModules()?.length ?? 0) + 8))));
+
+  return (
+    <If when={live() && form()}>
+      <SettingsAnchor id="maka-server">
+        <SettingsSection
+          title={tr('Built-in Maka Server')}
+          note={
+            blockedNote() ??
+            tr(
+              'Run a Maka Server inside this Desktop app so your other computers, browsers, and phones connect directly without a CLI. It stops and updates together with Maka Desktop.',
+            )
+          }
+          noteWarns={live()?.blockedReason === 'invalidMembership'}
+        >
+          <SettingsRow
+            label={tr('Server status')}
+            trailing={
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  fontWeight: fontWeights.medium,
+                  color:
+                    live()!.state === 'running'
+                      ? C.success
+                      : live()!.state === 'error'
+                        ? C.danger
+                        : C.muted,
+                }}
+              >
+                {stateLabel()}
+              </Text>
+            }
+          />
+          <SettingsAnchor id="expose-maka-server">
+            <SettingsSwitch
+              label={tr('Expose this computer as a Maka Server')}
+              checked={form()!.enabled}
+              disabled={disabled()}
+              onPress={() => owner.setBuiltinEnabled(!form()!.enabled)}
+            />
+          </SettingsAnchor>
+          <If when={form()!.enabled}>
+            <SettingsSegmented
+              label={tr('Network access')}
+              value={form()!.bindMode === 'custom' ? 'custom' : form()!.bindMode}
+              disabled={disabled()}
+              choices={[
+                { value: 'localOnly', title: tr('This computer only') },
+                { value: 'network', title: tr('Local network & VPN') },
+                ...(form()!.bindMode === 'custom'
+                  ? [{ value: 'custom', title: tr('Custom IP') }]
+                  : []),
+              ]}
+              change={(value) =>
+                owner.setBuiltinBindMode(value as 'localOnly' | 'network' | 'custom')
+              }
+            />
+            <If when={form()!.bindMode === 'custom'}>
+              <SettingsInput
+                label={tr('Bind IP address')}
+                description={tr(
+                  'Listen on a specific interface IP such as a Tailscale or LAN address.',
+                )}
+                placeholder="100.64.0.10"
+                value={form()!.bindIp}
+                disabled={disabled()}
+                change={(bindIp) => owner.editBuiltin({ bindIp })}
+              />
+            </If>
+            <If when={form()!.bindMode !== 'localOnly'}>
+              <SettingsInput
+                label={tr('Advertise hostname or IP (optional)')}
+                description={tr('Public hostname or IP shared in invite links and relay routes.')}
+                placeholder="mac.tailnet.ts.net"
+                value={form()!.advertiseHost}
+                disabled={disabled()}
+                change={(advertiseHost) => owner.setBuiltinAdvertiseHost(advertiseHost)}
+              />
+            </If>
+
+            <If when={live()!.state === 'running'}>
+              <SettingsRow
+                label={tr('Add computers & devices')}
+                description={tr(
+                  'Issue a one-time invitation directly here without leaving Desktop.',
+                )}
+                trailing={
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <SettingsButton
+                      label={tr('Add computer')}
+                      disabled={owner.builtinInviteBusy()}
+                      onPress={() => void owner.createBuiltinInvite('host')}
+                    />
+                    <SettingsButton
+                      label={tr('Add phone or browser')}
+                      tone="quiet"
+                      disabled={owner.builtinInviteBusy()}
+                      onPress={() => void owner.createBuiltinInvite('device')}
+                    />
+                  </View>
+                }
+              />
+              <SettingsSwitch
+                label={tr('Allow invited device to manage members')}
+                checked={owner.builtinInviteControl()}
+                disabled={owner.builtinInviteBusy()}
+                onPress={() => owner.setBuiltinInviteControl(!owner.builtinInviteControl())}
+              />
+              <If when={owner.builtinInviteError()}>
                 <SettingsRow
-                  label={tr('Relays')}
+                  label={tr('Error')}
+                  description={owner.builtinInviteError()}
+                  tone="danger"
+                />
+              </If>
+              <If when={invite()}>
+                <SettingsRow
+                  label={
+                    invite()!.role === 'host'
+                      ? tr('Computer invitation (1 hour, single use)')
+                      : tr('Device invitation (1 hour, single use)')
+                  }
+                  description={
+                    invite()!.role === 'host'
+                      ? tr(
+                          'Paste this link into Maka Desktop on another computer, or run the CLI command on a headless server.',
+                        )
+                      : tr('Scan this QR code in Maka on iPhone, or copy the link for another device.')
+                  }
                   trailing={
                     <SettingsButton
-                      label={tr('Add relay')}
-                      disabled={disabled()}
-                      onPress={owner.addRelay}
+                      label={tr('Close')}
+                      tone="quiet"
+                      onPress={owner.dismissBuiltinInvite}
                     />
                   }
                 />
-              </SettingsAnchor>
+                <If when={invite()!.role !== 'host' && qrModules()}>
+                  <View style={{ alignItems: 'center', paddingVertical: 8 }}>
+                    <Canvas
+                      accessibilityElementsHidden
+                      style={{
+                        width: (qrModules()!.length + 8) * qrModuleSize(),
+                        height: (qrModules()!.length + 8) * qrModuleSize(),
+                      }}
+                      draw={(ctx) => {
+                        const grid = qrModules();
+                        if (!grid) return;
+                        const size = qrModuleSize();
+                        const total = (grid.length + 8) * size;
+                        ctx.fillStyle = '#ffffff';
+                        ctx.fillRect(0, 0, total, total);
+                        ctx.fillStyle = '#111111';
+                        for (let y = 0; y < grid.length; y++) {
+                          for (let x = 0; x < grid.length; x++) {
+                            if (grid[y]![x]) {
+                              ctx.fillRect((x + 4) * size, (y + 4) * size, size, size);
+                            }
+                          }
+                        }
+                      }}
+                    />
+                  </View>
+                </If>
+                <If when={invite()!.role !== 'host' && invite()!.localWebUrl}>
+                  <SettingsRow
+                    label={tr('This computer’s browser')}
+                    description={tr('Opens the local loopback Web Console bound directly to this server.')}
+                    trailing={
+                      <SettingsButton
+                        label={tr('Open in this browser')}
+                        onPress={owner.openBuiltinInviteInBrowser}
+                      />
+                    }
+                  />
+                </If>
+                <SettingsRow
+                  label={tr('Invitation link')}
+                  detail={
+                    <Text
+                      style={{
+                        ...peerIdStyle,
+                        color: C.muted,
+                        numberOfLines: 2,
+                        textOverflow: 'ellipsis',
+                      }}
+                    >
+                      {invite()!.inviteUri}
+                    </Text>
+                  }
+                  trailing={
+                    <SettingsButton
+                      label={owner.copied() === 'builtinInviteUri' ? tr('Copied') : tr('Copy')}
+                      onPress={() => void owner.copy('builtinInviteUri', invite()!.inviteUri)}
+                    />
+                  }
+                />
+                <If when={invite()!.cliCommand}>
+                  <SettingsRow
+                    label={tr('Headless CLI command')}
+                    detail={
+                      <Text
+                        style={{
+                          ...peerIdStyle,
+                          color: C.muted,
+                          numberOfLines: 2,
+                          textOverflow: 'ellipsis',
+                        }}
+                      >
+                        {invite()!.cliCommand!}
+                      </Text>
+                    }
+                    trailing={
+                      <SettingsButton
+                        label={owner.copied() === 'builtinInviteCli' ? tr('Copied') : tr('Copy')}
+                        onPress={() => void owner.copy('builtinInviteCli', invite()!.cliCommand!)}
+                      />
+                    }
+                  />
+                </If>
+              </If>
             </If>
-          </SettingsSection>
-        </SettingsAnchor>
-        <If when={draft().enabled}>
-          <Each of={draft().relays} key={(relay) => relay.id}>
-            {(relay) => (
-              <SettingsSection
-                title={tr('Relay {number}', {
-                  number: draft().relays.findIndex((item) => item.id === relay().id) + 1,
-                })}
+
+            <If when={live()!.state === 'running' && live()!.webUrl}>
+              <SettingsRow
+                label={tr('Web console')}
+                detail={<Text style={{ ...peerIdStyle, color: C.muted }}>{live()!.webUrl!}</Text>}
+                trailing={
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <SettingsButton label={tr('Open')} onPress={() => owner.openBuiltinWebUrl()} />
+                    <SettingsButton
+                      label={tr('Storage')}
+                      tone="quiet"
+                      onPress={() => owner.openBuiltinWebUrl('storage')}
+                    />
+                    <SettingsButton
+                      label={owner.copied() === 'webUrl' ? tr('Copied') : tr('Copy')}
+                      onPress={() => void owner.copy('webUrl', live()!.webUrl!)}
+                    />
+                  </View>
+                }
+              />
+            </If>
+            <If when={live()!.state === 'running' && !live()!.webUrl && live()!.serverUrl}>
+              <SettingsRow
+                label={tr('Server URL')}
+                detail={
+                  <Text style={{ ...peerIdStyle, color: C.muted }}>{live()!.serverUrl!}</Text>
+                }
                 trailing={
                   <SettingsButton
-                    label={tr('Remove')}
-                    disabled={disabled()}
-                    onPress={() => owner.removeRelay(relay().id)}
+                    label={owner.copied() === 'serverUrl' ? tr('Copied') : tr('Copy')}
+                    onPress={() => void owner.copy('serverUrl', live()!.serverUrl!)}
                   />
                 }
-              >
+              />
+            </If>
+
+            <If when={live()!.state === 'running' && live()!.adminToken}>
+              <SettingsRow
+                label={tr('Admin token')}
+                detail={
+                  <Text
+                    style={{
+                      ...peerIdStyle,
+                      color: C.muted,
+                      numberOfLines: 2,
+                      textOverflow: 'ellipsis',
+                    }}
+                  >
+                    {adminTokenShown() ? live()!.adminToken! : '••••••••••••••••'}
+                  </Text>
+                }
+                trailing={
+                  <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                    <SettingsButton
+                      label={adminTokenShown() ? tr('Hide') : tr('Show')}
+                      tone="quiet"
+                      onPress={() =>
+                        revealedAdminToken.set(adminTokenShown() ? null : live()!.adminToken!)
+                      }
+                    />
+                    <SettingsButton
+                      label={owner.copied() === 'adminToken' ? tr('Copied') : tr('Copy')}
+                      onPress={() => void owner.copy('adminToken', live()!.adminToken!)}
+                    />
+                  </View>
+                }
+              />
+            </If>
+
+            <SettingsRow
+              label={tr('Advanced server options')}
+              description={tr(
+                'Custom bind IP, ports, TLS certificates, QUIC, relay token, webhooks, and data directory.',
+              )}
+              trailing={
+                <SettingsButton
+                  label={showAdvanced() ? tr('Hide') : tr('Show')}
+                  tone="quiet"
+                  onPress={() => showAdvanced.set(!showAdvanced())}
+                />
+              }
+            />
+            <If when={showAdvanced()}>
+              <SettingsSelect
+                label={tr('Bind mode')}
+                value={form()!.bindMode}
+                disabled={disabled()}
+                choices={[
+                  { value: 'localOnly', title: tr('This computer only (127.0.0.1)') },
+                  { value: 'network', title: tr('Local network / VPN (0.0.0.0)') },
+                  { value: 'custom', title: tr('Custom IP address') },
+                ]}
+                change={(value) =>
+                  owner.setBuiltinBindMode(value as 'localOnly' | 'network' | 'custom')
+                }
+              />
+              <If when={form()!.bindMode !== 'localOnly'}>
+                <SettingsSelect
+                  label={tr('TLS & transport')}
+                  value={form()!.tlsMode}
+                  disabled={disabled()}
+                  choices={[
+                    { value: 'auto', title: tr('Auto self-signed HTTPS') },
+                    { value: 'custom', title: tr('Custom TLS certificate (PEM)') },
+                    { value: 'http', title: tr('Plain HTTP (no HTTPS)') },
+                  ]}
+                  change={(value) => owner.setBuiltinTlsMode(value as 'auto' | 'custom' | 'http')}
+                />
+                <If when={usesHttps() && form()!.tlsMode === 'custom'}>
+                  <SettingsInput
+                    label={tr('TLS certificate path')}
+                    placeholder="/path/to/fullchain.pem"
+                    value={form()!.tlsCertPath}
+                    disabled={disabled()}
+                    change={(tlsCertPath) => owner.editBuiltin({ tlsCertPath })}
+                  />
+                  <SettingsInput
+                    label={tr('TLS private key path')}
+                    placeholder="/path/to/privkey.pem"
+                    value={form()!.tlsKeyPath}
+                    disabled={disabled()}
+                    change={(tlsKeyPath) => owner.editBuiltin({ tlsKeyPath })}
+                  />
+                </If>
+              </If>
+              <SettingsInput
+                label={tr('Web & API port')}
+                placeholder="3341"
+                value={form()!.apiPort}
+                disabled={disabled()}
+                error={
+                  !validPort(form()!.apiPort)
+                    ? tr('Enter a port from 1 to 65535.')
+                    : samePort()
+                      ? tr('Web & API port and Relay port must be different.')
+                      : undefined
+                }
+                change={(apiPort) => owner.setBuiltinApiPort(apiPort)}
+              />
+              <SettingsInput
+                label={tr('Relay port')}
+                placeholder="3340"
+                value={form()!.relayPort}
+                disabled={disabled()}
+                error={
+                  !validPort(form()!.relayPort)
+                    ? tr('Enter a port from 1 to 65535.')
+                    : samePort()
+                      ? tr('Web & API port and Relay port must be different.')
+                      : undefined
+                }
+                change={(relayPort) => owner.setBuiltinRelayPort(relayPort)}
+              />
+              <SettingsSwitch
+                label={tr('Serve Web console')}
+                description={tr('Expose the built-in browser console and live chat UI on the API port.')}
+                checked={form()!.webEnabled}
+                disabled={disabled()}
+                onPress={() => owner.editBuiltin({ webEnabled: !form()!.webEnabled })}
+              />
+              <SettingsSwitch
+                label={tr('Mirror local conversations')}
+                description={tr(
+                  'Sync this computer’s conversations to the server’s offline mirror and search index.',
+                )}
+                checked={form()!.mirrorEnabled}
+                disabled={disabled()}
+                onPress={() => owner.editBuiltin({ mirrorEnabled: !form()!.mirrorEnabled })}
+              />
+              <If when={usesHttps()}>
                 <SettingsInput
-                  label={tr('Relay URL')}
-                  placeholder="https://relay.example.org"
-                  value={relay().url}
+                  label={tr('QUIC UDP port')}
+                  description={tr('Optional UDP port for QUIC address discovery.')}
+                  placeholder="7840"
+                  value={form()!.quicPort}
                   disabled={disabled()}
                   error={
-                    relay().url && owner.urlError(relay())
-                      ? tr('Enter an HTTP or HTTPS relay URL.')
+                    form()!.quicPort.trim() && !validPort(form()!.quicPort)
+                      ? tr('Enter a QUIC UDP port from 1 to 65535.')
                       : undefined
                   }
-                  change={(url) => owner.editRelay(relay().id, { url })}
+                  change={(quicPort) => owner.editBuiltin({ quicPort })}
                 />
-                <SettingsInput
-                  label={tr('QUIC port')}
-                  placeholder={tr('Optional')}
-                  value={relay().quicPort}
-                  disabled={disabled()}
-                  error={owner.portError(relay()) ? tr('Enter a port from 1 to 65535.') : undefined}
-                  change={(quicPort) => owner.editRelay(relay().id, { quicPort })}
-                />
-                <SettingsInput
-                  label={tr('TLS certificate SHA-256')}
-                  placeholder={tr('Optional')}
-                  value={relay().certSha256}
-                  disabled={disabled()}
-                  change={(certSha256) => owner.editRelay(relay().id, { certSha256 })}
-                />
-                <SettingsInput
-                  label={tr('TLS CA certificate path')}
-                  placeholder={tr('Optional')}
-                  value={relay().caDerPath}
-                  disabled={disabled()}
-                  change={(caDerPath) => owner.editRelay(relay().id, { caDerPath })}
-                />
+                <If when={form()!.tlsMode === 'auto'}>
+                  <SettingsInput
+                    label={tr('Extra TLS SANs')}
+                    description={tr(
+                      'Comma-separated extra DNS names or IP addresses embedded in the self-signed certificate.',
+                    )}
+                    placeholder="mac.local, 100.64.0.10"
+                    value={form()!.tlsSans}
+                    disabled={disabled()}
+                    change={(tlsSans) => owner.editBuiltin({ tlsSans })}
+                  />
+                </If>
                 <SettingsSelect
-                  label={tr('Relay Bearer token')}
-                  value={owner.relayAuth(relay())}
+                  label={tr('Relay auth token')}
+                  description={tr('Optional Bearer token required by HTTPS relay clients.')}
+                  value={owner.builtinRelayAuth()}
                   disabled={disabled()}
                   choices={[
                     {
                       value: 'keep',
-                      title: owner.hasSavedToken(relay()) ? tr('Keep saved token') : tr('No token'),
+                      title: owner.builtinHasSavedRelayToken()
+                        ? tr('Keep saved token')
+                        : tr('No token'),
                     },
-                    { value: 'replace', title: tr('Replace') },
-                    ...(owner.hasSavedToken(relay())
-                      ? [{ value: 'clear', title: tr('Clear') }]
+                    { value: 'replace', title: tr('Set new token') },
+                    ...(owner.builtinHasSavedRelayToken()
+                      ? [{ value: 'clear', title: tr('Remove token') }]
                       : []),
                   ]}
-                  change={(auth) =>
-                    owner.editRelay(relay().id, {
-                      auth: auth as 'keep' | 'clear' | 'replace',
-                      token: '',
-                    })
-                  }
+                  change={(value) => {
+                    const action = value as 'keep' | 'replace' | 'clear';
+                    owner.editBuiltin({
+                      relayAuthAction: action,
+                      relayAuthToken: action === 'replace' ? form()!.relayAuthToken : '',
+                    });
+                  }}
                 />
-                <If when={relay().auth === 'replace'}>
+                <If when={form()!.relayAuthAction === 'replace'}>
                   <SettingsInput
                     label={tr('New Bearer token')}
+                    placeholder={tr('Optional Bearer token')}
                     masked
-                    value={relay().token}
+                    value={form()!.relayAuthToken}
                     disabled={disabled()}
-                    change={(token) => owner.editRelay(relay().id, { token })}
+                    change={(relayAuthToken) => owner.editBuiltin({ relayAuthToken })}
                   />
                 </If>
-              </SettingsSection>
-            )}
-          </Each>
-        </If>
-        <If when={owner.actionError()}>
-          <SettingsProblem message={owner.actionError()} />
-        </If>
-        <Pairing owner={owner} />
-        <SettingsAnchor id="paired-devices">
-          <SettingsSection title={tr('Paired devices')}>
-            <If when={!owner.devices().length}>
-              <SettingsRow label={tr('No paired devices')} />
-            </If>
-            <Each of={owner.devices()} key={(device) => device.peerId}>
-              {(device) => (
+              </If>
+              <SettingsInput
+                label={tr('Additional web origins')}
+                description={tr(
+                  'Comma-separated http:// or https:// browser origins allowed by the Web gateway.',
+                )}
+                placeholder="https://maka.example.com"
+                value={form()!.webOrigins}
+                disabled={disabled()}
+                change={(webOrigins) => owner.editBuiltin({ webOrigins })}
+              />
+              <SettingsInput
+                label={tr('Notification webhook URL')}
+                description={tr('Optional HTTP/HTTPS endpoint for JSON notification POSTs.')}
+                placeholder="https://hooks.example.com/maka"
+                value={form()!.notifyWebhook}
+                disabled={disabled()}
+                change={(notifyWebhook) => owner.editBuiltin({ notifyWebhook })}
+              />
+              <SettingsInput
+                label={tr('Custom data directory')}
+                description={tr(
+                  'Leave empty to store server databases under this Root’s maka-server folder.',
+                )}
+                placeholder={tr('Default (<root>/maka-server)')}
+                value={form()!.stateDir}
+                disabled={disabled()}
+                change={(stateDir) => owner.editBuiltin({ stateDir })}
+              />
+
+              <If when={live()!.state === 'running' && live()!.certSha256}>
                 <SettingsRow
-                  label={device().label || tr('Unnamed device')}
+                  label={tr('TLS fingerprint')}
                   detail={
-                    <>
-                      <Text style={{ ...peerIdStyle, color: C.muted }}>
-                        {shortPeerId(device().peerId)}
-                      </Text>
-                      <Text style={{ ...captionTextStyle, color: C.muted }}>
-                        {[
-                          device().createdAt &&
-                            tr('Paired {time}', {
-                              time: messageDateTime(Date.parse(device().createdAt)),
-                            }),
-                          device().lastActiveAt &&
-                            tr('Last active {time}', {
-                              time: messageDateTime(Date.parse(device().lastActiveAt!)),
-                            }),
-                        ]
-                          .filter(Boolean)
-                          .join(' · ')}
-                      </Text>
-                    </>
+                    <Text style={{ ...peerIdStyle, color: C.muted }}>
+                      {shortPeerId(live()!.certSha256!)}
+                    </Text>
                   }
                   trailing={
                     <SettingsButton
-                      label={tr('Revoke')}
-                      tone="danger"
-                      disabled={owner.busy()}
-                      onPress={() => owner.confirmRevoke(device())}
+                      label={owner.copied() === 'certSha256' ? tr('Copied') : tr('Copy')}
+                      onPress={() => void owner.copy('certSha256', live()!.certSha256!)}
                     />
                   }
                 />
-              )}
-            </Each>
-          </SettingsSection>
-        </SettingsAnchor>
-      </SettingsBody>
+              </If>
+            </If>
+          </If>
+          <If when={owner.builtinError() || live()!.error}>
+            <SettingsRow
+              label={tr('Error')}
+              description={owner.builtinError() || live()!.error || undefined}
+              tone="danger"
+            />
+          </If>
+        </SettingsSection>
+      </SettingsAnchor>
+    </If>
+  );
+}
+
+function normalizeOrigin(url: string): string {
+  return url.trim().replace(/\/+$/, '');
+}
+
+function JoinServerSection({ owner }: Props) {
+  const showJoinAdvanced = signal(false);
+  const ext = () => owner.externalServer();
+  const externalClientUrl = () => owner.fleetServer()?.serverUrl ?? null;
+  const invalidMembership = () => owner.builtinStatus()?.blockedReason === 'invalidMembership';
+  const joinedExternal = () =>
+    Boolean(ext() || externalClientUrl() || invalidMembership());
+  const hostOnly = () => Boolean(ext() && !externalClientUrl());
+  const sameServer = () =>
+    Boolean(
+      ext() &&
+        externalClientUrl() &&
+        normalizeOrigin(ext()!.serverUrl) === normalizeOrigin(externalClientUrl()!),
+    );
+  const serverUrl = () => ext()?.serverUrl ?? externalClientUrl() ?? '';
+
+  const roleBadge = () => {
+    if (ext() && externalClientUrl()) {
+      return sameServer() ? tr('Host + Client') : tr('Host + Client (different servers)');
+    }
+    if (ext()) return tr('Host only');
+    return tr('Client only');
+  };
+  const roleDescription = () => {
+    if (ext() && externalClientUrl()) {
+      return sameServer()
+        ? tr('This computer is enrolled as a Host and connected as a Desktop client.')
+        : tr(
+            'This Host is enrolled on {hostServer}, while this Desktop client is connected to {clientServer}.',
+            { hostServer: ext()!.serverUrl, clientServer: externalClientUrl()! },
+          );
+    }
+    if (ext()) {
+      return tr(
+        'This computer is enrolled as a Host, but this Desktop app is not attached as a client yet. Paste a device invitation link below to connect.',
+      );
+    }
+    return tr('Connected as a Desktop client only (this computer is not exposed as a Host).');
+  };
+
+  return (
+    <SettingsSection
+      title={tr('Join Maka Server')}
+      note={tr(
+        'Paste a single invitation link to enroll this computer and immediately access all other computers on that server.',
+      )}
+    >
+      <If when={joinedExternal()}>
+        <SettingsRow
+          label={tr('Server URL')}
+          detail={
+            <Text style={{ ...peerIdStyle, color: C.muted }}>
+              {serverUrl() || tr('Invalid server membership')}
+            </Text>
+          }
+          trailing={
+            <SettingsButton
+              label={tr('Leave Server')}
+              tone="danger"
+              disabled={owner.joinBusy()}
+              onPress={owner.requestLeaveServer}
+            />
+          }
+        />
+        <If when={ext() || externalClientUrl()}>
+          <SettingsRow
+            label={tr('Role on this server')}
+            description={roleDescription()}
+            trailing={
+              <Text
+                style={{
+                  ...captionTextStyle,
+                  color: hostOnly() ? C.warning : C.success,
+                  fontWeight: fontWeights.medium,
+                }}
+              >
+                {roleBadge()}
+              </Text>
+            }
+          />
+        </If>
+        <If when={ext()}>
+          <SettingsRow
+            label={tr('Server sync')}
+            description={[
+              ext()!.mirrorEnabled ? tr('Offline mirror on') : tr('Offline mirror off'),
+              ext()!.configSyncEnabled ? tr('Shared config on') : tr('Shared config off'),
+            ].join(' · ')}
+          />
+        </If>
+      </If>
+
+      <If when={!joinedExternal() || hostOnly()}>
+        <SettingsInput
+          label={hostOnly() ? tr('Attach Desktop client (invitation link)') : tr('Invitation link')}
+          placeholder="maka://server/v1?url=…"
+          value={owner.joinInviteLink()}
+          disabled={owner.joinBusy()}
+          change={owner.setJoinInviteLink}
+        />
+        <If when={!hostOnly()}>
+          <SettingsSwitch
+            label={tr('Expose this computer as a Host')}
+            description={tr(
+              'Enroll this computer so your other devices can reach it, and connect this Desktop app in one step.',
+            )}
+            checked={owner.joinExposeAsHost()}
+            disabled={owner.joinBusy()}
+            onPress={() => owner.setJoinExposeAsHost(!owner.joinExposeAsHost())}
+          />
+        </If>
+        <SettingsInput
+          label={tr('Computer name (optional)')}
+          placeholder="MacBook Pro"
+          value={owner.joinDisplayName()}
+          disabled={owner.joinBusy()}
+          change={owner.setJoinDisplayName}
+        />
+        <SettingsRow
+          label={tr('Join options')}
+          trailing={
+            <SettingsButton
+              label={showJoinAdvanced() ? tr('Hide') : tr('Show')}
+              tone="quiet"
+              onPress={() => showJoinAdvanced.set(!showJoinAdvanced())}
+            />
+          }
+        />
+        <If when={showJoinAdvanced()}>
+          <If when={!hostOnly() && owner.joinExposeAsHost()}>
+            <SettingsSwitch
+              label={tr('Mirror local conversations')}
+              checked={!owner.joinNoMirror()}
+              disabled={owner.joinBusy()}
+              onPress={() => owner.setJoinNoMirror(!owner.joinNoMirror())}
+            />
+            <SettingsSwitch
+              label={tr('Adopt shared server configuration')}
+              checked={!owner.joinNoConfigSync()}
+              disabled={owner.joinBusy()}
+              onPress={() => owner.setJoinNoConfigSync(!owner.joinNoConfigSync())}
+            />
+          </If>
+          <SettingsSwitch
+            label={tr('Allow plain HTTP (VPN / Tailscale only)')}
+            checked={owner.joinAllowInsecureHttp()}
+            disabled={owner.joinBusy()}
+            onPress={() => owner.setJoinAllowInsecureHttp(!owner.joinAllowInsecureHttp())}
+          />
+        </If>
+        <SettingsRow
+          label=""
+          trailing={
+            <SettingsButton
+              label={
+                owner.joinBusy()
+                  ? tr('Joining…')
+                  : hostOnly()
+                    ? tr('Connect Desktop client')
+                    : tr('Join Maka Server')
+              }
+              disabled={owner.joinBusy() || !owner.joinInviteLink().trim()}
+              onPress={() => void owner.joinServer()}
+            />
+          }
+        />
+      </If>
+
+      <If when={owner.joinError()}>
+        <SettingsRow label={tr('Error')} description={owner.joinError()} tone="danger" />
+      </If>
+      <If when={owner.joinNotice()}>
+        <SettingsRow label={tr('Notice')} description={owner.joinNotice()} />
+      </If>
+    </SettingsSection>
+  );
+}
+
+function ServerMembersSection({ owner, scope }: Props & { scope: ServerScope }) {
+  const dir = () => owner.directoryFor(scope);
+  const dirError = () => owner.directoryErrorFor(scope);
+  const canRevoke = () => owner.canRevokeServerMembers(scope);
+  const selfPeerId = () => owner.fleetServer()?.devicePeerId ?? '';
+  const hostNameFor = (rootId: string) =>
+    dir()?.hosts.find((h) => h.rootId === rootId)?.displayName ?? null;
+
+  return (
+    <If when={dir() || dirError()}>
+      <SettingsSection title={tr('Computers & devices on this server')}>
+        <If when={dirError()}>
+          <SettingsRow
+            label={tr('Error')}
+            description={dirError()!}
+            tone="danger"
+            trailing={
+              <SettingsButton
+                label={tr('Retry')}
+                disabled={owner.anyBusy()}
+                onPress={owner.refresh}
+              />
+            }
+          />
+        </If>
+        <If when={dir()}>
+          <If when={dir()!.hosts.length === 0}>
+            <SettingsRow label={tr('No computers enrolled yet.')} />
+          </If>
+          <Each of={dir()!.hosts} key={(item) => item.rootId}>
+            {(item) => (
+              <SettingsRow
+                label={item().displayName}
+                description={[
+                  item().online ? tr('Online') : tr('Offline'),
+                  shortPeerId(item().rootId),
+                ].join(' · ')}
+                trailing={
+                  <If when={canRevoke()}>
+                    <SettingsButton
+                      label={tr('Revoke')}
+                      tone="danger"
+                      disabled={owner.serverRevokeBusy()}
+                      onPress={() =>
+                        owner.requestServerRevoke({
+                          kind: 'host',
+                          scope,
+                          instanceId: dir()!.instanceId,
+                          rootId: item().rootId,
+                          displayName: item().displayName,
+                        })
+                      }
+                    />
+                  </If>
+                }
+              />
+            )}
+          </Each>
+          <Each of={dir()!.devices} key={(item) => item.peerId}>
+            {(item) => {
+              const isSelf = () => item().peerId === selfPeerId();
+              return (
+                <SettingsRow
+                  label={item().displayName}
+                  description={[
+                    item().role === 'control' ? tr('Control') : tr('Device'),
+                    isSelf()
+                      ? tr('This computer')
+                      : item().hostRootId && hostNameFor(item().hostRootId!)
+                        ? hostNameFor(item().hostRootId!)!
+                        : shortPeerId(item().peerId),
+                  ].join(' · ')}
+                  trailing={
+                    <If when={canRevoke() && !isSelf()}>
+                      <SettingsButton
+                        label={tr('Revoke')}
+                        tone="danger"
+                        disabled={owner.serverRevokeBusy()}
+                        onPress={() =>
+                          owner.requestServerRevoke({
+                            kind: 'device',
+                            scope,
+                            instanceId: dir()!.instanceId,
+                            peerId: item().peerId,
+                            displayName: item().displayName,
+                          })
+                        }
+                      />
+                    </If>
+                  }
+                />
+              );
+            }}
+          </Each>
+        </If>
+      </SettingsSection>
     </If>
   );
 }
@@ -368,104 +1361,82 @@ function Pairing({ owner }: Props) {
   const code = () => owner.activeInvite()?.qr;
   const active = owner.activeInvite;
   const moduleSize = () => Math.max(2, Math.min(5, Math.floor(320 / ((code()?.length ?? 0) + 8))));
-  const side = () => ((code()?.length ?? 0) + 8) * moduleSize();
+  const remaining = () => {
+    const seconds = owner.secondsLeft();
+    return seconds >= 60
+      ? tr('{minutes}m {seconds}s remaining', {
+          minutes: String(Math.floor(seconds / 60)),
+          seconds: String(seconds % 60),
+        })
+      : tr('{seconds}s remaining', { seconds: String(seconds) });
+  };
   return (
     <SettingsAnchor id="pair-new-device">
-      <SettingsSection title={tr('Pair new device')}>
-        <If when={owner.sas()}>
-          <SettingsRow
-            label={tr('SAS verification code')}
-            description={tr('Confirm only if this code matches the one on your phone.')}
-            trailing={
-              <View
-                style={{
-                  backgroundColor: C.cardRaised,
-                  borderRadius: 8,
-                  paddingHorizontal: 14,
-                  paddingVertical: 8,
-                }}
-              >
-                <Text
-                  style={{
-                    color: C.text,
-                    fontFamily: 'monospace',
-                    fontVariant: ['tabular-nums'],
-                    fontSize: 24,
-                    fontWeight: '600',
-                    letterSpacing: 3,
-                  }}
-                >
-                  {owner.sas()?.sas}
-                </Text>
-              </View>
-            }
+      <SettingsRow
+        label={
+          owner.pairing().kind === 'expired' ? tr('Pairing link expired') : tr('Pair new device')
+        }
+        description={
+          !owner.canPair() ? tr('Connect to a relay before pairing a device.') : undefined
+        }
+        trailing={
+          <SettingsButton
+            label={owner.pairing().kind !== 'idle' ? tr('Regenerate') : tr('Pair device')}
+            disabled={!owner.canPair() || owner.busy()}
+            onPress={owner.pair}
           />
-        </If>
+        }
+      />
+      <If when={active()}>
         <SettingsRow
-          label={
-            owner.pairing().kind === 'expired' ? tr('Pairing link expired') : tr('Pairing link')
-          }
-          detail={
-            <If when={active()}>
-              <Text style={{ ...captionTextStyle, color: C.muted, fontVariant: ['tabular-nums'] }}>
-                {tr('Expires in {seconds}s', { seconds: owner.secondsLeft() })}
-              </Text>
-            </If>
-          }
-          description={
-            !owner.canPair() ? tr('Connect to a relay before pairing a device.') : undefined
-          }
+          label={tr('Pairing link')}
+          description={remaining()}
           trailing={
             <SettingsButton
-              label={owner.pairing().kind !== 'idle' ? tr('Regenerate') : tr('Pair device')}
-              tone="primary"
-              disabled={!owner.canPair() || owner.busy()}
-              onPress={owner.pair}
+              label={owner.copied() === 'invite' ? tr('Copied') : tr('Copy pairing link')}
+              onPress={() => void owner.copy('invite', owner.activeInvite()!.uri)}
             />
           }
         />
-        <If when={active()}>
-          <SettingsRow
-            label={tr('Scan with the Maka app')}
-            description={
-              !code() ? tr('This link is too long for a QR code. Copy it instead.') : undefined
-            }
-            trailing={
-              <SettingsButton
-                label={owner.copied() === 'invite' ? tr('Copied') : tr('Copy pairing link')}
-                onPress={() => owner.copy('invite', owner.activeInvite()!.uri)}
-              />
-            }
-          />
-          <If when={code()}>
-            <View style={{ alignItems: 'center', paddingVertical: 16 }}>
-              <RowLine />
-              <View
-                style={{ borderRadius: 8, overflow: 'hidden', borderWidth: 1, borderColor: C.line }}
-              >
-                <Canvas
-                  accessibilityElementsHidden
-                  style={{ width: side(), height: side() }}
-                  draw={(ctx) => {
-                    const matrix = code();
-                    if (!matrix) return;
-                    const unit = moduleSize();
-                    // QR optical colors are data, independent of the window appearance.
-                    ctx.fillStyle = '#fff';
-                    ctx.fillRect(0, 0, side(), side());
-                    ctx.fillStyle = '#000';
-                    matrix.forEach((row, y) =>
-                      row.forEach((dark, x) => {
-                        if (dark) ctx.fillRect((x + 4) * unit, (y + 4) * unit, unit, unit);
-                      }),
-                    );
-                  }}
-                />
-              </View>
-            </View>
-          </If>
+        <If when={code()}>
+          <View style={{ alignItems: 'center', paddingVertical: 8 }}>
+            <Canvas
+              accessibilityElementsHidden
+              style={{
+                width: (code()!.length + 8) * moduleSize(),
+                height: (code()!.length + 8) * moduleSize(),
+              }}
+              draw={(ctx) => {
+                const grid = code();
+                if (!grid) return;
+                const size = moduleSize();
+                const total = (grid.length + 8) * size;
+                ctx.fillStyle = '#ffffff';
+                ctx.fillRect(0, 0, total, total);
+                ctx.fillStyle = '#111111';
+                for (let y = 0; y < grid.length; y++) {
+                  for (let x = 0; x < grid.length; x++) {
+                    if (grid[y]![x]) {
+                      ctx.fillRect((x + 4) * size, (y + 4) * size, size, size);
+                    }
+                  }
+                }
+              }}
+            />
+          </View>
         </If>
-      </SettingsSection>
+      </If>
+      <If when={owner.sas()}>
+        <SettingsRow
+          label={tr('Verification code')}
+          description={tr('Confirm this code matches on the new device.')}
+          trailing={
+            <Text style={{ fontSize: fontSizes.body, fontWeight: fontWeights.medium, color: C.text }}>
+              {owner.sas()!.sas}
+            </Text>
+          }
+        />
+      </If>
     </SettingsAnchor>
   );
 }

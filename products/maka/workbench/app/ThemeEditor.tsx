@@ -79,6 +79,7 @@ import {
   useSettingsWide,
 } from './SettingsPage';
 import { errorText, renderText } from './text';
+import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
 import { Specimen } from './ThemeSpecimen';
 import {
   C,
@@ -87,8 +88,10 @@ import {
   defaultColors,
   floatingStyle,
   lineWidth,
+  PILL,
   radius,
   secondaryTextStyle,
+  stateLayer,
 } from './ui';
 
 export const lookLabel = (id: LookId) =>
@@ -209,11 +212,11 @@ export function ThemeEditor() {
         />
       </SettingsSection>
       <SettingsSection title={tr('Presets')}>
-        <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 12, padding: 12 }}>
+        <SettingsPresetGrid>
           <Each of={lookIds} key={(id) => id}>
             {(id) => <PresetCard id={id()} />}
           </Each>
-        </View>
+        </SettingsPresetGrid>
       </SettingsSection>
       <If when={layout().kind === 'inline'}>
         <SettingsSection title={tr('Preview')}>
@@ -253,7 +256,7 @@ export function ThemeEditor() {
             paddingTop: 12,
             paddingBottom: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
           }}
         >
           <View style={settingsColumnStyle()}>
@@ -432,24 +435,12 @@ function PresetCard(props: { id: LookId }) {
   const corner = (n: number) => scaledRadius(n, shapeValue(preset, 'radius'));
   const selected = () => appearance.shown().base === props.id;
   return (
-    <Button
-      accessibilityLabel={lookLabel(props.id)}
+    <SettingsPreset
+      label={lookLabel(props.id)}
       selected={selected()}
       onPress={() => appearance.choosePreset(props.id)}
-      style={{ width: 112, gap: 6, alignItems: 'center' }}
     >
-      <View
-        style={{
-          width: 112,
-          height: 72,
-          flexDirection: 'row',
-          borderRadius: radius(8),
-          overflow: 'hidden',
-          borderWidth: 2,
-          borderColor: selected() ? C.accent : C.line,
-          backgroundColor: colors().background,
-        }}
-      >
+      <View style={{ flex: 1, flexDirection: 'row', backgroundColor: colors().background }}>
         <View style={{ width: 28, backgroundColor: tokens().sidebar }} />
         <View style={{ flex: 1, padding: 8, gap: 5, backgroundColor: colors().background }}>
           <View
@@ -483,10 +474,7 @@ function PresetCard(props: { id: LookId }) {
           </View>
         </View>
       </View>
-      <Text style={{ ...captionTextStyle, color: selected() ? C.text : C.secondary }}>
-        {lookLabel(props.id)}
-      </Text>
-    </Button>
+    </SettingsPreset>
   );
 }
 
@@ -592,11 +580,11 @@ function ColorWell(props: {
               gap: 8,
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
           >
             <Text style={{ ...captionTextStyle, ...codeTextStyle, color: C.secondary }}>
               {props.value}

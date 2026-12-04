@@ -90,7 +90,6 @@ export function ReviewDetailScreen(props: {
         'agent',
         'interaction',
         { sessionId: props.item.sessionId, requestId: props.item.requestId },
-        undefined,
         props.item.rootId,
       );
       if (
@@ -146,7 +145,7 @@ export function ReviewDetailScreen(props: {
   const controls = () => approvalControls(req());
 
   const submitAnswer = async (payload: Record<string, unknown>) => {
-    if (isResolvedRemotely() || busy()) return;
+    if (isResolvedRemotely() || busy() || (questions() && !draft.canSubmit())) return;
     const result = await respondInboxItem(props.item, payload);
     if (result) {
       const request = req();
@@ -368,7 +367,7 @@ export function ReviewDetailScreen(props: {
                 variant="glassPrimary"
                 compact
                 minHeight={spacing.rowMinHeight}
-                disabled={busy()}
+                disabled={busy() || !draft.canSubmit()}
                 onPress={() => void submitAnswer(draft.answer(questions()!.length))}
               />
             </If>

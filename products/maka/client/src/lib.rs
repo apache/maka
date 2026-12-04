@@ -18,7 +18,13 @@
  */
 
 //! View-independent Maka calls. The launcher retains this scope until `close` succeeds.
+mod fleet;
 mod journal;
+pub use fleet::{
+    BuiltinAttachState, FleetClient, FleetServerStatus, PendingRootMutation, RootConnectionState,
+    RootInfo, RootKind, RootMutation, RootScope, RootSubscription, ScopedDirectorySnapshot,
+    ServerScope, WebSocketRoot,
+};
 pub use journal::{
     Draft, DraftAttachment, DraftEdit, DraftKey, DraftReference, Journal, Operation, RecentModel,
     RecentWorkspace, UploadReference,
@@ -36,6 +42,8 @@ use maka_plugin_core::{
     deployment::DeploymentRef,
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
+pub use maka_remote_client::{InvalidRootId, MirrorRequest, RootId, ServerEnrollment};
+pub use maka_remote_client::{SLEEP_WATCH_TICK, sleep_resume_detected};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -76,6 +84,7 @@ const CONTROL_METHODS: &[&str] = &[
     "openBot",
     "changeGoal",
     "schedule",
+    "testScheduleScript",
     "project",
     "githubSubmitReview",
     "githubReplyComment",
@@ -133,9 +142,8 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "selectWorkspace"
                     | "manageMcpServer"
                     | "setProjectMcpDecision"
-                    | "createPreset"
-                    | "updatePreset"
-                    | "deletePreset"
+                    | "saveRole"
+                    | "deleteRole"
                     | "changeMemory"
                     | "reconcileMemories"
                     | "extractMemories"
@@ -390,6 +398,10 @@ impl Client {
     /// It does not authorize replaying any request made through this scope.
     pub fn binding_retired(&self) -> bool {
         self.0.binding_retired.load(Ordering::Acquire)
+    }
+
+    pub fn same_admission(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
     }
 
     pub fn source(&self) -> &DeploymentRef {
@@ -1215,6 +1227,7 @@ impl Client {
                 !matches!(
                     operation.method.as_str(),
                     "predictNextMessage"
+                        | "testScheduleScript"
                         | "githubSubmitReview"
                         | "githubReplyComment"
                         | "githubCommentPullRequest"
@@ -2043,17 +2056,16 @@ mod fork_position_tests {
 }
 
 #[cfg(test)]
-mod preset_settings_tests {
+mod role_settings_tests {
     use super::*;
 
     #[tokio::test]
-    async fn pending_preset_settings_survive_reopen_and_fence_repeated_writes() {
+    async fn pending_role_settings_survive_reopen_and_fence_repeated_writes() {
         for method in [
             "manageMcpServer",
             "setProjectMcpDecision",
-            "createPreset",
-            "updatePreset",
-            "deletePreset",
+            "saveRole",
+            "deleteRole",
             "changeMemory",
             "reconcileMemories",
             "extractMemories",

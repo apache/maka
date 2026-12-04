@@ -24,11 +24,13 @@ pub mod websocket;
 #[cfg(feature = "host")]
 pub mod host;
 #[cfg(feature = "relay-server")]
+pub mod maka_server;
+#[cfg(feature = "relay-server")]
 pub mod server;
 
 pub use peer::{
     HOST_ALPN, PathSummary, PeerAccessRevoked, PeerConnection, PeerEndpoint, PeerStream, Relay,
-    RelayAuthRejected,
+    RelayAuthRejected, SLEEP_WATCH_TICK, sleep_resume_detected,
 };
 pub use tls::TlsTrust;
 

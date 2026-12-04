@@ -22,15 +22,49 @@ import type {
   AgentRoomMessage,
   AgentSession,
   OperationReply,
+  RoleLocation,
+  RolePermissions,
+  RoleWorkspace,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import type { RoleSummary } from './roleSettingsState';
+
+type RootName = { rootId: string; name: string };
+
+export function roomRootLabel(roots: readonly RootName[], rootId: string): string {
+  const name = roots.find((root) => root.rootId === rootId)?.name.trim();
+  if (name && name !== rootId) return name;
+  return rootId.length > 12 ? rootId.slice(0, 12) + '…' : rootId;
+}
+
+const qualifiedSessionPrefix = 'maka://root/';
+const qualifiedSessionPattern = /^(?:maka:\/\/root\/)([a-f0-9]{64})\/session\/([A-Za-z0-9_-]+)$/;
+
+export function qualifiedRoomSession(id: string) {
+  const match = qualifiedSessionPattern.exec(id);
+  return match ? { rootId: match[1]!, sessionId: match[2]! } : undefined;
+}
+
+export function roomSessionId(sessionId: string, rootId?: string | null): string {
+  return rootId ? `${qualifiedSessionPrefix}${rootId}/session/${sessionId}` : sessionId;
+}
+
+export function roomMemberId(member: Pick<AgentRoomMember, 'sessionId' | 'rootId'>): string {
+  return roomSessionId(member.sessionId, member.rootId);
+}
 
 export function roomAuthorSession(message: AgentRoomMessage): string | null {
-  return message.author.kind === 'session' ? message.author.execution.sessionId : null;
+  const author = message.author;
+  switch (author.kind) {
+    case 'human':
+      return null;
+    case 'session':
+      return author.execution.sessionId;
+    case 'remote':
+      return roomSessionId(author.sessionId, author.rootId);
+  }
 }
 
 export function sameRoomAuthor(a: AgentRoomMessage, b: AgentRoomMessage): boolean {
-  if (a.author.kind !== b.author.kind) return false;
-  if (a.author.kind === 'human') return true;
   return roomAuthorSession(a) === roomAuthorSession(b);
 }
 
@@ -85,7 +119,17 @@ export function formatInlineMention(
 ): string {
   const clean = escapeMentionLabel(title.trim() || sessionId);
   const marker = kind === 'room' ? '#' : '@';
-  return `[${marker}${clean}](maka://session/${sessionId}) `;
+  return `[${marker}${clean}](${sessionLink(sessionId)}) `;
+}
+
+function sessionLink(id: string): string {
+  return id.startsWith(qualifiedSessionPrefix) ? id : `maka://session/${id}`;
+}
+
+/** Format an inline clickable Role mention token for Room auto-spawn or delegation. */
+export function formatInlineRoleMention(slug: string, name: string): string {
+  const clean = escapeMentionLabel(name.trim() || slug);
+  return `[@${clean}](maka://role/${slug}) `;
 }
 
 export type RoomMentionChoice =
@@ -99,10 +143,22 @@ export type RoomMentionChoice =
       kind: 'agent';
       id: string;
       title: string;
-      presetName?: string | null;
+      roleName?: string | null;
+      roleSlug?: string | null;
       workspacePath: string;
       activity: 'idle' | 'working' | 'waiting';
       isMember: boolean;
+    }
+  | {
+      kind: 'role';
+      id: string;
+      slug: string;
+      location: RoleLocation;
+      title: string;
+      description?: string | null;
+      backendLabel?: string | null;
+      permissions: RolePermissions;
+      workspace: RoleWorkspace;
     }
   | {
       kind: 'room';
@@ -111,25 +167,33 @@ export type RoomMentionChoice =
       workspacePath: string;
     };
 
-/** Build grouped @-picker choices for a Room: room members, other rooms, and other conversations. */
+/** Build grouped @-picker choices for a Room: room members, available roles, other rooms, and other conversations. */
 export function buildRoomMentionChoices(options: {
   roomId: string;
   members: readonly AgentRoomMember[];
   sessions: readonly AgentSession[];
+  roles?: readonly RoleSummary[];
   alreadyMentioned: ReadonlySet<string>;
+  alreadyMentionedRoles?: ReadonlySet<string>;
   query: string;
   allLabel: string;
   allKeywords: readonly string[];
   sectionLimit?: number;
+  name?(id: string): string;
 }): RoomMentionChoice[] {
   const limit = options.sectionLimit ?? 8;
   const needle = options.query.trim().toLowerCase();
   const activeMembers = options.members.filter(
-    (member) => !member.unavailable && !member.archived && member.sessionId !== options.roomId,
+    (member) => !member.unavailable && !member.archived && roomMemberId(member) !== options.roomId,
   );
-  const memberIds = new Set(activeMembers.map((member) => member.sessionId));
+  const memberIds = new Set(activeMembers.map(roomMemberId));
+  const activeRoleSlugs = new Set(
+    activeMembers
+      .map((member) => member.roleSlug)
+      .filter((slug): slug is string => Boolean(slug)),
+  );
   const unmentionedMembers = activeMembers.filter(
-    (m) => !options.alreadyMentioned.has(m.sessionId),
+    (m) => !options.alreadyMentioned.has(roomMemberId(m)),
   );
   const rows: RoomMentionChoice[] = [];
 
@@ -140,27 +204,64 @@ export function buildRoomMentionChoices(options: {
     rows.push({
       kind: 'all',
       id: '__all__',
-      ids: unmentionedMembers.map((m) => m.sessionId),
+      ids: unmentionedMembers.map(roomMemberId),
       title: options.allLabel,
     });
   }
 
   for (const member of unmentionedMembers) {
+    const id = roomMemberId(member);
+    const title = member.rootId ? (options.name?.(id) ?? member.title) : member.title;
     if (
       !needle ||
-      member.title.toLowerCase().includes(needle) ||
-      (member.presetName?.toLowerCase().includes(needle) ?? false)
+      title.toLowerCase().includes(needle) ||
+      (member.roleName?.toLowerCase().includes(needle) ?? false) ||
+      (member.roleSlug?.toLowerCase().includes(needle) ?? false)
     ) {
       rows.push({
         kind: 'agent',
-        id: member.sessionId,
-        title: member.title,
-        presetName: member.presetName,
+        id,
+        title,
+        roleName: member.roleName,
+        roleSlug: member.roleSlug,
         workspacePath: member.workspacePath,
         activity: member.activity,
         isMember: true,
       });
     }
+  }
+
+  const seenRoles = new Set<string>();
+  let roleCount = 0;
+  for (const role of options.roles ?? []) {
+    if (
+      role.overridden ||
+      role.availability.kind !== 'available' ||
+      activeRoleSlugs.has(role.slug) ||
+      options.alreadyMentionedRoles?.has(role.slug) ||
+      seenRoles.has(role.slug)
+    )
+      continue;
+    if (
+      needle &&
+      !role.name.toLowerCase().includes(needle) &&
+      !role.slug.toLowerCase().includes(needle) &&
+      !(role.description?.toLowerCase().includes(needle) ?? false)
+    )
+      continue;
+    seenRoles.add(role.slug);
+    rows.push({
+      kind: 'role',
+      id: `role:${role.slug}`,
+      slug: role.slug,
+      location: role.location,
+      title: role.name,
+      description: role.description ?? null,
+      backendLabel: role.backendDisplay?.label ?? null,
+      permissions: role.permissions,
+      workspace: role.workspace,
+    });
+    if (++roleCount >= limit) break;
   }
 
   const seenRooms = new Set<string>();
@@ -200,7 +301,8 @@ export function buildRoomMentionChoices(options: {
       kind: 'agent',
       id: session.id,
       title: session.title,
-      presetName: session.appliedPreset?.name ?? null,
+      roleName: session.appliedRole?.name ?? null,
+      roleSlug: session.appliedRole?.slug ?? null,
       workspacePath: session.workspace.path,
       activity: session.activity,
       isMember: false,
@@ -211,14 +313,18 @@ export function buildRoomMentionChoices(options: {
   return rows;
 }
 
-const INLINE_MENTION_RE = /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka:\/\/session\/([A-Za-z0-9_-]+)\)/g;
+const INLINE_MENTION_RE =
+  /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\((?:maka:\/\/session\/([A-Za-z0-9_-]+)|(maka:\/\/root\/[a-f0-9]{64}\/session\/[A-Za-z0-9_-]+))\)/g;
+
+const INLINE_ROLE_MENTION_RE =
+  /\[@(?:\\[^\r\n]|[^\]\\\r\n])+\]\(maka:\/\/role\/([a-z0-9][a-z0-9_-]*)\)/g;
 
 /** Extract deduplicated Agent session IDs referenced via inline [@Title](maka://session/<id>) tokens. */
 export function extractInlineMentionIds(text: string): string[] {
   const ids: string[] = [];
   const seen = new Set<string>();
   for (const match of text.matchAll(INLINE_MENTION_RE)) {
-    const id = match[1];
+    const id = match[1] ?? match[2];
     if (id && !seen.has(id)) {
       seen.add(id);
       ids.push(id);
@@ -227,13 +333,40 @@ export function extractInlineMentionIds(text: string): string[] {
   return ids;
 }
 
-/** Remove all inline mention tokens targeting a given sessionId from draft text. */
-export function stripInlineMention(text: string, sessionId: string): string {
-  const escapedId = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+/** Extract deduplicated Role slugs referenced via inline [@Role](maka://role/<slug>) tokens. */
+export function extractInlineRoleMentions(text: string): string[] {
+  const slugs: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(INLINE_ROLE_MENTION_RE)) {
+    const slug = match[1];
+    if (slug && !seen.has(slug)) {
+      seen.add(slug);
+      slugs.push(slug);
+    }
+  }
+  return slugs;
+}
+
+/** Replace inline [@...](maka://role/<slug>) tokens with concrete [@Title](maka://session/<id>) links. */
+export function replaceInlineRoleMention(
+  text: string,
+  slug: string,
+  sessionId: string,
+  title: string,
+): string {
+  const escapedSlug = slug.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   const re = new RegExp(
-    `\\[@(?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka://session/${escapedId}\\) ?`,
+    '\\[@(?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(maka:\\/\\/role\\/' + escapedSlug + '\\)',
     'g',
   );
+  const replacement = formatInlineMention(sessionId, title, 'agent').trimEnd();
+  return text.replace(re, replacement);
+}
+
+/** Remove all inline mention tokens targeting a given sessionId from draft text. */
+export function stripInlineMention(text: string, sessionId: string): string {
+  const escapedId = sessionLink(sessionId).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`\\[@(?:\\\\[^\\r\\n]|[^\\]\\\\\\r\\n])+\\]\\(${escapedId}\\) ?`, 'g');
   return text.replace(re, '');
 }
 
@@ -254,15 +387,17 @@ export function roomTextNeedsMarkdown(text: string): boolean {
   return /[#*_~`\[\]<>!\\&@$]|^(?: {4}|\t)|^\s*(?:[-+=]|\d+[.)])|https?:|www\./i.test(text);
 }
 
+// One lightness and a moderate chroma (OKLCH L 0.54, C 0.08) around the hue wheel, so no
+// avatar shouts over the cool neutrals; white initials read at >= 4.8:1 on each.
 const AVATAR_PALETTE = [
-  '#4F7CAC',
-  '#7A68C8',
-  '#3D8B74',
-  '#C47D3B',
-  '#B65A7D',
-  '#4E8899',
-  '#7D8B3D',
-  '#9A63B5',
+  '#49729c', // blue
+  '#65699d', // indigo
+  '#3c7d63', // green
+  '#8f653a', // amber
+  '#905b79', // plum
+  '#287b88', // teal
+  '#985c57', // clay
+  '#7d6192', // violet
 ] as const;
 
 /** Deterministic accent color for an Agent session avatar in Rooms. */

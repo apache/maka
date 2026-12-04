@@ -33,6 +33,7 @@ import {
   controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  fontWeights,
 } from './ui';
 
 const applicationId = (scope: GrantScope) =>
@@ -80,7 +81,7 @@ export function createComputerAppControls(access: ComposerComputerAccess, height
                 <View style={{ gap: 4 }}>
                   <Text
                     style={[
-                      { ...bodyTextStyle, color: C.text, fontWeight: '600' },
+                      { ...bodyTextStyle, color: C.text, fontWeight: fontWeights.medium },
                       { userSelect: 'text' },
                     ]}
                   >

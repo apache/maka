@@ -57,19 +57,15 @@ const statusByHost = signal<Record<string, InboxStatus>>({});
 const busyKeys = signal<Record<string, boolean>>({});
 let initialized = false;
 
-export const inboxLoading = computed(() =>
-  connectedHosts().some(({ host, connection }) => {
-    const status = statusByHost()[host.rootId];
-    return hasAgentEndpoint(connection) && (!status || status.sync.kind === 'loading');
-  }),
-);
-export const inboxError = computed(() => {
-  for (const { sync, watchError } of Object.values(statusByHost())) {
-    if (watchError) return watchError;
-    if (sync.kind === 'failed') return sync.error;
-  }
-  return null;
-});
+export function hostInboxSync(rootId: string) {
+  if (!hasAgentEndpoint(activeHostInfo(rootId))) return { kind: 'idle' } as const;
+  const status = statusByHost()[rootId];
+  if (status?.sync.kind === 'failed') return status.sync;
+  if (status?.watchError) return { kind: 'failed', error: status.watchError } as const;
+  return status?.sync.kind === 'ready'
+    ? ({ kind: 'idle' } as const)
+    : ({ kind: 'syncing' } as const);
+}
 
 export const allInboxItems = computed<InboxItem[]>(() => {
   const map = itemsByHost();
@@ -155,7 +151,9 @@ function enqueueInbox(host: InboxHost, hint: string | null) {
 
 export function refreshHostInbox(rootId: string) {
   const host = inboxHosts.get(rootId);
-  if (host) enqueueInbox(host, null);
+  if (!host) return;
+  startWatch(host);
+  enqueueInbox(host, null);
 }
 
 async function drainInbox(host: InboxHost) {
@@ -168,13 +166,17 @@ async function drainInbox(host: InboxHost) {
     if (hint !== null && hint === host.syncedRevision) continue;
     const flight: NonNullable<InboxHost['flight']> = { hint, dismissed: new Set() };
     host.flight = flight;
+    setStatus(host, { sync: { kind: 'loading' } });
     try {
       const catalog = await readCatalog(rootId, 'needs_you', () => current(host), {
         kind: 'head',
       });
       if (!catalog || !current(host)) return;
       flight.revision = catalog.revision;
-      if (hint !== null && catalog.revision === host.syncedRevision) continue;
+      if (hint !== null && catalog.revision === host.syncedRevision) {
+        setStatus(host, { sync: { kind: 'ready' } });
+        continue;
+      }
       const results = await readInboxItems(host, catalog.sessions);
       if (!current(host)) return;
       itemsByHost.update((prev) => ({
@@ -205,7 +207,7 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
         const pending = await hostQuery<{
           revision: number;
           entries: AgentInteractionSummary[];
-        }>('agent', 'pendingInteractions', { sessionId: session.id }, undefined, rootId);
+        }>('agent', 'pendingInteractions', { sessionId: session.id }, rootId);
         if (!current(host)) return;
         if (!pending?.entries?.length) return;
         const items: InboxItem[] = [];
@@ -215,7 +217,6 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
             'agent',
             'interaction',
             { sessionId: session.id, requestId: summary.requestId },
-            undefined,
             rootId,
           );
           if (!current(host)) return;
@@ -245,13 +246,6 @@ async function readInboxItems(host: InboxHost, sessions: AgentSession[]) {
     }
   }
   return results;
-}
-
-export function refreshAllInbox() {
-  for (const host of inboxHosts.values()) {
-    startWatch(host);
-    enqueueInbox(host, null);
-  }
 }
 
 export function dismissInboxRequest(rootId: string, sessionId: string, requestId: string) {

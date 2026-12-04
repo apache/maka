@@ -26,18 +26,21 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
+  actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlDisabledStyle,
   controlStyle,
-  floatingShadow,
+  floatingElevation,
   lineWidth,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
+  fontWeights,
 } from './ui';
 
 const MAX_INPUT_HEIGHT = 88;
@@ -97,8 +100,8 @@ export function StageFloatingComposer(props: {
         borderRadius: radius(16),
         backgroundColor: C.floating,
         borderWidth: lineWidth(),
-        borderColor: C.line,
-        boxShadow: floatingShadow(`0 8px 24px ${C.shadow}`),
+        borderColor: C.lineSoft,
+        boxShadow: floatingElevation(),
         overflow: 'hidden',
       }}
     >
@@ -168,7 +171,7 @@ export function StageFloatingComposer(props: {
               {
                 ...captionTextStyle,
                 color: C.text,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
                 flexShrink: 1,
                 minWidth: 0,
               },
@@ -208,7 +211,7 @@ export function StageFloatingComposer(props: {
             minHeight: 0,
             flexShrink: 1,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             paddingHorizontal: 8,
             paddingVertical: 4,
             backgroundColor: C.panel,
@@ -233,7 +236,7 @@ export function StageFloatingComposer(props: {
         <View
           style={{
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             paddingHorizontal: 12,
             paddingVertical: 8,
             flexDirection: 'row',
@@ -248,11 +251,11 @@ export function StageFloatingComposer(props: {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.floatingRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="plus" size={15} color={C.muted} />
@@ -301,19 +304,20 @@ export function StageFloatingComposer(props: {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: running() ? C.text : canSend() ? C.accent : C.raised,
+              backgroundColor: running() || canSend() ? C.action : stateLayer('hover'),
             }}
-            hoverStyle={{ opacity: 0.9 }}
-            focusStyle={quietFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            hoverStyle={{
+              backgroundColor: running() || canSend() ? C.actionHover : stateLayer('hover'),
+            }}
+            focusStyle={actionFocusStyle()}
           >
             <Icon
               name={running() ? 'stop' : 'send'}
               size={14}
-              color={running() ? C.chrome : canSend() ? C.onAccent : C.muted}
+              color={running() || canSend() ? C.onAction : C.muted}
             />
           </Button>
         </View>

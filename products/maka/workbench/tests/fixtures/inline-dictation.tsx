@@ -19,8 +19,8 @@
 
 import { mount, signal, View, Text } from 'nsh';
 import { Button } from 'nsh/base';
-import { attachDictation, DictationBar } from '../../app/InlineDictation';
-
+import { attachDictation, DictationBar, dictationRetryStatus } from '../../app/InlineDictation';
+import { ComposerShelf, ComposerShelfRow } from '../../app/Feedback';
 import { composerIconSlot } from '../../app/ui';
 import { Icon } from '../../app/Icon';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
@@ -31,6 +31,7 @@ mount(() => {
   const sent = signal('');
   let release: (() => void) | undefined;
   let failed = false;
+  let failNext = false;
   const state = attachDictation(
     'fixture',
     {
@@ -67,19 +68,43 @@ mount(() => {
           failed = true;
           throw new Error('Offline');
         }
+        if (failNext) {
+          failNext = false;
+          throw new Error('Temporary outage');
+        }
         return '下午';
       },
     }),
   );
+  const retry = () => dictationRetryStatus(state);
   return (
     <View>
       <Button accessibilityLabel="Release transcription" onPress={() => release?.()}>
         <Text>Release</Text>
       </Button>
+      <Button
+        accessibilityLabel="Arm failure"
+        onPress={() => {
+          failNext = true;
+        }}
+      >
+        <Text>Arm failure</Text>
+      </Button>
       <Text>{draft()}</Text>
       <Text>{sent() ? `Sent: ${sent()}` : 'Unsent'}</Text>
+      <If when={retry() !== null}>
+        <ComposerShelf inset={0}>
+          <ComposerShelfRow
+            tone={retry()!.tone}
+            message={retry()!.message}
+            detail={retry()!.detail}
+            action={retry()!.action}
+            onDismiss={retry()!.onDismiss}
+          />
+        </ComposerShelf>
+      </If>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-        <If when={state.phase() === 'idle'} else={<DictationBar state={state} />}>
+        <If when={!state.listening()} else={<DictationBar state={state} />}>
           <Button style={composerIconSlot} accessibilityLabel="Add to message">
             <Icon name="plus" color="#000" />
           </Button>

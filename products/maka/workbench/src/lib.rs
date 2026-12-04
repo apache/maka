@@ -38,11 +38,6 @@ use tokio::sync::watch;
 #[derive(Clone)]
 pub struct Foreground(pub watch::Receiver<bool>);
 
-/// Marks a Host whose filesystem namespace differs from the shell's local OS
-/// (such as a Linux WSL Host driven from Windows), disabling the shell's
-/// native folder picker.
-pub struct RemoteHostFilesystem;
-
 /// Reads and previews interface scale from the shell's pixel renderer.
 /// The shell puts it in the engine context.
 pub struct UiScale {
@@ -128,6 +123,19 @@ mod tests {
             "en".into()
         }
 
+        #[getter]
+        pub fn root_id(&self) -> String {
+            "local".into()
+        }
+
+        pub fn refresh_directory(&self) {}
+
+        pub fn notify_network_change(&self) {}
+
+        pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
+            vec![]
+        }
+
         pub fn dictation_storage_prefix(&self) -> String {
             "test:".into()
         }
@@ -146,6 +154,20 @@ mod tests {
             Size::new(px(480.0), px(200.0)),
             true,
         )
+    }
+
+    #[test]
+    fn restored_remote_session_survives_the_local_recent_workspace() {
+        let mut app = headless_fixture(
+            "tests/fixtures/restored-remote-session.tsx",
+            Size::new(px(1050.0), px(650.0)),
+            true,
+        );
+        app.wait_for("text:The computer is unavailable.").unwrap();
+        assert!(!app.shows("text:Recent local workspace"));
+        app.press("role:button[This computer]").unwrap();
+        app.wait_for("text:Recent local workspace").unwrap();
+        assert!(!app.shows("text:The computer is unavailable."));
     }
 
     #[test]
@@ -565,6 +587,44 @@ mod tests {
     }
 
     #[test]
+    fn current_file_reveals_only_local_targets_and_keeps_the_preview_on_failure() {
+        let mut app = headless_fixture_in(
+            "tests/fixtures/current-file-reveal.tsx",
+            Size::new(px(620.0), px(460.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        let button = "role:button[Reveal in Finder]";
+        app.wait_for("text:/Binary file/").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 1);
+        app.press(button).unwrap();
+        app.wait_for("text:original:YS53YXY=").unwrap();
+        app.wait_for("text:This directory cannot be previewed.")
+            .unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 1);
+        app.press(button).unwrap();
+        app.wait_for("text:This file no longer exists.").unwrap();
+        for (kind, count) in [
+            ("image", 1),
+            ("changed", 1),
+            ("loading", 0),
+            ("error", 0),
+            ("absent", 0),
+            ("unsupported", 0),
+        ] {
+            app.press("id:next").unwrap();
+            app.wait_for(&format!("text:state:{kind}")).unwrap();
+            assert_eq!(app.screen().count(button).unwrap(), count, "{kind}");
+        }
+        app.press("id:code").unwrap();
+        app.wait_for("role:button[Find in file]").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 1);
+        app.press("id:remote").unwrap();
+        app.wait_for("role:button[Find in file]").unwrap();
+        assert_eq!(app.screen().count(button).unwrap(), 0);
+    }
+
+    #[test]
     fn permission_settings_show_only_local_actions_for_a_remote_host() {
         let mut app = headless_fixture(
             "tests/fixtures/permission-settings.tsx",
@@ -918,14 +978,165 @@ mod tests {
         assert_eq!(bounds(&app, "text:Transcribing…").origin, status);
         app.press("label:Release transcription").unwrap();
         app.wait_for("text:Transcription failed").unwrap();
+        app.wait_for("text:Offline").unwrap();
+        assert!(app.screen().enabled("label:Add to message").unwrap());
+        assert!(app.screen().enabled("label:Microphone").unwrap());
         app.press("label:Retry transcription").unwrap();
         app.wait_for("text:周五下午开会").unwrap();
         app.wait_for("text:Unsent").unwrap();
+        app.press("label:Arm failure").unwrap();
+        app.press("label:Microphone").unwrap();
+        app.wait_for("label:Finish and transcribe").unwrap();
+        app.press("label:Finish and transcribe").unwrap();
+        app.wait_for("text:Temporary outage").unwrap();
+        // Starting a fresh recording directly from retry cancels the failed state.
         app.press("label:Microphone").unwrap();
         app.wait_for("label:Transcribe and send").unwrap();
         app.press("label:Transcribe and send").unwrap();
         app.wait_for("text:Sent: 周五下午下午开会").unwrap();
         app.wait_for("label:Microphone").unwrap();
+    }
+
+    #[test]
+    fn general_settings_dictation_microphone_search_and_reveal_routing() {
+        #[nsh_core::element::class]
+        struct DictationSettingsHost;
+        #[nsh_core::element::class]
+        impl DictationSettingsHost {
+            #[getter]
+            pub fn system_locale(&self) -> String {
+                "en".into()
+            }
+
+            #[getter]
+            pub fn root_id(&self) -> String {
+                "local".into()
+            }
+
+            pub fn refresh_directory(&self) {}
+
+            pub fn notify_network_change(&self) {}
+
+            pub fn list_roots(&self) -> Vec<crate::bindings::RootInfo> {
+                vec![]
+            }
+
+            pub fn dictation_storage_prefix(&self) -> String {
+                "test-general-dictation:".into()
+            }
+
+            pub fn dictation_microphones(&self) -> Vec<serde_json::Value> {
+                vec![serde_json::json!({
+                    "id": "usb-studio-mic",
+                    "name": "Studio USB Mic",
+                })]
+            }
+
+            pub fn legacy_dictation_key(&self) -> bool {
+                false
+            }
+
+            pub fn query(
+                &self,
+                _domain: String,
+                _name: String,
+                _args: serde_json::Value,
+            ) -> Vec<serde_json::Value> {
+                Vec::new()
+            }
+        }
+
+        let start = |os: nsh_core::platform::Os, idiom: nsh_core::platform::Idiom| {
+            let mut registry = crate::bindings::ui_registry();
+            registry.value("host", || {
+                nsh_core::element::Instance::new(DictationSettingsHost)
+            });
+            let sets = vec![nsh_base::registry(), registry];
+            let bundle = nsh_bundler::bundle(&nsh_bundler::BundleOptions {
+                entry: std::path::Path::new("tests/fixtures/general-dictation-settings.tsx")
+                    .canonicalize()
+                    .unwrap(),
+                minify: false,
+                split: false,
+                ui_sets: sets
+                    .iter()
+                    .flat_map(nsh_core::element::Registry::sets)
+                    .map(Into::into)
+                    .collect(),
+                asset_root_from: Some(
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.."),
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+            let config = nsh_engine::EngineConfig {
+                viewport: Size::new(px(900.0), px(700.0)),
+                environment: Environment {
+                    os,
+                    idiom,
+                    native_focus_scopes: true,
+                    fallback_key_bindings: true,
+                    ..Environment::default()
+                },
+                ui_sets: sets,
+                ..nsh_engine::EngineConfig::new(nsh_engine::Bundle::source(bundle.code))
+            };
+            nsh_testing::Headless::start(config).unwrap()
+        };
+
+        // macOS desktop: general.search() includes microphone (English + Chinese), and
+        // revealTarget('microphone') routes directly into Settings > General > Dictation.
+        let mut mac_desktop = start(
+            nsh_core::platform::Os::MacOs,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        mac_desktop
+            .wait_for("text:search-has-microphone:true")
+            .unwrap();
+        let keywords = mac_desktop
+            .screen()
+            .texts()
+            .into_iter()
+            .find(|text| text.starts_with("search-mic-keywords:"))
+            .unwrap_or_default()
+            .to_string();
+        assert!(
+            keywords.contains("Microphone"),
+            "missing English keyword: {keywords}"
+        );
+        assert!(
+            keywords.contains("麦克风"),
+            "missing Chinese keyword: {keywords}"
+        );
+        mac_desktop.wait_for("text:Dictation").unwrap();
+        // Search for "麦克风" in the real Settings search bar and confirm it routes via
+        // revealTarget('microphone') directly into Settings > General > Dictation.
+        mac_desktop
+            .type_text("label:Search settings", "麦克风")
+            .unwrap();
+        mac_desktop.press_key("enter").unwrap();
+        mac_desktop.wait_for("text:Enable dictation").unwrap();
+        mac_desktop.wait_for("text:Microphone").unwrap();
+        mac_desktop.wait_for("text:Follow system input").unwrap();
+
+        // Non-desktop macOS (terminal) and non-macOS platforms filter out microphone from general search.
+        for (os, idiom) in [
+            (
+                nsh_core::platform::Os::MacOs,
+                nsh_core::platform::Idiom::Terminal,
+            ),
+            (
+                nsh_core::platform::Os::Linux,
+                nsh_core::platform::Idiom::Desktop,
+            ),
+            (
+                nsh_core::platform::Os::Windows,
+                nsh_core::platform::Idiom::Desktop,
+            ),
+        ] {
+            let mut app = start(os, idiom);
+            app.wait_for("text:search-has-microphone:false").unwrap();
+        }
     }
 
     #[test]
@@ -2387,7 +2598,9 @@ mod tests {
                 let surface = luminance(background) + 0.05;
                 let visible = raster
                     .pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .filter(|rgba| {
                         let alpha = f64::from(rgba[3]) / 255.0;
                         let color = std::array::from_fn(|i| {
@@ -2515,7 +2728,7 @@ mod tests {
         app.next_frame(std::time::Duration::from_secs(1)).unwrap();
         app.press_key("x").unwrap();
         assert_eq!(
-            app.screen().input_text("label:API key").unwrap().as_deref(),
+            app.screen().input_text("label:API key").unwrap(),
             Some("sk-testx")
         );
         app.press("label:Discard changes and reload").unwrap();
@@ -2807,7 +3020,7 @@ mod tests {
             0
         );
 
-        // Host configureBatch conflict clears basis; header owns message, section offers Retry to reload.
+        // Host configureBatch conflict clears basis; section owns message and Retry to reload.
         app.press_key("f11").unwrap();
         app.press("role:switch[Codex]").unwrap();
         app.wait_for("text:/These settings changed elsewhere/")
@@ -4108,8 +4321,8 @@ mod tests {
             Size::new(px(900.0), px(760.0)),
             true,
         );
-        let inputs: Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        type ObservedInputs = Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>>;
+        let inputs: ObservedInputs = Arc::new(Mutex::new(HashMap::new()));
         let seen = inputs.clone();
         app.observe(move |_, batch| {
             let mut map = seen.lock().unwrap();
@@ -4352,7 +4565,7 @@ mod tests {
     fn usage_limits_layouts_popover_and_settings_below() {
         let mut app = headless_fixture_in(
             "tests/fixtures/usage-limits.tsx",
-            Size::new(px(640.0), px(480.0)),
+            Size::new(px(640.0), px(960.0)),
             true,
             nsh_core::platform::Idiom::Desktop,
         );
@@ -4360,6 +4573,18 @@ mod tests {
             app.screen().layout(sel).unwrap().unwrap().bounds
         };
         let near = |a: Points, b: Points, tol: f32| (a.0 - b.0).abs() <= tol;
+        let bar_for_pct = |app: &nsh_testing::Headless, pct_sel: &str| {
+            let pct_id = app.screen().id(pct_sel).unwrap();
+            let nodes = app.screen().layout_nodes();
+            let pct_pos = nodes.iter().position(|n| n.id == pct_id).unwrap();
+            let grid_id = nodes[pct_pos].parent;
+            nodes[..pct_pos]
+                .iter()
+                .rev()
+                .find(|n| n.parent == grid_id)
+                .unwrap()
+                .bounds
+        };
         app.wait_for("text:Gemini Models").unwrap();
 
         let (group, five_h, pct_88, reset_2h) = (
@@ -4368,15 +4593,23 @@ mod tests {
             bounds(&app, "text:88%"),
             bounds(&app, "text:2h"),
         );
-        assert!(near(group.origin.y, reset_2h.origin.y, 1.5));
-        assert!(
-            group.origin.x < five_h.origin.x
-                && five_h.origin.x < pct_88.origin.x
-                && pct_88.origin.x < reset_2h.origin.x
-        );
+        let bar = bar_for_pct(&app, "text:88%");
+        assert!(near(bar.size.width, px(180.0), 1.5));
+        assert!(near(reset_2h.size.width, px(72.0), 1.5));
+        assert!(group.origin.y < five_h.origin.y);
+        assert!(near(group.origin.x, five_h.origin.x, 1.5));
+        assert!(near(five_h.origin.y, reset_2h.origin.y, 1.5));
+        assert!(five_h.origin.x < pct_88.origin.x && pct_88.origin.x < reset_2h.origin.x);
         assert!(near(
             bounds(&app, "text:Weekly").origin.x,
             five_h.origin.x,
+            1.5
+        ));
+        let long_label = bounds(&app, "text:/^Enterprise Team/");
+        assert!(long_label.size.width.0 <= 141.0);
+        assert!(near(
+            bounds(&app, "text:75%").origin.x,
+            pct_88.origin.x,
             1.5
         ));
         assert!(near(
@@ -4388,6 +4621,61 @@ mod tests {
             bounds(&app, "text:-$12.5").right(),
             reset_2h.right(),
             2.0
+        ));
+        assert!(near(bounds(&app, "text:$5").right(), reset_2h.right(), 2.0));
+
+        // Summary flex row: unclipped long values and wide label room aligned to the reset column.
+        let long_credits = app
+            .screen()
+            .layout("text:1,234,567.89 credits")
+            .unwrap()
+            .unwrap();
+        assert!(!long_credits.clipped);
+        assert!(long_credits.bounds.size.width.0 > 128.0);
+        assert!(near(long_credits.bounds.right(), reset_2h.right(), 2.0));
+        let long_summary_label = bounds(&app, "text:/^Organizational Prepaid/");
+        assert!(long_summary_label.size.width.0 > 340.0);
+        let nine = app.screen().layout("text:$9").unwrap().unwrap();
+        assert!(!nine.clipped);
+        assert!(near(nine.bounds.right(), reset_2h.right(), 2.0));
+
+        // Skeleton aligns with loaded columns and stays steady when data resolves.
+        let skel_id = app
+            .screen()
+            .id("role:progressbar[Loading usage limits…]")
+            .unwrap();
+        let skel_cells: Vec<_> = app
+            .screen()
+            .layout_nodes()
+            .into_iter()
+            .filter(|n| n.parent == skel_id)
+            .collect();
+        assert_eq!(skel_cells.len(), 8);
+        assert!(near(skel_cells[1].bounds.origin.x, bar.origin.x, 1.5));
+        assert!(near(skel_cells[1].bounds.size.width, bar.size.width, 1.5));
+        assert!(near(skel_cells[2].bounds.right(), pct_88.right(), 1.5));
+        assert!(near(skel_cells[3].bounds.right(), reset_2h.right(), 1.5));
+
+        app.press("role:button[Resolve usage]").unwrap();
+        app.wait_for("text:60%").unwrap();
+        let loaded_bar = bar_for_pct(&app, "text:60%");
+        let loaded_pct = bounds(&app, "text:60%");
+        let loaded_reset = bounds(&app, "text:4h");
+        assert!(near(
+            loaded_bar.origin.x,
+            skel_cells[1].bounds.origin.x,
+            1.5
+        ));
+        assert!(near(
+            loaded_bar.size.width,
+            skel_cells[1].bounds.size.width,
+            1.5
+        ));
+        assert!(near(loaded_pct.right(), skel_cells[2].bounds.right(), 1.5));
+        assert!(near(
+            loaded_reset.right(),
+            skel_cells[3].bounds.right(),
+            1.5
         ));
 
         // SettingsRow / SettingsSwitch: top-aligned leading, flush no-leading Switch, click-through & preserved controls.
@@ -4422,16 +4710,65 @@ mod tests {
         assert_eq!(app.screen().id("role:switch[Agent]").unwrap(), switch_id);
         assert!(bounds(&app, "id:agent-switch-row").size.height < expanded_switch.size.height);
 
+        // Wide desktop viewport keeps bar capped at 180px and summary rows aligned to the reset column.
+        let mut wide = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(900.0), px(960.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        wide.wait_for("text:Gemini Models").unwrap();
+        assert!(near(
+            bar_for_pct(&wide, "text:88%").size.width,
+            px(180.0),
+            1.5
+        ));
+        let wide_reset = bounds(&wide, "text:2h");
+        assert!(near(
+            bounds(&wide, "text:$5").right(),
+            wide_reset.right(),
+            2.0
+        ));
+        assert!(near(
+            bounds(&wide, "text:$9").right(),
+            wide_reset.right(),
+            2.0
+        ));
+
+        // Narrow desktop viewport shrinks bar gracefully without clipping inside SettingsSection.
+        let mut narrow = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(460.0), px(960.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        narrow.wait_for("text:Gemini Models").unwrap();
+        let narrow_bar = bar_for_pct(&narrow, "text:88%");
+        assert!(narrow_bar.size.width.0 >= 47.5 && narrow_bar.size.width.0 < 179.0);
+        let narrow_section = bounds(&narrow, "id:usage-section");
+        let narrow_pct = narrow.screen().layout("text:88%").unwrap().unwrap();
+        let narrow_reset = narrow.screen().layout("text:2h").unwrap().unwrap();
+        assert!(!narrow_pct.clipped && !narrow_reset.clipped);
+        assert!(narrow_reset.bounds.right().0 <= narrow_section.right().0 + 0.5);
+
         // Real 12-row ComposerUsageLimits in 480px viewport fits inside available room above trigger.
-        app.press("role:button[Popover]").unwrap();
-        app.wait_for("text:7d 30%").unwrap();
-        let trigger = bounds(&app, "text:7d 30%");
-        app.press("text:7d 30%").unwrap();
-        app.wait_for("text:Model Group 1").unwrap();
-        assert!(bounds(&app, "text:Antigravity").origin.y.0 >= 0.0);
-        assert!(bounds(&app, "text:Model Group 1").bottom().0 < trigger.origin.y.0);
+        let mut popover_app = headless_fixture_in(
+            "tests/fixtures/usage-limits.tsx",
+            Size::new(px(640.0), px(480.0)),
+            true,
+            nsh_core::platform::Idiom::Desktop,
+        );
+        popover_app.wait_for("text:Gemini Models").unwrap();
+        popover_app.press("role:button[Popover]").unwrap();
+        popover_app.wait_for("text:7d 30%").unwrap();
+        let trigger = bounds(&popover_app, "text:7d 30%");
+        popover_app.press("text:7d 30%").unwrap();
+        popover_app.wait_for("text:Model Group 1").unwrap();
+        assert!(bounds(&popover_app, "text:Antigravity").origin.y.0 >= 0.0);
+        assert!(bounds(&popover_app, "text:Model Group 1").bottom().0 < trigger.origin.y.0);
         assert!(
-            app.screen()
+            popover_app
+                .screen()
                 .layout("text:Model Group 6")
                 .unwrap()
                 .unwrap()
@@ -4464,7 +4801,168 @@ mod tests {
         let t_long = tui.screen().layout("text:23h 59m").unwrap().unwrap();
         assert!(!t_long.clipped && t_long.bounds.right().0 <= 640.0);
     }
+
+    #[test]
+    fn message_context_menu_copies_selection_across_chat_room_and_bot_replies() {
+        const ASSISTANT_TEXT: &str = "Alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+        const USER_TEXT: &str = "User first second third fourth";
+        const ROOM_PLAIN_TEXT: &str = "Room one two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen seventeen eighteen nineteen twenty";
+        const ROOM_AGENT_PLAIN: &str = "Agent bold mercury venus earth mars jupiter saturn uranus neptune pluto ceres eris haumea makemake mercury venus earth mars jupiter saturn uranus neptune";
+        const BOT_TEXT: &str = "Bot apple banana cherry date elderberry fig grape honeydew kiwi lemon mango nectarine orange papaya quince raspberry strawberry tangerine";
+
+        let assert_excerpt =
+            |copied: &str, expected_body: &str, other_bodies: &[&str], label: &str| {
+                assert!(
+                    !copied.trim().is_empty()
+                        && expected_body.contains(copied)
+                        && copied.len() < expected_body.len()
+                        && other_bodies.iter().all(|other| !other.contains(copied)),
+                    "{label}: expected fresh partial excerpt from target message, got {copied:?}"
+                );
+            };
+
+        let mut app = headless_fixture(
+            "tests/fixtures/selection-context-copy.tsx",
+            Size::new(px(800.0), px(900.0)),
+            false,
+        );
+        app.wait_for("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("text:User first second third fourth").unwrap();
+        app.wait_for("text:/Room one two three/").unwrap();
+        app.wait_for("text:/Agent bold mercury/").unwrap();
+        app.wait_for("text:/Bot apple banana/").unwrap();
+
+        // Without a selection, Room right-click offers only Copy message and copies the full body.
+        app.right_click("text:/Room one two three/").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Copy selection]")
+                .unwrap()
+        );
+        app.press("role:menuitem[Copy message]").unwrap();
+        assert_eq!(app.screen().clipboard(), Some(ROOM_PLAIN_TEXT));
+
+        // Selecting part of a Room human plain message exposes Copy selection and copies only that excerpt,
+        // while right-clicking an unselected sibling message must not expose Copy selection.
+        app.drag(
+            "text:/Room one two three/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Agent bold mercury/").unwrap();
+        assert!(
+            !app.screen()
+                .matches("role:menuitem[Copy selection]")
+                .unwrap()
+        );
+        app.press_key("escape").unwrap();
+
+        // Click menu items through the pointer drag(0, 0) path so desktop selection_down
+        // clears live selection on mouse-down before onSelect runs, exercising holdForMenu.
+        let click_copy_selection = |app: &mut nsh_testing::Headless| {
+            app.drag(
+                "role:menuitem[Copy selection]",
+                nsh_core::geometry::point(px(0.0), px(0.0)),
+                Default::default(),
+            )
+            .unwrap();
+        };
+
+        app.right_click("text:/Room one two three/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
+        click_copy_selection(&mut app);
+        let room_plain_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &room_plain_sel,
+            ROOM_PLAIN_TEXT,
+            &[ROOM_AGENT_PLAIN, BOT_TEXT, ASSISTANT_TEXT, USER_TEXT],
+            "room plain",
+        );
+
+        // Selecting part of a Room agent Markdown message exposes Copy selection and copies only its excerpt.
+        app.drag(
+            "text:/Agent bold mercury/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Agent bold mercury/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
+        let room_md_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &room_md_sel,
+            ROOM_AGENT_PLAIN,
+            &[ROOM_PLAIN_TEXT, BOT_TEXT, ASSISTANT_TEXT, USER_TEXT],
+            "room markdown",
+        );
+
+        // BotReply exposes separate Copy selection (excerpt) and Copy message (full text) items.
+        app.drag(
+            "text:/Bot apple banana/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        assert!(app.screen().matches("role:menuitem[Copy message]").unwrap());
+        click_copy_selection(&mut app);
+        let bot_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &bot_sel,
+            BOT_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, ASSISTANT_TEXT, USER_TEXT],
+            "bot reply",
+        );
+        app.right_click("text:/Bot apple banana/").unwrap();
+        app.press("role:menuitem[Copy message]").unwrap();
+        assert_eq!(app.screen().clipboard(), Some(BOT_TEXT));
+
+        // Standard MessageRow (assistant Markdown and user plain) keeps Copy selection working.
+        app.drag(
+            "text:/Alpha beta gamma/",
+            nsh_core::geometry::point(px(-120.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:/Alpha beta gamma/").unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
+        let assistant_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &assistant_sel,
+            ASSISTANT_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, BOT_TEXT, USER_TEXT],
+            "assistant message",
+        );
+
+        app.drag(
+            "text:User first second third fourth",
+            nsh_core::geometry::point(px(-80.0), px(0.0)),
+            Default::default(),
+        )
+        .unwrap();
+        app.right_click("text:User first second third fourth")
+            .unwrap();
+        app.wait_for("role:menuitem[Copy selection]").unwrap();
+        click_copy_selection(&mut app);
+        let user_sel = app.screen().clipboard().unwrap_or("").to_owned();
+        assert_excerpt(
+            &user_sel,
+            USER_TEXT,
+            &[ROOM_PLAIN_TEXT, ROOM_AGENT_PLAIN, BOT_TEXT, ASSISTANT_TEXT],
+            "user message",
+        );
+    }
 }
+
+#[cfg(test)]
+mod automations_tests;
+#[cfg(test)]
+mod composer_hero_tests;
 
 #[cfg(test)]
 mod composer_notices_tests;
@@ -4476,7 +4974,9 @@ mod deferred_workspaces_tests;
 mod desktop_residency_tests;
 
 #[cfg(test)]
-mod preset_settings_tests;
+mod role_settings_tests;
+#[cfg(test)]
+mod room_members_tests;
 
 #[cfg(test)]
 mod spec_view_tests;

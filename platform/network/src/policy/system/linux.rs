@@ -22,10 +22,14 @@
 //! WPAD modes need a JavaScript engine, so those connect directly, as Maka
 //! always has on Linux.
 
-use crate::Error;
 use hyper_util::client::proxy::matcher::Matcher;
 use reqwest::Url;
-use std::{collections::HashMap, path::PathBuf, process::Command};
+use std::{collections::HashMap, ffi::OsStr, path::PathBuf};
+
+#[cfg(target_os = "linux")]
+mod discovery;
+#[cfg(target_os = "linux")]
+pub(super) use discovery::capture;
 
 #[derive(PartialEq, Eq, Hash)]
 pub(super) struct Config {
@@ -37,29 +41,20 @@ pub(super) struct Config {
     reversed: bool,
 }
 
-pub(super) fn capture() -> Result<Option<Config>, Error> {
-    let desktop = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    if desktop
+fn is_kde(desktop: Option<&OsStr>) -> bool {
+    desktop
+        .and_then(OsStr::to_str)
+        .unwrap_or_default()
         .split(':')
         .any(|name| name.eq_ignore_ascii_case("KDE"))
-    {
-        let home = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
-        return match home.and_then(|home| std::fs::read_to_string(home.join("kioslaverc")).ok()) {
-            Some(text) => Ok(kde(&text, |name| std::env::var(name).ok())),
-            None => Ok(None),
-        };
-    }
-    match Command::new("gsettings")
-        .args(["list-recursively", "org.gnome.system.proxy"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-    {
-        Ok(output) if output.status.success() => gnome(&String::from_utf8_lossy(&output.stdout)),
-        _ => Ok(None),
-    }
+}
+
+fn capture_kde() -> Option<Config> {
+    let home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+    let text = std::fs::read_to_string(home?.join("kioslaverc")).ok()?;
+    kde(&text, |name| std::env::var(name).ok())
 }
 
 /// A desktop exception: `<local>` (names without a dot), or a host in
@@ -98,8 +93,11 @@ pub(super) fn resolve(config: &Config, target: &Url) -> Option<Url> {
     .cloned()
 }
 
+#[derive(Debug)]
+struct InvalidProxy;
+
 /// Parses `gsettings list-recursively org.gnome.system.proxy`.
-fn gnome(listing: &str) -> Result<Option<Config>, Error> {
+fn gnome(listing: &str) -> Result<Option<Config>, InvalidProxy> {
     let values: HashMap<(&str, &str), &str> = listing
         .lines()
         .filter_map(|line| {
@@ -142,7 +140,7 @@ fn gnome(listing: &str) -> Result<Option<Config>, Error> {
         let user = text("org.gnome.system.proxy.http", "authentication-user");
         let password = text("org.gnome.system.proxy.http", "authentication-password");
         if http.set_username(&user).is_err() || http.set_password(Some(&password)).is_err() {
-            return Err(Error::InvalidProxy);
+            return Err(InvalidProxy);
         }
     }
     Ok(Some(Config {

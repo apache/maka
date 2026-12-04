@@ -41,11 +41,18 @@ use tokio_util::sync::CancellationToken;
 pub type PeerStreamIngress = mpsc::Receiver<AuthenticatedPeerStream>;
 
 pub struct HostPeerTransport {
-    peer: PeerEndpoint,
+    peer: Arc<PeerEndpoint>,
     host: Arc<Host>,
     revoked: broadcast::Receiver<PeerId>,
     max_connections: NonZeroUsize,
     pairing_timeout: Duration,
+    admission: Admission,
+}
+
+#[derive(Clone, Copy)]
+enum Admission {
+    PairingWindow,
+    ExistingGrant,
 }
 
 impl HostPeerTransport {
@@ -59,11 +66,12 @@ impl HostPeerTransport {
         )
         .await?;
         Ok(Self {
-            peer,
+            peer: Arc::new(peer),
             host: host.clone(),
             revoked,
             max_connections: NonZeroUsize::new(64).unwrap(),
             pairing_timeout: Duration::from_secs(120),
+            admission: Admission::PairingWindow,
         })
     }
 
@@ -71,6 +79,17 @@ impl HostPeerTransport {
         self.max_connections = max;
         self.pairing_timeout = pairing_timeout;
         self
+    }
+
+    /// Directory enrollment grants access before dialing, so no pairing window is needed.
+    pub fn require_existing_grant(mut self) -> Self {
+        self.admission = Admission::ExistingGrant;
+        self
+    }
+
+    /// Reuse the registered Host endpoint and its authenticated identity for outbound calls.
+    pub fn dialer(&self) -> Arc<PeerEndpoint> {
+        self.peer.clone()
     }
 
     pub async fn wait_for_relay(&self) -> Result<Vec<maka_remote_pairing::RelayEndpoint>> {
@@ -113,6 +132,10 @@ impl HostPeerTransport {
         });
         let mut active: BTreeMap<PeerId, HashMap<Id, Connection>> = BTreeMap::new();
         let mut home = self.peer.endpoint.home_relay_status();
+        let mut sleep_tick = tokio::time::interval(crate::SLEEP_WATCH_TICK);
+        sleep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_wall = std::time::SystemTime::now();
+        let mut last_mono = std::time::Instant::now();
         let result: Result<()> = async {
             self.host.set_native_relays(self.peer.connected_relays(&home.get()))?;
             loop {
@@ -120,6 +143,23 @@ impl HostPeerTransport {
                     biased;
                     () = cancel.cancelled() => return Ok(()),
                     () = ingress.closed() => return Ok(()),
+                    _ = sleep_tick.tick() => {
+                        let now_wall = std::time::SystemTime::now();
+                        let now_mono = std::time::Instant::now();
+                        let resumed = crate::sleep_resume_detected(
+                            last_wall,
+                            now_wall,
+                            last_mono,
+                            now_mono,
+                            crate::SLEEP_WATCH_TICK,
+                        );
+                        last_wall = now_wall;
+                        last_mono = now_mono;
+                        if resumed {
+                            tracing::info!("sleep resume detected on Host peer transport; refreshing network routes");
+                            self.peer.network_change().await;
+                        }
+                    }
                     statuses = home.updated() => {
                         self.host.set_native_relays(self.peer.connected_relays(&statuses?))?;
                     }
@@ -161,8 +201,6 @@ impl HostPeerTransport {
                             }
                         };
                         let peer_id = PeerId::new(canonical)?;
-                        let sas = export_sas(&conn, &self.peer.local_key, &client_key)?;
-                        let observation = self.host.peer_handshake_observation(peer_id.clone(), sas.clone());
                         if reject_handshake(&conn, &mut during_handshake, &peer_id) {
                             continue;
                         }
@@ -170,13 +208,18 @@ impl HostPeerTransport {
                         let peer = peer_id.clone();
                         let transport = conn.clone();
                         let host = self.host.clone();
-                        // Advisory only; neither SQLite nor a full queue may stall ingress.
-                        let _ = observe.try_send(observation);
+                        let admission = self.admission;
+                        if matches!(admission, Admission::PairingWindow) {
+                            let sas = export_sas(&conn, &self.peer.local_key, &client_key)?;
+                            let observation = self.host.peer_handshake_observation(peer_id.clone(), sas.clone());
+                            // Advisory only; neither SQLite nor a full queue may stall ingress.
+                            let _ = observe.try_send(observation);
+                            on_connection(&peer_id, sas);
+                        }
                         let task = streams.spawn(async move {
-                            serve_connection(transport, &peer, ingress, &host, deadline).await;
+                            serve_connection(transport, &peer, ingress, &host, admission, deadline).await;
                             peer
                         });
-                        on_connection(&peer_id, sas);
                         active.entry(peer_id).or_default().insert(task.id(), conn);
                     }
                     Some(outcome) = streams.join_next_with_id() => {
@@ -274,8 +317,23 @@ async fn serve_connection(
     peer_id: &PeerId,
     ingress: mpsc::Sender<AuthenticatedPeerStream>,
     host: &Host,
+    admission: Admission,
     deadline: Instant,
 ) {
+    if matches!(admission, Admission::ExistingGrant) {
+        match host.has_peer_access(peer_id).await {
+            Ok(true) => serve_streams(&conn, peer_id, ingress).await,
+            Ok(false) => conn.close(
+                PEER_ACCESS_REVOKED_CODE.into(),
+                b"peer has no directory grant",
+            ),
+            Err(error) => {
+                tracing::warn!(%error, "could not check directory peer access");
+                conn.close(0u32.into(), b"could not check peer access");
+            }
+        }
+        return;
+    }
     let streams = serve_streams(&conn, peer_id, ingress);
     tokio::pin!(streams);
     let granted = tokio::select! {

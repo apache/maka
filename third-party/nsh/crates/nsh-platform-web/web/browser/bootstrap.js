@@ -1992,10 +1992,19 @@
 				cb(null, result);
 			});
 		};
+		const randomUUID = () => {
+			if (typeof nativeCrypto.randomUUID === "function") return nativeCrypto.randomUUID();
+			const b = /* @__PURE__ */ new Uint8Array(16);
+			nativeCrypto.getRandomValues(b);
+			b[6] = b[6] & 15 | 64;
+			b[8] = b[8] & 63 | 128;
+			const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+			return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+		};
 		const crypto = {
 			createHash: (name) => hash(name),
 			createHmac: (name, key) => hash(name, bytes(key)),
-			randomUUID: () => nativeCrypto.randomUUID(),
+			randomUUID,
 			getRandomValues: (target) => nativeCrypto.getRandomValues(target),
 			randomBytes(n, cb) {
 				const result = () => randomFillSync(Buffer$1.alloc(size(n)));
@@ -2612,6 +2621,7 @@
 		}
 		slot(id) {
 			if (this.closed) throw new Error("the app was disposed");
+			id >>>= 0;
 			const slot = this.slots[id & INDEX_MASK];
 			if (!slot || slot.refs === 0 || slot.generation !== id >>> INDEX_BITS) throw new ReferenceError("a browser value was released");
 			return slot;
@@ -2706,10 +2716,12 @@
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
 		}
 		retain(id) {
+			id >>>= 0;
 			this.slot(id).refs++;
 			return id;
 		}
 		release(id) {
+			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
 			if (--slot.refs !== 0) return;
@@ -2772,7 +2784,7 @@
 		imports(memory) {
 			const encoder = new TextEncoder();
 			const decoder = new TextDecoder();
-			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr, length);
+			const bytes = (ptr, length) => new Uint8Array(memory().buffer, ptr >>> 0, length);
 			const text = (ptr, length) => decoder.decode(bytes(ptr, length));
 			let scratch = /* @__PURE__ */ new Uint8Array(1024), view = new DataView(scratch.buffer);
 			let packed = -1, packedMode = 0, packedLength = 0, packing = false;
@@ -2872,7 +2884,7 @@
 							return this.put(description ?? String(value));
 						}
 						case 14: return this.slot(a).node ?? 0;
-						case 15: return this.put(this.nodes.get(a)?.deref() ?? null);
+						case 15: return this.put(this.nodes.get(a >>> 0)?.deref() ?? null);
 						case 16: return this.retain(a);
 						case 17:
 							this.release(a);
@@ -2923,10 +2935,10 @@
 							return identity;
 						}
 						case 34:
-							this.attach(this.get(a), b);
+							this.attach(this.get(a), b >>> 0);
 							return 0;
 						case 35:
-							this.settle(b, this.get(a));
+							this.settle(b >>> 0, this.get(a));
 							return 0;
 						case 36: {
 							const ErrorType = {
@@ -2949,7 +2961,7 @@
 							} catch {}
 							return this.put(message);
 						}
-						case 39: return this.put(this.makeNode(a, b !== 0));
+						case 39: return this.put(this.makeNode(a >>> 0, b !== 0));
 						case 42: {
 							const error = this.hasError ? this.error : new Error(text(b, c));
 							this.error = null;
@@ -2967,8 +2979,8 @@
 						case 46:
 							this.edges?.push([
 								a,
-								b,
-								c,
+								b >>> 0,
+								c >>> 0,
 								number >>> 0
 							]);
 							return 0;
@@ -2986,11 +2998,12 @@
 								packed = -1;
 							}
 							try {
-								if (packed !== a || packedMode !== number) {
+								const packedKey = a >>> 0;
+								if (packed !== packedKey || packedMode !== number) {
 									packed = -1;
 									packing = true;
 									packedLength = pack(v, number);
-									packed = a;
+									packed = packedKey;
 									packedMode = number;
 								}
 								if (packedLength > c) return -packedLength;
@@ -3561,11 +3574,12 @@
 			for (const key of Object.keys(next)) set(key, next[key]);
 		};
 		const dynamic = (value, depth = 0) => typeof value === "function" || depth < 64 && Array.isArray(value) && value.some((item) => dynamic(item, depth + 1));
-		const itemMemo = (fn) => reactive.computed(() => {
-			const value = fn();
-			return typeof value === "function" ? itemMemo(value) : value;
-		});
-		const memoize = (items) => items.length > 1 && items.some((item) => typeof item === "function") ? items.map((item) => typeof item === "function" ? itemMemo(item) : item) : items;
+		const memoize = (value, depth = 0) => {
+			if (typeof value === "function") return itemMemo(value);
+			if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) return value.map((item) => memoize(item, depth + 1));
+			return value;
+		};
+		const itemMemo = (fn) => reactive.computed(() => memoize(fn()));
 		const insert = (parent, value, before = null) => {
 			let previous = [];
 			const show = (value) => {
@@ -6405,6 +6419,99 @@
 			queueMicrotask(() => {
 				if (active()) callback(...args);
 			});
+		};
+		const JSON_DEPTH = 64;
+		const JSON_ENTRIES = 1048576;
+		const JSON_BYTES = 8388608;
+		const utf8Encoder = typeof TextEncoder === "function" ? new TextEncoder() : null;
+		const utf8ByteLength = (str) => utf8Encoder ? utf8Encoder.encode(str).byteLength : str.length;
+		const chargeBudget = (budget, addEntries, addBytes) => {
+			if (addEntries > JSON_ENTRIES - budget.entries) throw new RangeError("inputAction: captured JSON exceeds 1048576 entries");
+			budget.entries += addEntries;
+			if (addBytes > JSON_BYTES - budget.bytes) throw new RangeError("inputAction: captured JSON exceeds 8 MiB");
+			budget.bytes += addBytes;
+		};
+		const chargeString = (budget, str) => {
+			const rawBytes = utf8ByteLength(str);
+			let escapes = 0;
+			for (let i = 0; i < str.length; i++) {
+				const code = str.charCodeAt(i);
+				if (code === 34 || code === 92 || code === 8 || code === 9 || code === 10 || code === 12 || code === 13) escapes += 1;
+				else if (code < 32) escapes += 5;
+			}
+			chargeBudget(budget, 0, rawBytes + 2 + escapes);
+			return str;
+		};
+		const freezeCapture = (value, depth, budget) => {
+			if (depth > JSON_DEPTH) throw new RangeError("inputAction: captured JSON exceeds 64 levels");
+			if (value === null) {
+				chargeBudget(budget, 0, 4);
+				return null;
+			}
+			if (typeof value === "boolean") {
+				chargeBudget(budget, 0, value ? 4 : 5);
+				return value;
+			}
+			if (typeof value === "number") {
+				if (!Number.isFinite(value)) {
+					chargeBudget(budget, 0, 4);
+					return null;
+				}
+				const normalized = Object.is(value, -0) ? 0 : value;
+				chargeBudget(budget, 0, String(normalized).length);
+				return normalized;
+			}
+			if (typeof value === "string") return chargeString(budget, value);
+			if (Array.isArray(value)) {
+				const len = value.length;
+				chargeBudget(budget, len, 2 + Math.max(0, len - 1));
+				const out = new Array(len);
+				for (let i = 0; i < len; i++) {
+					const item = value[i];
+					if (item === void 0 || typeof item === "function" || typeof item === "symbol") {
+						chargeBudget(budget, 0, 4);
+						out[i] = null;
+					} else if (typeof item === "bigint") throw new TypeError("inputAction: bigint is not supported");
+					else out[i] = freezeCapture(item, depth + 1, budget);
+				}
+				return Object.freeze(out);
+			}
+			if (typeof value === "object") {
+				const keys = Object.keys(value);
+				chargeBudget(budget, keys.length, 2);
+				keys.sort();
+				const out = {};
+				let fieldCount = 0;
+				for (let i = 0; i < keys.length; i++) {
+					const key = keys[i];
+					const desc = Object.getOwnPropertyDescriptor(value, key);
+					if (!desc || !desc.enumerable) continue;
+					const item = "value" in desc ? desc.value : value[key];
+					if (item === void 0 || typeof item === "function" || typeof item === "symbol") continue;
+					if (typeof item === "bigint") throw new TypeError("inputAction: bigint is not supported");
+					chargeBudget(budget, 0, 1 + (fieldCount > 0 ? 1 : 0));
+					chargeString(budget, key);
+					out[key] = freezeCapture(item, depth + 1, budget);
+					fieldCount += 1;
+				}
+				return Object.freeze(out);
+			}
+			chargeBudget(budget, 0, 4);
+			return null;
+		};
+		const INPUT_ACTION_TAG = Symbol("nsh.inputAction");
+		nsh.inputAction = function inputAction(handler, args) {
+			if (typeof handler !== "function" || handler[INPUT_ACTION_TAG]) throw new TypeError("inputAction: handler must be a function other than an inputAction");
+			if (arguments.length < 2 || args === void 0 || typeof args === "function" || typeof args === "symbol" || typeof args === "bigint") throw new TypeError("inputAction: unsupported captured argument");
+			const snapshot = freezeCapture(args, 0, {
+				entries: 0,
+				bytes: 0
+			});
+			const serialized = JSON.stringify(snapshot);
+			if (typeof serialized !== "string" || utf8ByteLength(serialized) > JSON_BYTES) throw new RangeError("inputAction: captured JSON exceeds 8 MiB");
+			const wrapped = () => handler(snapshot);
+			wrapped[INPUT_ACTION_TAG] = true;
+			return wrapped;
 		};
 		const process = modules.exports.get("process");
 		if (process) {

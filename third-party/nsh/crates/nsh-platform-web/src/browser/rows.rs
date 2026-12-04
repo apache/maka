@@ -1,7 +1,7 @@
 //! Keyed row matching stays in Rust; the browser supplies row closures.
 use std::{
-    cell::RefCell,
-    collections::{HashMap, HashSet},
+    cell::{Cell, RefCell},
+    collections::HashMap,
 };
 
 use nsh_core::{element::PropError, js::host::HostInput};
@@ -53,8 +53,8 @@ struct Row {
 }
 #[derive(Default)]
 pub(super) struct Rows {
-    lists: RefCell<Vec<Option<Vec<Row>>>>,
-    disposed: RefCell<HashSet<usize>>,
+    lists: RefCell<HashMap<usize, Option<Vec<Row>>>>,
+    next: Cell<usize>,
 }
 impl Rows {
     fn dispose(row: Row) {
@@ -64,9 +64,12 @@ impl Rows {
     }
     pub(super) fn call(&self, op: u32, args: &Value) -> Result<Value, PropError> {
         if op == 310 {
-            let mut lists = self.lists.borrow_mut();
-            let id = lists.len();
-            lists.push(Some(Vec::new()));
+            let id = self.next.get();
+            self.next.set(
+                id.checked_add(1)
+                    .ok_or_else(|| PropError("row list IDs exhausted".into()))?,
+            );
+            self.lists.borrow_mut().insert(id, Some(Vec::new()));
             return Ok(Value::number(id as f64));
         }
         let id = args
@@ -74,27 +77,23 @@ impl Rows {
             .as_number()
             .ok_or_else(|| PropError("invalid row list".into()))? as usize;
         if op == 312 {
-            self.disposed.borrow_mut().insert(id);
             let old = self
                 .lists
                 .borrow_mut()
-                .get_mut(id)
-                .and_then(Option::take)
+                .remove(&id)
+                .flatten()
                 .unwrap_or_default();
             for row in old {
                 Self::dispose(row);
             }
             return Ok(Value(0));
         }
-        if self.disposed.borrow().contains(&id) {
-            return Err(PropError("row list disposed".into()));
-        }
-        let old = self
-            .lists
-            .borrow_mut()
-            .get_mut(id)
-            .and_then(Option::take)
-            .ok_or_else(|| PropError("row list disposed or updating".into()))?;
+        let old = match self.lists.borrow_mut().get_mut(&id) {
+            None => return Err(PropError("row list disposed".into())),
+            Some(slot) => slot
+                .take()
+                .ok_or_else(|| PropError("row list disposed or updating".into()))?,
+        };
         let mut old: Vec<_> = old.into_iter().map(Some).collect();
         let mut keys: HashMap<Key, Vec<usize>> = HashMap::new();
         // Key values remain retained, so object identities cannot disappear.
@@ -156,13 +155,16 @@ impl Rows {
         for row in old.into_iter().flatten() {
             Self::dispose(row);
         }
-        if self.disposed.borrow().contains(&id) {
+        let mut lists = self.lists.borrow_mut();
+        let Some(slot) = lists.get_mut(&id) else {
+            drop(lists);
             for row in next {
                 Self::dispose(row);
             }
             return result.and_then(|_| Value::array([]));
-        }
-        self.lists.borrow_mut()[id] = Some(next);
+        };
+        *slot = Some(next);
+        drop(lists);
         result
     }
 }

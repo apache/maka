@@ -928,7 +928,7 @@ impl DriverModel {
                                 },
                                 content,
                                 view.spec.language,
-                                model.supports_vision,
+                                model.allows_image_input(),
                                 true,
                                 source.message.origin.as_ref(),
                                 &self.resources,
@@ -971,7 +971,7 @@ impl DriverModel {
                             notification_through,
                             notice,
                             knowledge.as_ref(),
-                            model.supports_vision,
+                            model.allows_image_input(),
                             &mut messages,
                         )
                         .await?;
@@ -1362,7 +1362,7 @@ impl DriverModel {
                 "resumeModel": summary_options.resume_model,
                 "routeIdentity": request.route_identity,
                 "requestCompression": model.provider.request_compression,
-                "modelInputPolicy": {"vision": model.supports_vision, "imageInput": model.provider.image_input},
+                "modelInputPolicy": {"vision": model.allows_image_input(), "imageInput": model.provider.image_input},
                 "breakdown": request.context_breakdown,
                 "estimatedInputTokens":request.estimated_input_tokens,
                 "modelContext": request_context,
@@ -1743,7 +1743,7 @@ impl DriverModel {
                                 reader,
                                 claim.source.execution.run_id,
                                 view.spec.language,
-                                model.supports_vision,
+                                model.allows_image_input(),
                                 &mut system,
                                 &mut messages,
                             )
@@ -1754,7 +1754,7 @@ impl DriverModel {
                             self.canonical_messages(
                                 target,
                                 &before,
-                                model.supports_vision,
+                                model.allows_image_input(),
                                 view.spec.language,
                                 &mut messages,
                             )
@@ -1817,7 +1817,7 @@ impl DriverModel {
                             reader,
                             view,
                             prefix_attempt,
-                            model.supports_vision,
+                            model.allows_image_input(),
                             &mut ignored_system,
                             &mut messages,
                             prev.covered_through,
@@ -1859,7 +1859,7 @@ impl DriverModel {
                             target,
                             reader,
                             prefix_attempt,
-                            model.supports_vision,
+                            model.allows_image_input(),
                             view.spec.language,
                             &mut messages,
                         )
@@ -1923,7 +1923,7 @@ impl DriverModel {
                         reader,
                         view,
                         prefix_attempt,
-                        model.supports_vision,
+                        model.allows_image_input(),
                         &mut system,
                         &mut messages,
                         after,
@@ -1981,7 +1981,7 @@ impl DriverModel {
                             reader,
                             view,
                             prefix_attempt,
-                            model.supports_vision,
+                            model.allows_image_input(),
                             &mut system,
                             &mut messages,
                             0,
@@ -2015,7 +2015,7 @@ impl DriverModel {
                                     reader,
                                     claim.source.execution.run_id,
                                     view.spec.language,
-                                    model.supports_vision,
+                                    model.allows_image_input(),
                                     &mut system,
                                     &mut messages,
                                 )
@@ -2025,7 +2025,7 @@ impl DriverModel {
                                 self.canonical_messages(
                                     target,
                                     &source_evidence.cut,
-                                    model.supports_vision,
+                                    model.allows_image_input(),
                                     view.spec.language,
                                     &mut messages,
                                 )
@@ -2037,7 +2037,7 @@ impl DriverModel {
                             reader,
                             view,
                             input,
-                            model.supports_vision,
+                            model.allows_image_input(),
                             false,
                             Some(&mut last_mcp_tools),
                             &mut messages,
@@ -2048,7 +2048,7 @@ impl DriverModel {
                             reader,
                             view,
                             prefix_attempt,
-                            model.supports_vision,
+                            model.allows_image_input(),
                             &mut system,
                             &mut messages,
                             0,
@@ -2193,7 +2193,7 @@ impl DriverModel {
                     && prev.source.current_revision <= source_evidence.current_revision
                     && prev.source.current.through_sequence
                         <= source_evidence.current.through_sequence
-                    && prev.supports_vision == model.supports_vision
+                    && prev.allows_image_input == model.allows_image_input()
                     && prev.language == view.spec.language
                     && target_digest == Some(prev.target_digest.as_str())
                     && (if verified_from_snapshot {
@@ -2335,7 +2335,7 @@ impl DriverModel {
                 baseline: view.baseline.clone(),
                 covered_through,
                 target_digest,
-                supports_vision: model.supports_vision,
+                allows_image_input: model.allows_image_input(),
                 language: view.spec.language,
                 system: system.cloned(),
                 previous_checkpoint_id: previous_checkpoint_id.map(str::to_owned),
@@ -2900,7 +2900,7 @@ impl DriverModel {
                 reader,
                 source_run,
                 original.spec.language,
-                model.supports_vision,
+                model.allows_image_input(),
                 &mut system,
                 &mut messages,
             )
@@ -3103,7 +3103,11 @@ impl DriverModel {
                                         break 'scan;
                                     }
                                 }
-                                Fact::StepPrepared { step, .. } => {
+                                Fact::StepPrepared {
+                                    step,
+                                    adjudications,
+                                    ..
+                                } if !adjudications.is_empty() => {
                                     let request = reader.request(item.recorded.run, *step).await?;
                                     if !request.adjudications.is_empty() {
                                         base = Some(Base::Request {
@@ -3373,7 +3377,11 @@ impl DriverModel {
                         }
                         after = fact.revision;
                         match fact.fact {
-                            Fact::StepPrepared { step, .. } => {
+                            Fact::StepPrepared {
+                                step,
+                                adjudications,
+                                ..
+                            } if !adjudications.is_empty() => {
                                 let request = reader.request(prior.run, step).await?;
                                 if !request.adjudications.is_empty() {
                                     base = Some(Base::Request { after, request });
@@ -5061,7 +5069,7 @@ fn validate_model_input_policy(
         .get("modelInputPolicy")
         .ok_or_else(|| unsupported("original-model-input-policy"))?;
     if original
-        != &json!({"vision": model.supports_vision, "imageInput": model.provider.image_input})
+        != &json!({"vision": model.allows_image_input(), "imageInput": model.provider.image_input})
     {
         return Err(super::driver::source_authority_changed(
             "original model input policy changed",
@@ -5587,7 +5595,7 @@ fn run_went_through_skill_preparation(
             None | Some(maka_agent_facts::message::MessageOrigin::Room { .. })
         ) || matches!(
             &source.message.origin,
-            Some(maka_agent_facts::message::MessageOrigin::Session { execution })
+            Some(maka_agent_facts::message::MessageOrigin::Session { execution, .. })
                 if execution.session_id != session_id
         )
     })

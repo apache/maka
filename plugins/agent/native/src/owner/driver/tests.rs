@@ -393,6 +393,8 @@ struct Rig {
     uncertain_tool: bool,
     extra_tools: Vec<ToolRegistration>,
     native_grants: Vec<NativeGrant>,
+    root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
+    peer_address: Option<std::net::SocketAddr>,
     store: Option<Arc<RootStore>>,
     host: Option<Arc<Host>>,
     serving: Option<JoinHandle<Result<(), String>>>,
@@ -432,6 +434,8 @@ impl Rig {
             uncertain_tool: false,
             extra_tools: vec![],
             native_grants: vec![],
+            root_router: None,
+            peer_address: None,
             store: None,
             host: None,
             serving: None,
@@ -585,6 +589,9 @@ impl Rig {
             maka_providers::catalog::Snapshot::bundled()?,
         ));
         let mut registry = NativeRegistry::default();
+        if let Some(router) = &self.root_router {
+            registry.set_root_router(router.clone());
+        }
         if model_test {
             maka_settings_native::provide(&mut registry, catalog.clone())?;
             maka_files_native::provide(&mut registry)?;
@@ -614,7 +621,16 @@ impl Rig {
                 );
                 let completion_gate = completion_gate.clone();
                 Box::pin(async move {
-                    match Owner::open(context, configuration, catalog, state, helper, None).await {
+                    match Owner::open(
+                        context,
+                        configuration,
+                        catalog,
+                        state,
+                        helper,
+                        Default::default(),
+                    )
+                    .await
+                    {
                         Ok(mut owner) => {
                             if let Some(timeout) = model_idle_timeout {
                                 let owner = Arc::get_mut(&mut owner).unwrap();
@@ -669,11 +685,12 @@ impl Rig {
                 "extractMemories",
                 "rememberConversation",
                 "pendingMemories",
-                "presets",
-                "preset",
-                "createPreset",
-                "updatePreset",
-                "deletePreset",
+                "roles",
+                "watchRoles",
+                "role",
+                "saveRole",
+                "deleteRole",
+                "agentRole",
                 "fork",
                 "list",
                 "metadata",
@@ -713,6 +730,8 @@ impl Rig {
                 "workReadiness",
                 "previewHistoryCheckpoint",
                 "publishCheckpoint",
+                "prepareCheckpoint",
+                "activateCheckpoint",
                 "queue",
                 "queueMessage",
                 "editQueue",
@@ -729,6 +748,7 @@ impl Rig {
                 "sessionStop",
                 "sessionManage",
                 "schedule",
+                "testScheduleScript",
                 "schedules",
                 "metadata",
                 "changeSession",
@@ -791,7 +811,37 @@ impl Rig {
                 },
             },
         )]);
+        if self.root_router.is_some() {
+            use maka_agent_api::contract::cross_root::{DELIVER, LIST, READ};
+            endpoints.get_mut("agent").unwrap().grant.methods.extend([
+                DELIVER.into(),
+                READ.into(),
+                LIST.into(),
+            ]);
+        }
         if model_test {
+            endpoints.insert(
+                "schedules_readonly".into(),
+                HostEndpoint {
+                    consumer: InstanceId(vec![gateway_key]),
+                    import: "agent".into(),
+                    grant: Grant {
+                        methods: ["schedules".into()].into(),
+                        recovery: false,
+                    },
+                },
+            );
+            endpoints.insert(
+                "checkpoint_receipts".into(),
+                HostEndpoint {
+                    consumer: InstanceId(vec![gateway_key]),
+                    import: "agent".into(),
+                    grant: Grant {
+                        methods: ["checkpointReceipt".into()].into(),
+                        recovery: true,
+                    },
+                },
+            );
             endpoints.insert(
                 "receipts".into(),
                 HostEndpoint {
@@ -903,9 +953,21 @@ impl Rig {
         let socket =
             std::path::PathBuf::from(format!(r"\\.\pipe\maka-agent-test-{}", Uuid::new_v4()));
         let listener = LocalListener::bind(&socket)?;
+        let websocket = if self.root_router.is_some() {
+            let listener =
+                maka_host_runtime::application::host::websocket::WebSocketListener::bind(
+                    ([127, 0, 0, 1], 0).into(),
+                    vec![],
+                )
+                .await?;
+            self.peer_address = Some(listener.local_addr()?);
+            Some(listener)
+        } else {
+            None
+        };
         let cancel = self.stop_serving.clone();
         self.serving = Some(tokio::spawn(async move {
-            host.serve_local(listener, cancel).await
+            host.serve(listener, websocket, cancel).await
         }));
         self.client = Some(HostClient::connect(&socket, None).await?);
         Ok(())
@@ -4157,7 +4219,7 @@ mod source_recovery {
             drop(exclusive);
             scheduler.changed().await?;
             let revision = owner.durable.frontier(run).await?.revision;
-            let waits = owner
+            let (waits, _) = owner
                 .schedule_ready_at(at(), ReadyCause::CapabilitySourceChanged)
                 .await?;
             assert!(waits.is_empty(), "busy recovery should not wait for admission");
@@ -4612,6 +4674,7 @@ mod source_recovery {
 
 mod model_recovery {
     mod bot_tools;
+    mod checkpoint_handoff;
     mod codex_switch;
     mod compaction;
     mod discovery;
@@ -4619,7 +4682,7 @@ mod model_recovery {
     mod memory;
     mod predictions;
     mod preset_acceptance;
-    mod presets;
+    mod roles;
     mod work_groups;
     mod workspace_change;
 
@@ -5882,23 +5945,39 @@ mod model_recovery {
                     // The existing prefix fits, but the complete tool payload cannot be retained
                     // in this headroom. Normal dispatch can evict this unrelated idle owner.
                     let resources = &model.resources;
-                    let occupied = resources.policy().resident_bytes - 32 * 1024;
-                    let idle = resources.try_retain_resident(occupied).unwrap();
+                    // Other retained caches already hold part of the pool: leave 32 KiB of
+                    // what is actually free.
+                    let (mut free, mut limit) = (0, resources.policy().resident_bytes);
+                    while free < limit {
+                        let probe = free + (limit - free).div_ceil(2);
+                        if resources.try_retain_resident(probe).is_some() {
+                            free = probe;
+                        } else {
+                            limit = probe - 1;
+                        }
+                    }
+                    let idle = resources.try_retain_resident(free - 32 * 1024).unwrap();
                     let pressure = resources.retain_idle(idle, 0).unwrap();
                     assert!(model.has_wire_prefix());
                     Some(pressure)
                 } else {
                     None
                 };
+                let before = model.prefix_reuse_stats();
                 let mut hot = tokio::time::timeout(
                     Duration::from_secs(15),
                     model.prepare_step(&view, mode, driver, PrepareStepFor::Dispatch),
                 )
                 .await??;
+                // A miss rebuilds and retains a fresh prefix for the next continuation, so
+                // whether the predecessor's prefix was extended shows in the reuse counter.
+                // Resident pressure still extends the retained predecessor, but non-evicting
+                // try_promote declines retaining the grown prefix afterwards.
                 assert_eq!(
-                    model.has_wire_prefix(),
-                    !changed_control && !resident_pressure
+                    model.prefix_reuse_stats().wire_hits - before.wire_hits,
+                    usize::from(!changed_control)
                 );
+                assert_eq!(model.has_wire_prefix(), !resident_pressure);
                 drop(pressure);
                 assert_eq!(hot.request.source_capture, oracle.request.source_capture);
                 assert_eq!(
@@ -9389,8 +9468,21 @@ mod model_recovery {
         result.expect("open-part steering test timed out").unwrap();
     }
 
-    #[tokio::test]
-    async fn session_read_tail_claims_completion_notice() {
+    // The scenario's future outgrows the 2 MiB test thread when pinned and polled there; run it
+    // as a task on large worker stacks like the other long session-tool scenarios.
+    #[test]
+    fn session_read_tail_claims_completion_notice() {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_stack_size(16 * 1024 * 1024)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async { tokio::spawn(session_read_tail_claims()).await })
+            .unwrap_or_else(|error| std::panic::resume_unwind(error.into_panic()));
+    }
+
+    async fn session_read_tail_claims() {
         use maka_plugin_core::contract::ServiceTarget;
         let mut rig = Rig::new().unwrap();
         let mut server = MockAiBuilder::new().interactive(4).start().await.unwrap();
@@ -11319,6 +11411,7 @@ async fn stop_cancels_an_unconsumed_completion_notice() {
                 &crate::owner::external_recovery::recovery_request_id(source.run_id),
                 |_| "Continue the interrupted turn.".into(),
                 maka_agent_facts::message::MessageOrigin::Session {
+                    hop_count: None,
                     execution: source.clone(),
                 },
             )

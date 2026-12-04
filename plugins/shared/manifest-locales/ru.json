@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "Диалоги",
   "pkg.maka.dictation.description": "Говорите в «Быстрых инструментах», чтобы выполнить поиск или задать вопрос в macOS.",
   "pkg.maka.dictation.displayName": "Диктовка",
-  "pkg.maka.file-search.description": "Введите «f» и имя в быстром запуске, чтобы найти файлы в выбранных папках на macOS.",
+  "pkg.maka.file-search.description": "Введите «f» и имя в быстром запуске, чтобы найти файлы в выбранных папках на macOS и Windows.",
   "pkg.maka.file-search.displayName": "Поиск файлов",
   "pkg.maka.quick-library.description": "Фрагменты, заметки и ссылки из «Настроек», доступные в один запрос через быстрый запуск.",
   "pkg.maka.quick-library.displayName": "Быстрая библиотека",
@@ -111,10 +111,10 @@
   "title.Skills": "Навыки",
   "title.Start a conversation in another folder": "Начать диалог в другой папке",
   "title.Stop": "Остановить",
-  "title.Subagents": "Субагенты",
   "title.Summarize context for the next request": "Суммировать контекст для следующего запроса",
   "title.System permissions": "Системные разрешения",
   "title.Text Snippets": "Фрагменты текста",
   "title.Web search": "Поиск в интернете",
-  "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании"
+  "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании",
+  "title.Roles": "Роли"
 }

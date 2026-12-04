@@ -52,11 +52,7 @@ pub(super) const COORDINATION_TOOLS: &[&str] = &[
     "Skill",
     "SkillSearch",
     "ModelList",
-    "SubagentPresetList",
-    "SubagentPresetRead",
-    "SubagentPresetCreate",
-    "SubagentPresetUpdate",
-    "SubagentPresetDelete",
+    "AgentRole",
     // Reading the user's conversations is open to the Bot. Tools that change or
     // message a conversation are deliberately absent until their confirmation
     // tiers and ownership checks exist.
@@ -201,7 +197,7 @@ impl Bot {
             .as_deref()
             == Some(session)
     }
-    async fn is_or_was(&self, session: &str) -> Result<bool, String> {
+    pub(super) async fn is_or_was(&self, session: &str) -> Result<bool, String> {
         Ok(self.is(session)
             || self
                 .storage
@@ -808,7 +804,8 @@ impl Owner {
         let create = Create {
             incognito: false,
             kind: SessionKind::Agent,
-            preset_id: None,
+            role: None,
+            role_location: None,
             backend: None,
             automatic_title: false,
             tools: None,
@@ -1085,15 +1082,9 @@ const ABILITIES: &[Ability] = &[
         },
     },
     Ability {
-        tools: &[
-            "SubagentPresetList",
-            "SubagentPresetRead",
-            "SubagentPresetCreate",
-            "SubagentPresetUpdate",
-            "SubagentPresetDelete",
-        ],
+        tools: &["AgentRole"],
         render: |language, members| {
-            maka_agent_facts::i18n::bot::ability_subagent_presets(language, members)
+            maka_agent_facts::i18n::bot::ability_agent_role(language, members)
         },
     },
     Ability {

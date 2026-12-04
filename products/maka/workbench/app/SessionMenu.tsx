@@ -34,7 +34,7 @@ import {
 export type SessionMenuAction =
   | 'children'
   | 'open_beside'
-  | 'preset'
+  | 'role'
   | 'rename'
   | 'fork'
   | 'remove'
@@ -95,15 +95,15 @@ export function SessionMenuItems(props: {
           icon="split"
         />
       </If>
-      <If when={!!session.appliedPreset}>
+      <If when={!!session.appliedRole}>
         <Item
-          action="preset"
-          label={tr('Applied subagent')}
-          text={tr('Applied subagent')}
+          action="role"
+          label={tr('Applied role')}
+          text={tr('Applied role')}
           icon="bot"
         />
       </If>
-      <If when={props.childrenAvailable || props.besideAvailable || !!session.appliedPreset}>
+      <If when={props.childrenAvailable || props.besideAvailable || !!session.appliedRole}>
         <MenuSeparator style={menuSeparatorStyle()} />
       </If>
       <Item

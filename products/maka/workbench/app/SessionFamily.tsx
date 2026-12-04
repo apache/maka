@@ -32,11 +32,18 @@ import {
   captionTextStyle,
   controlHoverStyle,
   floatingStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  selectedRowStyle,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  sectionHeaderTextStyle,
+  menuDetailTextStyle,
 } from './ui';
 
 export type FamilyParent = {
@@ -112,7 +119,7 @@ function FamilyPopover(props: {
                 alignItems: 'center',
                 gap: 8,
               }}
-              hoverStyle={{ backgroundColor: C.floatingRaised }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               activeStyle={quietActiveStyle()}
               focusStyle={quietFocusStyle()}
             >
@@ -125,10 +132,15 @@ function FamilyPopover(props: {
               >
                 {props.parent?.()?.title || tr('Untitled conversation')}
               </Text>
-              <Text style={{ fontSize: 11.5, lineHeight: 16, color: C.muted }}>{tr('Parent')}</Text>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Parent')}</Text>
             </Button>
             <View
-              style={{ height: 1, backgroundColor: C.line, marginVertical: 4, marginHorizontal: 4 }}
+              style={{
+                height: 1,
+                backgroundColor: C.lineSoft,
+                marginVertical: 4,
+                marginHorizontal: 4,
+              }}
             />
           </View>
         </If>
@@ -145,10 +157,7 @@ function FamilyPopover(props: {
           >
             <Text
               style={{
-                fontSize: 11,
-                lineHeight: 14,
-                fontWeight: '500',
-                color: C.muted,
+                ...sectionHeaderTextStyle(),
                 textTransform: 'uppercase',
               }}
             >
@@ -163,7 +172,7 @@ function FamilyPopover(props: {
                 const isCurrent = () => props.currentId?.() === child().id;
                 const diffWorkspace = () =>
                   workspaceDifferenceLabel(child().workspace.path, props.parentWorkspacePath());
-                const presetName = () => child().appliedPreset?.name ?? '';
+                const roleName = () => child().appliedRole?.name ?? '';
                 const isWaiting = () => child().activity === 'waiting';
                 const isWorking = () => child().activity === 'working';
                 const hovered = signal(false);
@@ -177,7 +186,7 @@ function FamilyPopover(props: {
                   hasActions() && (hovered() || focusedWithin() || menuOpen());
                 const title = () => child().title || tr('Untitled conversation');
                 const rowAccessibilityLabel = () =>
-                  [title(), statusWord(child().activity), presetName(), diffWorkspace()]
+                  [title(), statusWord(child().activity), roleName(), diffWorkspace()]
                     .filter(Boolean)
                     .join(', ');
                 const menuItems = () => (
@@ -205,10 +214,12 @@ function FamilyPopover(props: {
                           flexDirection: 'row',
                           alignItems: 'center',
                           borderRadius: radius(7),
-                          backgroundColor:
-                            isCurrent() || hovered() || menuOpen()
-                              ? C.floatingRaised
-                              : 'transparent',
+                          ...(isCurrent()
+                            ? selectedRowStyle()
+                            : {
+                                backgroundColor:
+                                  hovered() || menuOpen() ? stateLayer('hover') : 'transparent',
+                              }),
                         }}
                       >
                         <Button
@@ -271,10 +282,10 @@ function FamilyPopover(props: {
                             <Text
                               style={[
                                 {
-                                  fontSize: 13,
+                                  fontSize: fontSizes.secondary,
                                   lineHeight: 18,
                                   color: C.text,
-                                  fontWeight: isCurrent() ? '500' : undefined,
+                                  fontWeight: isCurrent() ? fontWeights.medium : undefined,
                                 },
                                 { numberOfLines: 1 },
                               ]}
@@ -289,22 +300,21 @@ function FamilyPopover(props: {
                                 minWidth: 0,
                               }}
                             >
-                              <If when={Boolean(presetName())}>
+                              <If when={Boolean(roleName())}>
                                 <Text
                                   style={[
-                                    { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 1 },
+                                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 1 },
                                     { numberOfLines: 1 },
                                   ]}
                                 >
-                                  {`${presetName()} ·`}
+                                  {`${roleName()} ·`}
                                 </Text>
                               </If>
                               <Text
                                 style={{
-                                  fontSize: 12,
-                                  lineHeight: 16,
+                                  ...menuDetailTextStyle,
                                   color: isWaiting() ? C.accentText : C.muted,
-                                  fontWeight: isWaiting() ? '500' : undefined,
+                                  fontWeight: isWaiting() ? fontWeights.medium : undefined,
                                   flexShrink: 0,
                                 }}
                               >
@@ -313,7 +323,7 @@ function FamilyPopover(props: {
                               <If when={Boolean(diffWorkspace())}>
                                 <Text
                                   style={[
-                                    { fontSize: 12, lineHeight: 16, color: C.muted, flexShrink: 2 },
+                                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 2 },
                                     { numberOfLines: 1 },
                                   ]}
                                 >
@@ -406,16 +416,21 @@ function FamilyPopover(props: {
               paddingBottom: 2,
               paddingHorizontal: 8,
               borderTopWidth: 1,
-              borderTopColor: C.line,
+              borderTopColor: C.lineSoft,
               flexDirection: 'row',
               alignItems: 'center',
               justifyContent: 'space-between',
             }}
           >
-            <Text style={{ fontSize: 11.5, lineHeight: 16, color: C.muted }}>
-              {tr('Switch sibling')}
-            </Text>
-            <Text style={{ fontSize: 11, lineHeight: 16, color: C.muted, fontFamily: 'monospace' }}>
+            <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('Switch sibling')}</Text>
+            <Text
+              style={{
+                fontSize: fontSizes.caption,
+                lineHeight: 16,
+                color: C.muted,
+                fontFamily: 'monospace',
+              }}
+            >
               {`${prevKey()}  ${nextKey()}`}
             </Text>
           </View>
@@ -476,11 +491,11 @@ export function SessionFamilyTrigger(props: {
               height: 28,
               minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(7),
+              borderRadius: radius(PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
-              backgroundColor: open() ? C.card : 'transparent',
+              backgroundColor: open() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             activeStyle={quietActiveStyle()}
@@ -491,7 +506,7 @@ export function SessionFamilyTrigger(props: {
                 style={{
                   ...captionTextStyle,
                   color: C.accentText,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {tr('{count} waiting', { count: stats().waiting })}
@@ -561,7 +576,7 @@ export function SessionFamilyBreadcrumb(props: {
               height: 28,
               minHeight: 28,
               paddingHorizontal: 6,
-              borderRadius: radius(7),
+              borderRadius: radius(PILL),
               justifyContent: 'center',
             }}
             hoverStyle={quietHoverStyle()}
@@ -581,7 +596,7 @@ export function SessionFamilyBreadcrumb(props: {
           height: 28,
           minHeight: 28,
           paddingHorizontal: 6,
-          borderRadius: radius(7),
+          borderRadius: radius(PILL),
           flexDirection: 'row',
           alignItems: 'center',
           gap: 3,
@@ -627,13 +642,13 @@ export function SessionFamilyBreadcrumb(props: {
               height: 28,
               minHeight: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(7),
+              borderRadius: radius(PILL),
               flexDirection: 'row',
               alignItems: 'center',
               gap: 5,
               minWidth: 0,
               flexShrink: 1,
-              backgroundColor: open() ? C.card : 'transparent',
+              backgroundColor: open() ? stateLayer('selected') : 'transparent',
             }}
             hoverStyle={quietHoverStyle()}
             activeStyle={quietActiveStyle()}
@@ -641,7 +656,7 @@ export function SessionFamilyBreadcrumb(props: {
           >
             <Text
               style={[
-                { color: C.text, fontWeight: '600', minWidth: 0, flexShrink: 1 },
+                { color: C.text, fontWeight: fontWeights.medium, minWidth: 0, flexShrink: 1 },
                 { numberOfLines: 1 },
               ]}
             >

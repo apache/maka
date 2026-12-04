@@ -34,7 +34,16 @@ import type { MessageSelection } from './messageSelection';
 import type { SideMark } from './sideQuestions';
 import { splitSpecMarkdown } from './spec/session.ts';
 import type { BindTextViewToc } from './turnToc';
-import { C, isDark, lineWidth, radius, readingTextStyle, secondaryTextStyle } from './ui';
+import {
+  C,
+  isDark,
+  lineWidth,
+  radius,
+  readingTextStyle,
+  secondaryTextStyle,
+  fontWeights,
+  fontSizes,
+} from './ui';
 
 export function MarkdownBody(props: {
   row: () => Row;
@@ -291,17 +300,31 @@ export function MarkdownBody(props: {
                         paragraph: readingStyle(),
                         heading: {
                           ...readingStyle(),
-                          fontSize: props.compact ? secondaryTextStyle.fontSize : 18,
-                          fontWeight: props.compact ? '600' : '700',
+                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.title,
+                          fontWeight: fontWeights.semibold,
                           color: color(),
                         },
-                        // A reply's sections step down from 20 to the body's size.
-                        heading1: { fontSize: props.compact ? secondaryTextStyle.fontSize : 20 },
-                        heading2: { fontSize: props.compact ? secondaryTextStyle.fontSize : 18 },
-                        heading3: { fontSize: props.compact ? secondaryTextStyle.fontSize : 16 },
-                        heading4: { fontSize: props.compact ? secondaryTextStyle.fontSize : 14 },
-                        heading5: { fontSize: props.compact ? secondaryTextStyle.fontSize : 14 },
-                        heading6: { fontSize: props.compact ? secondaryTextStyle.fontSize : 14 },
+                        // A reply's sections step down from the heading size to the body's.
+                        heading1: {
+                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.heading,
+                        },
+                        heading2: {
+                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.title,
+                        },
+                        heading3: {
+                          fontSize: props.compact
+                            ? secondaryTextStyle.fontSize
+                            : fontSizes.subtitle,
+                        },
+                        heading4: {
+                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
+                        },
+                        heading5: {
+                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
+                        },
+                        heading6: {
+                          fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
+                        },
                         blockquote: { borderLeftColor: C.line, color: C.secondary },
                         link: { color: C.accentText },
                         mark: { textDecorationColor: C.accentText },
@@ -330,7 +353,7 @@ export function MarkdownBody(props: {
                           ...readingStyle(),
                           ...(platform.idiom === 'terminal' ? {} : tableRule(0)),
                           color: color(),
-                          fontWeight: '600',
+                          fontWeight: fontWeights.semibold,
                         },
                         // Rows lie on the panel; only the header is tinted, so inline code in a
                         // cell keeps its own fill. Its top corners follow the frame's.

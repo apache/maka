@@ -92,11 +92,16 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
-  quietActiveStyle,
+  layered,
+  PILL,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
 } from './ui';
 import type { WorkspaceFileTarget } from './workspaceFileState';
 
@@ -1135,7 +1140,7 @@ export function ChangesStudio(props: {
           backgroundColor: C.card,
           borderTopWidth: 1,
           borderBottomWidth: file.collapsed ? 0 : 1,
-          borderColor: C.line,
+          borderColor: C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -1165,7 +1170,13 @@ export function ChangesStudio(props: {
             <If when={Boolean(dir)}>
               <Text
                 style={[
-                  { ...codeTextStyle, fontSize: 12, color: C.muted, flexShrink: 2, minWidth: 0 },
+                  {
+                    ...codeTextStyle,
+                    fontSize: fontSizes.small,
+                    color: C.muted,
+                    flexShrink: 2,
+                    minWidth: 0,
+                  },
                   { numberOfLines: 1 },
                 ]}
               >
@@ -1176,9 +1187,9 @@ export function ChangesStudio(props: {
               style={[
                 {
                   ...codeTextStyle,
-                  fontSize: 12,
+                  fontSize: fontSizes.small,
                   color: C.text,
-                  fontWeight: '500',
+                  fontWeight: fontWeights.medium,
                   flexShrink: 1,
                 },
                 { numberOfLines: 1 },
@@ -1187,7 +1198,7 @@ export function ChangesStudio(props: {
               {base}
             </Text>
             <If when={Boolean(file.oldPath)}>
-              <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted, marginLeft: 8 }}>
+              <Text style={{ ...menuDetailTextStyle, color: C.muted, marginLeft: 8 }}>
                 {`← ${basenameLabel(file.oldPath!)}`}
               </Text>
             </If>
@@ -1196,15 +1207,20 @@ export function ChangesStudio(props: {
 
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
           <If when={file.added > 0 || file.deleted > 0}>
-            <Text style={{ fontSize: 12, lineHeight: 16, color: C.success, fontWeight: '500' }}>
+            <Text
+              style={{
+                ...menuDetailTextStyle,
+                color: C.success,
+                fontWeight: fontWeights.medium,
+              }}
+            >
               {`+${formatCount(file.added)}`}
             </Text>
             <Text
               style={{
-                fontSize: 12,
-                lineHeight: 16,
+                ...menuDetailTextStyle,
                 color: C.danger,
-                fontWeight: '500',
+                fontWeight: fontWeights.medium,
                 marginRight: 4,
               }}
             >
@@ -1241,7 +1257,7 @@ export function ChangesStudio(props: {
                 justifyContent: 'center',
                 backgroundColor: isViewed() ? `${C.success}22` : 'transparent',
               }}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               focusStyle={quietFocusStyle()}
             >
               <Icon
@@ -1272,7 +1288,7 @@ export function ChangesStudio(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="arrow" size={13} color={C.muted} />
@@ -1371,7 +1387,7 @@ export function ChangesStudio(props: {
           paddingHorizontal: 12,
           paddingVertical: 4,
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           gap: 8,
@@ -1385,7 +1401,7 @@ export function ChangesStudio(props: {
                 {tr('{count} files', { count: allFileRows().length })}
               </Text>
               <If when={viewedCount() > 0}>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                   {tr('{viewed} / {total} viewed', {
                     viewed: viewedCount(),
                     total: allFileRows().length,
@@ -1420,16 +1436,18 @@ export function ChangesStudio(props: {
                   style={{
                     height: 28,
                     paddingHorizontal: 8,
-                    borderRadius: radius(8),
+                    borderRadius: radius(PILL),
                     backgroundColor: C.card,
                     flexDirection: 'row',
                     alignItems: 'center',
                     gap: 4,
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
+                  hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
                   focusStyle={quietFocusStyle()}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+                  <Text
+                    style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
+                  >
                     {sourceTabLabel(sourceTab())}
                   </Text>
                   <Icon name="down" size={12} color={C.muted} />
@@ -1474,10 +1492,22 @@ export function ChangesStudio(props: {
 
             <If when={totalStats().added > 0 || totalStats().deleted > 0}>
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4, flexShrink: 0 }}>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.success, fontWeight: '500' }}>
+                <Text
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.success,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
                   {`+${formatCount(totalStats().added)}`}
                 </Text>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.danger, fontWeight: '500' }}>
+                <Text
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.danger,
+                    fontWeight: fontWeights.medium,
+                  }}
+                >
                   {`-${formatCount(totalStats().deleted)}`}
                 </Text>
               </View>
@@ -1520,14 +1550,14 @@ export function ChangesStudio(props: {
                       minWidth: 0,
                       height: 28,
                       paddingHorizontal: 8,
-                      borderRadius: radius(8),
+                      borderRadius: radius(PILL),
                       backgroundColor: C.card,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'flex-start',
                       gap: 4,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="gitBranch" size={13} color={C.secondary} />
@@ -1568,7 +1598,7 @@ export function ChangesStudio(props: {
                       <View
                         style={{ paddingHorizontal: 12, paddingVertical: 12, alignItems: 'center' }}
                       >
-                        <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                           {tr('No matching branches')}
                         </Text>
                       </View>
@@ -1645,14 +1675,14 @@ export function ChangesStudio(props: {
                       minWidth: 0,
                       height: 28,
                       paddingHorizontal: 8,
-                      borderRadius: radius(8),
+                      borderRadius: radius(PILL),
                       backgroundColor: C.card,
                       flexDirection: 'row',
                       alignItems: 'center',
                       justifyContent: 'flex-start',
                       gap: 4,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="gitCommit" size={13} color={C.secondary} />
@@ -1695,7 +1725,7 @@ export function ChangesStudio(props: {
                       <View
                         style={{ paddingHorizontal: 12, paddingVertical: 12, alignItems: 'center' }}
                       >
-                        <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                        <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                           {tr('No matching commits')}
                         </Text>
                       </View>
@@ -1724,7 +1754,7 @@ export function ChangesStudio(props: {
                               <Text
                                 style={{
                                   ...codeTextStyle,
-                                  fontSize: 12,
+                                  fontSize: fontSizes.small,
                                   color: C.muted,
                                   width: 56,
                                   flexShrink: 0,
@@ -1768,7 +1798,7 @@ export function ChangesStudio(props: {
                 style={{
                   height: 28,
                   paddingHorizontal: 8,
-                  borderRadius: radius(8),
+                  borderRadius: radius(PILL),
                   backgroundColor: `${C.accent}22`,
                   flexDirection: 'row',
                   alignItems: 'center',
@@ -1779,7 +1809,11 @@ export function ChangesStudio(props: {
               >
                 <Icon name="note" size={13} color={C.accentText} />
                 <Text
-                  style={{ fontSize: 12, lineHeight: 16, color: C.accentText, fontWeight: '500' }}
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.accentText,
+                    fontWeight: fontWeights.medium,
+                  }}
                 >
                   {formatCount(sessionNotes().length)}
                 </Text>
@@ -1871,7 +1905,7 @@ export function ChangesStudio(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="more" size={14} color={C.secondary} />
@@ -1959,7 +1993,7 @@ export function ChangesStudio(props: {
                 alignItems: 'center',
                 justifyContent: 'center',
               }}
-              hoverStyle={{ backgroundColor: C.cardRaised }}
+              hoverStyle={{ backgroundColor: stateLayer('hover') }}
               focusStyle={quietFocusStyle()}
             >
               <Icon name="refresh" size={13} color={C.secondary} />
@@ -1985,9 +2019,10 @@ export function ChangesStudio(props: {
               borderRadius: radius(4),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: studio().diffLayout === 'split' ? C.raised : 'transparent',
+              backgroundColor:
+                studio().diffLayout === 'split' ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon
@@ -2010,7 +2045,7 @@ export function ChangesStudio(props: {
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="compaction" size={13} color={C.secondary} />
@@ -2027,12 +2062,17 @@ export function ChangesStudio(props: {
               borderRadius: radius(4),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: fileTreeOpen() ? C.raised : 'transparent',
+              backgroundColor: fileTreeOpen() ? stateLayer('selected') : 'transparent',
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: stateLayer('hover') }}
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="panelRight" size={13} color={fileTreeOpen() ? C.text : C.secondary} />
+            <Icon
+              name="panelRight"
+              size={13}
+              color={fileTreeOpen() ? C.text : C.secondary}
+              filled={fileTreeOpen()}
+            />
           </Button>
         </View>
       </View>
@@ -2096,7 +2136,13 @@ export function ChangesStudio(props: {
                     >
                       <Icon name="diff" size={20} color={C.muted} />
                     </View>
-                    <Text style={{ ...bodyTextStyle, color: C.secondary, fontWeight: '500' }}>
+                    <Text
+                      style={{
+                        ...bodyTextStyle,
+                        color: C.secondary,
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
                       {tr('No file changes yet')}
                     </Text>
                     <If
@@ -2112,17 +2158,23 @@ export function ChangesStudio(props: {
                         style={{
                           height: 32,
                           paddingHorizontal: 12,
-                          borderRadius: 16,
+                          borderRadius: radius(PILL),
                           backgroundColor: C.card,
                           flexDirection: 'row',
                           alignItems: 'center',
                           gap: 8,
                         }}
-                        hoverStyle={{ backgroundColor: C.cardRaised }}
-                        activeStyle={quietActiveStyle()}
+                        hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                        activeStyle={{ backgroundColor: layered(C.card, 'press') }}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+                        <Text
+                          style={{
+                            ...captionTextStyle,
+                            color: C.text,
+                            fontWeight: fontWeights.medium,
+                          }}
+                        >
                           {tr('View branch diff')}
                         </Text>
                       </Button>
@@ -2136,14 +2188,14 @@ export function ChangesStudio(props: {
                       height: 32,
                       paddingHorizontal: 12,
                       borderBottomWidth: 1,
-                      borderBottomColor: C.line,
+                      borderBottomColor: C.lineSoft,
                       backgroundColor: C.background,
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 8,
                     }}
                   >
-                    <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted, flex: 1 }}>
+                    <Text style={{ ...menuDetailTextStyle, color: C.muted, flex: 1 }}>
                       {tr('Large diff — showing one file at a time')}
                     </Text>
                     <Button
@@ -2165,7 +2217,7 @@ export function ChangesStudio(props: {
                     >
                       <Icon name="back" size={13} color={C.secondary} />
                     </Button>
-                    <Text style={{ fontSize: 12, lineHeight: 16, color: C.secondary }}>
+                    <Text style={{ ...menuDetailTextStyle, color: C.secondary }}>
                       {`${formatCount(clampedFileIndex() + 1)} / ${formatCount(filteredFileRows().length)}`}
                     </Text>
                     <Button
@@ -2222,7 +2274,7 @@ export function ChangesStudio(props: {
                     patch={displayedPatch()}
                     layout={studio().diffLayout}
                     softWrap={studio().softWrap}
-                    fontSize={13}
+                    fontSize={fontSizes.secondary}
                     lineHeight={20}
                     renderFileHeader={renderFileHeader}
                     annotations={annotations()}
@@ -2271,7 +2323,7 @@ export function ChangesStudio(props: {
               minHeight: 0,
               overflow: 'hidden',
               borderLeftWidth: 1,
-              borderLeftColor: C.line,
+              borderLeftColor: C.lineSoft,
               backgroundColor: C.panel,
             }}
           >
@@ -2282,22 +2334,21 @@ export function ChangesStudio(props: {
                 paddingBottom: 8,
                 gap: 8,
                 borderBottomWidth: 1,
-                borderBottomColor: C.line,
+                borderBottomColor: C.lineSoft,
               }}
             >
               <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                 <Text
                   style={{
-                    fontSize: 12,
-                    lineHeight: 16,
-                    fontWeight: '500',
+                    ...menuDetailTextStyle,
+                    fontWeight: fontWeights.medium,
                     color: C.secondary,
                     flex: 1,
                   }}
                 >
                   {tr('Changed files')}
                 </Text>
-                <Text style={{ fontSize: 12, lineHeight: 16, color: C.muted }}>
+                <Text style={{ ...menuDetailTextStyle, color: C.muted }}>
                   {viewedCount() > 0
                     ? `${formatCount(viewedCount())}/${formatCount(allFileRows().length)}`
                     : formatCount(allFileRows().length)}
@@ -2383,16 +2434,16 @@ export function ChangesStudio(props: {
                         <Icon name="check" size={12} color={C.success} />
                       </If>
                       <If when={(row()?.added ?? 0) > 0}>
-                        <Text style={{ fontSize: 11, color: C.success }}>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.success }}>
                           {`+${formatCount(row()?.added ?? 0)}`}
                         </Text>
                       </If>
                       <If when={(row()?.deleted ?? 0) > 0}>
-                        <Text style={{ fontSize: 11, color: C.danger }}>
+                        <Text style={{ fontSize: fontSizes.caption, color: C.danger }}>
                           {`−${formatCount(row()?.deleted ?? 0)}`}
                         </Text>
                       </If>
-                      <Text style={{ fontSize: 11, color: row()?.statusColor }}>
+                      <Text style={{ fontSize: fontSizes.caption, color: row()?.statusColor }}>
                         {gitMark(row()?.status)}
                       </Text>
                     </View>

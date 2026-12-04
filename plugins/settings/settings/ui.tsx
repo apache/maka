@@ -69,6 +69,7 @@ import { createSettingsOperations } from '../../../products/maka/workbench/app/s
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { providerVendorTitle } from '../../../products/maka/workbench/app/providerCatalog';
 import { providerLabel } from '../../../products/maka/workbench/app/settingsLabels';
+import { supportsAppIcon } from '../../../products/maka/workbench/app/appIcons';
 import { appearance, initializeAppearance } from '../../../products/maka/workbench/app/appearance';
 import {
   composerToolbar,
@@ -84,14 +85,14 @@ import { createHost, HostProvider } from '../../../products/maka/workbench/app/h
 
 import { createPendingRecovery } from '../../../products/maka/workbench/app/pendingRecovery';
 
-import { SubagentSettings } from '../../../products/maka/workbench/app/SubagentSettings';
+import { RoleSettings } from '../../../products/maka/workbench/app/RoleSettings';
 import {
-  createPresetSettings,
-  type PresetSettingsSnapshot,
-} from '../../../products/maka/workbench/app/presetSettingsState';
+  createRoleSettings,
+  type RoleSettingsSnapshot,
+} from '../../../products/maka/workbench/app/roleSettingsState';
 
 type Snapshot = {
-  presets?: PresetSettingsSnapshot;
+  roles?: RoleSettingsSnapshot;
   route: SettingsRoute | null;
   connections: ModelSettingsSnapshot;
   general: GeneralSettingsSnapshot;
@@ -173,8 +174,9 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     host,
     operations,
     active('connections'),
-    () => {
-      if (connections.page() !== 'connections') connections.reset();
+    (runtime) => {
+      if (connections.page() === 'connection' && connections.selectedExternal() === runtime)
+        connections.reset();
     },
   );
   const modelsOwner: PageOwner = {
@@ -193,11 +195,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     },
     refresh() {
       connections.refresh();
-      if (connections.page() === 'connections') externalAgents.refresh();
+      externalAgents.refresh();
     },
   };
-  const presets = createPresetSettings(host, operations, restored?.presets);
   const configurationWorkspace = createConfigurationWorkspace(operations);
+  const roles = createRoleSettings(host, operations, configurationWorkspace, restored?.roles);
   const skills = createSkillSettings(host, operations, configurationWorkspace);
   const mcp = createMcpSettings(host, operations, configurationWorkspace);
   initializeAppearance();
@@ -229,15 +231,29 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     });
     return <HostProvider value={host}>{render()}</HostProvider>;
   };
+  let recoveredRefresh: Promise<boolean> | null = null;
+  const refreshRecoveredDeployment = () => {
+    const next = externalAgents.refreshDeployment();
+    if (recoveredRefresh === next) return;
+    recoveredRefresh = next;
+    void next.then((ok) => {
+      if (recoveredRefresh === next) recoveredRefresh = null;
+      if (ok) plugins.reset();
+      else if (active('plugins')() || active('marketplace')()) {
+        const detail = externalAgents.failure();
+        if (detail) operations.report(new Error(detail));
+      }
+    });
+  };
   const recover = () =>
     operations.recover(async (original, value) => {
       if (original.endpoint === 'agent' && original.method === 'updateGlobalInstructions')
         await general.recovered(value);
       else if (
         original.endpoint === 'agent' &&
-        ['createPreset', 'updatePreset', 'deletePreset'].includes(original.method)
+        ['saveRole', 'deleteRole'].includes(original.method)
       )
-        await presets.recovered(value);
+        await roles.recovered(value);
       else if (original.endpoint === 'web') await webSearch.load();
       else if (original.endpoint === 'skills') skills.recovered();
       else if (
@@ -248,9 +264,11 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       else if (original.endpoint === 'agent' && original.method === 'selectWorkspace')
         configurationWorkspace.recovered(value);
       else if (original.endpoint === 'management') {
-        if (original.method === 'configureBatch') await host.refresh();
-        plugins.reset();
-        externalAgents.reset();
+        if (original.method === 'configureBatch') refreshRecoveredDeployment();
+        else {
+          plugins.reset();
+          externalAgents.reset();
+        }
       } else if (original.method === 'updateAssistantPreferences') general.reset();
       else if (original.method === 'updateNetwork') network.reset();
       else {
@@ -343,13 +361,18 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         kind: 'settings',
         search: () =>
           settingsItems('general').filter((item) => {
+            if (item.id === 'app-icon') return supportsAppIcon;
             if (item.id === 'interface-scale')
               return uiScale.supported || platform.idiom === 'terminal';
             if (item.id === 'bash-tool-shell') return platform.os === 'windows';
-            if (item.id === 'dictation' || item.id === 'enable-dictation')
+            if (
+              item.id === 'dictation' ||
+              item.id === 'enable-dictation' ||
+              item.id === 'microphone'
+            )
               return platform.os === 'macos' && platform.idiom !== 'terminal';
             if (['appearance', 'theme', 'text-size'].includes(item.id)) return appearance.supported;
-            if (['context-usage', 'usage-limits', 'composer'].includes(item.id))
+            if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
               return composerToolbar.supported;
             return true;
           }),
@@ -419,7 +442,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               back,
               leave: (next) => (adding() ? form.leave(next) : general.leave(next)),
               revealTarget(id) {
-                openDictation.set(id === 'enable-dictation');
+                openDictation.set(id === 'enable-dictation' || id === 'microphone');
                 return id;
               },
               returnToRoot: () => {
@@ -551,40 +574,51 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           );
         },
       },
-      subagents: {
+      roles: {
         kind: 'settings',
         search: () => [
-          ...settingsItems('subagents'),
-          ...(presets.rows() ?? []).map((preset) => ({
-            id: `preset/${preset.id}`,
-            title: preset.name,
-            keywords: [preset.description, preset.model.modelId, 'subagent', '子代理'],
+          ...settingsItems('roles'),
+          ...(roles.rows() ?? []).map((role) => ({
+            id: `role/${role.location}/${role.slug}`,
+            title: role.name,
+            keywords: [
+              role.slug,
+              role.description,
+              role.backendDisplay?.label ?? '',
+              'role',
+              '角色',
+            ].filter(Boolean),
           })),
         ],
         render: (props) =>
           mountPage(
-            'subagents',
-            presets,
+            'roles',
+            roles,
             props,
             {
-              title: () => tr('Subagents'),
+              title: () =>
+                roles.editor()
+                  ? roles.editor()!.original
+                    ? roles.editor()!.original!.summary.name
+                    : tr('Add role')
+                  : tr('Roles'),
               action: () =>
-                !presets.editor()
+                !roles.editor()
                   ? {
-                      label: tr('Add subagent'),
-                      run: () => void presets.open(null),
-                      disabled: presets.loading() || presets.busy(),
+                      label: tr('Add role'),
+                      run: () => void roles.open(null),
+                      disabled: roles.loading() || roles.busy(),
                     }
                   : null,
-              nested: () => !!presets.editor(),
-              navigation: presets.navigation,
-              back: presets.back,
-              returnToRoot: () => presets.cancel(),
-              leave: presets.leave,
-              busy: presets.busy,
-              ownsError: () => !!presets.deleting(),
+              nested: () => !!roles.editor(),
+              navigation: roles.navigation,
+              back: roles.back,
+              returnToRoot: () => roles.cancel(),
+              leave: roles.leave,
+              busy: roles.busy,
+              ownsError: () => !!roles.deleting(),
             },
-            () => <SubagentSettings owner={presets} />,
+            () => <RoleSettings owner={roles} />,
           ),
       },
       skills: {
@@ -802,7 +836,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
       );
       return {
         route: route(),
-        presets: presets.snapshot(),
+        roles: roles.snapshot(),
         connections: connections.snapshot(),
         general: general.snapshot(),
         network: network.snapshotState(),

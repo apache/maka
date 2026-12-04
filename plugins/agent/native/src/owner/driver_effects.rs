@@ -294,6 +294,33 @@ impl OriginalEffects {
                 other => other,
             })
     }
+    pub(super) fn cached_selection(
+        &self,
+    ) -> Result<Option<(ContentRef, Arc<crate::tools::SelectionSnapshot>)>, RunError> {
+        let owner = self
+            .access
+            .owner
+            .upgrade()
+            .ok_or_else(|| recovery_unavailable("original native owner is unavailable"))?;
+        let reference = self.access.spec().tool_selection.clone();
+        Ok(owner
+            .cached_selection_snapshot(&reference)
+            .map(|snapshot| (reference, snapshot)))
+    }
+    pub(super) fn selected_from_snapshot(
+        &self,
+        snapshot: &crate::tools::SelectionSnapshot,
+        name: &str,
+    ) -> Result<Option<(crate::tools::SelectedTool, NativeServices)>, RunError> {
+        let owner = self
+            .access
+            .owner
+            .upgrade()
+            .ok_or_else(|| recovery_unavailable("original native owner is unavailable"))?;
+        snapshot
+            .selected_service(&self.services, &owner.tool_basis, name)
+            .map_err(recovery_unavailable)
+    }
     pub(super) async fn selected_for_tool(
         &self,
         name: &str,

@@ -35,6 +35,91 @@ use serde_json::json;
 
 mod policy;
 
+#[tokio::test]
+async fn magpie_discovery_preserves_advertised_model_capabilities() {
+    use super::DiscoveryTransport;
+    use maka_agent_facts::configuration::ModelModality::{Audio, Image, Pdf, Text, Video};
+    use maka_agent_facts::execution::ThinkingLevel::Ultra;
+    use maka_agent_ports::provider::{Context, Discovery};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    let binding = binding("magpie");
+    let transport = Arc::new(DiscoveryTransport {
+        requests: Mutex::new(vec![]),
+        response: json!({"data":[
+            {
+                "id":"codex/gpt-6.2-sol","display_name":"GPT-6.2-Sol",
+                "context_length":500000,"context_window":500000,
+                "max_input_tokens":500000,"max_output_tokens":128000,
+                "modalities":{"input":["text","image"]},
+                "reasoning":true,"reasoning_levels":["low","medium","high","xhigh","max","ultra"],
+                "supported_parameters":["tools","tool_choice","reasoning"],
+                "tool_call":true,"web_search":"native"
+            },
+            {"id":"gemini/gemini-3.1-pro-preview","modalities":{"input":["text","image","audio","video","pdf"]}},
+            {"id":"fixture/text","modalities":{"input":["text"],"output":["text"]}},
+            {"id":"fixture/unknown"},
+            {"id":"fixture/generator","kind":"image"}
+        ]}),
+    });
+    let discovered = binding
+        .discover(
+            Discovery {
+                connection: request(&binding, "unused", ModelOverride::default()).connection,
+                credential: None,
+                request_headers: Default::default(),
+            },
+            Context {
+                transport: transport.clone(),
+                cancellation: CancellationToken::new(),
+                interaction: None,
+            },
+        )
+        .await
+        .unwrap();
+    let [sol, gemini, text, unknown] = discovered.as_slice() else {
+        panic!("unexpected model inventory: {discovered:?}");
+    };
+    assert_eq!(sol.id, "codex/gpt-6.2-sol");
+    assert_eq!(sol.display_name.as_deref(), Some("GPT-6.2-Sol"));
+    assert_eq!(sol.context_window, Some(500_000));
+    assert_eq!(sol.input_limit, Some(500_000));
+    assert_eq!(sol.max_output_tokens, Some(128_000));
+    let capabilities = sol.capabilities.unwrap();
+    assert_eq!(capabilities.vision, Some(true));
+    assert_eq!(capabilities.reasoning, Some(true));
+    assert_eq!(capabilities.function_calling, Some(true));
+    assert_eq!(capabilities.web_search, Some(true));
+    assert_eq!(sol.modalities.as_ref().unwrap().input, [Text, Image]);
+    assert_eq!(
+        sol.thinking_levels.as_deref(),
+        Some([Low, Medium, High, Xhigh, Max, Ultra].as_slice())
+    );
+    assert_eq!(gemini.id, "gemini/gemini-3.1-pro-preview");
+    assert_eq!(gemini.capabilities.unwrap().vision, Some(true));
+    assert_eq!(
+        gemini.modalities.as_ref().unwrap().input,
+        [Text, Image, Audio, Video, Pdf]
+    );
+    assert_eq!(text.capabilities.unwrap().vision, Some(false));
+    assert_eq!(text.modalities.as_ref().unwrap().output, [Text]);
+    assert_eq!(unknown.capabilities.unwrap().vision, None);
+    assert_eq!(unknown.modalities, None);
+
+    let requests = transport.requests.lock().unwrap();
+    let [request] = requests.as_slice() else {
+        panic!("expected one discovery request");
+    };
+    assert_eq!(request.url, "https://relay.test/v1/models");
+    assert!(
+        request
+            .headers
+            .iter()
+            .any(|(name, value)| name == "x-magpie-drawers" && value == "1")
+    );
+}
+
 fn snapshot() -> std::sync::Arc<maka_providers::catalog::Snapshot> {
     std::sync::Arc::new(maka_providers::catalog::Snapshot::bundled().unwrap())
 }
@@ -669,5 +754,144 @@ async fn api_request_compression_defaults_to_none_and_verify_handles_zstd_and_41
             assert!(message.contains("HTTP 415"));
         }
         other => panic!("expected Error::Rejected for HTTP 415, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn responses_discovery_and_probe_share_the_configured_base() {
+    use super::DiscoveryTransport;
+    use maka_agent_ports::provider::authentication::Credential;
+    use maka_agent_ports::provider::{Context, Discovery, Verification};
+    use std::sync::{Arc, Mutex};
+    use tokio_util::sync::CancellationToken;
+
+    for (provider, configured, base, probe) in [
+        (
+            "openai-responses-compatible",
+            "http://relay.test",
+            "http://relay.test",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/responses",
+            "http://relay.test",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/v1/responses/",
+            "http://relay.test/v1",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/relay/v1",
+            "http://relay.test/relay/v1",
+            "responses",
+        ),
+        (
+            "openai-responses-compatible",
+            "http://relay.test/api/",
+            "http://relay.test/api",
+            "responses",
+        ),
+        (
+            "openai",
+            "https://relay.test/v1/responses",
+            "https://relay.test/v1",
+            "responses",
+        ),
+        (
+            "openai-compatible",
+            "http://relay.test",
+            "http://relay.test",
+            "chat/completions",
+        ),
+    ] {
+        let binding = binding(provider);
+        let connection = Connection {
+            id: "relay".into(),
+            revision: 1,
+            configuration: binding.configure(json!({"baseUrl": configured})).unwrap(),
+        };
+        let credential = Some(Credential {
+            secret: "sk-test".into(),
+            refresh_at: None,
+        });
+        let transport = Arc::new(DiscoveryTransport {
+            requests: Mutex::new(vec![]),
+            response: json!({"data": []}),
+        });
+        let context = || Context {
+            transport: transport.clone(),
+            cancellation: CancellationToken::new(),
+            interaction: None,
+        };
+        binding
+            .discover(
+                Discovery {
+                    connection: connection.clone(),
+                    credential: credential.clone(),
+                    request_headers: Default::default(),
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+        binding
+            .verify(
+                Verification {
+                    connection,
+                    credential,
+                    request_headers: Default::default(),
+                    model: ModelInfo::new("relay-model"),
+                    overrides: None,
+                    request_body_overlay: None,
+                },
+                context(),
+            )
+            .await
+            .unwrap();
+        let urls: Vec<_> = transport
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|request| request.url.clone())
+            .collect();
+        assert_eq!(
+            urls,
+            [format!("{base}/models"), format!("{base}/{probe}")],
+            "{provider} at {configured}"
+        );
+    }
+}
+
+#[test]
+fn custom_openai_endpoints_advertise_a_versioned_example_base() {
+    for (provider, example) in [
+        ("openai-compatible", Some("https://api.example.com/v1")),
+        (
+            "openai-responses-compatible",
+            Some("https://api.example.com/v1"),
+        ),
+        ("new-api", Some("https://api.example.com/v1")),
+        ("sub2api", Some("https://api.example.com/v1")),
+        ("cloudflare-workers-ai", None),
+        ("anthropic-compatible", None),
+        ("openai", None),
+        ("ollama", None),
+    ] {
+        let binding = binding(provider);
+        let schema = &binding.descriptor().configuration_schema;
+        assert_eq!(
+            schema["properties"]["baseUrl"]["examples"][0].as_str(),
+            example,
+            "{provider}"
+        );
+        binding
+            .configure(json!({"baseUrl": "http://relay.test"}))
+            .unwrap();
     }
 }

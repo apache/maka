@@ -48,7 +48,18 @@ pub fn parse_peer_id(id: &str) -> Result<DevicePublicKey, PairingError> {
     Ok(DevicePublicKey(key))
 }
 
+const ENROLLMENT_DOMAIN: &[u8] = b"maka.server.enrollment.v1\0";
+
 impl DevicePublicKey {
+    /// Verify a Maka Server enrollment proof against this transport identity.
+    pub fn verify_enrollment(
+        &self,
+        payload: &[u8],
+        signature: &[u8; 64],
+    ) -> Result<(), PairingError> {
+        self.verify(ENROLLMENT_DOMAIN, payload, signature)
+    }
+
     pub fn as_bytes(&self) -> &[u8; 32] {
         self.0.as_bytes()
     }
@@ -88,6 +99,11 @@ impl DeviceIdentity {
 
     pub fn public_key(&self) -> DevicePublicKey {
         DevicePublicKey(SigningKey::from_bytes(&self.0).verifying_key())
+    }
+
+    /// Prove ownership of this transport identity to a Maka Server.
+    pub fn sign_enrollment(&self, payload: &[u8]) -> [u8; 64] {
+        self.sign(ENROLLMENT_DOMAIN, payload)
     }
 
     pub(crate) fn sign(&self, domain: &[u8], payload: &[u8]) -> [u8; 64] {

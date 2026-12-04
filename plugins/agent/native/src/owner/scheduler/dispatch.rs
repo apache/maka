@@ -776,7 +776,7 @@ impl Owner {
                         parent_session_id: Some(source_session.clone()),
                         backend: None,
                         compaction_prompt: None,
-                        applied_preset: None,
+                        applied_role: None,
                         collaboration_mode: CollaborationMode::Agent,
                         tools: basis.allowed_tools.clone(),
                         title: fire.title.clone(),
@@ -902,7 +902,7 @@ impl FireRetry {
 }
 
 #[derive(Clone, Copy)]
-struct Retry {
+pub(in crate::owner) struct Retry {
     at: Instant,
     delay: Duration,
 }
@@ -910,11 +910,15 @@ struct Retry {
 impl Retry {
     const MAX_DELAY: Duration = Duration::from_secs(30);
 
+    pub(in crate::owner) fn at(self) -> Instant {
+        self.at
+    }
+
     fn ready(self, now: Instant) -> bool {
         self.at <= now
     }
 
-    fn after_failure(previous: Option<Self>, now: Instant) -> Self {
+    pub(in crate::owner) fn after_failure(previous: Option<Self>, now: Instant) -> Self {
         let delay = previous.map_or(Duration::from_secs(1), |retry| {
             (retry.delay * 2).min(Self::MAX_DELAY)
         });
@@ -928,6 +932,18 @@ impl Retry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_backoff_doubles_from_one_second_and_caps_at_thirty() {
+        let start = Instant::now();
+        let mut retry = Retry::after_failure(None, start);
+        assert_eq!(retry.at - start, Duration::from_secs(1));
+        for delay in [2, 4, 8, 16, 30, 30] {
+            let previous_at = retry.at;
+            retry = Retry::after_failure(Some(retry), previous_at);
+            assert_eq!(retry.at - previous_at, Duration::from_secs(delay));
+        }
+    }
 
     #[tokio::test]
     async fn script_capacity_is_reused_on_completion_and_duplicate_checks_do_not_start() {

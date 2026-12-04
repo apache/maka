@@ -2452,6 +2452,14 @@ export type AgentSessionListScope =
       kind: 'side_questions';
       sessionId: string;
     };
+/**
+ * Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.
+ */
+export type RoleSlug = string;
+/**
+ * Standard user/project role directories ordered from highest to lowest precedence.
+ */
+export type RoleLocation = 'project:maka' | 'project:agents' | 'user:maka' | 'user:agents';
 export type AgentWorkspaceSelection =
   | {
       kind: 'isolated_git';
@@ -2536,6 +2544,16 @@ export type AgentScheduleRead =
       taskId?: string | null;
     }
   | {
+      kind: 'preview_schedule';
+      schedule: Schedule;
+      timezone: string;
+      count?: number | null;
+    }
+  | {
+      kind: 'session_count';
+      sessionId: string;
+    }
+  | {
       kind: 'discovery';
       sessionId: string;
       cursor?: string | null;
@@ -2545,6 +2563,7 @@ export type AgentScheduleRead =
       kind: 'list';
       cursor?: string | null;
       expectedRevision?: number | null;
+      sessionId?: string | null;
     }
   | {
       kind: 'get';
@@ -2601,44 +2620,6 @@ export type DiscoveryToolGroup =
   | 'desktop'
   | 'plugin_management'
   | 'other';
-export type AgentSchedules =
-  | {
-      kind: 'discovery_tools';
-      /**
-       * All names available in this profile, including the required return tool.
-       */
-      names: string[];
-      /**
-       * Selectable names classified by their current binding.
-       */
-      groups: {
-        [k: string]: DiscoveryToolGroup | undefined;
-      };
-      /**
-       * Previously approved names for this plan and profile, if any.
-       */
-      approvedNames?: string[] | null;
-    }
-  | {
-      kind: 'page';
-      revision: number;
-      tasks: AgentScheduledSummary[];
-      nextCursor?: string | null;
-    }
-  | {
-      kind: 'task';
-      detail?: AgentScheduledDetail | null;
-    }
-  | {
-      kind: 'changed';
-      revision: number;
-    };
-export type Status = 'active' | 'paused' | 'completed' | 'expired';
-export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
-export type Intent = {
-  kind: 'text';
-  body: string;
-};
 export type Schedule =
   | {
       kind: 'script';
@@ -2668,6 +2649,83 @@ export type Schedule =
     };
 export type IntervalCadence = 'fixed' | 'after_completion';
 export type Recurrence = 'daily' | 'weekly' | 'monthly';
+export type AgentSchedules =
+  | {
+      kind: 'discovery_tools';
+      /**
+       * All names available in this profile, including the required return tool.
+       */
+      names: string[];
+      /**
+       * Selectable names classified by their current binding.
+       */
+      groups: {
+        [k: string]: DiscoveryToolGroup | undefined;
+      };
+      /**
+       * Previously approved names for this plan and profile, if any.
+       */
+      approvedNames?: string[] | null;
+    }
+  | {
+      kind: 'schedule_preview';
+      nextFires: number[];
+    }
+  | {
+      kind: 'session_count';
+      revision: number;
+      active: number;
+      paused: number;
+      hasError: boolean;
+    }
+  | {
+      kind: 'page';
+      revision: number;
+      tasks: AgentScheduledSummary[];
+      nextCursor?: string | null;
+      counts?: AgentScheduleCounts | null;
+    }
+  | {
+      kind: 'task';
+      detail?: AgentScheduledDetail | null;
+    }
+  | {
+      kind: 'changed';
+      revision: number;
+    };
+/**
+ * Compact schedule projection for list summaries (omits script source bodies).
+ */
+export type AgentScheduleSummary =
+  | {
+      kind: 'once';
+      runAt: number;
+    }
+  | {
+      kind: 'interval';
+      everySeconds: number;
+      cadence: IntervalCadence;
+    }
+  | {
+      kind: 'calendar';
+      recurrence: Recurrence;
+      anchorAt: number;
+    }
+  | {
+      kind: 'cron';
+      expression: string;
+    }
+  | {
+      kind: 'script';
+      everySeconds: number;
+    };
+export type Status = 'active' | 'paused' | 'completed' | 'expired';
+export type Outcome = 'ok' | 'failed' | 'blocked';
+export type AgentInvestigationPhase = 'investigating' | 'delivering' | 'stopping';
+export type Intent = {
+  kind: 'text';
+  body: string;
+};
 export type Creator =
   | {
       kind: 'user';
@@ -2679,7 +2737,6 @@ export type Creator =
   | {
       kind: 'system';
     };
-export type Outcome = 'ok' | 'failed' | 'blocked';
 export type Misfire = 'skip' | 'latest';
 export type AgentScheduleChange =
   | {
@@ -2725,11 +2782,20 @@ export type AgentScheduleChange =
       kind: 'delete';
       taskId: string;
       revision: number;
+    }
+  | {
+      kind: 'clear_finished';
+      sessionId?: string | null;
     };
 export type AgentScheduleResult =
   | {
       kind: 'committed';
       taskId: string;
+      revision: number;
+    }
+  | {
+      kind: 'cleared';
+      count: number;
       revision: number;
     }
   | {
@@ -2803,7 +2869,15 @@ export type HistoryRowAddress =
       partOrdinal: number;
     };
 export type FactId = string;
-export type PresetRevision = number;
+/**
+ * Safe declarative workspace access bound for a role.
+ * Role files can narrow permissions but can never escalate beyond the caller/Host ceiling.
+ */
+export type RolePermissions = 'inherit' | 'read_only' | 'workspace_write';
+/**
+ * Default workspace isolation strategy when creating a session from this role.
+ */
+export type RoleWorkspace = 'same' | 'worktree';
 /**
  * A complete logical Turn boundary within the source session.
  */
@@ -3466,12 +3540,11 @@ export type AgentCreated =
       reason: AgentRejection;
     };
 export type AgentRejection =
-  | 'preset_not_found'
-  | 'preset_disabled'
-  | 'preset_conflict'
-  | 'preset_model_unavailable'
-  | 'preset_thinking_level_unavailable'
-  | 'preset_backend_conflict'
+  | 'role_not_found'
+  | 'role_disabled'
+  | 'role_invalid'
+  | 'role_backend_unavailable'
+  | 'role_thinking_level_unavailable'
   | 'permission_change_requires_user'
   | 'title_invalid'
   | 'labels_invalid'
@@ -4277,6 +4350,12 @@ export type RoomDelivery =
       kind: 'rejected';
       sessionId: string;
       reason: string;
+    }
+  | {
+      kind: 'remote_pending';
+      rootId: string;
+      sessionId: string;
+      opId: string;
     };
 export type AgentSendRejection =
   | 'model_unavailable'
@@ -4568,9 +4647,17 @@ export type MessageOrigin =
   | {
       kind: 'session';
       execution: ExecutionIdentity;
+      hopCount?: number | null;
+    }
+  | {
+      kind: 'cross_root';
+      rootId: string;
+      sessionId?: string | null;
+      hopCount: number;
     }
   | {
       kind: 'room';
+      rootId?: string | null;
       sessionId: string;
       messageId: string;
       author: AgentRoomAuthor;
@@ -4603,6 +4690,11 @@ export type AgentRoomAuthor =
   | {
       kind: 'session';
       execution: ExecutionIdentity;
+    }
+  | {
+      kind: 'remote';
+      rootId: string;
+      sessionId: string;
     };
 export type AgentDeliveryPage =
   | {
@@ -7606,9 +7698,13 @@ export interface AgentCreate {
    */
   kind?: AgentSessionKind & string;
   /**
-   * Apply a preset at creation; mutually exclusive with backend.
+   * Apply a file-driven Agent Role by slug at creation.
    */
-  presetId?: string | null;
+  role?: RoleSlug | null;
+  /**
+   * Optional explicit location disambiguating project vs user role with the same slug.
+   */
+  roleLocation?: RoleLocation | null;
   /**
    * Initial next-turn preference; admission resolves it again.
    */
@@ -7730,6 +7826,11 @@ export interface AgentScheduledSummary {
   revision: number;
   title: string;
   sessionId: string;
+  sessionTitle?: string | null;
+  workspacePath: string;
+  schedule: AgentScheduleSummary;
+  timezone: string;
+  startsNewSession: boolean;
   script: boolean;
   approved: boolean;
   status: Status;
@@ -7738,8 +7839,20 @@ export interface AgentScheduledSummary {
    */
   backgroundFollowup?: boolean;
   nextFireAt?: number | null;
+  lastFireAt?: number | null;
+  lastOutcome?: Outcome | null;
+  fireCount: number;
+  createdAt: number;
+  updatedAt: number;
   pendingFire?: string | null;
   lastError?: string | null;
+}
+export interface AgentScheduleCounts {
+  active: number;
+  paused: number;
+  finished: number;
+  clearableFinished: number;
+  total: number;
 }
 export interface AgentScheduledDetail {
   investigation?: AgentScheduledInvestigation | null;
@@ -7845,7 +7958,7 @@ export interface MemoryMetadata {
 export interface AgentSession {
   incognito?: boolean;
   kind: AgentSessionKind;
-  appliedPreset?: AppliedPreset | null;
+  appliedRole?: AppliedRole | null;
   /**
    * Session that initiated creation, independent of fork ancestry and task ownership.
    */
@@ -7886,15 +7999,20 @@ export interface AgentSession {
   activity: AgentSessionActivity;
 }
 /**
- * Immutable execution configuration captured when a session is created.
+ * Immutable role snapshot frozen when a session is created from a Role.
  */
-export interface AppliedPreset {
-  id: string;
-  revision: PresetRevision;
+export interface AppliedRole {
+  slug: RoleSlug;
   name: string;
-  instruction: string;
-  model: ModelSelection;
-  thinkingLevel?: ThinkingLevel | null;
+  location?: RoleLocation | null;
+  description?: string;
+  instruction?: string;
+  backend?: AgentBackendPreference | null;
+  backendLabel?: string | null;
+  backendSourceName?: string | null;
+  permissions?: RolePermissions & string;
+  workspace?: RoleWorkspace & string;
+  skills?: string[];
 }
 /**
  * Frozen conversation ancestry for presentation, not authority over the source.
@@ -9152,6 +9270,7 @@ export interface AgentRoomMessage {
   replyTo?: string | null;
   mentions: string[];
   deliveries: RoomDelivery[];
+  publishedEvidence?: AgentPublishedRoomEvidence[];
   editedAt?: number | null;
   deletedAt?: number | null;
   reactions?: AgentRoomReaction[];
@@ -9162,14 +9281,23 @@ export interface AgentRoomContent {
   text: string;
   attachments: AgentHistoryAttachment[];
 }
+export interface AgentPublishedRoomEvidence {
+  uri: string;
+  name: string;
+  digest: string;
+  bytes: number;
+}
 export interface AgentRoomReaction {
   emoji: string;
   actors: AgentRoomActor[];
 }
 export interface AgentRoomMember {
+  rootId?: string | null;
+  rootName?: string | null;
   sessionId: string;
   title: string;
-  presetName?: string | null;
+  roleName?: string | null;
+  roleSlug?: string | null;
   workspacePath: string;
   activity: AgentRoomParticipantActivity;
   pendingInteractions?: number;

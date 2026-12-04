@@ -21,7 +21,17 @@ import { Canvas, Image, Path2D, signal, type InputRef, Text, View, type JSX } fr
 import { Button, Input } from 'nsh/base';
 import type { QuickIcon } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { Icon } from './Icon';
-import { bodyTextStyle, C, controlFocusStyle, controlHoverStyle, lineWidth, radius } from './ui';
+import {
+  bodyTextStyle,
+  C,
+  controlHoverStyle,
+  lineWidth,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  fontSizes,
+  fontWeights,
+} from './ui';
 
 /** The height controls in the bar center on, however tall its input grows. */
 export const QUICK_BAR_SLOT = 40;
@@ -54,7 +64,7 @@ export function QuickSectionTitle(props: { title: string }) {
         height: QUICK_SECTION_HEIGHT,
         lineHeight: QUICK_SECTION_HEIGHT,
         paddingHorizontal: 16,
-        fontSize: 12,
+        fontSize: fontSizes.small,
         color: C.muted,
       }}
     >
@@ -84,9 +94,9 @@ export function QuickRow(props: {
       selected={props.selected}
       onPress={props.onPress}
       style={[quickRowStyle, { height: QUICK_ROW_HEIGHT, paddingVertical: 0 }]}
-      selectedStyle={{ backgroundColor: C.raised }}
+      selectedStyle={{ backgroundColor: stateLayer('selected') }}
       hoverStyle={controlHoverStyle()}
-      focusStyle={controlFocusStyle()}
+      focusStyle={quietFocusStyle()}
     >
       <If
         when={props.image !== undefined}
@@ -113,7 +123,7 @@ export function QuickRow(props: {
           flexShrink: 1,
           minWidth: 0,
           maxWidth: props.pluginName ? '50%' : props.previewRow ? '86%' : '60%',
-          fontWeight: '500',
+          fontWeight: fontWeights.medium,
           color: props.previewRow && props.selected ? C.accentText : C.text,
           numberOfLines: 1,
           textOverflow: 'ellipsis',
@@ -124,7 +134,7 @@ export function QuickRow(props: {
       <If when={!!props.pluginName}>
         <Text
           style={{
-            fontSize: 12,
+            fontSize: fontSizes.small,
             lineHeight: 18,
             color: C.muted,
             maxWidth: '24%',
@@ -163,7 +173,7 @@ export function QuickRow(props: {
       <If when={props.badge !== undefined}>
         <Text
           style={{
-            fontSize: 12,
+            fontSize: fontSizes.small,
             lineHeight: 18,
             flexShrink: 0,
             paddingHorizontal: 6,
@@ -177,7 +187,7 @@ export function QuickRow(props: {
         </Text>
       </If>
       <If when={props.trailing !== undefined}>
-        <Text style={{ fontSize: 12, lineHeight: 18, flexShrink: 0, color: C.muted }}>
+        <Text style={{ fontSize: fontSizes.small, lineHeight: 18, flexShrink: 0, color: C.muted }}>
           {props.trailing}
         </Text>
       </If>
@@ -193,7 +203,7 @@ export function QuickFooter(props: {
   onAction?: (() => void) | undefined;
 }) {
   // Read when drawn: the theme can change while the launcher is open.
-  const hint = () => ({ fontSize: 12, lineHeight: 18, color: C.muted });
+  const hint = () => ({ fontSize: fontSizes.small, lineHeight: 18, color: C.muted });
   return (
     <View
       style={{
@@ -205,7 +215,7 @@ export function QuickFooter(props: {
         paddingLeft: 16,
         paddingRight: props.menuOpen ? 0 : 16,
         borderTopWidth: 1,
-        borderTopColor: C.line,
+        borderTopColor: C.lineSoft,
       }}
     >
       <Text style={{ ...hint(), flex: 1, minWidth: 0, numberOfLines: 1, textOverflow: 'ellipsis' }}>
@@ -227,7 +237,7 @@ export function QuickFooter(props: {
 
 export const quickInputStyle = () =>
   ({
-    fontSize: 16,
+    fontSize: fontSizes.title,
     lineHeight: 24,
     padding: 0,
     color: C.text,
@@ -245,8 +255,31 @@ export function MakaMark(props: { size?: number }) {
       style={[{ width: size(), height: size(), flexShrink: 0 }, { pointerEvents: 'none' }]}
       draw={(context) => {
         context.scale(size() / 16, size() / 16);
-        context.strokeStyle = '#47A3E2';
+        context.strokeStyle = C.brand;
         context.lineWidth = 1.45;
+        context.lineCap = 'round';
+        context.lineJoin = 'round';
+        context.stroke(mark);
+      }}
+    />
+  );
+}
+
+/** The mark a new conversation leads with: Maka's strokes in ink, fading toward the greeting
+ * under it so the words lead. */
+export function HeroMark(props: { size: number; testID?: string }) {
+  return (
+    <Canvas
+      testID={props.testID}
+      accessibilityElementsHidden
+      style={[{ width: props.size, height: props.size, flexShrink: 0 }, { pointerEvents: 'none' }]}
+      draw={(context) => {
+        context.scale(props.size / 16, props.size / 16);
+        const fade = context.createLinearGradient(0, 1, 0, 15);
+        fade.addColorStop(0, `${C.muted}e6`);
+        fade.addColorStop(1, `${C.muted}00`);
+        context.strokeStyle = fade;
+        context.lineWidth = 1.6;
         context.lineCap = 'round';
         context.lineJoin = 'round';
         context.stroke(mark);

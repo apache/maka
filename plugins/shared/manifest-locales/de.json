@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "Unterhaltungen",
   "pkg.maka.dictation.description": "Sprechen Sie unter macOS in die Schnelltools, um zu suchen oder eine Frage zu stellen.",
   "pkg.maka.dictation.displayName": "Diktat",
-  "pkg.maka.file-search.description": "Geben Sie im Schnellstarter „f“ oder „Datei“ und einen Namen ein, um unter macOS Dateien in Ihren ausgewählten Ordnern zu finden.",
+  "pkg.maka.file-search.description": "Geben Sie im Schnellstarter „f“ oder „Datei“ und einen Namen ein, um unter macOS und Windows Dateien in Ihren ausgewählten Ordnern zu finden.",
   "pkg.maka.file-search.displayName": "Dateisuche",
   "pkg.maka.quick-library.description": "Textbausteine, Notizen und Links aus den Einstellungen – im Schnellstarter sofort durchsuchbar.",
   "pkg.maka.quick-library.displayName": "Schnellbibliothek",
@@ -111,10 +111,10 @@
   "title.Skills": "Fähigkeiten",
   "title.Start a conversation in another folder": "Unterhaltung in einem anderen Ordner starten",
   "title.Stop": "Stoppen",
-  "title.Subagents": "Subagenten",
   "title.Summarize context for the next request": "Kontext für die nächste Anfrage zusammenfassen",
   "title.System permissions": "Systemberechtigungen",
   "title.Text Snippets": "Textbausteine",
   "title.Web search": "Websuche",
-  "title.Your persistent Bot conversation, created on first use": "Ihre dauerhafte Bot-Unterhaltung, wird bei erster Nutzung erstellt"
+  "title.Your persistent Bot conversation, created on first use": "Ihre dauerhafte Bot-Unterhaltung, wird bei erster Nutzung erstellt",
+  "title.Roles": "Rollen"
 }

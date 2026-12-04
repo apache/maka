@@ -283,6 +283,11 @@ impl RunAccess {
             .store
             .checkpoint_execution()
             .map(|execution| execution.grant().permissions.sandbox.clone());
+        let private_path_protection = self
+            .owner()
+            .map_err(ToolError::Failed)?
+            .private_path_protection
+            .clone();
         let approved = if file_approvals {
             self.spec.filesystem_approval_ceiling.clone()
         } else {
@@ -324,6 +329,15 @@ impl RunAccess {
                     .transpose()
                     .map_err(|error| error.to_string())?;
             }
+            if !matches!(base, Sandbox::Disabled) {
+                base = base
+                    .intersect(&private_path_protection)
+                    .map_err(|error| error.to_string())?;
+                approval = approval
+                    .map(|sandbox| sandbox.intersect(&private_path_protection))
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+            }
             Ok((base, approval))
         })
         .await
@@ -354,6 +368,32 @@ impl RunAccess {
     }
     pub(crate) async fn fresh(&self) -> Result<RunView, String> {
         self.driver_view(false).await
+    }
+
+    pub(crate) async fn driver_tool_admission(
+        &self,
+        key: ToolKey,
+        verify_owned: Option<ContentRef>,
+    ) -> Result<(Option<maka_agent_state::fold::Tool>, Option<u64>), String> {
+        let owner = self.owner()?;
+        Self::check_owner_live_ref(&owner)?;
+        owner
+            .store
+            .session_for_work_async(self.custody.as_ref(), &self.execution.session_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        let admission = owner
+            .durable
+            .driver_tool_admission(&self.claim, self.spec_ref.get().cloned(), key, verify_owned)
+            .await
+            .map_err(|error| error.to_string())?;
+        if let Some((spec, spec_ref)) = admission.verified_spec {
+            if spec != *self.spec {
+                return Err("agent_run_spec_mismatch".into());
+            }
+            let _ = self.spec_ref.set(spec_ref);
+        }
+        Ok((admission.tool, admission.admission_revision))
     }
 
     /// Read the Run frontier under this physical claim even after Stop, so

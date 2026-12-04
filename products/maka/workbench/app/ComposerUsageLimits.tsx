@@ -30,7 +30,11 @@ import {
   composerToolbarControlStyle,
   floatingStyle,
   menuDetailTextStyle,
+  quietFocusStyle,
+  stateLayer,
   textTooltip,
+  fontSizes,
+  fontWeights,
 } from './ui';
 import {
   usageLabel,
@@ -125,9 +129,9 @@ function ComposerUsagePopover(props: {
             gap: 4,
             flexShrink: 0,
           }}
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
-          activeStyle={{ backgroundColor: C.surface }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <If when={balanceSummary() !== null}>
             <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
@@ -155,9 +159,7 @@ function ComposerUsagePopover(props: {
                 cx.stroke();
               }}
             />
-            <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: toneColor() }, { numberOfLines: 1 }]}
-            >
+            <Text style={[{ ...menuDetailTextStyle, color: toneColor() }, { numberOfLines: 1 }]}>
               {`${windowSummary()?.remainingPercent ?? 0}%`}
             </Text>
           </If>
@@ -181,9 +183,7 @@ function ComposerUsagePopover(props: {
                 }}
               />
             </View>
-            <Text
-              style={[{ fontSize: 12, lineHeight: 16, color: toneColor() }, { numberOfLines: 1 }]}
-            >
+            <Text style={[{ ...menuDetailTextStyle, color: toneColor() }, { numberOfLines: 1 }]}>
               {windowWideText()}
             </Text>
           </If>
@@ -200,7 +200,7 @@ function ComposerUsagePopover(props: {
             flexShrink: 0,
           }}
         >
-          <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: C.text }}>
+          <Text style={{ ...menuDetailTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
             {props.sourceName()}
           </Text>
           <If when={props.refreshFailed()}>

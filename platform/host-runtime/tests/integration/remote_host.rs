@@ -1017,6 +1017,29 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
                 relays: Vec::new(),
             },
         ),
+        Request::JoinServer(
+            maka_host_runtime::application::host::remote_access::JoinServer {
+                server_url: "http://127.0.0.1:3456".into(),
+                invite: "fixture".into(),
+                name: None,
+                trust: maka_host_runtime::application::host::remote_access::ServerTrust::System,
+                no_mirror: false,
+                no_config_sync: false,
+                allow_insecure_http: false,
+                companion_device: None,
+            },
+        ),
+        Request::LeaveServer,
+        Request::BuiltinServerInvite(
+            maka_host_runtime::application::host::remote_access::BuiltinServerInviteRequest {
+                role: maka_host_runtime::application::host::remote_access::BuiltinServerInviteRole::Device,
+                label: None,
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: None,
+            },
+        ),
         Request::PreparePeerPairing(options(None, None)),
         Request::ListPeerAccess,
         Request::RevokePeerAccess {

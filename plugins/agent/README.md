@@ -38,7 +38,7 @@ Workbench clients consume granular RPC methods on [`maka-agent-api`](api/src/con
 
 - **`Read("maka://session/<id>")`** — Renders a clean Markdown digest of any readable Agent conversation or Room (pinned to a consistent `through` watermark across pages), linking full tool outputs at `maka://session/<id>/tool-results/<event-id>`.
 - **`SessionList` / `SessionRead`** — Search conversations or inspect metadata, active/latest `RunId` status, blockers, pending questions, queued messages, and paged transcripts in one call.
-- **`SessionCreate`** — Creates an Agent conversation or shared Room (`kind: "room"`), optionally branching via `forkFrom`, allocating a managed Git `worktree`, or applying a subagent `presetId`.
+- **`SessionCreate`** — Creates an Agent conversation or shared Room (`kind: "room"`), optionally branching via `forkFrom`, allocating a managed Git `worktree`, or applying an Agent Role via `role`.
 - **`SessionSend`** — Posts to a Room (with atomic `@mentions` and `replyTo`) or sends/steers a message to an Agent session. Agent-to-worker sends default to `onComplete: "notify_caller"`, waking the caller with an inline `<worker_result>` summary when the worker finishes.
 - **`SessionRespond` / `SessionStop` / `SessionManage`** — Answer worker questions/approvals, stop active runs, edit queued messages, continue terminal runs, or update/archive/restore/remove sessions.
 
@@ -64,9 +64,9 @@ One investigation occupies the shared slot through cleanup and report handoff. T
 
 See the [product guide](../../products/maka/README.md#proactive-discovery), [schedule contract](api/src/contract/scheduler.rs), and [Host tests](native/src/owner/driver/tests/model_recovery/discovery.rs).
 
-## Subagent presets
+## Agent Roles
 
-Reusable subagent roles (`presets`, `preset`, `createPreset`, `updatePreset`, `deletePreset` in [`api/src/preset.rs`](api/src/preset.rs), exposed to agents as `SubagentPreset*` tools) store a name, selection description, system instruction, model target, and thinking level inside the Host's Agent scope. Mutations require `expectedRevision` and commit through the Host operation journal. Pass a preset ID to `SessionCreate.presetId` to spawn a worker prebound to that role.
+File-driven, reusable Agent Roles (`roles`, `watchRoles`, `role`, `saveRole`, `deleteRole` in [`api/src/role.rs`](api/src/role.rs), exposed via the lean `AgentRole` tool for Bot and direct Markdown editing in ordinary sessions) live as Markdown files with YAML frontmatter in 4-tier precedence order: `<workspace>/.maka/agents/<slug>.md`, `<workspace>/.agents/agents/<slug>.md`, `~/.maka/agents/<slug>.md`, and `~/.agents/agents/<slug>.md`. A Role optionally declares a native model or external executor backend (omitted inherits the caller/global default), ceiling-clipped `permissions` (`inherit` | `read_only` | `workspace_write`), `workspace` mode (`same` | `worktree`), associated `skills`, and a role instruction body. Creating a Direct Chat, Room participant, or delegated subagent freezes an immutable `AppliedRole` snapshot preserved across fork and checkpoint handoff.
 
 ## MCP servers
 

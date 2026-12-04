@@ -65,10 +65,10 @@ impl ConfigurationStore {
         }).await
     }
 
-    pub async fn set_memory(
+    async fn update_memory_gated(
         &self,
         expected_revision: u64,
-        value: maka_agent_facts::configuration::policy::MemoryPolicy,
+        change: impl FnOnce(&mut RuntimePolicy) + Send + 'static,
     ) -> Result<RuntimePolicyMutationResult> {
         let guard = self
             .policy_root()?
@@ -76,14 +76,21 @@ impl ConfigurationStore {
             .write_owned()
             .await;
         self.transaction(TransactionMode::Immediate, move |connection| {
-            let result = update(connection, expected_revision, |policy| {
-                policy.memory = value
-            })?;
+            let result = update(connection, expected_revision, change)?;
             // The accepted job keeps the guard across COMMIT even if its caller disconnects.
             Ok((result, guard))
         })
         .await
         .map(|(result, _guard)| result)
+    }
+
+    pub async fn set_memory(
+        &self,
+        expected_revision: u64,
+        value: maka_agent_facts::configuration::policy::MemoryPolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        self.update_memory_gated(expected_revision, move |policy| policy.memory = value)
+            .await
     }
 
     pub async fn set_message_predictions(
@@ -138,6 +145,16 @@ impl ConfigurationStore {
     /// Capture the policy and the last Memory toggle in one SQLite snapshot.
     pub async fn runtime_policy_with_memory_epoch(&self) -> Result<(RuntimePolicySnapshot, u64)> {
         self.transaction(TransactionMode::Deferred, read_with_epoch)
+            .await
+    }
+
+    /// Replaces the policy snapshot read by a caller that changes multiple preferences together.
+    pub async fn replace_runtime_policy(
+        &self,
+        expected_revision: u64,
+        policy: RuntimePolicy,
+    ) -> Result<RuntimePolicyMutationResult> {
+        self.update_memory_gated(expected_revision, move |current| *current = policy)
             .await
     }
 

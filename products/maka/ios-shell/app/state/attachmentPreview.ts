@@ -139,14 +139,7 @@ function queryImagePage(
   offset: number,
 ) {
   const input = { sessionId, source, offset } satisfies AgentAttachmentImageRead;
-  return hostQuery<AgentAttachmentImagePage>(
-    'agent',
-    'attachmentImage',
-    input,
-    undefined,
-    rootId,
-    epoch,
-  );
+  return hostQuery<AgentAttachmentImagePage>('agent', 'attachmentImage', input, rootId, epoch);
 }
 
 async function readImage(

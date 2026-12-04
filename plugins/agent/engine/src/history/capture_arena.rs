@@ -129,16 +129,19 @@ impl CaptureArena {
         preparation.try_plan_optional_directory(capacity, policy.staging_bytes / 4)
     }
 
-    pub(crate) async fn resident_len(&self) -> Option<usize> {
+    /// Length of the bytes a prefix snapshot would copy, resident or file-backed.
+    pub(crate) async fn snapshot_len(&self) -> Option<usize> {
         let _serial = self.0.serial.lock().await;
         let _access = self.0.access.lock().await;
         let guard = self.0.builder.lock().expect("capture arena lock poisoned");
         guard
             .as_ref()
-            .and_then(|builder| builder.resident_slice().map(<[u8]>::len))
+            .and_then(|builder| usize::try_from(builder.position()).ok())
     }
 
-    pub(crate) async fn snapshot_resident(&self) -> io::Result<Option<Arc<Vec<u8>>>> {
+    /// Copy every captured byte. A prompt that outgrew its resident reservation is
+    /// read back from the request file, so the next step can reserve its real size.
+    pub(crate) async fn snapshot(&self) -> io::Result<Option<Arc<Vec<u8>>>> {
         let _serial = self.0.serial.lock().await;
         let access = self.0.access.clone().lock_owned().await;
         {
@@ -146,10 +149,9 @@ impl CaptureArena {
             let Some(builder) = guard.as_ref() else {
                 return Ok(None);
             };
-            let Some(slice) = builder.resident_slice() else {
-                return Ok(None);
-            };
-            if slice.len() <= INLINE_COPY_BYTES {
+            if let Some(slice) = builder.resident_slice()
+                && slice.len() <= INLINE_COPY_BYTES
+            {
                 return Ok(Some(Arc::new(slice.to_vec())));
             }
         }
@@ -159,9 +161,15 @@ impl CaptureArena {
             .with_local_io(move || {
                 let _access = access;
                 arena.with_writer_sync(|builder| {
-                    Ok(builder
-                        .resident_slice()
-                        .map(|slice| Arc::new(slice.to_vec())))
+                    if let Some(slice) = builder.resident_slice() {
+                        return Ok(Some(Arc::new(slice.to_vec())));
+                    }
+                    let length = usize::try_from(builder.position()).map_err(io::Error::other)?;
+                    let mut bytes = Vec::new();
+                    bytes.try_reserve_exact(length).map_err(io::Error::other)?;
+                    bytes.resize(length, 0);
+                    builder.read_exact_at(0, &mut bytes)?;
+                    Ok(Some(Arc::new(bytes)))
                 })
             })
             .await

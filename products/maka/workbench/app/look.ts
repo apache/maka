@@ -154,19 +154,19 @@ export const presetLooks: Record<LookId, Look> = {
     'default',
     {
       background: '#ffffff',
-      foreground: '#1c1d1f',
-      primary: '#2f6bd8',
-      card: '#f5f5f6',
-      border: '#dcdde0',
-      'muted-foreground': '#6c7079',
+      foreground: '#12161c',
+      primary: '#1a6aa8',
+      card: '#f6f8fa',
+      border: '#e1e5eb',
+      'muted-foreground': '#5f6772',
     },
     {
-      background: '#202123',
-      foreground: '#f0f1f3',
-      primary: '#8ab8f8',
-      card: '#161719',
-      border: '#37393e',
-      'muted-foreground': '#969ba4',
+      background: '#181b20',
+      foreground: '#eef1f5',
+      primary: '#6cbcf0',
+      card: '#0f1215',
+      border: '#2b3037',
+      'muted-foreground': '#8e97a2',
     },
   ),
   mono: look(
@@ -502,6 +502,7 @@ export type LookTokens = {
   raised: string;
   sidebar: string;
   line: string;
+  lineSoft: string;
   pressed: string;
   text: string;
   secondary: string;
@@ -510,6 +511,10 @@ export type LookTokens = {
   accentHover: string;
   accentText: string;
   onAccent: string;
+  action: string;
+  actionHover: string;
+  onAction: string;
+  brand: string;
 };
 
 // A look's colors are never changed in place, so each set is derived once however many views
@@ -537,7 +542,9 @@ function deriveTokens(colors: LookColors): LookTokens {
   return {
     ...tones,
     sidebar: colors.card ?? below,
-    line: colors.border ?? pressed,
+    // The ink at an opacity, as the default's lines are, unless a border was picked.
+    line: colors.border ?? `${text}${dark ? '1c' : '17'}`,
+    lineSoft: colors.border ? mix(content, colors.border, 0.6) : `${text}${dark ? '12' : '0f'}`,
     pressed,
     text,
     secondary: mix(text, muted, 0.5),
@@ -546,5 +553,25 @@ function deriveTokens(colors: LookColors): LookTokens {
     accentHover: lighten(accent, dark ? 0.08 : -0.07),
     accentText: readable(accent, content, 4.5),
     onAccent: contrast('#ffffff', accent) >= contrast('#111111', accent) ? '#ffffff' : '#111111',
+    // A look leads with its ink, as the default does, and marks itself with its own accent.
+    ...actionTokens(text, content),
+    brand: accent,
   };
+}
+
+/** The action fill (`text`), its label and its hover fill, each pair at least 4.5:1. The label is
+ * whichever of the background, white and near black reads best on the ink. The hover steps toward
+ * the background, as the default's does, unless that would fade the label; then it steps away.
+ * Keyboard focus never changes the fill: it draws `actionFocusStyle()`'s ring. */
+function actionTokens(text: string, content: string) {
+  const onAction = [content, '#ffffff', '#111111'].reduce((best, color) =>
+    contrast(color, text) > contrast(best, text) ? color : best,
+  );
+  let actionHover = mix(text, content, 0.16);
+  if (contrast(onAction, actionHover) < 4.5) {
+    const away =
+      contrast(onAction, '#000000') >= contrast(onAction, '#ffffff') ? '#000000' : '#ffffff';
+    actionHover = readable(mix(text, away, 0.16), onAction, 4.5);
+  }
+  return { action: text, actionHover, onAction };
 }

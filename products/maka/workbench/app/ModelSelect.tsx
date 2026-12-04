@@ -72,8 +72,11 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  quietFocusStyle,
   shortcut,
+  stateLayer,
   textTooltip,
+  fontSizes,
 } from './ui';
 
 type SelectionAction = {
@@ -180,15 +183,15 @@ export function ModelSelect(props: {
             alignItems: 'center',
             gap: platform.idiom === 'terminal' ? 8 : 4,
           }}
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
-          activeStyle={{ backgroundColor: C.surface }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusStyle={quietFocusStyle()}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <Text
             style={[
               {
                 color: owner.backend() ? C.secondary : C.warning,
-                fontSize: 13,
+                fontSize: fontSizes.secondary,
                 minWidth: 0,
                 flexShrink: 1,
               },
@@ -573,7 +576,7 @@ function ModelMenu(props: {
                       height: ROW,
                       backgroundColor:
                         choices()[index()] && routeId(choices()[index()]) === key()
-                          ? C.floatingRaised
+                          ? stateLayer('hover')
                           : undefined,
                     }}
                     hoverStyle={menuRowHoverStyle()}
@@ -656,7 +659,8 @@ function ModelMenu(props: {
             accessibilityLabel={tr('Choose reasoning effort')}
             style={{
               ...menuRowStyle(),
-              backgroundColor: effortOpen() && hasEffortControls() ? C.floatingRaised : undefined,
+              backgroundColor:
+                effortOpen() && hasEffortControls() ? stateLayer('hover') : undefined,
             }}
             hoverStyle={menuRowHoverStyle()}
             focusStyle={menuRowHoverStyle()}

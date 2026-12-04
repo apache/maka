@@ -31,8 +31,8 @@ import {
 import { Button } from 'nsh/base';
 import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
 import {
-  controlsRight,
-  PANEL_INSET,
+  inlineTitleBar,
+  PANEL_HEADER_HEIGHT,
   windowDrag,
 } from '../../../../products/maka/workbench/app/chrome';
 import { CurrentDiff } from '../../../../products/maka/workbench/app/CurrentDiff';
@@ -63,15 +63,18 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  layered,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   shortcut,
+  stateLayer,
   textTooltip,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
 import { WorkspaceFiles } from '../../../../products/maka/workbench/app/WorkspaceFiles';
 import type { Resources, StageSectionTab } from './resources';
@@ -151,8 +154,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     return 'file';
   };
 
-  const paddingRight = () =>
-    props.docked ? Math.max(8, controlsRight(true) - PANEL_INSET) : controlsRight(false);
+  const paddingRight = () => (props.docked ? 8 : 0);
 
   const inChangesOrPr = () => {
     if (resources.active() === 'changes') return true;
@@ -194,15 +196,15 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         backgroundColor: C.panel,
       }}
     >
-      {/* Unified Browser-Style Stage Tab Bar (32pt high, centered on 24pt title-bar line) */}
+      {/* Unified Browser-Style Stage Tab Bar (36pt high; aligned with conversation header) */}
       <View
-        desktop={props.docked ? windowDrag : undefined}
+        desktop={props.docked && inlineTitleBar ? windowDrag : undefined}
         style={{
-          height: 36,
+          height: PANEL_HEADER_HEIGHT,
           paddingLeft: 8,
           paddingRight: paddingRight(),
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
           flexDirection: 'row',
           alignItems: 'center',
           flexShrink: 0,
@@ -212,7 +214,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         <If when={resources.canGoBack() || resources.canGoForward()}>
           <Button
             accessibilityLabel={tr('Go back')}
-            tooltip={textTooltip(() => tr('Go back'))}
+            tooltip={textTooltip(() => tr('Go back'), 'bottom')}
             disabled={!resources.canGoBack()}
             onPress={resources.goBack}
             style={{
@@ -232,7 +234,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           </Button>
           <Button
             accessibilityLabel={tr('Go forward')}
-            tooltip={textTooltip(() => tr('Go forward'))}
+            tooltip={textTooltip(() => tr('Go forward'), 'bottom')}
             disabled={!resources.canGoForward()}
             onPress={resources.goForward}
             style={{
@@ -253,7 +255,15 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         </If>
 
         <Scroll horizontal focusable={false} style={{ flex: 1, minWidth: 0 }}>
-          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+          <View
+            style={{
+              flexDirection: 'row',
+              alignItems: 'center',
+              gap: 4,
+              paddingVertical: 3,
+              paddingHorizontal: 2,
+            }}
+          >
             {/* Section Stage Tabs */}
             <Each of={resources.openSections()} key={(sec) => sec}>
               {(sec, idx) => {
@@ -262,11 +272,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 return (
                   <View
                     style={{
-                      height: 28,
+                      height: 26,
                       flexDirection: 'row',
                       alignItems: 'center',
                       borderRadius: radius(8),
-                      backgroundColor: selected() ? C.cardRaised : C.card,
+                      backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
                     }}
                   >
                     <Button
@@ -288,8 +298,8 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         kind: sec(),
                       })}
                       style={{
-                        minHeight: 28,
-                        height: 28,
+                        minHeight: 26,
+                        height: 26,
                         paddingLeft: 8,
                         paddingRight: 4,
                         borderRadius: radius(8),
@@ -300,7 +310,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         maxWidth: 176,
                       }}
                       hoverStyle={{ opacity: 0.9 }}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={{ backgroundColor: C.pressed }}
                     >
                       <Icon name={meta().icon} size={13} color={selected() ? C.text : C.muted} />
                       <Text
@@ -308,7 +318,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           {
                             ...captionTextStyle,
                             color: selected() ? C.text : C.secondary,
-                            fontWeight: selected() ? '500' : undefined,
+                            fontWeight: selected() ? fontWeights.medium : undefined,
                             flexShrink: 1,
                             minWidth: 0,
                           },
@@ -332,7 +342,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.pressed }}
+                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
@@ -350,11 +360,11 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 return (
                   <View
                     style={{
-                      height: 28,
+                      height: 26,
                       flexDirection: 'row',
                       alignItems: 'center',
                       borderRadius: radius(8),
-                      backgroundColor: selected() ? C.cardRaised : C.card,
+                      backgroundColor: selected() ? layered(C.card, 'selected') : C.card,
                     }}
                   >
                     <Button
@@ -377,10 +387,10 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       accessibilityLabel={tr('Preview {name}', {
                         name: tab().title,
                       })}
-                      tooltip={textTooltip(() => tab().title)}
+                      tooltip={textTooltip(() => tab().title, 'bottom')}
                       style={{
-                        minHeight: 28,
-                        height: 28,
+                        minHeight: 26,
+                        height: 26,
                         paddingLeft: 8,
                         paddingRight: 4,
                         borderRadius: radius(8),
@@ -391,7 +401,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         maxWidth: 192,
                       }}
                       hoverStyle={{ opacity: 0.9 }}
-                      focusStyle={quietFocusStyle()}
+                      focusStyle={{ backgroundColor: C.pressed }}
                     >
                       <Icon
                         name={tabIcon(tab())}
@@ -403,7 +413,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                           {
                             ...captionTextStyle,
                             color: selected() ? C.text : C.secondary,
-                            fontWeight: selected() ? '500' : undefined,
+                            fontWeight: selected() ? fontWeights.medium : undefined,
                             flexShrink: 1,
                             minWidth: 0,
                           },
@@ -421,7 +431,10 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                       accessibilityLabel={tr('Close {name}', {
                         name: tab().title,
                       })}
-                      tooltip={textTooltip(() => tr('Close {name}', { name: tab().title }))}
+                      tooltip={textTooltip(
+                        () => tr('Close {name}', { name: tab().title }),
+                        'bottom',
+                      )}
                       style={{
                         width: 22,
                         height: 22,
@@ -430,7 +443,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                         justifyContent: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.pressed }}
+                      hoverStyle={{ backgroundColor: stateLayer('hover') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="close" size={12} color={C.muted} />
@@ -443,7 +456,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             {/* + New Tab Button right after the last tab */}
             <Button
               accessibilityLabel={tr('New tab')}
-              tooltip={textTooltip(() => tr('New tab'))}
+              tooltip={textTooltip(() => tr('New tab'), 'bottom')}
               onPress={inputAction(resources.openLaunchpad, { sessionId })}
               style={{
                 width: 28,
@@ -469,7 +482,10 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               <If when={props.docked}>
                 <Button
                   accessibilityLabel={tr('Enter fullscreen')}
-                  tooltip={textTooltip(() => shortcut(tr('Enter fullscreen'), 'shift+mod+f'))}
+                  tooltip={textTooltip(
+                    () => shortcut(tr('Enter fullscreen'), 'shift+mod+f'),
+                    'bottom',
+                  )}
                   onPress={() => resources.setFullscreen(true)}
                   style={{
                     width: 28,
@@ -488,7 +504,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               <Button
                 accessibilityLabel={tr('Close workspace preview')}
                 onPress={inputAction(resources.close, closeTarget)}
-                tooltip={textTooltip(() => tr('Close workspace preview · Esc'))}
+                tooltip={textTooltip(() => tr('Close workspace preview · Esc'), 'bottom')}
                 style={{
                   width: 28,
                   height: 28,
@@ -507,24 +523,24 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
         >
           <Button
             accessibilityLabel={tr('Exit fullscreen')}
-            tooltip={textTooltip(() => shortcut(tr('Exit fullscreen'), 'shift+mod+f'))}
+            tooltip={textTooltip(() => shortcut(tr('Exit fullscreen'), 'shift+mod+f'), 'bottom')}
             onPress={() => resources.setFullscreen(false)}
             style={{
               height: 28,
               paddingHorizontal: 8,
-              borderRadius: radius(8),
+              borderRadius: radius(PILL),
               backgroundColor: C.card,
               flexDirection: 'row',
               alignItems: 'center',
               gap: 6,
               flexShrink: 0,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            activeStyle={quietActiveStyle()}
+            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+            activeStyle={{ backgroundColor: layered(C.card, 'press') }}
             focusStyle={quietFocusStyle()}
           >
             <Icon name="minimize" size={13} color={C.secondary} />
-            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: '500' }}>
+            <Text style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}>
               {tr('Exit fullscreen')}
             </Text>
           </Button>
@@ -570,7 +586,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
             height: 36,
             paddingHorizontal: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             flexDirection: 'row',
             alignItems: 'center',
             gap: 4,
@@ -585,7 +601,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: personal() ? C.card : 'transparent',
+              backgroundColor: personal() ? stateLayer('selected') : 'transparent',
               justifyContent: 'center',
             }}
             hoverStyle={quietHoverStyle()}
@@ -595,7 +611,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               style={{
                 ...captionTextStyle,
                 color: personal() ? C.text : C.secondary,
-                fontWeight: personal() ? '500' : undefined,
+                fontWeight: personal() ? fontWeights.medium : undefined,
               }}
             >
               {tr('Terminal')}
@@ -610,7 +626,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               height: 28,
               paddingHorizontal: 8,
               borderRadius: radius(8),
-              backgroundColor: agent() ? C.card : 'transparent',
+              backgroundColor: agent() ? stateLayer('selected') : 'transparent',
               flexDirection: 'row',
               alignItems: 'center',
               gap: 4,
@@ -623,7 +639,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               style={{
                 ...captionTextStyle,
                 color: agent() ? C.text : C.secondary,
-                fontWeight: agent() ? '500' : undefined,
+                fontWeight: agent() ? fontWeights.medium : undefined,
               }}
             >
               Agent
@@ -636,7 +652,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                 style={{
                   ...captionTextStyle,
                   color: C.accentText,
-                  fontWeight: '600',
+                  fontWeight: fontWeights.medium,
                 }}
               >
                 {resources.runningAgentTerminals().length}
@@ -737,7 +753,7 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         alignItems: 'center',
                       }}
                       hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Icon name="back" size={14} color={C.muted} />
                     </Button>
@@ -801,7 +817,7 @@ function OriginalImage(props: {
   });
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-      <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: '500' }}>
+      <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
         {tr('Image preview')}
       </Text>
       <If

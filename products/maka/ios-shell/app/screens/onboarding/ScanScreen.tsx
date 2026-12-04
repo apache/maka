@@ -31,6 +31,10 @@ import {
 import { Button, NavPage } from 'nsh/base';
 import { AppSettings } from 'nsh/mobile';
 import { CodeScanner } from '../../CodeScanner';
+import {
+  parseServerInviteLink,
+  type ServerInvite,
+} from '../../../../../../plugins/shared/makaServer';
 import { tr } from '../../locale';
 import {
   currentPairingError,
@@ -75,7 +79,13 @@ function ReticleCorner(props: {
   );
 }
 
-export function ScanScreen(props: { onBack: () => void; onTicketReady: () => void }) {
+export function ScanScreen(props: {
+  mode: 'pair' | 'server';
+  onBack(): void;
+  onTicketReady?(): void;
+  onPasteInvitation?(): void;
+  onServerInvite(invitation: ServerInvite): void;
+}) {
   const insets = safeAreaInsets();
   const short = () => windowSize().height <= 430;
   const reticleSize = () => (short() ? 148 : Math.min(244, windowSize().width - 64));
@@ -84,6 +94,16 @@ export function ScanScreen(props: { onBack: () => void; onTicketReady: () => voi
   const paused = signal(false);
   const scanError = signal<string | null>(null);
   const canOpenSettings = signal(false);
+  const serverMode = () => props.mode === 'server';
+  const pasteLabel = () => (serverMode() ? tr('Paste invitation link') : tr('Paste pairing link'));
+  const openPaste = () => {
+    if (serverMode()) {
+      if (props.onPasteInvitation) props.onPasteInvitation();
+      else props.onBack();
+    } else {
+      openAdvancedConnectSheet();
+    }
+  };
 
   void AppSettings.available().then(
     (available) => canOpenSettings.set(available),
@@ -94,9 +114,27 @@ export function ScanScreen(props: { onBack: () => void; onTicketReady: () => voi
     if (paused() || isPairingBusy()) return;
     paused.set(true);
     scanError.set(null);
-    if (!isValidPairUri(raw)) {
+    if (raw.trim().startsWith('maka://server/')) {
+      let invitation: ServerInvite;
+      try {
+        invitation = parseServerInviteLink(raw);
+      } catch {
+        hapticNotification('warning');
+        scanError.set(tr('This QR code is not a valid Maka Server invitation.'));
+        return;
+      }
+      hapticNotification('success');
+      restart();
+      props.onServerInvite(invitation);
+      return;
+    }
+    if (serverMode() || !props.onTicketReady || !isValidPairUri(raw)) {
       hapticNotification('warning');
-      scanError.set(tr('This QR code is not a Maka pairing link.'));
+      scanError.set(
+        serverMode()
+          ? tr('This QR code is not a valid Maka Server invitation.')
+          : tr('This QR code is not a Maka pairing link.'),
+      );
       return;
     }
     hapticNotification('success');
@@ -230,13 +268,21 @@ export function ScanScreen(props: { onBack: () => void; onTicketReady: () => voi
                     textAlign: 'center',
                   }}
                 >
-                  {isUnavailable()
-                    ? tr(
-                        'This device or simulator has no camera. Paste a pairing link copied from Maka on your computer instead.',
-                      )
-                    : tr(
-                        'Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.',
-                      )}
+                  {serverMode()
+                    ? isUnavailable()
+                      ? tr(
+                          'This device or simulator has no camera. Paste a Maka Server invitation link instead.',
+                        )
+                      : tr(
+                          'Allow Maka to use the camera in iOS Settings to scan a Maka Server QR code, or paste an invitation link.',
+                        )
+                    : isUnavailable()
+                      ? tr(
+                          'This device or simulator has no camera. Paste a pairing link copied from Maka on your computer instead.',
+                        )
+                      : tr(
+                          'Allow Maka to use the camera in iOS Settings to scan your computer’s QR code, or paste a pairing link.',
+                        )}
                 </Text>
                 <View style={{ width: '100%', gap: 8, marginTop: 6 }}>
                   <If when={isDenied() && canOpenSettings()}>
@@ -249,10 +295,10 @@ export function ScanScreen(props: { onBack: () => void; onTicketReady: () => voi
                     />
                   </If>
                   <ActionButton
-                    title={tr('Paste pairing link')}
+                    title={pasteLabel()}
                     icon={isUnavailable() ? 'link' : undefined}
                     variant={isDenied() && canOpenSettings() ? 'glassSecondary' : 'glassPrimary'}
-                    onPress={() => openAdvancedConnectSheet()}
+                    onPress={openPaste}
                   />
                 </View>
               </View>
@@ -397,11 +443,11 @@ export function ScanScreen(props: { onBack: () => void; onTicketReady: () => voi
             <View style={{ alignItems: 'center', pointerEvents: 'box-none' }}>
               <ScannerButton
                 icon="link"
-                label={tr('Paste pairing link')}
+                label={pasteLabel()}
                 showLabel
                 onPress={() => {
                   hapticSelection();
-                  openAdvancedConnectSheet();
+                  openPaste();
                 }}
               />
             </View>

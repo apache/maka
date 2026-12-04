@@ -20,13 +20,14 @@
 //! Lightweight Maka Host protocol client. QUIC streams and binary WebSocket
 //! channels carry the same length-prefixed Host frames.
 
-use crate::link::Link;
+use crate::{RootId, link::Link};
 use bytes::Bytes;
 use futures_util::{Sink, Stream};
 use maka_remote_pairing::HostPlatform;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json, value::RawValue};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     io,
     pin::Pin,
@@ -65,6 +66,26 @@ pub enum RemoteClientError {
     Pairing(#[from] maka_remote_pairing::PairingError),
     #[error("Host Root ID mismatch: expected '{expected}', Host advertised '{actual}'")]
     RootIdMismatch { expected: String, actual: String },
+    #[error("unknown Root '{0}'")]
+    UnknownRoot(RootId),
+    #[error("operation '{0}' already identifies a different request")]
+    OperationConflict(Uuid),
+    #[error("operation '{0}' is pending; reconcile it if the original call was interrupted")]
+    OperationInProgress(Uuid),
+    #[error("operation '{0}' requires reconciliation")]
+    OperationNeedsReconciliation(Uuid),
+    #[error("operation '{0}' has a different Host reference")]
+    OperationReferenceChanged(Uuid),
+    #[error("unknown operation '{op_id}' for Root '{root_id}'")]
+    UnknownOperation { root_id: RootId, op_id: Uuid },
+    #[error("pending operation journal: {0}")]
+    Journal(#[from] rusqlite::Error),
+    #[error("pending operation journal task failed: {0}")]
+    JournalTask(#[from] tokio::task::JoinError),
+    #[error("pending operation journal is closed")]
+    JournalClosed,
+    #[error("unsupported pending operation journal schema {found}; expected at most {supported}")]
+    UnsupportedJournalSchema { found: i64, supported: i64 },
     #[error("Host protocol violation: {0}")]
     Protocol(String),
     #[error("Host rejected call or control request: {0}")]
@@ -82,6 +103,11 @@ pub enum RemoteClientError {
         diagnostic: String,
         reference: Value,
         /// A recorded result, independent of post-mutation cleanup.
+        result: Box<Result<Value, RemoteClientError>>,
+    },
+    #[error("Host recorded the mutation result but cleanup is unconfirmed")]
+    MutationCleanupUnconfirmed {
+        reference: Value,
         result: Box<Result<Value, RemoteClientError>>,
     },
     #[error("Host mutation result was not acknowledged: {cause}")]
@@ -588,12 +614,34 @@ pub struct RemoteCallHandle {
 }
 
 impl RemoteCallHandle {
+    pub fn root_id(&self) -> &str {
+        &self.source.state_domain
+    }
+
+    /// Open a sibling wire channel to this authenticated peer. Application
+    /// clients use the same transport while retaining their own admission.
+    pub async fn open_channel(
+        &self,
+    ) -> Result<impl AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static, RemoteClientError>
+    {
+        self.link.open().await
+    }
+
+    pub fn client_instance(&self) -> Arc<str> {
+        self.client_instance.clone()
+    }
+
+    pub fn is_authenticated_peer(&self) -> bool {
+        matches!(self.link, Link::Peer(_))
+    }
+
     async fn open_call_channel(
         &self,
         endpoint: &str,
         method: &str,
         input: Value,
         attachments: &Attachments,
+        request: Uuid,
     ) -> Result<BufReader<BoxedStream>, RemoteClientError> {
         let Some(ep) = self.endpoints.get(endpoint) else {
             return Err(RemoteClientError::UnknownEndpoint(endpoint.to_owned()));
@@ -637,7 +685,7 @@ impl RemoteCallHandle {
                 deployment: self.source.clone(),
                 consumer: consumer.clone(),
                 mount: self.session,
-                request: Uuid::new_v4(),
+                request,
             },
             method: method.to_owned(),
             input,
@@ -686,7 +734,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<Value, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new())
+            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
             .await?;
         loop {
             match read_frame::<_, WireReply>(&mut reader).await? {
@@ -763,8 +811,26 @@ impl RemoteCallHandle {
         input: Value,
         attachments: Attachments,
     ) -> Result<PreparedMutation<'a>, RemoteClientError> {
+        self.prepare_mutation_with_request(
+            endpoint.into(),
+            method.into(),
+            input,
+            attachments,
+            Uuid::new_v4(),
+        )
+        .await
+    }
+
+    pub(crate) async fn prepare_mutation_with_request<'a>(
+        &self,
+        endpoint: Cow<'a, str>,
+        method: Cow<'a, str>,
+        input: Value,
+        attachments: Attachments,
+        request: Uuid,
+    ) -> Result<PreparedMutation<'a>, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &attachments)
+            .open_call_channel(&endpoint, &method, input, &attachments, request)
             .await?;
         drop(attachments);
         let reply: Box<RawValue> = read_frame(&mut reader).await?;
@@ -808,7 +874,7 @@ impl RemoteCallHandle {
         input: Value,
     ) -> Result<RemoteSubscription, RemoteClientError> {
         let mut reader = self
-            .open_call_channel(endpoint, method, input, &Attachments::new())
+            .open_call_channel(endpoint, method, input, &Attachments::new(), Uuid::new_v4())
             .await?;
         match read_frame::<_, WireReply>(&mut reader).await? {
             WireReply::Subscribed => {}
@@ -834,8 +900,8 @@ impl RemoteCallHandle {
 
 pub struct PreparedMutation<'a> {
     reader: BufReader<BoxedStream>,
-    endpoint: &'a str,
-    method: &'a str,
+    endpoint: Cow<'a, str>,
+    method: Cow<'a, str>,
     reference: Box<RawValue>,
 }
 
@@ -846,14 +912,22 @@ impl PreparedMutation<'_> {
     }
 
     pub async fn confirm<F: Future<Output = ()>>(
-        mut self,
+        self,
         on_progress: impl FnMut(Value) -> F,
     ) -> Result<Value, RemoteClientError> {
         let reference = serde_json::from_str(self.reference.get())?;
+        self.confirm_with_reference(reference, on_progress).await
+    }
+
+    pub(crate) async fn confirm_with_reference<F: Future<Output = ()>>(
+        mut self,
+        reference: Value,
+        on_progress: impl FnMut(Value) -> F,
+    ) -> Result<Value, RemoteClientError> {
         confirm_mutation(
             &mut self.reader,
-            self.endpoint,
-            self.method,
+            &self.endpoint,
+            &self.method,
             reference,
             on_progress,
         )
@@ -911,6 +985,13 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
         }
         _ => unreachable!("only terminal replies exit the mutation wait"),
     };
+    mutation_reply_result(reply, Some(cleanup))
+}
+
+pub(crate) fn mutation_reply_result(
+    reply: Value,
+    completion_cleanup: Option<Result<(), String>>,
+) -> Result<Value, RemoteClientError> {
     let receipt = &reply["receipt"];
     let unknown = match receipt["kind"].as_str() {
         Some("unknown" | "unavailable" | "not_recorded") => Some(receipt),
@@ -936,7 +1017,8 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
             ))),
         });
     }
-    let cleanup = cleanup.err().or_else(|| {
+    let completion_confirmed = matches!(completion_cleanup, Some(Ok(())));
+    let cleanup = completion_cleanup.and_then(Result::err).or_else(|| {
         let receipt_cleanup = &receipt["cleanup"];
         (receipt_cleanup["kind"] == "failed").then(|| {
             receipt_cleanup["diagnostic"]
@@ -953,7 +1035,21 @@ async fn confirm_mutation<S: AsyncRead + AsyncWrite + Unpin, F: Future<Output = 
             result: Box::new(extract_mutation_value(reply)),
         });
     }
-    extract_mutation_value(reply)
+    match receipt["cleanup"]["kind"].as_str() {
+        Some("confirmed") => extract_mutation_value(reply),
+        // Only the original RPC has a separate cleanup acknowledgement.
+        None if completion_confirmed => extract_mutation_value(reply),
+        Some("unconfirmed") => Err(RemoteClientError::MutationCleanupUnconfirmed {
+            reference: reply["reference"].clone(),
+            result: Box::new(extract_mutation_value(reply)),
+        }),
+        kind => Err(RemoteClientError::MutationUncertain {
+            reference: reply["reference"].clone(),
+            cause: Box::new(RemoteClientError::Protocol(format!(
+                "unexpected mutation cleanup kind: {kind:?}"
+            ))),
+        }),
+    }
 }
 
 fn extract_mutation_value(reply: Value) -> Result<Value, RemoteClientError> {
@@ -1078,7 +1174,7 @@ impl RemoteHostConnection {
     }
 
     pub fn root_id(&self) -> &str {
-        &self.handle.source.state_domain
+        self.handle.root_id()
     }
 
     pub fn source(&self) -> &RemoteDeploymentRef {

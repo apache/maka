@@ -19,6 +19,8 @@
 
 //! Session history plus a caller-attested or explicitly unverified workspace copy.
 use super::*;
+use maka_agent_facts::history_snapshot::{Continuation, ContinuationRejection};
+use maka_agent_state::session_history::snapshot::ContinuationCapture;
 
 fn consistency(value: CheckpointWorkspaceConsistency) -> storage::WorkspaceConsistency {
     match value {
@@ -31,8 +33,10 @@ fn consistency(value: CheckpointWorkspaceConsistency) -> storage::WorkspaceConsi
 fn response(
     value: storage::Publication,
     mode: Option<CheckpointWorkspaceConsistency>,
+    continuation: Continuation,
 ) -> CheckpointPublication {
     let mut result = publication(value);
+    result.continuation = continuation;
     result.workspace = mode.map(|consistency| CheckpointWorkspaceNotice {
         consistency,
         warning: CheckpointWorkspaceWarning::ExternalWritersNotFenced,
@@ -50,6 +54,47 @@ fn requested(input: CheckpointPublish) -> (Capture, Option<CheckpointWorkspaceCo
 }
 
 impl Owner {
+    async fn checkpoint_continuation(
+        &self,
+        session: &str,
+        workspace: Option<CheckpointWorkspaceConsistency>,
+        quiescence: &maka_agent_state::SessionQuiescenceGuard,
+    ) -> Result<ContinuationCapture, String> {
+        let reason = if self.store.checkpoint_execution().is_none() {
+            Some(ContinuationRejection::Unmanaged)
+        } else if workspace.is_none() {
+            Some(ContinuationRejection::WorkspaceOmitted)
+        } else if self.bot.is_or_was(session).await? {
+            Some(ContinuationRejection::Bot)
+        } else if self.todo.has_items(session).await? {
+            Some(ContinuationRejection::Checklist)
+        } else if self
+            .scheduler
+            .load()
+            .await?
+            .plans
+            .values()
+            .any(|saved| saved.plan.task.effect.target().session_id == session)
+        {
+            Some(ContinuationRejection::Schedule)
+        } else if self
+            .goals
+            .repository
+            .read(session)
+            .await
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            Some(ContinuationRejection::Goal)
+        } else {
+            None
+        };
+        Ok(match reason {
+            Some(reason) => ContinuationCapture::Ineligible(reason),
+            None => ContinuationCapture::Eligible(quiescence.clone()),
+        })
+    }
+
     pub async fn publish_checkpoint(
         self: &Arc<Self>,
         input: CheckpointPublish,
@@ -102,17 +147,29 @@ impl Owner {
                             id,
                             cut: history.capture().await.map_err(failure)?,
                         };
+                        let continuation = owner
+                            .checkpoint_continuation(&capture.session_id, mode, &guard.quiescence)
+                            .await?;
                         admission = Some(guard);
                         history
-                            .capture_snapshot_guarded(
+                            .capture_checkpoint_snapshot(
                                 request,
                                 metadata,
+                                Some(continuation),
                                 scope.cancellation.child_token(),
                             )
                             .await
                             .map_err(failure)?
                     }
                 };
+                let continuation = snapshot
+                    .manifest()
+                    .await
+                    .map_err(failure)?
+                    .continuation
+                    .unwrap_or(Continuation::Unavailable {
+                        reason: ContinuationRejection::NotCertified,
+                    });
                 let file = owner.checkpoint_file(&capture.session_id).await?;
                 let material = snapshot.export(file).await.map_err(failure)?;
                 if recovering {
@@ -120,7 +177,7 @@ impl Owner {
                         .receipt(capture, &operation, &material.history)
                         .await
                         .map_err(failure)?
-                        .map(|value| response(value, mode))
+                        .map(|value| response(value, mode, continuation))
                         .ok_or_else(|| "agent_history_checkpoint_publication_not_recorded".into());
                 }
                 let result = publisher
@@ -133,7 +190,7 @@ impl Owner {
                             .and_then(|guard| guard.physical.as_deref()),
                     )
                     .await
-                    .map(|value| response(value, mode))
+                    .map(|value| response(value, mode, continuation))
                     .map_err(failure);
                 drop(admission);
                 result
@@ -170,13 +227,21 @@ impl Owner {
                         .map_err(failure)?
                     {
                         Some((_, snapshot)) => {
+                            let continuation = snapshot
+                                .manifest()
+                                .await
+                                .map_err(failure)?
+                                .continuation
+                                .unwrap_or(Continuation::Unavailable {
+                                    reason: ContinuationRejection::NotCertified,
+                                });
                             let file = owner.checkpoint_file(&capture.session_id).await?;
                             let material = snapshot.export(file).await.map_err(failure)?;
                             publisher
                                 .receipt(capture, &input.reference, &material.history)
                                 .await
                                 .map_err(failure)?
-                                .map(|value| response(value, mode))
+                                .map(|value| response(value, mode, continuation))
                         }
                         None => None,
                     }

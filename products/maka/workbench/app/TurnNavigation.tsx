@@ -18,7 +18,7 @@
  */
 
 import type { HistoryRowAddress, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
-import { lineWidth, radius, textTooltip } from './ui';
+import { durations, easeOut, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   Canvas,
   cleanup,
@@ -37,7 +37,15 @@ import { Button, Popover, Tooltip } from 'nsh/base';
 import { pixelRatio, platform, windowSize } from 'nsh';
 import { host as nativeHost } from 'maka/host';
 
-import { C, controlStyle, captionTextStyle, richTooltipStyle, tooltipTextStyle } from './ui';
+import {
+  C,
+  controlStyle,
+  captionTextStyle,
+  layered,
+  quietFocusStyle,
+  richTooltipStyle,
+  tooltipTextStyle,
+} from './ui';
 import { Icon } from './Icon';
 import { SectionList, type TurnSections } from './MarkdownToc';
 import { tr } from './locale';
@@ -120,7 +128,7 @@ function TurnMark(props: { active: boolean; busy: boolean; distance: number }) {
             class={
               reduceMotion()
                 ? undefined
-                : 'transition-transform duration-160 ease-[cubic-bezier(.18,.82,.24,1)]'
+                : `transition-transform duration-${durations.fast} ease-[cubic-bezier(${easeOut.join(',')})]`
             }
             style={{
               width: 26,
@@ -263,7 +271,9 @@ function NavigationMark(props: {
   cleanup(keep);
   const content = () => (
     <View>
-      <Text style={[{ ...tooltipTextStyle(), fontWeight: '500' }, { numberOfLines: 3 }]}>
+      <Text
+        style={[{ ...tooltipTextStyle(), fontWeight: fontWeights.medium }, { numberOfLines: 3 }]}
+      >
         {previewText() || props.item().label || tr('Recorded turn')}
       </Text>
       <If when={reply()}>
@@ -315,7 +325,7 @@ function NavigationMark(props: {
         alignItems: 'center',
         justifyContent: 'center',
       }}
-      focusVisibleStyle={{ backgroundColor: C.cardRaised }}
+      focusVisibleStyle={quietFocusStyle()}
     >
       <TurnMark active={props.active} busy={props.busy} distance={props.distance} />
     </Button>
@@ -549,8 +559,8 @@ export function TurnNavigation(props: {
               justifyContent: 'center',
               backgroundColor: C.card,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
-            focusStyle={{ backgroundColor: C.cardRaised }}
+            hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" color={C.secondary} />
           </Button>
@@ -589,8 +599,8 @@ export function ReturnToLatest(props: { visible: boolean; paused?: boolean; acti
             gap: 8,
             backgroundColor: C.cardRaised,
           }}
-          hoverStyle={{ backgroundColor: C.card }}
-          focusStyle={{ backgroundColor: C.accent }}
+          hoverStyle={{ backgroundColor: layered(C.cardRaised, 'hover') }}
+          focusStyle={quietFocusStyle()}
         >
           <If when={!props.paused}>
             <Icon name="latest" color={C.secondary} />

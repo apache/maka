@@ -41,15 +41,22 @@
 
 #![cfg(unix)]
 
+#[path = "support/activation_compat.rs"]
+mod activation_compat;
 #[path = "support/execution_compat.rs"]
 mod execution_compat;
 #[path = "support/host.rs"]
 mod host;
+#[path = "support/maka_server_compat.rs"]
+mod maka_server_compat;
 
-use futures_util::FutureExt;
+use futures_util::{FutureExt, future::BoxFuture};
 use host::Host;
 use maka_capabilities::call::{Attachments, ReadResource, ResourceEncoding};
-use maka_config::{ConfigurationStore, access::PeerId};
+use maka_config::{
+    ConfigurationStore,
+    access::{PeerAccessSync, PeerId},
+};
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::{host::Client, transport::Reply};
 use maka_mock_ai::{
@@ -60,6 +67,10 @@ use maka_plugin_core::{
     contract::ResourceType,
     deployment::DeploymentRef,
     operation::{OperationCleanup, OperationOutcome, OperationResult, Receipt},
+};
+use maka_remote_client::{
+    FleetRouter, OperationState, PendingOperationJournal, PreparedRootMutation, RemoteClientError,
+    RootId, RootTransport,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -79,6 +90,7 @@ use std::{
     time::Duration,
 };
 use tokio::process::Command;
+use uuid::Uuid;
 
 const PRODUCE_ENV: &str = "MAKA_COMPAT_PRODUCE_CAPSULE";
 const VERIFY_ENV: &str = "MAKA_COMPAT_VERIFY_CAPSULE";
@@ -170,6 +182,8 @@ struct CapsuleManifest {
     annotated_quote_note: Option<String>,
     room_id: String,
     room_pre_message: String,
+    #[serde(default)]
+    room_pre_remote_op: Option<String>,
     preset_id: String,
     memory_id: String,
     memory_body: String,
@@ -183,7 +197,13 @@ struct CapsuleManifest {
     #[serde(default)]
     script_task_id: Option<String>,
     #[serde(default)]
+    goal_id: Option<String>,
+    #[serde(default)]
+    goal_objective: Option<String>,
+    #[serde(default)]
     execution_authority: Option<execution_compat::Capsule>,
+    #[serde(default)]
+    activation: Option<activation_compat::Capsule>,
     migrations: BTreeMap<String, Vec<i64>>,
     #[serde(default)]
     host_peer_id: Option<String>,
@@ -192,11 +212,17 @@ struct CapsuleManifest {
     #[serde(default)]
     legacy_pairing_revision: Option<u64>,
     #[serde(default)]
+    locally_revoked_peer_id: Option<String>,
+    #[serde(default)]
+    directory_peer_id: Option<String>,
+    #[serde(default)]
     host_pairing_invite: bool,
     #[serde(default)]
     project_mcp_trusted: bool,
     #[serde(default)]
     remote_relay_configured: bool,
+    #[serde(default)]
+    maka_server: Option<maka_server_compat::Fixture>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,6 +291,7 @@ struct EnvDirs {
     root: PathBuf,
     home: PathBuf,
     workspace: PathBuf,
+    temp: tempfile::TempDir,
 }
 
 impl EnvDirs {
@@ -276,6 +303,7 @@ impl EnvDirs {
             root,
             home,
             workspace,
+            temp: tempfile::tempdir().unwrap(),
         }
     }
 
@@ -288,7 +316,7 @@ impl EnvDirs {
 }
 
 fn build_command(bin: &Path, dirs: &EnvDirs) -> Command {
-    host::command_for(bin, &dirs.home, &dirs.workspace)
+    host::command_for_in(bin, &dirs.home, &dirs.workspace, dirs.temp.path())
 }
 
 async fn call_with_ref(
@@ -774,6 +802,34 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     |row| row.get(0),
                 )
                 .unwrap();
+            if has_runs > 0 && versions.contains(&72) {
+                // v72 installs an empty preparation journal on old Roots, without
+                // treating any existing Session or inspection archive as activated.
+                let mut handoffs = conn
+                    .prepare(
+                        "SELECT prepared_json,directory_identity_json,activation_id FROM checkpoint_handoffs",
+                    )
+                    .unwrap();
+                let rows = handoffs
+                    .query_map([], |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, Option<String>>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    })
+                    .unwrap();
+                for row in rows {
+                    let (prepared, identity, activation) = row.unwrap();
+                    let _: uuid::Uuid = activation.parse().unwrap();
+                    let _: maka_event_log::root_store::handoff::PreparedHandoff =
+                        serde_json::from_str(&prepared).unwrap();
+                    if let Some(identity) = identity {
+                        let _: maka_sandbox::workspace::DirectoryIdentity =
+                            serde_json::from_str(&identity).unwrap();
+                    }
+                }
+            }
             let has_encoding = maka_event_log::content::has_encoding_column(&conn).unwrap();
             if has_runs > 0 && versions.contains(&17) {
                 use maka_agent_facts::external_publication::PublicationManifest;
@@ -797,7 +853,7 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     assert_eq!(manifest.publication.to_string(), id);
                 }
             }
-            if has_runs > 0 && versions.contains(&72) {
+            if has_runs > 0 && versions.contains(&76) {
                 let remaining: u32 = conn.query_row(
                     "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'agent_memory_automatic_*'",
                     [], |row| row.get(0),
@@ -1407,6 +1463,37 @@ async fn open_compat_root_owner(root: &Path) -> Arc<RootOwner> {
     Arc::new(owner)
 }
 
+// The release CLI takes the OS account lease even with a fixture HOME. Reap only
+// the scratch Root's entries, after its Host and all CLI children have exited.
+async fn remove_fixture_control(root: &Path) {
+    let root = root.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if !root.join(maka_event_log::root::ROOT_MARKER).try_exists()? {
+            return Ok(());
+        }
+        let location = maka_event_log::root::resolve(&root)?;
+        let namespaces = RootNamespaces::for_current_account()?;
+        let control = namespaces.control.join(location.root_id());
+        let lock = namespaces
+            .ownership
+            .join(format!("{}.lock", location.root_id()));
+        if control.try_exists()? && lock.try_exists()? {
+            let owner = RootOwner::open_existing(&root, &namespaces)?;
+            drop(owner);
+        }
+        if control.try_exists()? {
+            fs::remove_dir_all(control)?;
+        }
+        if lock.try_exists()? {
+            fs::remove_file(lock)?;
+        }
+        Ok(())
+    })
+    .await
+    .expect("fixture control cleanup worker")
+    .expect("remove fixture control directories");
+}
+
 async fn open_compat_settings(root: &Path) -> ConfigurationStore {
     ConfigurationStore::for_root(open_compat_root_owner(root).await)
         .await
@@ -1482,7 +1569,7 @@ async fn produce_capsule(
     .await;
     let base_url = server.base_url();
 
-    let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
+    let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
         let (mut client, _) = host.ready().await.expect("Host ready");
@@ -1585,7 +1672,7 @@ async fn produce_capsule(
                 "title": format!("Compat Primary {nonce}"),
                 "automaticTitle": false,
                 "labels": ["compat"],
-                "tools": ["Shell"],
+                "tools": ["Shell", "GoalStatus"],
                 "workspace": {"kind": "directory", "path": dirs.workspace},
                 "backend": {
                     "kind": "model",
@@ -1738,37 +1825,64 @@ async fn produce_capsule(
         .await;
         assert_eq!(room["kind"], "created", "{room}");
         let room_id = room["session"]["id"].as_str().unwrap().to_owned();
+        let remote_member = call(
+            &client,
+            "agent",
+            "roomManage",
+            json!({
+                "sessionId": room_id,
+                "action": {
+                    "kind": "add_remote_member",
+                    "rootId": "compat-offline-root",
+                    "sessionId": "compat-worker",
+                    "memberTitle": "Compat Worker",
+                    "rootName": "Compat Offline Host"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(remote_member["kind"], "members_added", "{remote_member}");
         let room_pre_message = format!("compat-room-pre-{nonce}");
         let room_post = call(
             &client,
             "agent",
             "send",
-            json!({"sessionId": room_id, "message": room_pre_message}),
-            Attachments::new(),
-        )
-        .await;
-        assert_eq!(room_post["kind"], "posted", "{room_post}");
-
-        // 5. Subagent Preset.
-        let preset = call(
-            &client,
-            "agent",
-            "createPreset",
             json!({
-                "name": PRESET_NAME,
-                "description": "Review upgrade compatibility capsules",
-                "instruction": "Inspect persisted schema upgrades carefully.",
-                "model": {
-                    "connectionId": connection_id,
-                    "modelId": "gpt-4.1"
-                },
-                "thinkingLevel": null
+                "sessionId": room_id,
+                "message": room_pre_message,
+                "mentions": ["maka://root/compat-offline-root/session/compat-worker"]
             }),
             Attachments::new(),
         )
         .await;
-        assert_eq!(preset["kind"], "saved", "{preset}");
-        let preset_id = preset["preset"]["id"].as_str().unwrap().to_owned();
+        assert_eq!(room_post["kind"], "posted", "{room_post}");
+        let remote_delivery = &room_post["deliveries"][0];
+        assert_eq!(remote_delivery["kind"], "remote_pending", "{room_post}");
+        let room_pre_remote_op = remote_delivery["opId"].as_str().unwrap().to_owned();
+
+        // 5. File-driven Agent Role.
+        let role = call(
+            &client,
+            "agent",
+            "saveRole",
+            json!({
+                "slug": "upgrade-reviewer",
+                "location": "user:maka",
+                "name": PRESET_NAME,
+                "description": "Review upgrade compatibility capsules",
+                "instruction": "Inspect persisted schema upgrades carefully.",
+                "backend": {
+                    "kind": "model",
+                    "connection": connection_id,
+                    "modelId": "gpt-4.1"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(role["kind"], "saved", "{role}");
+        let preset_id = role["role"]["summary"]["slug"].as_str().unwrap().to_owned();
 
         // 6. Personal Memory assertion + Recall index warmup.
         let memory_body = format!("Compat persisted memory assertion {nonce}");
@@ -1906,6 +2020,48 @@ async fn produce_capsule(
         assert_eq!(script["kind"], "committed", "{script}");
         let script_task_id = script["taskId"].as_str().unwrap().to_owned();
         wait_successful_script_check(&client, &script_task_id).await;
+
+        let forked_obs = call(
+            &client,
+            "agent",
+            "observe",
+            json!({"sessionId": forked_session_id}),
+            Attachments::new(),
+        )
+        .await;
+        let forked_session = &forked_obs["session"];
+        let goal_objective = format!("Compat persisted goal {nonce}");
+        let goal_created = call(
+            &client,
+            "agent",
+            "changeGoal",
+            json!({
+                "kind": "create",
+                "sessionId": forked_session_id,
+                "objective": goal_objective,
+                "tokenBudget": 100_000,
+                "start": false,
+                "approval": {
+                    "target": {
+                        "sessionId": forked_session_id,
+                        "workspace": forked_session["workspace"],
+                        "permissions": forked_session["permissions"],
+                        "binding": forked_session["binding"],
+                        "boundaryRevision": forked_session["boundaryRevision"],
+                    },
+                    "backend": {
+                        "kind": "model",
+                        "connectionId": connection_id,
+                        "modelId": "gpt-4.1",
+                        "thinkingLevel": null,
+                    }
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(goal_created["kind"], "committed", "{goal_created}");
+        let goal_id = goal_created["goalId"].as_str().unwrap().to_owned();
         let mut publication = client.publication().await.unwrap();
         host.quit(&mut client).await.expect("Host quit");
         let legacy_pairing_revision = if force_bundle_update {
@@ -1924,6 +2080,7 @@ async fn produce_capsule(
         tokio::fs::remove_file(seed).await.unwrap();
 
         let execution_authority = Some(execution_compat::produce(capsule_dir).await);
+        let activation = Some(activation_compat::produce(bin, capsule_dir, &dirs).await);
         let host_peer_id = format!("compat-peer-{nonce}");
         let legacy_paired_peer_id = maka_remote_pairing::DeviceIdentity::generate()
             .unwrap().public_key().to_string();
@@ -1942,6 +2099,21 @@ async fn produce_capsule(
             )
             .await
             .unwrap();
+        let locally_revoked_peer_id = format!("compat-locally-revoked-{nonce}");
+        let locally_revoked = PeerId::new(locally_revoked_peer_id.clone()).unwrap();
+        settings
+            .grant_host_peer_access(locally_revoked.clone(), COMPAT_PEER_GRANT.into())
+            .await
+            .unwrap();
+        assert!(settings.revoke_host_peer_access(locally_revoked).await.unwrap());
+        let directory_peer_id = format!("compat-directory-peer-{nonce}");
+        settings.sync_host_peer_access(
+            COMPAT_PEER_GRANT.into(),
+            PeerAccessSync::Delta,
+            vec![PeerId::new(host_peer_id.clone()).unwrap()],
+            [(PeerId::new(directory_peer_id.clone()).unwrap(), "compat-peer-root".into())].into(),
+            Vec::new(),
+        ).await.unwrap();
         save_compat_relay(
             &settings,
             maka_config::remote_access::RelayAuthUpdate::Replace(COMPAT_RELAY_TOKEN.into()),
@@ -1957,6 +2129,7 @@ async fn produce_capsule(
             .await
             .unwrap();
         settings.close().await.unwrap();
+        let maka_server = Some(maka_server_compat::produce(bin, capsule_dir, &dirs).await);
         let migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
         CapsuleManifest {
             format_version: 1,
@@ -1973,6 +2146,7 @@ async fn produce_capsule(
             annotated_quote_note: Some(annotated_quote_note),
             room_id,
             room_pre_message,
+            room_pre_remote_op: Some(room_pre_remote_op),
             preset_id,
             memory_id,
             memory_body,
@@ -1982,20 +2156,29 @@ async fn produce_capsule(
             session_data_key: "compat_capsule_state".into(),
             operation_ref,
             script_task_id: Some(script_task_id),
+            goal_id: Some(goal_id),
+            goal_objective: Some(goal_objective),
             execution_authority,
+            activation,
             migrations,
             host_peer_id: Some(host_peer_id),
             legacy_paired_peer_id: Some(legacy_paired_peer_id),
             legacy_pairing_revision,
+            locally_revoked_peer_id: Some(locally_revoked_peer_id),
+            directory_peer_id: Some(directory_peer_id),
             host_pairing_invite: true,
             project_mcp_trusted: true,
             remote_relay_configured: true,
+            maka_server,
         }
     })
     .catch_unwind()
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+    }
     let manifest = match outcome {
         Ok(m) => {
             server.shutdown().await;
@@ -2012,6 +2195,11 @@ async fn produce_capsule(
         legacy_saved_hosts().to_string(),
     )
     .unwrap();
+    let journal = PendingOperationJournal::open(capsule_dir.join("operations.sqlite"))
+        .await
+        .unwrap();
+    record_client_operation(&client_journal_fleet(journal.clone()), Uuid::from_u128(1)).await;
+    journal.close().await.unwrap();
     fs::write(
         capsule_dir.join("capsule-manifest.json"),
         serde_json::to_string_pretty(&manifest).unwrap(),
@@ -2064,6 +2252,152 @@ fn verify_saved_host_upgrade(capsule_dir: &Path, work_dir: &Path) {
     assert!(host.reconnect_paused());
 }
 
+struct CapsuleRoot(RootId);
+
+impl RootTransport for CapsuleRoot {
+    fn root_id(&self) -> &str {
+        self.0.as_str()
+    }
+
+    fn call<'a>(
+        &'a self,
+        endpoint: &'a str,
+        method: &'a str,
+        reference: Value,
+    ) -> BoxFuture<'a, Result<Value, RemoteClientError>> {
+        assert_eq!((endpoint, method), ("receipts", "read"));
+        Box::pin(std::future::ready(Ok(json!({
+            "reference": reference,
+            "receipt": {
+                "kind": "recorded",
+                "outcome": {
+                    "kind": "returned",
+                    "result": { "kind": "success", "value": { "recorded": true } }
+                },
+                "cleanup": { "kind": "confirmed" }
+            }
+        }))))
+    }
+
+    fn prepare_mutation<'a>(
+        &'a self,
+        op_id: Uuid,
+        _: &'a str,
+        _: &'a str,
+        _: Value,
+    ) -> BoxFuture<'a, Result<Box<dyn PreparedRootMutation>, RemoteClientError>> {
+        let prepared: Box<dyn PreparedRootMutation> =
+            Box::new(CapsuleMutation(json!({ "operation": op_id })));
+        Box::pin(std::future::ready(Ok(prepared)))
+    }
+}
+
+struct CapsuleMutation(Value);
+
+impl PreparedRootMutation for CapsuleMutation {
+    fn reference(&self) -> &Value {
+        &self.0
+    }
+
+    fn confirm(self: Box<Self>) -> BoxFuture<'static, Result<Value, RemoteClientError>> {
+        Box::pin(std::future::ready(Err(
+            RemoteClientError::MutationCleanupUnconfirmed {
+                reference: self.0,
+                result: Box::new(Ok(json!({ "recorded": true }))),
+            },
+        )))
+    }
+}
+
+fn client_journal_root() -> RootId {
+    "compat-root".parse().unwrap()
+}
+
+fn client_journal_fleet(journal: PendingOperationJournal) -> FleetRouter {
+    let root = client_journal_root();
+    let fleet = FleetRouter::new(journal);
+    fleet
+        .register(root.clone(), Arc::new(CapsuleRoot(root)))
+        .unwrap();
+    fleet
+}
+
+async fn record_client_operation(fleet: &FleetRouter, op_id: Uuid) {
+    let result = fleet
+        .call_idempotent(
+            &client_journal_root(),
+            op_id,
+            "compat-session",
+            "agent",
+            "send",
+            json!({ "message": "retain this intent" }),
+        )
+        .await;
+    assert!(matches!(
+        result,
+        Err(RemoteClientError::MutationCleanupUnconfirmed { result, .. })
+            if matches!(result.as_ref(), Ok(value) if value == &json!({ "recorded": true }))
+    ));
+}
+
+async fn verify_client_journal_upgrade(capsule_dir: &Path, work_dir: &Path) {
+    let path = work_dir.join("operations.sqlite");
+    let first = Uuid::from_u128(1);
+    let source = capsule_dir.join("operations.sqlite");
+    let destination = path.clone();
+    match tokio::task::spawn_blocking(move || fs::copy(source, destination))
+        .await
+        .unwrap()
+    {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            let journal = PendingOperationJournal::open(&path).await.unwrap();
+            record_client_operation(&client_journal_fleet(journal.clone()), first).await;
+            journal.close().await.unwrap();
+        }
+        Err(error) => panic!("copy historical client journal: {error}"),
+    }
+    let journal = PendingOperationJournal::open(&path).await.unwrap();
+    let root = client_journal_root();
+    let [operation]: [_; 1] = journal
+        .unresolved(&root)
+        .await
+        .unwrap()
+        .try_into()
+        .ok()
+        .expect("one unsettled operation in the capsule");
+    assert_eq!(operation.op_id, first);
+    assert_eq!(operation.state, OperationState::Uncertain);
+    assert_eq!(operation.cleanup_confirmed, Some(false));
+    assert!(operation.unconfirmed_receipt_json.is_some());
+    assert_eq!(
+        operation.payload_json,
+        r#"{"message":"retain this intent"}"#
+    );
+
+    let fleet = client_journal_fleet(journal.clone());
+    assert_eq!(
+        fleet.reconcile(&root, first, "receipts").await.unwrap(),
+        json!({ "recorded": true })
+    );
+    let settled = journal.get(first).await.unwrap().unwrap();
+    assert_eq!(settled.state, OperationState::Settled);
+    assert_eq!(settled.cleanup_confirmed, Some(true));
+    assert!(settled.unconfirmed_receipt_json.is_none());
+
+    let next = Uuid::from_u128(2);
+    record_client_operation(&fleet, next).await;
+    let [operation]: [_; 1] = journal
+        .unresolved(&root)
+        .await
+        .unwrap()
+        .try_into()
+        .ok()
+        .unwrap();
+    assert_eq!(operation.op_id, next);
+    journal.close().await.unwrap();
+}
+
 async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     let manifest_raw = fs::read_to_string(capsule_dir.join("capsule-manifest.json"))
         .unwrap_or_else(|e| {
@@ -2080,6 +2414,7 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     // matching a real user upgrading Maka at the same HOME and State Root path).
     let work_tmp = tempfile::tempdir().unwrap();
     verify_saved_host_upgrade(capsule_dir, work_tmp.path());
+    verify_client_journal_upgrade(capsule_dir, work_tmp.path()).await;
     let canonical_base = fs::canonicalize(capsule_dir).unwrap();
     let dirs = EnvDirs::in_base(&canonical_base);
     dirs.prepare();
@@ -2129,7 +2464,14 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     };
 
     // Stage 1: Cold startup & in-place schema/data migrations.
-    let mut host = Host::spawn_with(bin, &dirs.root, &dirs.home, &dirs.workspace)
+    let maka_server = if let Some(fixture) = &manifest.maka_server {
+        let (server, client, config_revision) =
+            maka_server_compat::reopen(bin, capsule_dir, &dirs, fixture).await;
+        Some((server, client, fixture, config_revision))
+    } else {
+        None
+    };
+    let mut host = Host::spawn_command(build_command(bin, &dirs), &dirs.root)
         .unwrap_or_else(|e| panic!("spawn Host {}: {e}", bin.display()));
     let outcome = AssertUnwindSafe(async {
         let (mut client, address) = host.ready().await.expect("Host ready");
@@ -2142,6 +2484,27 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(devices.iter().map(|device| &device.peer_id).collect::<Vec<_>>(), vec![peer],
                 "cold upgrade did not preserve exactly the valid legacy pairing");
         }
+        if let Some((_, directory, fixture, config_revision)) = &maka_server {
+            maka_server_compat::verify_live(directory, fixture, &manifest).await;
+            tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    match tokio::fs::read(dirs.root.join("shared-config.json")).await {
+                        Ok(data) => {
+                            let adopted: Value = serde_json::from_slice(&data).unwrap();
+                            if adopted["adopted"]["revision"] == *config_revision {
+                                break;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(error) => panic!("read adopted shared configuration: {error}"),
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }).await.expect("reopened Host did not adopt a new configuration revision");
+            let preferences = call(&client, "settings", "assistantPreferences", json!({}), Attachments::new()).await;
+            assert_eq!(preferences["displayName"], maka_server_compat::CONTINUATION_NAME);
+        }
+
 
         verify_queued_after_upgrade(&queued_before);
         let found = call(
@@ -2284,12 +2647,80 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert_eq!(observed["session"]["branch"]["side"], true, "{observed}");
         }
 
-        // Presets sweep.
-        let presets = call(&client, "agent", "presets", json!({}), Attachments::new()).await;
-        let presets_json = serde_json::to_string(&presets).unwrap();
+        // Persisted Goal sweep + live budget/cancel control after upgrade.
+        if let Some(goal_id) = &manifest.goal_id {
+            let goal_view = call(
+                &client,
+                "agent",
+                "goal",
+                json!({"sessionId": manifest.forked_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(goal_view["enabled"], true, "{goal_view}");
+            let current = &goal_view["current"];
+            assert_eq!(current["id"].as_str(), Some(goal_id.as_str()), "{goal_view}");
+            assert_eq!(
+                current["objective"].as_str(),
+                manifest.goal_objective.as_deref(),
+                "{goal_view}"
+            );
+            assert_eq!(current["status"], "armed", "{goal_view}");
+            assert_eq!(current["tokenBudget"], 100_000, "{goal_view}");
+            let rev = current["revision"].as_u64().unwrap();
+
+            let budgeted = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "control",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "action": "set_budget",
+                    "budget": { "tokenBudget": 200_000 }
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(budgeted["kind"], "committed", "{budgeted}");
+            let rev = budgeted["revision"].as_u64().unwrap();
+
+            let cancelled = call(
+                &client,
+                "agent",
+                "changeGoal",
+                json!({
+                    "kind": "control",
+                    "sessionId": manifest.forked_session_id,
+                    "goalId": goal_id,
+                    "revision": rev,
+                    "action": "cancel"
+                }),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(cancelled["kind"], "committed", "{cancelled}");
+
+            let updated = call(
+                &client,
+                "agent",
+                "goal",
+                json!({"sessionId": manifest.forked_session_id}),
+                Attachments::new(),
+            )
+            .await;
+            assert_eq!(updated["current"]["status"], "cancelled", "{updated}");
+            assert_eq!(updated["current"]["tokenBudget"], 200_000, "{updated}");
+        }
+
+        // Roles sweep (covers both new file-driven roles and legacy SQLite presets auto-migrated on boot).
+        let roles = call(&client, "agent", "roles", json!({}), Attachments::new()).await;
+        let roles_json = serde_json::to_string(&roles).unwrap();
         assert!(
-            presets_json.contains(&manifest.preset_id) && presets_json.contains(PRESET_NAME),
-            "preset missing after upgrade: {presets}"
+            roles_json.contains(PRESET_NAME),
+            "role missing after upgrade: {roles}"
         );
 
         // Persisted operation receipt sweep (application_operations).
@@ -2595,6 +3026,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             followup["messageId"].as_str().unwrap(),
         )
         .await;
+        if let Some((server, mirror, fixture, _)) = maka_server {
+            maka_server_compat::verify_continuation(&mirror, fixture, &manifest, &post_nonce).await;
+            server.shutdown().await.unwrap();
+        }
         let loaded = call(
             &client,
             "agent",
@@ -2804,13 +3239,28 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         assert_eq!(declined_view["trusted"], false, "{declined_view}");
         assert_eq!(declined_view["declined"], true, "{declined_view}");
 
+        let evidence_digest = maka_agent_facts::artifact::content_digest(ATTACHMENT_BYTES);
+        let payload: Arc<dyn ReadResource> = Arc::new(FixtureAttachment);
+        let evidence = call(
+            &client,
+            "agent",
+            "uploadAttachment",
+            json!({
+                "sessionId":manifest.room_id,"name":"upgraded-room.txt",
+                "bytes":ATTACHMENT_BYTES.len(),"digest":evidence_digest,
+            }),
+            Attachments::from([("file".into(), payload)]),
+        )
+        .await;
+        assert_eq!(evidence["kind"], "uploaded", "{evidence}");
         let room_post = call(
             &client,
             "agent",
             "send",
             json!({
                 "sessionId": manifest.room_id,
-                "message": format!("compat-room-post-{post_nonce}")
+                "message": format!("compat-room-post-{post_nonce}"),
+                "attachments": [evidence["attachment"]["id"]]
             }),
             Attachments::new(),
         )
@@ -2834,6 +3284,73 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                 && room_hist_str.contains(&format!("compat-room-post-{post_nonce}")),
             "upgraded Room history missing pre or post message: {room_hist}"
         );
+        let room_items = room_hist["page"]["items"].as_array().unwrap();
+        if let Some(op_id) = &manifest.room_pre_remote_op {
+            let pre = room_items.iter()
+                .find(|post| post["content"]["text"] == manifest.room_pre_message).unwrap();
+            assert_eq!(pre["deliveries"][0], json!({
+                "kind": "remote_pending",
+                "rootId": "compat-offline-root",
+                "sessionId": "compat-worker",
+                "opId": op_id,
+            }));
+            assert_eq!(
+                pre["deliveryStates"][0]["kind"],
+                "queued",
+                "RemotePending outbox item must project into deliveryStates after migration 0074: {pre}"
+            );
+            assert_eq!(
+                pre["deliveryStates"][0]["sessionId"],
+                "maka://root/compat-offline-root/session/compat-worker",
+                "{pre}"
+            );
+        }
+        let remote_meta_update = call(
+            &client,
+            "agent",
+            "roomManage",
+            json!({
+                "sessionId": manifest.room_id,
+                "action": {
+                    "kind": "add_remote_member",
+                    "rootId": "compat-offline-root",
+                    "sessionId": "compat-worker",
+                    "memberTitle": "Compat Worker Upgraded",
+                    "rootName": "Compat Offline Host"
+                }
+            }),
+            Attachments::new(),
+        )
+        .await;
+        assert_eq!(
+            remote_meta_update["kind"], "members_added",
+            "{remote_meta_update}"
+        );
+        let upgraded_room_state = call(
+            &client,
+            "agent",
+            "roomState",
+            json!({ "sessionId": manifest.room_id }),
+            Attachments::new(),
+        )
+        .await;
+        assert!(
+            upgraded_room_state["members"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| {
+                    m["rootId"] == "compat-offline-root"
+                        && m["sessionId"] == "compat-worker"
+                        && m["title"] == "Compat Worker Upgraded"
+                        && m["rootName"] == "Compat Offline Host"
+                }),
+            "migration 0074 remote member metadata missing from roomState: {upgraded_room_state}"
+        );
+        let publication = room_items.iter()
+            .find(|post| post["id"] == room_post["messageId"]).unwrap();
+        assert_eq!(publication["publishedEvidence"][0]["digest"], evidence_digest);
+        assert_eq!(publication["publishedEvidence"][0]["bytes"], ATTACHMENT_BYTES.len());
 
         let post_recall = recall_search(&client, &post_nonce).await;
         assert!(
@@ -2880,7 +3397,8 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             assert!(rebound["epoch"].as_u64().unwrap() > grant["epoch"].as_u64().unwrap());
         }
 
-        host.quit(&mut client).await.expect("Host quit");
+        // The mirror can briefly hold its own local session during replay.
+        host.retire(&mut client, &address).await.expect("Host retire");
 
         // Verify the exact post-upgrade continuation run newly inserted PR 5 zstd-compressed
         // contents rows (id > pre_upgrade_max_content_id), wrote PR 6 out-of-line toolContracts,
@@ -2919,6 +3437,18 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
                     continue;
                 }
                 matched_continuation_run = true;
+                if let Some(op_id) = &manifest.room_pre_remote_op {
+                    let (target_root, attempts, remote_status): (Option<String>, i64, Option<String>) = conn
+                        .query_row(
+                            "SELECT target_root, attempts, remote_status FROM agent_cross_root_outbox WHERE op_id = ?1",
+                            [op_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .expect("migration 0074 outbox columns must exist and backfill target_root");
+                    assert_eq!(target_root.as_deref(), Some("compat-offline-root"));
+                    assert!(attempts >= 0);
+                    assert_eq!(remote_status, None);
+                }
                 let max_id_before = pre_upgrade_max_content_id.get(&db).copied().unwrap_or(0);
                 let newly_compressed: i64 = conn
                     .query_row(
@@ -3098,6 +3628,19 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         save_compat_relay(&settings, RelayAuthUpdate::Clear).await;
         assert!(!settings.remote_access_config().await.unwrap().relays[0].has_auth_token);
 
+        if let Some(peer_id) = &manifest.directory_peer_id {
+            // The first heartbeat from the reopened Host applied an empty peer snapshot.
+            assert!(settings.host_peer_grant(PeerId::new(peer_id.clone()).unwrap(), COMPAT_PEER_GRANT.into()).await.unwrap().is_none());
+        }
+        if let Some(peer_id) = &manifest.locally_revoked_peer_id {
+            let peer = PeerId::new(peer_id.clone()).unwrap();
+            settings
+                .sync_host_peer_access(COMPAT_PEER_GRANT.into(), PeerAccessSync::Snapshot, vec![peer.clone()], Default::default(), Vec::new())
+                .await
+                .unwrap();
+            assert!(!settings.has_host_peer_access(peer, COMPAT_PEER_GRANT.into()).await.unwrap());
+        }
+
         let peer = PeerId::new(
             manifest
                 .host_peer_id
@@ -3269,8 +3812,16 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             execution_compat::verify(capsule_dir, execution).await;
         }
 
+        if let Some(activation) = &manifest.activation {
+            activation_compat::verify(bin, capsule_dir, &dirs, activation).await;
+        }
+
         // Post-upgrade SQLite integrity and monotonic migration check.
         let upgraded_migrations = verify_sqlite_integrity_and_migrations(&dirs.root);
+        assert!(
+            upgraded_migrations["configuration-rust.sqlite"].contains(&7),
+            "cold startup must apply the unified Settings migration",
+        );
         for (db, prev_versions) in &manifest.migrations {
             let now_versions = upgraded_migrations
                 .get(db)
@@ -3285,6 +3836,10 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
     .await;
 
     let cleanup = host.cleanup().await;
+    if cleanup.is_ok() {
+        remove_fixture_control(&dirs.root).await;
+        remove_fixture_control(&work_tmp.path().join("opened-upgraded-checkpoint")).await;
+    }
 
     match outcome {
         Ok(()) => {
@@ -3325,4 +3880,15 @@ async fn upgrade_compat_capsule_roundtrip() {
     let capsule_tmp = tempfile::tempdir().unwrap();
     let _manifest = produce_capsule(&bin, capsule_tmp.path(), true).await;
     verify_capsule(&bin, capsule_tmp.path()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn activation_capsule_roundtrip() {
+    let directory = tempfile::tempdir().unwrap();
+    let base = directory.path().canonicalize().unwrap();
+    let dirs = EnvDirs::in_base(&base);
+    dirs.prepare();
+    let bin = maka_binary();
+    let capsule = activation_compat::produce(&bin, &base, &dirs).await;
+    activation_compat::verify(&bin, &base, &dirs, &capsule).await;
 }

@@ -1,0 +1,37 @@
+{
+  "name": "Maka",
+  "id": "org.apache.maka.web",
+  "capabilities": {
+    "windows": true,
+    "clipboard": true,
+    "openUrl": {
+      "schemes": ["https", "http"]
+    },
+    "host": [
+      "pickFiles",
+      "openBrowser",
+      "storageGet",
+      "storageSet",
+      "storageRemove",
+      "copyText",
+      "serverOrigin",
+      "systemLocale",
+      "hashGet",
+      "hashSet",
+      "hashReplace"
+    ]
+  },
+  "resolve": {
+    "alias": {
+      "maka/host": "./src/webHost.tsx",
+      "./assets/maka.png": "./assets/maka.png",
+      "../../../../products/maka/workbench/app/assets/maka.png": "./assets/maka.png",
+      "./assets/tray-bold.svg": "./assets/tray-bold.svg",
+      "./assets/tray-line.svg": "./assets/tray-line.svg",
+      "./assets/tray-tile.svg": "./assets/tray-tile.svg"
+    }
+  },
+  "web": {
+    "host": "./host.js"
+  }
+}

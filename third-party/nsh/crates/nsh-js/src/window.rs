@@ -1132,7 +1132,7 @@ pub(crate) fn finish_implicit(cx: *mut JsContext, implicit: Implicit, mount_owne
     });
     // Unmounted (closed, hot reloaded or disposed): out of the list. The
     // cleanup belongs to the mount's owner, not the ambient one.
-    reactive::with_root_under(cx, mount_owner, || {
+    reactive::with_owner(cx, mount_owner, || {
         reactive::add_cleanup(
             cx,
             native(cx, element_gone, 0, 0, &mut [number(implicit.id as f64)]),
@@ -1414,7 +1414,7 @@ unsafe extern "C" fn window_run(
         // The memo's cleanup runs when the element closes: `element_gone`
         // unregisters the window and disposes its root.
         reactive::add_cleanup(cx, native(cx, element_gone, 0, 0, &mut [number(id as f64)]));
-        let (_, result) = reactive::with_root_under(cx, owner, || -> Result<(), JsValue> {
+        let result = reactive::with_owner(cx, owner, || -> Result<(), JsValue> {
             reactive::provide(cx, context_key(cx), handle);
             // `ref`: the window's `WindowRef` (a variable's assignment, a
             // signal or a function, as the compiler gives it).
@@ -1765,8 +1765,10 @@ fn key_node(cx: *mut JsContext, handle: JsValue) -> Option<NodeId> {
 #[cfg(test)]
 mod tests {
     use nsh_core::{
-        Command, EventKind, EventPayload, Op,
-        desktop::{DesktopCommand, WindowEvent, WindowMode, WindowPlacement, WindowState},
+        Command, EventKind, EventPayload, Op, Prop, ROOT_ID,
+        desktop::{
+            DesktopCommand, WindowCloseCause, WindowEvent, WindowMode, WindowPlacement, WindowState,
+        },
         geometry::{Bounds, Edges, Points, point, size},
         platform::{Environment, Idiom, Os},
     };
@@ -1817,6 +1819,169 @@ mod tests {
                 _ => None,
             })
             .expect("opened window id")
+    }
+
+    fn keymap_size(host: &Host) -> usize {
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        ops.into_iter()
+            .rev()
+            .find_map(|op| match op {
+                Op::SetProp {
+                    id: ROOT_ID,
+                    prop: Prop::Keymap(table),
+                } => Some(table.bindings().len()),
+                _ => None,
+            })
+            .expect("updated keymap")
+    }
+
+    #[test]
+    fn element_window_disposes_content_on_every_close_path() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { cleanup, effect, keymap, mount, signal } from "nsh";
+            import { Window } from "nsh/desktop";
+            import { element } from "nsh:rt";
+
+            globalThis.__source = signal(0);
+            globalThis.__open = signal(false);
+            globalThis.__created = 0;
+            globalThis.__cleaned = 0;
+            globalThis.__contentRuns = 0;
+            globalThis.__appRuns = 0;
+            globalThis.__dispose = mount(() => {
+                effect(() => { __source(); __appRuns++; });
+                keymap.bind("mod+p", () => {}, { scope: "app" });
+                return Window({
+                    id: "popup",
+                    get open() { return __open(); },
+                    onOpenChange({ open }) { __open.set(open); },
+                    get children() {
+                        __created++;
+                        cleanup(() => { __cleaned++; });
+                        effect(() => { __source(); __contentRuns++; });
+                        keymap.bind("mod+k", () => {});
+                        return element("view");
+                    },
+                });
+            });
+            globalThis.__checkClosed = () => {
+                if (__created !== __cleaned) throw Error("content cleanup was not run");
+                if (Window.get("popup") !== null) throw Error("closed window is still registered");
+                const contentRuns = __contentRuns;
+                const appRuns = __appRuns;
+                __source.set(__source() + 1);
+                if (__contentRuns !== contentRuns) throw Error("closed content still reacts");
+                if (__appRuns !== appRuns + 1) throw Error("app owner did not survive closing");
+            };
+            "#,
+        )
+        .unwrap();
+
+        for cycle in 0..12 {
+            host.eval_source("__open.set(true)").unwrap();
+            let id = opened_window_id(&host, "popup");
+            match cycle % 4 {
+                0 | 1 => host.dispatch_event(
+                    id,
+                    EventKind::Window,
+                    &EventPayload::Window(Box::new(WindowEvent::Closed {
+                        cause: if cycle % 4 == 0 {
+                            WindowCloseCause::Escape
+                        } else {
+                            WindowCloseCause::Blur
+                        },
+                    })),
+                ),
+                2 => host.eval_source("__open.set(false)").unwrap(),
+                _ => host
+                    .eval_source(
+                        "import { Window } from 'nsh/desktop'; Window.get('popup').close()",
+                    )
+                    .unwrap(),
+            }
+            host.eval_source("__checkClosed()").unwrap();
+            assert_eq!(keymap_size(&host), 1, "only the app binding survives");
+        }
+
+        host.eval_source("__open.set(true)").unwrap();
+        opened_window_id(&host, "popup");
+        host.eval_source(
+            r#"
+            __dispose();
+            if (__created !== __cleaned) throw Error("unmount did not clean window content");
+            const contentRuns = __contentRuns;
+            const appRuns = __appRuns;
+            __source.set(__source() + 1);
+            if (__contentRuns !== contentRuns || __appRuns !== appRuns) {
+                throw Error("unmounted content still reacts");
+            }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(keymap_size(&host), 0);
+    }
+
+    #[test]
+    fn failed_element_window_setup_disposes_resources() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { cleanup, effect, keymap, mount, signal } from "nsh";
+            import { Window } from "nsh/desktop";
+            globalThis.__source = signal(0);
+            globalThis.__runs = 0;
+            globalThis.__cleaned = 0;
+            let failed = false;
+            try {
+                mount(() => Window({
+                    id: "failed",
+                    ref() {
+                        cleanup(() => { __cleaned++; });
+                        effect(() => { __source(); __runs++; });
+                        keymap.bind("mod+k", () => {});
+                        throw Error("window setup failed");
+                    },
+                }));
+            } catch (error) {
+                failed = error.message === "window setup failed";
+            }
+            if (!failed) throw Error("setup error was not preserved");
+            if (Window.get("failed") !== null) throw Error("failed window is still registered");
+            if (__cleaned !== 1) throw Error("failed setup did not run cleanup");
+            const before = __runs;
+            __source.set(1);
+            if (__runs !== before) throw Error("failed content still reacts");
+            "#,
+        )
+        .unwrap();
+        assert_eq!(keymap_size(&host), 0);
+    }
+
+    #[test]
+    fn implicit_window_unregisters_when_its_mount_is_disposed() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { cleanup, mount } from "nsh";
+            import { Window } from "nsh/desktop";
+            import { element } from "nsh:rt";
+            let cleaned = 0;
+            for (let i = 0; i < 6; i++) {
+                const dispose = mount(() => {
+                    cleanup(() => { cleaned++; });
+                    return element("view");
+                });
+                if (Window.get("main") === null) throw Error("implicit window did not open");
+                dispose();
+                if (Window.get("main") !== null) throw Error("unmounted window is still registered");
+                if (cleaned !== i + 1) throw Error("mount cleanup did not run exactly once");
+            }
+            "#,
+        )
+        .unwrap();
     }
 
     #[test]

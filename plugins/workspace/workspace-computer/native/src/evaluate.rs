@@ -139,17 +139,20 @@ impl Computer {
         let epoch = kernel.epoch.clone();
         access::granted(self, &call, basis).await?;
         let preview = super::preview::Authority::new(self, &call, basis).await?;
-        {
+        let scope_changed = {
             let mut authority = epoch.preview_authority.lock().unwrap();
-            if authority
+            let changed = authority
                 .as_ref()
-                .is_none_or(|current| !current.same_scope(&preview))
-            {
+                .is_none_or(|current| !current.same_scope(&preview));
+            if changed {
                 epoch.preview.clear();
             }
             *authority = Some(Arc::new(preview));
+            changed
+        };
+        if scope_changed {
+            self.sessions.preview_changed.notify_waiters();
         }
-        self.sessions.preview_changed.notify_waiters();
         sessions::drain_ended_turns(self, &interaction, language).await?;
         sessions::watch_turn(self, &interaction, &call, language).await?;
         let platform = {

@@ -76,7 +76,7 @@ function appearanceLabel(pref: AppearancePreference): string {
 const DOMAIN_ORDER = [
   { domain: 'general', badgeToken: 'offline' },
   { domain: 'models', badgeToken: 'primary' },
-  { domain: 'subagents', badgeToken: 'indigo' },
+  { domain: 'roles', badgeToken: 'indigo' },
   { domain: 'plugins', badgeToken: 'purple' },
   { domain: 'mcp', badgeToken: 'teal' },
   { domain: 'skills', badgeToken: 'success' },
@@ -86,6 +86,7 @@ const DOMAIN_ORDER = [
 
 export function SettingsRootScreen(props: {
   modelSettingsRevision: number;
+  onOpenServer(): void;
   onOpenComputer: (rootId: string) => void;
   onOpenDevice: (rootId: string) => void;
   onOpenHostSetting: (domain: HostSettingDomain, rootId: string) => void;
@@ -171,6 +172,9 @@ export function SettingsRootScreen(props: {
           </If>
 
           {/* Section 1: Paired Computers */}
+          <InsetGroup>
+            <GroupRow title={tr('Maka Server')} onPress={props.onOpenServer} />
+          </InsetGroup>
           <InsetGroup header={savedHosts().length > 1 ? tr('Paired Computers') : undefined}>
             <Each of={savedHosts()} key={(host) => host.rootId}>
               {(host) => (

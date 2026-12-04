@@ -17,6 +17,8 @@
  * under the License.
  */
 
+mod maka_server;
+
 use crate::host_support as host;
 
 use maka_host_runtime::{

@@ -104,7 +104,7 @@ impl bootstrap::Backend for Backend {
                 } => {
                     // MXC owns isolation per command tree. Its proxy has no account
                     // slot or installation lifetime and remains with that same tree.
-                    let (proxy_address, proxy) = if matches!(network, Network::Restricted { .. }) {
+                    let (proxy_address, proxy) = if network.is_restricted() {
                         let (address, proxy) =
                             match maka_network::proxy::Proxy::start(network.clone(), route).await {
                                 Ok(proxy) => proxy,

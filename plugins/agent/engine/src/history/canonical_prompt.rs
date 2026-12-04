@@ -612,7 +612,7 @@ impl Builder {
         }
         self.store
             .arena
-            .resident_len()
+            .snapshot_len()
             .await?
             .checked_add(std::mem::size_of::<PromptPrefixState>())
     }
@@ -620,7 +620,7 @@ impl Builder {
         if self.has_media() || !matches!(self.store.media, MediaBacking::None) || self.count == 0 {
             return Ok(None);
         }
-        let Some(bytes) = self.store.arena.snapshot_resident().await? else {
+        let Some(bytes) = self.store.arena.snapshot().await? else {
             return Ok(None);
         };
         Ok(Some(PromptPrefixState {

@@ -44,6 +44,7 @@ import type {
   AgentSession,
   AgentSessionPosition,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import { roomResult } from './roomMessage';
 import { createQuickQuestion, type QuickThread } from './quickQuestion';
 import { inputEditor } from './ComposerEditor';
@@ -53,7 +54,12 @@ import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
 import { rememberInput, historyAtSelection } from './quick-input-history';
-import { GlobalShortcut, Window, currentWindow } from 'nsh/desktop';
+import {
+  GlobalShortcut,
+  Window,
+  currentWindow,
+  isAvailable as desktopAvailable,
+} from 'nsh/desktop';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
@@ -115,8 +121,12 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  PILL,
   radius,
   textTooltip,
+  fontSizes,
+  fontWeights,
+  secondaryTextStyle,
 } from './ui';
 
 const MAX_HEIGHT = 560;
@@ -257,7 +267,7 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
         padding: 16,
         gap: 10,
         borderLeftWidth: 1,
-        borderColor: C.line,
+        borderColor: C.lineSoft,
       }}
     >
       <If when={props.value !== undefined}>
@@ -276,12 +286,12 @@ function ResultPreview(props: { value: QuickPreview | undefined }) {
             </Scroll>
           </If>
         </View>
-        <View style={{ gap: 5, paddingTop: 9, borderTopWidth: 1, borderColor: C.line }}>
+        <View style={{ gap: 5, paddingTop: 9, borderTopWidth: 1, borderColor: C.lineSoft }}>
           <Each of={props.value?.fields ?? []} key={(f: QuickPreview['fields'][number]) => f.label}>
             {(field) => (
               <View style={{ flexDirection: 'row', justifyContent: 'space-between', gap: 8 }}>
-                <Text style={{ fontSize: 12, color: C.muted }}>{field().label}</Text>
-                <Text style={{ fontSize: 12, color: C.text }}>{field().value}</Text>
+                <Text style={{ fontSize: fontSizes.small, color: C.muted }}>{field().label}</Text>
+                <Text style={{ fontSize: fontSizes.small, color: C.text }}>{field().value}</Text>
               </View>
             )}
           </Each>
@@ -312,7 +322,7 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
           paddingLeft: 10,
           paddingRight: 16,
           borderBottomWidth: 1,
-          borderBottomColor: C.line,
+          borderBottomColor: C.lineSoft,
         }}
       >
         <Button
@@ -333,7 +343,13 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
         </Button>
         <Text
           style={[
-            { ...bodyTextStyle, flex: 1, minWidth: 0, fontWeight: '600', color: C.text },
+            {
+              ...bodyTextStyle,
+              flex: 1,
+              minWidth: 0,
+              fontWeight: fontWeights.semibold,
+              color: C.text,
+            },
             { numberOfLines: 1, textOverflow: 'ellipsis' },
           ]}
         >
@@ -344,10 +360,10 @@ function QuickSettings(props: { quick: QuickTools; tool: UiContributionRef; back
             accessibilityLabel={action()!.label}
             disabled={busy() || action()!.disabled === true}
             onPress={() => action()!.run()}
-            style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(6) }}
+            style={{ paddingVertical: 4, paddingHorizontal: 10, borderRadius: radius(PILL) }}
             hoverStyle={controlHoverStyle()}
           >
-            <Text style={{ fontSize: 13, lineHeight: 18, color: C.accentText }}>
+            <Text style={{ fontSize: fontSizes.secondary, lineHeight: 18, color: C.accentText }}>
               {action()!.label}
             </Text>
           </Button>
@@ -392,10 +408,12 @@ export function Launcher(props: {
   leave(): void;
 }) {
   // A window that does not activate leaves the keyboard with the app in use until focused.
-  const popup = currentWindow();
-  effect(() => {
-    if (props.visible()) popup.focus();
-  });
+  const popup = desktopAvailable ? currentWindow() : null;
+  if (popup) {
+    effect(() => {
+      if (props.visible()) popup.focus();
+    });
+  }
   const commandHeld = signal(false);
   if (platform.os === 'macos') {
     let awaitingInitial = true;
@@ -910,8 +928,7 @@ export function Launcher(props: {
             <View style={{ height: 24, marginTop: 8, justifyContent: 'center' }}>
               <Text
                 style={{
-                  fontSize: 13,
-                  lineHeight: 20,
+                  ...secondaryTextStyle,
                   paddingHorizontal: 8,
                   borderRadius: radius(6),
                   backgroundColor: C.raised,
@@ -927,7 +944,7 @@ export function Launcher(props: {
             onLayout={() => {
               if (!returningFromSettings) return;
               returningFromSettings = false;
-              popup.focus();
+              popup?.focus();
               refocus();
             }}
             submitBehavior="submit"
@@ -998,7 +1015,9 @@ export function Launcher(props: {
                 color={voice.phase() === 'recording' ? C.danger : C.secondary}
               />
               <If when={voice.phase() !== 'idle'}>
-                <Text style={{ color: C.secondary, fontSize: 12 }}>{voiceLabel()}</Text>
+                <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
+                  {voiceLabel()}
+                </Text>
               </If>
             </Button>
           </If>
@@ -1010,7 +1029,7 @@ export function Launcher(props: {
               onPress={() => conversationCommands()?.askQuestion?.(query().trim())}
               style={{ height: QUICK_BAR_SLOT, justifyContent: 'center', paddingHorizontal: 8 }}
             >
-              <Text style={{ color: C.secondary, fontSize: 12 }}>
+              <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
                 {keymap.label('mod+enter')} {tr('Quick question')}
               </Text>
             </Button>
@@ -1028,7 +1047,7 @@ export function Launcher(props: {
                 )
               : 0,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             flexDirection: previewer() ? 'row' : 'column',
           }}
         >
@@ -1143,7 +1162,7 @@ export function Launcher(props: {
                     accessibilityLabel={tr('Launcher actions')}
                     style={{ paddingHorizontal: 8, justifyContent: 'center', height: 28 }}
                   >
-                    <Text style={{ color: C.secondary, fontSize: 12 }}>
+                    <Text style={{ color: C.secondary, fontSize: fontSizes.small }}>
                       {tr('Launcher actions')} {keymap.label('mod+k')}
                     </Text>
                   </Button>
@@ -1248,7 +1267,7 @@ function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
     <View style={[frameStyle(), { height: 380, padding: 14, gap: 10 }]}>
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
         <SettingsButton label={tr('Back')} onPress={props.back} />
-        <Text style={{ color: C.text, fontSize: 16 }}>{props.editor.title}</Text>
+        <Text style={{ color: C.text, fontSize: fontSizes.title }}>{props.editor.title}</Text>
       </View>
       <SettingsEditor
         autoFocus
@@ -1376,17 +1395,30 @@ export function QuickLauncher(
       if (request === loadingLibrary) libraryStatus.set(String(reason));
     }
   };
-  const createSession = async (sessionId: string, quickQuestion: boolean) => {
-    const bot = await quickHost.query('agent', 'observe', { sessionId });
+  const createSession = async (sessionId: string, quickQuestion: boolean, role?: RoleSummary) => {
+    const source = await quickHost.query('agent', 'observe', { sessionId });
+    const workspace =
+      role?.workspace === 'worktree' && source.session.workspace.path
+        ? ({ kind: 'isolated_git', path: source.session.workspace.path } as const)
+        : ({ kind: 'session', sessionId } as const);
     const receipt = await quickHost.control('create', {
-      title: quickQuestion ? tr('New quick question') : tr('New conversation'),
+      title: role ? role.name : quickQuestion ? tr('New quick question') : tr('New conversation'),
       automaticTitle: true,
       labels: quickQuestion ? ['quick-question'] : [],
-      workspace: { kind: 'session', sessionId },
-      backend: bot.session.backend ?? bot.rememberedBackend,
+      workspace,
+      ...(role
+        ? {
+            role: role.slug,
+            roleLocation: role.location,
+            ...(!role.backendDisplay
+              ? { backend: source.session.backend ?? source.rememberedBackend }
+              : {}),
+          }
+        : { backend: source.session.backend ?? source.rememberedBackend }),
     });
     const result = roomResult<AgentCreated>(receipt.reply);
     if (result.kind !== 'created') throw Error(result.reason);
+    if (role) rememberUsedRole(role.slug);
     return result.session.id;
   };
   const askQuestion = async (text: string) => {
@@ -1510,13 +1542,13 @@ export function QuickLauncher(
       running = false;
     }
   };
-  const openOrdinarySession = async (id: string | null) => {
+  const openOrdinarySession = async (id: string | null, role?: RoleSummary) => {
     if (creating) return;
     creating = true;
     try {
       if (id === null) {
         const source = props.currentSession() ?? (await questionBot());
-        id = await createSession(source, false);
+        id = await createSession(source, false, role);
       }
       if (props.opened() && (await props.vacate(id)) && props.opened()) props.open(id);
     } catch (reason) {
@@ -1555,13 +1587,14 @@ export function QuickLauncher(
             conversations: {
               visible: props.opened,
               home: () => scope() === null && !query().trim(),
+              currentSession: props.currentSession,
               askQuestion: (text) => void askQuestion(text),
               sessionQuery: () =>
                 props.opened() && scope()?.tool.key === tool.key && scope()?.entry.id === 'sessions'
                   ? query()
                   : null,
               openBot: () => void askBot(''),
-              openSession: (id) => void openOrdinarySession(id),
+              openSession: (id, role) => void openOrdinarySession(id, role),
               historyItems: () => {
                 if (!inQuickHistory() || scope()?.tool.key !== tool.key) return [];
                 const text = query().trim();

@@ -19,6 +19,7 @@
 
 import { cleanup, computed, effect, signal, untracked } from 'nsh';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
+import type { RoleSummary } from '../../../../products/maka/workbench/app/roleSettingsState';
 import type {
   QuickItem,
   QuickToolInput,
@@ -31,12 +32,13 @@ import { localizedKeywords, messageTime, tr } from '../../../../products/maka/wo
 export interface ConversationLauncher {
   visible(): boolean;
   home(): boolean;
+  currentSession(): string | null;
   sessionQuery(): string | null;
   openBot(): void;
   askQuestion(text: string): void;
   historyItems(): QuickItem[];
   historyStatus(): string;
-  openSession(id: string | null): void;
+  openSession(id: string | null, role?: RoleSummary): void;
 }
 export interface QuickConversationsInput extends QuickToolInput {
   conversations: ConversationLauncher;
@@ -204,6 +206,7 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
   const { input, host } = props;
   const navigation = input.conversations;
   const sessions = signal<AgentSession[]>([]);
+  const roles = signal<RoleSummary[]>([]);
   const botId = signal<string | null | undefined>(undefined);
   const unreadItems = unreadSessionItems(host, botId, navigation);
   const unread = signal<{ preview: string; at: number } | null>(null);
@@ -214,7 +217,9 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
   });
   effect(() => {
     const text = navigation.sessionQuery();
+    const currentId = navigation.currentSession();
     sessions.set([]);
+    roles.set([]);
     if (text === null) return;
     let alive = true;
     cleanup(() => {
@@ -229,9 +234,25 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
         position: { kind: 'start' },
       }),
       host.query('agent', 'botOutbox', { limit: 0 }),
+      host
+        .query('agent', 'roles', currentId ? { sessionId: currentId } : {})
+        .catch(() => ({ roles: [] as RoleSummary[] })),
     ])
-      .then(([page, bot]) => {
-        if (alive) sessions.set(page.sessions.filter((s) => s.id !== bot.sessionId));
+      .then(([page, bot, rolePage]) => {
+        if (!alive) return;
+        sessions.set(page.sessions.filter((s) => s.id !== bot.sessionId));
+        const q = text.trim().toLowerCase();
+        roles.set(
+          rolePage.roles.filter((role) => {
+            if (role.overridden || role.availability.kind !== 'available') return false;
+            if (!q) return true;
+            return (
+              role.name.toLowerCase().includes(q) ||
+              role.slug.toLowerCase().includes(q) ||
+              (role.description ?? '').toLowerCase().includes(q)
+            );
+          }),
+        );
       })
       .catch((reason) => {
         if (alive) input.report(reason);
@@ -270,15 +291,40 @@ export function QuickConversations(props: { input: QuickConversationsInput; host
     items(): QuickItem[] {
       const text = navigation.sessionQuery();
       if (text === null) return navigation.home() ? unreadItems() : navigation.historyItems();
-      const items: QuickItem[] = sessions().map((s) => ({
-        id: s.id,
-        title: s.title,
-        icon: 'note',
-        source: tr('Session chat'),
+      const roleItems: QuickItem[] = roles().map((role) => ({
+        id: `role/${role.location}/${role.slug}`,
+        title: role.name,
+        detail:
+          [
+            role.backendDisplay?.label ?? tr('Follow default'),
+            role.permissions === 'read_only'
+              ? tr('Read-only')
+              : role.permissions === 'workspace_write'
+                ? tr('Workspace write')
+                : null,
+            role.workspace === 'worktree' ? tr('Worktree') : null,
+            role.description,
+          ]
+            .filter(Boolean)
+            .join(' · ') || undefined,
+        icon: 'maka',
+        source: tr('Roles'),
         action: tr('Open'),
         match: 0,
-        run: () => navigation.openSession(s.id),
+        run: () => navigation.openSession(null, role),
       }));
+      const items: QuickItem[] = [
+        ...roleItems,
+        ...sessions().map((s) => ({
+          id: s.id,
+          title: s.title,
+          icon: 'note' as const,
+          source: tr('Session chat'),
+          action: tr('Open'),
+          match: 0,
+          run: () => navigation.openSession(s.id),
+        })),
+      ];
       if (!text.trim())
         items.unshift({
           id: 'new-session',

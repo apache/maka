@@ -402,6 +402,7 @@ export function executor(
           [
             'scripts/**/*.test.mjs',
             'products/maka/ios-shell/tests/*.test.mjs',
+            'products/maka/web-nsh/tests/*.test.mjs',
             'products/maka/workbench/tests/*.test.mjs',
             'packages/cli/tests/*.test.mjs',
           ],
@@ -488,6 +489,8 @@ export function executor(
       copyFileSync(join(target, 'debug/maka'), join(target, 'ci/maka-bridge'));
       await nextest(id, true);
     } else if (id === 'native-build') {
+      await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+      await run('rustup', ['component', 'add', 'llvm-tools']);
       await node(['scripts/rust/build-cli.mjs']);
       await run(join(target, 'debug/maka'), ['--version']);
       await run(join(target, 'debug/maka'), ['desktop', '--version']);
@@ -496,6 +499,8 @@ export function executor(
       await cargo(['build', '--locked', '-p', 'maka-schema']);
       await cargo(['build', '--locked', '--workspace', '--example', 'ui_types']);
     } else if (id === 'product') {
+      await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+      await run('rustup', ['component', 'add', 'llvm-tools']);
       await cargo(['build', '--locked', '-p', 'maka-ui-build', '--bin', 'maka-ui-build']);
     } else if (id === 'termina') {
       await run('rustup', ['target', 'add', 'x86_64-pc-windows-msvc']);
@@ -535,9 +540,11 @@ export function executor(
       });
     } else if (id === 'native') {
       if (process.platform === 'darwin') await nextest(id, true, filter, extra);
-      else if (worker.cacheRole === 'root')
+      else if (worker.cacheRole === 'root') {
+        await run('rustup', ['target', 'add', 'wasm32-unknown-unknown']);
+        await run('rustup', ['component', 'add', 'llvm-tools']);
         await cargo(['build', '--locked', '--workspace', '--bin', 'maka']);
-      else await cargo(['check', ...suites.native.cargoArgs]);
+      } else await cargo(['check', ...suites.native.cargoArgs]);
     } else if (!['tooling', 'windows-ci'].includes(id)) {
       throw new Error(`Unknown suite: ${id}`);
     }

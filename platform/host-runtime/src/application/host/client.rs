@@ -329,6 +329,18 @@ impl Client {
         input: Value,
         resources: Attachments,
     ) -> futures_util::future::BoxFuture<'static, Result<LocalCall>> {
+        self.call_with_id(endpoint, method, input, resources, Uuid::new_v4())
+    }
+
+    /// Address the original transport attempt by its caller-selected UUID.
+    pub fn call_with_id(
+        &self,
+        endpoint: &str,
+        method: String,
+        input: Value,
+        resources: Attachments,
+        request: Uuid,
+    ) -> futures_util::future::BoxFuture<'static, Result<LocalCall>> {
         let captured: Result<_> = (|| {
             if self.peer.is_some() {
                 return Err("UI peer calls require the original checked caller and journal".into());
@@ -344,7 +356,7 @@ impl Client {
                 deployment: self.connected.source.clone(),
                 consumer,
                 mount: self.connected.session,
-                request: Uuid::new_v4(),
+                request,
             };
             Ok((self.call_channel_opener()?, selection, source))
         })();
@@ -675,6 +687,56 @@ impl Client {
         match control(address, Some(epoch), Request::UpdateRemoteAccess(update)).await? {
             Response::RemoteAccessUpdated(result) => result,
             _ => Err("Host remote access update response mismatch".into()),
+        }
+    }
+
+    pub async fn join_server(
+        address: &Path,
+        epoch: Uuid,
+        request: super::remote_access::JoinServer,
+    ) -> Result<super::remote_access::JoinedServer> {
+        match control(address, Some(epoch), Request::JoinServer(request)).await? {
+            Response::ServerJoined(result) => result,
+            _ => Err("unexpected Host response to Maka Server enrollment".into()),
+        }
+    }
+
+    pub async fn builtin_server_status(
+        address: &Path,
+        epoch: Uuid,
+    ) -> Result<super::remote_access::BuiltinServerStatus> {
+        match control(address, Some(epoch), Request::BuiltinServerStatus).await? {
+            Response::BuiltinServerStatus(result) => result,
+            _ => Err("unexpected Host response to built-in server status".into()),
+        }
+    }
+
+    pub async fn leave_server(address: &Path, epoch: Uuid) -> Result<()> {
+        match control(address, Some(epoch), Request::LeaveServer).await? {
+            Response::ServerLeft(result) => result,
+            _ => Err("unexpected Host response to server leave".into()),
+        }
+    }
+
+    pub async fn update_builtin_server(
+        address: &Path,
+        epoch: Uuid,
+        config: super::remote_access::BuiltinServerConfig,
+    ) -> Result<super::remote_access::BuiltinServerStatus> {
+        match control(address, Some(epoch), Request::UpdateBuiltinServer(config)).await? {
+            Response::BuiltinServerUpdated(result) => result,
+            _ => Err("unexpected Host response to built-in server update".into()),
+        }
+    }
+
+    pub async fn builtin_server_invite(
+        address: &Path,
+        epoch: Uuid,
+        request: super::remote_access::BuiltinServerInviteRequest,
+    ) -> Result<super::remote_access::BuiltinServerInvite> {
+        match control(address, Some(epoch), Request::BuiltinServerInvite(request)).await? {
+            Response::BuiltinServerInvited(result) => result,
+            _ => Err("unexpected Host response to built-in server invite".into()),
         }
     }
 

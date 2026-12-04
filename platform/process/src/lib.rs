@@ -299,6 +299,20 @@ impl ShellExecutor {
 }
 
 impl Command {
+    /// Run a pipe-backed shell to completion, returning bounded output without
+    /// streaming observations.
+    pub async fn run_shell(
+        self,
+        timeout_ms: Option<u64>,
+        cancellation: CancellationToken,
+    ) -> Result<PipeResult, ToolError> {
+        if timeout_ms.is_some_and(|ms| validate_timeout(ms).is_err()) {
+            return Err(failed("invalid background shell command or timeout"));
+        }
+        self.run_captured(process::Mode::Shell, timeout_ms, cancellation, None)
+            .await
+    }
+
     /// Run a protocol program with standard input, bounded stdout tail, and full process-tree wait.
     pub async fn run_with_input(
         self,

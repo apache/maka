@@ -44,6 +44,8 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   textTooltip,
+  fontSizes,
+  menuDetailTextStyle,
 } from './ui';
 
 type Target = {
@@ -145,10 +147,10 @@ export function FinalActions(props: {
     }
   };
   const askLabel = () =>
-    props.selection?.current() ? tr('Ask about the selection beside') : tr('Ask beside');
+    props.selection?.current()?.trim() ? tr('Ask about the selection beside') : tr('Ask beside');
   const askBeside = (passage: string | null) => {
     if (target() === null) return;
-    props.side?.ask(props.row(), passage);
+    props.side?.ask(props.row(), passage?.trim() ? passage : null);
     props.selection?.clear();
   };
   if (props.side)
@@ -270,21 +272,21 @@ export function FinalActions(props: {
               focusStyle={quietFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
-              <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+              <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
                 {replyDetails(props.row()) ||
                   tr(reportedUsage() ? 'Turn usage' : 'Main model usage')}
               </Text>
             </Button>
           }
         >
-          <Text style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}>
+          <Text style={{ color: C.muted, ...menuDetailTextStyle }}>
             {replyDetails(props.row()) || tr('Duration and token usage were not recorded.')}
           </Text>
         </If>
         <If when={reportedUsage()}>
           <ExecutorTokenCounts
             usage={reportedUsage()!}
-            style={{ color: C.muted, fontSize: 12, lineHeight: 16 }}
+            style={{ color: C.muted, ...menuDetailTextStyle }}
           />
         </If>
       </View>

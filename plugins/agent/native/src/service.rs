@@ -174,6 +174,21 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            "prepareCheckpoint" => json_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                encode(
+                    owner
+                        .prepare_checkpoint(decode(input)?, operation, context.scope())
+                        .await?,
+                )
+            }),
+            "activateCheckpoint" => handler_rpc(&mut args, |owner, input, context| async move {
+                let operation = context.operation().ok_or("agent_mutation_required")?;
+                owner
+                    .activate_checkpoint(decode(input)?, operation, context.scope())
+                    .await?
+                    .complete(&context)
+            }),
             "restoreSessionCheckpoint" => {
                 handler_rpc(&mut args, |owner, input, context| async move {
                     let operation = context.operation().ok_or("agent_mutation_required")?;
@@ -239,6 +254,55 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
+            maka_agent_api::contract::cross_root::READ => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    encode(
+                        owner
+                            .read_root_resource(
+                                decode(input)?,
+                                context.scope(),
+                                context.caller().and_then(
+                                    maka_host_runtime::application::Caller::authenticated_root,
+                                ),
+                            )
+                            .await?,
+                    )
+                    .map(HandlerValue::Json)
+                })
+            }
+            maka_agent_api::contract::cross_root::LIST => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    encode(
+                        owner
+                            .list_root_sessions(
+                                decode(input)?,
+                                context.scope(),
+                                context.caller().and_then(
+                                    maka_host_runtime::application::Caller::authenticated_root,
+                                ),
+                            )
+                            .await?,
+                    )
+                    .map(HandlerValue::Json)
+                })
+            }
+            maka_agent_api::contract::cross_root::DELIVER => {
+                handler_rpc(&mut args, |owner, input, context| async move {
+                    let operation = context.operation().ok_or("agent_mutation_required")?;
+                    owner
+                        .deliver_root_operation(
+                            decode(input)?,
+                            operation,
+                            context.scope(),
+                            context.caller().and_then(
+                                maka_host_runtime::application::Caller::authenticated_root,
+                            ),
+                            context.attachments(),
+                        )
+                        .await?
+                        .complete(&context)
+                })
+            }
             "sessionStop" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
@@ -356,25 +420,20 @@ impl Handler for Agent {
                     .await?
                     .complete(&context)
             }),
-            "createPreset" => handler_rpc(&mut args, |owner, input, context| async move {
+            "saveRole" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .create_preset(decode(input)?, context.scope())
-                    .await?
-                    .complete(&context)
+                encode(owner.save_role(decode(input)?, context.scope()).await?)
             }),
-            "updatePreset" => handler_rpc(&mut args, |owner, input, context| async move {
+            "deleteRole" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .update_preset(decode(input)?, context.scope())
-                    .await?
-                    .complete(&context)
+                encode(owner.delete_role(decode(input)?, context.scope()).await?)
             }),
-            "deletePreset" => handler_rpc(&mut args, |owner, input, context| async move {
-                context.operation().ok_or("agent_mutation_required")?;
-                owner
-                    .delete_preset(decode(input)?, context.scope())?
-                    .complete(&context)
+            "agentRole" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .agent_role_tool(decode(input)?, context.scope())
+                        .await?,
+                )
             }),
             "project" => handler_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
@@ -396,6 +455,14 @@ impl Handler for Agent {
                     .schedule_change(decode(input)?, operation.clone(), context.scope())
                     .await?
                     .complete(&context)
+            }),
+            "testScheduleScript" => json_rpc(&mut args, |owner, input, context| async move {
+                context.operation().ok_or("agent_mutation_required")?;
+                encode(
+                    owner
+                        .test_schedule_script(decode(input)?, context.scope())
+                        .await?,
+                )
             }),
             "saveFile" => json_rpc(&mut args, |owner, input, context| async move {
                 context.operation().ok_or("agent_mutation_required")?;
@@ -466,12 +533,45 @@ impl Handler for Agent {
                 delivery::watch(&owner, decode(input)?, &context).await
             }),
             // sessions
-            "presets" => json_rpc(&mut args, |owner, input, _context| async move {
-                let _: maka_agent_api::preset::PresetsRead = decode(input)?;
-                encode(owner.presets().await?)
+            "roles" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.roles(decode(input)?, context.scope()).await?)
             }),
-            "preset" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.preset(decode(input)?).await?)
+            "watchRoles" => json_rpc(&mut args, |owner, input, context| async move {
+                let input: maka_agent_api::role::RolesRead = decode(input)?;
+                let mut changes = owner.role_changes();
+                let mut control_changes = owner
+                    .store
+                    .subscribe_control_changes()
+                    .map_err(|_| "roles_observation_closed")?;
+                let mut last_fp: Option<String> = None;
+                let mut poll = tokio::time::interval(std::time::Duration::from_millis(3000));
+                poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    changes.borrow_and_update();
+                    control_changes.borrow_and_update();
+                    let fp = owner.roles_fingerprint(&input, context.scope()).await?;
+                    if last_fp.as_deref() != Some(fp.as_str()) {
+                        let view = owner.roles(input.clone(), context.scope()).await?;
+                        last_fp = Some(fp);
+                        context.emit(encode(view)?).await?;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = context.scope().cancellation.cancelled() => {
+                            return Err("roles_observation_cancelled".into());
+                        }
+                        result = changes.changed() => {
+                            result.map_err(|_| "roles_observation_closed")?;
+                        }
+                        result = control_changes.changed() => {
+                            result.map_err(|_| "roles_observation_closed")?;
+                        }
+                        _ = poll.tick() => {}
+                    }
+                }
+            }),
+            "role" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.role(decode(input)?, context.scope()).await?)
             }),
             "work" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(owner.work(decode(input)?, context.scope()).await?)
@@ -938,16 +1038,42 @@ impl Handler for Agent {
                     }
                 }
             }),
-            "schedules" => json_rpc(&mut args, |owner, input, _context| async move {
-                encode(owner.schedules(decode(input)?).await?)
+            "schedules" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(owner.schedules(decode(input)?, context.scope()).await?)
             }),
             "watchSchedules" => json_rpc(&mut args, |owner, input, context| async move {
                 let mut changes = owner.schedule_changes();
                 let query: ScheduleRead = decode(input)?;
+                if matches!(
+                    query,
+                    ScheduleRead::PreviewDiscovery { .. } | ScheduleRead::PreviewSchedule { .. }
+                ) {
+                    return Err("scheduler_watch_unsupported".into());
+                }
+                let mut last_count: Option<(u32, u32, bool)> = None;
                 loop {
                     changes.borrow_and_update();
-                    let value = encode(owner.schedules(query.clone()).await?)?;
-                    context.emit(value).await?;
+                    let payload = owner.schedules(query.clone(), context.scope()).await?;
+                    let should_emit = match &payload {
+                        Schedules::SessionCount {
+                            active,
+                            paused,
+                            has_error,
+                            ..
+                        } => {
+                            let observed = (*active, *paused, *has_error);
+                            if last_count == Some(observed) {
+                                false
+                            } else {
+                                last_count = Some(observed);
+                                true
+                            }
+                        }
+                        _ => true,
+                    };
+                    if should_emit {
+                        context.emit(encode(payload)?).await?;
+                    }
                     tokio::select! {
                         biased;
                         _ = context.scope().cancellation.cancelled() => return Err("scheduler_observation_cancelled".into()),
@@ -1153,6 +1279,13 @@ impl Handler for Agent {
             "watchFiles" => json_rpc(&mut args, |owner, input, context| async move {
                 owner.watch_files(decode(input)?, context).await
             }),
+            "resolveRevealTarget" => json_rpc(&mut args, |owner, input, context| async move {
+                encode(
+                    owner
+                        .resolve_reveal_target(decode(input)?, context.scope())
+                        .await?,
+                )
+            }),
             "resolveFileLink" => json_rpc(&mut args, |owner, input, context| async move {
                 encode(
                     owner
@@ -1323,6 +1456,30 @@ async fn execution_admission(args: &CallArgs) -> Result<(), String> {
     {
         return Ok(());
     }
+    if args.method == "create" {
+        let execution = args
+            .owner
+            .store
+            .checkpoint_execution()
+            .expect("checked above");
+        if execution.grant().start.is_some() || execution.grant().handoff.is_some() {
+            return Err("mutation_is_outside_execution_grant".into());
+        }
+        if args
+            .owner
+            .canonical_catalog()?
+            .record(&execution.grant().binding.source.session)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("mutation_is_outside_execution_grant".into());
+        }
+        return args
+            .owner
+            .require_execution(&execution.grant().binding.source.session)
+            .await;
+    }
     // Only single-Session mutations belong to this grant. Global and cross-Session
     // mutations require a separate authority and fail closed in this bootstrap mode.
     if !matches!(
@@ -1343,6 +1500,8 @@ async fn execution_admission(args: &CallArgs) -> Result<(), String> {
             | "stopComputerApp"
             | "respond"
             | "publishCheckpoint"
+            | "prepareCheckpoint"
+            | "activateCheckpoint"
     ) {
         return Err("mutation_is_outside_execution_grant".into());
     }
@@ -1444,9 +1603,10 @@ impl maka_host_runtime::application::NativeOwner for Agent {
 pub(crate) async fn catalog_page_for_tool(
     owner: &Owner,
     input: &List,
+    exclude_incognito: bool,
     stop: &tokio_util::sync::CancellationToken,
 ) -> Result<SessionPage, String> {
-    catalog_page(owner, input, stop).await
+    catalog::catalog_page_filtered(owner, input, exclude_incognito, stop).await
 }
 pub(crate) async fn history_observation_for_tool(
     owner: &Owner,

@@ -54,7 +54,7 @@ pub use metrics::{
     CurrentModelContext, ModelCalibrationSample, ModelRequestRetry, SessionModelMetrics,
 };
 
-pub const CONTENT_READ_BATCH_SIZE: usize = 8;
+pub const CONTENT_READ_BATCH_SIZE: usize = 64;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

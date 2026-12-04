@@ -166,7 +166,7 @@ pub fn provider_facts(provider: &str) -> Result<&'static ProviderFacts> {
 #[serde(rename_all = "camelCase")]
 pub struct CatalogDefaults {
     pub can_use_as_chat_default: bool,
-    pub supports_vision: bool,
+    pub default_supports_vision: Option<bool>,
     pub thinking_levels: Vec<maka_agent_facts::execution::ThinkingLevel>,
 }
 

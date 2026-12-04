@@ -129,6 +129,7 @@ import {
   controlStyle,
   toolbarControlStyle,
   type BrowserHeader,
+  fontWeights,
 } from '../../../../products/maka/workbench/app/ui';
 import {
   acceptedSend,
@@ -225,6 +226,7 @@ import {
 import { replyMetrics } from '../../../../products/maka/workbench/app/replyDetails';
 import { BotRestart } from '../../../../products/maka/workbench/app/BotRestart';
 import { sameValue } from '../../../shared/value';
+import { SessionAutomationsBadge } from '../../../../products/maka/workbench/app/Automations';
 import { DiscoveryPanel } from '../../../../products/maka/workbench/app/DiscoveryPanel';
 import {
   botOutlineSources,
@@ -436,8 +438,8 @@ type ConversationProps = {
     quotes?: readonly QuoteRef[];
   } | null;
   commands(): void;
-  openPreset?(
-    preset: NonNullable<AgentSession['appliedPreset']>,
+  openRole?(
+    role: NonNullable<AgentSession['appliedRole']>,
     backend: AgentSession['backend'] | null | undefined,
   ): void;
   connectionLost(): boolean;
@@ -466,6 +468,7 @@ type ConversationProps = {
   /** The side question whose card is open beside this conversation. */
   sideQuestionId?(): string | null;
   knownSession?(sessionId: string): AgentSession | undefined;
+  rootName?(rootId: string): string;
   /** Opens a conversation in this pane, for when no side pane fits. */
   openSessionHere?(sessionId: string): void;
   attach(handle: ConversationHandle): void;
@@ -475,6 +478,8 @@ type ConversationProps = {
   /** Starts the Bot over; offered only on the Bot's own conversation. */
   restartBot?(): Promise<void>;
   chooseModel?(): void;
+  /** Opens the Automations workspace scoped to this conversation. */
+  openAutomations?(sessionId: string): void;
   /** Shows only the latest exchange, as tall as its content, with no header. */
   compact?: boolean;
 };
@@ -1430,6 +1435,7 @@ export function Conversation(props: ConversationProps) {
     senderIds,
     (id) => props.knownSession?.(id),
     () => (canOpenWorker() ? openWorker : undefined),
+    props.rootName,
   );
   const workFold = (turn: TurnPresentation) => turnWorkFold(turn, platform.idiom === 'terminal');
   const turnExpanded = (turn: TurnPresentation) => {
@@ -6086,7 +6092,7 @@ export function Conversation(props: ConversationProps) {
           flexShrink: 1,
           minHeight: 0,
           borderTopWidth: historyList().length && !props.side ? 1 : 0,
-          borderTopColor: C.line,
+          borderTopColor: C.lineSoft,
         }}
       >
         <List
@@ -6158,13 +6164,13 @@ export function Conversation(props: ConversationProps) {
         commands={props.commands}
         browser={props.browser()}
         files={props.files}
-        preset={
-          permissions.snapshot()?.appliedPreset && props.openPreset
+        role={
+          permissions.snapshot()?.appliedRole && props.openRole
             ? {
-                name: permissions.snapshot()!.appliedPreset!.name,
+                name: permissions.snapshot()!.appliedRole!.name,
                 open: () =>
-                  props.openPreset!(
-                    permissions.snapshot()!.appliedPreset!,
+                  props.openRole!(
+                    permissions.snapshot()!.appliedRole!,
                     permissions.snapshot()?.backend,
                   ),
               }
@@ -6186,6 +6192,12 @@ export function Conversation(props: ConversationProps) {
         actions={
           isBotHeader() && props.restartBot ? (
             <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              <If when={props.openAutomations}>
+                <SessionAutomationsBadge
+                  sessionId={sessionId}
+                  open={() => props.openAutomations?.(sessionId)}
+                />
+              </If>
               <DiscoveryPanel
                 host={host}
                 sessionId={sessionId}
@@ -6197,15 +6209,23 @@ export function Conversation(props: ConversationProps) {
               <BotRestart restart={props.restartBot} />
             </View>
           ) : platform.idiom !== 'terminal' ? (
-            <SessionFamilyTrigger
-              children={familyChildren}
-              workspacePath={() => workspace()}
-              openSession={openFamilySession}
-              onSessionAction={props.changeSession ? handleFamilyAction : undefined}
-              canOpenBeside={canOpenFamilyBeside}
-              disabled={familyActionsDisabled}
-              visible={props.visible}
-            />
+            <View style={{ flexDirection: 'row', gap: 4, alignItems: 'center' }}>
+              <If when={props.openAutomations}>
+                <SessionAutomationsBadge
+                  sessionId={sessionId}
+                  open={() => props.openAutomations?.(sessionId)}
+                />
+              </If>
+              <SessionFamilyTrigger
+                children={familyChildren}
+                workspacePath={() => workspace()}
+                openSession={openFamilySession}
+                onSessionAction={props.changeSession ? handleFamilyAction : undefined}
+                canOpenBeside={canOpenFamilyBeside}
+                disabled={familyActionsDisabled}
+                visible={props.visible}
+              />
+            </View>
           ) : undefined
         }
         views={
@@ -6254,7 +6274,7 @@ export function Conversation(props: ConversationProps) {
           <Text
             style={{
               color: reading() === 'chat' ? C.accentText : C.muted,
-              fontWeight: reading() === 'chat' ? '700' : '400',
+              fontWeight: reading() === 'chat' ? fontWeights.bold : fontWeights.regular,
             }}
           >
             {tr('Chat')}
@@ -6276,7 +6296,7 @@ export function Conversation(props: ConversationProps) {
           <Text
             style={{
               color: reading() === 'trajectory' ? C.accentText : C.muted,
-              fontWeight: reading() === 'trajectory' ? '700' : '400',
+              fontWeight: reading() === 'trajectory' ? fontWeights.bold : fontWeights.regular,
             }}
           >
             {tr('Trajectory')}
@@ -6617,9 +6637,9 @@ export function Conversation(props: ConversationProps) {
                   flexShrink: 0,
                   minHeight: 0,
                   borderLeftWidth: trajectorySideBySide() ? 1 : 0,
-                  borderLeftColor: C.line,
+                  borderLeftColor: C.lineSoft,
                   borderTopWidth: trajectorySideBySide() ? 0 : 1,
-                  borderTopColor: C.line,
+                  borderTopColor: C.lineSoft,
                 }}
               >
                 {details}

@@ -146,7 +146,7 @@ export function QuickQuestionPanel(props: {
           </>
         }
       />
-      <View style={{ flexShrink: 1, minHeight: 0, borderTopWidth: 1, borderTopColor: C.line }}>
+      <View style={{ flexShrink: 1, minHeight: 0, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
         <List
           ref={list}
           each={rows()}

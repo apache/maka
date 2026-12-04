@@ -29,9 +29,9 @@ import {
   type JSX,
 } from 'nsh';
 import { ResizablePanel, ResizablePanelGroup } from 'nsh/base';
-import { C, radius } from './ui';
+import { C, lineWidth, radius } from './ui';
 import { tr } from './locale';
-import { cardTopInset, dialogTop, PANEL_INSET, windowDrag } from './chrome';
+import { dialogTop, inlineTitleBar, PANEL_INSET, topChromeBar, windowDrag } from './chrome';
 import { WindowDialog } from './ModalDialog';
 
 const CELL = 8;
@@ -40,11 +40,13 @@ const CENTER_MIN = 48 * CELL;
 const BROWSER_MIN = 24 * CELL;
 const BROWSER_MAX = 40 * CELL;
 const PREVIEW_MIN = 40 * CELL;
+export const MOBILE_BREAKPOINT = 768;
+export const isCompactViewport = () => windowSize().width < MOBILE_BREAKPOINT;
 /** A side question's card: it takes this much of the selected conversation's panel. */
 export const SIDE_CARD_WIDTH = 47 * CELL;
 const GAP = platform.idiom === 'terminal' ? CELL : 0;
-const INSET = platform.idiom === 'terminal' ? 0 : PANEL_INSET;
-const available = () => windowSize().width - 2 * INSET;
+const inset = () => (platform.idiom === 'terminal' || isCompactViewport() ? 0 : PANEL_INSET);
+const available = () => windowSize().width - 2 * inset();
 /** Clamped on narrow windows so the card never crowds out the conversation beside it. */
 export const sideCardWidth = () =>
   Math.max(0, Math.min(SIDE_CARD_WIDTH, Math.floor(available() * 0.48)));
@@ -90,55 +92,16 @@ export function createPreviewDialog(props: {
   return open;
 }
 
-/** The button and the temporary sidebar share one hover region across their gap. */
-export function createSidebarHover(available: () => boolean) {
-  const shown = signal(false);
-  let waitForExit = false;
-  let inside = false;
-  let held = 0;
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const cancel = () => clearTimeout(timer);
-  const close = () => {
-    cancel();
-    shown.set(false);
-  };
-  cleanup(cancel);
-  effect(() => {
-    if (!available()) close();
-  });
-  return {
-    shown,
-    close,
-    suppressUntilExit() {
-      waitForExit = true;
-    },
-    hold(active: boolean) {
-      held = Math.max(0, held + (active ? 1 : -1));
-      if (held > 0) cancel();
-      else if (!inside && shown()) timer = setTimeout(close, 180);
-    },
-    hover(entered: boolean) {
-      inside = entered;
-      if (!entered) waitForExit = false;
-      if (waitForExit) return;
-      cancel();
-      if (platform.idiom !== 'desktop' || !available()) return;
-      if (entered) shown.set(true);
-      else if (held === 0) timer = setTimeout(close, 180);
-    },
-  };
-}
-
 export function Workbench(props: {
-  sidebarHover?: ReturnType<typeof createSidebarHover>;
   expanded(): boolean;
+  closeDrawer?(): void;
   previewShown(): boolean;
   previewFullscreen?(): boolean;
   togglePreviewFullscreen?(): void;
   floatingComposer?(): JSX.Element | null;
   previewDialog(): boolean;
   closePreview(): void;
-  navigation(temporary?: boolean): JSX.Element;
+  navigation(): JSX.Element;
   preview(docked: boolean): JSX.Element;
   /** Stable pane objects keep their mounted conversations through reorder and resize. */
   sides?(): readonly { render(): JSX.Element }[];
@@ -160,11 +123,16 @@ export function Workbench(props: {
   const cardAtRight = () => !preview() && visibleSideCount() === 0;
   let unbindFullscreen: (() => void) | undefined;
   cleanup(() => unbindFullscreen?.());
+  const centerMin = () =>
+    isCompactViewport() ? Math.min(CENTER_MIN, Math.max(0, available())) : CENTER_MIN;
+  const compactCard = () => isCompactViewport() && card() !== null;
+  const dockedCardWidth = () => (compactCard() ? 0 : cardWidth());
+  const mobileDrawer = () => isCompactViewport() && props.expanded() && !browser() && !fullscreen();
   const panes = () => (
     <>
       <ResizablePanel
         visible={!fullscreen()}
-        minSize={CENTER_MIN + cardWidth()}
+        minSize={centerMin() + dockedCardWidth()}
         style={{ minHeight: 0 }}
       >
         <View style={{ flex: 1, minWidth: 0, minHeight: 0, flexDirection: 'row' }}>
@@ -172,17 +140,31 @@ export function Workbench(props: {
           <Each of={card() ? [card()!] : []} key={(shown) => shown}>
             {(shown) => (
               <View
-                style={{
-                  width: sideCardWidth(),
-                  minHeight: 0,
-                  paddingRight: 12,
-                  paddingBottom: 12,
-                }}
+                style={
+                  isCompactViewport()
+                    ? {
+                        position: 'absolute',
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                        left: 0,
+                        backgroundColor: C.panel,
+                        padding: 12,
+                      }
+                    : {
+                        width: sideCardWidth(),
+                        minHeight: 0,
+                        paddingRight: 12,
+                        paddingBottom: 12,
+                      }
+                }
               >
-                <View
-                  desktop={cardAtRight() ? windowDrag : undefined}
-                  style={{ height: cardTopInset(cardAtRight()), flexShrink: 0 }}
-                />
+                <If when={!isCompactViewport()}>
+                  <View
+                    desktop={cardAtRight() && inlineTitleBar ? windowDrag : undefined}
+                    style={{ height: 12, flexShrink: 0 }}
+                  />
+                </If>
                 {shown().render()}
               </View>
             )}
@@ -216,9 +198,11 @@ export function Workbench(props: {
   // The desktop's panel holds the panes, so it needs their minimums and its own insets.
   const panesMin = () =>
     (fullscreen()
-      ? PREVIEW_MIN
-      : CENTER_MIN * (1 + visibleSideCount()) + cardWidth() + (preview() ? PREVIEW_MIN : 0)) +
-    INSET * (browser() ? 1 : 2);
+      ? Math.min(PREVIEW_MIN, Math.max(0, available()))
+      : centerMin() * (1 + visibleSideCount()) +
+        dockedCardWidth() +
+        (preview() ? PREVIEW_MIN : 0)) +
+    inset() * (browser() ? 1 : 2);
   return (
     <View
       ref={(node) => {
@@ -260,11 +244,16 @@ export function Workbench(props: {
               style={{
                 flex: 1,
                 minHeight: 0,
-                margin: INSET,
-                marginLeft: browser() ? 0 : INSET,
-                borderRadius: radius(12),
+                margin: inset(),
+                marginTop: topChromeBar ? 0 : inset(),
+                marginLeft: browser() ? 0 : inset(),
+                borderRadius: isCompactViewport() ? 0 : radius(12),
                 overflow: 'hidden',
                 backgroundColor: C.panel,
+                // A hairline of ink keeps the panel's edge crisp where its fill is close to the
+                // sidebar's.
+                borderWidth: lineWidth(),
+                borderColor: C.lineSoft,
               }}
             >
               <ResizablePanelGroup
@@ -295,21 +284,33 @@ export function Workbench(props: {
           </ResizablePanel>
         )}
       </ResizablePanelGroup>
-      <If when={props.sidebarHover?.shown() && !browser() && !fullscreen()}>
+      <If when={mobileDrawer()}>
         <View
-          onMouseEnter={() => props.sidebarHover?.hover(true)}
-          onMouseLeave={() => props.sidebarHover?.hover(false)}
           style={{
             position: 'absolute',
             left: 0,
             top: 0,
+            right: 0,
             bottom: 0,
-            width: Math.min(preferredWidth(), available()),
-            backgroundColor: C.chrome,
-            overflow: 'hidden',
+            flexDirection: 'row',
           }}
         >
-          {props.navigation(true)}
+          <View
+            style={{
+              width: Math.min(320, Math.max(260, Math.floor(windowSize().width * 0.84))),
+              backgroundColor: C.chrome,
+              overflow: 'hidden',
+            }}
+          >
+            {props.navigation()}
+          </View>
+          <View
+            onPress={() => props.closeDrawer?.()}
+            style={{
+              flex: 1,
+              backgroundColor: C.scrim,
+            }}
+          />
         </View>
       </If>
       <If when={props.previewDialog()}>

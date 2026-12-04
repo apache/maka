@@ -1596,17 +1596,21 @@ impl Slot {
         }
     }
 
-    fn element_click_target(&self) -> Result<(NativeEpochId, &Target), ToolError> {
+    fn element_click_target(&self) -> Result<(NativeEpochId, &Target, bool), ToolError> {
         match self {
-            Self::Window(window) => Ok((window.epoch, &window.target)),
+            Self::Window(window) => Ok((window.epoch, &window.target, false)),
             Self::Application(application) => {
                 let target = application
                     .observed
                     .as_ref()
                     .ok_or_else(|| super::server_error("AX tree unexpectedly missing."))?;
-                Ok((application.epoch, target))
+                Ok((application.epoch, target, true))
             }
         }
+    }
+
+    fn accepts_element_click(&self, epoch: NativeEpochId) -> bool {
+        self.epoch() == epoch && self.element_click_target().is_ok()
     }
 }
 
@@ -1989,6 +1993,7 @@ impl WorkerState {
                 Ok(Response::Geometry(target.geometry()?))
             }
             Command::Observe { slot } => {
+                self.cancel_element_clicks(|_, current, _| current == slot);
                 let target = &mut self.slot_mut(slot)?.target;
                 match target.observe() {
                     Ok(observed) => Ok(Response::Observed(observed)),
@@ -2002,12 +2007,15 @@ impl WorkerState {
                 self.slot(slot)?.target.cursor_point(index)?,
             )),
             Command::Clear { slot } => {
+                self.windows.clear_menu_for_slot(slot);
+                self.cancel_element_clicks(|_, current, _| current == slot);
                 if let Some(window) = self.slots.get_mut(&slot) {
                     window.window_mut()?.target.clear();
                 }
                 Ok(Response::Unit)
             }
             Command::ReleaseWindow { slot } => {
+                self.windows.clear_menu_for_slot(slot);
                 self.cancel_element_clicks(|_, current, _| current == slot);
                 if let Some(window) = self.slots.get(&slot) {
                     window.window()?;
@@ -2130,17 +2138,17 @@ impl WorkerState {
         focus: Arc<super::focus::Resource>,
     ) -> Result<Response, ToolError> {
         let token = ResolveId(self.token()?);
-        let (epoch, target) = self
+        let (epoch, target, project_menu) = self
             .slots
             .get(&slot)
             .ok_or_else(|| failed("native AX target handle has retired"))?
             .element_click_target()?;
         let mut preparation = super::page_scroll::element_click::PendingClick::new(
-            self.pid,
             self.generation.clone(),
             self.bundle.clone(),
             target,
             input,
+            project_menu,
             focus,
             cancellation,
         )?;
@@ -2181,11 +2189,12 @@ impl WorkerState {
                 slot,
                 preparation,
             } => {
-                let valid = self.slots.get(&slot).is_some_and(|current| {
-                    current.epoch() == epoch && matches!(current, Slot::Application(_))
-                });
+                let valid = self
+                    .slots
+                    .get(&slot)
+                    .is_some_and(|current| current.accepts_element_click(epoch));
                 if !valid {
-                    return Err(preparation.fail(failed("native element application has retired")));
+                    return Err(preparation.fail(failed("native element target has retired")));
                 }
                 Ok((epoch, slot, preparation))
             }

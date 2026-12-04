@@ -31,6 +31,7 @@ fn main() {
     let mut entries = vec![("app/Entry.tsx", "ios-shell")];
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("ios") {
         entries.push(("tests/fixtures/parse-diff.ts", "parse-diff"));
+        entries.push(("tests/fixtures/retry-send.ts", "retry-send"));
     }
     for (entry, name) in entries {
         println!("cargo:rerun-if-changed={entry}");

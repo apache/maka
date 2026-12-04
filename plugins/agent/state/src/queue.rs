@@ -63,13 +63,19 @@ pub struct PreparedRequest {
     pub required_tools: BTreeSet<String>,
 }
 impl PreparedRequest {
-    /// Compare the original queued input and execution contract. The Run
-    /// selects its memory policy and projection when it consumes the request.
+    /// Compare the original queued input and execution contract. Memory and
+    /// the live-guarded Goal token allowance are selected at Run admission.
     pub(crate) fn matches_run_input(&self, mut admitted: RunSpec) -> bool {
         admitted.memory_admission = self.spec.memory_admission;
         admitted
             .memory_projection
             .clone_from(&self.spec.memory_projection);
+        if matches!(self.spec.trigger, Trigger::Goal { .. })
+            && self.spec.budget_basis.is_some()
+            && admitted.budget_basis.is_some()
+        {
+            admitted.budget.tokens = self.spec.budget.tokens;
+        }
         admitted == self.spec
     }
 }
@@ -516,7 +522,7 @@ impl PreparedEnqueue {
     /// Room steering never drops deliveries due to a sub-millisecond Run step advancement.
     pub fn execute_for_room(&self, c: &Connection) -> Result<Prepared<QueueCommit>, StoreError> {
         let mut command = self.command.clone();
-        if self.followup.is_none() && matches!(command.edit, QueueEdit::Enqueue { .. }) {
+        if matches!(command.edit, QueueEdit::Enqueue { .. }) {
             sql::refresh_room_enqueue(c, &self.session, &mut command)?;
         }
         self.execute_with_command(c, command)

@@ -39,12 +39,15 @@ import {
   C,
   captionTextStyle,
   compact,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
   inputBorderRadius,
+  layered,
   lineWidth,
+  quietFocusStyle,
   radius,
+  fontSizes,
+  fontWeights,
 } from './ui';
 
 export type RecallAnchor = { messageId: string; position: HistoryRowAddress; through: number };
@@ -327,7 +330,7 @@ export function RecallSearch(props: {
                 onPress={inputAction(widen, value())}
                 style={{ ...controlStyle(), paddingHorizontal: 10 }}
                 hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                focusStyle={quietFocusStyle()}
               >
                 <Text
                   style={{
@@ -382,7 +385,7 @@ export function RecallSearch(props: {
           backgroundColor: C.background,
           borderRadius: inputBorderRadius(),
           paddingHorizontal: 12,
-          fontSize: 14,
+          fontSize: fontSizes.body,
         }}
       />
       <If when={state().kind === 'empty'}>
@@ -458,10 +461,11 @@ export function RecallSearch(props: {
                         borderRadius: radius(8),
                         borderWidth: lineWidth(),
                         borderColor: 'transparent',
-                        backgroundColor: index() === row.index ? C.raised : C.surface,
+                        backgroundColor:
+                          index() === row.index ? layered(C.surface, 'selected') : C.surface,
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <If when={!row.within}>
                         <View
@@ -476,7 +480,7 @@ export function RecallSearch(props: {
                                 ...bodyTextStyle,
                                 flex: 1,
                                 color: C.text,
-                                fontWeight: '500',
+                                fontWeight: fontWeights.medium,
                               },
                               { numberOfLines: 1, textOverflow: 'ellipsis' },
                             ]}
@@ -513,7 +517,7 @@ export function RecallSearch(props: {
                                     ? {
                                         backgroundColor: `${C.accent}33`,
                                         color: C.text,
-                                        fontWeight: '600',
+                                        fontWeight: fontWeights.medium,
                                       }
                                     : {}
                                 }

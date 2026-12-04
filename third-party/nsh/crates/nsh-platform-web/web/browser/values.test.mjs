@@ -135,3 +135,22 @@ test("an accounting waits twenty times as long as the last one took, and at leas
   values.lastCollectCost = 10;
   assert.equal(values.collectDelay(1010), 190);
 });
+
+test("high-generation handles passed as signed wasm i32 retain and release cleanly", () => {
+  const memory = new WebAssembly.Memory({ initial: 1 });
+  const values = new Values();
+  const { value } = values.imports(() => memory);
+  let lastSigned = 0;
+  for (let i = 0; i < 2060; i++) {
+    const id = values.put({ i });
+    const signed = id | 0;
+    lastSigned = signed;
+    // Retain and release twice across the signed i32 wasm boundary (generation >= 2048).
+    value(16, signed, 0, 0, 0);
+    value(17, signed, 0, 0, 0);
+    value(17, signed, 0, 0, 0);
+  }
+  assert.ok(lastSigned < 0, "expected handle generation to cross bit 31 into signed negative i32");
+  assert.equal(values.retained, 0);
+  assert.equal(values.slots.length, 5);
+});

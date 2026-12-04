@@ -81,15 +81,16 @@ impl Owner {
             let mut delay = None;
             if available {
                 completed.borrow_and_update();
+                let at = now();
                 match writer
                     .query(Ready {
-                        now: now(),
+                        now: at,
                         owner: owner.clone(),
                     })
                     .await
                 {
                     Ok(Some(plan)) => {
-                        let remaining = plan.retry_at.saturating_sub(now());
+                        let remaining = plan.retry_at.saturating_sub(at);
                         if remaining == 0 {
                             match self.claim_automatic_memory(&writer, plan).await {
                                 Ok(Some((work, route))) => {

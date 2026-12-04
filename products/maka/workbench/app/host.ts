@@ -192,11 +192,20 @@ export function createHost(application: UiHost) {
     };
   }
 
+  const nativeResolveImageUri = (
+    nativeHost as unknown as { resolveImageUri?: (uri: string) => Promise<string> }
+  ).resolveImageUri;
+
   // Local journal methods serialize these actual Rust DTOs. Their receipt business
   // values remain unknown and continue through the application's existing guards.
   return {
     assetUri: (uri: string) => nativeHost.assetUri(uri),
+    resolveImageUri: nativeResolveImageUri
+      ? (uri: string) => nativeResolveImageUri(uri)
+      : undefined,
     markdownSource,
+    revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
+      nativeHost.revealWorkspaceFile(sessionId, path),
     openBrowser: (target: string) => nativeHost.openBrowser(target),
     async openLink(target: string, sessionId: string) {
       const source = await markdownSource(sessionId, target);
@@ -204,7 +213,16 @@ export function createHost(application: UiHost) {
         await nativeHost.openBrowser(source.uri);
         return null;
       }
-      if (source.kind === 'image') return source;
+      if (source.kind === 'image') {
+        if (
+          nativeResolveImageUri &&
+          (source.uri.startsWith('asset:/tool-image/') ||
+            source.uri.startsWith('asset:/attachment-image/'))
+        ) {
+          source.uri = await nativeResolveImageUri(source.uri);
+        }
+        return source;
+      }
       if ('absolute' in source.path) {
         const stream = await readFile({ sessionId, path: source.path });
         try {
@@ -317,7 +335,11 @@ export function createHost(application: UiHost) {
 }
 
 export type Host = ReturnType<typeof createHost>;
-export async function searchSessions(host: Host, kind: AgentSessionKind, query: string) {
+export async function searchSessions(
+  host: Pick<Host, 'query'>,
+  kind: AgentSessionKind,
+  query: string,
+) {
   const page = await host.query('agent', 'list', {
     kind,
     filter: 'all',
@@ -328,7 +350,11 @@ export async function searchSessions(host: Host, kind: AgentSessionKind, query: 
   return page.sessions;
 }
 
-const hostContext = context<Host | null>(null);
+// Independent UI bundles share the context key so embedded plugin views (such as
+// composer's attachment thumbnails/viewer) inherit their enclosing HostProvider.
+const HOST_CONTEXT = Symbol.for('maka.hostContext');
+const sharedHost = globalThis as { [HOST_CONTEXT]?: ReturnType<typeof context<Host | null>> };
+const hostContext = (sharedHost[HOST_CONTEXT] ??= context<Host | null>(null));
 export const HostProvider = hostContext.Provider;
 export function useHost(): Host {
   const host = hostContext();

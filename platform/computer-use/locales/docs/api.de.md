@@ -45,7 +45,7 @@ Schlägt eine native AX-Beobachtung fehl, während eine App beschäftigt ist, ak
 <!-- doc: actions desktop -->
 App- und Tab-Aktionen:
 - `await app.bringToFront()` aktiviert das exakt gebundene native Fenster dauerhaft. Es sendet weder Tastatur- noch Zeigereingaben und meldet ein unbekanntes Ergebnis, falls der Desktop die Aktivierung nicht bestätigen kann.
-- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y])`.
+- `click(index | [x,y], {mouseButton?, clickCount?})`, `drag([x,y], [x,y], {deliveryMode?, button?, modifier?, durationMs?, steps?})`.
 - `scroll(index | [x,y], "up" | "down" | "left" | "right", distance?)`.
 - Native Apps akzeptieren außerdem die Maustasten `l/r/m` und die Richtungen `u/d/l/r`.
   macOS entfernt Leerzeichen am Rand, ignoriert Groß-/Kleinschreibung für diese Namen und akzeptiert zusätzlich die Tasten `0/1/2` für links/rechts/mitte.
@@ -59,7 +59,7 @@ Tab-Eingaben: `typeText(index|null, text)`, `paste(index|null, text, {format?})`
 Verwenden Sie `null` für den aktuellen Fokus. Tastenbeispiele: `Return`, `Tab`, `super+a`, `shift+Left`.
 Einfügeformate: `text` (Standard), `md` (Markdown-Quelltext als Klartext) und `html`.
 Native Linux- und Windows-Apps unterstützen nur `text`.
-Natives HTML-Einfügen ist nur unter macOS verfügbar und erfordert einen lesbaren, bearbeitbaren Wert sowie eine Auswahl. Es aktiviert vorübergehend das exakte Fenster, erhält dessen Auswahl und stellt die vorherige Zwischenablage wieder her, sofern der Benutzer zwischenzeitlich nichts Neueres kopiert hat. Ein unveränderter Wert wird als unsicher gemeldet.
+Natives Einfügen unter macOS erfordert einen lesbaren, bearbeitbaren Wert sowie eine Auswahl. Klartext-Einfügen versucht zuerst eine Ersetzung im Hintergrund über Bedienungshilfen; Zwischenablage-Einfügen versucht zuerst die Hintergrundzustellung an das exakte Fenster, aktiviert es nur bei Bedarf vorübergehend, erhält seine Auswahl und stellt die vorherige Zwischenablage wieder her, sofern der Benutzer nichts Neueres kopiert hat. Natives HTML-Einfügen ist nur unter macOS verfügbar. Ein unveränderter Wert wird als unsicher gemeldet.
 HTML-Einfügen im Browser erfordert ein beobachtetes contenteditable-Element.
 
 Navigation unterstützt HTTP(S) und `about:blank` und wartet auf ein beobachtbares Dokument.
@@ -73,10 +73,10 @@ Die Anwendung bestimmt die Inhaltsbewegung. Natives indexiertes Scrollen behält
 Eine erfolgreiche Eingabeübermittlung garantiert noch nicht den resultierenden Anwendungszustand.
 Browser-Koordinatenaktionen nutzen CSS-Viewport-Koordinaten und erfordern keinen Screenshot.
 Screenshots skalieren diese Koordinaten nicht.
-Fensterlokale Koordinaten unter Linux können ohne Screenshot verwendet werden. Native Linux-/Windows-Screenshot-Zuordnungen bleiben über Eingabeaktionen hinweg bestehen, bis eine andere Beobachtung sie ersetzt; eine reine AX-Beobachtung löscht die Bildzuordnung. Koordinateneingaben unter Windows erfordern dann einen neuen Screenshot. Eine Änderung der Fenstergeometrie macht eine gespeicherte Zuordnung ungültig. Koordinateneingaben unter macOS erfordern derzeit nach jeder Aktion einen neuen Screenshot.
+Fensterlokale Koordinaten unter Linux können ohne Screenshot verwendet werden. Native Screenshot-Zuordnungen (macOS, Linux und Windows) bleiben über Eingabeaktionen hinweg bestehen, bis eine andere Beobachtung sie ersetzt oder sich Fenstergeometrie bzw. Skalierung ändern; eine reine AX-Beobachtung löscht die Bildzuordnung, während eine reine Screenshot-Beobachtung beibehaltene macOS-Bedienungshilfen-Elemente erhält und die Pixelmaße ausgibt (`Screenshot: WxH px`).
 Native semantische Aktionen nutzen beibehaltene Barrierefreiheitselemente. Anwendungsmenüs sind auf ihren zugehörigen Prozess und das exakt gebundene Fenster beschränkt; Inhalte geschlossener Menüs werden ausgelassen, bis das Menü geöffnet wird. Die Interaktion mit einem Menü kann das gebundene Fenster aktivieren und aktiv halten, solange das Menü geöffnet ist.
 Native Koordinaten- und Tastatureingaben werden standardmäßig im Hintergrund an das exakt gebundene Fenster zugestellt. Nicht unterstützte Hintergrundzustellung wird gemeldet; Eingaben werden nicht automatisch im Vordergrund wiederholt. Nicht verifizierte Wirkungen wurden möglicherweise bereits ausgelöst.
-Bevorzugen Sie Browser-Tab-Operationen für Websites: Sie vermeiden Desktop-Fokus und Zeigereingaben. Bevorzugen Sie für native Texteingabe `typeText` oder `setValue`; macOS-`paste` nutzt die System-Zwischenablage und Tastatureingaben im Vordergrund. Native Menüs können ihr Fenster aktivieren. Einige Koordinatenwege können den Systemzeiger bewegen; Zustellungsmetadaten melden den tatsächlich genutzten Weg. Natives `app.pressKey(key, {deliveryMode:"foreground"})` und `app.typeText(text, {deliveryMode:"foreground"})` fordern bei Bedarf explizit eine Vordergrundzustellung an; der Standard ist `"background"`. Wiederholen Sie eine nicht verifizierte Eingabe nicht automatisch und wechseln Sie den Modus nicht stillschweigend.
+Bevorzugen Sie Browser-Tab-Operationen für Websites: Sie vermeiden Desktop-Fokus und Zeigereingaben. Bevorzugen Sie für native Texteingabe `typeText` oder `setValue`; macOS-`paste` bevorzugt Hintergrundzustellung und fällt nur bei Bedarf auf Zwischenablage-Einfügen im Vordergrund zurück. Native Menüs können ihr Fenster aktivieren. Einige Koordinatenwege können den Systemzeiger bewegen; Zustellungsmetadaten melden den tatsächlich genutzten Weg. Natives `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` und `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` fordern bei Bedarf explizit eine Vordergrundzustellung an (z. B. für Titelleisten-Ziehen, Größenänderung oder fensterübergreifendes Ziehen); der Standard ist `"background"`. Wiederholen Sie eine nicht verifizierte Eingabe nicht automatisch und wechseln Sie den Modus nicht stillschweigend.
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->

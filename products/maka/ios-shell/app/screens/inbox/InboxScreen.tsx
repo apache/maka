@@ -29,13 +29,12 @@ import {
 } from '../../approval';
 import { approvalFeedback } from '../../ui/ApprovalCard';
 import { tr } from '../../locale';
-import { connectSavedHost, savedHosts, scopedConnection } from '../../state/hostPool';
+import { hostConnectionProgress, isHostConnected, savedHosts } from '../../state/hostPool';
 import {
   allInboxItems,
-  inboxLoading,
-  inboxError,
+  hostInboxSync,
   isInboxItemBusy,
-  refreshAllInbox,
+  refreshHostInbox,
   respondInboxItem,
   type InboxItem,
 } from '../../state/inbox';
@@ -43,7 +42,6 @@ import { hapticSelection } from '../../state/preferences';
 import { spacing } from '../../theme/tokens';
 import {
   ApprovalCard,
-  BannerNotice,
   EmptyState,
   InsetGroup,
   ScopePills,
@@ -51,7 +49,7 @@ import {
   type ScopePillItem,
 } from '../../ui';
 
-import { ConnectionProgress } from '../../ui/ConnectionProgress';
+import { HostListNotices } from '../../ui/HostListNotices';
 import { ListSkeleton } from '../../ui/Skeleton';
 
 type CategoryFilter = 'all' | 'approvals' | 'questions';
@@ -59,17 +57,16 @@ type CategoryFilter = 'all' | 'approvals' | 'questions';
 export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
   const insets = safeAreaInsets();
   const category = signal<CategoryFilter>('all');
-  const connection = computed(() => scopedConnection('all'));
-  const connectionProgress = () => {
-    const { kind } = connection();
-    return kind === 'connecting' || kind === 'reconnecting' ? kind : null;
-  };
-  const offlineHost = () => {
-    const state = connection();
-    return state.kind === 'offline' ? state.host : null;
-  };
-  const initialLoading = () =>
-    allInboxItems().length === 0 && (connectionProgress() || inboxLoading());
+  const syncing = computed(() =>
+    savedHosts().some(
+      ({ rootId }) => hostConnectionProgress(rootId) || hostInboxSync(rootId).kind === 'syncing',
+    ),
+  );
+  const allCaughtUp = () =>
+    savedHosts().every(
+      ({ rootId }) => isHostConnected(rootId) && hostInboxSync(rootId).kind === 'idle',
+    );
+  const initialLoading = () => allInboxItems().length === 0 && syncing();
 
   const feedback = approvalFeedback<{ item: InboxItem; index: number; accepted: boolean }>();
   const respond = async (
@@ -151,57 +148,33 @@ export function InboxScreen(props: { onOpenItem: (item: InboxItem) => void }) {
               />
             </View>
           </If>
-          <If when={connectionProgress()}>
-            {(progress) => (
-              <View style={{ paddingHorizontal: spacing.pageX, marginBottom: 12 }}>
-                <ConnectionProgress kind={progress()} />
-              </View>
-            )}
-          </If>
-          <If when={inboxError()}>
-            <BannerNotice
-              tone="warning"
-              title={tr('Could not sync Pending')}
-              detail={inboxError() ?? undefined}
-              actionLabel={tr('Retry')}
-              onAction={refreshAllInbox}
-            />
-          </If>
+          <HostListNotices
+            hosts={savedHosts()}
+            sync={hostInboxSync}
+            syncErrorTitle={tr('Could not sync Pending')}
+            onRetry={refreshHostInbox}
+            showSyncProgress={allInboxItems().length > 0 || savedHosts().length > 1}
+          />
           <If
             when={visibleItems().length > 0}
             else={
               <If
                 when={initialLoading()}
                 else={
-                  <If when={!inboxError()}>
+                  <If when={allCaughtUp()}>
                     <View style={{ flex: 1, justifyContent: 'center' }}>
-                      <If
-                        when={offlineHost()}
-                        else={
-                          <EmptyState
-                            icon="checkCircle"
-                            tint="success"
-                            title={tr('All caught up')}
-                            subtitle={
-                              savedHosts().length > 1
-                                ? tr(
-                                    'No approvals or questions are waiting across your connected computers.',
-                                  )
-                                : tr('No approvals or questions are waiting.')
-                            }
-                          />
+                      <EmptyState
+                        icon="checkCircle"
+                        tint="success"
+                        title={tr('All caught up')}
+                        subtitle={
+                          savedHosts().length > 1
+                            ? tr(
+                                'No approvals or questions are waiting across your connected computers.',
+                              )
+                            : tr('No approvals or questions are waiting.')
                         }
-                      >
-                        {(host) => (
-                          <EmptyState
-                            icon="laptop"
-                            tint="muted"
-                            title={tr('{name} is offline', { name: host().hostName })}
-                            actionTitle={tr('Reconnect')}
-                            onAction={() => void connectSavedHost(host().rootId)}
-                          />
-                        )}
-                      </If>
+                      />
                     </View>
                   </If>
                 }

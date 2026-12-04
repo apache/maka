@@ -20,6 +20,7 @@
 use clap::Parser;
 mod access;
 mod acp;
+mod activation;
 mod application;
 mod args;
 mod candidate;
@@ -37,6 +38,7 @@ mod relay;
 mod run;
 mod sandbox;
 mod serve;
+mod server;
 mod signals;
 mod startup;
 #[cfg(target_os = "macos")]

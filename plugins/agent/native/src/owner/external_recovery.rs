@@ -35,7 +35,7 @@ pub(super) fn is_recovery_message(
     message: &maka_agent_facts::input::DeliveredMessage,
     session: &str,
 ) -> bool {
-    matches!(&message.origin, Some(MessageOrigin::Session { execution })
+    matches!(&message.origin, Some(MessageOrigin::Session { execution, .. })
         if execution.session_id == session && message.message_id == format!("m_{}", recovery_request_id(execution.run_id)))
 }
 
@@ -219,7 +219,7 @@ impl Owner {
                     let route = self.return_route(&source).await?;
                     self.prepare_notification(&source, &route, &recovery_request_id(view.run),
                         |_| "Continue the interrupted turn. Inspect the original tool results and current state before taking further action.".into(),
-                        MessageOrigin::Session { execution:source.clone() }
+                        MessageOrigin::Session { execution: source.clone(), hop_count: None }
                     ).await
                 }.await;
                 if let Err(error) = queued {

@@ -35,6 +35,8 @@ import {
   menuSeparatorStyle,
   radius,
   secondaryTextStyle,
+  fontSizes,
+  fontWeights,
 } from './ui';
 import { ModalDialog } from './ModalDialog';
 
@@ -117,7 +119,7 @@ export function Palette(props: {
             placeholderColor: C.muted,
             color: C.text,
             height: compact() ? 32 : 40,
-            fontSize: 14,
+            fontSize: fontSizes.body,
           }}
         />
       </View>
@@ -154,8 +156,8 @@ export function Palette(props: {
                         {
                           ...secondaryTextStyle,
                           color: C.text,
-                          fontSize: 14,
-                          fontWeight: '500',
+                          fontSize: fontSizes.body,
+                          fontWeight: fontWeights.medium,
                         },
                         { numberOfLines: 1, textOverflow: 'ellipsis' },
                       ]}
@@ -179,7 +181,7 @@ export function Palette(props: {
                         {
                           ...captionTextStyle,
                           color: C.muted,
-                          fontSize: 11,
+                          fontSize: fontSizes.caption,
                           paddingHorizontal: 6,
                           paddingVertical: 2,
                           borderWidth: lineWidth(),

@@ -17,10 +17,21 @@
  * under the License.
  */
 
-import { cleanup, createAnimatedValue, Image, inputAction, keymap, signal, Text, View } from 'nsh';
+import {
+  cleanup,
+  createAnimatedValue,
+  effect,
+  Image,
+  inputAction,
+  keymap,
+  signal,
+  Text,
+  View,
+} from 'nsh';
+import { useHost } from './host';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { Button } from 'nsh/base';
-import { controlsLeft, controlsRight, ownTitleBar, TITLE_BAR_HEIGHT } from './chrome';
+import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
 import { WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -257,34 +268,62 @@ function createImageCanvas(
       >
         <If when={viewport().width > 0 && viewport().height > 0}>
           <Each of={[image()]} key={(item) => item.uri}>
-            {(item) => (
-              <Image
-                src={item().uri}
-                role="image"
-                accessibilityLabel={item().title}
-                onLoad={({ size: dimensions }) => {
-                  if (!alive || image().uri !== item().uri) return;
-                  const unknown = !size();
-                  measured.set({ uri: item().uri, ...dimensions });
-                  if (unknown) reset(initialScale());
-                  options.loaded?.(dimensions);
-                }}
-                onError={(reason) => {
-                  if (alive && image().uri === item().uri) options.failed(reason.message);
-                }}
-                style={[
-                  {
-                    // An unmeasured image loads unseen at one point, then takes its own size.
-                    width: size()?.width ?? 1,
-                    height: size()?.height ?? 1,
-                    opacity: size() ? 1 : 0,
-                    flexShrink: 0,
-                    transform: [{ translateX: x }, { translateY: y }, { scale }],
-                  },
-                  { pointerEvents: 'none', objectFit: 'contain' },
-                ]}
-              />
-            )}
+            {(item) => {
+              const host = useHost();
+              const originalUri = item().uri;
+              const needsResolve =
+                typeof host.resolveImageUri === 'function' &&
+                (originalUri.startsWith('asset:/tool-image/') ||
+                  originalUri.startsWith('asset:/attachment-image/'));
+              const resolved = signal<string | null>(needsResolve ? null : originalUri);
+              let itemAlive = true;
+              cleanup(() => {
+                itemAlive = false;
+              });
+              if (needsResolve) {
+                effect(() => {
+                  void host.resolveImageUri!(originalUri)
+                    .then((next) => {
+                      if (itemAlive && alive && image().uri === originalUri) resolved.set(next);
+                    })
+                    .catch((reason) => {
+                      if (itemAlive && alive && image().uri === originalUri) {
+                        options.failed(reason instanceof Error ? reason.message : String(reason));
+                      }
+                    });
+                });
+              }
+              return (
+                <If when={resolved() !== null}>
+                  <Image
+                    src={resolved()!}
+                    role="image"
+                    accessibilityLabel={item().title}
+                    onLoad={({ size: dimensions }) => {
+                      if (!alive || image().uri !== originalUri) return;
+                      const unknown = !size();
+                      measured.set({ uri: originalUri, ...dimensions });
+                      if (unknown) reset(initialScale());
+                      options.loaded?.(dimensions);
+                    }}
+                    onError={(reason) => {
+                      if (alive && image().uri === originalUri) options.failed(reason.message);
+                    }}
+                    style={[
+                      {
+                        // An unmeasured image loads unseen at one point, then takes its own size.
+                        width: size()?.width ?? 1,
+                        height: size()?.height ?? 1,
+                        opacity: size() ? 1 : 0,
+                        flexShrink: 0,
+                        transform: [{ translateX: x }, { translateY: y }, { scale }],
+                      },
+                      { pointerEvents: 'none', objectFit: 'contain' },
+                    ]}
+                  />
+                </If>
+              );
+            }}
           </Each>
         </If>
       </View>
@@ -377,7 +416,7 @@ export function ImageViewer(props: {
           top: 0,
           left: 0,
           right: 0,
-          minHeight: TITLE_BAR_HEIGHT,
+          minHeight: windowTitleBarHeight,
           paddingTop: 6,
           paddingBottom: 6,
           paddingLeft: 16 + controlsLeft(true),
@@ -408,7 +447,7 @@ export function ImageViewer(props: {
                 top: 0,
                 right: 0,
                 width: controlsRight(true),
-                height: TITLE_BAR_HEIGHT,
+                height: windowTitleBarHeight,
                 backgroundColor: C.chrome,
                 borderBottomLeftRadius: radius(8),
               },

@@ -26,7 +26,8 @@ const fixtures = {
     return Object.assign(() => value, { set(next) { value = next; } });
   }
   export const platform = { idiom: 'desktop' };
-  export const Clipboard = { writeText: (value) => globalThis.remoteFixture.copy(value) };`,
+  export const Clipboard = { writeText: (value) => globalThis.remoteFixture.copy(value) };
+  export const openUrl = (url) => globalThis.remoteFixture.openUrl(url);`,
   'maka/host':
     'export const host = new Proxy({}, { get: (_, key) => globalThis.remoteFixture[key] });',
   './locale': 'export const tr = (key) => key;',
@@ -39,8 +40,9 @@ const hooks = registerHooks({
         shortCircuit: true,
       };
     }
-    if (specifier === './pairingQr' || specifier === './settingsDiscard')
+    if (specifier.startsWith('.') && !/\.[cm]?[jt]sx?$/.test(specifier)) {
       return next(specifier + '.ts', context);
+    }
     return next(specifier, context);
   },
 });
@@ -75,6 +77,23 @@ async function setup(t, ttl = 300_000) {
   const polled = [];
   const writes = [];
   const copies = [];
+  let builtinState = {
+    config: {
+      enabled: false,
+      apiPort: 3341,
+      relayPort: 3340,
+      bindMode: 'localOnly',
+      advertiseHost: null,
+      allowInsecureHttp: false,
+    },
+    state: 'stopped',
+    webUrl: null,
+    serverUrl: null,
+    certSha256: null,
+    adminToken: null,
+    error: null,
+    blockedReason: null,
+  };
   globalThis.remoteFixture = {
     remoteAccessStatus: async (inviteId) => {
       polled.push(inviteId);
@@ -108,9 +127,32 @@ async function setup(t, ttl = 300_000) {
       uri: 'maka://pair/v1?payload=test',
       expiresAtMs: started + ttl,
     }),
+    builtinServerStatus: async () => builtinState,
+    updateBuiltinServer: async (config) => {
+      const nextHasToken = config.relayAuthTokenClear
+        ? false
+        : config.relayAuthToken
+          ? true
+          : Boolean(builtinState.hasRelayAuthToken) &&
+            !config.allowInsecureHttp &&
+            config.bindMode !== 'localOnly';
+      builtinState = {
+        config: { ...config, relayAuthToken: null, relayAuthTokenClear: false },
+        hasRelayAuthToken: nextHasToken,
+        state: config.enabled ? 'running' : 'stopped',
+        webUrl: config.enabled ? `http://127.0.0.1:${config.apiPort}/` : null,
+        serverUrl: config.enabled ? `http://127.0.0.1:${config.apiPort}` : null,
+        certSha256: null,
+        adminToken: config.enabled ? 'maka_adm_testtoken' : null,
+        error: null,
+        blockedReason: null,
+      };
+      return builtinState;
+    },
     copy: async (value) => {
       copies.push(value);
     },
+    openUrl: async () => ({ opened: true }),
   };
   const owner = createRemoteAccessSettings();
   owner.activate();
@@ -251,4 +293,296 @@ test('relay token actions follow normalized URL identity, not the edited row', a
   await flush();
   assert.equal(writes[0].value.relays[0].auth.kind, 'keep');
   assert.deepEqual(writes[0].tokens, [null]);
+});
+
+test('built-in Maka Server validates distinct ports and applies updates', async (t) => {
+  const { owner } = await setup(t);
+  assert.equal(owner.builtinStatus()?.state, 'stopped');
+  owner.setBuiltinEnabled(true);
+  owner.setBuiltinApiPort('3340');
+  owner.setBuiltinRelayPort('3340');
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Web & API port and Relay port must be different.');
+
+  owner.setBuiltinApiPort('3341');
+  owner.saveBuiltin();
+  await flush();
+  assert.equal(owner.builtinError(), '');
+  assert.equal(owner.builtinStatus()?.state, 'running');
+  assert.equal(owner.builtinStatus()?.webUrl, 'http://127.0.0.1:3341/');
+  assert.equal(owner.builtinDirty(), false);
+
+  // Custom bind IP, TLS cert validation, QUIC/relay-auth HTTPS guard, and Storage deep-link.
+  const opened = [];
+  globalThis.remoteFixture.openUrl = async (url) => opened.push(url);
+  owner.openBuiltinWebUrl('storage');
+  assert.deepEqual(opened, ['http://127.0.0.1:3341/#storage']);
+
+  owner.setBuiltinBindMode('custom');
+  owner.editBuiltin({ bindIp: '' });
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Enter a bind IP address for custom network mode.');
+
+  owner.editBuiltin({ bindIp: '100.64.0.5' });
+  owner.setBuiltinTlsMode('custom');
+  owner.editBuiltin({ tlsCertPath: '/etc/maka/cert.pem', tlsKeyPath: '' });
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Custom TLS requires both certificate and private key paths.');
+
+  owner.editBuiltin({
+    tlsKeyPath: '/etc/maka/key.pem',
+    quicPort: '3342',
+    relayAuthAction: 'replace',
+    relayAuthToken: 'secret-token',
+    webEnabled: true,
+    webOrigins: 'https://maka.example.com, https://console.example.com',
+    notifyWebhook: 'https://hooks.example.com/maka',
+    stateDir: '/var/lib/maka-server',
+    mirrorEnabled: false,
+  });
+  owner.saveBuiltin();
+  await flush();
+  assert.equal(owner.builtinError(), '');
+  const saved = owner.builtinStatus().config;
+  assert.equal(saved.bindMode, 'custom');
+  assert.equal(saved.bindIp, '100.64.0.5');
+  assert.equal(saved.quicPort, 3342);
+  assert.equal(saved.tlsCertPath, '/etc/maka/cert.pem');
+  assert.equal(saved.tlsKeyPath, '/etc/maka/key.pem');
+  assert.equal(saved.relayAuthToken, null);
+  assert.equal(owner.builtinStatus().hasRelayAuthToken, true);
+
+  // Empty/whitespace Replace must be rejected before submit rather than silently clearing the saved token.
+  owner.editBuiltin({ relayAuthAction: 'replace', relayAuthToken: '   ' });
+  owner.saveBuiltin();
+  assert.equal(owner.builtinError(), 'Enter a Bearer token, or choose Keep or Clear.');
+  assert.equal(owner.builtinStatus().hasRelayAuthToken, true);
+  owner.editBuiltin({ relayAuthAction: 'keep', relayAuthToken: '' });
+  assert.deepEqual(saved.webOrigins, ['https://maka.example.com', 'https://console.example.com']);
+  assert.equal(saved.notifyWebhook, 'https://hooks.example.com/maka');
+  assert.equal(saved.stateDir, '/var/lib/maka-server');
+  assert.equal(saved.mirrorEnabled, false);
+
+  // Switching from custom HTTPS (with QUIC + custom PEM + relay auth token) back to Plain HTTP or LocalOnly
+  // must save cleanly without disabled HTTPS fields blocking the user.
+  owner.setBuiltinTlsMode('http');
+  owner.saveBuiltin();
+  await flush();
+
+  assert.equal(owner.builtinError(), '');
+  assert.equal(owner.builtinStatus().config.allowInsecureHttp, true);
+  assert.equal(owner.builtinStatus().config.quicPort, null);
+  assert.equal(owner.builtinStatus().config.tlsCertPath, null);
+  assert.equal(owner.builtinStatus().hasRelayAuthToken, false);
+
+  owner.setBuiltinBindMode('localOnly');
+  owner.saveBuiltin();
+  await flush();
+  assert.equal(owner.builtinError(), '');
+  assert.equal(owner.builtinStatus().config.bindMode, 'localOnly');
+  assert.equal(owner.builtinStatus().config.allowInsecureHttp, false);
+});
+
+test('openBuiltinWebUrl prefers loopback localWebUrl and in-place invites generate QR and CLI commands', async (t) => {
+  const { owner } = await setup(t);
+  globalThis.remoteFixture.builtinServerStatus = async () => ({
+    config: {
+      enabled: true,
+      apiPort: 3341,
+      relayPort: 3340,
+      bindMode: 'network',
+      advertiseHost: '192.168.1.20',
+      allowInsecureHttp: false,
+    },
+    state: 'running',
+    webUrl: 'https://192.168.1.20:3341/',
+    localWebUrl: 'http://127.0.0.1:54321/',
+    localApiUrl: 'http://127.0.0.1:54321/',
+    serverUrl: 'https://192.168.1.20:3341/',
+    certSha256: 'a'.repeat(64),
+    adminToken: 'adm',
+    error: null,
+    blockedReason: null,
+  });
+  const inviteRequests = [];
+  globalThis.remoteFixture.builtinServerInvite = async (req) => {
+    inviteRequests.push(req);
+    return {
+      instanceId: 'inst-lan',
+      serverUrl: 'https://192.168.1.20:3341/',
+      localApiUrl: 'http://127.0.0.1:54321/',
+      localWebUrl: 'http://127.0.0.1:54321/',
+      token: 'join_tok',
+      certSha256: 'a'.repeat(64),
+      role: req.role,
+      control: req.control,
+      expiresAtMs: started + 3_600_000,
+      maxUses: 1,
+      inviteUri: `maka://server/v1?url=https%3A%2F%2F192.168.1.20%3A3341%2F&invite=join_tok&role=${req.role}`,
+      cliCommand:
+        req.role === 'host'
+          ? 'maka host join https://192.168.1.20:3341/ --invite join_tok'
+          : null,
+    };
+  };
+  await owner.refresh();
+  const opened = [];
+  globalThis.remoteFixture.openUrl = async (url) => opened.push(url);
+  owner.openBuiltinWebUrl('storage');
+  assert.deepEqual(opened, ['http://127.0.0.1:54321/#storage']);
+
+  owner.setBuiltinInviteControl(true);
+  await owner.createBuiltinInvite('host');
+  assert.equal(inviteRequests[0].role, 'host');
+  assert.equal(inviteRequests[0].control, true);
+  assert.ok(owner.builtinInvite()?.cliCommand?.includes('maka host join'));
+  assert.ok(owner.builtinInvite()?.qr);
+
+  await owner.createBuiltinInvite('device');
+  assert.equal(owner.builtinInvite()?.role, 'device');
+  assert.equal(owner.builtinInvite()?.cliCommand, null);
+  owner.openBuiltinInviteInBrowser();
+  assert.deepEqual(opened, [
+    'http://127.0.0.1:54321/#storage',
+    'http://127.0.0.1:54321/#invite=join_tok',
+  ]);
+});
+
+test('unified join detects invite role hint, joins atomically, and leave resets mode', async (t) => {
+  const { owner } = await setup(t);
+  const joinCalls = [];
+  let left = 0;
+  globalThis.remoteFixture.joinMakaServer = async (req) => {
+    joinCalls.push(req);
+    return { joined: { serverUrl: req.serverUrl }, clientAttached: true };
+  };
+  globalThis.remoteFixture.leaveMakaServer = async () => {
+    left++;
+  };
+
+  owner.setJoinInviteLink(
+    `maka://server/v1?url=https%3A%2F%2Ffleet.example%2F&invite=dev_tok&pin=${'b'.repeat(64)}&role=device`,
+  );
+  assert.equal(owner.joinExposeAsHost(), false, 'role=device invite must default to client-only');
+
+  owner.setJoinInviteLink(
+    `maka://server/v1?url=https%3A%2F%2Ffleet.example%2F&invite=host_tok&pin=${'b'.repeat(64)}&role=host`,
+  );
+  assert.equal(owner.joinExposeAsHost(), true, 'role=host invite must default to Host + Client');
+  owner.setJoinDisplayName('Mac Studio');
+  await owner.joinServer();
+  assert.equal(joinCalls.length, 1);
+  assert.equal(joinCalls[0].exposeAsHost, true);
+  assert.equal(joinCalls[0].inviteToken, 'host_tok');
+  assert.equal(joinCalls[0].displayName, 'Mac Studio');
+  assert.equal(owner.joinInviteLink(), '');
+
+  owner.requestLeaveServer();
+  assert.equal(owner.confirmingLeave(), true);
+  await owner.leaveServer();
+  assert.equal(left, 1);
+  assert.equal(owner.confirmingLeave(), false);
+  assert.equal(owner.mode(), 'off');
+});
+
+test('mode switcher discards uncommitted builtin draft, triggers leave on Off, and isolates server scopes', async (t) => {
+  const { owner } = await setup(t);
+
+  // 1. Clicking Host a Server then switching to Join without saving must discard builtinDirty.
+  owner.setMode('builtin');
+  assert.equal(owner.builtinDirty(), true);
+  owner.setMode('join');
+  assert.equal(owner.builtinDirty(), false);
+  assert.equal(owner.builtinDraft()?.enabled, false);
+
+  // 2. When connected client-only to external server A, clicking Off opens Leave confirmation
+  //    instead of hiding the Leave button in a fake Off view.
+  globalThis.remoteFixture.fleetServerStatus = async () => ({
+    serverUrl: 'https://server-a.example/',
+    builtinAttached: false,
+    builtinInstanceId: null,
+    devicePeerId: 'self-peer',
+  });
+  const scopesRequested = [];
+  globalThis.remoteFixture.serverDirectory = async (scope) => {
+    scopesRequested.push(scope);
+    if (scope === 'builtin') {
+      throw new Error('Built-in Maka Server is not attached');
+    }
+    return {
+      instanceId: 'ext-inst-a',
+      directoryRevision: 3,
+      hosts: [],
+      devices: [{ peerId: 'self-peer', displayName: 'My Mac', role: 'control', joinedAtMs: 1 }],
+    };
+  };
+  await owner.refresh();
+  assert.equal(owner.mode(), 'join');
+  owner.setMode('off');
+  assert.equal(owner.confirmingLeave(), true);
+  assert.equal(owner.mode(), 'join');
+  owner.cancelLeaveServer();
+
+  // 3. Managed relay cliOverride=true without blockedReason='cliOverride' must NOT lock the mode switcher,
+  //    and builtin directory errors must stay isolated to builtin scope without falling back to external server A.
+  globalThis.remoteFixture.remoteAccessStatus = async () => ({
+    config: { enabled: false, relayOnly: false, relays: [] },
+    status: 'connected',
+    peerId: 'host-peer',
+    connectedRelays: ['https://127.0.0.1:3340/'],
+    sas: null,
+    inviteState: null,
+    error: null,
+    cliOverride: true,
+    externalServer: null,
+  });
+  globalThis.remoteFixture.builtinServerStatus = async () => ({
+    config: { enabled: true, apiPort: 3341, relayPort: 3340, bindMode: 'localOnly', allowInsecureHttp: false },
+    state: 'running',
+    webUrl: 'http://127.0.0.1:3341/',
+    localWebUrl: 'http://127.0.0.1:3341/',
+    localApiUrl: 'http://127.0.0.1:3341/',
+    serverUrl: 'http://127.0.0.1:3341/',
+    certSha256: null,
+    adminToken: 'adm',
+    error: null,
+    blockedReason: null,
+    instanceId: 'inst-b',
+  });
+  await owner.refresh();
+  assert.equal(owner.cliLaunchOverride(), false);
+  assert.equal(owner.directoryFor('builtin'), null);
+  assert.match(owner.directoryErrorFor('builtin'), /not attached/);
+  assert.equal(owner.directoryFor('external')?.directoryRevision, 3);
+  assert.ok(scopesRequested.includes('builtin'));
+  assert.ok(scopesRequested.includes('external'));
+
+  // 4. While Built-in Server B is running AND external client-only membership A exists:
+  //    clicking Off must draft stopping Built-in Server B (NOT trigger external Leave!),
+  //    and clicking Discard must restore selectedMode back to builtin!
+  owner.setMode('off');
+  assert.equal(owner.confirmingLeave(), false);
+  assert.equal(owner.builtinDirty(), true);
+  assert.equal(owner.builtinDraft()?.enabled, false);
+  owner.discard();
+  assert.equal(owner.builtinDirty(), false);
+  assert.equal(owner.mode(), 'builtin');
+
+  // 5. Pending revoke confirmation is invalidated if the target server instance changes.
+  owner.requestServerRevoke({
+    kind: 'device',
+    scope: 'external',
+    instanceId: 'ext-inst-a',
+    peerId: 'other-peer',
+    displayName: 'Old Phone',
+  });
+  assert.ok(owner.serverRevokeTarget());
+  globalThis.remoteFixture.serverDirectory = async (scope) => ({
+    instanceId: scope === 'external' ? 'ext-inst-b' : 'inst-b',
+    directoryRevision: 4,
+    hosts: [],
+    devices: [],
+  });
+  await owner.refresh();
+  assert.equal(owner.serverRevokeTarget(), null);
 });

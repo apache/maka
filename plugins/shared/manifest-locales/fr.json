@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "Conversations",
   "pkg.maka.dictation.description": "Parlez dans Outils rapides pour effectuer une recherche ou poser une question sur macOS.",
   "pkg.maka.dictation.displayName": "Dictée vocale",
-  "pkg.maka.file-search.description": "Saisissez « f » ou « fichier » suivi d’un nom dans le lanceur rapide pour rechercher des fichiers dans vos dossiers sélectionnés sur macOS.",
+  "pkg.maka.file-search.description": "Saisissez « f » ou « fichier » suivi d’un nom dans le lanceur rapide pour rechercher des fichiers dans vos dossiers sélectionnés sur macOS et Windows.",
   "pkg.maka.file-search.displayName": "Recherche de fichiers",
   "pkg.maka.quick-library.description": "Des extraits, notes et liens gérés dans les Paramètres, accessibles en une recherche depuis le lanceur rapide.",
   "pkg.maka.quick-library.displayName": "Bibliothèque rapide",
@@ -111,10 +111,10 @@
   "title.Skills": "Compétences",
   "title.Start a conversation in another folder": "Démarrer une conversation dans un autre dossier",
   "title.Stop": "Arrêter",
-  "title.Subagents": "Sous-agents",
   "title.Summarize context for the next request": "Résumer le contexte pour la prochaine requête",
   "title.System permissions": "Autorisations système",
   "title.Text Snippets": "Extraits de texte",
   "title.Web search": "Recherche Web",
-  "title.Your persistent Bot conversation, created on first use": "Votre conversation Bot persistante, créée lors de la première utilisation"
+  "title.Your persistent Bot conversation, created on first use": "Votre conversation Bot persistante, créée lors de la première utilisation",
+  "title.Roles": "Rôles"
 }

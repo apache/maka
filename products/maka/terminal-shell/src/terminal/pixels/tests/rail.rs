@@ -261,8 +261,10 @@ fn check_marks(source: &str) {
                 platform.pump_with_draw(true);
                 for frame in frames.borrow_mut().drain(..) {
                     let width = frame.size().width.0 as usize;
+                    // The preview floats: matches DARK.surface (#1d2025), the dark `floating`
+                    // fill in products/maka/workbench/app/ui.tsx.
                     let preview = frame.pixels().as_chunks::<4>().0.iter().enumerate().any(
-                        |(index, pixel)| index % width < width - 48 && pixel[..3] == [42, 43, 46],
+                        |(index, pixel)| index % width < width - 48 && pixel[..3] == [29, 32, 37],
                     );
                     if preview == visible {
                         return;

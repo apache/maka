@@ -224,7 +224,7 @@ impl Owner {
             match &parent.identity {
                 maka_capabilities::call::Identity::Remote { .. } => {}
                 maka_capabilities::call::Identity::Agent { execution, .. } => {
-                    if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author }) if author.session_id == execution.session_id)
+                    if !matches!(&source.message.origin, Some(MessageOrigin::Session { execution: author, .. }) if author.session_id == execution.session_id)
                     {
                         return rejected(QueueRejection::NotYourMessage);
                     }
@@ -352,13 +352,24 @@ impl Owner {
                     return rejected(QueueRejection::ExecutionChanged);
                 }
                 let mut request = entry.request.clone();
-                request.spec.automatic_memory_epoch = self
+                request.spec.automatic_memory_epoch = match self
                     .edited_automatic_memory_epoch(
                         &input.session_id,
                         &configuration,
                         request.enqueue_memory_epoch,
                     )
-                    .await?;
+                    .await
+                {
+                    Ok(epoch) => epoch,
+                    Err(error) => {
+                        tracing::warn!(
+                            session = %input.session_id,
+                            %error,
+                            "Automatic memory capture unavailable during queue edit"
+                        );
+                        None
+                    }
+                };
                 let (message, required_tools) = match self
                     .prepare_skills(
                         source.unprepared_content.clone(),
@@ -419,6 +430,7 @@ impl Owner {
         let queue = self.durable.queue();
         let change = match followup {
             Some(fence) => self.message_writer(parent)?.prepare(PreparedAgentSend {
+                independent_append: false,
                 queue: durable_queue::PreparedEnqueue {
                     session: input.session_id,
                     command,

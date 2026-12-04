@@ -19,6 +19,59 @@
 
 use super::*;
 
+/// Read-only summary of another enrolled Root reachable through the active router.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerRootSummary {
+    pub root_id: String,
+    pub name: String,
+    pub online: bool,
+}
+
+/// An explicit Root route captured by a trusted embedding. The implementation
+/// owns connection selection and authentication and must verify the target Root.
+pub trait RootRouter: Send + Sync {
+    fn ingress_grant(&self) -> Option<RootIngressGrant> {
+        None
+    }
+
+    /// Snapshot of other enrolled Roots known to the directory router.
+    fn peers(&self) -> Vec<PeerRootSummary> {
+        Vec::new()
+    }
+
+    /// Broadcast channel firing a target `root_id` whenever it transitions to online.
+    fn subscribe_online(&self) -> Option<tokio::sync::broadcast::Receiver<String>> {
+        None
+    }
+
+    /// A mutation ID names this transport attempt. Its input can also contain
+    /// a domain operation ID that remains stable across transport attempts.
+    fn call<'a>(
+        &'a self,
+        root: &'a str,
+        endpoint: &'a str,
+        method: &'a str,
+        input: Value,
+        attachments: Attachments,
+        mutation: Option<uuid::Uuid>,
+    ) -> BoxFuture<'a, std::result::Result<Value, RootCallError>>;
+}
+
+/// Methods published to directory Host peers by the trusted embedding.
+pub struct RootIngressGrant {
+    pub endpoint: &'static str,
+    pub methods: &'static [&'static str],
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum RootCallError {
+    #[error("Root route unavailable: {0}")]
+    Unavailable(String),
+    #[error("Root rejected request: {0}")]
+    Rejected(String),
+}
+
 /// Trusted native initialization receives facts from its actual Host owner,
 /// after the initialization resource fence has been acquired. There is no guest
 /// constructor, serialized capability, or implicit service activation here.
@@ -28,6 +81,7 @@ pub struct NativeContext {
     pub(super) package: PackageRef,
     pub(super) persistence: Option<NativePersistence>,
     pub(super) services: NativeServices,
+    pub(super) root_router: Option<Arc<dyn RootRouter>>,
 }
 impl NativeContext {
     /// Exact immutable package selected by the actual deployment plan.
@@ -43,8 +97,12 @@ impl NativeContext {
     pub fn services(&self) -> NativeServices {
         self.services.clone()
     }
-    /// Ephemeral applications have no persistence. A native service requiring
-    /// persistence must reject initialization rather than open a fallback Root.
+    /// An embedding may supply routes to other admitted Roots.
+    pub fn root_router(&self) -> Option<Arc<dyn RootRouter>> {
+        self.root_router.clone()
+    }
+
+    /// Ephemeral applications have no persistence.
     pub fn persistence(&self) -> Option<&NativePersistence> {
         self.persistence.as_ref()
     }

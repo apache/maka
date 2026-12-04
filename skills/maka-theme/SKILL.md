@@ -67,7 +67,7 @@ Values that are not valid are left out, and the card says so. Keep to the names 
 
 | `base` | Character |
 | --- | --- |
-| `default` | Neutral gray and blue, rounded |
+| `default` | Cool, nearly colorless neutrals with ink actions and a blue accent, rounded |
 | `mono` | Black and white, no accent color |
 | `paper` | Warm paper, red ink, serif, slightly spaced letters |
 | `morandi` | Muted gray-green, soft shadow, round corners |
@@ -82,7 +82,7 @@ Values that are not valid are left out, and the card says so. Keep to the names 
 | --- | --- | --- |
 | `background` | The conversation and panels | |
 | `foreground` | Text | Contrast at least 4.5:1 against `background` |
-| `primary` | Accent: buttons, links, selection | Text on it is black or white, chosen for it |
+| `primary` | Accent: links, selection, focus, switches | Text on it is black or white, chosen for it; primary buttons use `foreground` |
 | `card` | Sidebar and cards (optional) | One small step lighter or darker than `background` |
 | `border` | Lines (optional) | Low contrast against `background` |
 | `muted-foreground` | Secondary text (optional) | Contrast at least 4.5:1 against `background` |

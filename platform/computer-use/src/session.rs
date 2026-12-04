@@ -1256,6 +1256,8 @@ impl Session {
         }
         // Clear old authority before attempting observation; failure cannot leave
         // a misleading older capture active under a newer model observation.
+        // Pure screenshot observations keep retained AX elements valid so callers
+        // can interleave getAXState() -> getScreenshot() -> click(index).
         let target = self.targets.get_mut(handle).unwrap();
         let previous_snapshot = target.snapshot.take();
         target.capture = None;
@@ -1264,7 +1266,7 @@ impl Session {
         #[cfg(not(target_os = "macos"))]
         let own_ax = false;
         #[cfg(target_os = "macos")]
-        if let Some(macos) = target.macos.clone() {
+        if ax && let Some(macos) = target.macos.clone() {
             macos.clear().await?;
         }
         crate::observation::settle(crate::observation::NATIVE_SETTLE, cancellation).await?;
@@ -1531,11 +1533,17 @@ impl Session {
             }
             target.previous = Some(full);
             output.insert("state".into(), json!(state));
-        } else {
-            target.previous = None;
         }
         if screenshot && let Some(image) = image {
             output.insert("image".into(), json!(image));
+            if let (Some(width), Some(height)) =
+                (snapshot.screenshot_width, snapshot.screenshot_height)
+            {
+                output.insert(
+                    "imageDimensions".into(),
+                    json!({"width": width, "height": height}),
+                );
+            }
         }
         #[cfg(target_os = "macos")]
         {
@@ -1891,7 +1899,6 @@ impl Session {
             let result = self
                 .invoke_native("bring_to_front", args, cancellation, language)
                 .await;
-            self.targets.get_mut(handle).unwrap().invalidate_capture();
             let receipt = result?.structured_content.ok_or_else(|| {
                 ToolError::OutcomeUnknown("Window activation returned no receipt".into())
             })?;
@@ -1969,7 +1976,6 @@ impl Session {
                 let result = request
                     .run(&self.native, self.epoch, &cursor, cancellation, language)
                     .await;
-                self.targets.get_mut(handle).unwrap().invalidate_capture();
                 return result.map(|result| result.structured_content.unwrap_or(Value::Null));
             }
         }
@@ -2006,7 +2012,6 @@ impl Session {
                     self.native.clone(),
                 )
                 .await;
-            self.targets.get_mut(handle).unwrap().invalidate_capture();
             return result.map(|()| Value::Null);
         }
         let cursor_requested = matches!(action, Action::MoveCursor { .. });
@@ -2095,7 +2100,6 @@ impl Session {
             && let Some(macos) = target.macos.clone()
         {
             let result = macos.action(action, cancellation.clone()).await;
-            self.targets.get_mut(handle).unwrap().invalidate_capture();
             return result.map(|()| Value::Null);
         }
         let bound = json!({"kind":"window","pid":window.pid,"window_id":window.window_id});
@@ -2117,7 +2121,6 @@ impl Session {
                     cancellation.clone(),
                 )
                 .await;
-            self.targets.get_mut(handle).unwrap().invalidate_capture();
             let restored = result?;
             return Ok(if restored {
                 Value::Null
@@ -2278,15 +2281,55 @@ impl Session {
                 }
                 ("scroll", args)
             }
-            Action::Drag { from, to } => {
+            Action::Drag { from, to, options } => {
                 target.point(from, &window, language)?;
-                target.point(to, &window, language)?;
+                // Foreground drags (e.g. window resize or moving a window across
+                // the screen) legitimately end outside the captured window rect.
+                if options.delivery_mode == DeliveryMode::Foreground {
+                    if !to.iter().all(|v| v.is_finite()) {
+                        return Err(failed("drag destination coordinates must be finite"));
+                    }
+                } else {
+                    target.point(to, &window, language)?;
+                }
                 #[cfg(target_os = "macos")]
                 let (from, to) = (target.native_pixels(from)?, target.native_pixels(to)?);
-                (
-                    "drag",
-                    json!({"target":bound,"from_x":from[0],"from_y":from[1],"to_x":to[0],"to_y":to[1],"delivery_mode":"background"}),
-                )
+                let mut args = json!({
+                    "target": bound,
+                    "from_x": from[0],
+                    "from_y": from[1],
+                    "to_x": to[0],
+                    "to_y": to[1],
+                    "delivery_mode": options.delivery_mode.as_str(),
+                });
+                if let Some(button) = options.button {
+                    args["button"] = json!(match button {
+                        MouseButton::Left => "left",
+                        MouseButton::Right => "right",
+                        MouseButton::Middle => "middle",
+                    });
+                }
+                if !options.modifier.is_empty() {
+                    let modifiers: Result<Vec<&str>, ToolError> = options
+                        .modifier
+                        .iter()
+                        .map(|m| match m.trim().to_ascii_lowercase().as_str() {
+                            "super" | "meta" | "cmd" | "command" => Ok("cmd"),
+                            "ctrl" | "control" => Ok("ctrl"),
+                            "alt" | "option" => Ok("option"),
+                            "shift" => Ok("shift"),
+                            _ => Err(failed("unsupported drag modifier")),
+                        })
+                        .collect();
+                    args["modifier"] = json!(modifiers?);
+                }
+                if let Some(duration_ms) = options.duration_ms {
+                    args["duration_ms"] = json!(duration_ms);
+                }
+                if let Some(steps) = options.steps {
+                    args["steps"] = json!(steps);
+                }
+                ("drag", args)
             }
             _ => {
                 return Err(failed(
@@ -2345,10 +2388,6 @@ impl Session {
         };
         // Linux/Windows keep their image frame until another observation.
         // Retained element tokens are revalidated by Cua on each action.
-        #[cfg(target_os = "macos")]
-        {
-            self.targets.get_mut(handle).unwrap().invalidate_capture();
-        }
         result.map(|result| result.structured_content.unwrap_or(Value::Null))
     }
     pub async fn close_native(&mut self) -> Result<(), ToolError> {

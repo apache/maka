@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "Conversations",
   "pkg.maka.dictation.description": "Speak into Quick Tools to search or ask a question on macOS.",
   "pkg.maka.dictation.displayName": "Dictation",
-  "pkg.maka.file-search.description": "Type \"f\" and a name in the quick launcher to find files in your selected folders on macOS.",
+  "pkg.maka.file-search.description": "Type \"f\" and a name in the quick launcher to find files in your selected folders on macOS and Windows.",
   "pkg.maka.file-search.displayName": "File Search",
   "pkg.maka.quick-library.description": "Snippets, notes and links you manage in Settings, one search away in the quick launcher.",
   "pkg.maka.quick-library.displayName": "Quick Library",
@@ -111,10 +111,10 @@
   "title.Skills": "Skills",
   "title.Start a conversation in another folder": "Start a conversation in another folder",
   "title.Stop": "Stop",
-  "title.Subagents": "Subagents",
   "title.Summarize context for the next request": "Summarize context for the next request",
   "title.System permissions": "System permissions",
   "title.Text Snippets": "Text Snippets",
   "title.Web search": "Web search",
-  "title.Your persistent Bot conversation, created on first use": "Your persistent Bot conversation, created on first use"
+  "title.Your persistent Bot conversation, created on first use": "Your persistent Bot conversation, created on first use",
+  "title.Roles": "Roles"
 }

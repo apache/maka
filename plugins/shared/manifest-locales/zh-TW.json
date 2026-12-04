@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "對話",
   "pkg.maka.dictation.description": "在 macOS 快捷面板中說話，輸入搜尋詞或問題。",
   "pkg.maka.dictation.displayName": "語音聽寫",
-  "pkg.maka.file-search.description": "在 macOS 的快速啟動器輸入「檔案」或 f 加名稱，尋找所選目錄中的檔案。",
+  "pkg.maka.file-search.description": "在 macOS 和 Windows 的快速啟動器輸入「檔案」或 f 加名稱，尋找所選目錄中的檔案。",
   "pkg.maka.file-search.displayName": "檔案搜尋",
   "pkg.maka.quick-library.description": "在設定裡管理片段、筆記和連結，在快速啟動器裡隨時搜尋。",
   "pkg.maka.quick-library.displayName": "快速資料",
@@ -111,10 +111,10 @@
   "title.Skills": "技能",
   "title.Start a conversation in another folder": "在其他資料夾中開始對話",
   "title.Stop": "停止",
-  "title.Subagents": "子 Agent",
   "title.Summarize context for the next request": "為下一次請求整理上下文摘要",
   "title.System permissions": "系統權限",
   "title.Text Snippets": "文字片段",
   "title.Web search": "網頁搜尋",
-  "title.Your persistent Bot conversation, created on first use": "常駐的 Bot 對話，首次使用時建立"
+  "title.Your persistent Bot conversation, created on first use": "常駐的 Bot 對話，首次使用時建立",
+  "title.Roles": "角色"
 }

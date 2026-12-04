@@ -128,7 +128,7 @@ export function MessageQuote(props: {
     }
   };
   const label = () =>
-    props.selection?.current()
+    props.selection?.current()?.trim()
       ? tr('Quote selection')
       : props.row().role === 'user'
         ? tr('Quote user message')
