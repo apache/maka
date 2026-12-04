@@ -257,6 +257,7 @@ impl Owner {
                 original_cleanup: Default::default(),
                 conversation: Default::default(),
                 replay_cache: Default::default(),
+                handoffs: self.prompt_handoffs.clone(),
                 preview,
             });
             original_model

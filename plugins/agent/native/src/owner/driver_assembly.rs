@@ -440,6 +440,7 @@ impl Owner {
                         original_cleanup: Default::default(),
                         conversation: Default::default(),
                         replay_cache: Default::default(),
+                        handoffs: self.prompt_handoffs.clone(),
                         preview: preview_sender,
                         };
                         driver::NativeBackend::Model { model, cells: cells.clone() }
@@ -643,6 +644,12 @@ impl Owner {
                     }
                 };
                 claim.deactivate();
+                // Before the next queued Run of this session can start.
+                if matches!(&driven, Ok(DriverExit::Terminal { .. }))
+                    && let driver::NativeBackend::Model { model, .. } = &driver.backend
+                {
+                    model.hand_off_prompt_prefix();
+                }
                 {
                     let mut runs = self.runs.state().await;
                     if runs.controls.get(&view.spec.session_id).is_some_and(|control| control.execution.run_id == view.run) {
