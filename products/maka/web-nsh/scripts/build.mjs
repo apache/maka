@@ -82,7 +82,11 @@ const wbAssetsDir = resolve(appDir, '../workbench/app/assets');
 const webAssetsDir = resolve(appDir, 'assets');
 mkdirSync(webAssetsDir, { recursive: true });
 for (const entry of readdirSync(wbAssetsDir)) {
-  copyFileSync(join(wbAssetsDir, entry), join(webAssetsDir, entry));
+  const src = join(wbAssetsDir, entry);
+  const dst = join(webAssetsDir, entry);
+  if (!existsSync(dst) || Buffer.compare(readFileSync(src), readFileSync(dst)) !== 0) {
+    copyFileSync(src, dst);
+  }
 }
 
 const defaultNshBin = join(

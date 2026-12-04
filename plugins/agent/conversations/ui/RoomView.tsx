@@ -26,6 +26,7 @@ import {
   canDockPreview,
   createPreviewDialog,
   createSidebarHover,
+  isCompactViewport,
   sidePaneRoom,
 } from '../../../../products/maka/workbench/app/Workbench';
 import { HostProvider, type Host } from '../../../../products/maka/workbench/app/host';
@@ -109,11 +110,14 @@ export function RoomView(props: {
       input.visible() &&
       !input.blocked(),
   );
-  const closeNavigation = () => floatingNavigation.set(false);
+  const closeNavigation = () => {
+    floatingNavigation.set(false);
+    if (isCompactViewport()) input.setSidebarExpanded(false);
+  };
   const toggleNavigation = (options?: { suppressHover?: boolean }) => {
     if (input.blocked() || !input.active() || !input.visible()) return;
-    if (navigationFits()) {
-      if (navigationDocked()) {
+    if (navigationFits() || isCompactViewport()) {
+      if (input.sidebarExpanded()) {
         if (options?.suppressHover) sidebarHover.suppressUntilExit();
         input.setSidebarExpanded(false);
       } else {
@@ -248,6 +252,7 @@ export function RoomView(props: {
     <HostProvider value={props.host}>
       <Workbench
         expanded={input.sidebarExpanded}
+        closeDrawer={closeNavigation}
         sidebarHover={sidebarHover}
         previewShown={resources.shown}
         previewDialog={previewDialog}
@@ -271,7 +276,9 @@ export function RoomView(props: {
       >
         {rooms.content()}
       </Workbench>
-      <If when={input.visible() && !navigationFits() && floatingNavigation()}>
+      <If
+        when={input.visible() && !navigationFits() && !isCompactViewport() && floatingNavigation()}
+      >
         <WindowDialog
           animation="none"
           onOpenChange={closeNavigation}
