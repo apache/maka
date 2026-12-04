@@ -21,10 +21,22 @@ const sideChannelPurposes = new Set([
   'title', 'probe', 'summary_aux', 'side', 'count_tokens', 'warmup', 'control',
 ]);
 
-function summarizeAttempts(items) {
+/** Maps each step ID to the index of the user message it answers. */
+function messageIndexByStep(spec) {
+  let message = 0;
+  return new Map(spec.steps.map(step => {
+    const entry = [step.id, message];
+    if (step.finalAnswer?.thenUserMessage) message++;
+    return entry;
+  }));
+}
+
+function summarizeAttempts(items, messageOf) {
   const receiptRevisions = new Set();
   let newestRevision = 0;
   const turnStarts = new Map();
+  const turnEnds = new Map();
+  const messageRevisions = [];
   let completedAttempts = 0;
   let retries = 0;
   let sideChannelCalls = 0;
@@ -32,6 +44,12 @@ function summarizeAttempts(items) {
     if (item.revision !== null) newestRevision = Math.max(newestRevision, item.revision);
     if (item.purpose === 'main' && Number.isFinite(item.revision) && Number.isFinite(item.headersReceivedNs)) {
       turnStarts.set(item.revision, Math.min(turnStarts.get(item.revision) ?? Infinity, item.headersReceivedNs));
+      const message = messageOf.get(item.stepId);
+      if (message !== undefined) (messageRevisions[message] ??= new Set()).add(item.revision);
+      const endNs = Math.max(item.bodyDroppedNs ?? 0, item.lastFrameConsumedNs ?? 0, item.finishedNs ?? 0);
+      if (item.outcome === 'completed' && endNs > 0) {
+        turnEnds.set(item.revision, Math.min(turnEnds.get(item.revision) ?? Infinity, endNs));
+      }
     }
     if (item.outcome === 'completed') completedAttempts++;
     if (item.retryReason !== null) retries++;
@@ -53,6 +71,23 @@ function summarizeAttempts(items) {
     intervalsMs, headMedianMs, tailMedianMs,
     degradationRatio: intervalsMs.length >= 10 && headMedianMs > 0 ? tailMedianMs / headMedianMs : null,
   };
+  if (messageRevisions.length > 1) {
+    // Final answers carry no receipts, so no interval spans two messages. The opening gap runs from the
+    // end of the previous answer to the first request of the next message, including the runner's send.
+    turnLatencyCurve.byMessage = Array.from(messageRevisions, (set, message) => {
+      const owned = [...set ?? []];
+      const ownIntervals = revisions.filter(revision => set?.has(revision))
+        .map(revision => (turnStarts.get(revision + 1) - turnStarts.get(revision)) / 1e6)
+        .filter(value => Number.isFinite(value) && value >= 0);
+      const previousEnd = turnEnds.get(Math.max(...messageRevisions[message - 1] ?? []));
+      const openingMs = message > 0 && owned.length ? (turnStarts.get(Math.min(...owned)) - previousEnd) / 1e6 : null;
+      return {
+        message: message + 1, intervalsMs: ownIntervals,
+        medianMs: median(ownIntervals.toSorted((a, b) => a - b)),
+        openingMs: Number.isFinite(openingMs) ? openingMs : null,
+      };
+    });
+  }
   return { completedAttempts, completedToolRounds: revisions.length, retries, sideChannelCalls, turnLatencyCurve, receiptRevisions };
 }
 
@@ -84,7 +119,7 @@ function stressEvidence(spec, detail, receiptRevisions, failures) {
     const largeSteps = spec.steps.filter(step => step.largeOutput);
     return { largeOutputTurns: {
       completed: detail ? largeSteps.filter(step => completedSteps.has(step.id)).length : null,
-      planned: largeSteps.length, total: spec.steps.length - 1,
+      planned: largeSteps.length, total: spec.steps.filter(step => !step.finalAnswer).length,
       mockVerified: detail?.large_output_verified ?? null,
     } };
   }
@@ -156,7 +191,7 @@ export function reconcileLaneResult({ laneConfig, procResult, workspaceProof, se
   const mock = {};
   if (sessionDetail) {
     const { summary, items, violations, audit, attribution, registration } = sessionDetail;
-    const { receiptRevisions, ...attempts } = summarizeAttempts(items);
+    const { receiptRevisions, ...attempts } = summarizeAttempts(items, messageIndexByStep(spec));
     Object.assign(mock, attempts, summarizePrompt(sessionDetail), {
       attempts: summary.attempts,
       watchdogViolations: violations,
@@ -361,6 +396,27 @@ export function renderMarkdownReport(manifest, summary, lanes, batches) {
         batch.peakClusterProcessCount ?? '—', ...treePeaks(batch.daemonProcess), ...treePeaks(batch.sharedProcess),
         measurement(Math.max(...Object.values(laneDisk))), measurement(shared),
       ].map(markdownText).join(' | ') + ' |');
+    }
+  }
+
+  const byMessage = lanes.filter(lane => lane.turnLatencyCurve?.byMessage);
+  if (byMessage.length) {
+    lines.push('', '## Latency by user message', '',
+      'Medians across lanes. Opening is the gap from the end of the previous answer to the first model request of the message, '
+        + 'including the runner sending it. Turn interval is the time between successive model requests within the message.', '',
+      '| Harness | Message | Opening median (ms) | Turn interval median (ms) | Turns |',
+      '| --- | ---: | ---: | ---: | ---: |');
+    for (const harness of new Set(byMessage.map(lane => lane.harness))) {
+      const curves = byMessage.filter(lane => lane.harness === harness).map(lane => lane.turnLatencyCurve.byMessage);
+      for (const [index, { message }] of curves[0].entries()) {
+        const rows = curves.map(curve => curve[index]).filter(Boolean);
+        const sorted = values => values.filter(Number.isFinite).sort((a, b) => a - b);
+        lines.push('| ' + [
+          harness, message, measurement(median(sorted(rows.map(row => row.openingMs)))),
+          measurement(median(sorted(rows.flatMap(row => row.intervalsMs)))),
+          median(sorted(rows.map(row => row.intervalsMs.length))) ?? '—',
+        ].map(markdownText).join(' | ') + ' |');
+      }
     }
   }
 

@@ -670,6 +670,7 @@ async fn responses_replays_a_namespaced_mcp_call_until_its_receipt() {
             CanonicalAction::FinalAnswer {
                 text: "Read verified.".into(),
                 expect_markers: vec!["Read verified.".into()],
+                then_user_message: None,
             },
         );
     let server = MockAiBuilder::new().scenario(spec).start().await.unwrap();
@@ -762,6 +763,7 @@ async fn harness_titles_take_the_side_path_and_user_title_requests_complete_the_
             CanonicalAction::FinalAnswer {
                 text: "潮汐之后".into(),
                 expect_markers: vec!["潮汐之后".into()],
+                then_user_message: None,
             },
         )
         .with_fault(ScheduledFault {

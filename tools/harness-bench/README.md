@@ -43,7 +43,7 @@ The runner searches `target/release` and then `target/debug` for `maka-mock-ai`.
 
 `calibrate` uses `ref-agent` with `instant`, one batch and 16 lanes by default. Compare median mock union time, median outside-mock time, verified lanes per second and the before/after `/admin/metrics` snapshots across lane counts. Union time measures the overlap-adjusted mock service intervals during a session. Outside-mock time is the measured lane wall minus mock union time. The raw registration-to-finalization span is saved separately as `mockSessionWallMs`, not compared to the lane wall. Daemons contribute to the concurrent batch RSS. The calibration measures the local benchmark workload at the chosen lane count.
 
-`matrix` runs all five built-ins by default. Use `--scenarios a,b` to select scenarios. It writes `matrix-report.md` with links to each exercised scenario. Unsupported tracks show `N/A`. An adapter that supports the track but fails to launch or verify is a failed result.
+`matrix` runs all six built-ins by default. Use `--scenarios a,b` to select scenarios. It writes `matrix-report.md` with links to each exercised scenario. Unsupported tracks, and adapters that cannot send a later message in the same session, show `N/A`. An adapter that supports the track but fails to launch or verify is a failed result.
 
 ## Built-in scenarios
 
@@ -54,6 +54,9 @@ The runner searches `target/release` and then `target/debug` for `maka-mock-ai`.
 | `long-compaction` | Native | Generate 128 KiB of tool output, hit a context limit and adopt a checkpoint before completing the edit. |
 | `chaos-recovery` | Native | Recover from HTTP 429, HTTP 503 and a mid-stream disconnect, and report errors for malformed and unknown calls. |
 | `mcp-smoke-edit` | Shared MCP | Perform the smoke edit over the benchmark stdio MCP tools and reconcile their audit with the workspace and mock receipts. |
+| `multi-message` | Native | Send three user messages in one session: read a file, then edit and verify it, then record the change. |
+
+A `finalAnswer` with `thenUserMessage` ends one user message. The client then sends that text as the next user message in the same session, and the scenario continues with the next step. The mock advances only when the request still carries the session's earlier tool results or response chain, so a client that starts a new conversation does not pass. Every message needs a tool step, each final answer needs markers that no other final answer contains, and such a scenario cannot trigger compaction. Only `ref-agent` and the Maka adapters send later messages; `run` and `stress` reject other adapters and `--sigkill-after-ms` for these scenarios.
 
 ## Stress suites
 
@@ -61,7 +64,7 @@ Generated scenarios are deterministic. The exact input is written as `<suite>/sc
 
 | Suite | Default | Workload and controls |
 | --- | --- | --- |
-| `deep-grind` | 1000 turns, 4 lanes, 240 s | Read, write, edit and verify a file, then emit 512 KiB of real shell output every fifth round. The 200 large outputs total 100 MiB per lane (400 MiB across 4 concurrent lanes). |
+| `deep-grind` | 1000 turns, 4 lanes, 240 s | Read, write, edit and verify a file, then emit 512 KiB of real shell output every fifth round. The 200 large outputs total 100 MiB per lane (400 MiB across 4 concurrent lanes). `--messages N` splits the turns evenly across N user messages in one session. |
 | `burst-flood` | 20 turns, 32 lanes, 240 s | 64 independent calls per turn for 1,280 calls and 80 MiB of stdout per lane (40,960 calls / 2.5 GiB across 32 lanes). Each round mixes reads, writes, fast shell probes, and four 1 MiB UTF-8 shell outputs without artificial sleep floors. |
 | `cliff-ramp` | 24 turns per lane (128 KiB every 6th turn), 120 s, 16 GiB RSS cap | Run each harness at `--steps 4,8,16,32,64,128,256,512,1024,2048,4096`. Each harness advances independently after a fully verified stage. Its first failed stage and highest passing stage are in `leaderboard.md` and `leaderboard.json`. A failed stage yields a nonzero exit after the leaderboard is written. |
 | `chaos-storm` | 48 turns, 128 lanes, 240 s | Six waves per lane (every 8 turns). Each emits a 429, a 503 and a disconnect after the first complete tool call, interleaved with 512 KiB outputs, invalid arguments, and undeclared tools. Native wire poisoning is enabled. HTTP clients receive `Retry-After-Ms: 80` through a loopback proxy; WebSocket clients receive protocol-native 429. |
@@ -130,4 +133,4 @@ Comparison tables rank within scenario and track by success rate, then verified-
 
 Each batch records `batchMakespanMs`, `medianLaneWallMs`, `p95LaneWallMs`, and `effectiveTurnsPerSec` (confirmed tool rounds / batch makespan, including startup; not steady-state throughput). Makespan starts after fixture setup and lane registration. It includes startup and all lane work, and extends through shared driver exit when applicable. This includes a driver-managed server's shutdown. Runner-managed daemon shutdown and evidence I/O occur after the timed work. For `shared-daemon` adapters, the manifest's `daemonOwner` is `driver` or `runner`. Only runner-managed daemons have a separate `daemonStartupMs` breakdown within makespan. The driver reports each lane's `laneWallMs` separately after shared server initialization. Lane RSS is available where a lane has its own measured process tree.
 
-Each lane's `turnLatencyCurve` measures time between successive canonical main requests from `mock-session.json`. It includes streaming, tools, persistence and retry delay. The ratio compares the last five intervals with the first five and is available after ten intervals.
+Each lane's `turnLatencyCurve` measures time between successive canonical main requests from `mock-session.json`. It includes streaming, tools, persistence and retry delay. The ratio compares the last five intervals with the first five and is available after ten intervals. In a scenario with several user messages, `byMessage` splits the intervals by message and adds `openingMs`: the time from the end of the previous answer to the first main request of the message, on the mock's clock. It includes the runner sending the message, so it covers work a harness does once per message, such as loading history, which the turn intervals leave out. `report.md` shows their medians under Latency by user message.

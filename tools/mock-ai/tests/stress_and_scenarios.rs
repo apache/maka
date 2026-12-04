@@ -322,6 +322,7 @@ async fn chat_tool_errors_accept_maka_and_pi_durable_diagnostics() {
             CanonicalAction::FinalAnswer {
                 text: "CHAOS_OK".into(),
                 expect_markers: vec!["CHAOS_OK".into()],
+                then_user_message: None,
             },
         );
     let mock = MockAiBuilder::new().scenario(spec).start().await.unwrap();
@@ -442,6 +443,7 @@ async fn burst_receipts_require_verified_shell_output_and_file_reads() {
             CanonicalAction::FinalAnswer {
                 text: "BURST_OK".into(),
                 expect_markers: vec!["BURST_OK".into()],
+                then_user_message: None,
             },
         );
     let mock = MockAiBuilder::new().scenario(spec).start().await.unwrap();
@@ -561,6 +563,7 @@ async fn code_mode_archive_requires_a_completed_cell_and_every_slot_receipt() {
             CanonicalAction::FinalAnswer {
                 text: "BURST_OK".into(),
                 expect_markers: vec!["BURST_OK".into()],
+                then_user_message: None,
             },
         );
     let mock = MockAiBuilder::new().scenario(spec).start().await.unwrap();
@@ -717,6 +720,7 @@ async fn sixty_four_scoped_lanes_finish_equal_tool_chains_with_bounded_recording
                 CanonicalAction::FinalAnswer {
                     text: "Fixture verified.".into(),
                     expect_markers: vec!["Fixture verified.".into()],
+                    then_user_message: None,
                 },
             )
     };
