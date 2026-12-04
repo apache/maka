@@ -48,6 +48,11 @@ pub(super) struct StepPromptPrefix {
     pub recorded: super::recovered::RecordedInputs,
     pub allowed_attempts: std::collections::BTreeSet<maka_agent_facts::durable::ModelAttemptId>,
     pub last_emitted_attempt: Option<maka_agent_facts::durable::ModelAttemptId>,
+    pub last_mcp_tools: super::LastMcpTools,
+    pub pinned: Option<String>,
+    /// Every tool was accepted and every attempt closed, so replaying the covered
+    /// facts after the Run terminates yields the same messages.
+    pub stable_when_sealed: bool,
     pub prompt: maka_agent_engine::preparation::PromptPrefixState,
 }
 
@@ -63,6 +68,8 @@ impl StepPromptPrefix {
         previous_checkpoint_id: Option<&str>,
         recorded: &super::recovered::RecordedInputs,
         allowed_attempts: &std::collections::BTreeSet<maka_agent_facts::durable::ModelAttemptId>,
+        last_mcp_tools: &super::LastMcpTools,
+        pinned: Option<&str>,
     ) -> usize {
         let cut_bytes = |cut: &maka_agent_facts::history_snapshot::HistoryCut| {
             cut.session.capacity()
@@ -100,6 +107,69 @@ impl StepPromptPrefix {
             .saturating_add(
                 recorded.notifications.len() * tree_entry_bytes::<(RunId, FactId), ()>(),
             )
+            .saturating_add(last_mcp_tools.as_ref().map_or(0, |tools| {
+                tools
+                    .iter()
+                    .map(|name| name.capacity() + tree_entry_bytes::<String, ()>())
+                    .sum()
+            }))
+            .saturating_add(pinned.map_or(0, str::len))
+    }
+}
+
+/// The last prompt prefix of each finished Run, kept so the next Run of the same
+/// session can extend it instead of replaying the session from its start. Entries
+/// are charged to the shared resident pool and dropped when it evicts them.
+#[derive(Default)]
+pub(in crate::owner) struct PromptHandoffs(Mutex<Vec<PromptHandoff>>);
+
+struct PromptHandoff {
+    owner: maka_agent_facts::durable::RunOwner,
+    session: String,
+    prefix: maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>,
+}
+
+// A hand-off only has to live until its session's next message. With 64 sessions
+// running at once, at most 63 other Runs finish in between.
+const HANDOFF_LIMIT: usize = 64;
+
+impl PromptHandoffs {
+    pub(super) fn put(
+        &self,
+        prefix: maka_capabilities::model_preparation::ResidentCache<StepPromptPrefix>,
+    ) {
+        let Some((owner, session)) = prefix.read(|prefix| {
+            (
+                prefix.source.cut.owner.clone(),
+                prefix.source.cut.session.clone(),
+            )
+        }) else {
+            return;
+        };
+        let mut entries = self.0.lock().unwrap();
+        entries.retain(|entry| {
+            entry.prefix.is_retained() && (entry.owner != owner || entry.session != session)
+        });
+        if entries.len() >= HANDOFF_LIMIT {
+            entries.remove(0);
+        }
+        entries.push(PromptHandoff {
+            owner,
+            session,
+            prefix,
+        });
+    }
+
+    pub(super) fn take(
+        &self,
+        owner: &maka_agent_facts::durable::RunOwner,
+        session: &str,
+    ) -> Option<(StepPromptPrefix, tokio::sync::OwnedSemaphorePermit)> {
+        let mut entries = self.0.lock().unwrap();
+        let index = entries
+            .iter()
+            .position(|entry| &entry.owner == owner && entry.session == session)?;
+        entries.remove(index).prefix.take()
     }
 }
 
@@ -151,6 +221,7 @@ pub(in crate::owner) struct PrefixReuseStats {
     pub last_prompt_start_after: Option<u64>,
     pub last_prompt_covered_through: Option<u64>,
     pub fast_launch_hits: usize,
+    pub inherited_hits: usize,
 }
 
 #[derive(Default)]

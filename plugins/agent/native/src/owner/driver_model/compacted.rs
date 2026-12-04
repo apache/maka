@@ -827,6 +827,8 @@ impl DriverModel {
                 Some(checkpoint),
                 &recorded,
                 &allowed_attempts,
+                &None,
+                None,
             );
             let Some(reservation) = self
                 .resources
@@ -852,6 +854,10 @@ impl DriverModel {
                 recorded,
                 allowed_attempts,
                 last_emitted_attempt: replayed_tail.last_emitted_attempt,
+                // A prefix with a baseline is never handed to the next Run.
+                last_mcp_tools: None,
+                pinned: None,
+                stable_when_sealed: false,
                 prompt: prompt_state,
             };
             Ok(reservation.commit(next_prefix))
