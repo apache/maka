@@ -106,61 +106,42 @@ export function parseMarkdownLink(target: string):
   };
 }
 
-export function createPullSubscription<T>(
-  start: (onItem: (value: T) => void, onError: (error: Error) => void) => () => void,
-): RpcStream<T> {
-  const queue: T[] = [];
-  let failure: Error | null = null;
+function createIdleSubscription<T>(): RpcStream<T> {
   let closed = false;
-  let waiter: { resolve(v: T | null): void; reject(err: Error): void } | null = null;
-
-  const stop = start(
-    (value) => {
-      if (closed) return;
-      if (waiter) {
-        const w = waiter;
-        waiter = null;
-        w.resolve(value);
-      } else {
-        queue.push(value);
-      }
-    },
-    (error) => {
-      if (closed) return;
-      failure = error;
-      if (waiter) {
-        const w = waiter;
-        waiter = null;
-        w.reject(error);
-      }
-    },
-  );
-
+  let waiter: ((value: T | null) => void) | null = null;
   return {
     next() {
-      if (queue.length > 0) return Promise.resolve(queue.shift()!);
-      if (failure) {
-        const err = failure;
-        failure = null;
-        return Promise.reject(err);
-      }
       if (closed) return Promise.resolve(null);
-      return new Promise<T | null>((resolve, reject) => {
-        waiter = { resolve, reject };
+      return new Promise<T | null>((resolve) => {
+        waiter = resolve;
       });
     },
     async close() {
       if (closed) return;
       closed = true;
-      stop();
       if (waiter) {
-        const w = waiter;
+        const resolve = waiter;
         waiter = null;
-        w.resolve(null);
+        resolve(null);
       }
     },
   };
 }
+
+type TrackedHostOperationKind = 'control' | 'setting' | 'mutation';
+
+type TrackedHostOperation = {
+  id: string;
+  kind: TrackedHostOperationKind;
+  authEpoch: number;
+  rootId: string;
+  endpoint: string;
+  method: string;
+  correlation: unknown;
+  reference?: unknown;
+  receipt: MutationOperationReply['receipt'] | null;
+  abandoned: boolean;
+};
 
 type TrackedRootWrite = {
   authEpoch: number;
@@ -188,6 +169,7 @@ class WebHostRuntime {
   private readonly liveClients = new Map<string, MakaWebRpcClient>();
   private readonly admissionCounter = new Map<string, number>();
   private readonly rootWrites = new Map<string, TrackedRootWrite>();
+  private readonly hostOperations = new Map<string, TrackedHostOperation>();
   private readonly sessionOps = new SessionOperationStore({
     get: (key) => browserStorageGet(key, true),
     set: (key, value) => browserStorageSet(key, value, true),
@@ -258,6 +240,7 @@ class WebHostRuntime {
     const epoch = ++this.authEpoch;
     this.closeAllRpc();
     this.rootWrites.clear();
+    this.hostOperations.clear();
     this.sessionOps.clearAll();
     const client = new MakaServerApi(clean);
     const info = await client.whoami();
@@ -296,9 +279,16 @@ class WebHostRuntime {
   }
 
   async signOut(): Promise<void> {
+    // Clear persisted credentials from both stores before reporting a completed sign-out;
+    // if either store refuses deletion, propagate the error so reload cannot silently resurrect it.
+    await Promise.all([
+      browserStorageRemove(STORAGE_TOKEN_KEY, true),
+      browserStorageRemove(STORAGE_TOKEN_KEY, false),
+    ]);
     this.authEpoch += 1;
     this.closeAllRpc();
     this.rootWrites.clear();
+    this.hostOperations.clear();
     this.sessionOps.clearAll();
     this.authScope = 'anon';
     this.token = '';
@@ -306,8 +296,6 @@ class WebHostRuntime {
     this.whoami.set(null);
     this.directory.set(null);
     this.activeRootId.set(null);
-    await browserStorageRemove(STORAGE_TOKEN_KEY, true);
-    await browserStorageRemove(STORAGE_TOKEN_KEY, false);
   }
 
   apiClient(): MakaServerApi | null {
@@ -473,80 +461,155 @@ class WebHostRuntime {
 
     const subscribe = async (endpoint: string, method: string, input: unknown) => {
       if (endpoint === 'management' && method === 'watch') {
-        return createPullSubscription(() => () => {});
+        return createIdleSubscription();
       }
       const rpc = await this.getRpc(resolveRoot());
-      return createPullSubscription((onItem, onError) =>
-        rpc.subscribe(endpoint, method, input, onItem, onError),
-      );
+      return rpc.openSubscription(endpoint, method, input);
     };
 
-    const runOneShotMutation = (endpoint: string, method: string, input: unknown) => {
+    const isSettledSuccess = (receipt: MutationOperationReply['receipt'] | null) =>
+      receipt?.kind === 'recorded' &&
+      receipt.outcome.kind === 'returned' &&
+      receipt.outcome.result.kind === 'success';
+
+    const toClientHostOperation = (item: TrackedHostOperation) => ({
+      id: item.id,
+      host: { stateDomain: 'web', deployment: item.rootId, revision: 0 },
+      endpoint: item.endpoint,
+      method: item.method,
+      sessionId: null,
+      correlation: item.correlation,
+      abandoned: item.abandoned,
+      reference: item.reference ?? null,
+      receipt: item.receipt,
+    });
+
+    const beginTrackedMutation = async (
+      kind: TrackedHostOperationKind,
+      endpoint: string,
+      method: string,
+      input: unknown,
+    ) => {
+      const rootId = resolveRoot();
+      const epoch = this.authEpoch;
       const operationId = crypto.randomUUID();
-      let done = false;
-      const promise = (async () => {
-        const rpc = await this.getRpc(resolveRoot());
-        return rpc.mutateWithReceipt(endpoint, method, input, { requestId: operationId });
-      })();
-      return {
-        operationId,
-        async next() {
-          if (done) return null;
-          done = true;
-          try {
-            const reply = await promise;
-            return { kind: 'finished', reply, cleanupError: null };
-          } catch (cause) {
-            if (cause instanceof HostMutationRejectedError) {
-              return {
-                kind: 'finished',
-                reply: {
-                  reference: cause.reference ?? operationId,
-                  receipt: {
-                    kind: 'recorded',
-                    outcome: {
-                      kind: 'returned',
-                      result: { kind: 'failure', diagnostic: cause.message },
-                    },
-                  },
-                },
-                cleanupError: null,
-              };
-            }
-            if (cause instanceof MutationUnsettledError) {
-              return {
-                kind: 'finished',
-                reply: {
-                  reference: cause.reference ?? operationId,
-                  receipt: {
-                    kind: 'recorded',
-                    outcome: { kind: 'unknown', diagnostic: cause.message },
-                  },
-                },
-                cleanupError: null,
-              };
-            }
-            return { kind: 'not_dispatched' };
+      const rpc = await this.getRpc(rootId);
+      const tracked: TrackedHostOperation = {
+        id: operationId,
+        kind,
+        authEpoch: epoch,
+        rootId,
+        endpoint,
+        method,
+        correlation: input,
+        receipt: null,
+        abandoned: false,
+      };
+      return rpc.openMutation(endpoint, method, input, {
+        requestId: operationId,
+        onPrepared: (reference) => {
+          if (epoch !== this.authEpoch) return;
+          tracked.reference = reference;
+          this.hostOperations.set(operationId, tracked);
+        },
+        onSettled: (reply) => {
+          if (epoch !== this.authEpoch) return;
+          tracked.reference = reply.reference ?? tracked.reference;
+          tracked.receipt = reply.receipt;
+          if (isSettledSuccess(reply.receipt)) {
+            this.hostOperations.delete(operationId);
+          } else {
+            this.hostOperations.set(operationId, tracked);
           }
         },
-        cancel() {
-          done = true;
-        },
-      };
+      });
+    };
+
+    const pendingFor = (kind: TrackedHostOperationKind) => {
+      const rootId = resolveRoot();
+      const epoch = this.authEpoch;
+      const out = [];
+      for (const item of this.hostOperations.values()) {
+        if (item.authEpoch === epoch && item.rootId === rootId && item.kind === kind) {
+          out.push(toClientHostOperation(item));
+        }
+      }
+      return out;
+    };
+
+    const recoverFor = async (kind: TrackedHostOperationKind, id: string) => {
+      const rootId = resolveRoot();
+      const epoch = this.authEpoch;
+      const item = this.hostOperations.get(id);
+      if (!item || item.authEpoch !== epoch || item.rootId !== rootId || item.kind !== kind) {
+        throw new Error(`Unknown ${kind} operation: ${id}`);
+      }
+      if (item.reference === undefined) {
+        return {
+          reference: id,
+          receipt: item.receipt ?? {
+            kind: 'recorded',
+            outcome: { kind: 'unknown', diagnostic: 'No receipt recorded yet.' },
+          },
+        };
+      }
+      const rpc = await this.getRpc(rootId);
+      const observed = await rpc.readReceipt(item.reference);
+      if (!observed) {
+        throw new Error('Operation receipt recovery is unavailable on this Host.');
+      }
+      if (observed.receipt.kind !== 'not_recorded') {
+        item.receipt = observed.receipt;
+        if (isSettledSuccess(observed.receipt)) {
+          this.hostOperations.delete(id);
+        }
+      }
+      return observed;
+    };
+
+    const dismissFor = (kind: TrackedHostOperationKind, id: string) => {
+      const item = this.hostOperations.get(id);
+      if (item && item.authEpoch === this.authEpoch && item.kind === kind) {
+        this.hostOperations.delete(id);
+      }
     };
 
     const recordedMutation = async (
+      kind: TrackedHostOperationKind,
       endpoint: string,
       method: string,
       input: unknown,
       utf8Attachments?: Record<string, string>,
     ) => {
+      const rootId = resolveRoot();
+      const epoch = this.authEpoch;
       const operationId = crypto.randomUUID();
-      const rpc = await this.getRpc(resolveRoot());
+      const rpc = await this.getRpc(rootId);
+      const tracked: TrackedHostOperation = {
+        id: operationId,
+        kind,
+        authEpoch: epoch,
+        rootId,
+        endpoint,
+        method,
+        correlation: input,
+        receipt: null,
+        abandoned: false,
+      };
       const reply = await rpc.mutateWithReceipt(endpoint, method, input, {
         requestId: operationId,
         utf8Attachments,
+        onPrepared: (reference) => {
+          if (epoch !== this.authEpoch) return;
+          tracked.reference = reference;
+          this.hostOperations.set(operationId, tracked);
+        },
       });
+      tracked.reference = reply.reference ?? tracked.reference;
+      tracked.receipt = reply.receipt;
+      if (isSettledSuccess(reply.receipt)) {
+        this.hostOperations.delete(operationId);
+      }
       return { operationId, reply };
     };
 
@@ -590,29 +653,30 @@ class WebHostRuntime {
       mutate,
       subscribe,
       mutation: (endpoint: string, method: string, input: unknown) =>
-        recordedMutation(endpoint, method, input),
-      beginMutation: async (endpoint: string, method: string, input: unknown) =>
-        runOneShotMutation(endpoint, method, input),
+        recordedMutation('mutation', endpoint, method, input),
+      beginMutation: (endpoint: string, method: string, input: unknown) =>
+        beginTrackedMutation('mutation', endpoint, method, input),
       settingsMutation: (endpoint: string, method: string, input: unknown) =>
-        recordedMutation(endpoint, method, input),
-      beginSetting: async (endpoint: string, method: string, input: unknown) =>
-        runOneShotMutation(endpoint, method, input),
-      recoverSetting: async () => null,
-      abandonSetting: async () => {},
-      pendingSettings: async () => [],
+        recordedMutation('setting', endpoint, method, input),
+      beginSetting: (endpoint: string, method: string, input: unknown) =>
+        beginTrackedMutation('setting', endpoint, method, input),
+      recoverSetting: (id: string) => recoverFor('setting', id),
+      abandonSetting: async (id: string) => dismissFor('setting', id),
+      pendingSettings: async () => pendingFor('setting'),
       control: (method: string, input: unknown, content?: string) =>
         recordedMutation(
+          'control',
           'agent',
           method,
           input,
           method === 'saveFile' && typeof content === 'string' ? { content } : undefined,
         ),
-      beginControl: async (method: string, input: unknown) =>
-        runOneShotMutation('agent', method, input),
-      recoverControl: async () => null,
-      abandonControl: async () => {},
-      dismissControl: async () => {},
-      pendingControls: async () => [],
+      beginControl: (method: string, input: unknown) =>
+        beginTrackedMutation('control', 'agent', method, input),
+      recoverControl: (id: string) => recoverFor('control', id),
+      abandonControl: async (id: string) => dismissFor('control', id),
+      dismissControl: async (id: string) => dismissFor('control', id),
+      pendingControls: async () => pendingFor('control'),
       readFile: async (input: unknown) => {
         const sub = await subscribe('agent', 'readFile', input);
         const expectedVersion =
@@ -633,6 +697,7 @@ class WebHostRuntime {
       },
       saveFile: (input: unknown, content?: string) =>
         recordedMutation(
+          'control',
           'agent',
           'saveFile',
           input,
@@ -675,9 +740,7 @@ class WebHostRuntime {
       },
       rootSubscribe: async (rootId: string, endpoint: string, method: string, input: unknown) => {
         const rpc = await this.getRpc(rootId);
-        return createPullSubscription((onItem, onError) =>
-          rpc.subscribe(endpoint, method, input, onItem, onError),
-        );
+        return rpc.openSubscription(endpoint, method, input);
       },
       rootMutate: async (
         rootId: string,
@@ -830,15 +893,13 @@ class WebHostRuntime {
           application: () => scoped,
           query,
           subscribe,
-          mutation: async (endpoint: string, method: string, input: unknown) => ({
-            operationId: crypto.randomUUID(),
-            reply: await mutate(endpoint, method, input),
-          }),
-          beginMutation: async (endpoint: string, method: string, input: unknown) =>
-            runOneShotMutation(endpoint, method, input),
-          pending: async () => [],
-          recover: async () => null,
-          abandon: async () => {},
+          mutation: (endpoint: string, method: string, input: unknown) =>
+            recordedMutation('mutation', endpoint, method, input),
+          beginMutation: (endpoint: string, method: string, input: unknown) =>
+            beginTrackedMutation('mutation', endpoint, method, input),
+          pending: async () => pendingFor('mutation'),
+          recover: (id: string) => recoverFor('mutation', id),
+          abandon: async (id: string) => dismissFor('mutation', id),
           close: async () => {},
         };
       },

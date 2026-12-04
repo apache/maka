@@ -73,6 +73,7 @@ export class Values {
   }
   slot(id) {
     if (this.closed) throw new Error("the app was disposed");
+    id >>>= 0;
     const slot = this.slots[id & INDEX_MASK];
     if (!slot || slot.refs === 0 || slot.generation !== (id >>> INDEX_BITS)) {
       throw new ReferenceError("a browser value was released");
@@ -184,8 +185,9 @@ export class Values {
         ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value,
     ]));
   }
-  retain(id) { this.slot(id).refs++; return id; }
+  retain(id) { id >>>= 0; this.slot(id).refs++; return id; }
   release(id) {
+    id >>>= 0;
     if (this.closed || id < 4) return;
     const slot = this.slot(id);
     if (--slot.refs !== 0) return;
@@ -325,7 +327,7 @@ export class Values {
             return this.put(description ?? String(value));
           }
           case 14: return this.slot(a).node ?? 0;
-          case 15: return this.put(this.nodes.get(a)?.deref() ?? null);
+          case 15: return this.put(this.nodes.get(a >>> 0)?.deref() ?? null);
           case 16: return this.retain(a);
           case 17: this.release(a); return 0;
           case 18: return this.put(number);
@@ -351,8 +353,8 @@ export class Values {
             if (identity === undefined) { identity = this.nextIdentity++; this.identities.set(v, identity); }
             return identity;
           }
-          case 34: this.attach(this.get(a), b); return 0;
-          case 35: this.settle(b, this.get(a)); return 0;
+          case 34: this.attach(this.get(a), b >>> 0); return 0;
+          case 35: this.settle(b >>> 0, this.get(a)); return 0;
           case 36: { const ErrorType = { Error, TypeError, RangeError }[this.get(a)] ?? Error; return this.put(new ErrorType(this.get(b))); }
           case 37: this.error = this.get(a); this.hasError = true; return EXCEPTION;
           case 38: {
@@ -364,14 +366,14 @@ export class Values {
             } catch { /* Preserve the original exception, including hostile getters. */ }
             return this.put(message);
           }
-          case 39: return this.put(this.makeNode(a, b !== 0));
+          case 39: return this.put(this.makeNode(a >>> 0, b !== 0));
           case 42: { const error = this.hasError ? this.error : new Error(text(b, c)); this.error = null; this.hasError = false; this.report(error); return 0; }
           case 41: return this.put(new File([this.get(a)], this.get(b), { type: this.get(c), lastModified: Number.isNaN(number) ? Date.now() : number }));
           // A `Blob` of the bytes `a` of MIME type `b` (`OffscreenCanvas.convertToBlob`'s).
           case 51: return this.put(new Blob([this.get(a)], { type: this.get(b) }));
           case 43: return this.put(String(this.get(a)));
           case 45: return Number(this.hasError);
-          case 46: this.edges?.push([a, b, c, number >>> 0]); return 0;
+          case 46: this.edges?.push([a, b >>> 0, c >>> 0, number >>> 0]); return 0;
           // An object's keys as one string, apart by NUL (null when a key
           // holds one): a row of many fields crosses once.
           case 50: { const keys = Object.keys(this.get(a)); return this.put(keys.some(k => k.includes("\0")) ? null : keys.join("\0")); }
@@ -383,10 +385,11 @@ export class Values {
             const outer = packing ? [scratch, view] : null;
             if (outer) { scratch = new Uint8Array(1024); view = new DataView(scratch.buffer); packed = -1; }
             try {
-              if (packed !== a || packedMode !== number) {
+              const packedKey = a >>> 0;
+              if (packed !== packedKey || packedMode !== number) {
                 packed = -1; packing = true;
                 packedLength = pack(v, number);
-                packed = a; packedMode = number;
+                packed = packedKey; packedMode = number;
               }
               if (packedLength > c) return -packedLength;
               bytes(b, packedLength).set(scratch.subarray(0, packedLength));

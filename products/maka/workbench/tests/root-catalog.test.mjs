@@ -22,20 +22,74 @@ import { registerHooks } from 'node:module';
 import test from 'node:test';
 
 const appRoot = new URL('../app/', import.meta.url);
-const stubs = {
-  nsh: `export const signal = (initial) => {
-      let value = initial;
-      const read = () => value;
-      read.set = (next) => { value = next; };
-      read.update = (fn) => { value = fn(value); };
-      return read;
+
+// Minimal real reactive runtime so createRootCatalog effects & computeds execute authentically.
+let currentObserver = null;
+function createReactive() {
+  const cleanups = [];
+  function signal(initial) {
+    let value = initial;
+    const subs = new Set();
+    const read = () => {
+      if (currentObserver) subs.add(currentObserver);
+      return value;
     };
-    export const computed = (fn) => fn;
-    export const effect = () => {};
-    export const cleanup = () => {};
+    read.set = (next) => {
+      if (Object.is(next, value)) return;
+      value = next;
+      for (const fn of [...subs]) fn();
+    };
+    read.update = (fn) => read.set(fn(value));
+    return read;
+  }
+  function computed(fn) {
+    return () => fn();
+  }
+  function effect(fn) {
+    const run = () => {
+      const prev = currentObserver;
+      currentObserver = run;
+      try {
+        fn();
+      } finally {
+        currentObserver = prev;
+      }
+    };
+    run();
+  }
+  function cleanup(fn) {
+    cleanups.push(fn);
+  }
+  return {
+    signal,
+    computed,
+    effect,
+    cleanup,
+    dispose() {
+      for (const fn of cleanups.splice(0)) fn();
+    },
+  };
+}
+
+const reactive = createReactive();
+globalThis.__testReactive = reactive;
+
+const clientHandlers = new Map();
+globalThis.__testRootClient = (rootId) => {
+  const handler = clientHandlers.get(rootId);
+  if (!handler) throw new Error(`unexpected rootClient(${rootId})`);
+  return handler;
+};
+
+const stubs = {
+  nsh: `const r = globalThis.__testReactive;
+    export const signal = r.signal;
+    export const computed = r.computed;
+    export const effect = r.effect;
+    export const cleanup = r.cleanup;
     export const platform = { idiom: 'desktop' };`,
   rootClient: `export const readMirror = async () => ({ kind: 'unavailable' });
-    export const rootClient = () => { throw new Error('unexpected rootClient call'); };`,
+    export const rootClient = (id) => globalThis.__testRootClient(id);`,
   makaServer: `export const mirrorPage = async () => ({ reply: { kind: 'unavailable' }, restarted: false });`,
   locale: `export const tr = (key) => key;`,
 };
@@ -72,10 +126,12 @@ const hooks = registerHooks({
   },
 });
 
-const { mergeRootCatalogHead, mergeRootCatalogPage } = await import(
-  new URL('rootCatalog.ts', appRoot)
-);
+const { createRootCatalog } = await import(new URL('rootCatalog.ts', appRoot));
 hooks.deregister();
+
+async function flush() {
+  for (let i = 0; i < 40; i++) await Promise.resolve();
+}
 
 const session = (id, updatedAt = 1) => ({
   id,
@@ -87,134 +143,234 @@ const session = (id, updatedAt = 1) => ({
   workspace: { path: '/repo' },
 });
 
-test('mergeRootCatalogHead preserves loaded tail pages across live head updates without shrinking', () => {
-  const page1 = mergeRootCatalogHead(undefined, {
+function makeStream() {
+  let pending = null;
+  const queued = [];
+  const stream = {
+    closed: false,
+    push(page) {
+      if (pending) {
+        const { resolve } = pending;
+        pending = null;
+        resolve(page);
+      } else {
+        queued.push(page);
+      }
+    },
+    next() {
+      if (queued.length) return Promise.resolve(queued.shift());
+      if (stream.closed) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        pending = { resolve };
+      });
+    },
+    async close() {
+      stream.closed = true;
+      if (pending) {
+        const { resolve } = pending;
+        pending = null;
+        resolve(null);
+      }
+    },
+  };
+  return stream;
+}
+
+test('createRootCatalog assembles multi-page live updates atomically on one revision without dropping shifted rows or shrinking', async () => {
+  clientHandlers.clear();
+  const stream = makeStream();
+  let listResolver = null;
+  const listCalls = [];
+
+  clientHandlers.set('root-a', {
+    subscribe: async () => stream,
+    query: async (_endpoint, method, input) => {
+      if (method === 'projects') {
+        return { kind: 'projects', revision: 'p1', projects: [], next: null };
+      }
+      if (method === 'gitRevisions') {
+        return { remotes: [], worktrees: [] };
+      }
+      if (method === 'list') {
+        listCalls.push(input.position);
+        return new Promise((resolve, reject) => {
+          listResolver = { resolve, reject };
+        });
+      }
+      throw new Error(`unexpected query ${method}`);
+    },
+  });
+
+  const active = reactive.signal(true);
+  const roots = reactive.signal([
+    {
+      rootId: 'root-a',
+      kind: 'local',
+      name: 'Host A',
+      connected: true,
+      endpoints: ['agent'],
+      admission: 'a1',
+    },
+  ]);
+
+  const catalog = createRootCatalog(active, roots, () => {});
+  await flush();
+
+  // Page 1 (32 sessions: s1..s32)
+  const page1Sessions = Array.from({ length: 32 }, (_, i) => session(`s${i + 1}`, 1000 - i));
+  stream.push({
     revision: 'rev-1',
+    sessions: page1Sessions,
+    needsYouCount: 0,
+    before: null,
     after: 'c1',
-    sessions: [session('s1', 100), session('s2', 90)],
   });
-  const extended = mergeRootCatalogPage(page1, {
+  await flush();
+  assert.equal(catalog.merged().rows.length, 32);
+
+  // User loads Page 2 (s33..s64)
+  catalog.more();
+  await flush();
+  assert.equal(listCalls.length, 1);
+  const page2Sessions = Array.from({ length: 32 }, (_, i) => session(`s${i + 33}`, 900 - i));
+  listResolver.resolve({
     revision: 'rev-1',
+    sessions: page2Sessions,
+    needsYouCount: 0,
+    before: 'c1',
     after: 'c2',
-    sessions: [session('s3', 80), session('s4', 70)],
   });
-  assert.deepEqual(
-    extended.sessions.map((s) => s.id),
-    ['s1', 's2', 's3', 's4'],
-  );
-  assert.equal(extended.fetchedCount, 4);
+  listResolver = null;
+  await flush();
+  assert.equal(catalog.merged().rows.length, 64);
 
-  // Live update refreshes head ordering while keeping tail rows mounted.
-  const afterUpdate = mergeRootCatalogHead(extended, {
+  // Live rev-2 arrives with brand-new X at #1 (shifting s32 onto Page 2, and deleting s64).
+  // While rev-2 Page 2 is still in flight, the previous complete 64-row rev-1 window MUST stay mounted!
+  const rev2Page1 = [session('X', 2000), ...page1Sessions.slice(0, 31)];
+  stream.push({
     revision: 'rev-2',
-    after: 'c1-v2',
-    sessions: [session('s2', 110), session('s1', 100)],
+    sessions: rev2Page1,
+    needsYouCount: 0,
+    before: null,
+    after: 'c1-r2',
   });
-  assert.deepEqual(
-    afterUpdate.sessions.map((s) => s.id),
-    ['s2', 's1', 's3', 's4'],
+  await flush();
+  assert.equal(catalog.merged().rows.length, 64, 'window must not shrink while rev-2 assembles');
+  assert.equal(
+    catalog.merged().rows[0].session.id,
+    's1',
+    'previous revision stays mounted until atomic swap',
   );
-  assert.equal(afterUpdate.fetchedCount, 2);
-  assert.equal(afterUpdate.headSize, 2);
+  assert.equal(listCalls.length, 2);
+  assert.equal(listCalls[1].revision, 'rev-2');
 
-  // A second consecutive live update keeps the preserved tail intact.
-  const afterSecondUpdate = mergeRootCatalogHead(afterUpdate, {
+  // If rev-2 Page 2 conflicts (agent_catalog_changed), old complete window STILL stays intact!
+  listResolver.reject(new Error('agent_catalog_changed'));
+  listResolver = null;
+  await flush();
+  assert.equal(catalog.merged().rows.length, 64);
+  assert.equal(catalog.merged().rows[0].session.id, 's1');
+
+  // rev-3 arrives and completes cleanly -> s32 is preserved at index 32 and deleted s64 is gone!
+  const rev3Page1 = [session('X', 2001), ...page1Sessions.slice(0, 31)];
+  stream.push({
     revision: 'rev-3',
-    after: 'c1-v3',
-    sessions: [session('s2', 120), session('s1', 100)],
+    sessions: rev3Page1,
+    needsYouCount: 0,
+    before: null,
+    after: 'c1-r3',
   });
-  assert.deepEqual(
-    afterSecondUpdate.sessions.map((s) => s.id),
-    ['s2', 's1', 's3', 's4'],
-  );
+  await flush();
+  const rev3Page2 = [page1Sessions[31], ...page2Sessions.slice(0, 31)]; // s32..s63 (s64 deleted)
+  listResolver.resolve({
+    revision: 'rev-3',
+    sessions: rev3Page2,
+    needsYouCount: 0,
+    before: 'c1-r3',
+    after: null,
+  });
+  listResolver = null;
+  await flush();
+
+  const ids = catalog.merged().rows.map((r) => r.session.id);
+  assert.equal(ids.length, 64);
+  assert.equal(ids[0], 'X');
+  assert.equal(ids[32], 's32', 'shifted row s32 must NOT disappear');
+  assert.equal(ids.includes('s64'), false, 'deleted tail row s64 must NOT linger');
+  reactive.dispose();
 });
 
-test('mergeRootCatalogHead deduplicates promoted tail sessions and never ghosts deleted head sessions', () => {
-  const page1 = mergeRootCatalogHead(undefined, {
-    revision: 'rev-1',
-    after: 'c1',
-    sessions: [session('s1'), session('s2')],
+test('createRootCatalog reconciles root topology incrementally without restarting untouched roots', async () => {
+  clientHandlers.clear();
+  const streamsA = [];
+  const streamsB = [];
+  let projectsReadsA = 0;
+
+  clientHandlers.set('root-a', {
+    subscribe: async () => {
+      const s = makeStream();
+      streamsA.push(s);
+      return s;
+    },
+    query: async (_endpoint, method) => {
+      if (method === 'projects') {
+        projectsReadsA += 1;
+        return { kind: 'projects', revision: 'p1', projects: [], next: null };
+      }
+      return { remotes: [], worktrees: [] };
+    },
   });
-  const extended = mergeRootCatalogPage(page1, {
-    revision: 'rev-1',
-    after: 'c2',
-    sessions: [session('s3'), session('s4')],
+  clientHandlers.set('root-b', {
+    subscribe: async () => {
+      const s = makeStream();
+      streamsB.push(s);
+      return s;
+    },
+    query: async (_endpoint, method) => {
+      if (method === 'projects') {
+        return { kind: 'projects', revision: 'p1', projects: [], next: null };
+      }
+      return { remotes: [], worktrees: [] };
+    },
   });
 
-  // s1 is deleted, so s3 slides into Page 1; s1 must not reappear in the tail and s3 must not duplicate.
-  const afterDelete = mergeRootCatalogHead(extended, {
-    revision: 'rev-2',
-    after: 'c1-v2',
-    sessions: [session('s2'), session('s3')],
-  });
-  assert.deepEqual(
-    afterDelete.sessions.map((s) => s.id),
-    ['s2', 's3', 's4'],
-  );
+  const active = reactive.signal(true);
+  const rootA = {
+    rootId: 'root-a',
+    kind: 'local',
+    name: 'Host A',
+    connected: true,
+    endpoints: ['agent'],
+    admission: 'a1',
+  };
+  const rootB = {
+    rootId: 'root-b',
+    kind: 'remote',
+    name: 'Host B',
+    connected: true,
+    endpoints: ['agent'],
+    admission: 'b1',
+  };
+  const roots = reactive.signal([rootA]);
 
-  // When all sessions now fit on Page 1 (after === null), the stale tail is dropped cleanly.
-  const collapsed = mergeRootCatalogHead(extended, {
-    revision: 'rev-3',
-    after: null,
-    sessions: [session('s2')],
-  });
-  assert.deepEqual(
-    collapsed.sessions.map((s) => s.id),
-    ['s2'],
-  );
-  assert.equal(collapsed.fetchedCount, 1);
-});
+  createRootCatalog(active, roots, () => {});
+  await flush();
+  assert.equal(streamsA.length, 1);
+  assert.equal(projectsReadsA, 1);
 
-test('mergeRootCatalogPage replaces stale preserved tail without duplicating sessions', () => {
-  const page1 = mergeRootCatalogHead(undefined, {
-    revision: 'rev-1',
-    after: 'c1',
-    sessions: [session('s1'), session('s2')],
-  });
-  const page2 = mergeRootCatalogPage(page1, {
-    revision: 'rev-1',
-    after: 'c2',
-    sessions: [session('s3'), session('s4')],
-  });
-  const page3 = mergeRootCatalogPage(page2, {
-    revision: 'rev-1',
-    after: 'c3',
-    sessions: [session('s5'), session('s6')],
-  });
+  // Adding root-b must NOT close or restart root-a!
+  roots.set([rootA, rootB]);
+  await flush();
+  assert.equal(streamsA.length, 1, 'root-a stream must not be restarted');
+  assert.equal(streamsA[0].closed, false);
+  assert.equal(projectsReadsA, 1, 'root-a projects must not be refetched');
+  assert.equal(streamsB.length, 1);
 
-  // Live update resets fetchedCount to 2 while preserving s3..s6.
-  const headUpdated = mergeRootCatalogHead(page3, {
-    revision: 'rev-2',
-    after: 'c1-v2',
-    sessions: [session('s1', 200), session('s2', 190)],
-  });
-  assert.equal(headUpdated.fetchedCount, 2);
-  assert.deepEqual(
-    headUpdated.sessions.map((s) => s.id),
-    ['s1', 's2', 's3', 's4', 's5', 's6'],
-  );
-
-  // Extending rev-2 fetches fresh Page 2 (s3, s4) and retains deduplicated Page 3 (s5, s6).
-  const refreshedPage2 = mergeRootCatalogPage(headUpdated, {
-    revision: 'rev-2',
-    after: 'c2-v2',
-    sessions: [session('s3', 85), session('s4', 75)],
-  });
-  assert.equal(refreshedPage2.fetchedCount, 4);
-  assert.deepEqual(
-    refreshedPage2.sessions.map((s) => s.id),
-    ['s1', 's2', 's3', 's4', 's5', 's6'],
-  );
-
-  // Reaching the end of the catalog (after === null) drops any remaining stale tail.
-  const terminal = mergeRootCatalogPage(refreshedPage2, {
-    revision: 'rev-2',
-    after: null,
-    sessions: [session('s5', 65)],
-  });
-  assert.equal(terminal.fetchedCount, 5);
-  assert.deepEqual(
-    terminal.sessions.map((s) => s.id),
-    ['s1', 's2', 's3', 's4', 's5'],
-  );
+  // Removing root-b closes only root-b, leaving root-a untouched.
+  roots.set([rootA]);
+  await flush();
+  assert.equal(streamsB[0].closed, true);
+  assert.equal(streamsA.length, 1);
+  assert.equal(streamsA[0].closed, false);
+  reactive.dispose();
 });

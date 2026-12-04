@@ -2612,6 +2612,7 @@
 		}
 		slot(id) {
 			if (this.closed) throw new Error("the app was disposed");
+			id >>>= 0;
 			const slot = this.slots[id & INDEX_MASK];
 			if (!slot || slot.refs === 0 || slot.generation !== id >>> INDEX_BITS) throw new ReferenceError("a browser value was released");
 			return slot;
@@ -2706,10 +2707,12 @@
 			return Object.fromEntries(Object.entries(wasm).map(([name, value]) => [name, typeof value === "function" && name !== "nsh_browser_trace" ? (...args) => this.boundary(() => value(...args), () => wasm.nsh_browser_trace()) : value]));
 		}
 		retain(id) {
+			id >>>= 0;
 			this.slot(id).refs++;
 			return id;
 		}
 		release(id) {
+			id >>>= 0;
 			if (this.closed || id < 4) return;
 			const slot = this.slot(id);
 			if (--slot.refs !== 0) return;
@@ -2872,7 +2875,7 @@
 							return this.put(description ?? String(value));
 						}
 						case 14: return this.slot(a).node ?? 0;
-						case 15: return this.put(this.nodes.get(a)?.deref() ?? null);
+						case 15: return this.put(this.nodes.get(a >>> 0)?.deref() ?? null);
 						case 16: return this.retain(a);
 						case 17:
 							this.release(a);
@@ -2923,10 +2926,10 @@
 							return identity;
 						}
 						case 34:
-							this.attach(this.get(a), b);
+							this.attach(this.get(a), b >>> 0);
 							return 0;
 						case 35:
-							this.settle(b, this.get(a));
+							this.settle(b >>> 0, this.get(a));
 							return 0;
 						case 36: {
 							const ErrorType = {
@@ -2949,7 +2952,7 @@
 							} catch {}
 							return this.put(message);
 						}
-						case 39: return this.put(this.makeNode(a, b !== 0));
+						case 39: return this.put(this.makeNode(a >>> 0, b !== 0));
 						case 42: {
 							const error = this.hasError ? this.error : new Error(text(b, c));
 							this.error = null;
@@ -2967,8 +2970,8 @@
 						case 46:
 							this.edges?.push([
 								a,
-								b,
-								c,
+								b >>> 0,
+								c >>> 0,
 								number >>> 0
 							]);
 							return 0;
@@ -2986,11 +2989,12 @@
 								packed = -1;
 							}
 							try {
-								if (packed !== a || packedMode !== number) {
+								const packedKey = a >>> 0;
+								if (packed !== packedKey || packedMode !== number) {
 									packed = -1;
 									packing = true;
 									packedLength = pack(v, number);
-									packed = a;
+									packed = packedKey;
 									packedMode = number;
 								}
 								if (packedLength > c) return -packedLength;

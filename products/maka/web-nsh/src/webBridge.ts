@@ -59,13 +59,15 @@ export async function browserStorageSet(
   value: string,
   session = false,
 ): Promise<void> {
-  if (!canCall()) return;
-  await nshHost.call('storageSet', { key, value, session });
+  if (!canCall()) throw new Error('Browser storage is unavailable.');
+  const ok = await nshHost.call('storageSet', { key, value, session });
+  if (ok === false) throw new Error('Could not write to browser storage.');
 }
 
 export async function browserStorageRemove(key: string, session = false): Promise<void> {
-  if (!canCall()) return;
-  await nshHost.call('storageRemove', { key, session });
+  if (!canCall()) throw new Error('Browser storage is unavailable.');
+  const ok = await nshHost.call('storageRemove', { key, session });
+  if (ok === false) throw new Error('Could not remove item from browser storage.');
 }
 
 export async function copyBrowserText(text: string): Promise<boolean> {

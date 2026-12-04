@@ -40,6 +40,8 @@ export type SessionDraftState = {
   text: string;
   attachments: DraftAttachmentLike[];
   quotes: unknown[];
+  mentions?: string[];
+  replyTo?: string | null;
 };
 
 export type SendOperationStatus =
@@ -91,7 +93,7 @@ export type SessionRpcAdapter = {
       utf8Attachments?: Record<string, string>;
       binaryAttachments?: Record<string, Uint8Array>;
       requestId?: string;
-      onPrepared?: (reference: unknown) => void;
+      onPrepared?: (reference: unknown) => void | Promise<void>;
     },
   ): Promise<MutationOperationReply>;
   readReceipt(reference: unknown): Promise<MutationOperationReply | null>;
@@ -190,6 +192,16 @@ export class SessionOperationStore {
           text: typeof parsed.draft.text === 'string' ? parsed.draft.text : '',
           attachments: Array.isArray(parsed.draft.attachments) ? parsed.draft.attachments : [],
           quotes: Array.isArray(parsed.draft.quotes) ? parsed.draft.quotes : [],
+          ...(Array.isArray(parsed.draft.mentions)
+            ? {
+                mentions: parsed.draft.mentions.filter(
+                  (entry): entry is string => typeof entry === 'string',
+                ),
+              }
+            : {}),
+          ...(typeof parsed.draft.replyTo === 'string' || parsed.draft.replyTo === null
+            ? { replyTo: parsed.draft.replyTo }
+            : {}),
         });
       }
       if (Array.isArray(parsed.sends)) {
@@ -204,8 +216,39 @@ export class SessionOperationStore {
     }
   }
 
-  private persist(authScope: string, authEpoch: number, rootId: string, sessionId: string) {
+  private isDraftEmpty(draft: SessionDraftState | undefined): boolean {
+    if (!draft) return true;
+    return (
+      !draft.text &&
+      draft.attachments.length === 0 &&
+      draft.quotes.length === 0 &&
+      (!draft.mentions || draft.mentions.length === 0) &&
+      !draft.replyTo
+    );
+  }
+
+  private async persistSnapshot(
+    authScope: string,
+    rootId: string,
+    sessionId: string,
+    draft: SessionDraftState | undefined,
+    sends: TrackedSendOperation[],
+  ): Promise<void> {
     if (!this.storage) return;
+    const key = this.storageKey(authScope, rootId, sessionId);
+    if (this.isDraftEmpty(draft) && sends.length === 0) {
+      await this.storage.remove(key);
+      return;
+    }
+    await this.storage.set(key, JSON.stringify({ draft, sends }));
+  }
+
+  private persist(
+    authScope: string,
+    authEpoch: number,
+    rootId: string,
+    sessionId: string,
+  ): Promise<void> {
     const skey = this.scopeKey(authScope, rootId, sessionId);
     const draft = this.drafts.get(skey);
     const sends = [...this.sends.values()].filter(
@@ -215,15 +258,7 @@ export class SessionOperationStore {
         item.sessionId === sessionId &&
         item.status !== 'settled',
     );
-    const key = this.storageKey(authScope, rootId, sessionId);
-    if (
-      (!draft || (!draft.text && draft.attachments.length === 0 && draft.quotes.length === 0)) &&
-      sends.length === 0
-    ) {
-      void this.storage.remove(key);
-      return;
-    }
-    void this.storage.set(key, JSON.stringify({ draft, sends }));
+    return this.persistSnapshot(authScope, rootId, sessionId, draft, sends);
   }
 
   private getOrInitDraft(skey: string): SessionDraftState {
@@ -264,6 +299,30 @@ export class SessionOperationStore {
           item.status !== 'settled',
       );
 
+    const cloneDraft = (draft: SessionDraftState): SessionDraftState => ({
+      revision: draft.revision,
+      text: draft.text,
+      attachments: [...draft.attachments],
+      quotes: [...draft.quotes],
+      ...(draft.mentions !== undefined ? { mentions: [...draft.mentions] } : {}),
+      ...(draft.replyTo !== undefined ? { replyTo: draft.replyTo } : {}),
+    });
+
+    const toClientSendOperation = (item: TrackedSendOperation) => ({
+      id: item.id,
+      host: { stateDomain: 'web', deployment: item.rootId, revision: 0 },
+      endpoint: 'agent',
+      method: 'send',
+      sessionId: item.sessionId,
+      correlation: {
+        draft: cloneDraft(item.draft),
+        selection: { ...item.selection },
+      },
+      abandoned: item.abandoned,
+      reference: item.reference ?? null,
+      receipt: item.receipt,
+    });
+
     const reconcileSend = async (
       record: TrackedSendOperation,
     ): Promise<MutationOperationReply | null> => {
@@ -272,16 +331,22 @@ export class SessionOperationStore {
       const observed = await rpc.readReceipt(record.reference);
       if (!observed) return null;
       if (observed.receipt.kind !== 'not_recorded') {
+        const nextStatus: SendOperationStatus = isTerminalConfirmedSuccess(observed.receipt)
+          ? 'settled'
+          : isTerminalConfirmedFailure(observed.receipt)
+            ? 'failed'
+            : 'unsettled';
+        const nextSends = pendingList()
+          .map((item) =>
+            item.id === record.id
+              ? { ...item, receipt: observed.receipt, status: nextStatus }
+              : item,
+          )
+          .filter((item) => item.status !== 'settled');
+        await this.persistSnapshot(authScope, rootId, sessionId, this.drafts.get(skey), nextSends);
         record.receipt = observed.receipt;
-        if (isTerminalConfirmedSuccess(observed.receipt)) {
-          record.status = 'settled';
-          this.sends.delete(record.id);
-        } else if (isTerminalConfirmedFailure(observed.receipt)) {
-          record.status = 'failed';
-        } else {
-          record.status = 'unsettled';
-        }
-        this.persist(authScope, authEpoch, rootId, sessionId);
+        record.status = nextStatus;
+        if (nextStatus === 'settled') this.sends.delete(record.id);
         return observed;
       }
       return observed;
@@ -291,7 +356,7 @@ export class SessionOperationStore {
       sessionId,
       loadDraft: async () => {
         await this.hydrate(authScope, authEpoch, rootId, sessionId);
-        return { ...this.getOrInitDraft(skey) };
+        return cloneDraft(this.getOrInitDraft(skey));
       },
       saveDraft: async (expectedRevision: number, edit: Record<string, unknown>) => {
         await this.hydrate(authScope, authEpoch, rootId, sessionId);
@@ -301,6 +366,18 @@ export class SessionOperationStore {
             `Draft revision conflict: expected ${expectedRevision}, actual ${cur.revision}`,
           );
         }
+        const mentions =
+          'mentions' in (edit ?? {})
+            ? Array.isArray(edit?.mentions)
+              ? edit.mentions.filter((entry): entry is string => typeof entry === 'string')
+              : undefined
+            : cur.mentions;
+        const replyTo =
+          'replyTo' in (edit ?? {})
+            ? typeof edit?.replyTo === 'string' || edit?.replyTo === null
+              ? edit.replyTo
+              : undefined
+            : cur.replyTo;
         const next: SessionDraftState = {
           revision: cur.revision + 1,
           text: typeof edit?.text === 'string' ? edit.text : cur.text,
@@ -308,10 +385,12 @@ export class SessionOperationStore {
             ? (edit.attachments as DraftAttachmentLike[])
             : cur.attachments,
           quotes: Array.isArray(edit?.quotes) ? edit.quotes : cur.quotes,
+          ...(mentions !== undefined ? { mentions: [...mentions] } : {}),
+          ...(replyTo !== undefined ? { replyTo } : {}),
         };
+        await this.persistSnapshot(authScope, rootId, sessionId, next, pendingList());
         this.drafts.set(skey, next);
-        this.persist(authScope, authEpoch, rootId, sessionId);
-        return { ...next };
+        return cloneDraft(next);
       },
       reserveSend: async (expectedRevision: number, selection: Record<string, unknown>) => {
         await this.hydrate(authScope, authEpoch, rootId, sessionId);
@@ -328,13 +407,8 @@ export class SessionOperationStore {
         if (existing) return existing.id;
 
         const opId = crypto.randomUUID();
-        const frozen: SessionDraftState = {
-          revision: cur.revision,
-          text: cur.text,
-          attachments: [...cur.attachments],
-          quotes: [...cur.quotes],
-        };
-        this.sends.set(opId, {
+        const frozen = cloneDraft(cur);
+        const record: TrackedSendOperation = {
           id: opId,
           authEpoch,
           rootId,
@@ -345,14 +419,21 @@ export class SessionOperationStore {
           receipt: null,
           abandoned: false,
           createdAt: Date.now(),
-        });
-        this.drafts.set(skey, {
+        };
+        const clearedDraft: SessionDraftState = {
           revision: cur.revision + 1,
           text: '',
           attachments: [],
           quotes: [],
-        });
-        this.persist(authScope, authEpoch, rootId, sessionId);
+          ...(cur.mentions !== undefined ? { mentions: [] } : {}),
+          ...(cur.replyTo !== undefined ? { replyTo: null } : {}),
+        };
+        await this.persistSnapshot(authScope, rootId, sessionId, clearedDraft, [
+          ...pendingList(),
+          record,
+        ]);
+        this.sends.set(opId, record);
+        this.drafts.set(skey, clearedDraft);
         return opId;
       },
       confirmSend: async (opId: string) => {
@@ -411,17 +492,33 @@ export class SessionOperationStore {
         if (record.draft.quotes.length > 0) {
           payload.quotes = record.draft.quotes;
         }
+        if (record.draft.mentions && record.draft.mentions.length > 0) {
+          payload.mentions = [...record.draft.mentions];
+        }
+        if (typeof record.draft.replyTo === 'string' && record.draft.replyTo.length > 0) {
+          payload.replyTo = record.draft.replyTo;
+        }
 
         const rpc = await getRpc();
         let wasPrepared = false;
         try {
           const reply = await rpc.mutateWithReceipt('agent', 'send', payload, {
             requestId: opId,
-            onPrepared: (reference) => {
+            onPrepared: async (reference) => {
+              const nextSends = pendingList().map((item) =>
+                item.id === opId ? { ...item, reference, status: 'dispatched' as const } : item,
+              );
+              // Persist prepared reference BEFORE allowing confirm on the wire.
+              await this.persistSnapshot(
+                authScope,
+                rootId,
+                sessionId,
+                this.drafts.get(skey),
+                nextSends,
+              );
               wasPrepared = true;
               record.reference = reference;
               record.status = 'dispatched';
-              this.persist(authScope, authEpoch, rootId, sessionId);
             },
           });
           record.reference = reply.reference ?? record.reference;
@@ -434,7 +531,7 @@ export class SessionOperationStore {
           } else {
             record.status = 'unsettled';
           }
-          this.persist(authScope, authEpoch, rootId, sessionId);
+          await this.persist(authScope, authEpoch, rootId, sessionId);
           return { operationId: opId, reply };
         } catch (cause) {
           if (cause instanceof HostMutationRejectedError) {
@@ -447,7 +544,7 @@ export class SessionOperationStore {
             };
             record.receipt = receipt;
             record.status = 'failed';
-            this.persist(authScope, authEpoch, rootId, sessionId);
+            await this.persist(authScope, authEpoch, rootId, sessionId);
             return {
               operationId: opId,
               reply: { reference: record.reference ?? opId, receipt },
@@ -456,29 +553,21 @@ export class SessionOperationStore {
           if (cause instanceof MutationUnsettledError) {
             if (cause.reference !== undefined) record.reference = cause.reference;
             record.status = 'unsettled';
-            this.persist(authScope, authEpoch, rootId, sessionId);
+            await this.persist(authScope, authEpoch, rootId, sessionId);
             throw cause;
           }
           if (wasPrepared || cause instanceof HostOfflineError) {
             if (wasPrepared) {
               record.status = 'unsettled';
             }
-            this.persist(authScope, authEpoch, rootId, sessionId);
+            await this.persist(authScope, authEpoch, rootId, sessionId);
           }
           throw cause;
         }
       },
       pending: async () => {
         await this.hydrate(authScope, authEpoch, rootId, sessionId);
-        return pendingList().map((item) => ({
-          id: item.id,
-          method: 'send',
-          sessionId: item.sessionId,
-          draft: { ...item.draft },
-          receipt: item.receipt,
-          abandoned: item.abandoned,
-          createdAt: item.createdAt,
-        }));
+        return pendingList().map(toClientSendOperation);
       },
       retrySend: async (opId: string, selection: Record<string, unknown>) => {
         await this.hydrate(authScope, authEpoch, rootId, sessionId);
@@ -498,20 +587,22 @@ export class SessionOperationStore {
           );
         }
         const newId = crypto.randomUUID();
-        this.sends.delete(opId);
-        this.sends.set(newId, {
+        const nextRecord: TrackedSendOperation = {
           id: newId,
           authEpoch,
           rootId,
           sessionId,
-          draft: { ...prev.draft },
+          draft: cloneDraft(prev.draft),
           selection: selection && typeof selection === 'object' ? { ...selection } : prev.selection,
           status: 'reserved',
           receipt: null,
           abandoned: false,
           createdAt: Date.now(),
-        });
-        this.persist(authScope, authEpoch, rootId, sessionId);
+        };
+        const nextSends = [...pendingList().filter((item) => item.id !== opId), nextRecord];
+        await this.persistSnapshot(authScope, rootId, sessionId, this.drafts.get(skey), nextSends);
+        this.sends.delete(opId);
+        this.sends.set(newId, nextRecord);
         return newId;
       },
       restoreSend: async (opId: string, expectedRevision: number) => {
@@ -532,15 +623,14 @@ export class SessionOperationStore {
           );
         }
         const restored: SessionDraftState = {
+          ...cloneDraft(record.draft),
           revision: cur.revision + 1,
-          text: record.draft.text,
-          attachments: [...record.draft.attachments],
-          quotes: [...record.draft.quotes],
         };
+        const nextSends = pendingList().filter((item) => item.id !== opId);
+        await this.persistSnapshot(authScope, rootId, sessionId, restored, nextSends);
         this.drafts.set(skey, restored);
         this.sends.delete(opId);
-        this.persist(authScope, authEpoch, rootId, sessionId);
-        return { ...restored };
+        return cloneDraft(restored);
       },
       dismissSend: async (opId: string) => {
         await this.hydrate(authScope, authEpoch, rootId, sessionId);
@@ -551,8 +641,15 @@ export class SessionOperationStore {
           record.rootId === rootId &&
           record.sessionId === sessionId
         ) {
+          const nextSends = pendingList().filter((item) => item.id !== opId);
+          await this.persistSnapshot(
+            authScope,
+            rootId,
+            sessionId,
+            this.drafts.get(skey),
+            nextSends,
+          );
           this.sends.delete(opId);
-          this.persist(authScope, authEpoch, rootId, sessionId);
         }
       },
       sendDelivery: async (opId: string) => {
@@ -598,18 +695,13 @@ export class SessionOperationStore {
         if (record.status !== 'reserved') {
           throw new Error('Cannot abandon a send operation after preparation.');
         }
+        const nextSends = pendingList().map((item) =>
+          item.id === opId ? { ...item, abandoned: true, status: 'abandoned' as const } : item,
+        );
+        await this.persistSnapshot(authScope, rootId, sessionId, this.drafts.get(skey), nextSends);
         record.abandoned = true;
         record.status = 'abandoned';
-        this.persist(authScope, authEpoch, rootId, sessionId);
-        return {
-          id: record.id,
-          method: 'send',
-          sessionId: record.sessionId,
-          draft: { ...record.draft },
-          receipt: record.receipt,
-          abandoned: true,
-          createdAt: record.createdAt,
-        };
+        return toClientSendOperation(record);
       },
       findUpload: async (opId: string) => {
         return this.uploads.get(skey)?.get(opId) ?? null;

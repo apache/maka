@@ -192,12 +192,18 @@ export default function App() {
   };
 
   const handleSignOut = () => {
-    void webHostRuntime.signOut().then(() => {
-      if (!alive) return;
-      authError.set('');
-      surface.set('chat');
-      void replaceBrowserHash('');
-    });
+    void webHostRuntime
+      .signOut()
+      .then(() => {
+        if (!alive) return;
+        authError.set('');
+        surface.set('chat');
+        void replaceBrowserHash('');
+      })
+      .catch((cause) => {
+        if (!alive) return;
+        authError.set(cause instanceof Error ? cause.message : String(cause));
+      });
   };
 
   const consoleSections = (): {

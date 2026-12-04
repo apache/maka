@@ -24,6 +24,7 @@ import { collectCapturedFile } from '../src/lib/fileCapture.ts';
 import { SessionOperationStore } from '../src/lib/sessionOperations.ts';
 import {
   encodeFrame,
+  FrameDecoder,
   HostMutationRejectedError,
   MakaWebRpcClient,
   MutationUnsettledError,
@@ -293,7 +294,7 @@ test('SessionOperationStore preserves draft & unsettled send across drop, reconc
       }
       sendCalls += 1;
       lastSendPayload = input;
-      options?.onPrepared?.(preparedRef);
+      await options?.onPrepared?.(preparedRef);
       throw new MutationUnsettledError('connection dropped after confirm', preparedRef);
     },
     async readReceipt(ref) {
@@ -374,11 +375,218 @@ test('SessionOperationStore preserves draft & unsettled send across drop, reconc
   const pending = await reopened.pending();
   assert.equal(pending.length, 1);
   assert.equal(pending[0].id, opId);
-  assert.equal(pending[0].draft.text, 'hello with file');
+  assert.equal(pending[0].endpoint, 'agent');
+  assert.equal(pending[0].method, 'send');
+  assert.equal(pending[0].correlation.draft.text, 'hello with file');
+  assert.deepEqual(pending[0].correlation.selection, { mode: 'workspace_write' });
+  assert.deepEqual(pending[0].reference, preparedRef);
 
   const reconciled = await reopened.confirmSend(opId);
   assert.equal(sendCalls, 1, 'must NOT dispatch a duplicate send');
   assert.equal(receiptQueries, 1, 'must observe original receipt');
   assert.equal(reconciled.reply.receipt.outcome.result.value.runId, 'run-1');
   assert.deepEqual(await reopened.pending(), []);
+});
+
+test('FrameDecoder handles split 4-byte length headers, coalesced frames, and large 16 KiB fragmented payloads', () => {
+  const decoder = new FrameDecoder();
+  const largeText = 'x'.repeat(512 * 1024);
+  const frame1 = encodeFrame({ kind: 'large', text: largeText });
+  const frame2 = encodeFrame({ kind: 'small', ok: true });
+  const combined = new Uint8Array(frame1.byteLength + frame2.byteLength);
+  combined.set(frame1, 0);
+  combined.set(frame2, frame1.byteLength);
+
+  // Split right inside the 4-byte length header (2 + 2 bytes), then 16 KiB chunks.
+  const out = [];
+  out.push(...decoder.push(combined.subarray(0, 2)));
+  out.push(...decoder.push(combined.subarray(2, 4)));
+  for (let off = 4; off < combined.byteLength; off += 16 * 1024) {
+    out.push(
+      ...decoder.push(combined.subarray(off, Math.min(off + 16 * 1024, combined.byteLength))),
+    );
+  }
+  assert.equal(out.length, 2);
+  assert.equal(out[0].kind, 'large');
+  assert.equal(out[0].text.length, largeText.length);
+  assert.deepEqual(out[1], { kind: 'small', ok: true });
+});
+
+test('openSubscription enforces 1-to-1 wire pull backpressure and propagates normal finished EOF to collectCapturedFile', async () => {
+  const raw = new TextEncoder().encode('alpha\nbeta\n');
+  const digest = contentDigest(raw);
+  const version = contentDigest(new TextEncoder().encode('v2'));
+  const fileParts = [
+    { kind: 'begin', version, digest, bytes: raw.byteLength, content: { kind: 'text' } },
+    { kind: 'chunk', offset: 0, data: bytesToBase64(raw) },
+    { kind: 'end', version, digest, bytes: raw.byteLength },
+  ];
+  let pullCount = 0;
+  let partIdx = 0;
+
+  const tickets = {
+    async requestWebTicket() {
+      return { status: 'ready', websocketPath: '/ws?ticket=sub-eof' };
+    },
+  };
+  const client = await MakaWebRpcClient.connect(tickets, 'root-1', {
+    origin: 'http://127.0.0.1:3341',
+    createWebSocket: () =>
+      new MockWebSocket((msg, sock) => {
+        if (msg.request?.kind === 'connect') {
+          sock.deliver({
+            kind: 'connected',
+            value: {
+              version: msg.version,
+              epoch: 1,
+              session: 'sess-anchor',
+              source: { stateDomain: 'web', deployment: 'd1', revision: 1 },
+              consumers: { agent: 'c-agent' },
+              catalogue: { endpoints: { agent: { registration_epoch: 1 } } },
+            },
+          });
+        } else if (msg.request?.kind === 'call') {
+          sock.deliver({ kind: 'accepted' });
+        } else if (msg.endpoint === 'agent' && msg.method === 'readFile') {
+          // Wait for descriptor frame
+        } else if (typeof msg === 'object' && !('kind' in msg) && !('endpoint' in msg)) {
+          sock.deliver({ kind: 'ready' });
+          sock.deliver({ kind: 'subscribed' });
+        } else if (msg.kind === 'pull') {
+          pullCount += 1;
+          if (partIdx < fileParts.length) {
+            sock.deliver({ kind: 'item', value: fileParts[partIdx++] });
+          } else {
+            sock.deliver({ kind: 'finished', result: { Ok: null } });
+          }
+        }
+      }),
+  });
+
+  const sub = await client.openSubscription('agent', 'readFile', { path: 'a.txt' });
+  // Before consumer calls next(), ZERO pull frames may be sent to Host.
+  await Promise.resolve();
+  assert.equal(pullCount, 0);
+
+  const file = await collectCapturedFile(sub);
+  assert.equal(file.originalText(), 'alpha\nbeta\n');
+  assert.equal(pullCount, 4, 'expected 3 items + 1 EOF pull');
+  client.close();
+});
+
+test('openMutation cancel before first next() aborts without sending confirm', async () => {
+  const wireKinds = [];
+  const tickets = {
+    async requestWebTicket() {
+      return { status: 'ready', websocketPath: '/ws?ticket=mut-cancel' };
+    },
+  };
+  const client = await MakaWebRpcClient.connect(tickets, 'root-1', {
+    origin: 'http://127.0.0.1:3341',
+    createWebSocket: () =>
+      new MockWebSocket((msg, sock) => {
+        if (msg.request?.kind === 'connect') {
+          sock.deliver({
+            kind: 'connected',
+            value: {
+              version: msg.version,
+              epoch: 1,
+              session: 'sess-anchor',
+              source: { stateDomain: 'web', deployment: 'd1', revision: 1 },
+              consumers: { agent: 'c-agent' },
+              catalogue: { endpoints: { agent: { registration_epoch: 1 } } },
+            },
+          });
+        } else if (msg.request?.kind === 'call') {
+          sock.deliver({ kind: 'accepted' });
+        } else if (typeof msg === 'object' && !('kind' in msg) && !('endpoint' in msg)) {
+          sock.deliver({ kind: 'ready' });
+          sock.deliver({ kind: 'prepared', reference: { op: 'prep-cancel-1' } });
+        } else if (msg.kind) {
+          wireKinds.push(msg.kind);
+        }
+      }),
+  });
+
+  const handle = await client.openMutation('agent', 'askQuickQuestion', { question: 'hi' });
+  handle.cancel();
+  const ev = await handle.next();
+  assert.deepEqual(ev, { kind: 'not_dispatched' });
+  assert.equal(wireKinds.includes('confirm'), false, 'must never confirm after pre-confirm cancel');
+  assert.equal(wireKinds.includes('cancel'), true);
+  client.close();
+});
+
+test('SessionOperationStore preserves Room mentions and replyTo and refuses to confirm when storage fails', async () => {
+  const kv = new Map();
+  let failStorage = false;
+  const storage = {
+    get: async (k) => kv.get(k) ?? null,
+    set: async (k, v) => {
+      if (failStorage) throw new Error('QuotaExceededError');
+      kv.set(k, v);
+    },
+    remove: async (k) => {
+      if (failStorage) throw new Error('StorageRemoveError');
+      kv.delete(k);
+    },
+  };
+
+  let sentPayload = null;
+  let confirmReached = false;
+  const rpc = {
+    async mutateWithReceipt(_endpoint, _method, input, options) {
+      sentPayload = input;
+      await options?.onPrepared?.({ op: 'room-ref-1' });
+      confirmReached = true;
+      return {
+        reference: { op: 'room-ref-1' },
+        receipt: {
+          kind: 'recorded',
+          outcome: { kind: 'returned', result: { kind: 'success', value: { ok: true } } },
+        },
+      };
+    },
+    async readReceipt() {
+      return null;
+    },
+  };
+
+  const store = new SessionOperationStore(storage);
+  const scope = store.createSessionScope({
+    authScope: 'user-r',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'room-1',
+    getRpc: async () => rpc,
+  });
+
+  const saved = await scope.saveDraft(0, {
+    text: '@alice check this',
+    mentions: ['session-alice'],
+    replyTo: 'msg-99',
+  });
+  assert.deepEqual(saved.mentions, ['session-alice']);
+  assert.equal(saved.replyTo, 'msg-99');
+
+  // If storage refuses writes, saveDraft rejects without mutating revision.
+  failStorage = true;
+  await assert.rejects(scope.saveDraft(1, { text: 'lost' }), /QuotaExceededError/);
+  assert.equal((await scope.loadDraft()).revision, 1);
+
+  failStorage = false;
+  const opId = await scope.reserveSend(1, { delivery: 'queue' });
+
+  // If persisting prepared reference fails, confirmSend rejects BEFORE confirm is sent.
+  failStorage = true;
+  await assert.rejects(scope.confirmSend(opId), /QuotaExceededError/);
+  assert.equal(confirmReached, false, 'must abort before sending confirm when persistence fails');
+
+  // Once storage works again, confirmSend includes mentions & replyTo in agent:send payload.
+  failStorage = false;
+  await scope.confirmSend(opId);
+  assert.equal(confirmReached, true);
+  assert.deepEqual(sentPayload.mentions, ['session-alice']);
+  assert.equal(sentPayload.replyTo, 'msg-99');
+  assert.equal(sentPayload.delivery, 'queue');
 });

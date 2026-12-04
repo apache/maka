@@ -107,21 +107,13 @@ export async function createHost(player) {
         }
         case 'storageSet': {
           const store = args?.session ? sessionStorage : localStorage;
-          try {
-            store.setItem(String(args?.key || ''), String(args?.value ?? ''));
-            return true;
-          } catch {
-            return false;
-          }
+          store.setItem(String(args?.key || ''), String(args?.value ?? ''));
+          return true;
         }
         case 'storageRemove': {
           const store = args?.session ? sessionStorage : localStorage;
-          try {
-            store.removeItem(String(args?.key || ''));
-            return true;
-          } catch {
-            return false;
-          }
+          store.removeItem(String(args?.key || ''));
+          return true;
         }
         case 'copyText': {
           const text = String(args?.text ?? '');
