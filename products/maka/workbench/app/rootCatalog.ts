@@ -28,6 +28,7 @@ import type {
 import {
   mirrorPage,
   type MirrorProjects,
+  type MirrorReply,
   type MirrorSessions,
 } from '../../../../plugins/shared/makaServer';
 import { readMirror, rootClient, type RootSubscription } from './rootClient';
@@ -44,78 +45,15 @@ import {
 import { errorMessage, UiError } from './text';
 
 const PAGE_SIZE = 32;
-export type RootCatalogWindow = {
+type Window = {
   page: { revision: string; after: string | null };
   sessions: CatalogSession[];
-  /** Number of leading sessions fetched authoritatively for `page.revision`. */
-  fetchedCount: number;
-  /** Number of sessions belonging to the head page of `page.revision`. */
-  headSize: number;
 };
-
-/**
- * Merges a fresh head-page update from the live catalog subscription while preserving
- * already-loaded tail pages beyond Page 1, avoiding unmount/remount storms and redundant
- * `agent:list` fetches on every revision bump.
- */
-export function mergeRootCatalogHead(
-  previous: RootCatalogWindow | undefined,
-  page: { revision: string; after: string | null; sessions: CatalogSession[] },
-): RootCatalogWindow {
-  if (!previous || page.after === null || previous.sessions.length <= previous.headSize) {
-    return {
-      page,
-      sessions: page.sessions,
-      fetchedCount: page.sessions.length,
-      headSize: page.sessions.length,
-    };
-  }
-  const headIds = new Set(page.sessions.map((session) => session.id));
-  const preservedTail = previous.sessions
-    .slice(previous.headSize)
-    .filter((session) => !headIds.has(session.id));
-  return {
-    page,
-    sessions: preservedTail.length > 0 ? [...page.sessions, ...preservedTail] : page.sessions,
-    fetchedCount: page.sessions.length,
-    headSize: page.sessions.length,
-  };
-}
-
-/**
- * Appends an authoritative `after` page onto the current revision prefix while retaining
- * any deduplicated tail pages that still follow `next` when `next.after !== null`.
- */
-export function mergeRootCatalogPage(
-  previous: RootCatalogWindow,
-  next: { revision: string; after: string | null; sessions: CatalogSession[] },
-): RootCatalogWindow {
-  const authoritative = [...previous.sessions.slice(0, previous.fetchedCount), ...next.sessions];
-  if (next.after === null || previous.sessions.length <= previous.fetchedCount) {
-    return {
-      page: next,
-      sessions: authoritative,
-      fetchedCount: authoritative.length,
-      headSize: previous.headSize,
-    };
-  }
-  const authIds = new Set(authoritative.map((session) => session.id));
-  const remainingTail = previous.sessions
-    .slice(previous.fetchedCount)
-    .filter((session) => !authIds.has(session.id));
-  return {
-    page: next,
-    sessions: remainingTail.length > 0 ? [...authoritative, ...remainingTail] : authoritative,
-    fetchedCount: authoritative.length,
-    headSize: previous.headSize,
-  };
-}
-
-type Window = RootCatalogWindow;
 type RootRead = {
   root: RootInfo;
   filter: AgentSessionFilter;
   mirrored: boolean;
+  topologyKey: string;
   stream?: RootSubscription<AgentSessionPage>;
   window?: Window;
   mirrorCursor?: unknown | null;
@@ -212,9 +150,12 @@ export function createRootCatalog(
       }));
   };
 
-  const loadMirrored = async (read: RootRead) => {
+  const loadMirrored = async (
+    read: RootRead,
+    readProjects: () => Promise<MirrorReply> = () => readMirror({ kind: 'projects' }),
+  ) => {
     try {
-      const projectsReply = await readMirror({ kind: 'projects' });
+      const projectsReply = await readProjects();
       if (!owns(read)) return;
       const projectNames = new Map<string, string>();
       const mirroredProjects: CatalogProject[] = [];
@@ -254,12 +195,7 @@ export function createRootCatalog(
         if (!owns(read)) return;
       }
       if (result.reply.kind !== 'ready') {
-        read.window = {
-          page: { revision: 'mirror', after: null },
-          sessions: [],
-          fetchedCount: 0,
-          headSize: 0,
-        };
+        read.window = { page: { revision: 'mirror', after: null }, sessions: [] };
         publish();
         return;
       }
@@ -271,8 +207,6 @@ export function createRootCatalog(
       read.window = {
         page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
         sessions,
-        fetchedCount: sessions.length,
-        headSize: sessions.length,
       };
       read.catalogError = undefined;
     } catch (reason) {
@@ -297,9 +231,52 @@ export function createRootCatalog(
         if (!owns(read)) return;
         if (page === null) throw new UiError('Conversation updates ended. Refresh to reconnect.');
         if (read.window?.page.revision === page.revision) continue;
-        read.window = mergeRootCatalogHead(read.window, page);
+        // Assemble the currently visible page range on this single revision before replacing
+        // the mounted window, re-checking the live window count after every await so an
+        // in-flight extension on the previous revision cannot cause a shrink on swap.
+        const targetCount = () =>
+          read.window ? Math.min(extent(), read.window.sessions.length) : PAGE_SIZE;
+        let tail = page;
+        const rows = new Map(page.sessions.map((session) => [session.id, session]));
+        const seenCursors = new Set<string>();
+        let conflicted = false;
+        while (rows.size < targetCount() && tail.after) {
+          const cursor = tail.after;
+          try {
+            const next = await rootClient(read.root.rootId).query(
+              'agent',
+              'list',
+              listInput(read.filter, { kind: 'after', revision: page.revision, cursor }),
+            );
+            if (!owns(read)) return;
+            if (next.revision !== page.revision) {
+              conflicted = true;
+              break;
+            }
+            if (
+              next.sessions.length === 0 ||
+              next.after === cursor ||
+              (next.after && seenCursors.has(next.after))
+            ) {
+              throw new UiError('Conversation paging did not advance. Refresh to continue.');
+            }
+            seenCursors.add(cursor);
+            tail = next;
+            for (const session of next.sessions) rows.set(session.id, session);
+          } catch (reason) {
+            if (!owns(read)) return;
+            if (errorMessage(reason).endsWith('agent_catalog_changed')) {
+              conflicted = true;
+              break;
+            }
+            throw reason;
+          }
+        }
+        if (conflicted) continue;
+        read.window = { page: tail, sessions: [...rows.values()] };
         read.catalogError = undefined;
-        read.cursors.clear();
+        read.cursors = seenCursors;
+        read.superseded = undefined;
         publish();
       }
     } catch (reason) {
@@ -315,16 +292,11 @@ export function createRootCatalog(
     }
   };
 
-  const clear = () => {
-    for (const read of sources.values()) {
-      const stream = read.stream;
-      read.stream = undefined;
-      void close(stream);
-    }
-    sources.clear();
+  const stopRead = (read: RootRead) => {
+    const stream = read.stream;
+    read.stream = undefined;
+    void close(stream);
   };
-
-  let lastTopologyKey = '';
 
   effect(() => {
     const version = restart();
@@ -338,38 +310,53 @@ export function createRootCatalog(
             (root) => !root.connected && root.mirrored && root.state !== 'reconnecting',
           )
         : [];
-    const topologyKey = JSON.stringify([
-      version,
-      isActive,
-      currentFilter,
-      connected.map((root) => [root.rootId, root.admission ?? '', root.endpoints]),
-      mirrored.map((root) => root.rootId),
-    ]);
-    if (topologyKey === lastTopologyKey) return;
-    lastTopologyKey = topologyKey;
-    clear();
+    const desired = new Map<string, { key: string; root: RootInfo; mirrored: boolean }>();
     for (const root of connected) {
-      const read: RootRead = {
+      desired.set(root.rootId, {
+        key: JSON.stringify([version, currentFilter, false, root.admission ?? '', root.endpoints]),
         root,
-        filter: currentFilter,
         mirrored: false,
-        cursors: new Set(),
-      };
-      sources.set(root.rootId, read);
-      void watch(read);
-      if (currentFilter === 'all') void loadProjects(read);
+      });
     }
     for (const root of mirrored) {
-      const read: RootRead = {
+      desired.set(root.rootId, {
+        key: JSON.stringify([version, currentFilter, true]),
         root,
-        filter: currentFilter,
         mirrored: true,
+      });
+    }
+    let changed = false;
+    for (const [rootId, existing] of [...sources.entries()]) {
+      const next = desired.get(rootId);
+      if (!next || next.key !== existing.topologyKey) {
+        sources.delete(rootId);
+        stopRead(existing);
+        changed = true;
+      } else {
+        existing.root = next.root;
+      }
+    }
+    let batchProjects: Promise<MirrorReply> | null = null;
+    const readBatchProjects = () => (batchProjects ??= readMirror({ kind: 'projects' }));
+    for (const [rootId, entry] of desired) {
+      if (sources.has(rootId)) continue;
+      const read: RootRead = {
+        root: entry.root,
+        filter: currentFilter,
+        mirrored: entry.mirrored,
+        topologyKey: entry.key,
         cursors: new Set(),
       };
-      sources.set(root.rootId, read);
-      void loadMirrored(read);
+      sources.set(rootId, read);
+      if (entry.mirrored) {
+        void loadMirrored(read, readBatchProjects);
+      } else {
+        void watch(read);
+        if (currentFilter === 'all') void loadProjects(read);
+      }
+      changed = true;
     }
-    change.update((value) => value + 1);
+    if (changed) change.update((value) => value + 1);
   });
 
   const extend = async (read: RootRead) => {
@@ -388,24 +375,16 @@ export function createRootCatalog(
         if (!current()) return;
         if (reply.kind !== 'ready') {
           read.mirrorCursor = null;
-          read.window = {
-            page: { revision: 'mirror', after: null },
-            sessions: previous.sessions,
-            fetchedCount: previous.sessions.length,
-            headSize: previous.headSize,
-          };
+          read.window = { page: { revision: 'mirror', after: null }, sessions: previous.sessions };
           return;
         }
         const value = reply.value as MirrorSessions;
         read.mirrorCursor = value.nextCursor;
         const base = restarted ? [] : previous.sessions;
         const added = toMirroredSessions(read, value.sessions, base.length);
-        const sessions = [...base, ...added];
         read.window = {
           page: { revision: 'mirror', after: value.nextCursor != null ? 'mirror' : null },
-          sessions,
-          fetchedCount: sessions.length,
-          headSize: restarted ? added.length : previous.headSize,
+          sessions: [...base, ...added],
         };
       } catch (reason) {
         if (current()) read.catalogError = reason;
@@ -434,7 +413,7 @@ export function createRootCatalog(
       )
         throw new UiError('Conversation paging did not advance. Refresh to continue.');
       read.cursors.add(cursor);
-      read.window = mergeRootCatalogPage(previous, next);
+      read.window = { page: next, sessions: [...previous.sessions, ...next.sessions] };
     } catch (reason) {
       if (!current()) return;
       if (errorMessage(reason).endsWith('agent_catalog_changed')) read.superseded = previous;

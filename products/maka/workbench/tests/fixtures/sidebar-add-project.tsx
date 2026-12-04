@@ -103,6 +103,7 @@ function Fixture() {
     needsYouCount: () => 0,
     hasMore: () => false,
     loading: () => false,
+    waitingForRevision: () => false,
     error: () => '',
     projectError: () => '',
     setScope: (next) => scope.set(next),

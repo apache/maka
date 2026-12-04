@@ -140,37 +140,119 @@ export function splitUtf8Chunks(
  * WebSocket binary chunk boundaries (split or coalesced).
  */
 export class FrameDecoder {
-  private buffer = new Uint8Array(0);
+  private chunks: Uint8Array[] = [];
+  private headIndex = 0;
+  private headOffset = 0;
+  private bufferedBytes = 0;
+
+  private reset() {
+    this.chunks = [];
+    this.headIndex = 0;
+    this.headOffset = 0;
+    this.bufferedBytes = 0;
+  }
+
+  private compact() {
+    if (this.headIndex === 0) return;
+    if (this.headIndex >= this.chunks.length) {
+      this.chunks = [];
+    } else {
+      this.chunks = this.chunks.slice(this.headIndex);
+    }
+    this.headIndex = 0;
+  }
+
+  private peekUint32BE(): number {
+    const first = this.chunks[this.headIndex]!;
+    const avail = first.byteLength - this.headOffset;
+    if (avail >= 4) {
+      return new DataView(first.buffer, first.byteOffset + this.headOffset, 4).getUint32(0, false);
+    }
+    const header = new Uint8Array(4);
+    let copied = 0;
+    let idx = this.headIndex;
+    let off = this.headOffset;
+    while (copied < 4) {
+      const part = this.chunks[idx]!;
+      const take = Math.min(4 - copied, part.byteLength - off);
+      header.set(part.subarray(off, off + take), copied);
+      copied += take;
+      idx += 1;
+      off = 0;
+    }
+    return new DataView(header.buffer).getUint32(0, false);
+  }
+
+  private skipBytes(count: number) {
+    let remaining = count;
+    while (remaining > 0) {
+      const first = this.chunks[this.headIndex]!;
+      const avail = first.byteLength - this.headOffset;
+      if (remaining < avail) {
+        this.headOffset += remaining;
+        this.bufferedBytes -= remaining;
+        return;
+      }
+      remaining -= avail;
+      this.bufferedBytes -= avail;
+      this.headIndex += 1;
+      this.headOffset = 0;
+    }
+  }
+
+  private takeBytes(count: number): Uint8Array {
+    if (count === 0) return new Uint8Array(0);
+    const first = this.chunks[this.headIndex]!;
+    const avail = first.byteLength - this.headOffset;
+    if (avail >= count) {
+      const slice = first.subarray(this.headOffset, this.headOffset + count);
+      if (avail === count) {
+        this.headIndex += 1;
+        this.headOffset = 0;
+      } else {
+        this.headOffset += count;
+      }
+      this.bufferedBytes -= count;
+      return slice;
+    }
+    const out = new Uint8Array(count);
+    let written = 0;
+    while (written < count) {
+      const part = this.chunks[this.headIndex]!;
+      const partAvail = part.byteLength - this.headOffset;
+      const take = Math.min(count - written, partAvail);
+      out.set(part.subarray(this.headOffset, this.headOffset + take), written);
+      written += take;
+      this.bufferedBytes -= take;
+      if (take === partAvail) {
+        this.headIndex += 1;
+        this.headOffset = 0;
+      } else {
+        this.headOffset += take;
+      }
+    }
+    return out;
+  }
 
   push(chunk: Uint8Array): unknown[] {
     if (chunk.byteLength > 0) {
-      const merged = new Uint8Array(this.buffer.byteLength + chunk.byteLength);
-      merged.set(this.buffer, 0);
-      merged.set(chunk, this.buffer.byteLength);
-      this.buffer = merged;
+      this.chunks.push(chunk);
+      this.bufferedBytes += chunk.byteLength;
     }
 
     const frames: unknown[] = [];
-    let offset = 0;
-    while (this.buffer.byteLength - offset >= 4) {
-      const view = new DataView(
-        this.buffer.buffer,
-        this.buffer.byteOffset + offset,
-        this.buffer.byteLength - offset,
-      );
-      const length = view.getUint32(0, false);
+    while (this.bufferedBytes >= 4) {
+      const length = this.peekUint32BE();
       if (length > MAX_FRAME_BYTES) {
-        this.buffer = new Uint8Array(0);
+        this.reset();
         throw new Error(`RPC frame length ${length} exceeds limit`);
       }
-      if (this.buffer.byteLength - offset - 4 < length) break;
-      const body = this.buffer.subarray(offset + 4, offset + 4 + length);
+      if (this.bufferedBytes - 4 < length) break;
+      this.skipBytes(4);
+      const body = this.takeBytes(length);
       frames.push(JSON.parse(textDecoder.decode(body)));
-      offset += 4 + length;
     }
-    if (offset > 0) {
-      this.buffer = this.buffer.slice(offset);
-    }
+    if (frames.length > 0) this.compact();
     return frames;
   }
 }
@@ -232,11 +314,19 @@ interface HostResponseEnvelope {
   reason?: string;
 }
 
+export type OperationCleanup =
+  | { kind: 'unconfirmed' }
+  | { kind: 'confirmed' }
+  | { kind: 'failed'; diagnostic: string };
+
+type WireCleanup = { Ok: null } | { Err: string };
+
 interface TransportReply {
   kind: string;
   value?: unknown;
   reference?: unknown;
   result?: { Ok: unknown } | { Err: string };
+  cleanup?: WireCleanup;
   reply?: {
     reference?: unknown;
     receipt:
@@ -252,11 +342,46 @@ interface TransportReply {
             | { kind: 'not_executed'; proof?: unknown }
             | { kind: 'unresolved' }
             | { kind: 'unknown'; diagnostic: string };
+          cleanup?: OperationCleanup;
         }
       | { kind: 'not_recorded' }
       | { kind: 'unavailable'; diagnostic: string };
   };
   reason?: string;
+}
+
+function extractWireCleanup(cleanup: WireCleanup | undefined): {
+  confirmed: boolean;
+  error: string | null;
+} {
+  if (!cleanup || typeof cleanup !== 'object') return { confirmed: false, error: null };
+  if ('Err' in cleanup) return { confirmed: false, error: cleanup.Err };
+  if ('Ok' in cleanup) return { confirmed: true, error: null };
+  return { confirmed: false, error: null };
+}
+
+export interface MutationExecutionResult {
+  reply: MutationOperationReply;
+  cleanupError: string | null;
+  wireCleanupError: string | null;
+  wireCleanupConfirmed: boolean;
+}
+
+function inspectWireCleanup(
+  reply: MutationOperationReply,
+  wireCleanup: WireCleanup | undefined,
+): MutationExecutionResult {
+  const wire = extractWireCleanup(wireCleanup);
+  const receiptCleanupError =
+    reply.receipt.kind === 'recorded' && reply.receipt.cleanup?.kind === 'failed'
+      ? reply.receipt.cleanup.diagnostic
+      : null;
+  return {
+    reply,
+    cleanupError: wire.error ?? receiptCleanupError,
+    wireCleanupError: wire.error,
+    wireCleanupConfirmed: wire.confirmed,
+  };
 }
 
 function toWebSocketUrl(origin: string, path: string): string {
@@ -265,7 +390,7 @@ function toWebSocketUrl(origin: string, path: string): string {
   return url.toString();
 }
 
-function randomUuid(): string {
+export function randomUuid(): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
     return globalThis.crypto.randomUUID();
   }
@@ -277,9 +402,31 @@ function randomUuid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+export function jsonEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+  const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) return false;
+    if (!jsonEqual(recA[key], recB[key])) return false;
+  }
+  return true;
+}
+
 function referencesMatch(expected: unknown, actual: unknown): boolean {
   if (expected === undefined || actual === undefined) return true;
-  return JSON.stringify(expected) === JSON.stringify(actual);
+  return jsonEqual(expected, actual);
 }
 
 class FramedSocket {
@@ -657,6 +804,9 @@ export class MakaWebRpcClient {
         throw new HostOfflineError('disconnected', 'Connection to computer is closed.');
       }
       if (ready.kind !== 'ready') {
+        if (ready.kind === 'aborted' || ready.kind === 'binding_retired') {
+          throw new HostMutationRejectedError(ready.reason ?? 'Host call aborted.');
+        }
         throw new Error(ready.reason ?? `Host call rejected (${ready.kind})`);
       }
       for (const [, encoding, bytes] of allEntries) {
@@ -679,6 +829,9 @@ export class MakaWebRpcClient {
         const reply = await socket.read<TransportReply>();
         if (reply.kind === 'progress') continue;
         if (reply.kind === 'finished' && reply.result) {
+          if (reply.cleanup && 'Err' in reply.cleanup) {
+            throw new Error(reply.cleanup.Err);
+          }
           if ('Ok' in reply.result) return reply.result.Ok as T;
           throw new Error(reply.result.Err);
         }
@@ -711,7 +864,7 @@ export class MakaWebRpcClient {
    * preserving `requestId` and invoking `onPrepared(reference)` before confirming so callers
    * can reconcile unsettled operations without re-dispatching.
    */
-  async mutateWithReceipt(
+  async executeMutation(
     endpoint: string,
     method: string,
     input: unknown,
@@ -720,9 +873,9 @@ export class MakaWebRpcClient {
       utf8Attachments?: Record<string, string>;
       binaryAttachments?: Record<string, Uint8Array>;
       requestId?: string;
-      onPrepared?: (reference: unknown) => void;
+      onPrepared?: (reference: unknown) => void | Promise<void>;
     },
-  ): Promise<MutationOperationReply> {
+  ): Promise<MutationExecutionResult> {
     const socket = await this.openCallChannel(
       endpoint,
       method,
@@ -738,7 +891,16 @@ export class MakaWebRpcClient {
         const reply = await socket.read<TransportReply>();
         if (reply.kind === 'prepared') {
           preparedReference = reply.reference;
-          options?.onPrepared?.(preparedReference);
+          try {
+            await options?.onPrepared?.(preparedReference);
+          } catch (persistError) {
+            try {
+              socket.send({ kind: 'cancel' });
+            } catch {
+              // Best-effort abort before confirming.
+            }
+            throw persistError;
+          }
           confirmed = true;
           socket.send({
             kind: 'confirm',
@@ -763,22 +925,7 @@ export class MakaWebRpcClient {
               preparedReference,
             );
           }
-          return reply.reply;
-        }
-        if (reply.kind === 'finished' && reply.result) {
-          if ('Ok' in reply.result) {
-            return {
-              reference: preparedReference,
-              receipt: {
-                kind: 'recorded',
-                outcome: {
-                  kind: 'returned',
-                  result: { kind: 'success', value: reply.result.Ok },
-                },
-              },
-            };
-          }
-          throw new HostMutationRejectedError(reply.result.Err, preparedReference);
+          return inspectWireCleanup(reply.reply, reply.cleanup);
         }
         if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
           throw new HostMutationRejectedError(
@@ -808,6 +955,22 @@ export class MakaWebRpcClient {
     }
   }
 
+  async mutateWithReceipt(
+    endpoint: string,
+    method: string,
+    input: unknown,
+    options?: {
+      onProgress?: (value: unknown) => void;
+      utf8Attachments?: Record<string, string>;
+      binaryAttachments?: Record<string, Uint8Array>;
+      requestId?: string;
+      onPrepared?: (reference: unknown) => void | Promise<void>;
+    },
+  ): Promise<MutationOperationReply> {
+    const result = await this.executeMutation(endpoint, method, input, options);
+    return result.reply;
+  }
+
   async mutate<T>(
     endpoint: string,
     method: string,
@@ -816,16 +979,30 @@ export class MakaWebRpcClient {
     utf8Attachments?: Record<string, string>,
     binaryAttachments?: Record<string, Uint8Array>,
     requestId?: string,
-    onPrepared?: (reference: unknown) => void,
+    onPrepared?: (reference: unknown) => void | Promise<void>,
   ): Promise<T> {
-    const reply = await this.mutateWithReceipt(endpoint, method, input, {
-      onProgress,
-      utf8Attachments,
-      binaryAttachments,
-      requestId,
-      onPrepared,
-    });
+    const { reply, cleanupError, wireCleanupConfirmed } = await this.executeMutation(
+      endpoint,
+      method,
+      input,
+      {
+        onProgress,
+        utf8Attachments,
+        binaryAttachments,
+        requestId,
+        onPrepared,
+      },
+    );
+    if (cleanupError !== null) {
+      throw new MutationUnsettledError(cleanupError, reply.reference);
+    }
     const receipt = reply.receipt;
+    if (
+      receipt.kind === 'recorded' &&
+      (receipt.cleanup?.kind === 'unconfirmed' || (!receipt.cleanup && !wireCleanupConfirmed))
+    ) {
+      throw new MutationUnsettledError('Host mutation cleanup is unconfirmed.', reply.reference);
+    }
     if (receipt.kind === 'recorded') {
       if (receipt.outcome.kind === 'returned') {
         if (receipt.outcome.result.kind === 'success') {
@@ -847,78 +1024,273 @@ export class MakaWebRpcClient {
     throw new MutationUnsettledError('Action was not recorded by Host.', reply.reference);
   }
 
-  subscribe<T>(
+  /**
+   * Opens a true pull-driven Host subscription: each `next()` sends one wire
+   * `pull` and resolves to `null` on normal `finished` EOF or `close()`.
+   */
+  async openSubscription<T>(
     endpoint: string,
     method: string,
     input: unknown,
-    onItem: (value: T) => void,
-    onError?: (error: Error) => void,
-  ): () => void {
-    let cancelled = false;
-    let activeSocket: FramedSocket | null = null;
+  ): Promise<{ next(): Promise<T | null>; close(): Promise<void> }> {
+    const socket = await this.openCallChannel(endpoint, method, input);
+    try {
+      const first = await socket.read<TransportReply>();
+      if (first.kind !== 'subscribed') {
+        throw new Error(first.reason ?? `Expected subscribed reply, got ${first.kind}`);
+      }
+    } catch (cause) {
+      this.activeSockets.delete(socket);
+      socket.close();
+      throw cause;
+    }
 
-    void (async () => {
-      try {
-        const socket = await this.openCallChannel(endpoint, method, input);
-        activeSocket = socket;
-        if (cancelled) {
+    let closed = false;
+    let closedByCaller = false;
+    const teardown = (sendCancel: boolean) => {
+      if (closed) return;
+      closed = true;
+      if (sendCancel) {
+        try {
+          socket.send({ kind: 'cancel' });
+        } catch {
+          // Best-effort cancel on closing socket.
+        }
+      }
+      this.activeSockets.delete(socket);
+      socket.close();
+    };
+
+    return {
+      async next(): Promise<T | null> {
+        if (closed) return null;
+        try {
+          socket.send({ kind: 'pull' });
+          const reply = await socket.read<TransportReply>();
+          if (closedByCaller) return null;
+          if (reply.kind === 'item') {
+            return reply.value as T;
+          }
+          if (reply.kind === 'finished') {
+            if (reply.cleanup && 'Err' in reply.cleanup) {
+              throw new Error(reply.cleanup.Err);
+            }
+            if (reply.result && 'Err' in reply.result) {
+              throw new Error(reply.result.Err);
+            }
+            teardown(false);
+            return null;
+          }
+          if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
+            throw new Error(reply.reason ?? 'Subscription ended.');
+          }
+          throw new Error(`Unexpected subscription reply: ${reply.kind}`);
+        } catch (cause) {
+          teardown(false);
+          if (closedByCaller) return null;
+          throw cause;
+        }
+      },
+      async close(): Promise<void> {
+        closedByCaller = true;
+        teardown(true);
+      },
+    };
+  }
+
+  /**
+   * Opens a prepared mutation handle. Calling `cancel()` before the first `next()`
+   * aborts without sending `confirm` (resolving `not_dispatched`); after `confirm`,
+   * `cancel()` forwards wire cancellation and reports the real wire receipt and cleanup.
+   */
+  async openMutation(
+    endpoint: string,
+    method: string,
+    input: unknown,
+    options?: {
+      requestId?: string;
+      utf8Attachments?: Record<string, string>;
+      binaryAttachments?: Record<string, Uint8Array>;
+      onPrepared?: (reference: unknown) => void | Promise<void>;
+      onSettled?: (
+        reply: MutationOperationReply,
+        cleanupError: string | null,
+        wireCleanupConfirmed: boolean,
+        wireCleanupError: string | null,
+      ) => void;
+    },
+  ): Promise<{
+    operationId: string;
+    next(): Promise<
+      | { kind: 'progress'; value: unknown }
+      | { kind: 'finished'; reply: MutationOperationReply; cleanupError: string | null }
+      | { kind: 'not_dispatched' }
+      | null
+    >;
+    cancel(): void;
+  }> {
+    const operationId = options?.requestId ?? randomUuid();
+    const socket = await this.openCallChannel(
+      endpoint,
+      method,
+      input,
+      options?.utf8Attachments,
+      options?.binaryAttachments,
+      operationId,
+    );
+    let preparedReference: unknown;
+    let immediateSettled: MutationExecutionResult | null = null;
+    try {
+      const first = await socket.read<TransportReply>();
+      if (first.kind === 'prepared') {
+        preparedReference = first.reference;
+      } else if (first.kind === 'mutation' && first.reply) {
+        immediateSettled = inspectWireCleanup(first.reply, first.cleanup);
+      } else if (first.kind === 'aborted' || first.kind === 'binding_retired') {
+        throw new HostMutationRejectedError(first.reason ?? 'Host mutation aborted.');
+      } else {
+        throw new Error(`Unexpected mutation preparation reply: ${first.kind}`);
+      }
+    } catch (cause) {
+      this.activeSockets.delete(socket);
+      socket.close();
+      throw cause;
+    }
+
+    let confirmed = false;
+    let cancelled = false;
+    let finished = false;
+
+    const cleanupSocket = (sendCancel: boolean) => {
+      if (sendCancel) {
+        try {
+          socket.send({ kind: 'cancel' });
+        } catch {
+          // Best-effort cancel.
+        }
+      }
+      this.activeSockets.delete(socket);
+      socket.close();
+    };
+
+    if (immediateSettled) {
+      cleanupSocket(false);
+    }
+
+    return {
+      operationId,
+      async next() {
+        if (finished) return null;
+        if (immediateSettled) {
+          finished = true;
+          options?.onSettled?.(
+            immediateSettled.reply,
+            immediateSettled.cleanupError,
+            immediateSettled.wireCleanupConfirmed,
+            immediateSettled.wireCleanupError,
+          );
+          return {
+            kind: 'finished',
+            reply: immediateSettled.reply,
+            cleanupError: immediateSettled.cleanupError,
+          };
+        }
+        if (!confirmed) {
+          if (cancelled) {
+            finished = true;
+            cleanupSocket(true);
+            return { kind: 'not_dispatched' };
+          }
+          try {
+            await options?.onPrepared?.(preparedReference);
+          } catch (persistError) {
+            finished = true;
+            cleanupSocket(true);
+            throw persistError;
+          }
+          if (cancelled) {
+            finished = true;
+            cleanupSocket(true);
+            return { kind: 'not_dispatched' };
+          }
+        }
+        try {
+          if (!confirmed) {
+            confirmed = true;
+            socket.send({
+              kind: 'confirm',
+              recovery: {
+                kind: 'maka_remote_mutation',
+                version: 1,
+                endpoint,
+                method,
+                reference: preparedReference ?? null,
+              },
+            });
+          }
+          const reply = await socket.read<TransportReply>();
+          if (reply.kind === 'progress') {
+            return { kind: 'progress', value: reply.value };
+          }
+          finished = true;
+          cleanupSocket(false);
+          if (reply.kind === 'mutation' && reply.reply) {
+            if (!referencesMatch(preparedReference, reply.reply.reference)) {
+              throw new MutationUnsettledError(
+                'Host returned a mismatched operation receipt.',
+                preparedReference,
+              );
+            }
+            const settled = inspectWireCleanup(reply.reply, reply.cleanup);
+            options?.onSettled?.(
+              settled.reply,
+              settled.cleanupError,
+              settled.wireCleanupConfirmed,
+              settled.wireCleanupError,
+            );
+            return {
+              kind: 'finished',
+              reply: settled.reply,
+              cleanupError: settled.cleanupError,
+            };
+          }
+          if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
+            throw new HostMutationRejectedError(
+              reply.reason ?? 'Host mutation aborted.',
+              preparedReference,
+            );
+          }
+          throw new Error(`Unexpected mutation reply: ${reply.kind}`);
+        } catch (cause) {
+          finished = true;
+          cleanupSocket(false);
+          if (
+            cause instanceof HostOfflineError &&
+            !(cause instanceof MutationUnsettledError) &&
+            !(cause instanceof HostMutationRejectedError)
+          ) {
+            throw new MutationUnsettledError(
+              'Connection closed after submitting action; outcome is unknown.',
+              preparedReference,
+              cause,
+            );
+          }
+          throw cause;
+        }
+      },
+      cancel() {
+        if (finished || cancelled) return;
+        cancelled = true;
+        if (!confirmed) {
+          cleanupSocket(true);
+        } else {
           try {
             socket.send({ kind: 'cancel' });
           } catch {
-            // Ignore close race.
+            // Best-effort wire cancel.
           }
-          this.activeSockets.delete(socket);
-          socket.close();
-          return;
         }
-
-        const first = await socket.read<TransportReply>();
-        if (first.kind !== 'subscribed') {
-          throw new Error(first.reason ?? `Expected subscribed reply, got ${first.kind}`);
-        }
-
-        while (!cancelled) {
-          socket.send({ kind: 'pull' });
-          const next = await socket.read<TransportReply>();
-          if (cancelled) break;
-          if (next.kind === 'item') {
-            onItem(next.value as T);
-            continue;
-          }
-          if (next.kind === 'finished') {
-            if (next.result && 'Err' in next.result) {
-              throw new Error(next.result.Err);
-            }
-            break;
-          }
-          if (next.kind === 'aborted' || next.kind === 'binding_retired') {
-            throw new Error(next.reason ?? 'Subscription ended.');
-          }
-          throw new Error(`Unexpected subscription reply: ${next.kind}`);
-        }
-      } catch (cause) {
-        if (!cancelled) {
-          onError?.(cause instanceof Error ? cause : new Error(String(cause)));
-        }
-      } finally {
-        if (activeSocket) {
-          this.activeSockets.delete(activeSocket);
-          activeSocket.close();
-        }
-      }
-    })();
-
-    return () => {
-      cancelled = true;
-      if (activeSocket) {
-        try {
-          activeSocket.send({ kind: 'cancel' });
-        } catch {
-          // Ignore close race.
-        }
-        this.activeSockets.delete(activeSocket);
-        activeSocket.close();
-      }
+      },
     };
   }
 
@@ -953,13 +1325,11 @@ export class MakaWebRpcClient {
     );
   }
 
-  agentSubscribe<K extends AgentMethodsByMode<'subscription'>>(
+  openAgentSubscription<K extends AgentMethodsByMode<'subscription'>>(
     method: K,
     input: AgentMethods[K]['input'],
-    onItem: (value: AgentOutput<K>) => void,
-    onError?: (error: Error) => void,
-  ): () => void {
-    return this.subscribe<AgentOutput<K>>('agent', method, input, onItem, onError);
+  ): Promise<{ next(): Promise<AgentOutput<K> | null>; close(): Promise<void> }> {
+    return this.openSubscription<AgentOutput<K>>('agent', method, input);
   }
 
   close() {

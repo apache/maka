@@ -639,7 +639,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
       viewportRows: Math.ceil(viewportHeight() / rowHeight()),
       hasMore: browser.hasMore(),
       loading: browser.loading(),
-      blocked: choosingWorkspace() || Boolean(browser.error()),
+      blocked: choosingWorkspace() || Boolean(browser.error()) || browser.waitingForRevision(),
     });
     if (step.kind === 'clear') {
       endRequest.set(null);
@@ -652,12 +652,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     if (step.kind === 'fetch' && requested) {
       void browser.loadMore().then((result) => {
         if (!alive || endRequest() !== requested) return;
-        if (result === 'complete') endRequest.set(null);
-        else
+        if (result === 'complete') {
+          endRequest.set(null);
+        } else if (result === 'advanced') {
           endRequest.set({
             ...requested,
             pagesWithoutProgress: requested.pagesWithoutProgress + 1,
           });
+        }
       });
     }
   });

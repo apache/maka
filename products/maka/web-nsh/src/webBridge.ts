@@ -49,7 +49,7 @@ export async function openBrowserUrl(url: string): Promise<void> {
 }
 
 export async function browserStorageGet(key: string, session = false): Promise<string | null> {
-  if (!canCall()) return null;
+  if (!canCall()) throw new Error('Browser storage is unavailable.');
   const val = await nshHost.call('storageGet', { key, session });
   return typeof val === 'string' ? val : null;
 }
@@ -59,13 +59,15 @@ export async function browserStorageSet(
   value: string,
   session = false,
 ): Promise<void> {
-  if (!canCall()) return;
-  await nshHost.call('storageSet', { key, value, session });
+  if (!canCall()) throw new Error('Browser storage is unavailable.');
+  const ok = await nshHost.call('storageSet', { key, value, session });
+  if (ok === false) throw new Error('Could not write to browser storage.');
 }
 
 export async function browserStorageRemove(key: string, session = false): Promise<void> {
-  if (!canCall()) return;
-  await nshHost.call('storageRemove', { key, session });
+  if (!canCall()) throw new Error('Browser storage is unavailable.');
+  const ok = await nshHost.call('storageRemove', { key, session });
+  if (ok === false) throw new Error('Could not remove item from browser storage.');
 }
 
 export async function copyBrowserText(text: string): Promise<boolean> {
@@ -99,20 +101,6 @@ export async function setBrowserHash(hash: string): Promise<void> {
 export async function replaceBrowserHash(hash: string): Promise<void> {
   if (!canCall()) return;
   await nshHost.call('hashReplace', { hash });
-}
-
-export async function createBrowserBlobUrl(
-  mimeType: string,
-  dataBase64: string,
-): Promise<string | null> {
-  if (!canCall()) return null;
-  const url = await nshHost.call('createBlobUrl', { mimeType, dataBase64 });
-  return typeof url === 'string' ? url : null;
-}
-
-export async function revokeBrowserBlobUrl(url: string): Promise<void> {
-  if (!canCall()) return;
-  await nshHost.call('revokeBlobUrl', { url });
 }
 
 export function onBrowserEvent(event: string, listener: (payload: unknown) => void): () => void {

@@ -68,7 +68,14 @@ export function MarkdownImageView(props: {
       const selected = await host.markdownSource(sessionId, target);
       if (!owns() || reading !== request) return;
       if (selected.kind !== 'disk') {
-        source.set({ uri: selected.uri });
+        const uri =
+          host.resolveImageUri &&
+          (selected.uri.startsWith('asset:/tool-image/') ||
+            selected.uri.startsWith('asset:/attachment-image/'))
+            ? await host.resolveImageUri(selected.uri)
+            : selected.uri;
+        if (!owns() || reading !== request) return;
+        source.set({ uri });
         return;
       }
       const stream = await host.readFile({ sessionId, path: selected.path });

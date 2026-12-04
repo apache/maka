@@ -52,6 +52,7 @@ const hooks = registerHooks({
   },
 });
 const { createBrowsing } = await import(new URL('browsing.ts', appRoot));
+const { evaluateAutoLoad } = await import(new URL('scopedRoots.ts', appRoot));
 hooks.deregister();
 
 async function flush() {
@@ -378,6 +379,19 @@ test('loadMore racing with agent_catalog_changed on page 1 extends by one page o
 
   const status = await browser.loadMore();
   assert.equal(status, 'waiting');
+  assert.equal(browser.waitingForRevision(), true);
+
+  // WorkspaceBrowser auto-load must remain idle while waitingForRevision() is true (no microtask spin).
+  const blockedStep = evaluateAutoLoad({
+    request: { startVisibleRows: 2, contextKey: 'all:all', pagesWithoutProgress: 0 },
+    contextKey: 'all:all',
+    visibleRows: 2,
+    viewportRows: 10,
+    hasMore: browser.hasMore(),
+    loading: browser.loading(),
+    blocked: Boolean(browser.error()) || browser.waitingForRevision(),
+  });
+  assert.equal(blockedStep.kind, 'idle');
 
   // Next catalog revision honors the pending extend by fetching exactly one additional page.
   harness.streams[0].push({
@@ -392,6 +406,7 @@ test('loadMore racing with agent_catalog_changed on page 1 extends by one page o
     browser.sessions().map((entry) => entry.id),
     ['s0', 's1', 's3', 's4'],
   );
+  assert.equal(browser.waitingForRevision(), false);
   assert.equal(listCalls.length, 2);
 
   // Subsequent updates preserve the user's extended boundary (s4).

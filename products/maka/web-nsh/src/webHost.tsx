@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { signal } from 'nsh';
+import { batch, signal } from 'nsh';
 import type { MirrorReply, MirrorRequest } from '../../../../plugins/shared/makaServer.ts';
 import {
   MakaServerApi,
@@ -34,12 +34,13 @@ import {
   MakaWebRpcClient,
   MutationUnsettledError,
   type MutationOperationReply,
+  jsonEqual,
+  randomUuid,
 } from './lib/webRpc';
 import {
   browserStorageGet,
   browserStorageRemove,
   browserStorageSet,
-  createBrowserBlobUrl,
   getBrowserLocale,
   openBrowserUrl,
   type PickedBrowserFile,
@@ -106,61 +107,195 @@ export function parseMarkdownLink(target: string):
   };
 }
 
-export function createPullSubscription<T>(
-  start: (onItem: (value: T) => void, onError: (error: Error) => void) => () => void,
-): RpcStream<T> {
-  const queue: T[] = [];
-  let failure: Error | null = null;
+const TOOL_IMAGE_PREFIX = 'asset:/tool-image/';
+const ATTACHMENT_IMAGE_PREFIX = 'asset:/attachment-image/';
+const IMAGE_PAGE_BYTES = 32 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+]);
+const SHA256_DIGEST_RE = /^sha256:[0-9a-f]{64}$/;
+
+export function settingsSecretAttachments(
+  endpoint: string,
+  method: string,
+  input: unknown,
+  secret?: string | null,
+): Record<string, string> | undefined {
+  let required = false;
+  let error = 'only Settings credential mutations accept a required secret';
+  if (endpoint === 'web' && method === 'saveKey') {
+    required = true;
+    error = 'web.saveKey requires a secret';
+  } else if (endpoint === 'settings' && method === 'updateNetwork') {
+    const credential =
+      input && typeof input === 'object' ? (input as { credential?: unknown }).credential : null;
+    if (credential === 'replace') {
+      required = true;
+    } else if (credential !== 'keep' && credential !== 'delete') {
+      throw new Error('settings network credential action is invalid');
+    }
+    error = 'settings.updateNetwork accepts a required secret only when replacing its credential';
+  } else if (
+    (endpoint === 'settings' &&
+      (method === 'saveCredential' || method === 'saveUsageCredential')) ||
+    (endpoint === 'agent' && method === 'saveGitHubToken')
+  ) {
+    required = true;
+  }
+  const hasSecret = typeof secret === 'string';
+  if (required && hasSecret) return { secret };
+  if (!required && !hasSecret) return undefined;
+  throw new Error(error);
+}
+
+export function isHostOperationSettled(
+  receipt: MutationOperationReply['receipt'] | null,
+  cleanupError: string | null = null,
+  wireCleanupConfirmed = false,
+): boolean {
+  if (cleanupError !== null) return false;
+  if (!receipt || receipt.kind !== 'recorded') return false;
+  const outcomeKnown =
+    receipt.outcome.kind === 'returned' || receipt.outcome.kind === 'not_executed';
+  if (!outcomeKnown) return false;
+  if (receipt.cleanup) return receipt.cleanup.kind === 'confirmed';
+  return wireCleanupConfirmed;
+}
+
+function decodeBase64UrlJson(encoded: string): Record<string, unknown> {
+  const padded = encoded.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (padded.length % 4)) % 4;
+  const bytes = base64ToBytes(padded + '='.repeat(padLen));
+  const parsed = JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new Error('Invalid image asset selector.');
+  }
+  return parsed as Record<string, unknown>;
+}
+
+async function resolveHostImageUri(
+  rpc: Pick<MakaWebRpcClient, 'query'>,
+  uri: string,
+): Promise<string> {
+  let method: 'toolImage' | 'attachmentImage';
+  let read: Record<string, unknown>;
+  let expectedKeys: string[];
+  if (uri.startsWith(TOOL_IMAGE_PREFIX)) {
+    method = 'toolImage';
+    read = decodeBase64UrlJson(uri.slice(TOOL_IMAGE_PREFIX.length));
+    expectedKeys = ['through', 'position'];
+  } else if (uri.startsWith(ATTACHMENT_IMAGE_PREFIX)) {
+    method = 'attachmentImage';
+    read = decodeBase64UrlJson(uri.slice(ATTACHMENT_IMAGE_PREFIX.length));
+    expectedKeys = ['source'];
+  } else {
+    return uri;
+  }
+
+  let totalBytes: number | null = null;
+  let mimeType: string | null = null;
+  let digest: string | null = null;
+  let combined: Uint8Array | null = null;
+  let offset = 0;
+
+  for (;;) {
+    const page = (await rpc.query('agent', method, { ...read, offset })) as Record<
+      string,
+      unknown
+    > | null;
+    if (
+      !page ||
+      typeof page !== 'object' ||
+      page.kind !== 'ready' ||
+      page.offset !== offset ||
+      typeof page.totalBytes !== 'number' ||
+      !Number.isInteger(page.totalBytes) ||
+      page.totalBytes <= 0 ||
+      offset >= page.totalBytes ||
+      typeof page.mimeType !== 'string' ||
+      !ALLOWED_IMAGE_MIMES.has(page.mimeType) ||
+      typeof page.digest !== 'string' ||
+      !SHA256_DIGEST_RE.test(page.digest) ||
+      typeof page.data !== 'string' ||
+      page.data.length > 43692
+    ) {
+      throw new Error('The original image could not be verified.');
+    }
+    for (const key of expectedKeys) {
+      if (!jsonEqual(page[key], read[key])) {
+        throw new Error('The original image could not be verified.');
+      }
+    }
+    if (totalBytes === null) {
+      totalBytes = page.totalBytes;
+      mimeType = page.mimeType;
+      digest = page.digest;
+      combined = new Uint8Array(totalBytes);
+    } else if (
+      page.totalBytes !== totalBytes ||
+      page.mimeType !== mimeType ||
+      page.digest !== digest
+    ) {
+      throw new Error('The original image could not be verified.');
+    }
+    const chunk = base64ToBytes(page.data);
+    const expectedLen = Math.min(IMAGE_PAGE_BYTES, totalBytes - offset);
+    if (chunk.byteLength !== expectedLen) {
+      throw new Error('The original image page has an invalid length.');
+    }
+    combined!.set(chunk, offset);
+    offset += chunk.byteLength;
+    if (offset === totalBytes) {
+      if (contentDigest(combined!) !== digest) {
+        throw new Error('The original image digest does not match.');
+      }
+      return `data:${mimeType};base64,${bytesToBase64(combined!)}`;
+    }
+  }
+}
+
+function createIdleSubscription<T>(): RpcStream<T> {
   let closed = false;
-  let waiter: { resolve(v: T | null): void; reject(err: Error): void } | null = null;
-
-  const stop = start(
-    (value) => {
-      if (closed) return;
-      if (waiter) {
-        const w = waiter;
-        waiter = null;
-        w.resolve(value);
-      } else {
-        queue.push(value);
-      }
-    },
-    (error) => {
-      if (closed) return;
-      failure = error;
-      if (waiter) {
-        const w = waiter;
-        waiter = null;
-        w.reject(error);
-      }
-    },
-  );
-
+  let waiter: ((value: T | null) => void) | null = null;
   return {
     next() {
-      if (queue.length > 0) return Promise.resolve(queue.shift()!);
-      if (failure) {
-        const err = failure;
-        failure = null;
-        return Promise.reject(err);
-      }
       if (closed) return Promise.resolve(null);
-      return new Promise<T | null>((resolve, reject) => {
-        waiter = { resolve, reject };
+      return new Promise<T | null>((resolve) => {
+        waiter = resolve;
       });
     },
     async close() {
       if (closed) return;
       closed = true;
-      stop();
       if (waiter) {
-        const w = waiter;
+        const resolve = waiter;
         waiter = null;
-        w.resolve(null);
+        resolve(null);
       }
     },
   };
 }
+
+type TrackedHostOperationKind = 'control' | 'setting' | 'mutation';
+
+type TrackedHostOperation = {
+  id: string;
+  kind: TrackedHostOperationKind;
+  authEpoch: number;
+  rootId: string;
+  endpoint: string;
+  method: string;
+  correlation: unknown;
+  reference?: unknown;
+  receipt: MutationOperationReply['receipt'] | null;
+  outerCleanupError?: string | null;
+  inFlight: boolean;
+  abandoned: boolean;
+};
 
 type TrackedRootWrite = {
   authEpoch: number;
@@ -179,8 +314,10 @@ class WebHostRuntime {
   readonly directory = signal<DirectorySnapshot | null>(null);
   readonly activeRootId = signal<string | null>(null);
   readonly locale = signal('en');
+  readonly authRevision = signal(0);
 
-  private authEpoch = 0;
+  private authAttemptSeq = 0;
+  private authCommitChain: Promise<void> = Promise.resolve();
   private origin = '';
   private token = '';
   private api: MakaServerApi | null = null;
@@ -188,6 +325,7 @@ class WebHostRuntime {
   private readonly liveClients = new Map<string, MakaWebRpcClient>();
   private readonly admissionCounter = new Map<string, number>();
   private readonly rootWrites = new Map<string, TrackedRootWrite>();
+  private readonly hostOperations = new Map<string, TrackedHostOperation>();
   private readonly sessionOps = new SessionOperationStore({
     get: (key) => browserStorageGet(key, true),
     set: (key, value) => browserStorageSet(key, value, true),
@@ -206,7 +344,6 @@ class WebHostRuntime {
     this.rootSelectionListeners.add(listener);
     return () => this.rootSelectionListeners.delete(listener);
   }
-  private readonly blobCache = new Map<string, string>();
   private readonly uiModuleLoaders = new Map<string, () => Promise<unknown>>();
   private uiCatalogProvider: (() => unknown) | null = null;
   private recentModelCache: unknown = null;
@@ -223,27 +360,30 @@ class WebHostRuntime {
   async initialize(origin: string) {
     this.origin = origin.replace(/\/+$/, '');
     this.locale.set(await getBrowserLocale());
-    const savedModel = await browserStorageGet(STORAGE_RECENT_MODEL_KEY);
-    if (savedModel) {
-      try {
-        this.recentModelCache = JSON.parse(savedModel);
-      } catch {
-        this.recentModelCache = null;
-      }
+    try {
+      const savedModel = await browserStorageGet(STORAGE_RECENT_MODEL_KEY);
+      if (savedModel) this.recentModelCache = JSON.parse(savedModel);
+    } catch {
+      this.recentModelCache = null;
     }
-    const savedWs = await browserStorageGet(STORAGE_RECENT_WORKSPACES_KEY);
-    if (savedWs) {
-      try {
+    try {
+      const savedWs = await browserStorageGet(STORAGE_RECENT_WORKSPACES_KEY);
+      if (savedWs) {
         const parsed = JSON.parse(savedWs);
         if (Array.isArray(parsed)) this.recentWorkspacesCache = parsed;
-      } catch {
-        this.recentWorkspacesCache = [];
       }
+    } catch {
+      this.recentWorkspacesCache = [];
     }
     // Restore persisted credential without rewriting or downgrading its storage location.
-    const sessionToken = await browserStorageGet(STORAGE_TOKEN_KEY, true);
-    const persistedToken = await browserStorageGet(STORAGE_TOKEN_KEY, false);
-    const savedToken = sessionToken ?? persistedToken;
+    let savedToken: string | null = null;
+    try {
+      const sessionToken = await browserStorageGet(STORAGE_TOKEN_KEY, true);
+      const persistedToken = await browserStorageGet(STORAGE_TOKEN_KEY, false);
+      savedToken = sessionToken ?? persistedToken;
+    } catch {
+      savedToken = null;
+    }
     if (savedToken) {
       try {
         await this.activateToken(savedToken);
@@ -253,36 +393,84 @@ class WebHostRuntime {
     }
   }
 
+  private runAuthCommit<T>(action: () => Promise<T>): Promise<T> {
+    const result = this.authCommitChain.catch(() => {}).then(action);
+    this.authCommitChain = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    return result;
+  }
+
+  private commitSignedInSync(
+    clean: string,
+    client: MakaServerApi,
+    info: WhoAmI,
+    dir: DirectorySnapshot,
+  ): WhoAmI {
+    batch(() => {
+      this.authRevision.update((v) => v + 1);
+      this.closeAllRpc();
+      this.rootWrites.clear();
+      this.hostOperations.clear();
+      this.sessionOps.clearAll();
+      this.token = clean;
+      this.authScope = contentDigest(new TextEncoder().encode(clean)).slice(7, 23);
+      this.api = client;
+      this.directory.set(dir);
+      if (dir.hosts.length > 0) {
+        const online = dir.hosts.find((h) => h.online && h.revokedAtMs === null);
+        this.activeRootId.set((online ?? dir.hosts[0])!.rootId);
+      } else {
+        this.activeRootId.set(null);
+      }
+      this.whoami.set(info);
+    });
+    return info;
+  }
+
   private async activateToken(token: string): Promise<WhoAmI> {
     const clean = token.trim();
-    const epoch = ++this.authEpoch;
-    this.closeAllRpc();
-    this.rootWrites.clear();
-    this.sessionOps.clearAll();
+    const attempt = ++this.authAttemptSeq;
     const client = new MakaServerApi(clean);
     const info = await client.whoami();
-    if (epoch !== this.authEpoch) {
+    if (attempt !== this.authAttemptSeq) {
       throw new HostOfflineError('disconnected', 'Authentication session changed.');
     }
-    this.token = clean;
-    this.authScope = contentDigest(new TextEncoder().encode(clean)).slice(7, 23);
-    this.api = client;
-    this.whoami.set(info);
-    await this.refreshDirectory();
-    return info;
+    const dir = await client.directory();
+    return this.runAuthCommit(async () => {
+      if (attempt !== this.authAttemptSeq) {
+        throw new HostOfflineError('disconnected', 'Authentication session changed.');
+      }
+      return this.commitSignedInSync(clean, client, info, dir);
+    });
   }
 
   async signIn(token: string, persist = true): Promise<WhoAmI> {
     const clean = token.trim();
-    const info = await this.activateToken(clean);
-    if (persist) {
-      await browserStorageSet(STORAGE_TOKEN_KEY, clean, false);
-      await browserStorageRemove(STORAGE_TOKEN_KEY, true);
-    } else {
-      await browserStorageSet(STORAGE_TOKEN_KEY, clean, true);
-      await browserStorageRemove(STORAGE_TOKEN_KEY, false);
+    const attempt = ++this.authAttemptSeq;
+    const client = new MakaServerApi(clean);
+    // Validate identity and initial directory BEFORE touching storage or runtime state.
+    const info = await client.whoami();
+    if (attempt !== this.authAttemptSeq) {
+      throw new HostOfflineError('disconnected', 'Authentication session changed.');
     }
-    return info;
+    const dir = await client.directory();
+    return this.runAuthCommit(async () => {
+      if (attempt !== this.authAttemptSeq) {
+        throw new HostOfflineError('disconnected', 'Authentication session changed.');
+      }
+      // Clear the non-selected store first, install the candidate token last, and immediately
+      // publish synchronously so persisted credentials and runtime identity never diverge.
+      if (persist) {
+        await browserStorageRemove(STORAGE_TOKEN_KEY, true);
+        await browserStorageSet(STORAGE_TOKEN_KEY, clean, false);
+      } else {
+        await browserStorageRemove(STORAGE_TOKEN_KEY, false);
+        await browserStorageSet(STORAGE_TOKEN_KEY, clean, true);
+      }
+      return this.commitSignedInSync(clean, client, info, dir);
+    });
   }
 
   setServerConsoleOpener(opener: ((section?: 'fleet' | 'config' | 'storage') => void) | null) {
@@ -296,18 +484,28 @@ class WebHostRuntime {
   }
 
   async signOut(): Promise<void> {
-    this.authEpoch += 1;
-    this.closeAllRpc();
-    this.rootWrites.clear();
-    this.sessionOps.clearAll();
-    this.authScope = 'anon';
-    this.token = '';
-    this.api = null;
-    this.whoami.set(null);
-    this.directory.set(null);
-    this.activeRootId.set(null);
-    await browserStorageRemove(STORAGE_TOKEN_KEY, true);
-    await browserStorageRemove(STORAGE_TOKEN_KEY, false);
+    this.authAttemptSeq += 1;
+    await this.runAuthCommit(async () => {
+      // Clear persisted credentials from both stores before reporting a completed sign-out;
+      // if either store refuses deletion, propagate the error so reload cannot silently resurrect it.
+      await Promise.all([
+        browserStorageRemove(STORAGE_TOKEN_KEY, true),
+        browserStorageRemove(STORAGE_TOKEN_KEY, false),
+      ]);
+      batch(() => {
+        this.authRevision.update((v) => v + 1);
+        this.closeAllRpc();
+        this.rootWrites.clear();
+        this.hostOperations.clear();
+        this.sessionOps.clearAll();
+        this.authScope = 'anon';
+        this.token = '';
+        this.api = null;
+        this.whoami.set(null);
+        this.directory.set(null);
+        this.activeRootId.set(null);
+      });
+    });
   }
 
   apiClient(): MakaServerApi | null {
@@ -330,10 +528,10 @@ class WebHostRuntime {
 
   async refreshDirectory(): Promise<DirectorySnapshot | null> {
     const api = this.api;
-    const epoch = this.authEpoch;
+    const epoch = this.authRevision();
     if (!api) return null;
     const dir = await api.directory();
-    if (epoch !== this.authEpoch) return null;
+    if (epoch !== this.authRevision()) return null;
     this.directory.set(dir);
     if (!this.activeRootId() && dir.hosts.length > 0) {
       const online = dir.hosts.find((h) => h.online && h.revokedAtMs === null);
@@ -343,7 +541,7 @@ class WebHostRuntime {
   }
 
   async getRpc(rootId: string): Promise<MakaWebRpcClient> {
-    const epoch = this.authEpoch;
+    const epoch = this.authRevision();
     const live = this.liveClients.get(rootId);
     if (live) return live;
     const pending = this.rpcPool.get(rootId);
@@ -353,13 +551,13 @@ class WebHostRuntime {
     const promise = MakaWebRpcClient.connect(api, rootId, {
       origin: this.origin,
       onDisconnect: () => {
-        if (epoch !== this.authEpoch) return;
+        if (epoch !== this.authRevision()) return;
         this.liveClients.delete(rootId);
         this.rpcPool.delete(rootId);
       },
     })
       .then((client) => {
-        if (epoch !== this.authEpoch) {
+        if (epoch !== this.authRevision()) {
           client.close();
           throw new HostOfflineError('disconnected', 'Signed out while connecting.');
         }
@@ -369,7 +567,7 @@ class WebHostRuntime {
         return client;
       })
       .catch((err) => {
-        if (epoch === this.authEpoch) this.rpcPool.delete(rootId);
+        if (epoch === this.authRevision()) this.rpcPool.delete(rootId);
         throw err;
       });
     this.rpcPool.set(rootId, promise);
@@ -428,14 +626,6 @@ class WebHostRuntime {
     );
   }
 
-  async resolveAssetBlobUrl(key: string, mimeType: string, dataBase64: string): Promise<string> {
-    const existing = this.blobCache.get(key);
-    if (existing) return existing;
-    const url = await createBrowserBlobUrl(mimeType, dataBase64);
-    if (url) this.blobCache.set(key, url);
-    return url ?? '';
-  }
-
   loadUiModule(moduleId: string, packageId: string): Promise<unknown> {
     const loader = this.uiModuleLoaders.get(packageId) ?? this.uiModuleLoaders.get(moduleId);
     if (!loader) {
@@ -473,91 +663,209 @@ class WebHostRuntime {
 
     const subscribe = async (endpoint: string, method: string, input: unknown) => {
       if (endpoint === 'management' && method === 'watch') {
-        return createPullSubscription(() => () => {});
+        return createIdleSubscription();
       }
       const rpc = await this.getRpc(resolveRoot());
-      return createPullSubscription((onItem, onError) =>
-        rpc.subscribe(endpoint, method, input, onItem, onError),
-      );
+      return rpc.openSubscription(endpoint, method, input);
     };
 
-    const runOneShotMutation = (endpoint: string, method: string, input: unknown) => {
-      const operationId = crypto.randomUUID();
-      let done = false;
-      const promise = (async () => {
-        const rpc = await this.getRpc(resolveRoot());
-        return rpc.mutateWithReceipt(endpoint, method, input, { requestId: operationId });
-      })();
-      return {
-        operationId,
-        async next() {
-          if (done) return null;
-          done = true;
-          try {
-            const reply = await promise;
-            return { kind: 'finished', reply, cleanupError: null };
-          } catch (cause) {
-            if (cause instanceof HostMutationRejectedError) {
-              return {
-                kind: 'finished',
-                reply: {
-                  reference: cause.reference ?? operationId,
-                  receipt: {
-                    kind: 'recorded',
-                    outcome: {
-                      kind: 'returned',
-                      result: { kind: 'failure', diagnostic: cause.message },
-                    },
-                  },
-                },
-                cleanupError: null,
-              };
-            }
-            if (cause instanceof MutationUnsettledError) {
-              return {
-                kind: 'finished',
-                reply: {
-                  reference: cause.reference ?? operationId,
-                  receipt: {
-                    kind: 'recorded',
-                    outcome: { kind: 'unknown', diagnostic: cause.message },
-                  },
-                },
-                cleanupError: null,
-              };
-            }
-            return { kind: 'not_dispatched' };
-          }
-        },
-        cancel() {
-          done = true;
-        },
-      };
-    };
+    const toClientHostOperation = (item: TrackedHostOperation) => ({
+      id: item.id,
+      host: { stateDomain: 'web', deployment: item.rootId, revision: 0 },
+      endpoint: item.endpoint,
+      method: item.method,
+      sessionId: null,
+      correlation: item.correlation,
+      abandoned: item.abandoned,
+      reference: item.reference ?? null,
+      receipt: item.receipt,
+    });
 
-    const recordedMutation = async (
+    const beginTrackedMutation = async (
+      kind: TrackedHostOperationKind,
       endpoint: string,
       method: string,
       input: unknown,
       utf8Attachments?: Record<string, string>,
     ) => {
-      const operationId = crypto.randomUUID();
-      const rpc = await this.getRpc(resolveRoot());
-      const reply = await rpc.mutateWithReceipt(endpoint, method, input, {
+      const rootId = resolveRoot();
+      const epoch = this.authRevision();
+      const operationId = randomUuid();
+      const rpc = await this.getRpc(rootId);
+      const tracked: TrackedHostOperation = {
+        id: operationId,
+        kind,
+        authEpoch: epoch,
+        rootId,
+        endpoint,
+        method,
+        correlation: input,
+        receipt: null,
+        inFlight: true,
+        abandoned: false,
+      };
+      const handle = await rpc.openMutation(endpoint, method, input, {
         requestId: operationId,
         utf8Attachments,
+        onPrepared: (reference) => {
+          if (epoch !== this.authRevision()) return;
+          tracked.reference = reference;
+          this.hostOperations.set(operationId, tracked);
+        },
+        onSettled: (reply, cleanupError, wireCleanupConfirmed, wireCleanupError) => {
+          tracked.inFlight = false;
+          if (epoch !== this.authRevision()) return;
+          tracked.reference = reply.reference ?? tracked.reference;
+          tracked.receipt = reply.receipt;
+          tracked.outerCleanupError = wireCleanupError;
+          if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
+            this.hostOperations.delete(operationId);
+          } else {
+            this.hostOperations.set(operationId, tracked);
+          }
+        },
       });
-      return { operationId, reply };
+      return {
+        operationId: handle.operationId,
+        async next() {
+          try {
+            const event = await handle.next();
+            if (event === null || event.kind === 'not_dispatched' || event.kind === 'finished') {
+              tracked.inFlight = false;
+            }
+            return event;
+          } catch (cause) {
+            tracked.inFlight = false;
+            throw cause;
+          }
+        },
+        cancel: () => handle.cancel(),
+      };
+    };
+
+    const pendingFor = (kind: TrackedHostOperationKind) => {
+      const rootId = resolveRoot();
+      const epoch = this.authRevision();
+      const out = [];
+      for (const item of this.hostOperations.values()) {
+        if (item.authEpoch === epoch && item.rootId === rootId && item.kind === kind) {
+          out.push(toClientHostOperation(item));
+        }
+      }
+      return out;
+    };
+
+    const recoverFor = async (kind: TrackedHostOperationKind, id: string) => {
+      const rootId = resolveRoot();
+      const epoch = this.authRevision();
+      const item = this.hostOperations.get(id);
+      if (!item || item.authEpoch !== epoch || item.rootId !== rootId || item.kind !== kind) {
+        throw new Error(`Unknown ${kind} operation: ${id}`);
+      }
+      if (item.reference === undefined) {
+        return {
+          reference: id,
+          receipt: item.receipt ?? { kind: 'not_recorded' },
+        };
+      }
+      const rpc = await this.getRpc(rootId);
+      const observed = await rpc.readReceipt(item.reference);
+      if (!observed) {
+        throw new Error('Operation receipt recovery is unavailable on this Host.');
+      }
+      const receiptCleanupError =
+        observed.receipt.kind === 'recorded' && observed.receipt.cleanup?.kind === 'failed'
+          ? observed.receipt.cleanup.diagnostic
+          : null;
+      const cleanupError = item.outerCleanupError ?? receiptCleanupError;
+      if (observed.receipt.kind !== 'not_recorded') {
+        item.receipt = observed.receipt;
+        if (!item.inFlight && isHostOperationSettled(observed.receipt, cleanupError)) {
+          this.hostOperations.delete(id);
+        }
+      }
+      if (cleanupError !== null) {
+        throw new MutationUnsettledError(cleanupError, observed.reference ?? item.reference);
+      }
+      return observed;
+    };
+
+    const dismissFor = (kind: TrackedHostOperationKind, id: string) => {
+      const item = this.hostOperations.get(id);
+      if (item && item.authEpoch === this.authRevision() && item.kind === kind) {
+        this.hostOperations.delete(id);
+      }
+    };
+
+    const recordedMutation = async (
+      kind: TrackedHostOperationKind,
+      endpoint: string,
+      method: string,
+      input: unknown,
+      utf8Attachments?: Record<string, string>,
+    ) => {
+      const rootId = resolveRoot();
+      const epoch = this.authRevision();
+      const operationId = randomUuid();
+      const rpc = await this.getRpc(rootId);
+      const tracked: TrackedHostOperation = {
+        id: operationId,
+        kind,
+        authEpoch: epoch,
+        rootId,
+        endpoint,
+        method,
+        correlation: input,
+        receipt: null,
+        inFlight: true,
+        abandoned: false,
+      };
+      try {
+        const { reply, cleanupError, wireCleanupError, wireCleanupConfirmed } =
+          await rpc.executeMutation(endpoint, method, input, {
+            requestId: operationId,
+            utf8Attachments,
+            onPrepared: (reference) => {
+              if (epoch !== this.authRevision()) return;
+              tracked.reference = reference;
+              this.hostOperations.set(operationId, tracked);
+            },
+          });
+        tracked.inFlight = false;
+        tracked.reference = reply.reference ?? tracked.reference;
+        tracked.receipt = reply.receipt;
+        tracked.outerCleanupError = wireCleanupError;
+        if (epoch === this.authRevision()) {
+          if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
+            this.hostOperations.delete(operationId);
+          } else {
+            this.hostOperations.set(operationId, tracked);
+          }
+        }
+        if (cleanupError !== null) {
+          throw new MutationUnsettledError(cleanupError, reply.reference ?? operationId);
+        }
+        return { operationId, reply };
+      } catch (cause) {
+        tracked.inFlight = false;
+        throw cause;
+      }
     };
 
     const getOrCreateSessionScope = (sessionId: string) => {
       const rootId = resolveRoot();
+      const scopeEpoch = this.authRevision();
       return this.sessionOps.createSessionScope({
         authScope: this.authScope,
-        authEpoch: this.authEpoch,
+        authEpoch: scopeEpoch,
         rootId,
         sessionId,
-        getRpc: () => this.getRpc(rootId),
+        getRpc: async () => {
+          if (scopeEpoch !== this.authRevision()) {
+            throw new HostOfflineError('disconnected', 'Authentication session changed.');
+          }
+          return this.getRpc(rootId);
+        },
       });
     };
 
@@ -590,29 +898,47 @@ class WebHostRuntime {
       mutate,
       subscribe,
       mutation: (endpoint: string, method: string, input: unknown) =>
-        recordedMutation(endpoint, method, input),
-      beginMutation: async (endpoint: string, method: string, input: unknown) =>
-        runOneShotMutation(endpoint, method, input),
-      settingsMutation: (endpoint: string, method: string, input: unknown) =>
-        recordedMutation(endpoint, method, input),
-      beginSetting: async (endpoint: string, method: string, input: unknown) =>
-        runOneShotMutation(endpoint, method, input),
-      recoverSetting: async () => null,
-      abandonSetting: async () => {},
-      pendingSettings: async () => [],
+        recordedMutation('mutation', endpoint, method, input),
+      beginMutation: (endpoint: string, method: string, input: unknown) =>
+        beginTrackedMutation('mutation', endpoint, method, input),
+      settingsMutation: (
+        endpoint: string,
+        method: string,
+        input: unknown,
+        secret?: string | null,
+      ) =>
+        recordedMutation(
+          'setting',
+          endpoint,
+          method,
+          input,
+          settingsSecretAttachments(endpoint, method, input, secret),
+        ),
+      beginSetting: (endpoint: string, method: string, input: unknown, secret?: string | null) =>
+        beginTrackedMutation(
+          'setting',
+          endpoint,
+          method,
+          input,
+          settingsSecretAttachments(endpoint, method, input, secret),
+        ),
+      recoverSetting: (id: string) => recoverFor('setting', id),
+      abandonSetting: async (id: string) => dismissFor('setting', id),
+      pendingSettings: async () => pendingFor('setting'),
       control: (method: string, input: unknown, content?: string) =>
         recordedMutation(
+          'control',
           'agent',
           method,
           input,
           method === 'saveFile' && typeof content === 'string' ? { content } : undefined,
         ),
-      beginControl: async (method: string, input: unknown) =>
-        runOneShotMutation('agent', method, input),
-      recoverControl: async () => null,
-      abandonControl: async () => {},
-      dismissControl: async () => {},
-      pendingControls: async () => [],
+      beginControl: (method: string, input: unknown) =>
+        beginTrackedMutation('control', 'agent', method, input),
+      recoverControl: (id: string) => recoverFor('control', id),
+      abandonControl: async (id: string) => dismissFor('control', id),
+      dismissControl: async (id: string) => dismissFor('control', id),
+      pendingControls: async () => pendingFor('control'),
       readFile: async (input: unknown) => {
         const sub = await subscribe('agent', 'readFile', input);
         const expectedVersion =
@@ -623,22 +949,25 @@ class WebHostRuntime {
           readFile: () =>
             collectCapturedFile(sub, {
               expectedVersion,
-              createImageUri: async (mimeType, bytes) => {
-                const key = `file:${contentDigest(bytes)}:${mimeType}`;
-                return this.resolveAssetBlobUrl(key, mimeType, bytesToBase64(bytes));
-              },
+              createImageUri: async (mimeType, bytes) =>
+                `data:${mimeType};base64,${bytesToBase64(bytes)}`,
             }),
           close: () => sub.close(),
         };
       },
       saveFile: (input: unknown, content?: string) =>
         recordedMutation(
+          'control',
           'agent',
           'saveFile',
           input,
           typeof content === 'string' ? { content } : undefined,
         ),
       assetUri: (uri: string) => uri,
+      resolveImageUri: async (uri: string) => {
+        const rpc = await this.getRpc(resolveRoot());
+        return resolveHostImageUri(rpc, uri);
+      },
       markdownLink: parseMarkdownLink,
       openBrowser: (url: string) => openBrowserUrl(url),
       diagramImage: async () => null,
@@ -675,9 +1004,7 @@ class WebHostRuntime {
       },
       rootSubscribe: async (rootId: string, endpoint: string, method: string, input: unknown) => {
         const rpc = await this.getRpc(rootId);
-        return createPullSubscription((onItem, onError) =>
-          rpc.subscribe(endpoint, method, input, onItem, onError),
-        );
+        return rpc.openSubscription(endpoint, method, input);
       },
       rootMutate: async (
         rootId: string,
@@ -686,7 +1013,7 @@ class WebHostRuntime {
         method: string,
         input: unknown,
       ) => {
-        const epoch = this.authEpoch;
+        const epoch = this.authRevision();
         const key = `${epoch}:${operationId}`;
         const rpc = await this.getRpc(rootId);
         let record = this.rootWrites.get(key);
@@ -701,6 +1028,16 @@ class WebHostRuntime {
         if (record?.reference !== undefined) {
           const observed: MutationOperationReply | null = await rpc.readReceipt(record.reference);
           if (observed && observed.receipt.kind === 'recorded') {
+            const cleanup = observed.receipt.cleanup;
+            if (cleanup?.kind === 'failed') {
+              throw new MutationUnsettledError(cleanup.diagnostic, record.reference);
+            }
+            if (cleanup?.kind !== 'confirmed') {
+              throw new MutationUnsettledError(
+                'Host mutation cleanup is unconfirmed.',
+                record.reference,
+              );
+            }
             const outcome = observed.receipt.outcome;
             if (outcome.kind === 'returned') {
               const settled =
@@ -776,7 +1113,7 @@ class WebHostRuntime {
         }
       },
       rootPendingWrites: async (rootId: string) => {
-        const epoch = this.authEpoch;
+        const epoch = this.authRevision();
         const out = [];
         for (const item of this.rootWrites.values()) {
           if (item.authEpoch === epoch && item.rootId === rootId && !item.settledReply) {
@@ -830,15 +1167,13 @@ class WebHostRuntime {
           application: () => scoped,
           query,
           subscribe,
-          mutation: async (endpoint: string, method: string, input: unknown) => ({
-            operationId: crypto.randomUUID(),
-            reply: await mutate(endpoint, method, input),
-          }),
-          beginMutation: async (endpoint: string, method: string, input: unknown) =>
-            runOneShotMutation(endpoint, method, input),
-          pending: async () => [],
-          recover: async () => null,
-          abandon: async () => {},
+          mutation: (endpoint: string, method: string, input: unknown) =>
+            recordedMutation('mutation', endpoint, method, input),
+          beginMutation: (endpoint: string, method: string, input: unknown) =>
+            beginTrackedMutation('mutation', endpoint, method, input),
+          pending: async () => pendingFor('mutation'),
+          recover: (id: string) => recoverFor('mutation', id),
+          abandon: async (id: string) => dismissFor('mutation', id),
           close: async () => {},
         };
       },

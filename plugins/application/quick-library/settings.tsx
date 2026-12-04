@@ -17,6 +17,7 @@
  * under the License.
  */
 
+import { randomUUID } from 'crypto';
 import { createSettingsDiscard } from '../../../products/maka/workbench/app/settingsDiscard';
 import type { SettingsPageInput } from '../../../packages/plugin-sdk/src/workbench-views';
 import { cleanup, computed, signal, Text, type JSX, type Signal } from 'nsh';
@@ -204,7 +205,7 @@ export function LibrarySettings(props: {
     const value = current.kind === 'link' ? websiteUrl(current.value) : current.value;
     if (value === null) return;
     const item: LibraryItem = {
-      id: current.id ?? crypto.randomUUID(),
+      id: current.id ?? randomUUID(),
       kind: current.kind,
       name: current.name.trim(),
       value,
