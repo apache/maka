@@ -137,14 +137,15 @@ impl ScrollHost for Host<'_> {
         });
     }
 
-    fn wake_after(&self, ms: u64) {
+    fn wake_after(&self, ms: u64) -> bool {
         let weak = Rc::downgrade(self.surface);
-        let view = self.view.clone();
+        let view = self.view.downgrade();
         glib::timeout_add_local_once(std::time::Duration::from_millis(ms), move || {
-            if let Some(surface) = weak.upgrade() {
+            if let (Some(surface), Some(view)) = (weak.upgrade(), view.upgrade()) {
                 shared::hold_ended(&Host::new(&surface, &view));
             }
         });
+        true
     }
 
     fn settled(&self) {
@@ -570,51 +571,25 @@ pub(crate) fn watch_keys(surface: &Rc<Surface>, window: &gtk::Window, root: &Nsh
     let keys = gtk::EventControllerKey::new();
     let pressed = Rc::downgrade(surface);
     let on = root.downgrade();
-    keys.connect_key_pressed(move |keys, key, _, modifiers| {
-        match (pressed.upgrade(), on.upgrade()) {
-            (Some(surface), Some(root)) => {
+    keys.connect_key_pressed(
+        move |_, key, _, modifiers| match (pressed.upgrade(), on.upgrade()) {
+            (Some(surface), Some(root))
                 if key_pressed(&surface, &root, key, modifiers)
-                    || crate::navigation::key_pressed_in(&surface, root.id(), key, modifiers)
-                {
-                    return glib::Propagation::Stop;
-                }
-                let plain = !modifiers.intersects(
-                    gdk::ModifierType::CONTROL_MASK
-                        | gdk::ModifierType::ALT_MASK
-                        | gdk::ModifierType::SHIFT_MASK
-                        | gdk::ModifierType::SUPER_MASK,
-                );
-                let window_closes = root.id() != nsh_core::ROOT_ID
-                    && key == gdk::Key::Escape
-                    && plain
-                    && surface
-                        .windows
-                        .borrow()
-                        .get(&root.id())
-                        .is_some_and(|w| w.attributes.close_on_escape == Some(true));
-                if !window_closes
-                    && crate::keymap::unhandled(&surface, &root, keys.current_event().as_ref())
-                {
-                    glib::Propagation::Stop
-                } else {
-                    glib::Propagation::Proceed
-                }
+                    || crate::navigation::key_pressed_in(&surface, root.id(), key, modifiers) =>
+            {
+                glib::Propagation::Stop
             }
             _ => glib::Propagation::Proceed,
-        }
-    });
+        },
+    );
     window.add_controller(keys);
     let weak = Rc::downgrade(surface);
     let on = root.downgrade();
     window.connect_focus_widget_notify(move |window| {
-        if let (Some(surface), Some(root)) = (weak.upgrade(), on.upgrade()) {
-            let focus = GtkWindowExt::focus(window);
-            surface.control(|control| {
-                control.set_focus_path(crate::input::focus_path(&surface, &root, focus.clone()));
-            });
-            if let Some(focus) = focus {
-                reveal(&surface, &root, &focus);
-            }
+        if let (Some(surface), Some(root)) = (weak.upgrade(), on.upgrade())
+            && let Some(focus) = GtkWindowExt::focus(window)
+        {
+            reveal(&surface, &root, &focus);
         }
     });
 }

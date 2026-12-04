@@ -79,7 +79,7 @@ impl Manifest {
                 req => req,
             };
             if let Some(Requirement::Version(req)) = req {
-                check_nsh(&req, &format!("{what}: Cargo.toml: nsh-core"))?;
+                check_nsh_core(&req, &format!("{what}: Cargo.toml: nsh-core"))?;
             }
         }
         let Some(config) = config else {
@@ -209,6 +209,44 @@ fn check_nsh(req: &str, what: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Checks this NSH can build an nshm whose crate asks for `nsh-core` `req`:
+/// one written for this version or an earlier one. An earlier one is
+/// retargeted to this version when it builds (`rust_app::write_retargeted`),
+/// so an nshm keeps working across NSH releases without a release of its
+/// own; only one that needs a later NSH than this is refused.
+fn check_nsh_core(req: &str, what: &str) -> anyhow::Result<()> {
+    let parsed = semver::VersionReq::parse(req)
+        .with_context(|| format!("{what}: {req:?} is not a version requirement"))?;
+    let mut version = semver::Version::parse(env!("CARGO_PKG_VERSION"))?;
+    version.pre = semver::Prerelease::EMPTY;
+    if parsed.matches(&version) || !needs_later(&parsed, &version) {
+        return Ok(());
+    }
+    bail!("{what} requires nsh {req}; this is nsh {version}: update nsh")
+}
+
+/// Whether every version `req` accepts is later than `version`: its lower
+/// bound (`^`, `~`, `=`, `>`, `>=`, or a bare version) is above it.
+pub(crate) fn needs_later(req: &semver::VersionReq, version: &semver::Version) -> bool {
+    use semver::Op;
+    req.comparators.iter().any(|c| {
+        let floor = semver::Version::new(c.major, c.minor.unwrap_or(0), c.patch.unwrap_or(0));
+        match c.op {
+            Op::Greater => {
+                // `>0.8` is `>=0.9.0` and `>0.8.1` is `>=0.8.2`; so with an
+                // exact version it is later when the floor is not below.
+                match (c.minor, c.patch) {
+                    (Some(_), Some(_)) => floor >= *version,
+                    (Some(m), None) => semver::Version::new(c.major, m + 1, 0) > *version,
+                    _ => semver::Version::new(c.major + 1, 0, 0) > *version,
+                }
+            }
+            Op::Exact | Op::GreaterEq | Op::Tilde | Op::Caret | Op::Wildcard => floor > *version,
+            _ => false,
+        }
+    })
+}
+
 /// The `[package]` version of the manifest `text`.
 pub(crate) fn package_version(text: &str) -> Option<String> {
     let mut in_package = false;
@@ -273,7 +311,25 @@ pub(crate) enum Requirement {
 /// workspace with `nsh-core.workspace = true` or `{ workspace = true, .. }`.
 /// `None` when it names no version (`{ path = ".." }`) or is not there.
 pub(crate) fn nsh_core_requirement(text: &str, table: &str) -> Option<Requirement> {
+    // `[dependencies.nsh-core]`, as cargo publishes it (crates.io's
+    // normalised manifests), or as written by hand.
+    let sub = format!("{table}.nsh-core");
     for (in_table, line) in rust_app::toml_tables(text) {
+        if in_table == sub {
+            let Some((key, value)) = line.split_once('=') else {
+                continue;
+            };
+            let value = value.split(" #").next()?.trim();
+            match key.trim() {
+                "workspace" if value == "true" => return Some(Requirement::Workspace),
+                "version" => {
+                    return Some(Requirement::Version(
+                        value.trim_matches(['"', '\'']).to_owned(),
+                    ));
+                }
+                _ => continue,
+            }
+        }
         if in_table != table {
             continue;
         }
@@ -449,6 +505,20 @@ mod tests {
     }
 
     #[test]
+    fn an_nshm_for_an_earlier_nsh_is_accepted_and_a_later_one_refused() {
+        let v = semver::Version::new(0, 8, 0);
+        let later = |r: &str| needs_later(&semver::VersionReq::parse(r).unwrap(), &v);
+        for r in [
+            "0.7.0", "^0.7", "~0.6.1", "=0.7.2", ">=0.5", ">0.6", "<0.8", "0.8", "*",
+        ] {
+            assert!(!later(r), "{r}");
+        }
+        for r in ["0.9", "^1", "=0.8.1", ">=0.9", ">0.8", ">0.8.0", "~0.9.0"] {
+            assert!(later(r), "{r}");
+        }
+    }
+
+    #[test]
     fn nsh_core_requirement_is_read() {
         let req = |t: &str| nsh_core_requirement(t, "dependencies");
         let version = |v: &str| Some(Requirement::Version(v.to_owned()));
@@ -458,6 +528,19 @@ mod tests {
             version(">=0.6, <0.8")
         );
         assert_eq!(req("[dev-dependencies]\nnsh-core = \"0.6\"\n"), None);
+        // As cargo publishes it to crates.io.
+        assert_eq!(
+            req("[dependencies.nsh-core]\nversion = \"0.7.0\"\nfeatures = [\"x\"]\n"),
+            version("0.7.0")
+        );
+        assert_eq!(
+            req("[dependencies.nsh-core]\nworkspace = true\n"),
+            Some(Requirement::Workspace)
+        );
+        assert_eq!(
+            req("[dev-dependencies.nsh-core]\nversion = \"0.6\"\n"),
+            None
+        );
         assert_eq!(
             req("[dependencies]\nnsh-core = { path = \"../core\" }\n"),
             None
@@ -505,9 +588,16 @@ mod tests {
         let m = Manifest::read(&d, "acme-gauge").unwrap();
         assert_eq!(m.version, semver::Version::new(0, 3, 0));
 
-        fs::write(d.join("Cargo.toml"), manifest("<0.1")).unwrap();
+        // Written for an earlier NSH: retargeted when it builds.
+        fs::write(d.join("Cargo.toml"), manifest("0.1")).unwrap();
+        assert!(Manifest::read(&d, "acme-gauge").is_ok());
+
+        fs::write(d.join("Cargo.toml"), manifest(">=99")).unwrap();
         let err = Manifest::read(&d, "acme-gauge").unwrap_err().to_string();
-        assert!(err.contains("nsh-core"), "{err}");
+        assert!(
+            err.contains("nsh-core") && err.contains("update nsh"),
+            "{err}"
+        );
         fs::remove_dir_all(&d).unwrap();
     }
 }

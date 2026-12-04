@@ -7,7 +7,7 @@ starting after an NSH update is a bug in NSH, never in the app.
 
 This page is the contract and how it is enforced. It holds from the first release recorded in
 `nsh-compat` ("Releasing") on, and for good, whatever the version number says; earlier versions made no promises.
-No release is recorded yet, 0.3.0 through 0.7.0 included: the first one recorded starts the contract.
+No release is recorded yet, 0.3.0 through 0.8.0 included: the first one recorded starts the contract.
 
 ## What apps depend on
 
@@ -143,6 +143,11 @@ A new API comes with its case: a module `tests/compat/cases/<domain>/<case>.tsx`
 that uses it and shows its result, added to the domain's `App.tsx`, and steps in the domain's `script.txt` after
 `tap id:case-<case>` that check the result, with a `covers <item>` step for each part. A rename before the API is
 released renames it in the cases and scripts too.
+
+The Rust extension directory case links its native module into the Android host. It checks the loaded app's data
+and cache directories in startup calls and tasks, including agreement with `process.dataDir` and
+`nsh_core::prelude::data_dir()`. Run it with `nsh test tests/compat/rust/app-dirs --target android`. To see the
+default app directories on the same device, run `nsh run tests/compat/rust/app-dirs --target android`.
 
 ### Releasing
 

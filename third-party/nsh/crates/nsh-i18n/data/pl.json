@@ -59,5 +59,54 @@
       "weekdaysShort": ["niedz.", "pon.", "wt.", "śr.", "czw.", "pt.", "sob."]
     },
     "cjk": false
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} i {1}", "pair": "{0} i {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} i {1}", "pair": "{0} i {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} i {1}", "pair": "{0} i {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} lub {1}", "pair": "{0} lub {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} lub {1}", "pair": "{0} lub {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} lub {1}", "pair": "{0} lub {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} i {1}", "pair": "{0} i {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} i {1}", "pair": "{0} i {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} i {1}", "pair": "{0} i {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"one": "{0} sekundę temu", "many": "{0} sekund temu", "other": "{0} sekundy temu"}, "future": {"one": "za {0} sekundę", "many": "za {0} sekund", "other": "za {0} sekundy"}, "relative": {"0": "teraz"}},
+      "minute": {"past": {"one": "{0} minutę temu", "many": "{0} minut temu", "other": "{0} minuty temu"}, "future": {"one": "za {0} minutę", "many": "za {0} minut", "other": "za {0} minuty"}, "relative": {"0": "ta minuta"}},
+      "hour": {"past": {"one": "{0} godzinę temu", "many": "{0} godzin temu", "other": "{0} godziny temu"}, "future": {"one": "za {0} godzinę", "many": "za {0} godzin", "other": "za {0} godziny"}, "relative": {"0": "ta godzina"}},
+      "day": {"past": {"one": "{0} dzień temu", "few": "{0} dni temu", "many": "{0} dni temu", "other": "{0} dnia temu"}, "future": {"one": "za {0} dzień", "few": "za {0} dni", "many": "za {0} dni", "other": "za {0} dnia"}, "relative": {"0": "dzisiaj", "1": "jutro", "2": "pojutrze", "-2": "przedwczoraj", "-1": "wczoraj"}},
+      "week": {"past": {"one": "{0} tydzień temu", "few": "{0} tygodnie temu", "many": "{0} tygodni temu", "other": "{0} tygodnia temu"}, "future": {"one": "za {0} tydzień", "few": "za {0} tygodnie", "many": "za {0} tygodni", "other": "za {0} tygodnia"}, "relative": {"0": "w tym tygodniu", "1": "w przyszłym tygodniu", "-1": "w zeszłym tygodniu"}},
+      "month": {"past": {"one": "{0} miesiąc temu", "few": "{0} miesiące temu", "many": "{0} miesięcy temu", "other": "{0} miesiąca temu"}, "future": {"one": "za {0} miesiąc", "few": "za {0} miesiące", "many": "za {0} miesięcy", "other": "za {0} miesiąca"}, "relative": {"0": "w tym miesiącu", "1": "w przyszłym miesiącu", "-1": "w zeszłym miesiącu"}},
+      "quarter": {"past": {"one": "{0} kwartał temu", "few": "{0} kwartały temu", "many": "{0} kwartałów temu", "other": "{0} kwartału temu"}, "future": {"one": "za {0} kwartał", "few": "za {0} kwartały", "many": "za {0} kwartałów", "other": "za {0} kwartału"}, "relative": {"0": "w tym kwartale", "1": "w przyszłym kwartale", "-1": "w zeszłym kwartale"}},
+      "year": {"past": {"one": "{0} rok temu", "few": "{0} lata temu", "many": "{0} lat temu", "other": "{0} roku temu"}, "future": {"one": "za {0} rok", "few": "za {0} lata", "many": "za {0} lat", "other": "za {0} roku"}, "relative": {"0": "w tym roku", "1": "w przyszłym roku", "-1": "w zeszłym roku"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0} sek. temu"}, "future": {"other": "za {0} sek."}, "relative": {"0": "teraz"}},
+      "minute": {"past": {"other": "{0} min temu"}, "future": {"other": "za {0} min"}, "relative": {"0": "ta minuta"}},
+      "hour": {"past": {"other": "{0} godz. temu"}, "future": {"other": "za {0} godz."}, "relative": {"0": "ta godzina"}},
+      "day": {"past": {"one": "{0} dzień temu", "few": "{0} dni temu", "many": "{0} dni temu", "other": "{0} dnia temu"}, "future": {"one": "za {0} dzień", "few": "za {0} dni", "many": "za {0} dni", "other": "za {0} dnia"}, "relative": {"0": "dzisiaj", "1": "jutro", "2": "pojutrze", "-2": "przedwczoraj", "-1": "wczoraj"}},
+      "week": {"past": {"one": "{0} tydz. temu", "other": "{0} tyg. temu"}, "future": {"one": "za {0} tydz.", "other": "za {0} tyg."}, "relative": {"0": "w tym tyg.", "1": "w przyszłym tyg.", "-1": "w zeszłym tyg."}},
+      "month": {"past": {"other": "{0} mies. temu"}, "future": {"other": "za {0} mies."}, "relative": {"0": "w tym mies.", "1": "w przyszłym mies.", "-1": "w zeszłym mies."}},
+      "quarter": {"past": {"other": "{0} kw. temu"}, "future": {"other": "za {0} kw."}, "relative": {"0": "w tym kwartale", "1": "w przyszłym kwartale", "-1": "w zeszłym kwartale"}},
+      "year": {"past": {"one": "{0} rok temu", "few": "{0} lata temu", "many": "{0} lat temu", "other": "{0} roku temu"}, "future": {"one": "za {0} rok", "few": "za {0} lata", "many": "za {0} lat", "other": "za {0} roku"}, "relative": {"0": "w tym roku", "1": "w przyszłym roku", "-1": "w zeszłym roku"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0} s temu"}, "future": {"other": "za {0} s"}, "relative": {"0": "teraz"}},
+      "minute": {"past": {"other": "{0} min temu"}, "future": {"other": "za {0} min"}, "relative": {"0": "ta minuta"}},
+      "hour": {"past": {"other": "{0} g. temu"}, "future": {"other": "za {0} g."}, "relative": {"0": "ta godzina"}},
+      "day": {"past": {"one": "{0} dzień temu", "few": "{0} dni temu", "many": "{0} dni temu", "other": "{0} dnia temu"}, "future": {"one": "za {0} dzień", "few": "za {0} dni", "many": "za {0} dni", "other": "za {0} dnia"}, "relative": {"0": "dziś", "1": "jutro", "2": "pojutrze", "-2": "przedwczoraj", "-1": "wcz."}},
+      "week": {"past": {"one": "{0} tydz. temu", "other": "{0} tyg. temu"}, "future": {"one": "za {0} tydz.", "other": "za {0} tyg."}, "relative": {"0": "w tym tyg.", "1": "w przyszłym tyg.", "-1": "w zeszłym tyg."}},
+      "month": {"past": {"other": "{0} mies. temu"}, "future": {"other": "za {0} mies."}, "relative": {"0": "w tym mies.", "1": "w przyszłym mies.", "-1": "w zeszłym mies."}},
+      "quarter": {"past": {"other": "{0} kw. temu"}, "future": {"other": "za {0} kw."}, "relative": {"0": "w tym kwartale", "1": "w przyszłym kwartale", "-1": "w zeszłym kwartale"}},
+      "year": {"past": {"one": "{0} rok temu", "few": "{0} lata temu", "many": "{0} lat temu", "other": "{0} roku temu"}, "future": {"one": "za {0} rok", "few": "za {0} lata", "many": "za {0} lat", "other": "za {0} roku"}, "relative": {"0": "w tym roku", "1": "w przyszłym roku", "-1": "w zeszłym roku"}}
+    }
   }
 }

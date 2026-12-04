@@ -129,6 +129,7 @@ export function createResources(
   let pendingPreview: { sessionId: string } | null = null;
   let alive = true;
   let root: ViewRef | undefined;
+  const focused = signal(false);
   const lastTerminal = new Map<string, string>();
   const headers = new Map<string, WorkspaceFocusTarget>();
   let opener: (() => boolean) | undefined;
@@ -1078,6 +1079,8 @@ export function createResources(
       root = node;
     },
     root: () => root,
+    focused,
+    setFocused: (value: boolean) => focused.set(value),
     focusRequest,
     focusHandled: () => focusRequest.set(false),
     attachOpener(sessionId: string, node: WorkspaceFocusTarget) {

@@ -68,7 +68,11 @@ in what calls `shade`, then with them. Errors (`ShaderError`) carry the 1-based 
 `Shader::animated` is whether any function reads `nsh.time` (an `AccessIndex` of member 1 on the `nsh` global): only
 those draw every frame.
 
-Each frame is at most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale. A GPU
+Each frame is at most `nsh_engine::shader::MAX_SIDE` (4096) pixels a side; larger views render at a lower scale.
+A `Shader`'s `renderScale` (`ShaderRenderScale`, the layer's `render_scale`, 0 to 1) multiplies the scale the same
+way in `ShaderView::pixels` (and in `nsh.js`' `drawShader` on the web): every platform already stretches a frame over
+the box with linear filtering, and `nsh.scale` is derived from the frame's width, so nothing else changes. Effects and
+transitions ignore it (`set_shader_prop` sets it only on a `ShaderRole::Fill` layer): they picture their children. A GPU
 program that never ends is stopped by the operating system's GPU watchdog (the browser's on the web).
 
 ## The core: props, the compile cache and the mount item
@@ -156,7 +160,7 @@ pass between them.
   8 MB and more where the default (`Performance`) takes 128 MB, which a few views' targets and read-back buffers never
   fill. Metal and OpenGL do not read the hints. It asks for room for 65,536 live bindings, not wgpu's million, which
   Direct3D 12 allocates as a descriptor heap when the device opens; the other backends report no limit there.
-- **Frames on IOSurfaces (Apple).** After `show_on_surfaces`, a view renders into one of three IOSurfaces of its frame's
+- **Frames on IOSurfaces (Apple).** After `show_on_surfaces`, a view renders into one of four IOSurfaces of its frame's
   size (`shader_surfaces.rs`), tagged sRGB, instead of reading pixels back: `surface()` is the frame to show, which the
   backend sets as its layer's `contents`, and the window server matches its colours to the display on the GPU. A
   surface the window server still uses is not rendered into again (`IOSurfaceIsInUse`); with none free the frame is

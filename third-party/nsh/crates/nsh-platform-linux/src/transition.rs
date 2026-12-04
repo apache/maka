@@ -268,6 +268,7 @@ fn tick(view: &NshView, now: f64) -> Next {
     }
     if step.resized {
         view.queue_allocate();
+        crate::shader::resized(view);
     }
     view.moved();
     match deadline {
@@ -276,4 +277,9 @@ fn tick(view: &NshView, now: f64) -> Next {
         // Only keyframes repeating forever: they only draw.
         None => Next::Frame,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn step_for_test(view: &NshView, now: f64) {
+    let _ = tick(view, now);
 }

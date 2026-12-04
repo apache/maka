@@ -143,6 +143,51 @@ fn app_shortcuts_win_over_the_terminal_scheme() {
     draw_until(&mut view, &mut terminal, &rx, "shortcuts 1 focus 1");
 }
 
+/// What a press listener hears: the raw payload, and the typed event.
+#[component]
+fn PressPayloads() -> impl IntoElement {
+    let raw = signal(String::from("-"));
+    let typed = signal(String::from("-"));
+    view()
+        .flex_1()
+        .child(
+            view()
+                .h(px(16.0))
+                .on(EventKind::Press, move |p: &EventPayload| {
+                    raw.set(match p {
+                        EventPayload::None => "none".into(),
+                        EventPayload::Press(e) => format!("press{}", e.clicks),
+                        _ => "other".into(),
+                    });
+                })
+                .on_press(move |e: &PressEvent| typed.set(format!("clicks{}", e.clicks)))
+                .child(text("button")),
+        )
+        .child(text(move || {
+            format!("raw {} typed {}", raw.get(), typed.get())
+        }))
+}
+
+#[test]
+fn return_and_space_press_with_no_pointer_payload_as_on_every_backend() {
+    let (mut view, rx) = surface();
+    let mut terminal = Terminal::new(TestBackend::new(40, 10)).unwrap();
+    view.load(App::Rust(Root::new::<PressPayloads>(|| ())))
+        .unwrap();
+    draw_until(&mut view, &mut terminal, &rx, "raw - typed -");
+    assert_eq!(view.handle(key("Tab", Default::default())), Handled::Yes);
+    // A keyboard activation has no pointer to report: the raw payload is
+    // `None`, as the desktops and the headless driver dispatch it, and a
+    // typed listener gets `PressEvent::default()` (no clicks).
+    for name in ["Enter", " "] {
+        terminal
+            .draw(|frame| view.render(frame, frame.area()))
+            .unwrap();
+        assert_eq!(view.handle(key(name, Default::default())), Handled::Yes);
+        draw_until(&mut view, &mut terminal, &rx, "raw none typed clicks0");
+    }
+}
+
 #[component]
 fn FocusedControlShortcuts() -> impl IntoElement {
     let shortcuts = signal(0);
@@ -746,13 +791,13 @@ fn only_the_newest_modal_supplies_focus_candidates() {
 
 #[cfg(feature = "js")]
 #[test]
-fn enter_reports_a_press_at_the_focused_views_middle() {
+fn enter_presses_with_no_pointer_position_as_on_other_backends() {
     let code = nsh_bundler::compile_module("App.tsx", r#"
         import { mount, signal, View, Text } from "nsh";
         const result = signal("waiting");
         mount(() => <View style={{ flex: 1 }}>
             <View style={{ position: "absolute", left: 16, top: 16, width: 80, height: 32 }}
-                onPress={(e) => result.set(`${e.position.x},${e.position.y} at ${e.pagePosition.x},${e.pagePosition.y}`)}>
+                onPress={(e) => result.set(`${e.position.x},${e.position.y} at ${e.pagePosition.x},${e.pagePosition.y} clicks ${e.clickCount}`)}>
                 <Text>button</Text>
             </View>
             <Text style={{ position: "absolute", top: 80 }}>{result()}</Text>
@@ -764,8 +809,9 @@ fn enter_reports_a_press_at_the_focused_views_middle() {
     draw_until(&mut view, &mut terminal, &rx, "waiting");
     view.handle(ctrl("n"));
     assert_eq!(view.handle(key("Enter", Default::default())), Handled::Yes);
-    // A box with content is one row: its middle is half a row down.
-    draw_until(&mut view, &mut terminal, &rx, "40,8 at 56,24");
+    // No pointer: the event every backend gives a keyboard activation,
+    // no position and no clicks (the DOM's `detail` of 0).
+    draw_until(&mut view, &mut terminal, &rx, "0,0 at 0,0 clicks 0");
 }
 
 #[component]

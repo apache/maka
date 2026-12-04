@@ -72,6 +72,8 @@ the typed style methods (`.px_4()`, `.bg(..)`) for its look, the state methods (
 | `selected` | `.selected(..)` | `boolean` | `false` | Selected: the current item (a folder, a filter) or the trigger of an open menu. Something on or off is a `Toggle`. Screen readers say so. The app owns the value and styles it. |
 | `selectedStyle` | `.selected_style(\|s\| ..)` | `StyleProp<ViewStyle>` | none | The style while `selected` and not disabled, as `selected:` classes. |
 | `busy` | `.busy(..)` | `boolean` | `false` | Busy: its action is running, as a "Saving…" button. Screen readers say so. Presses still count; set `disabled` too to refuse them. |
+| `expanded` | `.expanded(..)` | `boolean` | none | Expanded or collapsed, for a button that opens something: `true` while what it opens is shown. Screen readers say so; left out, the button opens nothing. |
+| `hasPopup` | `.has_popup(..)` | `boolean` | `false` | Opens a popup: a menu or a popover the app shows itself, whose being open `expanded` says. Without it, an `expanded` button is a disclosure that shows its content in place. |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | none | What screen readers say when the content is not enough, as for an icon. |
 | `accessibilityHint` | `.accessibility_hint(..)` | `string` | none | Explains what activating the button does, as a view's `accessibilityHint`. |
 | `role` | `.role(..)` | `AccessibilityRole` | `"button"` | What it is for screen readers when no `nsh/base` component is that control: `"link"` (it opens a URL), ... |
@@ -264,8 +266,11 @@ fn close(open: Signal<bool>) -> impl IntoElement {
   values; setting it to `undefined` removes the hint.
 - A button is one element for screen readers, with the role `"button"` unless `role` says otherwise. Its label is its
   text content; give `accessibilityLabel` when the content is an icon or says too little.
-- `disabled`, `selected` and `busy` are announced as the platform announces them (VoiceOver, TalkBack, UI Automation, the
-  browser's accessibility tree).
+- `disabled`, `selected`, `busy` and `expanded` are announced as the platform announces them (VoiceOver, TalkBack, UI
+  Automation, the browser's accessibility tree).
+- A button that opens a menu or a popover of the app's own gives `hasPopup` and `expanded={open()}`, so screen readers
+  say that it opens a popup and whether the popup is open. The triggers of `nsh/base`'s `Menu`, `Popover` and `Select`
+  say this themselves.
 - On macOS and the web a button is a stop of the keyboard focus: Tab reaches it, Return and Space press it, and
   `focus-visible:` styles show where the focus is.
 

@@ -244,15 +244,6 @@ pub struct If {
 }
 
 impl If {
-    /// `then` while `when` holds, as [`when`] makes it.
-    #[deprecated(note = "use `when(condition, then)`, as `view()` makes a view")]
-    pub fn new<E: IntoElements>(
-        when: impl IntoReactive<bool>,
-        then: impl Fn() -> E + 'static,
-    ) -> Self {
-        self::when(when, then)
-    }
-
     /// `otherwise` while the condition does not hold (TS: `else={…}`).
     pub fn otherwise<E: IntoElements>(mut self, otherwise: impl Fn() -> E + 'static) -> Self {
         self.otherwise = Some(Rc::new(move || otherwise().into_elements()));
@@ -295,24 +286,6 @@ impl IntoElement for If {
 /// A row per item of a list, identified by key (TS: `<Each of={…}
 /// key="id">{(item, index) => …}</Each>`), made by [`each`].
 pub struct Each;
-
-impl Each {
-    /// The rows of `items`, as [`each`] makes them.
-    #[deprecated(note = "use `each(items, key, row)`, as `view()` makes a view")]
-    #[allow(clippy::new_ret_no_self, reason = "TS's <Each> is an element")]
-    pub fn new<T, K, E>(
-        items: impl IntoReactive<Vec<T>>,
-        key: impl Fn(&T) -> K + 'static,
-        row: impl Fn(ReadSignal<T>, ReadSignal<usize>) -> E + 'static,
-    ) -> AnyElement
-    where
-        T: Clone + PartialEq + 'static,
-        K: Hash + Eq + Clone + 'static,
-        E: IntoElements,
-    {
-        each(items, key, row)
-    }
-}
 
 /// A row per item of `items` (a value, a signal or a closure), each made by
 /// `row(item, index)` and known by `key(item)` (TS: `<Each of={…}

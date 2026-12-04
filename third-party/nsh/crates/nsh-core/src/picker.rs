@@ -510,6 +510,73 @@ pub trait PickerBackend: Send + Sync {
     }
 }
 
+/// One picked image as a platform's codec reads it, for [`prepare_image`]:
+/// the platform decodes and encodes, the core decides what to do with it.
+/// Made by the backends that encode (Android, iOS, macOS), no API of apps':
+/// hidden from the docs, so it stays out of what NSH keeps compatible.
+#[doc(hidden)]
+pub trait PickedSource: Sized {
+    /// Its media type (`image/heic`).
+    fn mime(&self) -> &str;
+
+    /// Its pixel size with its orientation applied, of the image the
+    /// platform shows of it; empty when the platform cannot tell.
+    fn size(&self) -> Size<DevicePixels>;
+
+    /// Its bytes as they are.
+    fn into_bytes(self) -> Option<ImageData>;
+
+    /// The image decoded with its orientation applied, scaled to `target`
+    /// and encoded as a PNG (`png`) or a JPEG of `quality`: the encoded
+    /// bytes and their pixel size. `None` when it cannot be.
+    fn encode(
+        self,
+        png: bool,
+        target: Size<DevicePixels>,
+        quality: Percentage,
+    ) -> Option<(Vec<u8>, Size<DevicePixels>)>;
+}
+
+/// `source`, an image named `name`, prepared as `request` says
+/// ([`PickRequest::needs_encoding`]): its bytes as they are, or decoded,
+/// scaled to [`PickRequest::scaled_size`] and encoded again as a PNG or a
+/// JPEG of [`PickRequest::jpeg_quality`]. One whose size the platform
+/// cannot tell stays as it is. `None` when it cannot be encoded. The flow
+/// every backend that encodes shares (Android, iOS, macOS), no API of
+/// apps': hidden from the docs, so it stays out of what NSH keeps
+/// compatible.
+#[doc(hidden)]
+pub fn prepare_image(
+    source: impl PickedSource,
+    name: &str,
+    request: &PickRequest,
+) -> Option<PickedFile> {
+    let size = source.size();
+    let encoding = if size.width.0 <= 0 || size.height.0 <= 0 {
+        Encoding::Keep
+    } else {
+        request.needs_encoding(source.mime(), size)
+    };
+    let (mime, data, size) = match encoding {
+        Encoding::Keep => {
+            let mime = source.mime().to_owned();
+            (mime, source.into_bytes()?, size)
+        }
+        Encoding::Png | Encoding::Jpeg => {
+            let png = encoding == Encoding::Png;
+            let target = request.scaled_size(size);
+            let (bytes, size) = source.encode(png, target, request.jpeg_quality())?;
+            let mime = if png { "image/png" } else { "image/jpeg" };
+            (mime.to_owned(), ImageData::new(bytes), size)
+        }
+    };
+    let mut file = PickedFile::new(name, mime, data);
+    if size.width.0 > 0 && size.height.0 > 0 {
+        file.size = size;
+    }
+    Some(file)
+}
+
 /// Puts `files` in the form the app gets: at most `request.limit`, each
 /// completed ([`PickedFile::fill_in`]).
 pub fn finish(request: &PickRequest, mut files: Vec<PickedFile>) -> Vec<PickedFile> {
@@ -722,6 +789,92 @@ mod tests {
         assert_eq!(r.scaled_size(px(4000, 3000)), px(1000, 750));
         assert_eq!(r.scaled_size(px(300, 4000)), px(75, 1000));
         assert_eq!(r.scaled_size(px(400, 300)), px(400, 300));
+    }
+
+    /// What [`Fake`] was asked to encode: PNG or not, the size, the quality.
+    type Asked = Option<(bool, Size<DevicePixels>, f32)>;
+
+    /// A codec that encodes nothing: it says what it was asked.
+    struct Fake {
+        mime: &'static str,
+        size: Size<DevicePixels>,
+        asked: std::rc::Rc<std::cell::Cell<Asked>>,
+    }
+
+    impl PickedSource for Fake {
+        fn mime(&self) -> &str {
+            self.mime
+        }
+
+        fn size(&self) -> Size<DevicePixels> {
+            self.size
+        }
+
+        fn into_bytes(self) -> Option<ImageData> {
+            Some(ImageData::new(b"original".to_vec()))
+        }
+
+        fn encode(
+            self,
+            png: bool,
+            target: Size<DevicePixels>,
+            quality: Percentage,
+        ) -> Option<(Vec<u8>, Size<DevicePixels>)> {
+            self.asked.set(Some((png, target, quality.0)));
+            Some((b"encoded".to_vec(), target))
+        }
+    }
+
+    fn prepared(
+        mime: &'static str,
+        size: Size<DevicePixels>,
+        request: &PickRequest,
+    ) -> (PickedFile, Asked) {
+        let asked = std::rc::Rc::default();
+        let source = Fake {
+            mime,
+            size,
+            asked: std::rc::Rc::clone(&asked),
+        };
+        let file = prepare_image(source, "IMG_1.HEIC", request).expect("prepared");
+        (file, asked.get())
+    }
+
+    #[test]
+    fn prepared_images_keep_or_encode_as_the_request_says() {
+        let mut r = PickRequest::default();
+        // Compatible: a HEIC becomes a JPEG of its size and the default
+        // quality.
+        let (file, asked) = prepared("image/heic", px(400, 300), &r);
+        assert_eq!(asked, Some((false, px(400, 300), DEFAULT_QUALITY.0)));
+        assert_eq!(
+            (file.name.as_str(), file.mime.as_str()),
+            ("IMG_1.jpg", "image/jpeg")
+        );
+        assert_eq!(&file.data[..], b"encoded");
+        assert_eq!(file.size, px(400, 300));
+        // Its own format at its size: as it is, its size the codec's.
+        r.format = PickFormat::Current;
+        let (file, asked) = prepared("image/heic", px(400, 300), &r);
+        assert_eq!(asked, None);
+        assert_eq!(
+            (file.name.as_str(), file.mime.as_str()),
+            ("IMG_1.HEIC", "image/heic")
+        );
+        assert_eq!(&file.data[..], b"original");
+        assert_eq!(file.size, px(400, 300));
+        // A large PNG is scaled and stays a PNG.
+        r.max_dimension = Some(DevicePixels(100));
+        r.quality = Some(Percentage(0.5));
+        let (file, asked) = prepared("image/png", px(400, 300), &r);
+        assert_eq!(asked, Some((true, px(100, 75), 0.5)));
+        assert_eq!(file.mime, "image/png");
+        assert_eq!(file.size, px(100, 75));
+        // One whose size the platform cannot tell stays as it is.
+        r.format = PickFormat::Compatible;
+        let (file, asked) = prepared("image/heic", px(0, 0), &r);
+        assert_eq!(asked, None);
+        assert_eq!(&file.data[..], b"original");
     }
 
     #[test]

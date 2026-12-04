@@ -241,6 +241,22 @@ pub(crate) fn blocks(parser: &Parser, source: &str) -> Vec<Block> {
     Reader::new(parser).blocks_of(&body, 0, None)
 }
 
+/// How the element opened by tag `open` (`<div align="center">`) aligns
+/// the blocks inside it.
+pub(crate) fn opening_align(parser: &Parser, open: &str) -> ColumnAlign {
+    let (_dom, body) = body(parser, open);
+    let Some(element) = children(&body)
+        .into_iter()
+        .find(|c| element_name(c).is_some())
+    else {
+        return ColumnAlign::None;
+    };
+    match element_name(&element) {
+        Some("center") => ColumnAlign::Center,
+        _ => element_align(&element),
+    }
+}
+
 /// HTML fragment `source` read as inline content (inline HTML in Markdown:
 /// `<b>x</b>`, `<sup>2</sup>`, `<br>`). It is part of a longer text, so a
 /// space at either end stays (one, collapsed), and pattern extensions are
@@ -380,7 +396,7 @@ impl<'p> Reader<'p> {
     fn flush(&mut self, flow: &mut Flow) {
         let content = self.finish(mem::take(&mut flow.run));
         if !content.is_empty() {
-            flow.blocks.push(Block::Paragraph { content });
+            flow.blocks.push(Block::paragraph(content));
         }
     }
 
@@ -429,6 +445,7 @@ impl<'p> Reader<'p> {
                         level,
                         content,
                         anchor: Some(anchor),
+                        align: element_align(node),
                     },
                 );
             }
@@ -474,6 +491,7 @@ impl<'p> Reader<'p> {
                         flow,
                         Block::Paragraph {
                             content: vec![Inline::Strong { content }],
+                            align: ColumnAlign::None,
                         },
                     );
                 }
@@ -506,14 +524,21 @@ impl<'p> Reader<'p> {
                 );
             }
             _ if BLOCKS.contains(&name) || (depth < MAX_DEPTH && contains_block(node, depth)) => {
-                // A container: its children are blocks among the others.
+                // A container: its children are blocks among the others,
+                // aligned as it says (`<p align="center">`, `<center>`).
                 self.flush(flow);
+                let start = flow.blocks.len();
                 if depth < MAX_DEPTH {
                     for child in children(node) {
                         self.block_node(&child, flow, depth + 1);
                     }
                 }
                 self.flush(flow);
+                let align = match name {
+                    "center" => ColumnAlign::Center,
+                    _ => element_align(node),
+                };
+                Block::align_all(&mut flow.blocks[start..], align);
             }
             _ => self.inline_node(node, &mut flow.run, depth),
         }
@@ -570,7 +595,7 @@ impl<'p> Reader<'p> {
                 Some("caption") => {
                     let content = self.inline_content(&child, depth);
                     if !content.is_empty() {
-                        self.push_block(flow, Block::Paragraph { content });
+                        self.push_block(flow, Block::paragraph(content));
                     }
                 }
                 Some("thead") if !has_head => {
@@ -671,7 +696,7 @@ impl<'p> Reader<'p> {
                 .and_then(|s| s.trim().parse::<usize>().ok())
                 .unwrap_or(1)
                 .clamp(1, MAX_COLSPAN);
-            let a = cell_align(&cell);
+            let a = element_align(&cell);
             let mut c = TableCell::new(self.inline_content(&cell, depth));
             c.colspan = (span > 1).then_some(span as u32);
             cells.push(c);
@@ -1279,8 +1304,9 @@ fn text_color(node: &Handle) -> Option<String> {
     })
 }
 
-/// The alignment a cell asks for (`align`, or `text-align` in its style).
-fn cell_align(node: &Handle) -> ColumnAlign {
+/// The alignment an element asks for (`align`, or `text-align` in its
+/// style): a table cell's, a block's.
+fn element_align(node: &Handle) -> ColumnAlign {
     let value = attr(node, "align").or_else(|| style(node, "text-align"));
     match value
         .as_deref()

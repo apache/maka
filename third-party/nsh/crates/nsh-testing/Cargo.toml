@@ -25,16 +25,19 @@ agent = ["dep:nsh-dev", "dep:serde", "dep:serde_json", "dep:base64"]
 # `nsh test`'s side: the `nsh/test` module, test files on an engine of their
 # own (`run_file`) and apps' headless runners (`runner`): QuickJS, which also
 # runs the web page's host module (`page_host`). With the global `WebSocket`,
-# which test files and apps use whether or not they import `websocket`.
-js = ["live", "nsh-engine/js", "nsh-engine/websocket", "dep:nsh-dev", "dep:base64", "dep:dunce", "dep:rquickjs", "dep:serde", "dep:serde_json", "dep:tokio"]
+# which test files and apps use whether or not they import `websocket`, and
+# `nsh/updater`, which a TSX app may import (a no-op on the web).
+js = ["live", "nsh-engine/js", "nsh-engine/websocket", "nsh-engine/updater", "dep:nsh-dev", "dep:base64", "dep:dunce", "dep:rquickjs", "dep:serde", "dep:serde_json", "dep:tokio"]
 # Building entries in this process (`compile_tsx`, `tsx`, `compiler`): nsh's
 # bundler. Off in apps' headless runners, which `nsh` builds the entries for.
 bundle = ["js", "dep:nsh-bundler", "dep:nsh-js"]
 
 [dependencies]
 nsh-bundler = { workspace = true, features = ["bundle"], optional = true }
-# Tests compile shaders.
-nsh-core = { workspace = true, features = ["shader"] }
+# Tests compile shaders. The runner serves the files of the UI sets'
+# crates from where they were built (`AssetFile::source`, kept by
+# `declarations` in a release build too).
+nsh-core = { workspace = true, features = ["shader", "declarations"] }
 nsh-engine.workspace = true
 nsh-js = { workspace = true, optional = true, features = ["zlib", "crypto"] }
 nsh-dev = { workspace = true, optional = true }
@@ -57,10 +60,12 @@ url.workspace = true
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 nsh-dev = { workspace = true, optional = true, features = ["client"] }
 # The headless driver's engines run what a native host does: WebSockets,
-# updates, SVG images, remote images and `fetch`. Native only: the web's
+# SVG images, remote images and `fetch`. Native only: the web's
 # development runtime links the agent, and these features would pull
-# ureq and rustls (ring, getrandom 0.2) into WebAssembly.
-nsh-core = { workspace = true, features = ["websocket", "updater", "svg", "loader"] }
+# ureq and rustls (ring, getrandom 0.2) into WebAssembly. Updates come with
+# `js` or from the app's own `updater` feature: a Rust app without it keeps
+# nsh-updater (ed25519-dalek, curve25519-dalek) out of its graph.
+nsh-core = { workspace = true, features = ["websocket", "svg", "loader"] }
 nsh-engine = { workspace = true, features = ["net"] }
 
 [dev-dependencies]

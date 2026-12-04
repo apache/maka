@@ -59,5 +59,54 @@
       "weekdaysShort": ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"]
     },
     "cjk": false
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, dan {1}", "pair": "{0} dan {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, dan {1}", "pair": "{0} dan {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, atau {1}", "pair": "{0} atau {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, atau {1}", "pair": "{0} atau {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, atau {1}", "pair": "{0} atau {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0}, {1}", "pair": "{0}, {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"other": "{0} detik yang lalu"}, "future": {"other": "dalam {0} detik"}, "relative": {"0": "sekarang"}},
+      "minute": {"past": {"other": "{0} menit yang lalu"}, "future": {"other": "dalam {0} menit"}, "relative": {"0": "menit ini"}},
+      "hour": {"past": {"other": "{0} jam yang lalu"}, "future": {"other": "dalam {0} jam"}, "relative": {"0": "jam ini"}},
+      "day": {"past": {"other": "{0} hari yang lalu"}, "future": {"other": "dalam {0} hari"}, "relative": {"0": "hari ini", "1": "besok", "2": "lusa", "-2": "kemarin dulu", "-1": "kemarin"}},
+      "week": {"past": {"other": "{0} minggu yang lalu"}, "future": {"other": "dalam {0} minggu"}, "relative": {"0": "minggu ini", "1": "minggu depan", "-1": "minggu lalu"}},
+      "month": {"past": {"other": "{0} bulan yang lalu"}, "future": {"other": "dalam {0} bulan"}, "relative": {"0": "bulan ini", "1": "bulan depan", "-1": "bulan lalu"}},
+      "quarter": {"past": {"other": "{0} kuartal yang lalu"}, "future": {"other": "dalam {0} kuartal"}, "relative": {"0": "kuartal ini", "1": "kuartal berikutnya", "-1": "Kuartal lalu"}},
+      "year": {"past": {"other": "{0} tahun yang lalu"}, "future": {"other": "dalam {0} tahun"}, "relative": {"0": "tahun ini", "1": "tahun depan", "-1": "tahun lalu"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0} dtk lalu"}, "future": {"other": "dlm {0} dtk"}, "relative": {"0": "sekarang"}},
+      "minute": {"past": {"other": "{0} mnt lalu"}, "future": {"other": "dlm {0} mnt"}, "relative": {"0": "mnt ini"}},
+      "hour": {"past": {"other": "{0} jam lalu"}, "future": {"other": "dalam {0} jam"}, "relative": {"0": "jam ini"}},
+      "day": {"past": {"other": "{0} h lalu"}, "future": {"other": "dalam {0} h"}, "relative": {"0": "hari ini", "1": "besok", "2": "lusa", "-2": "selumbari", "-1": "kemarin"}},
+      "week": {"past": {"other": "{0} mgg lalu"}, "future": {"other": "dlm {0} mgg"}, "relative": {"0": "mgg ini", "1": "mgg depan", "-1": "mgg lalu"}},
+      "month": {"past": {"other": "{0} bln lalu"}, "future": {"other": "dlm {0} bln"}, "relative": {"0": "bln ini", "1": "bln berikutnya", "-1": "bln lalu"}},
+      "quarter": {"past": {"other": "{0} krtl. lalu"}, "future": {"other": "dlm {0} krtl."}, "relative": {"0": "krtl ini", "1": "krtl berikutnya", "-1": "krtl lalu"}},
+      "year": {"past": {"other": "{0} thn lalu"}, "future": {"other": "dlm {0} thn"}, "relative": {"0": "thn ini", "1": "thn depan", "-1": "thn lalu"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0} dtk lalu"}, "future": {"other": "dlm {0} dtk"}, "relative": {"0": "sekarang"}},
+      "minute": {"past": {"other": "{0} mnt lalu"}, "future": {"other": "dlm {0} mnt"}, "relative": {"0": "mnt ini"}},
+      "hour": {"past": {"other": "{0} jam lalu"}, "future": {"other": "dlm {0} jam"}, "relative": {"0": "jam ini"}},
+      "day": {"past": {"other": "{0} h lalu"}, "future": {"other": "dalam {0} h"}, "relative": {"0": "hari ini", "1": "besok", "2": "lusa", "-2": "selumbari", "-1": "kemarin"}},
+      "week": {"past": {"other": "{0} mgg lalu"}, "future": {"other": "dlm {0} mgg"}, "relative": {"0": "mgg ini", "1": "mgg depan", "-1": "mgg lalu"}},
+      "month": {"past": {"other": "{0} bln lalu"}, "future": {"other": "dlm {0} bln"}, "relative": {"0": "bln ini", "1": "bln berikutnya", "-1": "bln lalu"}},
+      "quarter": {"past": {"other": "{0} krtl. lalu"}, "future": {"other": "dlm {0} krtl."}, "relative": {"0": "krtl ini", "1": "krtl berikutnya", "-1": "krtl lalu"}},
+      "year": {"past": {"other": "{0} thn lalu"}, "future": {"other": "dlm {0} thn"}, "relative": {"0": "thn ini", "1": "thn depan", "-1": "thn lalu"}}
+    }
   }
 }

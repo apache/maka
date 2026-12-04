@@ -207,6 +207,10 @@ pub struct SliderProps {
     /// What screen readers say for a range's start thumb (default
     /// `accessibilityLabel`).
     pub start_accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the slider for screen readers (its
+    /// error or help line), read on each thumb after its name, as a view's
+    /// `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// The Tailwind classes of the track: the area that takes presses and
     /// drags, around the indicator (taller than it for a finger:
     /// `h-6 justify-center`). `active:` while a press on it drags, and it
@@ -695,7 +699,9 @@ pub fn Slider(props: SliderProps, cx: Scope<SliderEvent>) -> impl IntoElement {
             .disabled(disabled)
             .accessible(true)
             .role(AccessibilityRole::Adjustable)
+            .accessibility_orientation(Some(axis))
             .optional_label(label)
+            .accessibility_described_by_target(props.accessibility_described_by)
             .accessibility_value(move || {
                 if quiet.get()
                     && let Some(value) = said.get()

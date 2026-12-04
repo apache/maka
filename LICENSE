@@ -353,10 +353,10 @@ license in third-party/nsh/website/src/lib/nsmetry/LICENSE.
 The IBM Plex Sans test font in products/maka/workbench/tests/fonts retains
 its SIL Open Font License in the adjacent OFL.txt.
 
-Maka for iOS also includes Longbridge's nsh-system-controls 0.1.0
-(Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.1.0.
+Maka for iOS also includes Longbridge's nsh-system-controls 0.2.0
+(Apache License 2.0) from https://crates.io/crates/nsh-system-controls/0.2.0.
 The published archive contains LICENSE-APACHE and records upstream revision
-a1c8d5f1807f2ab0c60ccf3e59bb8598e9a6ff97 in .cargo_vcs_info.json.
+3d984f8e4168a101c70ef0860537c8d8621edae4 in .cargo_vcs_info.json.
 
 async-io timer source (adapted, Apache License 2.0 OR MIT)
 

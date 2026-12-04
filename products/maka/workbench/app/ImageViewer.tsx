@@ -269,12 +269,12 @@ function createImageCanvas(
         <If when={viewport().width > 0 && viewport().height > 0}>
           <Each of={[image()]} key={(item) => item.uri}>
             {(item) => {
-              const host = useHost();
               const originalUri = item().uri;
-              const needsResolve =
-                typeof host.resolveImageUri === 'function' &&
-                (originalUri.startsWith('asset:/tool-image/') ||
-                  originalUri.startsWith('asset:/attachment-image/'));
+              const isHostAsset =
+                originalUri.startsWith('asset:/tool-image/') ||
+                originalUri.startsWith('asset:/attachment-image/');
+              const host = isHostAsset ? useHost() : null;
+              const needsResolve = host !== null && typeof host.resolveImageUri === 'function';
               const resolved = signal<string | null>(needsResolve ? null : originalUri);
               let itemAlive = true;
               cleanup(() => {

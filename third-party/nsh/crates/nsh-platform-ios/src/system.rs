@@ -10,7 +10,7 @@ use std::{
 
 use block2::RcBlock;
 use nsh_core::{
-    Dialog, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
+    AlertDialogRequest, DialogButtonStyle, EventKind, EventPayload, PayloadValue, StatusBarConfig,
     StatusBarStyle,
     platform::{Appearance, clipboard},
 };
@@ -400,7 +400,11 @@ impl DialogAnswer {
 /// actions already: return chooses its default action (UIKit's preferred
 /// one, drawn bold), and while a required field is empty only its cancel
 /// actions are enabled.
-fn add_text_field(alert: &UIAlertController, dialog: &Dialog, answer: &Rc<DialogAnswer>) {
+fn add_text_field(
+    alert: &UIAlertController,
+    dialog: &AlertDialogRequest,
+    answer: &Rc<DialogAnswer>,
+) {
     let Some(input) = dialog.input.as_ref().filter(|_| !dialog.sheet) else {
         return;
     };
@@ -459,7 +463,7 @@ fn add_text_field(alert: &UIAlertController, dialog: &Dialog, answer: &Rc<Dialog
 /// Shows `dialog` over `view`'s window (a `UIAlertController`), tinted
 /// with `tint` ([`alert_tint`]).
 pub(crate) fn show_dialog(
-    dialog: &Dialog,
+    dialog: &AlertDialogRequest,
     tint: Option<nsh_core::element::AdaptiveColor>,
     view: &UIView,
     control: &EngineControl,

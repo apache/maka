@@ -15,9 +15,9 @@ test("a selectable view reports its selected text", async () => {
   // From the first text (its box is wider than its line: from the line's
   // end) into the second.
   await app.drag("text:Alpha beta gamma", { x: 0, y: 40 });
-  await app.waitUntil(() => app.texts().some((t) => t.startsWith("Area [") && t.includes("Delta") && t !== "Area [Alpha beta gamma\nDelta epsilon]"));
+  await app.waitUntil(() => app.texts().some((t) => t.startsWith("Area [") && t.includes("Delta") && t !== "Area [Alpha beta gamma\n\nDelta epsilon]"));
   if (web) {
-    // The box around it, in the view (320 wide, two lines of 18 points 8
+    // The box around it, in the view (320 wide, two texts of 18 points 8
     // apart) down to the second line, and in the root view, where the view
     // is 24 in from the left and below the lines above it.
     const box = app.texts().find((t) => t.startsWith("Box ["))!;
@@ -28,7 +28,7 @@ test("a selectable view reports its selected text", async () => {
     expect(pageY - y > 24).toBe(true);
     // The test agent's Ctrl+A selects in focused fields only elsewhere.
     await app.keyboard.press("ctrl+a");
-    await app.waitFor("text:Area [Alpha beta gamma\nDelta epsilon]");
+    await app.waitFor("text:Area [Alpha beta gamma\n\nDelta epsilon]");
     await app.keyboard.press("escape");
   } else {
     // A click puts the caret: nothing selected.

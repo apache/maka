@@ -39,7 +39,10 @@ import {
   type JSX,
 } from 'nsh';
 import { TextView } from 'nsh/base';
-import { WindowDialog } from '../../../../products/maka/workbench/app/ModalDialog';
+import {
+  hasOpenModalSurface,
+  WindowDialog,
+} from '../../../../products/maka/workbench/app/ModalDialog';
 import { CompactComposer } from './CompactComposer';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
@@ -649,7 +652,7 @@ export function createConversationUi(
   });
   let compactInput: InputRef | undefined;
   const focusComposer = () => (compactInput ?? editor)?.focus();
-  let browserRoot: ViewRef | undefined;
+  const browserFocused = signal(false);
   let alive = true;
   let controlRead = 0;
   let overlayInstance = 0;
@@ -2181,7 +2184,7 @@ export function createConversationUi(
   cleanup(() => {
     for (const unbind of [...unbindKeys.splice(0), ...unbindEditorKeys.splice(0)]) unbind();
   });
-  const bindKeys = (within?: ViewRef, input?: ComposerFocusHandle) => {
+  const bindKeys = (input?: ComposerFocusHandle, into?: (() => void)[]) => {
     if (input) {
       unbindEditorKeys.push(input.bindKey('ctrl+c', interrupt.interrupt, { fallback: true }));
       unbindEditorKeys.push(
@@ -2195,17 +2198,21 @@ export function createConversationUi(
         }),
       );
     }
-    const options = within ? { when: 'always' as const, within } : { when: 'always' as const };
+    const target = into ?? (input ? unbindEditorKeys : unbindKeys);
     const bind = (key: string, action: () => void) => {
-      const unbind = input ? input.bindKey(key, action) : keymap.bind(key, action, options);
-      (input ? unbindEditorKeys : unbindKeys).push(unbind);
+      const unbind = input
+        ? input.bindKey(key, action)
+        : keymap.bind(key, action, { when: 'always' });
+      target.push(unbind);
     };
     bind('mod+p', () => invokeOwn('commands'));
     if (ownTitleBar) bind('mod+f', () => invokeOwn('find'));
     bind('mod+g', () => invokeOwn('models'));
     bind('mod+l', () => invokeOwn('latest'));
-    bind('alt+up', () => invokeOwn('history-focus'));
-    bind('alt+down', () => invokeOwn('activity-focus'));
+    if (!side || input) {
+      bind('alt+up', () => invokeOwn('history-focus'));
+      bind('alt+down', () => invokeOwn('activity-focus'));
+    }
     if (side) return;
     bind('mod+o', () => invokeOwn('sessions'));
     bind('mod+n', () => invokeOwn('new'));
@@ -2214,8 +2221,9 @@ export function createConversationUi(
       bind('mod+shift+[', () => stepSession(-1));
     }
   };
-  let paneKeys: ViewRef | undefined;
-  let paneRoot: ViewRef | undefined;
+  const paneFocused = signal(false);
+  const transcriptNavActive = signal(false);
+  const requestFocused = signal(false);
   const computerViewport = signal({ width: 0, height: 0 });
   if (!side) {
     bindKeys();
@@ -2703,10 +2711,9 @@ export function createConversationUi(
     switching: () => switching() || busy(),
     focusRequest: browserFocus,
     focusHandled: () => browserFocus.set(false),
-    attach: (node) => {
-      // Retain the identity across conditional unmount. Resize reads the
-      // native focus path from before that presentation change.
-      browserRoot = node;
+    attach: () => {},
+    onFocusChange: (focused) => {
+      browserFocused.set(focused);
     },
     close: closeSidebar,
     collapse: (sessionId) => toggleSidebar({ sessionId, expanded: true }),
@@ -2777,8 +2784,7 @@ export function createConversationUi(
       !docked &&
       wasDocked &&
       current === null &&
-      browserRoot &&
-      keymap.focusedWithin(browserRoot)
+      browserFocused()
     ) {
       open({ kind: 'sessions', sessionId: selected() });
     }
@@ -3135,7 +3141,7 @@ export function createConversationUi(
     sessionId: selected,
     viewing,
     deliverPrompt,
-    focused: () => paneRoot !== undefined && keymap.focusedWithin(paneRoot),
+    focused: paneFocused,
     command: invokeOwn,
     browsing,
     sessionHandle,
@@ -3144,6 +3150,7 @@ export function createConversationUi(
       return (
         <WorkspaceBrowser
           {...browserProps}
+          active={() => (shell()?.visible() ?? false) && !hasOpenModalSurface()}
           openRooms={input.openRooms}
           openComputers={input.openComputers}
         />
@@ -3378,7 +3385,11 @@ export function createConversationUi(
             {(item) => {
               const owner = item();
               return (
-                <View style={{ minHeight: 0, flexShrink: 1, gap: 8 }}>
+                <View
+                  onFocusIn={() => requestFocused.set(true)}
+                  onFocusOut={() => requestFocused.set(false)}
+                  style={{ minHeight: 0, flexShrink: 1, gap: 8 }}
+                >
                   <Each
                     of={owner.interactions().entries.slice(0, 1)}
                     key={(entry) => entry.requestId}
@@ -3413,46 +3424,69 @@ export function createConversationUi(
           </If>
         </View>
       );
+      effect(() => {
+        if (!paneFocused() || !(shell()?.visible() ?? false) || hasOpenModalSurface()) return;
+        const cleanups: (() => void)[] = [];
+        if (!input.compact) {
+          cleanups.push(
+            keymap.bind(
+              'mod+[',
+              () => {
+                if (overlay() === null) handle()?.stepSibling?.(-1);
+              },
+              { when: 'always' },
+            ),
+            keymap.bind(
+              'mod+]',
+              () => {
+                if (overlay() === null) handle()?.stepSibling?.(1);
+              },
+              { when: 'always' },
+            ),
+          );
+          if (side) {
+            bindKeys(undefined, cleanups);
+            // Register pane-level fallback first and transcript notEditing turn
+            // navigation second inside the same effect so priority never depends
+            // on focus entry order.
+            cleanups.push(
+              keymap.bind('alt+up', () => invokeOwn('history-focus'), { when: 'always' }),
+              keymap.bind('alt+down', () => invokeOwn('activity-focus'), { when: 'always' }),
+            );
+          }
+          if (transcriptNavActive()) {
+            cleanups.push(
+              keymap.bind(
+                {
+                  'alt+up': () => handle()?.navigateAdjacentTurn(-1),
+                  'alt+down': () => handle()?.navigateAdjacentTurn(1),
+                },
+                { when: 'notEditing' },
+              ),
+            );
+          }
+        } else if (side && !requestFocused()) {
+          cleanups.push(
+            keymap.bind(
+              'escape',
+              () => {
+                if (overlay() !== null) return;
+                if (handle()?.run() != null) stopAction()();
+                else input.compact!.close();
+              },
+              { when: 'always' },
+            ),
+          );
+        }
+        return () => {
+          for (const unbind of cleanups) unbind();
+        };
+      });
       return (
         <viewRuntimeContext.Provider value={runtime}>
           <View
-            ref={(node) => {
-              paneRoot = node;
-              if (paneKeys === node) return;
-              paneKeys = node;
-              if (!input.compact) {
-                unbindKeys.push(
-                  keymap.bind(
-                    'mod+[',
-                    () => {
-                      if (overlay() === null) handle()?.stepSibling?.(-1);
-                    },
-                    { when: 'always', within: node },
-                  ),
-                  keymap.bind(
-                    'mod+]',
-                    () => {
-                      if (overlay() === null) handle()?.stepSibling?.(1);
-                    },
-                    { when: 'always', within: node },
-                  ),
-                );
-                if (side) bindKeys(node);
-                return;
-              }
-              if (!side) return;
-              unbindKeys.push(
-                keymap.bind(
-                  'escape',
-                  () => {
-                    if (overlay() !== null) return;
-                    if (handle()?.run() != null) stopAction()();
-                    else input.compact!.close();
-                  },
-                  { when: 'always', within: node },
-                ),
-              );
-            }}
+            onFocusIn={() => paneFocused.set(true)}
+            onFocusOut={() => paneFocused.set(false)}
             onFileDrop={(event) => {
               fileDragging.set(false);
               dropFiles?.(event);
@@ -3544,6 +3578,7 @@ export function createConversationUi(
                     openAutomations={side ? undefined : (sessionId) => openAutomations(sessionId)}
                     compact={input.compact !== undefined}
                     side={input.compact?.side !== undefined}
+                    onTurnNavActive={(active) => transcriptNavActive.set(active)}
                     askBeside={shell()?.askBeside}
                     openSideQuestion={shell()?.openSideQuestion}
                     sideQuestionId={shell()?.sideQuestionId}
@@ -3771,7 +3806,7 @@ export function createConversationUi(
                   attach={(node) => {
                     for (const unbind of unbindEditorKeys.splice(0)) unbind();
                     editor = node;
-                    bindKeys(side ? paneRoot : undefined, node);
+                    bindKeys(node);
                   }}
                   commands={composerCommands}
                   role={

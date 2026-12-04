@@ -887,6 +887,10 @@ pub struct ColorFieldProps {
     /// What screen readers say for the field, when no visible label names
     /// it.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
 }
 
 /// A text field of a [`ColorPicker`]'s color: the whole color, written as
@@ -946,6 +950,7 @@ pub fn ColorField(props: ColorFieldProps, _cx: Scope<NoEvent>) -> impl IntoEleme
         .readonly(move || props.disabled.get() || picker.disabled())
         .disabled(move || props.disabled.get() || picker.disabled())
         .optional_label(props.accessibility_label)
+        .accessibility_described_by_target(props.accessibility_described_by)
         .on_change(move |text: &str| {
             draft.set(Some(text.to_owned()));
             if let Some((space, channel)) = untracked(pair)

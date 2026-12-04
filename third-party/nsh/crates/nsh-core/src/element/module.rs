@@ -19,7 +19,7 @@ use super::{
     js::{JsHost, JsRaw},
     task::{self, Action},
 };
-use crate::{Command, Dialog, LayoutAnimation, ROOT_ID, StatusBarSetting};
+use crate::{AlertDialogRequest, Command, LayoutAnimation, ROOT_ID, StatusBarSetting};
 
 /// A JS object of functions (`#[module]` implements it).
 pub trait Module {
@@ -108,7 +108,7 @@ pub enum FunctionCall {
     Op(fn(&dyn JsHost) -> Result<OpCall, Thrown>),
     /// As a task started in order with the UI's ops (its arguments
     /// converted in the JS call): it reaches the platform with the same free
-    /// functions views use (`dialog`, `clipboard_string`, ...).
+    /// functions views use (`dialog`, `clipboard_text`, ...).
     Async(AsyncCall),
     /// In the JS call, returning a task's start ([`super::Later`]): JS gets
     /// a promise of the task, rejected with what the call refuses (a
@@ -315,7 +315,7 @@ pub struct ModuleCx {
 
 impl ModuleCx {
     /// Shows `dialog`; await the answer in an `async` function.
-    pub fn dialog(&mut self, dialog: Dialog) -> DialogAnswer {
+    pub fn dialog(&mut self, dialog: AlertDialogRequest) -> DialogAnswer {
         let (answer, slot) = DialogAnswer::new();
         self.actions.push(Action::Dialog(dialog, slot));
         answer
@@ -376,7 +376,7 @@ impl ModuleCx {
 
     /// Puts `text` on the system clipboard (TS: `Clipboard.writeText`).
     /// The answer says whether the system clipboard took it.
-    pub fn set_clipboard(
+    pub fn set_clipboard_text(
         &mut self,
         text: impl Into<String>,
     ) -> super::Answer<super::ClipboardWrite> {

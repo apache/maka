@@ -121,6 +121,8 @@ export type WorkspaceBrowserProps = {
   focusRequest(): boolean;
   focusHandled(): void;
   attach(node: ViewRef): void;
+  onFocusChange?(focused: boolean): void;
+  active?(): boolean;
   close(): void;
   /** Collapses the docked browser, from the toggle in its top row. */
   collapse(expectedSessionId: string | null): void;
@@ -380,11 +382,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   });
   let navigationTarget: ViewRef | undefined;
   let list: ListRef | undefined;
-  let removeEscape = () => {};
+  const rootFocused = signal(false);
+  effect(() => {
+    if (rootFocused() && (props.active?.() ?? true))
+      return keymap.bind('escape', escape, { when: 'always' });
+  });
   let alive = true;
   cleanup(() => {
     alive = false;
-    removeEscape();
   });
   const scopeLabel = () => {
     const scope = browser.scope();
@@ -754,8 +759,14 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
     <View
       ref={(node) => {
         props.attach(node);
-        removeEscape();
-        removeEscape = keymap.bind('escape', escape, { when: 'always', within: node });
+      }}
+      onFocusIn={() => {
+        rootFocused.set(true);
+        props.onFocusChange?.(true);
+      }}
+      onFocusOut={() => {
+        rootFocused.set(false);
+        props.onFocusChange?.(false);
       }}
       style={{
         flex: 1,

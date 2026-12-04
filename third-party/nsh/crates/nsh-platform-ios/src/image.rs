@@ -20,13 +20,13 @@ use nsh_core::{
     geometry::{Points, Size},
     image::{CacheHeaders, DiskCache, Fetched, Lookup},
 };
-use nsh_platform_apple::image_source;
-pub(crate) use nsh_platform_apple::image_source::source_size;
+use nsh_platform_apple::image_source::{self, source_size};
 use objc2::{
     AnyThread, DefinedClass, Message, define_class, msg_send, rc::Retained, runtime::ProtocolObject,
 };
 use objc2_core_foundation::{
-    CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat, kCFBooleanTrue,
+    CFBoolean, CFData, CFDictionary, CFNumber, CFRetained, CFString, CFType, CGFloat,
+    kCFBooleanTrue,
 };
 use objc2_core_graphics::CGImage;
 use objc2_foundation::{
@@ -36,7 +36,8 @@ use objc2_foundation::{
     NSURLSessionResponseDisposition, NSURLSessionTask, NSURLSessionTaskDelegate,
 };
 use objc2_image_io::{
-    CGImageSource, kCGImagePropertyDepth, kCGImageSourceCreateThumbnailFromImageAlways,
+    CGImageSource, kCGImagePropertyColorModel, kCGImagePropertyColorModelGray,
+    kCGImagePropertyDepth, kCGImagePropertyHasAlpha, kCGImageSourceCreateThumbnailFromImageAlways,
     kCGImageSourceCreateThumbnailWithTransform, kCGImageSourceShouldCacheImmediately,
     kCGImageSourceThumbnailMaxPixelSize,
 };
@@ -57,7 +58,9 @@ pub(crate) struct DecodedImage {
     pub(crate) image: Retained<UIImage>,
     pub(crate) width: u32,
     pub(crate) height: u32,
-    cost: usize,
+    pub(crate) cost: usize,
+    /// Whether re-decoding at a larger pixel limit can produce sharper pixels.
+    pub(crate) can_sharpen: bool,
 }
 
 define_class!(
@@ -119,15 +122,81 @@ enum Source {
     Data,
 }
 
+/// Tracks what is shown on an iOS image view across source and filter changes.
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ImageDisplayState {
+    /// The current source + look finished loading (drives first-load events and
+    /// zoom-sharpen refinements).
+    pub(crate) shown: bool,
+    /// A decoded source image (current or retained) is currently on the layer
+    /// (prevents placeholder overwrites and drives `retainPrevious` eligibility).
+    pub(crate) displayed: bool,
+    /// Showing the previous decoded pixels while a replacement load runs.
+    pub(crate) retained: bool,
+}
+
+impl ImageDisplayState {
+    /// Applies a source change. Returns `true` if the layer's pixels should be
+    /// cleared immediately.
+    pub(crate) fn begin_source_change(
+        &mut self,
+        retain_previous: bool,
+        had_source: bool,
+        has_source: bool,
+    ) -> bool {
+        let retain = retain_previous && has_source && had_source && self.displayed;
+        self.retained = retain;
+        self.shown = false;
+        if !retain {
+            self.displayed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// The current source finished loading and is drawn on the layer.
+    pub(crate) fn mark_loaded(&mut self) {
+        self.shown = true;
+        self.displayed = true;
+        self.retained = false;
+    }
+
+    /// A filter change invalidates the current decoded look while keeping the
+    /// displayed pixels on screen until the re-decoded frame arrives.
+    pub(crate) fn mark_filter_changed(&mut self) {
+        self.shown = false;
+    }
+
+    /// The pending source failed to load. Returns `true` if a retained previous
+    /// frame must be cleared from the layer.
+    pub(crate) fn on_error(&mut self) -> bool {
+        if std::mem::take(&mut self.retained) {
+            self.shown = false;
+            self.displayed = false;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Whether a placeholder may be loaded or drawn right now.
+    pub(crate) fn allows_placeholder(&self) -> bool {
+        !self.displayed
+    }
+}
+
 /// What the loader tells the mounter, on the main thread.
 pub(crate) enum LoadEvent {
-    /// The image for cache key `key` decoded (or failed).
+    /// The image for cache key `key` (request `id`) decoded (or failed).
     Decoded {
+        id: u64,
         key: String,
         result: Result<DecodedImage, String>,
     },
-    /// Bytes of `uri` arrived so far, of `total` (0: unknown).
+    /// Bytes of `uri` (download `id`) arrived so far, of `total` (0: unknown).
     Progress {
+        id: u64,
         uri: String,
         loaded: u64,
         total: u64,
@@ -135,6 +204,7 @@ pub(crate) enum LoadEvent {
     /// The bytes of `uri` arrived (or failed): the loader's own step,
     /// passed back to [`ImageLoader::bytes_ready`].
     Bytes {
+        id: u64,
         uri: String,
         result: Result<Retained<NSData>, String>,
     },
@@ -148,6 +218,7 @@ pub(crate) enum LoadEvent {
     /// `headers` (a stale copy's validators), passed back to
     /// [`ImageLoader::download`].
     Download {
+        id: u64,
         uri: String,
         headers: Vec<(&'static str, String)>,
     },
@@ -166,21 +237,24 @@ fn on_main(notify: &Notify, event: LoadEvent) {
 
 /// A decode waiting for its bytes, or decoding.
 struct Inflight {
+    id: u64,
     uri: String,
     decoding: Decoding,
+    transient: bool,
     waiters: Vec<NodeId>,
 }
 
 /// What a download is for.
 enum Want {
-    /// Decode for this cache key.
-    Decode(String),
+    /// Decode for this cache key and request instance.
+    Decode { id: u64, key: String },
     /// Answer an `Image.getSize` / `Image.prefetch` request.
     Info(u32),
 }
 
 /// One download (or file read) per URI, whatever it is for.
 struct Download {
+    id: u64,
     task: Option<Retained<NSURLSessionDataTask>>,
     wants: Vec<Want>,
 }
@@ -200,6 +274,7 @@ pub(crate) struct ImageLoader {
     data: Retained<NSCache<NSString, NSData>>,
     inflight: FxHashMap<String, Inflight>,
     downloads: FxHashMap<String, Download>,
+    next_id: u64,
     asset_base: Option<AssetBase>,
     notify: Notify,
     /// What the app may load, checked at every redirect.
@@ -233,6 +308,7 @@ impl ImageLoader {
             data,
             inflight: FxHashMap::default(),
             downloads: FxHashMap::default(),
+            next_id: 0,
             asset_base,
             notify,
             access,
@@ -276,11 +352,15 @@ impl ImageLoader {
         look: Look,
     ) -> Request {
         let key = Self::key(uri, max_pixels, look);
+        let transient = data.is_some_and(|d| d.rgba().is_some());
         // SAFETY: NSString key and CachedImage value, as declared.
-        if let Some(cached) = unsafe { self.cache.objectForKey(&NSString::from_str(&key)) } {
+        if !transient
+            && let Some(cached) = unsafe { self.cache.objectForKey(&NSString::from_str(&key)) }
+        {
             return Request::Ready(cached.ivars().clone());
         }
         if let Some(inflight) = self.inflight.get_mut(&key) {
+            inflight.transient &= transient;
             if !inflight.waiters.contains(&view) {
                 inflight.waiters.push(view);
             }
@@ -292,17 +372,21 @@ impl ImageLoader {
             blur: look.blur as f64 * scale,
             matrix: look.matrix,
         };
+        self.next_id += 1;
+        let id = self.next_id;
         self.inflight.insert(
             key.clone(),
             Inflight {
+                id,
                 uri: uri.to_owned(),
                 decoding,
+                transient,
                 waiters: vec![view],
             },
         );
         match data {
-            Some(data) => self.serve(uri, &ns_data(data), Want::Decode(key)),
-            None => self.fetch(uri, Want::Decode(key)),
+            Some(data) => self.serve(uri, &ns_data(data), Want::Decode { id, key }),
+            None => self.fetch(uri, Want::Decode { id, key }),
         }
         Request::Pending
     }
@@ -313,8 +397,11 @@ impl ImageLoader {
         self.fetch(uri, Want::Info(id));
     }
 
-    /// The views waiting for `uri`.
-    pub(crate) fn waiting(&self, uri: &str) -> Vec<NodeId> {
+    /// The views waiting for `uri`'s download `id` (empty if `id` is stale).
+    pub(crate) fn waiting(&self, id: u64, uri: &str) -> Vec<NodeId> {
+        if !self.downloads.get(uri).is_some_and(|d| d.id == id) {
+            return Vec::new();
+        }
         self.inflight
             .values()
             .filter(|i| i.uri == uri)
@@ -334,6 +421,8 @@ impl ImageLoader {
             download.wants.push(want);
             return;
         }
+        self.next_id += 1;
+        let id = self.next_id;
         let notify = self.notify.clone();
         let remote = uri.starts_with("http://") || uri.starts_with("https://");
         let task = match self.resolve(uri) {
@@ -352,10 +441,12 @@ impl ImageLoader {
                     // longer follow is dropped there: it downloads again.
                     let event = match cache.lookup(&uri, &access) {
                         Lookup::Fresh(bytes) => LoadEvent::Bytes {
+                            id,
                             uri,
                             result: Ok(ns_data(&bytes)),
                         },
                         lookup => LoadEvent::Download {
+                            id,
                             headers: lookup.request_headers(),
                             uri,
                         },
@@ -365,6 +456,7 @@ impl ImageLoader {
                 None
             }
             Some(Source::Url(url)) => Some(crate::image::download(
+                id,
                 &url,
                 uri.to_owned(),
                 &[],
@@ -381,7 +473,7 @@ impl ImageLoader {
                     let result = std::fs::read(&path)
                         .map(|bytes| NSData::with_bytes(&bytes))
                         .map_err(|e| format!("{}: {e}", path.display()));
-                    on_main(&notify, LoadEvent::Bytes { uri, result });
+                    on_main(&notify, LoadEvent::Bytes { id, uri, result });
                 });
                 None
             }
@@ -393,7 +485,7 @@ impl ImageLoader {
                 .exec_async(move || {
                     let result = nsh_core::image::decode_data_uri(&uri)
                         .map(|(_, bytes)| NSData::from_vec(bytes));
-                    on_main(&notify, LoadEvent::Bytes { uri, result });
+                    on_main(&notify, LoadEvent::Bytes { id, uri, result });
                 });
                 None
             }
@@ -402,6 +494,7 @@ impl ImageLoader {
                 on_main(
                     &notify,
                     LoadEvent::Bytes {
+                        id,
                         uri: uri.to_owned(),
                         result,
                     },
@@ -412,6 +505,7 @@ impl ImageLoader {
         self.downloads.insert(
             uri.to_owned(),
             Download {
+                id,
                 task,
                 wants: vec![want],
             },
@@ -420,17 +514,21 @@ impl ImageLoader {
 
     /// Downloads `uri` through the disk cache, with `headers` (main thread),
     /// unless nobody waits for it any more.
-    pub(crate) fn download(&mut self, uri: &str, headers: &[(&'static str, String)]) {
-        // Gone (nobody waits), or started by an earlier lookup of a request
-        // made again.
-        if self.downloads.get(uri).is_none_or(|d| d.task.is_some()) {
+    pub(crate) fn download(&mut self, id: u64, uri: &str, headers: &[(&'static str, String)]) {
+        // Gone (nobody waits), superseded by a newer request, or already started.
+        if self
+            .downloads
+            .get(uri)
+            .is_none_or(|d| d.id != id || d.task.is_some())
+        {
             return;
         }
         let Some(url) = url(uri) else {
-            self.bytes_ready(uri, Err(format!("bad URL {uri}")));
+            self.bytes_ready(id, uri, Err(format!("bad URL {uri}")));
             return;
         };
         let task = crate::image::download(
+            id,
             &url,
             uri.to_owned(),
             headers,
@@ -438,13 +536,23 @@ impl ImageLoader {
             self.notify.clone(),
             self.access.clone(),
         );
-        if let Some(download) = self.downloads.get_mut(uri) {
+        if let Some(download) = self.downloads.get_mut(uri)
+            && download.id == id
+        {
             download.task = Some(task);
         }
     }
 
     /// The bytes of a download arrived (main thread).
-    pub(crate) fn bytes_ready(&mut self, uri: &str, result: Result<Retained<NSData>, String>) {
+    pub(crate) fn bytes_ready(
+        &mut self,
+        id: u64,
+        uri: &str,
+        result: Result<Retained<NSData>, String>,
+    ) {
+        if self.downloads.get(uri).is_none_or(|d| d.id != id) {
+            return;
+        }
         let Some(download) = self.downloads.remove(uri) else {
             return;
         };
@@ -465,7 +573,8 @@ impl ImageLoader {
             Err(message) => {
                 for want in download.wants {
                     let event = match want {
-                        Want::Decode(key) => LoadEvent::Decoded {
+                        Want::Decode { id, key } => LoadEvent::Decoded {
+                            id,
                             key,
                             result: Err(message.clone()),
                         },
@@ -484,8 +593,8 @@ impl ImageLoader {
     /// Decodes or measures `data` for `want`.
     fn serve(&self, uri: &str, data: &NSData, want: Want) {
         match want {
-            Want::Decode(key) => {
-                let Some(inflight) = self.inflight.get(&key) else {
+            Want::Decode { id, key } => {
+                let Some(inflight) = self.inflight.get(&key).filter(|i| i.id == id) else {
                     return;
                 };
                 let decoding = inflight.decoding;
@@ -503,7 +612,7 @@ impl ImageLoader {
                     let cf = unsafe { &*(Retained::as_ptr(data) as *const CFData) };
                     let result =
                         decode(cf, decoding).ok_or_else(|| format!("cannot decode {what}"));
-                    on_main(&notify, LoadEvent::Decoded { key, result });
+                    on_main(&notify, LoadEvent::Decoded { id, key, result });
                 });
             }
             Want::Info(id) => {
@@ -543,7 +652,7 @@ impl ImageLoader {
         };
         download
             .wants
-            .retain(|w| !matches!(w, Want::Decode(k) if k == key));
+            .retain(|w| !matches!(w, Want::Decode { key: k, .. } if k == key));
         if download.wants.is_empty() {
             if let Some(task) = &download.task {
                 task.cancel();
@@ -552,17 +661,26 @@ impl ImageLoader {
         }
     }
 
-    /// Completes a load (main thread). Returns the views waiting for it.
+    #[cfg(test)]
+    pub(crate) fn inflight_id(&self, key: &str) -> Option<u64> {
+        self.inflight.get(key).map(|i| i.id)
+    }
+
+    /// Completes a load (main thread). Returns the views waiting for this
+    /// request instance, or `None` if the decode was already cancelled or
+    /// superseded by a newer request for the same cache key.
     pub(crate) fn finish(
         &mut self,
+        id: u64,
         key: &str,
         result: &Result<DecodedImage, String>,
-    ) -> Vec<NodeId> {
-        let Some(inflight) = self.inflight.remove(key) else {
-            return Vec::new();
-        };
+    ) -> Option<Vec<NodeId>> {
+        if !self.inflight.get(key).is_some_and(|i| i.id == id) {
+            return None;
+        }
+        let inflight = self.inflight.remove(key)?;
         if let Ok(decoded) = result {
-            if !nsh_core::image::is_live_frame(&inflight.uri) {
+            if !inflight.transient {
                 // SAFETY: NSString key and CachedImage value, as declared.
                 unsafe {
                     self.cache.setObject_forKey_cost(
@@ -579,7 +697,7 @@ impl ImageLoader {
                     .removeObjectForKey(&NSString::from_str(&inflight.uri))
             };
         }
-        inflight.waiters
+        Some(inflight.waiters)
     }
 
     fn resolve(&self, uri: &str) -> Option<Source> {
@@ -679,6 +797,7 @@ const DATA_BYTES: usize = 32 << 20;
 const PROGRESS_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
 struct DownloadIvars {
+    id: u64,
     uri: String,
     notify: Notify,
     access: std::sync::Arc<nsh_engine::Access>,
@@ -783,6 +902,7 @@ define_class!(
             on_main(
                 &ivars.notify,
                 LoadEvent::Bytes {
+                    id: ivars.id,
                     uri: ivars.uri.clone(),
                     result,
                 },
@@ -831,6 +951,7 @@ define_class!(
                 on_main(
                     &ivars.notify,
                     LoadEvent::Progress {
+                        id: ivars.id,
                         uri: ivars.uri.clone(),
                         loaded,
                         total,
@@ -860,6 +981,7 @@ fn cache_headers(response: &NSHTTPURLResponse) -> CacheHeaders {
 /// `cache` when there is one, reporting progress and then
 /// [`LoadEvent::Bytes`].
 fn download(
+    id: u64,
     url: &NSURL,
     uri: String,
     headers: &[(&'static str, String)],
@@ -869,6 +991,7 @@ fn download(
 ) -> Retained<NSURLSessionDataTask> {
     let cached = cache.is_some();
     let delegate = ImageDownload::alloc().set_ivars(DownloadIvars {
+        id,
         uri,
         notify,
         access,
@@ -946,8 +1069,10 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
     // decoded for the view when that is smaller.
     let scale = (raster.width as f64 / raster.size.width.0 as f64).max(d.scale);
     let (width, height) = svg_size(raster.size);
+    let (max_w, max_h) = svg_max_raster(raster.size);
     Some(DecodedImage {
         cost: frame_cost(&image),
+        can_sharpen: d.max_pixels > 0 && (raster.width < max_w || raster.height < max_h),
         image: UIImage::imageWithCGImage_scale_orientation(
             &image,
             scale as CGFloat,
@@ -959,7 +1084,7 @@ fn decode_svg(bytes: &[u8], d: Decoding) -> Option<DecodedImage> {
 }
 
 /// A CGImage of premultiplied sRGB RGBA pixels.
-fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
+pub(crate) fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
     use objc2_core_graphics::{
         CGBitmapContextCreate, CGBitmapContextCreateImage, CGBitmapContextGetBytesPerRow,
         CGBitmapContextGetData, CGColorSpace, CGImageAlphaInfo, CGImageByteOrderInfo,
@@ -994,15 +1119,39 @@ fn rgba_image(raster: &nsh_core::svg::Raster) -> Option<CFRetained<CGImage>> {
     }
 }
 
+/// Maximum raster dimensions `nsh_core::svg::rasterize_covering` can produce
+/// for an SVG of `size` points within `MAX_THUMBNAIL_SIDE` and `DECODED_BYTES / 4`.
+fn svg_max_raster(size: nsh_core::Size<nsh_core::Points>) -> (u32, u32) {
+    let (w, h) = (f64::from(size.width.0), f64::from(size.height.0));
+    if w <= 0.0 || h <= 0.0 {
+        return (1, 1);
+    }
+    let max_side = f64::from(MAX_THUMBNAIL_SIDE);
+    let max_pixels = (DECODED_BYTES / 4) as u64;
+    let scale = max_side / w.max(h);
+    let side = |v: f64| v.clamp(1.0, max_side) as u32;
+    let (mw, mh) = (side((w * scale).round()), side((h * scale).round()));
+    if u64::from(mw) * u64::from(mh) <= max_pixels {
+        return (mw, mh);
+    }
+    let s = scale
+        * ((max_pixels as f64) / (w * h * scale * scale))
+            .sqrt()
+            .min(1.0);
+    (side((w * s).floor()), side((h * s).floor()))
+}
+
 /// Requests the unzoomed view's pixel size at the effective screen scale.
 pub(crate) fn display_pixels(side: f64, display_scale: f64, zoom: f64) -> u32 {
     ((side * display_scale * zoom.max(1.0)).ceil() as u32).min(MAX_THUMBNAIL_SIDE)
 }
 
-/// Bounds the long edge by decoded area. Only view-sized requests have an
+/// Bounds the long edge by decoded byte budget, accounting for CoreGraphics
+/// row-stride alignment (up to 64 bytes). Only view-sized requests have an
 /// additional side limit: Canvas uses natural pixels as crop coordinates.
 fn thumbnail_limit(requested: u32, (width, height): (u32, u32), bytes_per_pixel: usize) -> u32 {
-    let (long, short) = (u64::from(width.max(height)), u64::from(width.min(height)));
+    let (w0, h0) = (u64::from(width), u64::from(height));
+    let (long, short) = (w0.max(h0), w0.min(h0));
     let limit = if requested == 0 {
         u32::MAX
     } else {
@@ -1011,9 +1160,18 @@ fn thumbnail_limit(requested: u32, (width, height): (u32, u32), bytes_per_pixel:
     if short == 0 {
         return limit.min(2048);
     }
-    let budget = (DECODED_BYTES / bytes_per_pixel) as u64;
-    let mut high = long.min(u64::from(limit)).min(budget);
-    let fits = |side: u64| side * (side * short).div_ceil(long) <= budget;
+    let bpp = bytes_per_pixel.max(1) as u64;
+    let budget = DECODED_BYTES as u64;
+    let fits = |side: u64| {
+        let (w, h) = if w0 >= h0 {
+            (side, (side * short).div_ceil(long))
+        } else {
+            ((side * short).div_ceil(long), side)
+        };
+        let stride = w.saturating_mul(bpp).next_multiple_of(64);
+        stride.saturating_mul(h) <= budget
+    };
+    let mut high = long.min(u64::from(limit)).min(budget / bpp);
     if fits(high) {
         return high as u32;
     }
@@ -1032,9 +1190,48 @@ fn thumbnail_limit(requested: u32, (width, height): (u32, u32), bytes_per_pixel:
 }
 
 fn frame_cost(image: &CGImage) -> usize {
-    CGImage::bytes_per_row(Some(image))
-        .max(CGImage::width(Some(image)).saturating_mul(4))
-        .saturating_mul(CGImage::height(Some(image)))
+    CGImage::bytes_per_row(Some(image)).saturating_mul(CGImage::height(Some(image)))
+}
+
+/// Estimated decoded bytes per pixel before ImageIO allocates the raster.
+/// Known 8-bit natural rasters use their actual channel count (so 8-bit
+/// grayscale preserves natural Canvas crop coordinates); filtered, wide-color,
+/// or unknown-depth inputs keep conservative headroom.
+unsafe fn estimated_bpp(
+    source: &CGImageSource,
+    index: usize,
+    max_pixels: u32,
+    filtered: bool,
+) -> usize {
+    if max_pixels != 0 {
+        return 8;
+    }
+    // SAFETY: valid ImageIO source and index; dictionary keys are CoreFoundation constants.
+    let Some(properties) = (unsafe { source.properties_at_index(index, None) }) else {
+        return 8;
+    };
+    let dict = unsafe { properties.cast_unchecked::<CFString, CFType>() };
+    let depth = dict
+        .get(unsafe { kCGImagePropertyDepth })
+        .and_then(|v| v.downcast_ref::<CFNumber>()?.as_i64());
+    if !depth.is_some_and(|d| (1..=8).contains(&d)) {
+        return 8;
+    }
+    if !filtered {
+        let is_gray = dict
+            .get(unsafe { kCGImagePropertyColorModel })
+            .is_some_and(|v| {
+                v.downcast_ref::<CFString>()
+                    .is_some_and(|m| m == unsafe { kCGImagePropertyColorModelGray })
+            });
+        if is_gray {
+            let has_alpha = dict
+                .get(unsafe { kCGImagePropertyHasAlpha })
+                .is_some_and(|v| v.downcast_ref::<CFBoolean>().is_some_and(|b| b.as_bool()));
+            return if has_alpha { 2 } else { 1 };
+        }
+    }
+    4
 }
 
 /// Decodes (and downsamples, blurs) with ImageIO. Animated GIF / PNG /
@@ -1053,11 +1250,12 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
         blur,
         matrix,
     } = d;
+    let filtered = blur > 0.0 || matrix.is_some();
     // SAFETY: valid data and option dictionaries of the documented types.
     unsafe {
         let source = CGImageSource::with_data(data, None)?;
         let (width, height) = source_size(&source);
-        let shown = image_source::shown(&source, max_pixels, MAX_FRAMES + 1);
+        let shown = image_source::shown(&source, max_pixels, MAX_FRAMES);
         let yes: &CFType = kCFBooleanTrue?;
         let keys = [
             kCGImageSourceCreateThumbnailFromImageAlways,
@@ -1065,29 +1263,17 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
             kCGImageSourceShouldCacheImmediately,
             kCGImageSourceThumbnailMaxPixelSize,
         ];
-        let frame = |i: usize| -> Option<(Retained<UIImage>, usize)> {
-            // A known 8-bit natural raster can use the whole RGBA8 budget.
-            // Keep headroom for wide-color or unknown depth.
-            let rgba8 = max_pixels == 0
-                && source
-                    .properties_at_index(i, None)
-                    .and_then(|properties| {
-                        properties
-                            .cast_unchecked::<CFString, CFType>()
-                            .get(kCGImagePropertyDepth)?
-                            .downcast_ref::<CFNumber>()?
-                            .as_i64()
-                    })
-                    .is_some_and(|depth| (1..=8).contains(&depth));
+        let frame = |i: usize| -> Option<(Retained<UIImage>, usize, u32)> {
+            let bpp = estimated_bpp(&source, i, max_pixels, filtered);
             let max = CFNumber::new_cgfloat(thumbnail_limit(
                 max_pixels,
                 image_source::image_size(&source, i),
-                if rgba8 { 4 } else { 8 },
+                bpp,
             ) as CGFloat);
             let values: [&CFType; 4] = [yes, yes, yes, &max];
             let options = CFDictionary::from_slices(&keys, &values);
             let image = source.thumbnail_at_index(i, Some(options.as_opaque()))?;
-            let image = match blur > 0.0 || matrix.is_some() {
+            let image = match filtered {
                 true => crate::blur::filtered(&image, blur, matrix).unwrap_or(image),
                 false => image,
             };
@@ -1095,6 +1281,8 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
             if cost > DECODED_BYTES {
                 return None;
             }
+            let decoded_long =
+                CGImage::width(Some(&image)).max(CGImage::height(Some(&image))) as u32;
             Some((
                 UIImage::imageWithCGImage_scale_orientation(
                     &image,
@@ -1102,33 +1290,37 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
                     UIImageOrientation::Up,
                 ),
                 cost,
+                decoded_long,
             ))
         };
+        let (first, first_cost, first_long) = frame(shown.start)?;
+        let first_bpp = estimated_bpp(&source, shown.start, max_pixels, filtered);
+        let max_useful = thumbnail_limit(MAX_THUMBNAIL_SIDE, (width, height), first_bpp);
+        let can_sharpen = max_pixels > 0 && first_long < max_useful;
         let decoded = |image, cost| DecodedImage {
             image,
             width,
             height,
             cost,
+            can_sharpen,
         };
-        let (first, first_cost) = frame(shown.start)?;
         if shown.len() == 1 {
             return Some(decoded(first, first_cost));
         }
-        // Preflight the whole animation before asking ImageIO to composite
-        // later frames. Even a thumbnail may need the original canvas.
+        // Preflight the frames we would play before asking ImageIO to
+        // composite later frames. Even a thumbnail may need the original canvas.
         let mut budget = DECODED_BYTES;
-        let fits = shown.len() <= MAX_FRAMES
-            && shown.clone().all(|i| {
-                let (w, h) = image_source::image_size(&source, i);
-                let bytes = (w.max(width) as usize)
-                    .saturating_mul(h.max(height) as usize)
-                    .saturating_mul(4);
-                if bytes == 0 || bytes > budget {
-                    return false;
-                }
-                budget -= bytes;
-                true
-            });
+        let fits = shown.clone().all(|i| {
+            let (w, h) = image_source::image_size(&source, i);
+            let bytes = (w.max(width) as usize)
+                .saturating_mul(h.max(height) as usize)
+                .saturating_mul(4);
+            if bytes == 0 || bytes > budget {
+                return false;
+            }
+            budget -= bytes;
+            true
+        });
         if !fits {
             return Some(decoded(first, first_cost));
         }
@@ -1136,7 +1328,8 @@ fn decode(data: &CFData, d: Decoding) -> Option<DecodedImage> {
         let mut frames = Vec::with_capacity(shown.len());
         frames.push((first, image_source::frame_delay(&source, shown.start)));
         for i in shown.skip(1) {
-            let Some((image, bytes)) = frame(i).filter(|(_, bytes)| *bytes <= DECODED_BYTES - cost)
+            let Some((image, bytes, _)) =
+                frame(i).filter(|(_, bytes, _)| *bytes <= DECODED_BYTES - cost)
             else {
                 let (first, _) = frames.swap_remove(0);
                 return Some(decoded(first, first_cost));
@@ -1362,6 +1555,126 @@ mod tests {
         assert!(large.cost <= DECODED_BYTES);
     }
 
+    #[test]
+    fn natural_4_3_png_scales_within_stride_aligned_budget() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::encode;
+
+        let png = encode(&solid_frame(6000, 4500, 1.0), ImageFormat::Png).unwrap();
+        let decoded = decode(&CFData::from_bytes(&png), decoding(0, 2.0))
+            .expect("4:3 PNG must scale inside stride-aligned 64 MiB budget rather than failing");
+        assert_eq!((decoded.width, decoded.height), (6000, 4500));
+        assert!(decoded.cost <= DECODED_BYTES);
+        assert!(!decoded.can_sharpen);
+    }
+
+    #[test]
+    fn grayscale_natural_png_preserves_dimensions_and_reports_actual_cost() {
+        use objc2_core_foundation::{CFMutableData, CFString, CGPoint, CGRect, CGSize};
+        use objc2_core_graphics::{
+            CGBitmapContextCreate, CGBitmapContextCreateImage, CGColorSpace, CGImageAlphaInfo,
+            kCGColorSpaceGenericGrayGamma2_2,
+        };
+        use objc2_image_io::CGImageDestination;
+
+        let (w, h) = (3500usize, 5000usize);
+        let mut pixels = vec![180u8; w * h];
+        // SAFETY: `pixels` holds `w * h` bytes and outlives the bitmap context.
+        let gray_cg = unsafe {
+            let space = CGColorSpace::with_name(Some(kCGColorSpaceGenericGrayGamma2_2)).unwrap();
+            let ctx = CGBitmapContextCreate(
+                pixels.as_mut_ptr().cast(),
+                w,
+                h,
+                8,
+                w,
+                Some(&space),
+                CGImageAlphaInfo::None.0,
+            )
+            .unwrap();
+            CGBitmapContextCreateImage(Some(&ctx)).unwrap()
+        };
+        let out = CFMutableData::new(None, 0).unwrap();
+        // SAFETY: valid mutable PNG destination with 1 image.
+        unsafe {
+            let writer =
+                CGImageDestination::with_data(&out, &CFString::from_str("public.png"), 1, None)
+                    .unwrap();
+            writer.add_image(&gray_cg, None);
+            assert!(writer.finalize());
+        }
+        let decoded = decode(&CFData::from_bytes(&out.to_vec()), decoding(0, 2.0)).unwrap();
+        let image = cg(&decoded);
+        assert_eq!(
+            (CGImage::width(Some(&image)), CGImage::height(Some(&image))),
+            (3500, 5000)
+        );
+        let crop = CGImage::with_image_in_rect(
+            Some(&image),
+            CGRect::new(CGPoint::new(0.0, 4950.0), CGSize::new(32.0, 32.0)),
+        )
+        .unwrap();
+        assert_eq!(
+            (CGImage::width(Some(&crop)), CGImage::height(Some(&crop))),
+            (32, 32)
+        );
+        assert_eq!(decoded.cost, CGImage::bytes_per_row(Some(&image)) * 5000);
+        assert!(decoded.cost < 20 << 20, "actual 8bpp cost, not 4x RGBA");
+    }
+
+    #[test]
+    fn long_small_animation_plays_first_max_frames_within_budget() {
+        let data = gif(64, MAX_FRAMES + 1);
+        let decoded = decode(&CFData::from_bytes(&data), decoding(0, 1.0)).unwrap();
+        // SAFETY: plain getter on an immutable image.
+        let frames = unsafe { decoded.image.images() }.expect(
+            "small 601-frame GIF must play its first MAX_FRAMES rather than turning static",
+        );
+        assert!(frames.count() >= MAX_FRAMES);
+        assert!(decoded.cost <= DECODED_BYTES);
+    }
+
+    #[test]
+    fn can_sharpen_stops_refining_at_natural_or_budget_ceiling() {
+        use nsh_core::canvas::render::ImageFormat;
+        use nsh_platform_apple::canvas_image::encode;
+
+        // 128 px animated GIF already at natural size when requested at 300 px:
+        // zooming must not re-decode and restart playback.
+        let anim = decode(&CFData::from_bytes(&gif(128, 2)), decoding(300, 2.0)).unwrap();
+        assert!(!anim.can_sharpen);
+
+        // Tall PNG refines from 1x up to natural height, then stops.
+        let tall = encode(&solid_frame(512, 4200, 1.0), ImageFormat::Png).unwrap();
+        let tall_data = CFData::from_bytes(&tall);
+        let fit = decode(&tall_data, decoding(1980, 3.0)).unwrap();
+        assert!(fit.can_sharpen);
+        let zoomed = decode(&tall_data, decoding(7920, 3.0)).unwrap();
+        assert!(!zoomed.can_sharpen);
+
+        // Large square PNG hitting the 64 MiB budget ceiling also stops refining.
+        let huge = encode(&solid_frame(6000, 6000, 1.0), ImageFormat::Png).unwrap();
+        let capped = decode(&CFData::from_bytes(&huge), decoding(7920, 3.0)).unwrap();
+        assert!(!capped.can_sharpen);
+
+        // Multi-size ICO at 32 px still refines up to its 48 px entry, then stops.
+        let icon = CFData::from_bytes(&ico(&[16, 32, 48]));
+        let mid = decode(&icon, decoding(32, 2.0)).unwrap();
+        assert!(mid.can_sharpen);
+        let top = decode(&icon, decoding(48, 2.0)).unwrap();
+        assert!(!top.can_sharpen);
+
+        // Square SVG stops refining once it reaches the 4096×4096 pixel budget.
+        #[cfg(feature = "svg")]
+        {
+            let svg_small = decode(&CFData::from_bytes(ICON), decoding(54, 3.0)).unwrap();
+            assert!(svg_small.can_sharpen);
+            let svg_max = decode(&CFData::from_bytes(ICON), decoding(4096, 3.0)).unwrap();
+            assert_eq!(CGImage::width(Some(&cg(&svg_max))), 4096);
+            assert!(!svg_max.can_sharpen);
+        }
+    }
+
     #[cfg(not(feature = "svg"))]
     #[test]
     fn svg_fails_cleanly_without_the_renderer() {
@@ -1457,5 +1770,203 @@ mod tests {
         let image = cg(&inverted);
         assert_eq!(pixel(&image, 24, 24), [255, 255, 255, 255]);
         assert_eq!(pixel(&image, 1, 1)[3], 0);
+    }
+
+    fn mount_image_source(src: nsh_core::element::ImageSrc) -> nsh_core::ImageSource {
+        use std::cell::RefCell;
+
+        use nsh_core::{
+            ApproxTextEngine, Core, MountItem, Points, Size, element::Root, prelude::*,
+        };
+
+        thread_local! {
+            static SOURCE: RefCell<Option<nsh_core::element::ImageSrc>> = const { RefCell::new(None) };
+        }
+        #[component]
+        fn TestImage() -> impl IntoElement {
+            image(SOURCE.with_borrow_mut(|s| s.take().unwrap()))
+        }
+        SOURCE.with_borrow_mut(|s| *s = Some(src));
+        let mut core = Core::new(ApproxTextEngine, Size::new(Points(100.0), Points(100.0)));
+        core.mount_root(&Root::of::<TestImage>());
+        core.commit()
+            .unwrap()
+            .items
+            .into_iter()
+            .find_map(|item| match item {
+                MountItem::Image { source, .. } => source,
+                _ => None,
+            })
+            .expect("image mount item")
+    }
+
+    #[test]
+    fn rgba_sources_skip_nscache_while_static_sources_cache() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
+
+        let rgba = mount_image_source(nsh_core::element::ImageSrc::rgba(2, 2, vec![255u8; 16]));
+        let rgba_key = ImageLoader::key(&rgba.uri, 0, Look::default());
+        assert!(matches!(
+            loader.request(1, &rgba.uri, rgba.data.as_ref(), 0, 1.0, Look::default()),
+            Request::Pending
+        ));
+        assert!(loader.inflight[&rgba_key].transient);
+        let rgba_id = loader.inflight[&rgba_key].id;
+        assert_eq!(
+            loader.finish(rgba_id, &rgba_key, &Ok(decoded.clone())),
+            Some(vec![1])
+        );
+        // SAFETY: plain NSCache lookup with an NSString key.
+        assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&rgba_key)) }.is_none());
+
+        let static_src = mount_image_source(nsh_core::element::ImageSrc::svg_markup(
+            std::str::from_utf8(ICON).unwrap(),
+        ));
+        let static_key = ImageLoader::key(&static_src.uri, 0, Look::default());
+        assert!(matches!(
+            loader.request(
+                2,
+                &static_src.uri,
+                static_src.data.as_ref(),
+                0,
+                1.0,
+                Look::default()
+            ),
+            Request::Pending
+        ));
+        assert!(!loader.inflight[&static_key].transient);
+        let static_id = loader.inflight[&static_key].id;
+        assert_eq!(
+            loader.finish(static_id, &static_key, &Ok(decoded)),
+            Some(vec![2])
+        );
+        // SAFETY: plain NSCache lookup with an NSString key.
+        assert!(unsafe { loader.cache.objectForKey(&NSString::from_str(&static_key)) }.is_some());
+    }
+
+    #[test]
+    fn stale_download_completion_does_not_clobber_restarted_download() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let uri = "https://127.0.0.1:1/slow.png";
+        let key1 = ImageLoader::key(uri, 64, Look::default());
+        assert!(matches!(
+            loader.request(1, uri, None, 64, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id1 = loader.downloads[uri].id;
+
+        // Cancel first download and immediately start a second download for the same URI.
+        loader.cancel(1, &key1);
+        assert!(!loader.downloads.contains_key(uri));
+        let key2 = ImageLoader::key(uri, 128, Look::default());
+        assert!(matches!(
+            loader.request(1, uri, None, 128, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id2 = loader.downloads[uri].id;
+        assert_ne!(id1, id2);
+
+        // Stale progress from download 1 must not reach download 2's waiters.
+        assert!(loader.waiting(id1, uri).is_empty());
+        assert_eq!(loader.waiting(id2, uri), vec![1]);
+
+        // Late cancellation error from download 1 must not remove download 2.
+        loader.bytes_ready(id1, uri, Err("cancelled".into()));
+        assert_eq!(loader.downloads.get(uri).map(|d| d.id), Some(id2));
+        assert!(loader.inflight.contains_key(&key2));
+
+        // Clean up active task.
+        loader.cancel(1, &key2);
+    }
+
+    #[test]
+    fn stale_decode_completion_does_not_clobber_restarted_decode() {
+        let mut loader = ImageLoader::new(
+            None,
+            std::sync::Arc::new(|_| {}),
+            std::sync::Arc::new(nsh_engine::Access::default()),
+        );
+        let decoded = decode(&CFData::from_bytes(ICON), decoding(24, 1.0)).unwrap();
+        let uri = "https://127.0.0.1:1/same-key.png";
+        let key = ImageLoader::key(uri, 64, Look::default());
+
+        // B1 registers for key, gets cancelled, and B2 re-registers with the exact same decode key.
+        assert!(matches!(
+            loader.request(1, uri, None, 64, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id1 = loader.inflight[&key].id;
+        loader.cancel(1, &key);
+        assert!(!loader.inflight.contains_key(&key));
+
+        assert!(matches!(
+            loader.request(1, uri, None, 64, 1.0, Look::default()),
+            Request::Pending
+        ));
+        let id2 = loader.inflight[&key].id;
+        assert_ne!(id1, id2);
+
+        // Stale B1 failure delivered after B2 registered must be ignored completely.
+        assert_eq!(loader.finish(id1, &key, &Err("stale decode".into())), None);
+        assert_eq!(loader.inflight.get(&key).map(|i| i.id), Some(id2));
+
+        // Active B2 completion still settles normally.
+        assert_eq!(loader.finish(id2, &key, &Ok(decoded)), Some(vec![1]));
+        assert!(!loader.inflight.contains_key(&key));
+    }
+
+    #[test]
+    fn retain_previous_display_state_transitions() {
+        let mut state = ImageDisplayState::default();
+        assert!(state.allows_placeholder());
+
+        // Initial load: nothing displayed yet, so source change clears and allows placeholder.
+        assert!(state.begin_source_change(true, false, true));
+        assert!(!state.displayed);
+        assert!(!state.retained);
+        assert!(state.allows_placeholder());
+
+        // Load completes: now displayed and shown; placeholders blocked.
+        state.mark_loaded();
+        assert!(state.shown && state.displayed && !state.retained);
+        assert!(!state.allows_placeholder());
+
+        // Replacing source with retain_previous=true keeps displayed pixels and blocks placeholder.
+        assert!(!state.begin_source_change(true, true, true));
+        assert!(!state.shown && state.displayed && state.retained);
+        assert!(!state.allows_placeholder());
+
+        // Filter change mid-display keeps displayed pixels eligible for retain_previous.
+        state.mark_loaded();
+        state.mark_filter_changed();
+        assert!(!state.shown && state.displayed);
+        assert!(!state.begin_source_change(true, true, true));
+        assert!(state.retained && state.displayed);
+
+        // Replacement error clears the retained image and re-enables placeholder.
+        assert!(state.on_error());
+        assert!(!state.shown && !state.displayed && !state.retained);
+        assert!(state.allows_placeholder());
+        // A second error when nothing is retained is a no-op.
+        assert!(!state.on_error());
+
+        // Clearing src with retain_previous=true clears immediately.
+        state.mark_loaded();
+        assert!(state.begin_source_change(true, true, false));
+        assert!(!state.displayed && !state.retained);
+
+        // Replacing src with retain_previous=false clears immediately.
+        state.mark_loaded();
+        assert!(state.begin_source_change(false, true, true));
+        assert!(!state.displayed && !state.retained);
     }
 }

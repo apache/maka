@@ -233,6 +233,7 @@ the props' snake-case names.
 | `headerTitleAlign` | `.header_title_align(..)` | `"left" \| "center"` | `"left"` | Android: the title at the start of the system header, or centered between the items on either side. iOS: the system bar always centers the title and ignores this value. |
 | `headerBackgroundOnScroll` | `.header_background_on_scroll(..)` | `boolean` | `false` | iOS: with `headerTransparent`, the system header stays clear while the content rests at its top and shows its background once the content scrolls under it, as UIKit's own bars. It follows the largest visible scroll view that starts at the top of the page. Ignored elsewhere. |
 | `hidesBottomBarWhenPushed` | `.hides_bottom_bar_when_pushed(..)` | `boolean` | `false` | iOS and Android: the system tab bar leaves while this page is on top, moving in the transition, and comes back when the page pops. On iOS, the animation follows interactive swipes and the bar is never rebuilt. |
+| `contentBackground` | `.content_background(..)` | `boolean` | `true` | The desktops (macOS, Windows, Linux, GPUI): the opaque background in the window's color under the page's content, which hides the page below it. `false` draws none, so what is under the stack (a window's glass or `backdrop` material) shows through the page, as does the page below it while a transition runs. |
 | `headerLargeTitle` | `.header_large_title(..)` | `boolean` | `false` | iOS: a large title that shrinks into the bar as the content scrolls; the content scrolls under the header. |
 | `headerBackTitle` | `.header_back_title(..)` | `string` | none | iOS and Android: the label of the back button that leads back to this page (on Android, its description for screen readers). |
 | `headerBackVisible` | `.header_back_visible(..)` | `boolean` | `true` | iOS and Android: the back button shows. |
@@ -279,7 +280,7 @@ go into the system header on iOS and Android.
 use nsh_base::nav_page;
 use nsh_core::prelude::*;
 
-fn profile(edit: impl Fn() + 'static) -> Screen {
+fn profile(edit: impl Fn() + 'static) -> NavPage {
     nav_page()
         .title("Profile")
         .header(profile_bar())
@@ -344,7 +345,7 @@ function EditNote() {
 use nsh_base::{alert_dialog, nav_page};
 use nsh_core::prelude::*;
 
-fn edit_note(routes: Signal<Vec<u32>>) -> Screen {
+fn edit_note(routes: Signal<Vec<u32>>) -> NavPage {
     let note = signal(String::new());
     let confirm = move || {
         spawn(async move {

@@ -724,3 +724,74 @@ fn the_tap_that_focuses_the_input_on_a_phone_opens_the_list_once() {
         app.log()
     );
 }
+
+/// A combobox the app describes by its help line.
+#[component]
+fn DescribedTags() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            combobox()
+                .test_id("tags")
+                .items(vec![SelectItem::new("rust", "Rust")])
+                .accessibility_label("Tags")
+                .accessibility_described_by(help)
+                .trigger_button(text("Pick"))
+                .w(px(200.0)),
+        )
+        .child(text("Up to three tags.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_input() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedTags>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Tags]"),
+        Ok(Some(screen.id("text:Up to three tags.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Tags]"),
+        Ok(Some("Up to three tags.".to_owned()))
+    );
+    // The input takes the focus: the combobox around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:tags"), Ok(None));
+}
+
+#[test]
+fn a_press_on_the_input_after_typing_keeps_the_list_and_the_query() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Ru").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Placing the caret in the query: the list and the query stay.
+    app.press("role:combobox").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.wait_for("role:listbox").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    assert!(
+        !app.log().contains("openChange:false"),
+        "the log: {}",
+        app.log()
+    );
+}
+
+#[test]
+fn the_pointer_passing_over_the_typed_highlight_leaves_it() {
+    let mut app = start(props());
+    app.type_text("role:combobox", "Rub").unwrap();
+    app.wait_for("role:option[Ruby]").unwrap();
+    // Typing highlighted Ruby: the pointer brushing over its row and
+    // leaving the rows does not take the highlight with it.
+    app.see_row(">Ruby");
+    app.hover("role:option[Ruby]").unwrap();
+    app.hover("text:Done").unwrap();
+    app.wait(Duration::from_millis(50)).unwrap();
+    app.see_row(">Ruby");
+    app.key("enter");
+    app.log_ends("change:ruby openChange:false:Select confirm:ruby");
+}

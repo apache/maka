@@ -13,9 +13,11 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing
-//! is never overwritten. The report waits until the main loop is idle (or
-//! the input submits or loses the focus), so an edit GTK makes in steps
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. The report
+//! waits until the main loop is idle (or the input submits, loses the focus,
+//! or a shortcut, menu item or focus-keeping press acts on it), so an edit
+//! GTK makes in steps
 //! reports its result once: a text view replaces a selection (a paste,
 //! undo, redo) by a deletion and an insertion, each a `changed` signal. Programmatic changes (JS values, swapping
 //! editors) report nothing. Lengths and offsets JS sees are UTF-16 units;
@@ -180,6 +182,7 @@ impl Editor {
     }
 
     fn focus(&self) {
+        choose_focus(&self.widget());
         match self {
             // Selecting everything on focus is GtkEntry's habit, not an
             // app's.
@@ -499,6 +502,7 @@ impl Ctx {
         {
             old.disconnect(handler);
         }
+        settle_initial_focus(&window);
         let c = self.clone();
         let handler = window.connect_focus_widget_notify(move |_| c.focus_changed());
         *watched = Some((window.downgrade(), handler));
@@ -611,6 +615,18 @@ impl Ctx {
             .root()
             .and_then(|r| r.focus())
             .is_some_and(|f| f == widget || f.is_ancestor(&widget));
+        // GTK hands the focus to the first field as a window shows: an
+        // input without `autoFocus` gives it back, or its caret would blink
+        // (and repaint) until the user does something.
+        if focused
+            && !input.config.borrow().auto_focus
+            && !focus_chosen(&widget)
+            && !crate::key_focus::tabbing()
+            && !initial_focus_settled(&widget)
+        {
+            unfocus(&widget);
+            return;
+        }
         if input.focused.replace(focused) == focused {
             return;
         }
@@ -820,6 +836,62 @@ impl InputState {
             cx.selection_changed();
         }
     }
+}
+
+/// The window data key set once the focus in a window was chosen: by the
+/// app (`focus()`, `autoFocus`).
+const FOCUS_CHOSEN: &str = "nsh-focus-chosen";
+/// The window data key set once [`settle_initial_focus`] is scheduled.
+const INPUT_TRACKED: &str = "nsh-initial-focus-watched";
+
+/// Records that the focus in `widget`'s window is chosen from now on, so
+/// it no longer counts as GTK's own hand-out as the window shows.
+pub(crate) fn choose_focus(widget: &gtk::Widget) {
+    if let Some(window) = widget.root().and_downcast::<gtk::Window>() {
+        // SAFETY: the key is only ever set to a `bool`.
+        unsafe { window.set_data(FOCUS_CHOSEN, true) };
+    }
+}
+
+/// Whether the focus in `widget`'s window was chosen ([`choose_focus`]).
+fn focus_chosen(widget: &gtk::Widget) -> bool {
+    widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        // SAFETY: the key is only ever set to a `bool`.
+        .is_none_or(|window| unsafe { window.data::<bool>(FOCUS_CHOSEN).is_some() })
+}
+
+/// The window data key set once a shown window's initial focus settled.
+const INITIAL_FOCUS_SETTLED: &str = "nsh-initial-focus-settled";
+
+/// Ends `window`'s initial-focus period once idle after its editors map:
+/// GTK hands the focus out as the window shows, before that idle. Later
+/// focus moves (Tab, clicks) are left alone.
+fn settle_initial_focus(window: &gtk::Window) {
+    // SAFETY: the keys are only ever set to a `bool`.
+    unsafe {
+        if window.data::<bool>(INPUT_TRACKED).is_some() {
+            return;
+        }
+        window.set_data(INPUT_TRACKED, true);
+    }
+    let weak = window.downgrade();
+    glib::idle_add_local_once(move || {
+        if let Some(window) = weak.upgrade() {
+            // SAFETY: the key is only ever set to a `bool`.
+            unsafe { window.set_data(INITIAL_FOCUS_SETTLED, true) };
+        }
+    });
+}
+
+/// Whether `widget`'s window is past its initial focus hand-out.
+fn initial_focus_settled(widget: &gtk::Widget) -> bool {
+    widget
+        .root()
+        .and_downcast::<gtk::Window>()
+        // SAFETY: the key is only ever set to a `bool`.
+        .is_none_or(|window| unsafe { window.data::<bool>(INITIAL_FOCUS_SETTLED).is_some() })
 }
 
 /// Takes the focus from `widget` if it has it.
@@ -1127,8 +1199,20 @@ fn new_editor(multiline: bool) -> Editor {
         scroller.set_child(Some(&view));
         Editor::Area { scroller, view }
     } else {
-        Editor::Line(gtk::Text::new())
+        // GTK gives a bare `GtkText` no role (its entries speak for it),
+        // so assistive technologies would skip it.
+        Editor::Line(
+            gtk::glib::Object::builder::<gtk::Text>()
+                .property("accessible-role", gtk::AccessibleRole::TextBox)
+                .build(),
+        )
     }
+}
+
+/// The widget assistive technologies know as the input's text box.
+pub(crate) fn editor(view: &NshView) -> Option<gtk::Widget> {
+    let input = view.state().input.clone()?;
+    Some(input.editor.borrow().widget())
 }
 
 /// `Input`.
@@ -1154,6 +1238,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             attach(cx, &editor, &input);
         }
         *input.editor.borrow_mut() = editor.clone();
+        crate::access::editor_replaced(view, &editor.widget());
         input.replace_text(&text);
         place(view, &input);
         if focused {
@@ -1205,7 +1290,10 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             view.set_input_purpose(purpose);
             view.set_input_hints(hints);
             view.set_direction(direction);
-            view.pango_context().set_language(pango_lang.as_ref());
+            // GTK 4's GtkTextView builds private LTR/RTL Pango contexts and
+            // GtkTextLayout's add_text_attrs() does not forward GtkTextTag's
+            // language property to Pango for committed body runs, so only
+            // single-line GtkText and the placeholder GtkLabel shape by locale.
         }
     }
     if let Editor::Area { view, .. } = &editor {
@@ -1446,8 +1534,9 @@ impl LineBoxes {
         if self.measured.as_ref() == Some(&measured) {
             return;
         }
+        let table = view.buffer().tag_table();
         for (_, tag) in self.tags.drain(..) {
-            view.buffer().tag_table().remove(&tag);
+            table.remove(&tag);
         }
         self.main = font_line(view, &measured.1, "Ag");
         let main = paragraph_box(height, self.main, self.main);
@@ -1739,18 +1828,24 @@ pub(crate) fn pastes_text(view: &NshView) -> bool {
 }
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// True when it is dropped as stale: a selection JS set with it is stale
+/// too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = view.state().input.clone() else {
-        return;
+        return false;
     };
-    if count < input.count.get() || input.editor.borrow().text() == text {
-        return;
+    if count < input.count.get() {
+        return true;
+    }
+    if input.editor.borrow().text() == text {
+        return false;
     }
     if input.composition.borrow().is_some() {
         *input.held.borrow_mut() = Some((text.to_owned(), count));
-        return;
+        return false;
     }
     input.replace_text(text);
+    false
 }
 
 /// The view's animated values changed (a frame of a native animation):
@@ -1814,17 +1909,37 @@ pub(crate) fn blur_all(surface: &Rc<Surface>) {
     let mut roots = vec![surface.root.clone()];
     roots.extend(crate::window::roots(surface).into_iter().map(|(_, r)| r));
     for root in roots {
-        let root = root.upcast_ref::<gtk::Widget>();
-        if let Some(window) = root.root()
-            && let Some(focus) = window.focus()
-            && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>() || focus.is::<NshView>())
-            && (focus == *root || focus.is_ancestor(root))
-        {
-            window.set_focus(None::<&gtk::Widget>);
-        }
+        blur_in(root.upcast_ref());
     }
     if !has_pending(surface) {
         disarm(surface);
+    }
+}
+
+/// Unfocuses the input under `root` that has its window's focus, if any.
+pub(crate) fn blur_in(root: &gtk::Widget) {
+    if let Some(window) = root.root()
+        && let Some(focus) = window.focus()
+        && (focus.is::<gtk::Text>() || focus.is::<gtk::TextView>())
+        && focus.is_ancestor(root)
+    {
+        window.set_focus(None::<&gtk::Widget>);
+    }
+}
+
+/// Reports any pending edit of the focused input under `root` before the
+/// main loop reaches idle, so a shortcut, menu item or press that keeps the
+/// field focused sees the text already typed.
+pub(crate) fn flush_in(root: &gtk::Widget) {
+    if let Some(cx) = root
+        .root()
+        .and_then(|window| window.focus())
+        .filter(|focus| focus.is_ancestor(root))
+        .and_then(|focus| focus.ancestor(NshView::static_type()))
+        .and_downcast::<NshView>()
+        .and_then(|view| view.state().input.as_ref()?.cx.get().cloned())
+    {
+        cx.flush_change();
     }
 }
 
@@ -2432,12 +2547,8 @@ fn replay_gdk_key(
         .and_then(|e| e.surface())
         .and_then(|s| crate::window::root_at(surface, &s))
         .unwrap_or_else(|| crate::window::key_root(surface));
-    if crate::scroll::key_pressed(surface, &root, key, modifiers)
-        || crate::navigation::key_pressed_in(surface, root.id(), key, modifiers)
-    {
-        return;
-    }
-    let _ = crate::keymap::unhandled(surface, &root, event.as_ref());
+    let _ = crate::scroll::key_pressed(surface, &root, key, modifiers)
+        || crate::navigation::key_pressed_in(surface, root.id(), key, modifiers);
 }
 
 fn dispatch_editor_key(
@@ -2814,7 +2925,6 @@ fn press_keystroke_now(surface: &Rc<Surface>, stroke: nsh_core::keymap::Keystrok
             }
         }
     }
-    let _ = crate::keymap::press_fallback(surface, stroke);
 }
 
 #[cfg(all(test, feature = "js"))]
@@ -3115,397 +3225,254 @@ mod tests {
         assert_eq!(xalign(TextAlign::Center, true), 0.5);
     }
 
-    #[cfg(feature = "js")]
-    fn start_js_app(
-        source: &str,
-    ) -> (
-        gtk::Window,
-        Rc<crate::AppView>,
-        crossbeam_channel::Receiver<serde_json::Value>,
-    ) {
-        let (tx, rx) = crossbeam_channel::unbounded();
-        let view = crate::AppView::new(crate::AppOptions::default());
-        view.host().handle("log", move |mut call| {
-            let _ = tx.send(call.take_data());
-        });
-        let mut bundle = nsh_engine::Bundle::source(source.into());
-        bundle.policy.declared = Some(
-            nsh_core::access::Capabilities::from_json(&serde_json::json!({ "host": true }))
-                .expect("capabilities"),
-        );
-        let window = gtk::Window::new();
-        window.set_default_size(320, 240);
-        window.set_child(Some(&view.widget()));
-        window.present();
-        view.load(nsh_engine::App::Js(bundle));
-        (window, view, rx)
-    }
-
-    #[cfg(feature = "js")]
+    /// A pending user edit waits for the main loop to be idle, and `flush_in`
+    /// reports it immediately for the focused input under `root` without
+    /// touching an input in a sibling subtree of the same window.
     #[test]
-    fn focus_scoped_and_fallback_keybindings() {
-        crate::gtk_test::run(|| {
-            use nsh_core::{keymap::Keystroke, platform::Os};
-            let (window, view, rx) = start_js_app(
-                r#"import { host, keymap, mount } from "nsh";
-                import { append, element, prop } from "nsh:rt";
-                const root = element("view");
-                prop(root, "style", { width: 300, height: 220 });
-                const scopeA = element("view");
-                prop(scopeA, "style", { width: 280, height: 40 });
-                const inputA = element("input");
-                prop(inputA, "testID", "input-a");
-                prop(inputA, "style", { width: 200, height: 32 });
-                prop(inputA, "value", "alpha");
-                prop(inputA, "autoFocus", true);
-                append(scopeA, inputA);
+    fn flush_in_reports_pending_edits_under_root_only() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
 
-                const scopeB = element("view");
-                prop(scopeB, "style", { width: 280, height: 40 });
-                const inputB = element("input");
-                prop(inputB, "testID", "input-b");
-                prop(inputB, "style", { width: 200, height: 32 });
-                prop(inputB, "value", "b😀ta");
-                prop(inputB, "maxLength", 6);
-                prop(inputB, "onChange", (e) => host.post("log", `b:${e.value}`));
-                append(scopeB, inputB);
+        use crate::gtk_test::{apply, frame, run, surface, view, wait_until};
 
-                const stopScope = element("view");
-                prop(stopScope, "style", { width: 280, height: 40 });
-                const stop = element("view");
-                prop(stop, "testID", "stop");
-                prop(stop, "focusable", true);
-                prop(stop, "style", { width: 120, height: 28 });
-                append(stopScope, stop);
-
-                append(root, scopeA);
-                append(root, scopeB);
-                append(root, stopScope);
-
-                keymap.bind("f6", () => host.post("log", "root"), { when: "always" });
-                keymap.bind("f6", () => host.post("log", "scope:a"), { when: "always", within: scopeA });
-                keymap.bind("f6", () => host.post("log", "scope:b"), { when: "always", within: scopeB });
-                keymap.bind("f7", () => inputB.focus(), { when: "always" });
-                keymap.bind("f8", () => stop.focus(), { when: "always" });
-                keymap.bind("d", () => host.post("log", "stop:d"), { when: "notEditing", within: stopScope });
-                keymap.bind("down", () => host.post("log", "fallback:down"), { when: "always", fallback: true });
-                keymap.bind("backspace", () => host.post("log", "fallback:backspace"), { when: "always", fallback: true });
-
-                mount(() => root);
-                host.post("log", "mounted");"#,
-            );
-            let surface = view.surface().clone();
-            let mut logs = Vec::new();
-            let drain_logs = |logs: &mut Vec<String>| {
-                while let Ok(v) = rx.try_recv() {
-                    if let Some(s) = v.as_str() {
-                        logs.push(s.to_owned());
-                    }
-                }
-            };
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "mounted")
-                    && surface.mounter.borrow().views.len() > 1
-                    && focused_input_view(&surface).is_some()
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-
-            let f6 = Keystroke::parse("f6", Os::Linux).unwrap();
-            let f7 = Keystroke::parse("f7", Os::Linux).unwrap();
-            let f8 = Keystroke::parse("f8", Os::Linux).unwrap();
-            let down = Keystroke::parse("down", Os::Linux).unwrap();
-            let backspace = Keystroke::parse("backspace", Os::Linux).unwrap();
-            let d = Keystroke::parse("d", Os::Linux).unwrap();
-
-            press_keystroke(&surface, f6);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "scope:a")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-
-            // Unhandled Down in a single-line input reaches fallback; Backspace edits text instead.
-            press_keystroke(&surface, down);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "fallback:down")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-            let focused_a = focused_input_view(&surface).expect("input-a focused");
-            press_keystroke(&surface, backspace);
-            assert!(crate::gtk_test::wait_until(|| {
-                current_text(&focused_a).as_deref() == Some("alph")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            drain_logs(&mut logs);
-            assert!(logs.is_empty());
-
-            // Move focus to inputB and immediately press f6: scope:b wins over scope:a and root.
-            press_keystroke(&surface, f7);
-            press_keystroke(&surface, f6);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "scope:b")
-                    && focused_input_view(&surface).is_some()
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-
-            // Focus non-input focusable view via Command::Focus: notEditing within-scoped 'd' fires.
-            press_keystroke(&surface, f8);
-            press_keystroke(&surface, d);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "stop:d")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-
-            // Blurred: unscoped root f6 fires while within-scoped bindings do not.
-            blur_all(&surface);
-            press_keystroke(&surface, f6);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "root")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-
-            view.stop();
-            window.destroy();
-        });
-    }
-
-    #[cfg(feature = "js")]
-    #[test]
-    fn composing_escape_cancels_preedit_before_leaving_field_or_closing_modal() {
-        crate::gtk_test::run(|| {
-            use nsh_core::{keymap::Keystroke, platform::Os};
-            let (window, view, rx) = start_js_app(
-                r#"import { host, keymap, mount, signal } from "nsh";
-                import { Dialog } from "nsh/base";
-                import { append, component, cond, element, insert, prop } from "nsh:rt";
-                const open = signal(true);
-                const root = element("view");
-                prop(root, "style", { width: 300, height: 220 });
-                let unbind = () => {};
-                keymap.bind("f2", () => { unbind(); unbind = () => {}; host.post("log", "unbound"); }, { when: "always" });
-                insert(root, cond(() => open(), () => {
-                  const box = element("view");
-                  prop(box, "style", { width: 240, height: 120 });
-                  const input = element("input");
-                  prop(input, "autoFocus", true);
-                  prop(input, "style", { width: 200, height: 32 });
-                  prop(input, "onKeyPress", (e) => host.post("log", `key:${e.key}`));
-                  prop(input, "onCompositionChange", (e) => host.post("log", `comp:${e.composing}:${e.text}`));
-                  append(box, input);
-                  unbind = keymap.bind("escape", () => host.post("log", "shortcut:escape"), { when: "always", within: box });
-                  return component(Dialog, {
-                    open: true,
-                    animation: "none",
-                    closeOnEscape: true,
-                    onOpenChange: (e) => {
-                      if (!e.open) {
-                        open.set(false);
-                        host.post("log", "modal:close");
-                      }
-                    },
-                    children: box,
-                  });
+        run(|| {
+            for multiline in [false, true] {
+                let surface = surface();
+                apply(
+                    &surface,
+                    &[
+                        MountItem::Create {
+                            id: 2,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: 2,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id: 2,
+                            frame: frame(0.0, 0.0, 160.0, 40.0),
+                        },
+                        MountItem::Input {
+                            id: 2,
+                            config: Box::new(InputConfig {
+                                multiline,
+                                ..Default::default()
+                            }),
+                        },
+                    ],
+                );
+                let field = view(&surface, 2);
+                surface.root.set_hexpand(true);
+                surface.root.set_vexpand(true);
+                let host = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                let other = gtk::Box::new(gtk::Orientation::Vertical, 0);
+                host.append(&surface.root);
+                host.append(&other);
+                let window = gtk::Window::new();
+                window.set_default_size(200, 200);
+                window.set_child(Some(&host));
+                window.present();
+                assert!(wait_until(|| field.is_mapped() && field.width() > 0));
+                focus(&field);
+                assert!(wait_until(|| {
+                    RootExt::focus(&window).is_some_and(|f| f.is_ancestor(&field))
                 }));
-                mount(() => root);
-                host.post("log", "ready");"#,
-            );
-            let surface = view.surface().clone();
-            let mut logs = Vec::new();
-            let drain_logs = |logs: &mut Vec<String>| {
-                while let Ok(v) = rx.try_recv() {
-                    if let Some(s) = v.as_str() {
-                        logs.push(s.to_owned());
-                    }
-                }
-            };
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "ready")
-                    && surface.mounter.borrow().views.len() > 1
-                    && focused_input_view(&surface).is_some()
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
+                let input = field.state().input.clone().expect("input state");
+                let editor = input.editor.borrow().clone();
+                // User edit (outside `applying`): queues `flush_change` for idle.
+                editor.set_text("hello");
+                assert!(
+                    input.pending.get(),
+                    "edit waits for idle (multiline={multiline})"
+                );
 
-            let escape = Keystroke::parse("escape", Os::Linux).unwrap();
-            let f2 = Keystroke::parse("f2", Os::Linux).unwrap();
+                // A sibling root in the same window does not flush this input.
+                flush_in(other.upcast_ref());
+                assert!(
+                    input.pending.get(),
+                    "sibling root leaves edit pending (multiline={multiline})"
+                );
 
-            // 1. With an Escape shortcut bound inside the modal, composing Escape cancels preedit only.
-            let input_view = focused_input_view(&surface).expect("focused modal input");
-            let input_state = input_view.state().input.clone().expect("input state");
-            input_state.cx.get().unwrap().preedit_changed("ni");
-            assert!(composing_focused(&surface));
-            press_keystroke(&surface, escape);
-            assert!(!composing_focused(&surface));
-            assert!(focused_input_view(&surface).is_some());
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "comp:false:")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            assert!(
-                !logs
-                    .iter()
-                    .any(|s| s == "shortcut:escape" || s == "key:Escape" || s == "modal:close")
-            );
-            logs.clear();
-
-            // 2. Unbind the Escape shortcut to verify ordinary 3-step desktop Escape navigation:
-            //    1st Escape cancels preedit, 2nd leaves the input, 3rd closes the modal.
-            press_keystroke(&surface, f2);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "unbound")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-
-            input_state.cx.get().unwrap().preedit_changed("hao");
-            assert!(composing_focused(&surface));
-            press_keystroke(&surface, escape);
-            assert!(!composing_focused(&surface));
-            assert!(focused_input_view(&surface).is_some());
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "comp:false:")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            assert!(!logs.iter().any(|s| s == "key:Escape" || s == "modal:close"));
-            logs.clear();
-
-            press_keystroke(&surface, escape);
-            assert!(focused_input_view(&surface).is_none());
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "key:Escape")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            assert!(!logs.iter().any(|s| s == "modal:close"));
-            logs.clear();
-
-            press_keystroke(&surface, escape);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "modal:close")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-
-            view.stop();
-            window.destroy();
+                // Flushing the input's own root reports the edit synchronously.
+                flush_in(surface.root.upcast_ref());
+                assert!(
+                    !input.pending.get(),
+                    "flush_in clears pending before idle (multiline={multiline})"
+                );
+                window.destroy();
+            }
         });
     }
 
-    #[cfg(feature = "js")]
     #[test]
-    fn pending_focus_event_holds_keys_paste_and_pause_input_without_queued_text() {
-        crate::gtk_test::run(|| {
-            use nsh_core::{PasteEvent, keymap::Keystroke, platform::Os};
-            let (window, view, rx) = start_js_app(
-                r#"import { host, keymap, mount, signal } from "nsh";
-                import { append, bindProp, each, element, insert, prop } from "nsh:rt";
-                const version = signal(0);
-                const text = signal("");
-                const root = element("view");
-                prop(root, "style", { width: 300, height: 220 });
-                keymap.bind("f8", () => {
-                  const next = version() + 1;
-                  text.set(`seed${next}`);
-                  version.set(next);
-                }, { when: "always" });
-                keymap.bind("f9", () => host.post("log", "noop"), { when: "always" });
-                insert(root, each(() => (version() > 0 ? [version()] : []), (row) => {
-                  const id = row();
-                  const box = element("view");
-                  prop(box, "style", { width: 260, height: 60 });
-                  const input = element("input");
-                  prop(input, "autoFocus", true);
-                  prop(input, "style", { width: 220, height: 32 });
-                  bindProp(input, "value", () => text());
-                  prop(input, "onChange", (e) => { text.set(e.value); host.post("log", `text:${e.value}`); });
-                  append(box, input);
-                  keymap.bind("f6", () => host.post("log", `scoped:${id}`), { when: "always", within: box });
-                  return box;
-                }, (id) => id));
-                mount(() => root);
-                host.post("log", "ready");"#,
-            );
-            let surface = view.surface().clone();
-            let mut logs = Vec::new();
-            let drain_logs = |logs: &mut Vec<String>| {
-                while let Ok(v) = rx.try_recv() {
-                    if let Some(s) = v.as_str() {
-                        logs.push(s.to_owned());
-                    }
-                }
+    fn single_line_input_and_placeholder_follow_pango_language() {
+        use nsh_core::{MountItem, ROOT_ID, ViewKind};
+
+        use crate::gtk_test::{apply, frame, run, surface, view};
+
+        run(|| {
+            let surface = surface();
+            let zh = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+            let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+            let mut cfg = InputConfig {
+                multiline: false,
+                placeholder: "直骨海".into(),
+                locale: Some(zh),
+                ..Default::default()
             };
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "ready")
-                    && surface.mounter.borrow().views.len() > 1
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-
-            let f6 = Keystroke::parse("f6", Os::Linux).unwrap();
-            let f8 = Keystroke::parse("f8", Os::Linux).unwrap();
-            let f9 = Keystroke::parse("f9", Os::Linux).unwrap();
-            let backspace = Keystroke::parse("backspace", Os::Linux).unwrap();
-
-            // 1. Editing key (Backspace) with NO queued text waits for f8's autoFocus input.
-            press_keystroke(&surface, f8);
-            press_keystroke(&surface, backspace);
-            assert!(crate::gtk_test::wait_until(|| {
-                drain_logs(&mut logs);
-                logs.iter().any(|s| s == "text:seed")
-                    && surface.events_handled() >= surface.events_sent()
-            }));
-            logs.clear();
-
-            // 2. Scoped shortcut + SelectAll + Paste + pause_input all wait for in-flight focus transition.
-            blur_all(&surface);
-            press_keystroke(&surface, f8);
-            press_keystroke(&surface, f6);
-            select_all_on(&surface);
-            paste_into_focused(&surface, PasteEvent::new("ok")).expect("queued paste");
-            let (pause_tx, pause_rx) = crossbeam_channel::bounded(1);
-            view.pause_input(move |res| {
-                let _ = pause_tx.send(res);
-            });
-            assert!(crate::gtk_test::wait_until(|| pause_rx.len() == 1));
-            assert_eq!(pause_rx.recv().unwrap(), Ok(()));
-            drain_logs(&mut logs);
-            assert!(logs.iter().any(|s| s == "scoped:2"), "logs: {logs:?}");
-            assert!(logs.iter().any(|s| s == "text:ok"), "logs: {logs:?}");
-            logs.clear();
-
-            // 3. Stranded pending text with no editable target fails pause_input cleanly.
-            view.resume_input();
-            assert!(focused_input_view(&surface).is_some());
-            // Unmount or blur so no editable target has focus when f9 finishes.
-            blur_all(&surface);
-            press_keystroke(&surface, f9);
-            type_text_on(&surface, "z");
-            let (err_tx, err_rx) = crossbeam_channel::bounded(1);
-            view.pause_input(move |res| {
-                let _ = err_tx.send(res);
-            });
-            assert!(crate::gtk_test::wait_until(|| err_rx.len() == 1));
+            apply(
+                &surface,
+                &[
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 160.0, 32.0),
+                    },
+                    MountItem::Input {
+                        id: 2,
+                        config: Box::new(cfg.clone()),
+                    },
+                ],
+            );
+            let field = view(&surface, 2);
+            let input = field.state().input.clone().expect("input state");
+            let Editor::Line(text) = input.editor.borrow().clone() else {
+                panic!("expected single-line GtkText");
+            };
             assert_eq!(
-                err_rx.recv().unwrap(),
-                Err("pending input has no editable focus target".into())
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("zh-cn")
             );
 
-            view.stop();
+            cfg.locale = Some(ja);
+            config(&surface, &field, &cfg);
+            assert_eq!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+            assert_eq!(
+                input
+                    .placeholder
+                    .pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+
+            cfg.locale = None;
+            config(&surface, &field, &cfg);
+            assert_ne!(
+                text.pango_context()
+                    .language()
+                    .map(|l| l.to_string())
+                    .as_deref(),
+                Some("ja")
+            );
+        });
+    }
+
+    #[test]
+    fn shortcut_arms_focus_fence_and_composing_yields_escape() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            MountItem, ROOT_ID, ViewKind,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        use crate::gtk_test::{apply, frame, run, surface, view, wait_until};
+
+        run(|| {
+            let surface = surface();
+            let mod_p = Keystroke::parse("mod+p", Os::Linux).unwrap();
+            let esc = Keystroke::parse("escape", Os::Linux).unwrap();
+            let keymap = Arc::new(Keymap::new(vec![
+                KeyBinding::new(1, mod_p, When::Always, false),
+                KeyBinding::new(2, esc, When::Always, false),
+            ]));
+            apply(
+                &surface,
+                &[
+                    MountItem::Keymap(keymap),
+                    MountItem::Create {
+                        id: 2,
+                        kind: ViewKind::Input,
+                    },
+                    MountItem::Insert {
+                        parent: ROOT_ID,
+                        child: 2,
+                        before: None,
+                    },
+                    MountItem::Frame {
+                        id: 2,
+                        frame: frame(0.0, 0.0, 160.0, 40.0),
+                    },
+                    MountItem::Input {
+                        id: 2,
+                        config: Box::new(InputConfig::default()),
+                    },
+                ],
+            );
+            let field = view(&surface, 2);
+            surface.root.set_hexpand(true);
+            surface.root.set_vexpand(true);
+            let window = gtk::Window::new();
+            window.set_default_size(200, 200);
+            window.set_child(Some(&surface.root));
+            window.present();
+            assert!(wait_until(|| field.is_mapped() && field.width() > 0));
+            focus(&field);
+            assert!(wait_until(|| {
+                RootExt::focus(&window).is_some_and(|f| f.is_ancestor(&field))
+            }));
+
+            // Consumed non-Escape shortcuts arm the focus fence immediately.
+            disarm(&surface);
+            assert!(crate::keymap::press(&surface, mod_p));
+            assert!(is_armed(&surface));
+
+            // Escape does not arm the focus fence.
+            disarm(&surface);
+            assert!(crate::keymap::press(&surface, esc));
+            assert!(!is_armed(&surface));
+
+            // While composing preedit, Escape yields to the IME instead of firing app shortcuts.
+            let input = field.state().input.clone().expect("input state");
+            input.composition.borrow_mut().replace("ni".into());
+            assert!(composing_focused(&surface));
+            assert!(!crate::keymap::press(&surface, esc));
+
+            // Once composition ends, Escape fires the app shortcut again.
+            input.composition.borrow_mut().take();
+            assert!(!composing_focused(&surface));
+            assert!(crate::keymap::press(&surface, esc));
+
             window.destroy();
         });
     }

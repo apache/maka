@@ -136,17 +136,20 @@ export function createGoalContent(props: {
     />
   );
   return () => {
-    const root = signal<ViewRef | null>(null);
+    const focused = signal(false);
     // A snapshot of a running Goal arrives every second, and an Escape the
     // platform matches to a binding just replaced is lost.
     const cancellable = computed(() => creating() || changingBudget());
     effect(() => {
-      const node = root();
-      if (node && cancellable())
-        return keymap.bind('escape', cancelEditing, { when: 'always', within: node });
+      if (focused() && cancellable())
+        return keymap.bind('escape', cancelEditing, { when: 'always' });
     });
     return (
-      <View ref={(node) => root.set(node)} style={{ minHeight: 0, flexShrink: 1, gap: 16 }}>
+      <View
+        onFocusIn={() => focused.set(true)}
+        onFocusOut={() => focused.set(false)}
+        style={{ minHeight: 0, flexShrink: 1, gap: 16 }}
+      >
         <If when={!!props.close}>
           <DialogHeader title={tr(creating() ? 'New Goal' : 'Goal')} />
         </If>

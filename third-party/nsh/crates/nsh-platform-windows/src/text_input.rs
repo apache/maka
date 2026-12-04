@@ -34,8 +34,8 @@
 //!
 //! Every user edit increments the input's edit count and reports
 //! `onChangeText` with it (always, as the engine keeps the text); a value
-//! from JS based on an older count is stale and dropped, so fast typing is
-//! never overwritten. Programmatic changes (JS values) report nothing but
+//! from JS based on an older count is stale and dropped, with a selection
+//! JS set in its batch, so fast typing is never overwritten. Programmatic changes (JS values) report nothing but
 //! the selection. Lengths and offsets JS sees are UTF-16 units, as
 //! RichEdit's.
 //!
@@ -110,16 +110,18 @@ use windows::{
                 IDWriteTextFormat, IDWriteTextFormat1, IDWriteTextLayout,
             },
             Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+            Gdi::ANSI_CHARSET,
         },
         UI::{
             Controls::RichEdit::{
-                CFE_ITALIC, CFM_BOLD, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_SIZE, CFM_SPACING,
-                CFM_WEIGHT, EM_CANREDO, EM_EXSETSEL, EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO,
-                EM_SETEDITSTYLE, EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS,
-                EM_SETTEXTMODE, EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE,
-                ENM_ENDCOMPOSITION, ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY,
-                IMF_SPELLCHECKING, IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT,
-                PFM_ALIGNMENT, PFM_LINESPACING, PFM_RTLPARA, SES_USECTF, TM_MULTICODEPAGE,
+                CFE_ITALIC, CFM_BOLD, CFM_CHARSET, CFM_COLOR, CFM_FACE, CFM_ITALIC, CFM_LCID,
+                CFM_SIZE, CFM_SPACING, CFM_WEIGHT, CHARFORMAT2W, EM_CANREDO, EM_EXSETSEL,
+                EM_GETLANGOPTIONS, EM_GETSCROLLPOS, EM_REDO, EM_SETCHARFORMAT, EM_SETEDITSTYLE,
+                EM_SETEVENTMASK, EM_SETLANGOPTIONS, EM_SETSCROLLPOS, EM_SETTEXTMODE,
+                EM_SETTYPOGRAPHYOPTIONS, EM_STOPGROUPTYPING, ENM_CHANGE, ENM_ENDCOMPOSITION,
+                ENM_SELCHANGE, ENM_STARTCOMPOSITION, IMF_IMEALWAYSSENDNOTIFY, IMF_SPELLCHECKING,
+                IMF_TKBPREDICTION, PFA_CENTER, PFA_JUSTIFY, PFA_LEFT, PFA_RIGHT, PFM_ALIGNMENT,
+                PFM_LINESPACING, PFM_RTLPARA, SCF_ALL, SCF_DEFAULT, SES_USECTF, TM_MULTICODEPAGE,
                 TM_MULTILEVELUNDO, TM_RICHTEXT, TO_ADVANCEDTYPOGRAPHY, TXTBIT_AUTOWORDSEL,
                 TXTBIT_CHARFORMATCHANGE, TXTBIT_CLIENTRECTCHANGE, TXTBIT_D2DDWRITE,
                 TXTBIT_DISABLEDRAG, TXTBIT_EXTENTCHANGE, TXTBIT_HIDESELECTION,
@@ -181,6 +183,37 @@ pub(crate) fn current_text(view: &crate::view::NshView) -> Option<String> {
     Some(input.text())
 }
 
+/// Inputs that invalidate a cached RichEdit command-list recording.
+///
+/// Maintenance invariant: `tx_invalidate_rect` and `tx_view_change` skip
+/// setting `visual_dirty` while `host.drawing` is true so self-invalidations
+/// fired during `TxDrawD2D` do not defeat the cache. Any new in-draw RichEdit
+/// state mutation must therefore either be represented in `DrawnKey` or
+/// explicitly call `Editor::mark_visual_dirty()`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct DrawnKey {
+    gfx_gen: u64,
+    font_gen: u64,
+    params_gen: u64,
+    /// Pointer identity of the monitor's DirectWrite `IDWriteRenderingParams`
+    /// so moving a window across equal-DPI monitors with different ClearType
+    /// calibration re-records with the destination monitor's parameters.
+    text_params_ptr: usize,
+    scale_bits: u32,
+    size_px: (i32, i32),
+    use_gdi: bool,
+    secure: bool,
+    /// Tracked while focused so an outer scroll re-runs RichEdit at the new
+    /// client origin and keeps caret / IME positions exact.
+    focused_origin: Option<(i32, i32)>,
+}
+
+/// A cached RichEdit recording and the key it was recorded for.
+struct CachedDrawn {
+    key: DrawnKey,
+    list: ID2D1CommandList,
+}
+
 /// The native side of an input view ([`crate::view::ViewState::input`]),
 /// and the RichEdit control it hosts.
 pub(crate) struct InputState {
@@ -198,6 +231,9 @@ pub(crate) struct InputState {
     /// True while RichEdit runs in GDI mode (`TXTBIT_D2DDWRITE` cleared) so it
     /// can render an app-registered memory font loaded via `AddFontMemResourceEx`.
     use_gdi: Cell<bool>,
+    /// A deferred D2D↔GDI backend switch requested while an IME composition was
+    /// active, applied once composition ends even if `font_generation` did not change.
+    pending_gdi: Cell<Option<bool>>,
     config: RefCell<InputConfig>,
     /// A configuration was applied (auto focus happens on the first).
     configured: Cell<bool>,
@@ -207,9 +243,11 @@ pub(crate) struct InputState {
     content: Cell<Option<Bounds<Points>>>,
     /// The size the field was hosted (and last drawn) at.
     size: Cell<(f32, f32)>,
-    /// The content box's top left in the window's client pixels, and the
-    /// scale the formats were made at.
+    /// The content box's top left in the window's client pixels, the
+    /// client-to-window transform for zoomed/transformed views, and the scale
+    /// the formats were made at.
     origin: Cell<(i32, i32)>,
+    client_transform: Cell<richedit::ClientTransform>,
     scale: Cell<f32>,
     /// User edits reported to the engine.
     count: Cell<u32>,
@@ -251,13 +289,26 @@ pub(crate) struct InputState {
     /// The text's format (the placeholder's and the line's height), made
     /// from the config's font at the recorded custom-font generation.
     format: RefCell<Option<(u64, IDWriteTextFormat)>>,
+    /// Cached single-line font height (points) at the recorded font generation.
+    line_height: Cell<Option<(u64, f32)>>,
     /// The custom-font generation last applied to RichEdit's character format.
     font_generation: Cell<u64>,
-    /// The placeholder, laid out.
-    placeholder: RefCell<Option<IDWriteTextLayout>>,
-    /// What RichEdit drew last (in the content box's points), shown again
-    /// when it cannot draw.
-    drawn: RefCell<Option<ID2D1CommandList>>,
+    /// The `LCID` last published to the current RichEdit editor (`None` when
+    /// none was set or the editor was just created/recreated).
+    applied_lcid: Cell<Option<u32>>,
+    /// Committed UTF-16 range waiting for `set_range_lcid` until no IME
+    /// composition is active (e.g. a commit coalesced with the next composition).
+    pending_inserted: Cell<Option<(u32, u32)>>,
+    /// The placeholder, laid out, with its measured height (points).
+    placeholder: RefCell<Option<(IDWriteTextLayout, f32)>>,
+    /// What RichEdit drew last (in the content box's points), reused across
+    /// unchanged frames and shown again when it cannot draw.
+    drawn: RefCell<Option<CachedDrawn>>,
+    /// Bounded retry count when `record()` fails outside an IME composition.
+    record_retries: Cell<u8>,
+    /// Number of times `record()` re-recorded RichEdit into a command list.
+    #[cfg(test)]
+    record_count: Cell<u32>,
 }
 
 /// Creates and configures a windowless RichEdit control with `bits`.
@@ -341,6 +392,7 @@ impl InputState {
                 me: weak.clone(),
                 editor: RefCell::new(editor),
                 use_gdi: Cell::new(false),
+                pending_gdi: Cell::new(None),
                 config: RefCell::default(),
                 configured: Cell::new(false),
                 #[cfg(feature = "terminal")]
@@ -348,6 +400,7 @@ impl InputState {
                 content: Cell::new(None),
                 size: Cell::new((0.0, 0.0)),
                 origin: Cell::new((0, 0)),
+                client_transform: Cell::new(richedit::ClientTransform::Identity),
                 scale: Cell::new(0.0),
                 count: Cell::new(0),
                 reported_text: RefCell::default(),
@@ -365,9 +418,15 @@ impl InputState {
                 dragging: Cell::new(false),
                 select_on_up: Cell::new(false),
                 format: RefCell::new(None),
+                line_height: Cell::new(None),
                 font_generation: Cell::new(crate::text::font_generation()),
+                applied_lcid: Cell::new(None),
+                pending_inserted: Cell::new(None),
                 placeholder: RefCell::new(None),
                 drawn: RefCell::new(None),
+                record_retries: Cell::new(0),
+                #[cfg(test)]
+                record_count: Cell::new(0),
             }
         })
     }
@@ -383,6 +442,24 @@ impl InputState {
     fn with_editor<R>(&self, f: impl FnOnce(&Editor) -> R) -> Option<R> {
         let editor = self.editor.borrow();
         editor.as_ref().map(f)
+    }
+
+    /// True while either `InputState` has processed an active IME composition
+    /// or the RichEdit host has synchronously observed one (`EN_STARTCOMPOSITION`
+    /// or `WM_IME_STARTCOMPOSITION`) not yet delivered to `process()`.
+    fn is_composing(&self) -> bool {
+        self.composing.get().is_some() || self.with_editor(Editor::is_composing).unwrap_or(false)
+    }
+
+    /// True while migrating to a replacement RichEdit control must wait: either
+    /// a composition is active or the live source editor still holds
+    /// undelivered edit/composition notes that `process()` has not yet reported
+    /// (preventing a pre-timer paint from dropping a committed `ChangeText`).
+    fn migration_blocked(&self) -> bool {
+        self.is_composing()
+            || self
+                .with_editor(Editor::has_pending_edit_notes)
+                .unwrap_or(false)
     }
 
     /// Sends RichEdit a message (nothing without a control).
@@ -634,18 +711,28 @@ impl InputState {
         }
     }
 
-    /// The height of one line of the font (points).
+    /// The height of one line of the font (points), cached per font generation.
     fn line_height(&self) -> f32 {
-        self.make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false)
+        let generation = crate::text::font_generation();
+        if let Some((saved, height)) = self.line_height.get()
+            && saved == generation
+        {
+            return height;
+        }
+        let height = self
+            .make_layout(&[], DWRITE_TEXT_ALIGNMENT_LEADING, false)
             .map_or(self.config.borrow().style.font_size.0 * 1.3, |l| {
                 metrics(&l).height
-            })
+            });
+        self.line_height.set(Some((generation, height)));
+        height
     }
 
-    /// The placeholder, laid out (trimmed with an ellipsis on one line).
-    fn placeholder_layout(&self) -> Option<IDWriteTextLayout> {
-        if let Some(l) = &*self.placeholder.borrow() {
-            return Some(l.clone());
+    /// The placeholder, laid out (trimmed with an ellipsis on one line),
+    /// paired with its measured height (points).
+    fn placeholder_layout(&self) -> Option<(IDWriteTextLayout, f32)> {
+        if let Some((l, h)) = &*self.placeholder.borrow() {
+            return Some((l.clone(), *h));
         }
         let (text, align, multiline) = {
             let c = self.config.borrow();
@@ -671,8 +758,9 @@ impl InputState {
                 }
             }
         }
-        *self.placeholder.borrow_mut() = Some(layout.clone());
-        Some(layout)
+        let height = metrics(&layout).height;
+        *self.placeholder.borrow_mut() = Some((layout.clone(), height));
+        Some((layout, height))
     }
 
     /// One line is centered vertically in the content box: how far down
@@ -710,39 +798,92 @@ impl InputState {
         }
     }
 
+    /// Computes the content box's window-pixel origin and client-to-window
+    /// coordinate transform for `view` at owner-window DPI scale `s`.
+    fn geometry_of(
+        view: &NshView,
+        content: Bounds<Points>,
+        s: f32,
+    ) -> ((i32, i32), richedit::ClientTransform) {
+        Self::geometry_of_scales(view, content, s, s)
+    }
+
+    /// Computes the content box's window-pixel origin and client-to-window
+    /// coordinate transform when RichEdit client layout uses `client_scale`
+    /// (e.g., an offscreen/clamped projected pass) and the showing window uses
+    /// `window_scale`.
+    fn geometry_of_scales(
+        view: &NshView,
+        content: Bounds<Points>,
+        client_scale: f32,
+        window_scale: f32,
+    ) -> ((i32, i32), richedit::ClientTransform) {
+        let client_scale = if client_scale.is_finite() {
+            client_scale.max(0.01)
+        } else {
+            1.0
+        };
+        let window_scale = if window_scale.is_finite() {
+            window_scale.max(0.01)
+        } else {
+            1.0
+        };
+        let content_to_window = view.to_window().map(|m| {
+            crate::geom::Mat4::new()
+                .translate(content.origin.x.0, content.origin.y.0)
+                .then(&m)
+        });
+        let origin = content_to_window
+            .and_then(|m| m.map(0.0, 0.0))
+            .filter(|(x, y)| x.is_finite() && y.is_finite())
+            .map_or((0, 0), |(x, y)| {
+                (
+                    (x * window_scale).round() as i32,
+                    (y * window_scale).round() as i32,
+                )
+            });
+        let transform = richedit::ClientTransform::from_matrix_scales(
+            content_to_window,
+            origin,
+            client_scale,
+            window_scale,
+        );
+        (origin, transform)
+    }
+
     /// Moves RichEdit's client rectangle to where the content box of
-    /// `view` is in the window now (it moves with scrolling and layout).
+    /// `view` is in the window now (it moves with scrolling, zoom, and layout).
     fn follow(&self, view: &NshView) {
         let Some(surface) = Surface::by_key(self.surface) else {
             return;
         };
-        let s = surface.scale();
+        let shown = crate::app_window::hwnd_showing(&surface, view);
+        let s = if shown.is_invalid() {
+            surface.scale()
+        } else {
+            crate::window::dpi(shown) as f32 / 96.0
+        };
         let content = content_rect(view, self);
-        let origin = view
-            .to_root()
-            .and_then(|m| m.map(content.origin.x.0, content.origin.y.0))
-            .map_or((0, 0), |(x, y)| {
-                ((x * s).round() as i32, (y * s).round() as i32)
-            });
+        let (origin, transform) = Self::geometry_of(view, content, s);
         self.set_size((content.size.width.0, content.size.height.0));
         let scale_changed = self.scale.replace(s) != s;
         self.origin.set(origin);
-        let shown = crate::app_window::hwnd_showing(&surface, view);
+        self.client_transform.set(transform);
         self.with_editor(|e| e.show_in(shown));
         if scale_changed {
             self.apply_formats();
         }
-        self.update_client();
+        self.with_editor(|e| {
+            let _drawing = e.drawing();
+            self.update_client_on(e);
+        });
     }
 
-    /// Tells RichEdit its client rectangle if it changed, and whether the
-    /// text wraps, which changes as the field becomes narrow or stops
-    /// being narrow.
-    fn update_client(&self) {
-        self.with_editor(|e| self.update_client_on(e));
-    }
-
+    /// Tells RichEdit its client rectangle and transform if either changed, and
+    /// whether the text wraps, which changes as the field becomes narrow or
+    /// stops being narrow.
     fn update_client_on(&self, e: &Editor) {
+        let transform_changed = e.set_client_transform(self.client_transform.get());
         let client = self.client();
         let old = e.props().client;
         if old != client {
@@ -760,6 +901,10 @@ impl InputState {
                 e.shift_caret(client.left - old.left, client.top - old.top);
             }
             e.update(|p| p.client = client, TXTBIT_CLIENTRECTCHANGE | resized);
+        } else if transform_changed {
+            // The client rectangle stayed put (e.g. a zoom around the field's
+            // origin), but client-to-screen mapping changed for TSF/IME.
+            e.update(|_| {}, TXTBIT_CLIENTRECTCHANGE);
         }
         let bits = self.bits();
         if e.props().bits != bits {
@@ -773,23 +918,46 @@ impl InputState {
     /// app-registered custom fonts. RichEdit commits to its rendering backend
     /// at `CreateTextServices` time, so changing the mode recreates the
     /// control while preserving its text, selection, scroll position and focus.
+    /// Defers while an IME composition is active (either processed or observed
+    /// synchronously by the RichEdit host) so preedit state is never discarded
+    /// mid-composition, and populates both text and selection on the replacement
+    /// before swapping `self.editor` so any read/write error keeps the previous
+    /// editor intact and preserves `pending_gdi` for retry at the next safe point.
     fn ensure_editor_mode(&self, use_gdi: bool) {
         if self.use_gdi.get() == use_gdi {
+            self.pending_gdi.set(None);
+            return;
+        }
+        self.pending_gdi.set(Some(use_gdi));
+        if self.migration_blocked() {
             return;
         }
         let Some(surface) = Surface::by_key(self.surface) else {
             return;
         };
-        let text = self.text();
         let state = self.with_editor(|e| {
+            let units = e.try_text_units()?;
+            let sel = e.try_selection(units.len())?;
             let mut scroll = windows::Win32::Foundation::POINT::default();
             e.send(EM_GETSCROLLPOS, 0, &mut scroll as *mut _ as isize);
-            (e.selection(), scroll)
+            Some((units, sel, scroll))
         });
-        let Some((sel, scroll_pos)) = state else {
+        let Some(state) = state else {
             self.use_gdi.set(use_gdi);
+            self.pending_gdi.set(None);
             return;
         };
+        let Some((mut units, sel, scroll_pos)) = state else {
+            // `TxGetText` or `EM_EXGETSEL` failed: keep the live editor intact
+            // and leave `pending_gdi` set so the next safe point retries.
+            return;
+        };
+        for u in &mut units {
+            if *u == u16::from(b'\r') {
+                *u = u16::from(b'\n');
+            }
+        }
+        let text = String::from_utf16_lossy(&units);
         let shown_in = self.view.upgrade().map_or(surface.hwnd(), |v| {
             crate::app_window::hwnd_showing(&surface, &v)
         });
@@ -810,31 +978,42 @@ impl InputState {
             return;
         };
         new_editor.show_in(shown_in);
-        self.use_gdi.set(use_gdi);
-        self.composing.set(None);
-        // Drop the previous editor before activating the replacement so its
-        // timers and host state are cleaned up first.
-        *self.editor.borrow_mut() = Some(new_editor);
-        self.with_editor(|e| {
+        new_editor.set_client_transform(self.client_transform.get());
+        {
+            // Suppress invalidation / timer scheduling while populating the
+            // candidate replacement so a failed migration during `draw()` never
+            // triggers an unbounded repaint spin.
+            let _drawing = new_editor.drawing();
             if !text.is_empty() {
                 self.programmatic.set(true);
-                e.set_text(&text);
+                let ok = new_editor.try_set_text(&text);
                 self.programmatic.set(false);
+                if !ok {
+                    return;
+                }
             }
-            let mut range = windows::Win32::UI::Controls::RichEdit::CHARRANGE {
-                cpMin: sel.0.min(i32::MAX as u32) as i32,
-                cpMax: sel.1.min(i32::MAX as u32) as i32,
-            };
-            e.send(EM_EXSETSEL, 0, &mut range as *mut _ as isize);
+            if !new_editor.try_set_selection(sel.0, sel.1) {
+                return;
+            }
             if scroll_pos.x != 0 || scroll_pos.y != 0 {
                 let mut pt = scroll_pos;
-                e.send(EM_SETSCROLLPOS, 0, &mut pt as *mut _ as isize);
+                new_editor.send(EM_SETSCROLLPOS, 0, &mut pt as *mut _ as isize);
             }
             if self.focused.get() && self.active.get() {
-                e.set_focus(true);
+                new_editor.set_focus(true);
             }
-            e.take_notes();
-        });
+            new_editor.take_notes();
+        }
+        self.use_gdi.set(use_gdi);
+        self.pending_gdi.set(None);
+        self.applied_lcid.set(None);
+        self.pending_inserted.set(None);
+        self.composing.set(None);
+        self.record_retries.set(0);
+        self.drawn.borrow_mut().take();
+        // Swap only after the replacement is fully populated so any failure
+        // above keeps the previous editor, its text, and its selection intact.
+        *self.editor.borrow_mut() = Some(new_editor);
     }
 
     fn resolve_font(&self) -> (u64, crate::text::ResolvedFamily) {
@@ -874,16 +1053,38 @@ impl InputState {
         let color = self.anim_color.get().unwrap_or(style.color);
         let bits = self.bits();
         let limit = self.limit_of(e);
+        let target_lcid = locale_to_lcid(config.locale);
+        let composing = self.is_composing();
+        // Keep the previously published LCID while an IME composition is
+        // active so neither TXTBIT_CHARFORMATCHANGE nor EM_SETCHARFORMAT
+        // publishes a new locale until the composition settles.
+        let effective_lcid = if composing {
+            self.applied_lcid.get()
+        } else {
+            target_lcid
+        };
         e.update(
             |p| {
                 let cf = &mut p.char_format;
+                // The character set too: without it RichEdit takes the
+                // system message font's, and when a tool has set that to
+                // GB2312 (noMeiryoUI with a Chinese UI font), GDI maps a
+                // Latin-only face (Consolas, Cascadia Mono) to a font with
+                // GB2312 glyphs instead (#3956). And ANSI, not
+                // `DEFAULT_CHARSET`: under a Chinese keyboard layout RichEdit
+                // gives each typed ASCII character its own Latin font
+                // (Calibri) unless the run is ANSI already. Chinese text
+                // still falls back per run, to the face itself when it has
+                // the glyphs.
                 cf.Base.dwMask = CFM_FACE
+                    | CFM_CHARSET
                     | CFM_SIZE
                     | CFM_WEIGHT
                     | CFM_BOLD
                     | CFM_ITALIC
                     | CFM_COLOR
-                    | CFM_SPACING;
+                    | CFM_SPACING
+                    | CFM_LCID;
                 cf.Base.yHeight = (style.font_size.0 * s * twips).round() as i32;
                 cf.wWeight = style.font_weight;
                 cf.Base.dwEffects = if style.italic {
@@ -894,6 +1095,8 @@ impl InputState {
                 cf.Base.crTextColor = colorref(color);
                 cf.sSpacing = (style.letter_spacing.0 * s * twips).round() as i16;
                 copy_face_name(&mut cf.Base.szFaceName, &resolved.gdi_name);
+                cf.Base.bCharSet = ANSI_CHARSET;
+                cf.lcid = effective_lcid.unwrap_or(0);
                 let pf = &mut p.para_format;
                 pf.Base.dwMask = PFM_ALIGNMENT | PFM_LINESPACING | PFM_RTLPARA;
                 pf.Base.wAlignment = match config.align {
@@ -933,12 +1136,19 @@ impl InputState {
                 | TXTBIT_MAXLENGTHCHANGE
                 | TXTBIT_SCROLLBARCHANGE,
         );
-        self.font_generation.set(generation);
+        if self.use_gdi.get() == resolved.gdi_custom {
+            self.font_generation.set(generation);
+        }
         // Spelling (and the touch keyboard's suggestions) where the app
         // wants corrections: never in a password, shown or not.
         let spell =
             config.auto_correct && !config.secure && !config.visible_password() && config.editable;
         drop(config);
+        if !composing && self.applied_lcid.get() != target_lcid {
+            apply_lcid_to(e, target_lcid.unwrap_or(0));
+            self.applied_lcid.set(target_lcid);
+            self.pending_inserted.set(None);
+        }
         let (options, _) = e.send(EM_GETLANGOPTIONS, 0, 0);
         let flags = IMF_SPELLCHECKING | IMF_TKBPREDICTION;
         let want = if spell {
@@ -1034,10 +1244,9 @@ impl InputState {
     /// composition) RichEdit draws nothing: the last drawing stays, or the
     /// field would flash empty for a frame. Recorded with a context of
     /// its own, then drawn in the window's pass.
-    fn record(&self, cx: &DrawCx<'_>, e: &Editor) {
+    fn record(&self, cx: &DrawCx<'_>, e: &Editor, bounds: RECT, key: DrawnKey) {
         let (ox, oy) = self.origin.get();
         let s = cx.scale.max(0.01);
-        let bounds = self.client();
         if self.use_gdi.get() {
             let bw = (bounds.right - bounds.left).max(0) as u32;
             let bh = (bounds.bottom - bounds.top).max(0) as u32;
@@ -1095,7 +1304,10 @@ impl InputState {
             })
             .flatten();
             if let Some(list) = list {
-                self.drawn.replace(Some(list));
+                self.drawn.replace(Some(CachedDrawn { key, list }));
+                e.clear_visual_dirty();
+                #[cfg(test)]
+                self.record_count.set(self.record_count.get() + 1);
             }
             return;
         }
@@ -1131,28 +1343,48 @@ impl InputState {
         })
         .flatten();
         if let Some(list) = list {
-            self.drawn.replace(Some(list));
+            self.drawn.replace(Some(CachedDrawn { key, list }));
+            e.clear_visual_dirty();
+            #[cfg(test)]
+            self.record_count.set(self.record_count.get() + 1);
         }
     }
 }
 
 impl Hosted for InputState {
     fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
-        // The views around may have moved the field since it last followed
-        // its view (laid out again: a composer growing upwards, a list
-        // scrolled): RichEdit's client rectangle goes where the field is
-        // drawn now, so that what the input method asks between frames
-        // (where to open its candidates) and the next press find the text
-        // where it shows.
-        if let Some(view) = self.view.upgrade() {
-            self.follow(&view);
+        // Compute updated origin and host window before borrowing the editor,
+        // deferring RichEdit's `update_client_on` until inside `e.drawing()`
+        // so `OnTxPropertyBitsChange(TXTBIT_CLIENTRECTCHANGE)` does not fire
+        // `TxInvalidateRect` -> `view.changed()` and trigger a duplicate paint
+        // on every scroll frame.
+        let mut shown = None;
+        if let Some(view) = self.view.upgrade()
+            && let Some(surface) = Surface::by_key(self.surface)
+        {
+            let hwnd = crate::app_window::hwnd_showing(&surface, &view);
+            let window_scale = if cx.window.is_some() {
+                cx.scale
+            } else if hwnd.is_invalid() {
+                surface.scale()
+            } else {
+                crate::window::dpi(hwnd) as f32 / 96.0
+            };
+            let content = content_rect(&view, self);
+            let (origin, transform) =
+                Self::geometry_of_scales(&view, content, cx.scale, window_scale);
+            self.origin.set(origin);
+            self.client_transform.set(transform);
+            shown = Some(hwnd);
         }
         self.set_size(size);
         let fonts_changed = self.font_generation.get() != crate::text::font_generation();
         let scale_changed = self.scale.get() != cx.scale;
-        let resolved = if fonts_changed || scale_changed {
+        let mode_pending = self.pending_gdi.get().is_some() && !self.migration_blocked();
+        let resolved = if fonts_changed || scale_changed || mode_pending {
             if fonts_changed {
                 self.format.borrow_mut().take();
+                self.line_height.set(None);
                 self.placeholder.borrow_mut().take();
             }
             let (generation, resolved) = self.resolve_font();
@@ -1164,15 +1396,63 @@ impl Hosted for InputState {
         let editor = self.editor.borrow();
         let Some(e) = editor.as_ref() else { return };
         // Inside the window's paint: what RichEdit invalidates while it
-        // is told its size and drawn is drawn now (asking for another
-        // paint here would be lost).
+        // is told its size/origin and drawn is drawn now (asking for another
+        // paint here would schedule a duplicate frame).
         let _drawing = e.drawing();
+        if let Some(shown) = shown {
+            e.show_in(shown);
+        }
         if let Some((generation, resolved)) = resolved {
             self.scale.set(cx.scale);
             self.apply_formats_to(e, &resolved, generation);
         }
         self.update_client_on(e);
-        self.record(cx, e);
+        let bounds = self.client();
+        let secure = self.config.borrow().secure;
+        let key = DrawnKey {
+            gfx_gen: crate::gfx::generation(),
+            font_gen: self.font_generation.get(),
+            params_gen: crate::text::rendering_params_generation(),
+            text_params_ptr: cx.text_params.as_ref().map_or(0, |p| p.as_raw() as usize),
+            scale_bits: cx.scale.to_bits(),
+            size_px: (
+                (bounds.right - bounds.left).max(0),
+                (bounds.bottom - bounds.top).max(0),
+            ),
+            use_gdi: self.use_gdi.get(),
+            secure,
+            focused_origin: self.focused.get().then(|| self.origin.get()),
+        };
+        // Never retain a recording across a graphics-device loss, security-mode
+        // transition, or backend switch even if re-recording fails below.
+        {
+            let mut drawn = self.drawn.borrow_mut();
+            if drawn.as_ref().is_some_and(|d| {
+                d.key.gfx_gen != key.gfx_gen
+                    || d.key.secure != key.secure
+                    || d.key.use_gdi != key.use_gdi
+            }) {
+                *drawn = None;
+            }
+        }
+        let needs_record =
+            e.is_visual_dirty() || self.drawn.borrow().as_ref().is_none_or(|d| d.key != key);
+        if needs_record {
+            self.record(cx, e, bounds, key);
+            if self.drawn.borrow().as_ref().is_some_and(|d| d.key == key) && !e.is_visual_dirty() {
+                self.record_retries.set(0);
+            } else if !self.is_composing()
+                && bounds.right > bounds.left
+                && bounds.bottom > bounds.top
+                && self.record_retries.get() < 2
+                && let Some(view) = self.view.upgrade()
+            {
+                self.record_retries.set(self.record_retries.get() + 1);
+                view.changed();
+            }
+        } else {
+            self.record_retries.set(0);
+        }
         let (w, h) = size;
         let multiline = self.multiline();
         if multiline {
@@ -1187,16 +1467,16 @@ impl Hosted for InputState {
         self.report_scroll_on(e);
         let config = self.config.borrow();
         let color = self.anim_color.get().unwrap_or(config.style.color);
-        let empty = e.text_units().is_empty();
+        let empty = e.is_empty();
 
-        if empty && let Some(placeholder) = self.placeholder_layout() {
+        if empty && let Some((placeholder, placeholder_height)) = self.placeholder_layout() {
             let tint = config
                 .placeholder_color
                 .unwrap_or_else(|| color.with_alpha(0.5));
             let y = if multiline {
                 0.0
             } else {
-                (h - metrics(&placeholder).height) / 2.0
+                (h - placeholder_height) / 2.0
             };
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
@@ -1229,7 +1509,7 @@ impl Hosted for InputState {
             // SAFETY: a COM call between BeginDraw and EndDraw.
             unsafe {
                 cx.dc.DrawImage(
-                    drawn,
+                    &drawn.list,
                     None,
                     None,
                     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
@@ -1284,6 +1564,10 @@ impl Hosted for InputState {
     fn cursor(&self, _x: f32, _y: f32) -> Option<crate::input::Cursor> {
         Some(crate::input::Cursor::Text)
     }
+
+    fn clips_to_bounds(&self) -> bool {
+        true
+    }
 }
 
 /// RichEdit's text mode: rich text with many undo levels. Plain text mode
@@ -1333,6 +1617,47 @@ fn metrics(layout: &IDWriteTextLayout) -> DWRITE_TEXT_METRICS {
     // SAFETY: a local out value.
     let _ = unsafe { layout.GetMetrics(&mut m) };
     m
+}
+
+/// Applies `CFM_LCID` to both RichEdit's default format and existing runs
+/// without triggering keyboard-layout auto-switching (`SCF_NOKBUPDATE`) or
+/// polluting the user's undo stack.
+fn apply_lcid_to(e: &Editor, lcid: u32) {
+    const SCF_NOKBUPDATE: usize = 0x0020;
+    let mut cf = CHARFORMAT2W::default();
+    cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+    cf.Base.dwMask = CFM_LCID;
+    cf.lcid = lcid;
+    let ptr = &cf as *const CHARFORMAT2W as isize;
+    e.without_undo(|| {
+        e.send(EM_SETCHARFORMAT, SCF_DEFAULT as usize | SCF_NOKBUPDATE, ptr);
+        e.send(EM_SETCHARFORMAT, SCF_ALL as usize | SCF_NOKBUPDATE, ptr);
+    });
+}
+
+/// Maps a BCP 47 locale tag to a concrete Win32 `LCID` for RichEdit's
+/// `CHARFORMAT2W::lcid`, resolving neutral tags (e.g. `"ja"` -> `"ja-JP"`)
+/// so RichEdit receives a specific LCID rather than `LOCALE_CUSTOM_UNSPECIFIED`.
+fn locale_to_lcid(locale: Option<nsh_core::platform::Locale>) -> Option<u32> {
+    use windows::{
+        Win32::Globalization::{LocaleNameToLCID, ResolveLocaleName},
+        core::PCWSTR,
+    };
+    const LOCALE_CUSTOM_UNSPECIFIED: u32 = 0x1000;
+    let locale = locale?;
+    let name = HSTRING::from(locale.as_str());
+    let mut resolved = [0u16; 85];
+    // SAFETY: `name` is NUL-terminated; `resolved` is a valid writable UTF-16 buffer.
+    let len = unsafe { ResolveLocaleName(&name, Some(&mut resolved)) };
+    let lcid = if len > 0 {
+        let wide = PCWSTR::from_raw(resolved.as_ptr());
+        // SAFETY: `ResolveLocaleName` wrote a NUL-terminated locale name into `resolved`.
+        unsafe { LocaleNameToLCID(wide, 0) }
+    } else {
+        // SAFETY: `name` is NUL-terminated.
+        unsafe { LocaleNameToLCID(&name, 0) }
+    };
+    (lcid != 0 && lcid != LOCALE_CUSTOM_UNSPECIFIED).then_some(lcid)
 }
 
 /// Copies `face` into RichEdit's 32-unit `szFaceName` buffer, keeping a
@@ -1548,7 +1873,7 @@ pub(crate) fn insert_text(view: &NshView, text: &str) {
     let Some(input) = input_of(view) else {
         return;
     };
-    if !input.config.borrow().editable || input.composing.get().is_some() {
+    if !input.config.borrow().editable || input.is_composing() {
         return;
     }
     let text = pasted(text, input.multiline());
@@ -1580,7 +1905,7 @@ pub(crate) fn focused_has_selection(surface: &Surface) -> bool {
 }
 
 pub(crate) fn composing(view: &NshView) -> bool {
-    input_of(view).is_some_and(|input| input.composing.get().is_some())
+    input_of(view).is_some_and(|input| input.is_composing())
 }
 
 pub(crate) fn composing_focused(surface: &Surface) -> bool {
@@ -1719,8 +2044,6 @@ fn set_focus(surface: &Rc<Surface>, view: Option<&NshView>) {
         } else if moved_to && !behind(surface) && !has_pending(surface) {
             disarm(surface);
         }
-    } else if view.is_some() {
-        surface.sync_focus();
     }
     set_changing(surface, false);
     flush_pending(surface);
@@ -1741,12 +2064,15 @@ fn move_focus(surface: &Rc<Surface>, old: Option<NshView>, view: Option<&NshView
             .expect("native focus generation exhausted"),
     );
     surface.chrome.context_area.take();
-    crate::input::cancel_keyboard_press(surface);
     if let Some(old) = &old {
         notify_composition(surface, CPS_COMPLETE);
         if let Some(input) = input_of(old) {
             #[cfg(feature = "terminal")]
             cancel_terminal_preedit(&input);
+            if input.is_composing() {
+                // What is composed stays, where it was typed.
+                notify_composition(surface, CPS_COMPLETE);
+            }
             input.focused.set(false);
             input.dragging.set(false);
             input.composing.set(None);
@@ -1764,6 +2090,7 @@ fn move_focus(surface: &Rc<Surface>, old: Option<NshView>, view: Option<&NshView
         FOCUS.with(|f| f.borrow_mut().entry(surface.key()).or_default().view = Some(view.clone()));
         if let Some(input) = input_of(view) {
             input.focused.set(true);
+            input.record_retries.set(0);
             input.active.set(window_active(surface));
             input.wake_caret();
             input.follow(view);
@@ -1780,7 +2107,6 @@ fn move_focus(surface: &Rc<Surface>, old: Option<NshView>, view: Option<&NshView
         crate::access::focus_changed(surface, view);
         view.changed();
     }
-    surface.sync_focus();
     update_ime(surface);
     blink::update();
 }
@@ -2086,6 +2412,17 @@ fn notify_composition(surface: &Surface, action: NOTIFY_IME_INDEX) {
     }
 }
 
+/// Keeps the focused field's RichEdit / IME geometry aligned when an ancestor
+/// scroll view moves, even if the field has scrolled out of the viewport and
+/// its `draw()` is culled.
+pub(crate) fn focused_scrolled(surface: &Surface) {
+    if let Some(view) = focused(surface)
+        && let Some(input) = input_of(&view)
+    {
+        input.follow(&view);
+    }
+}
+
 /// IME messages, which RichEdit handles for the focused field (it draws
 /// the composition in place and places the candidates at its caret);
 /// `None` for default handling.
@@ -2105,7 +2442,7 @@ pub(crate) fn ime(
     } else {
         lparam
     };
-    if msg == WM_IME_STARTCOMPOSITION {
+    if matches!(msg, WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION) {
         input.follow(&view);
     }
     let (result, handled) = input.send(msg, wparam.0, lparam.0);
@@ -2114,7 +2451,16 @@ pub(crate) fn ime(
         WM_IME_STARTCOMPOSITION | WM_IME_COMPOSITION | WM_IME_ENDCOMPOSITION
     ) {
         input.wake_caret();
-        process(surface, &view, &input);
+        if input.editor.borrow().is_some() {
+            process(surface, &view, &input);
+        } else if msg == WM_IME_ENDCOMPOSITION
+            && !input.is_composing()
+            && (input.pending_gdi.get().is_some()
+                || input.font_generation.get() != crate::text::font_generation())
+        {
+            input.apply_formats();
+            view.changed();
+        }
     }
     if handled {
         Some(result)
@@ -2238,6 +2584,13 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
     let started = notes
         .composition_start
         .map(|(start, end, len)| (start, len.saturating_sub(end)));
+    if let Some((start, end)) = notes.inserted {
+        let merged = match input.pending_inserted.get() {
+            Some((s, e)) => (s.min(start), e.max(end)),
+            None => (start, end),
+        };
+        input.pending_inserted.set(Some(merged));
+    }
     let mut changed = false;
     if notes.composition_end {
         // The commit's `onChangeText`, then the composition's end; any
@@ -2257,13 +2610,31 @@ fn process(surface: &Surface, view: &NshView, input: &InputState) -> bool {
             changed |= report_text(surface, view, input);
         }
     }
-    if input.composing.get().is_none() {
+    if !input.is_composing() {
         let pending = input.pending.borrow_mut().take();
         if let Some((text, count)) = pending {
             set_value(view, input, &text, count);
         }
+        let target_lcid = locale_to_lcid(input.config.borrow().locale);
+        if input.pending_gdi.get().is_some()
+            || input.font_generation.get() != crate::text::font_generation()
+            || input.applied_lcid.get() != target_lcid
+        {
+            input.apply_formats();
+        }
+        if let Some(lcid) = target_lcid
+            && let Some((start, end)) = input.pending_inserted.take()
+        {
+            // RichEdit stamps the active keyboard layout's LCID onto newly
+            // typed/committed runs; retarget only the exact native edit span.
+            input.with_editor(|e| e.set_range_lcid(start, end, lcid));
+        } else {
+            input.pending_inserted.set(None);
+        }
     }
+    input.record_retries.set(0);
     if notes.changed || notes.composition_end {
+        input.with_editor(Editor::invalidate_empty);
         input.follow_limit();
     }
     input.keep_left();
@@ -2374,7 +2745,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
     let Some(input) = input_of(view) else {
         return;
     };
-    let (font_changed, editable_changed) = {
+    let (font_changed, editable_changed, secure_changed) = {
         let old = input.config.borrow();
         (
             old.style != config.style
@@ -2382,11 +2753,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
                 || old.locale != config.locale
                 || input.font_generation.get() != crate::text::font_generation(),
             old.editable != config.editable || old.secure != config.secure,
+            old.secure != config.secure,
         )
     };
     if font_changed {
         input.format.borrow_mut().take();
+        input.line_height.set(None);
     }
+    if secure_changed {
+        input.drawn.borrow_mut().take();
+    }
+    input.record_retries.set(0);
     input.placeholder.borrow_mut().take();
     *input.config.borrow_mut() = config.clone();
     if input.scale.get() == 0.0 {
@@ -2475,16 +2852,19 @@ fn place(view: &NshView, input: &Rc<InputState>) {
 
 /// `InputValue`: JS's text, unless the user typed since JS saw `count`.
 /// While the IME composes, the value waits for the composition to end
-/// (the newest one; whether it is stale is decided then).
-pub(crate) fn value(view: &NshView, text: &str, count: u32) {
+/// (the newest one; whether it is stale is decided then). True when it
+/// is dropped as stale now: a selection JS set with it is stale too.
+pub(crate) fn value(view: &NshView, text: &str, count: u32) -> bool {
     let Some(input) = input_of(view) else {
-        return;
+        return false;
     };
-    if input.composing.get().is_some() {
+    if input.is_composing() {
         input.pending.replace(Some((text.to_owned(), count)));
-        return;
+        return false;
     }
+    let stale = count < input.count.get();
     set_value(view, &input, text, count);
+    stale
 }
 
 /// Applies JS's `text` unless the user edited since JS saw `count`. The
@@ -2500,11 +2880,18 @@ fn set_value(view: &NshView, input: &InputState, text: &str, count: u32) {
     if input.editor.borrow().is_none() {
         return;
     }
+    input.record_retries.set(0);
     input.programmatic.set(true);
     // The app's value is never cut to `maxLength`, as on every platform.
     uncut(input, || {
         input.with_editor(|e| e.set_text(text));
     });
+    if !text.is_empty()
+        && let Some(lcid) = input.applied_lcid.get()
+    {
+        let len = text.encode_utf16().count() as u32;
+        input.with_editor(|e| e.set_range_lcid(0, len, lcid));
+    }
     input.send(EM_SETSEL, usize::MAX >> 1, -1);
     input.programmatic.set(false);
     input.reported_text.replace(input.text());
@@ -2580,6 +2967,7 @@ fn focus_selecting(surface: &Rc<Surface>, view: &NshView) {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn focus_view(surface: &Rc<Surface>, view: &NshView) {
     set_focus(surface, Some(view));
 }
@@ -2739,7 +3127,7 @@ pub(crate) fn pointer(surface: &Rc<Surface>, view: &NshView, event: &ItemPointer
     }
     let msg = match event.kind {
         PointerKind::Down => {
-            if input.composing.get().is_some() {
+            if input.is_composing() {
                 // What is composed is kept, where it was typed.
                 notify_composition(surface, CPS_COMPLETE);
             }
@@ -2806,6 +3194,7 @@ pub(crate) fn wheel(view: &NshView, dy: f32) -> bool {
     }
     let mut at = windows::Win32::Foundation::POINT { x: 0, y };
     input.send(EM_SETSCROLLPOS, 0, &mut at as *mut _ as isize);
+    input.with_editor(Editor::mark_visual_dirty);
     view.changed();
     input.report_scroll();
     if input.focused.get()
@@ -2852,6 +3241,7 @@ pub(crate) fn scroll_to(view: &NshView, y: Points) {
         y: (y.0 * s).round().max(0.0) as i32,
     };
     input.send(EM_SETSCROLLPOS, 0, &mut at as *mut _ as isize);
+    input.with_editor(Editor::mark_visual_dirty);
     view.changed();
     input.report_scroll();
     if input.focused.get()
@@ -3075,7 +3465,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
             true
         }
         _ if vk == VK_RETURN.0 => {
-            if input.composing.get().is_some() {
+            if input.is_composing() {
                 // The IME takes the return that commits a composition (it
                 // comes as `VK_PROCESSKEY`); one that comes anyway only
                 // commits it.
@@ -3099,7 +3489,7 @@ pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
         // Reported as on macOS and Linux; navigation then takes the focus
         // from the field (`navigation::key_pressed`).
         _ if vk == VK_ESCAPE.0 => {
-            if input.composing.get().is_some() {
+            if input.is_composing() {
                 notify_composition(surface, CPS_CANCEL);
                 return true;
             }
@@ -3227,6 +3617,12 @@ pub(crate) fn paste_focused(
     Ok(())
 }
 
+/// Re-evaluates whether the caret blink timer should run (called when a
+/// surface hides, minimizes, or returns on screen).
+pub(crate) fn update_blink() {
+    blink::update();
+}
+
 // --- The caret's blinking ----------------------------------------------------
 
 /// The caret blinks on one thread timer for all surfaces (a `TIMERPROC`,
@@ -3253,9 +3649,11 @@ mod blink {
     fn carets() -> Vec<NshView> {
         FOCUS.with(|f| {
             f.borrow()
-                .values()
-                .filter(|f| !f.inactive)
-                .filter_map(|f| f.view.clone())
+                .iter()
+                .filter(|(key, f)| {
+                    !f.inactive && Surface::by_key(**key).is_some_and(|s| s.composing())
+                })
+                .filter_map(|(_, f)| f.view.clone())
                 .collect()
         })
     }
@@ -4091,7 +4489,31 @@ mod tests {
         let input = input_of(&view).expect("input");
         let id = view.id();
 
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION,
+        };
+        let lcid_at = |input: &InputState, pos: usize| -> u32 {
+            let sel = input.with_editor(Editor::selection).unwrap_or((0, 0));
+            input.send(EM_SETSEL, pos, pos as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            input.send(EM_SETSEL, sel.0 as usize, sel.1 as isize);
+            cf.lcid
+        };
+        let cfg = InputConfig {
+            locale: nsh_core::platform::Locale::parse("ja"),
+            ..Default::default()
+        };
+        config(&surface, &view, &cfg);
         value(&view, "ab", 0);
+        // Stamp surrounding runs with a different sentinel LCID so we can prove
+        // coalesced and ended-unseen commits retarget only the committed spans.
+        input.with_editor(|e| e.set_range_lcid(0, 2, 0x0804));
         surface.take_events();
         input.send(EM_SETSEL, 1, 1);
         input.with_editor(Editor::take_notes);
@@ -4109,9 +4531,11 @@ mod tests {
         );
 
         // One coalesced batch: commit "你", end the first composition, start
-        // the next one at the caret before "b", and type "h".
+        // the next one at the caret before "b", and type "h". Simulate the
+        // keyboard layout stamping a non-target LCID (0x0409) onto each commit.
         input.send(EM_SETSEL, 1, 2);
         replace_selection(&input, "你");
+        input.with_editor(|e| e.set_range_lcid(1, 2, 0x0409));
         input.with_editor(Editor::end_composition);
         input.with_editor(Editor::start_composition);
         replace_selection(&input, "h");
@@ -4140,9 +4564,12 @@ mod tests {
             ]
         );
 
-        // Commit the second composition.
+        // Commit the second composition. Both the coalesced first commit ("你")
+        // and the second commit ("好") must pick up the target LCID once the
+        // composition chain ends, leaving surrounding sentinels ("a", "b") untouched.
         input.send(EM_SETSEL, 2, 3);
         replace_selection(&input, "好");
+        input.with_editor(|e| e.set_range_lcid(2, 3, 0x0409));
         input.with_editor(Editor::end_composition);
         process(&surface, &view, &input);
         assert_eq!(
@@ -4163,12 +4590,22 @@ mod tests {
                 ),
             ]
         );
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+        assert_eq!(lcid_at(&input, 1), 0x0411);
+        assert_eq!(lcid_at(&input, 2), 0x0411);
+        assert_eq!(lcid_at(&input, 3), 0x0804);
 
         // A composition that starts and ends before `process` runs commits as
-        // plain text without spurious composition events.
+        // plain text without spurious composition events and still receives the
+        // target LCID, even if a concurrent font-generation bump runs
+        // `apply_formats()` without changing the editor or applied LCID.
         input.with_editor(Editor::start_composition);
         replace_selection(&input, "!");
+        input.with_editor(|e| e.set_range_lcid(3, 4, 0x0409));
         input.with_editor(Editor::end_composition);
+        input
+            .font_generation
+            .set(input.font_generation.get().wrapping_sub(1));
         process(&surface, &view, &input);
         assert_eq!(
             surface.take_events(),
@@ -4181,6 +4618,9 @@ mod tests {
                 },
             )]
         );
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+        assert_eq!(lcid_at(&input, 3), 0x0411);
+        assert_eq!(lcid_at(&input, 4), 0x0804);
     }
 
     #[test]
@@ -5033,5 +5473,1148 @@ mod tests {
         assert_ne!(b & TXTBIT_USEPASSWORD, 0);
         assert_ne!(b & TXTBIT_READONLY, 0);
         assert_ne!(b & TXTBIT_D2DDWRITE, 0);
+    }
+
+    /// A selection JS sets with a value the field drops as stale (the user
+    /// typed since JS saw the text) is dropped with it: its offsets are for
+    /// JS's text, and the caret stays where the typing left it.
+    #[test]
+    fn a_selection_set_with_a_stale_value_is_dropped() {
+        use nsh_core::{Command, MountItem};
+        let surface = Surface::new(Default::default());
+        let apply = |items: &[MountItem]| {
+            let mut m = surface.mounter.borrow_mut();
+            for item in items {
+                m.apply(&surface, item);
+            }
+            m.end_batch(&surface);
+        };
+        apply(&[
+            MountItem::Create {
+                id: 30,
+                kind: nsh_core::ViewKind::Input,
+            },
+            MountItem::Insert {
+                parent: nsh_core::ROOT_ID,
+                child: 30,
+                before: None,
+            },
+            MountItem::Input {
+                id: 30,
+                config: Box::default(),
+            },
+            MountItem::InputContent {
+                id: 30,
+                content: Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+            },
+            MountItem::InputValue {
+                id: 30,
+                text: "a".into(),
+                count: 0,
+            },
+        ]);
+        let view = surface.mounter.borrow().views.get(30).unwrap();
+        let input = input_of(&view).unwrap();
+        focus(&view);
+        // The user types "b" before JS's answer to "a" comes.
+        char_input(&surface, "b");
+        assert_eq!(input.text(), "ab");
+        apply(&[
+            MountItem::InputValue {
+                id: 30,
+                text: "A".into(),
+                count: 0,
+            },
+            MountItem::Command {
+                id: 30,
+                command: Command::SetSelection { start: 1, end: 1 },
+            },
+        ]);
+        assert_eq!(input.text(), "ab", "the stale value is dropped");
+        assert_eq!(
+            input.selection(),
+            (2, 2),
+            "the caret stays after the typing"
+        );
+        // A selection on its own still applies.
+        apply(&[MountItem::Command {
+            id: 30,
+            command: Command::SetSelection { start: 1, end: 1 },
+        }]);
+        assert_eq!(input.selection(), (1, 1));
+        // The focus map outlives the test: it must not hold the view.
+        blur_all(&surface);
+    }
+
+    #[test]
+    fn input_clips_to_bounds_and_avoids_rerecord_on_scroll_and_blink() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, _) = make_input_with_family(&surface, 301, "Segoe UI", "Hello world");
+        assert!(input.clips_to_bounds());
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+        assert!(
+            crate::render::drawn_area(&view).is_some(),
+            "clipped input must participate in partial-damage tracking"
+        );
+        let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+        let draw_once = || {
+            crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        };
+        draw_once();
+        assert_eq!(input.record_count.get(), 1);
+
+        // Moving the view's origin (as happens on every parent scroll frame)
+        // must reuse the cached command list without re-recording RichEdit.
+        view.state_mut().frame.origin.y = Points(64.0);
+        draw_once();
+        assert_eq!(
+            input.record_count.get(),
+            1,
+            "unfocused origin shift must not re-record RichEdit"
+        );
+
+        // Caret blink toggle does not dirty RichEdit's text command list
+        // (even while focused).
+        input.focused.set(true);
+        draw_once();
+        let after_focus = input.record_count.get();
+        input.caret_on.set(false);
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus);
+        input.caret_on.set(true);
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus);
+        input.focused.set(false);
+
+        // A root-level transform is reflected in `follow()` / `draw()` window
+        // origins via `to_window()` so caret and IME coordinates stay aligned.
+        surface
+            .root
+            .state_mut()
+            .style
+            .transform
+            .push(nsh_core::TransformKind::TranslateX, 25.0);
+        input.follow(&view);
+        assert_eq!(
+            input.origin.get(),
+            (35, 64),
+            "follow() must include root transform via to_window()"
+        );
+        surface.root.state_mut().style.transform = Default::default();
+        input.follow(&view);
+
+        // Editing the text marks RichEdit dirty and re-records once.
+        value(&view, "Updated text", 2);
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus + 1);
+
+        // Resizing changes DrawnKey::size_px and re-records once.
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(260.0), Points(100.0))),
+        );
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus + 2);
+
+        // Switching to secure mode immediately drops any cached plaintext
+        // recording so a failed re-record can never replay plaintext.
+        let mut secure_cfg = input.config.borrow().clone();
+        secure_cfg.secure = true;
+        config(&surface, &view, &secure_cfg);
+        assert!(
+            input.drawn.borrow().is_none(),
+            "switching to secure mode must immediately drop cached plaintext"
+        );
+        draw_once();
+        assert_eq!(input.record_count.get(), after_focus + 3);
+    }
+
+    #[test]
+    fn zoomed_ancestor_scales_ime_caret_transform_and_round_trips() {
+        use windows::Win32::{
+            Foundation::POINT,
+            Graphics::Gdi::ClientToScreen,
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP},
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.resized((800, 600), 1.0);
+
+        // Build a 2× zoomed ScrollView ancestor containing an Input view at 96 DPI.
+        let scroll = NshView::new(401, nsh_core::ViewKind::Scroll);
+        scroll.state_mut().frame = Bounds::new(
+            Point::new(Points(0.0), Points(0.0)),
+            Size::new(Points(400.0), Points(300.0)),
+        );
+        {
+            let mut st = scroll.state_mut();
+            let s = st.scroll.as_mut().expect("scroll state");
+            s.content = Size::new(Points(400.0), Points(300.0));
+            s.behavior.min_zoom = 0.5;
+            s.behavior.max_zoom = 4.0;
+            s.zoom = 2.0;
+        }
+        scroll.insert_before(&surface.root, None);
+
+        let view = NshView::new(402, nsh_core::ViewKind::Input);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        view.insert_before(&scroll, None);
+        create(&surface, &view);
+        let input = input_of(&view).expect("input");
+        config(&surface, &view, &InputConfig::default());
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+        );
+        input.follow(&view);
+
+        let (ox, oy) = input.origin.get();
+        let expected_origin = view
+            .to_window()
+            .and_then(|m| m.map(0.0, 0.0))
+            .map(|(x, y)| (x.round() as i32, y.round() as i32))
+            .expect("zoomed origin");
+        assert_eq!((ox, oy), expected_origin);
+
+        // Caret 50 DIP from field origin in RichEdit client space must map 100 px
+        // from field origin in window and screen space, and round-trip cleanly.
+        let caret_re = POINT { x: ox + 50, y: oy };
+        let mapped_win = {
+            let e = editor(&input);
+            let win = e
+                .client_transform()
+                .client_to_window(caret_re)
+                .expect("window point");
+            assert_eq!(win, POINT { x: ox + 100, y: oy });
+            assert_eq!(e.client_transform().window_to_client(win), Some(caret_re));
+            win
+        };
+
+        // Exercise real Win32 `ClientToScreen` / `ScreenToClient` via `tx_client_to_screen`
+        // and `tx_screen_to_client` against a live HWND.
+        // SAFETY: creates and destroys a hidden popup window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                140,
+                90,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test hwnd")
+        };
+        let mut win_scr = POINT::default();
+        // SAFETY: live window handle and valid out point.
+        assert!(unsafe { ClientToScreen(hwnd, &mut win_scr) }.as_bool());
+        {
+            let e = editor(&input);
+            e.show_in(hwnd);
+            let scr = e
+                .host_client_to_screen(caret_re)
+                .expect("tx_client_to_screen");
+            assert_eq!(
+                scr,
+                POINT {
+                    x: win_scr.x + mapped_win.x,
+                    y: win_scr.y + mapped_win.y,
+                }
+            );
+            assert_eq!(e.host_screen_to_client(scr), Some(caret_re));
+        }
+
+        // CSS `scale(2.0)` on an ancestor also updates transform through `draw()`.
+        scroll.state_mut().scroll.as_mut().expect("scroll").zoom = 1.0;
+        {
+            let mut st = scroll.state_mut();
+            st.style.transform_origin = nsh_core::TransformOrigin {
+                x: nsh_core::geometry::DefiniteLength::Absolute(
+                    nsh_core::geometry::AbsoluteLength::Points(Points::ZERO),
+                ),
+                y: nsh_core::geometry::DefiniteLength::Absolute(
+                    nsh_core::geometry::AbsoluteLength::Points(Points::ZERO),
+                ),
+                z: Points::ZERO,
+            };
+            st.style.transform.push(nsh_core::TransformKind::Scale, 2.0);
+        }
+        if let Ok(gfx) = crate::gfx::get() {
+            let target = crate::render::target_bitmap(&gfx.dc, (800, 600), 1.0).unwrap();
+            crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        } else {
+            input.follow(&view);
+        }
+        let (ox2, oy2) = input.origin.get();
+        assert_eq!((ox2, oy2), (20, 40));
+        {
+            let e = editor(&input);
+            let caret2 = POINT {
+                x: ox2 + 50,
+                y: oy2,
+            };
+            let win2 = e
+                .client_transform()
+                .client_to_window(caret2)
+                .expect("css scale forward");
+            assert_eq!(
+                win2,
+                POINT {
+                    x: ox2 + 100,
+                    y: oy2
+                }
+            );
+            assert_eq!(e.client_transform().window_to_client(win2), Some(caret2));
+        }
+
+        // Singular zero-scale ancestor degrades safely without NaN / div-by-zero.
+        {
+            let mut st = scroll.state_mut();
+            st.style.transform = Default::default();
+            st.style.transform.push(nsh_core::TransformKind::Scale, 0.0);
+        }
+        input.follow(&view);
+        {
+            let e = editor(&input);
+            let (ox0, oy0) = input.origin.get();
+            let mapped0 = e
+                .client_transform()
+                .client_to_window(POINT {
+                    x: ox0 + 50,
+                    y: oy0,
+                })
+                .expect("zero-scale forward stays finite");
+            assert_eq!(mapped0, POINT { x: ox0, y: oy0 });
+            assert_eq!(e.client_transform().window_to_client(mapped0), None);
+        }
+
+        // Unzoomed (1.0×) collapses back to Identity for bit-for-bit preservation.
+        scroll.state_mut().style.transform = Default::default();
+        input.follow(&view);
+        assert_eq!(
+            editor(&input).client_transform(),
+            richedit::ClientTransform::Identity
+        );
+
+        // SAFETY: destroys the test window we created above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+    }
+
+    #[test]
+    fn synchronous_host_composition_defers_backend_switch_before_timer() {
+        let surface = Surface::new(Default::default());
+        let (view, input, cfg) = make_input_with_family(&surface, 501, "Segoe UI", "hello world");
+        // Start in GDI mode so switching back to system Segoe UI (`gdi_custom == false`)
+        // requests a backend switch without modifying global `font_generation`.
+        input.ensure_editor_mode(true);
+        assert!(input.use_gdi.get());
+        assert!(editor(&input).try_set_selection(2, 7));
+        editor(&input).take_notes();
+        let original_host = editor(&input).host_ptr();
+
+        // Simulate TSF `EN_STARTCOMPOSITION` recorded synchronously by the RichEdit
+        // host BEFORE the `NOTES_LATER` timer has run `process()`.
+        input.with_editor(Editor::start_composition);
+        assert!(input.composing.get().is_none());
+        assert_eq!(input.with_editor(Editor::is_composing), Some(true));
+
+        // A queued font configuration arriving before `process()` MUST defer via
+        // `pending_gdi` and keep the live editor (and its TSF composition) intact.
+        config(&surface, &view, &cfg);
+        assert_eq!(
+            editor(&input).host_ptr(),
+            original_host,
+            "synchronous host composition must block editor replacement"
+        );
+        assert!(input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), Some(false));
+        assert_eq!(input.text(), "hello world");
+        assert_eq!(input.selection(), (2, 7));
+
+        // Delivering `EN_STARTCOMPOSITION` through `process()` keeps the switch deferred.
+        process(&surface, &view, &input);
+        assert!(input.composing.get().is_some());
+        assert_eq!(editor(&input).host_ptr(), original_host);
+        assert_eq!(input.pending_gdi.get(), Some(false));
+
+        // Once composition ends, `process()` reconciles the pending switch cleanly.
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), None);
+        assert_ne!(editor(&input).host_ptr(), original_host);
+        assert_eq!(input.text(), "hello world");
+        assert_eq!(input.selection(), (2, 7));
+    }
+
+    #[test]
+    fn failed_composition_end_migration_preserves_pending_gdi_until_retry_succeeds() {
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 200), 1.0);
+        let (view, input, cfg) = make_input_with_family(&surface, 502, "Segoe UI", "alpha beta");
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+
+        // Start in GDI mode; `cfg` resolves to system Segoe UI (`gdi_custom == false`)
+        // with unchanged `font_generation`.
+        input.ensure_editor_mode(true);
+        assert!(input.use_gdi.get());
+        assert!(editor(&input).try_set_selection(1, 5));
+        editor(&input).take_notes();
+        let original_host = editor(&input).host_ptr();
+        let gen_before = crate::text::font_generation();
+
+        // Request font switch during active composition.
+        input.with_editor(Editor::start_composition);
+        process(&surface, &view, &input);
+        config(&surface, &view, &cfg);
+        assert_eq!(input.pending_gdi.get(), Some(false));
+        assert_eq!(editor(&input).host_ptr(), original_host);
+
+        // Composition ends, but the first migration attempt fails transiently on `TxSetText`.
+        richedit::fail_next_set_text();
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+
+        assert_eq!(
+            crate::text::font_generation(),
+            gen_before,
+            "test requires unchanged font_generation"
+        );
+        assert_eq!(
+            editor(&input).host_ptr(),
+            original_host,
+            "failed migration must keep original editor"
+        );
+        assert!(input.use_gdi.get());
+        assert_eq!(
+            input.pending_gdi.get(),
+            Some(false),
+            "pending_gdi must NOT be cleared on failed migration"
+        );
+        assert_eq!(input.text(), "alpha beta");
+        assert_eq!(input.selection(), (1, 5));
+
+        // Next safe point (`draw()` when gfx is available, else `process()`) retries
+        // without another `config()` or `font_generation` bump, succeeds, and clears `pending_gdi`.
+        if let Ok(gfx) = crate::gfx::get() {
+            let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+            crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        } else {
+            process(&surface, &view, &input);
+        }
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), None);
+        assert_ne!(editor(&input).host_ptr(), original_host);
+        assert_eq!(input.text(), "alpha beta");
+        assert_eq!(input.selection(), (1, 5));
+    }
+
+    #[test]
+    fn migration_is_transactional_for_text_and_selection() {
+        let surface = Surface::new(Default::default());
+        let (_, input, _) = make_input_with_family(&surface, 503, "Segoe UI", "first\nsecond");
+        assert!(!input.use_gdi.get());
+        assert!(editor(&input).try_set_selection(2, 9));
+        assert_eq!(input.selection(), (2, 9));
+        let original_host = editor(&input).host_ptr();
+
+        // 1. Source `TxGetText` failure keeps original editor, text, selection, and retry intent.
+        editor(&input).fail_next_get_text();
+        input.ensure_editor_mode(true);
+        assert_eq!(editor(&input).host_ptr(), original_host);
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), Some(true));
+        assert_eq!(input.text(), "first\nsecond");
+        assert_eq!(input.selection(), (2, 9));
+
+        // 2. Source `EM_EXGETSEL` failure (after `TxGetText` succeeds) keeps original editor intact.
+        editor(&input).fail_next_get_selection();
+        input.ensure_editor_mode(true);
+        assert_eq!(editor(&input).host_ptr(), original_host);
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), Some(true));
+        assert_eq!(input.text(), "first\nsecond");
+        assert_eq!(input.selection(), (2, 9));
+
+        // 3. Destination `TxSetText` failure keeps original editor intact.
+        richedit::fail_next_set_text();
+        input.ensure_editor_mode(true);
+        assert_eq!(editor(&input).host_ptr(), original_host);
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), Some(true));
+        assert_eq!(input.text(), "first\nsecond");
+        assert_eq!(input.selection(), (2, 9));
+
+        // 4. Destination `EM_EXSETSEL` failure (after `TxSetText` succeeds) keeps original editor intact.
+        richedit::fail_next_set_selection();
+        input.ensure_editor_mode(true);
+        assert_eq!(editor(&input).host_ptr(), original_host);
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), Some(true));
+        assert_eq!(input.text(), "first\nsecond");
+        assert_eq!(input.selection(), (2, 9));
+
+        // 5. Cancelling back to the current mode clears `pending_gdi`.
+        input.ensure_editor_mode(false);
+        assert_eq!(editor(&input).host_ptr(), original_host);
+        assert_eq!(input.pending_gdi.get(), None);
+
+        // 6. Unobstructed migration succeeds and preserves both text and selection.
+        input.ensure_editor_mode(true);
+        assert_ne!(editor(&input).host_ptr(), original_host);
+        assert!(input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), None);
+        assert_eq!(input.text(), "first\nsecond");
+        assert_eq!(input.selection(), (2, 9));
+    }
+
+    #[test]
+    fn committed_tsf_edit_before_notes_timer_emits_change_text_before_font_migration() {
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        surface.resized((400, 200), 1.0);
+        let (view, input, cfg) = make_input_with_family(&surface, 504, "Segoe UI", "ab");
+        view.insert_before(&surface.root, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(340.0), Points(100.0)),
+        );
+        view.state_mut()
+            .events
+            .set(EventKind::CompositionChange, true);
+
+        // Start in GDI mode so switching back to system Segoe UI (`gdi_custom == false`)
+        // requests a backend switch.
+        input.ensure_editor_mode(true);
+        assert!(input.use_gdi.get());
+        input.send(EM_SETSEL, 1, 1);
+        editor(&input).take_notes();
+        surface.take_events();
+        let original_host = editor(&input).host_ptr();
+        let host_dropped = Rc::new(Cell::new(false));
+        editor(&input).set_drop_probe(host_dropped.clone());
+
+        // Start composition, queue a font switch, commit text, and end composition —
+        // all BEFORE the deferred `NOTES_LATER` timer runs `timer_proc`.
+        input.with_editor(Editor::start_composition);
+        config(&surface, &view, &cfg);
+        assert_eq!(input.pending_gdi.get(), Some(false));
+        assert_eq!(editor(&input).host_ptr(), original_host);
+        replace_selection(&input, "你");
+        input.with_editor(Editor::end_composition);
+        assert!(!input.is_composing());
+        assert_eq!(
+            input.with_editor(Editor::has_pending_edit_notes),
+            Some(true),
+            "committed edit before timer must hold pending edit notes"
+        );
+
+        // Normal Win32 ordering: a paint arrives before the `NOTES_LATER` timer.
+        // Migration MUST defer so the source editor and its pending edit notes
+        // are not dropped before `ChangeText` is reported.
+        if let Ok(gfx) = crate::gfx::get() {
+            let target = crate::render::target_bitmap(&gfx.dc, (400, 200), 1.0).unwrap();
+            crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+        } else {
+            input.ensure_editor_mode(false);
+        }
+        assert_eq!(
+            editor(&input).host_ptr(),
+            original_host,
+            "pre-timer paint must not migrate away before ChangeText is delivered"
+        );
+        assert!(input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), Some(false));
+        assert!(!host_dropped.get());
+        assert!(surface.take_events().is_empty());
+
+        // Dispatch through the REAL `richedit::timer_proc` entry (not calling
+        // `process()` directly): `timer_proc` must keep the old `Host` and its
+        // running `after_timer` closure alive across editor replacement, emit
+        // exactly one `ChangeText` with the committed value, complete the
+        // pending font switch, and release the old `Host` only after return.
+        let fired = richedit::fire_notes_timer_for_host(original_host);
+        assert!(fired, "expected scheduled NOTES_LATER timer to fire");
+        assert!(
+            host_dropped.get(),
+            "old host must be freed cleanly once timer_proc drops its HostRef"
+        );
+        let events = surface.take_events();
+        let changes: Vec<_> = events
+            .iter()
+            .filter(|(_, kind, _)| *kind == EventKind::ChangeText)
+            .collect();
+        assert_eq!(
+            changes,
+            vec![&(
+                view.id(),
+                EventKind::ChangeText,
+                EventPayload::Text {
+                    text: "a你b".into(),
+                    count: 1,
+                },
+            )]
+        );
+        assert!(!input.use_gdi.get());
+        assert_eq!(input.pending_gdi.get(), None);
+        assert_ne!(editor(&input).host_ptr(), original_host);
+        assert_eq!(input.text(), "a你b");
+    }
+
+    #[test]
+    fn projected_ancestor_paint_preserves_ime_coordinates_in_both_directions() {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_POPUP,
+        };
+
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        surface.resized((400, 300), 1.0);
+
+        // Ancestor with CSS `perspective(400px) rotateY(30deg)` triggers `draw_projected`.
+        let card = NshView::new(505, nsh_core::ViewKind::View);
+        card.insert_before(&surface.root, None);
+        {
+            let mut st = card.state_mut();
+            st.frame = Bounds::new(
+                Point::new(Points(40.0), Points(30.0)),
+                Size::new(Points(240.0), Points(120.0)),
+            );
+            st.style.transform_origin = nsh_core::TransformOrigin {
+                x: nsh_core::geometry::DefiniteLength::Absolute(
+                    nsh_core::geometry::AbsoluteLength::Points(Points(120.0)),
+                ),
+                y: nsh_core::geometry::DefiniteLength::Absolute(
+                    nsh_core::geometry::AbsoluteLength::Points(Points(60.0)),
+                ),
+                z: Points::ZERO,
+            };
+            st.style
+                .transform
+                .push(nsh_core::TransformKind::Perspective, 400.0);
+            st.style
+                .transform
+                .push(nsh_core::TransformKind::RotateY, 30.0);
+        }
+
+        let (view, input, _) = make_input_with_family(&surface, 506, "Segoe UI", "projected");
+        view.insert_before(&card, None);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(20.0), Points(25.0)),
+            Size::new(Points(180.0), Points(40.0)),
+        );
+        focus(&view);
+
+        // Verify the ancestor produces a genuine non-affine projective matrix.
+        let content = content_rect(&view, &input);
+        let projected_m = crate::geom::Mat4::new()
+            .translate(content.origin.x.0, content.origin.y.0)
+            .then(&view.to_window().expect("attached to root"));
+        assert!(!projected_m.is_affine(), "expected projective transform");
+
+        // Paint through the real renderer (entering `draw_projected`).
+        let target = crate::render::target_bitmap(&gfx.dc, (400, 300), 1.0).unwrap();
+        crate::render::draw_into_for_test(&surface, &gfx, &target, 1.0).unwrap();
+
+        // After painting, RichEdit's installed transform must STILL match the projected
+        // ancestor (not the flattened offscreen matrix), in BOTH coordinate directions.
+        // SAFETY: creates and destroys a hidden popup window on this thread.
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                windows::core::w!("STATIC"),
+                windows::core::w!(""),
+                WS_POPUP,
+                120,
+                80,
+                400,
+                300,
+                None,
+                None,
+                None,
+                None,
+            )
+            .expect("test hwnd")
+        };
+        let mut win_scr = POINT::default();
+        // SAFETY: live window handle and valid out point.
+        assert!(unsafe { ClientToScreen(hwnd, &mut win_scr) }.as_bool());
+        {
+            let e = editor(&input);
+            e.show_in(hwnd);
+            let (ox, oy) = input.origin.get();
+            // Sample a caret offset 160 DIP inside the field (away from the
+            // card's rotateY center axis so perspective shifts x meaningfully).
+            let caret_re = POINT {
+                x: ox + 160,
+                y: oy + 12,
+            };
+            let (exp_x, exp_y) = projected_m.map(160.0, 12.0).expect("projected point");
+            let flat_x = ox + 160;
+            assert!(
+                (exp_x.round() as i32 - flat_x).abs() >= 5,
+                "projected x ({exp_x}) must differ meaningfully from flat x ({flat_x})"
+            );
+
+            let scr = e
+                .host_client_to_screen(caret_re)
+                .expect("tx_client_to_screen");
+            assert_eq!(
+                scr,
+                POINT {
+                    x: win_scr.x + exp_x.round() as i32,
+                    y: win_scr.y + exp_y.round() as i32,
+                },
+                "tx_client_to_screen must preserve projected coordinates after paint"
+            );
+
+            let back = e.host_screen_to_client(scr).expect("tx_screen_to_client");
+            assert!(
+                (back.x - caret_re.x).abs() <= 1 && (back.y - caret_re.y).abs() <= 1,
+                "tx_screen_to_client must invert projected screen coords (got {back:?}, expected {caret_re:?})"
+            );
+        }
+        // SAFETY: destroys the window created above.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        blur(&view);
+    }
+
+    /// #3956: a system message font set to GB2312 (noMeiryoUI with a Chinese
+    /// UI font) made Consolas inputs draw in another font. The input sets
+    /// `ANSI_CHARSET` itself, so the system's character set never applies.
+    #[test]
+    fn latin_face_ignores_a_cjk_system_charset() {
+        use windows::Win32::{
+            Graphics::Gdi::GB2312_CHARSET,
+            UI::Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+        };
+        let surface = Surface::new(Default::default());
+        let (_, plain, _) = make_input_with_family(&surface, 3956, "Consolas", "Il1 0O");
+        let (_, input, _) = make_input_with_family(&surface, 3957, "Consolas", "Il1 0O");
+        let (expected, _) = render_input(&plain);
+
+        // What RichEdit took from such a system without a character set.
+        input.with_editor(|e| {
+            e.update(
+                |p| {
+                    p.char_format.Base.dwMask |= CFM_CHARSET;
+                    p.char_format.Base.bCharSet = GB2312_CHARSET;
+                },
+                TXTBIT_CHARFORMATCHANGE,
+            );
+        });
+        assert_ne!(
+            render_input(&input).0,
+            expected,
+            "GB2312 no longer changes how Consolas draws; the test proves nothing"
+        );
+
+        input.apply_formats();
+        let mut cf = CHARFORMAT2W::default();
+        cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+        input.send(
+            EM_GETCHARFORMAT,
+            SCF_SELECTION as usize,
+            &mut cf as *mut _ as isize,
+        );
+        assert_eq!(cf.Base.bCharSet, ANSI_CHARSET);
+        assert_eq!(
+            render_input(&input).0,
+            expected,
+            "Consolas drew in another font"
+        );
+
+        // Chinese still falls back to a font that has it.
+        let (_, cjk, _) = make_input_with_family(&surface, 3958, "Consolas", "中文");
+        assert!(render_input(&cjk).1.is_some(), "Chinese drew no ink");
+    }
+
+    /// #3956: under a Chinese keyboard layout (Microsoft Pinyin, typing
+    /// Latin letters), RichEdit gave every typed ASCII character Calibri
+    /// unless the run was ANSI. Typed Latin keeps the input's face; typed
+    /// Chinese still falls back, to the face itself when it has the glyphs.
+    #[test]
+    fn typed_latin_keeps_the_face_under_a_chinese_keyboard() {
+        use windows::{
+            Win32::UI::{
+                Controls::RichEdit::{CHARFORMAT2W, EM_GETCHARFORMAT, SCF_SELECTION},
+                Input::KeyboardAndMouse::{
+                    ACTIVATE_KEYBOARD_LAYOUT_FLAGS, ActivateKeyboardLayout, GetKeyboardLayout,
+                    KLF_ACTIVATE, LoadKeyboardLayoutW,
+                },
+            },
+            core::w,
+        };
+        // SAFETY: switches this test thread's layout, restored below.
+        let before = unsafe { GetKeyboardLayout(0) };
+        let chinese = unsafe { LoadKeyboardLayoutW(w!("00000804"), KLF_ACTIVATE) }
+            .expect("Chinese (PRC) keyboard layout");
+        assert_eq!(chinese.0 as usize & 0xffff, 0x0804);
+        let faces = |input: &InputState| {
+            (0..input.with_editor(|e| e.text_units().len()).unwrap_or(0))
+                .map(|i| {
+                    input.send(EM_SETSEL, i, i as isize + 1);
+                    let mut cf = CHARFORMAT2W::default();
+                    cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+                    input.send(
+                        EM_GETCHARFORMAT,
+                        SCF_SELECTION as usize,
+                        &mut cf as *mut _ as isize,
+                    );
+                    let face = String::from_utf16_lossy(&cf.Base.szFaceName);
+                    face.trim_end_matches(' ').to_owned()
+                })
+                .collect::<Vec<_>>()
+        };
+        let surface = Surface::new(Default::default());
+        for (id, family) in [(3959, "Consolas"), (3960, "SimSun")] {
+            let (_, input, _) = make_input_with_family(&surface, id, family, "ab");
+            input.send(EM_SETSEL, 2, 2);
+            for c in "iiii".chars() {
+                input.send(WM_CHAR, c as usize, 1);
+            }
+            assert_eq!(faces(&input), vec![family; 6], "typed Latin in {family}");
+            input.send(EM_SETSEL, 6, 6);
+            input.send(WM_CHAR, '中' as usize, 1);
+            let faces = faces(&input);
+            assert_eq!(faces.len(), 7);
+            // Whether RichEdit swaps Consolas for a CJK face depends on the
+            // runner's installed fonts and font linking, so only the SimSun
+            // case is asserted here.
+            if family == "SimSun" {
+                assert_eq!(faces[6], family, "typed Chinese left SimSun");
+            }
+        }
+        // SAFETY: the layout this thread had.
+        let _ = unsafe { ActivateKeyboardLayout(before, ACTIVATE_KEYBOARD_LAYOUT_FLAGS(0)) };
+    }
+
+    #[test]
+    fn translating_a_focused_field_shifts_its_cached_caret_with_the_client_rect() {
+        use windows::Win32::Graphics::{
+            Direct2D::{
+                Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_PIXEL_FORMAT},
+                D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+            },
+            Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM,
+        };
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let surface = Surface::new(Default::default());
+        let view = NshView::new(25, nsh_core::ViewKind::Input);
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(10.0), Points(20.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        let input = input_of(&view).expect("input");
+        config(&surface, &view, &InputConfig::default());
+        content(
+            &view,
+            Bounds::new(Point::default(), Size::new(Points(200.0), Points(40.0))),
+        );
+        value(&view, "Hello world", 1);
+        focus(&view);
+        set_selection(&view, 5, 5);
+
+        let props = D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let size = D2D_SIZE_U {
+            width: 400,
+            height: 200,
+        };
+        // SAFETY: a COM call making a bitmap of this thread's device.
+        let target = unsafe { gfx.dc.CreateBitmap(size, None, 0, &props) }.expect("target");
+        crate::render::draw_into(&surface, &gfx, &target, 1.0, false, None, None, None)
+            .expect("initial draw");
+
+        let before = input.caret_rect().expect("caret before move");
+        assert!(
+            before.0 > 0.0 && before.3 > 0.0,
+            "caret at middle character must have non-zero x and height: {before:?}"
+        );
+
+        // Small overlapping translation of the field: RichEdit receives
+        // TXTBIT_CLIENTRECTCHANGE without re-issuing TxSetCaretPos even across
+        // a redraw, so the cached caret must shift with the client rect.
+        view.state_mut().frame = Bounds::new(
+            Point::new(Points(22.0), Points(36.0)),
+            Size::new(Points(200.0), Points(40.0)),
+        );
+        input.follow(&view);
+        let after_follow = input.caret_rect().expect("caret after follow");
+        assert!(
+            (after_follow.0 - before.0).abs() <= 1.0 && (after_follow.1 - before.1).abs() <= 1.0,
+            "caret drifted after follow: before={before:?} after_follow={after_follow:?}"
+        );
+        crate::render::draw_into(&surface, &gfx, &target, 1.0, false, None, None, None)
+            .expect("post-move draw");
+
+        let after_draw = input.caret_rect().expect("caret after move and draw");
+        assert!(
+            (after_draw.0 - before.0).abs() <= 1.0 && (after_draw.1 - before.1).abs() <= 1.0,
+            "caret drifted relative to moved field after draw: before={before:?} after_draw={after_draw:?}"
+        );
+        blur(&view);
+    }
+
+    #[test]
+    fn richedit_body_and_typed_text_follow_input_locale() {
+        use windows::Win32::UI::Controls::RichEdit::{
+            CHARFORMAT2W, EM_GETCHARFORMAT, SCF_DEFAULT, SCF_SELECTION,
+        };
+        let lcid_at = |input: &InputState, pos: usize| -> u32 {
+            input.send(EM_SETSEL, pos, pos as isize + 1);
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_SELECTION as usize,
+                &mut cf as *mut _ as isize,
+            );
+            cf.lcid
+        };
+        let default_lcid = |input: &InputState| -> u32 {
+            let mut cf = CHARFORMAT2W::default();
+            cf.Base.cbSize = size_of::<CHARFORMAT2W>() as u32;
+            input.send(
+                EM_GETCHARFORMAT,
+                SCF_DEFAULT as usize,
+                &mut cf as *mut _ as isize,
+            );
+            cf.lcid
+        };
+
+        let surface = Surface::new(Default::default());
+        let (view, input, mut cfg) = make_input_with_family(&surface, 3961, "Segoe UI", "直骨");
+
+        let zh_cn = nsh_core::platform::Locale::parse("zh-CN").unwrap();
+        let ja = nsh_core::platform::Locale::parse("ja").unwrap();
+        let zh_hk = nsh_core::platform::Locale::parse("zh-HK").unwrap();
+
+        cfg.locale = Some(zh_cn);
+        config(&surface, &view, &cfg);
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+
+        // Switching only locale must update existing RichEdit body text.
+        cfg.locale = Some(ja);
+        config(&surface, &view, &cfg);
+        assert_eq!(lcid_at(&input, 0), 0x0411);
+
+        // Test ambiguous identical-character middle insertion (`骨|骨` -> `骨骨|骨`)
+        // and same-character replacement (`骨[骨]` -> `骨骨`) where string diffing
+        // cannot identify the edited span: only the actual inserted run must get
+        // `0x0411`, neighboring sentinel runs (`0x0804`) stay untouched, and
+        // single-step undo remains intact.
+        value(&view, "骨骨", input.count.get());
+        input.with_editor(|e| e.set_range_lcid(0, 2, 0x0804));
+        assert_eq!(lcid_at(&input, 0), 0x0804);
+        assert_eq!(lcid_at(&input, 1), 0x0804);
+
+        input.send(EM_SETSEL, 1, 1);
+        input.send(WM_CHAR, '骨' as usize, 1);
+        assert!(process(&surface, &view, &input));
+        assert_eq!(
+            lcid_at(&input, 1),
+            0x0411,
+            "middle inserted char must get target LCID"
+        );
+        assert_eq!(
+            lcid_at(&input, 0),
+            0x0804,
+            "prefix sentinel must not be rewritten"
+        );
+        assert_eq!(
+            lcid_at(&input, 2),
+            0x0804,
+            "suffix sentinel must not be rewritten"
+        );
+
+        // Single-step undo must still undo the typed character, not a spurious
+        // format-only undo entry.
+        input.send(EM_UNDO, 0, 0);
+        let text_after_undo =
+            String::from_utf16_lossy(&input.with_editor(|e| e.text_units()).unwrap_or_default());
+        assert_eq!(text_after_undo, "骨骨");
+        assert!(process(&surface, &view, &input));
+
+        // Replacing a selected character with the identical character produces
+        // the same full string, yet still inserts a fresh run that must get ja.
+        input.send(EM_SETSEL, 1, 2);
+        input.send(WM_CHAR, '骨' as usize, 1);
+        process(&surface, &view, &input);
+        assert_eq!(
+            lcid_at(&input, 1),
+            0x0411,
+            "same-char replacement must get target LCID"
+        );
+        assert_eq!(
+            lcid_at(&input, 0),
+            0x0804,
+            "prefix sentinel must stay untouched"
+        );
+
+        // Switching locale while an IME composition is active must not publish
+        // the new LCID to RichEdit's default format or body until composition ends.
+        input.send(EM_SETSEL, 2, 2);
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "zh");
+        process(&surface, &view, &input);
+        assert!(input.is_composing());
+        cfg.locale = Some(zh_hk);
+        config(&surface, &view, &cfg);
+        assert_eq!(default_lcid(&input), 0x0411);
+        assert_eq!(lcid_at(&input, 1), 0x0411);
+
+        input.send(EM_SETSEL, 2, 4);
+        replace_selection(&input, "海");
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!input.is_composing());
+        assert_eq!(default_lcid(&input), 0x0C04);
+        assert_eq!(lcid_at(&input, 0), 0x0C04);
+        assert_eq!(lcid_at(&input, 1), 0x0C04);
+        assert_eq!(lcid_at(&input, 2), 0x0C04);
+    }
+
+    #[test]
+    fn shortcut_arms_focus_fence_and_composing_yields_escape() {
+        use std::sync::Arc;
+
+        use nsh_core::{
+            EventKind, EventPayload, PayloadValue, ROOT_ID,
+            keymap::{KeyBinding, Keymap, Keystroke, When},
+            platform::Os,
+        };
+
+        let surface = Surface::new(Default::default());
+        surface.record_events();
+        let view = NshView::new(2, nsh_core::ViewKind::Input);
+        view.insert_before(&surface.root, None);
+        create(&surface, &view);
+        config(&surface, &view, &InputConfig::default());
+        focus_view(&surface, &view);
+        assert!(focused(&surface).is_some());
+        let input = input_of(&view).expect("input");
+
+        let mod_p = Keystroke::parse("mod+p", Os::Windows).unwrap();
+        let esc = Keystroke::parse("escape", Os::Windows).unwrap();
+        crate::keymap::set(
+            &surface,
+            Arc::new(Keymap::new(vec![
+                KeyBinding::new(1, mod_p, When::Always, false),
+                KeyBinding::new(2, esc, When::Always, false),
+            ])),
+        );
+
+        let ctrl_p = KeyEvent {
+            vk: 0x50, // 'P'
+            down: true,
+            repeat: false,
+            modifiers: crate::input::Modifiers {
+                ctrl: true,
+                ..Default::default()
+            },
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+        };
+        let esc_event = KeyEvent {
+            vk: 0x1B, // VK_ESCAPE
+            down: true,
+            repeat: false,
+            modifiers: Default::default(),
+            scan: 0,
+            extended: false,
+            sys: false,
+            translated: false,
+        };
+
+        // Consumed non-Escape shortcut fires KeyCommand and arms the focus fence.
+        disarm(&surface);
+        surface.take_events();
+        assert!(crate::keymap::key(&surface, &ctrl_p));
+        assert!(is_armed(&surface));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(1.0)),
+            )]
+        );
+
+        // Escape fires KeyCommand without arming the focus fence.
+        disarm(&surface);
+        assert!(crate::keymap::key(&surface, &esc_event));
+        assert!(!is_armed(&surface));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(2.0)),
+            )]
+        );
+
+        // While composing, keymap yields Escape so text_input cancels composition first.
+        input.with_editor(Editor::start_composition);
+        replace_selection(&input, "ni");
+        process(&surface, &view, &input);
+        assert!(composing_focused(&surface));
+        surface.take_events();
+        assert!(!crate::keymap::key(&surface, &esc_event));
+        assert!(surface.take_events().is_empty());
+
+        // After composition ends, the next Escape fires the app shortcut.
+        input.with_editor(Editor::end_composition);
+        process(&surface, &view, &input);
+        assert!(!composing_focused(&surface));
+        surface.take_events();
+        assert!(crate::keymap::key(&surface, &esc_event));
+        assert_eq!(
+            surface.take_events(),
+            vec![(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                EventPayload::Value(PayloadValue::Number(2.0)),
+            )]
+        );
     }
 }

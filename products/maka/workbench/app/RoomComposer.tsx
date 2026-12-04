@@ -158,6 +158,7 @@ export function RoomComposer(props: {
   const dismissedAt = signal<number | null>(null);
   const editor = signal<ComposerEditor | null>(null);
   const searchField = signal<InputRef | null>(null);
+  const searchFocused = signal(false);
   const composerCard = signal<ViewRef | null>(null);
   let alive = true;
   let revision = 0;
@@ -680,20 +681,19 @@ export function RoomComposer(props: {
   });
 
   effect(() => {
-    const input = searchField();
-    if (!input || !choosing()) return;
+    if (!searchFocused() || !choosing()) return;
     const cleanups = [
-      keymap.bind('down', () => moveChoice(1), { when: 'always', within: input }),
-      keymap.bind('up', () => moveChoice(-1), { when: 'always', within: input }),
+      keymap.bind('down', () => moveChoice(1), { when: 'always' }),
+      keymap.bind('up', () => moveChoice(-1), { when: 'always' }),
       keymap.bind(
         'tab',
         () => {
           const item = visibleChoices()[choice()];
           if (item) void selectChoice(item);
         },
-        { when: 'always', within: input },
+        { when: 'always' },
       ),
-      keymap.bind('escape', () => dismissPicker(), { when: 'always', within: input }),
+      keymap.bind('escape', () => dismissPicker(), { when: 'always' }),
     ];
     return () => {
       for (const stop of cleanups) stop();
@@ -816,6 +816,8 @@ export function RoomComposer(props: {
               <Icon name="search" size={14} color={C.muted} />
               <Input
                 ref={(node) => searchField.set(node)}
+                onFocus={() => searchFocused.set(true)}
+                onBlur={() => searchFocused.set(false)}
                 autoFocus
                 accessibilityLabel={tr('Search sessions…')}
                 placeholder={tr('Search sessions…')}

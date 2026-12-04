@@ -57,6 +57,20 @@ pub(crate) fn pointer(
     button: u8,
     held: u8,
 ) {
+    pointer_clicks(surface, kind, x, y, button, held, 1);
+}
+
+/// [`pointer`] for a press that is click `clicks` of a run at its place
+/// (2: a double click), as the window counts real presses.
+pub(crate) fn pointer_clicks(
+    surface: &Rc<Surface>,
+    kind: PointerKind,
+    x: f32,
+    y: f32,
+    button: u8,
+    held: u8,
+    clicks: u32,
+) {
     crate::input::pointer(
         surface,
         PointerEvent {
@@ -70,7 +84,7 @@ pub(crate) fn pointer(
             pen: false,
             time: surface.clock(),
             modifiers: held_keys(),
-            clicks: 1,
+            clicks,
         },
     );
 }

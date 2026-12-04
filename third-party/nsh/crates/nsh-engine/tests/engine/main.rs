@@ -33,6 +33,7 @@ mod host_channel;
 mod host_modules;
 mod hot;
 mod hover;
+mod idle_gc;
 mod images;
 mod js_touch;
 mod keyboard;
@@ -91,8 +92,13 @@ fn temporary_root() -> std::path::PathBuf {
     let root = std::env::var_os("TMPDIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {
-            std::path::PathBuf::from(std::env::var_os("HOME").expect("HOME"))
-                .join(".cache/nsh-benchs-test-tmp")
+            // Windows names the home `USERPROFILE`.
+            std::path::PathBuf::from(
+                std::env::var_os("HOME")
+                    .or_else(|| std::env::var_os("USERPROFILE"))
+                    .expect("HOME or USERPROFILE"),
+            )
+            .join(".cache/nsh-benchs-test-tmp")
         });
     assert!(root.is_absolute() && !root.starts_with("/tmp"));
     root

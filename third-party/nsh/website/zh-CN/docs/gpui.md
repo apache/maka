@@ -13,8 +13,9 @@ Windows 和 Linux 上表现一致。它是嵌入 GPUI 和 GPUI Kit 应用的后�
 [Windows](./windows.md)（Win32）和 [Linux](./linux.md)（GTK）。核心、响应式图、渲染器、Taffy 布局以及原生模块与其他所有平台完全相同，因此同一个应用可以在所有
 平台上运行。`os()`（TSX 中的 `platform.os`）是它所运行的操作系统（macOS、Windows 或 Linux），并会应用 TSX 的 `desktop={{…}}` 属性。
 
-[macOS](./macos.md)（AppKit）、[Windows](./windows.md)（Win32）和 [Linux](./linux.md)（GTK）后端的元素和模块它都具备；
-GPUI 用自己方式绘制的地方，见[差异](#差异)。
+这个后端覆盖 NSH 内容在 GPUI 应用里所需的部分：绘制、布局、文字、输入、焦点、无障碍，以及 NSH 用自己的视图构建的组件。应用和窗口层面的功能
+（菜单、Dock、通知、打包、窗口装饰）由嵌入 NSH 的 GPUI 应用负责，这个后端不逐项对齐 [macOS](./macos.md)、[Windows](./windows.md) 和
+[Linux](./linux.md) 后端的功能。它们具备的功能在这里可能不起作用；GPUI 绘制或行为不同的地方，见[差异](#差异)。
 
 ## 工作方式
 
@@ -128,7 +129,7 @@ view.read(cx).load(App::Js(Bundle::source(code)));
 - `open_app_window(source, options, cx)` 在运行中的 GPUI 应用里打开一个带 `AppView` 的宿主窗口，并在第一帧之前应用
   nsh.json 中 `window` 的设置。普通 JS 根视图会在隐式的第一个窗口中显示（[应用宿主与第一个窗口](../modules/nsh-desktop.md#应用宿主与第一个窗口)）。
   GPUI 的宿主窗口仍然沿用旧的主窗口模型，不是 v2 的隐藏宿主。在 Linux 上，空白的宿主窗口会先于应用窗口显示。
-  旧的 `"defaultVisible"` 键不再控制宿主窗口是否显示。该后端待平台验证。
+  旧的 `"defaultVisible"` 键会被忽略并给出警告。该后端待平台验证。
 - `run_app(source, options)` 启动 GPUI，在一个窗口中运行一个应用直到窗口关闭（开发宿主就是这样做的）。
 - `AppView::register_component(name, factory)` 在加载前注册你自己的原生组件（[原生组件](./native-components.md)）。
 - `AppOptions::cache`（或 `AppView::set_cache`，作用于之后加载的应用）设置应用保存缓存（[下载的图片](./images-and-assets.md#磁盘缓存)）的位置和每种缓存的大小：`CacheOptions { location, images }`，`CacheLocation::System`（默认）、`Dir(path)` 或 `Off`，`CachePolicy::Default`（256 MiB）、`MaxSize(ByteSize::mib(n))` 或 `Off`。

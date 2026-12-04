@@ -468,7 +468,7 @@ fn BuiltIn(props: BuiltInProps) -> impl IntoElement {
     let offset = signal(0.0_f32);
     let on_scroll = move |e: &ScrollEvent| offset.set(e.offset.y.0);
     let view_of = if props.list {
-        virtual_list(20, |_| view().h(px(50.0)))
+        list(20, |_| view().h(px(50.0)))
             .test_id("content")
             .w(px(300.0))
             .h(px(200.0))

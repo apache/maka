@@ -18,7 +18,7 @@
  */
 
 import type { ComposerInputRef } from 'maka/host';
-import { keymap } from 'nsh';
+import { effect, keymap } from 'nsh';
 import type { InputRef, ViewRef } from 'nsh';
 
 export type EditorKeyOptions = { repeat?: boolean; fallback?: boolean };
@@ -39,6 +39,7 @@ export interface ControlledInputState {
   selection(): { start: number; end: number };
   setSelection(selection: { start: number; end: number }): void;
   composing(): boolean;
+  focused(): boolean;
 }
 
 /** Ordinary query fields use their native input and keyboard scope. */
@@ -68,7 +69,22 @@ export function inputEditor(node: InputRef, state: ControlledInputState): Compos
       node.setSelection(caret, caret);
       return true;
     },
-    bindKey: (key, action, options) =>
-      keymap.bind(key, action, { when: 'always', within: node, ...options }),
+    bindKey: (key, action, options) => {
+      const { fallback: _, ...rest } = options ?? {};
+      let active = true;
+      let unbind: (() => void) | undefined;
+      effect(() => {
+        unbind?.();
+        unbind = undefined;
+        if (active && state.focused()) {
+          unbind = keymap.bind(key, action, { when: 'always', ...rest });
+        }
+      });
+      return () => {
+        active = false;
+        unbind?.();
+        unbind = undefined;
+      };
+    },
   };
 }

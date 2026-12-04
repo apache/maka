@@ -20,6 +20,11 @@
 //! it (an exact match before a Latin-group layout fallback), and its
 //! shortcut's action does not report the same press again. Other views
 //! keep the controller's path unchanged.
+//!
+//! A key no binding takes is typed text for the bindings of typed
+//! characters (a list's typeahead, [`Keymap::find_typed`]): the character
+//! of the keyval the event carries, as the layout in use types it
+//! ([`typed`]).
 
 use std::{
     cell::{Cell, LazyCell, RefCell},
@@ -30,7 +35,7 @@ use std::{
 use gtk4::{self as gtk, glib, prelude::*};
 use nsh_core::{
     EventKind, EventPayload, NodeId, PayloadValue, ROOT_ID,
-    keymap::{Key, KeyBinding, Keymap, Keystroke},
+    keymap::{Key, KeyBinding, KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
 
@@ -43,22 +48,32 @@ pub(crate) struct KeymapState {
     keymap: RefCell<Option<Arc<Keymap>>>,
     /// A controller on each window's root view.
     controllers: RefCell<Vec<(glib::WeakRef<NshView>, gtk::ShortcutController)>>,
-    /// Each non-fallback binding's trigger, newest first, for [`claims`] and held-key replay.
-    triggers: RefCell<Vec<(gtk::ShortcutTrigger, KeyBinding)>>,
-    /// Fallback bindings' triggers, newest first, for [`unhandled`].
-    fallbacks: RefCell<Vec<(gtk::ShortcutTrigger, KeyBinding)>>,
-    /// Binding and press time, retained across a repeat's paired release.
-    held: Rc<Cell<Option<(u32, u32)>>>,
-    press_time: Rc<Cell<u32>>,
+    /// Each binding's trigger and the binding, for [`claims`] (a binding
+    /// passing its key through claims none) and for the shortcut dispatch a
+    /// raw view runs itself ([`raw`]).
+    triggers: RefCell<Vec<Claim>>,
+    /// The binding whose key is held down (GDK does not mark auto-repeats):
+    /// it does not fire again until a key is released.
+    held: Rc<Cell<Option<u32>>>,
+    /// The windows' key controllers that see releases, and their windows.
+    releases: RefCell<Vec<(glib::WeakRef<gtk::Window>, gtk::EventControllerKey)>>,
+    /// A raw view's dispatch ran the app's bindings for the press in
+    /// flight ([`raw`]): no shortcut reports or consumes it again, whichever
+    /// binding the controller reaches.
     raw_fired: Cell<bool>,
-    /// The windows' key controllers that track presses and releases.
-    key_events: RefCell<Vec<(glib::WeakRef<gtk::Window>, gtk::EventControllerKey)>>,
+}
+
+/// A binding's trigger and when a press of it is the binding's, for
+/// [`claims`].
+struct Claim {
+    trigger: gtk::ShortcutTrigger,
+    /// The binding: a raw view's dispatch reports it ([`raw`]).
+    binding: KeyBinding,
 }
 
 /// `MountItem::Keymap`: replaces the surface's shortcuts.
 pub(crate) fn set(surface: &Rc<Surface>, keymap: Arc<Keymap>) {
-    // A render can change bindings while a key is down. Keep tracking its release.
-    clear_bindings(surface);
+    clear(surface);
     if keymap.is_empty() {
         return;
     }
@@ -66,7 +81,6 @@ pub(crate) fn set(surface: &Rc<Surface>, keymap: Arc<Keymap>) {
     // a raw view's own dispatch runs them ([`raw`]).
     let display = surface.root.display();
     let mut triggers = Vec::new();
-    let mut fallbacks = Vec::new();
     for binding in keymap.bindings().iter().rev() {
         if skipped(binding) {
             continue;
@@ -74,15 +88,13 @@ pub(crate) fn set(surface: &Rc<Surface>, keymap: Arc<Keymap>) {
         if let Some(trigger) = trigger(&binding.keystroke, |key| shifted(&display, key))
             .and_then(|t| gtk::ShortcutTrigger::parse_string(&t))
         {
-            if binding.fallback {
-                fallbacks.push((trigger, *binding));
-            } else {
-                triggers.push((trigger, *binding));
-            }
+            triggers.push(Claim {
+                trigger,
+                binding: *binding,
+            });
         }
     }
     *surface.keymap.triggers.borrow_mut() = triggers;
-    *surface.keymap.fallbacks.borrow_mut() = fallbacks;
     *surface.keymap.keymap.borrow_mut() = Some(keymap);
     attach(surface, &surface.root);
     for (_, root) in crate::window::roots(surface) {
@@ -116,204 +128,186 @@ pub(crate) fn attach(surface: &Rc<Surface>, root: &NshView) {
     // phase the focused field (and its own capture controller) would see
     // the key first, and `when: "always"` could not take Ctrl+A from it.
     controller.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let keys_ref = controller.downgrade();
+    let controller_ref = controller.downgrade();
     let display = root.display();
     // Only the window's own bindings (and JS's, of no window).
     let window = root.id();
     for binding in keymap.bindings().iter().rev() {
-        if skipped(binding) || binding.fallback || binding.window.is_some_and(|w| w != window) {
+        if skipped(binding) || binding.window.is_some_and(|w| w != window) {
             continue;
         }
-        let Some(trigger) = trigger(&binding.keystroke, |key| shifted(&display, key))
-            .and_then(|t| gtk::ShortcutTrigger::parse_string(&t))
-        else {
+        let Some(trigger) = trigger(&binding.keystroke, |key| shifted(&display, key)) else {
             continue;
         };
         let weak = Rc::downgrade(surface);
-        let keys = keys_ref.clone();
+        let keys = controller_ref.clone();
         let binding = *binding;
+        let (id, repeat, pass_through) = (binding.id, binding.repeat, binding.pass_through);
         // The widget is the root view of the window the key is in.
-        let action = gtk::CallbackAction::new(move |widget, _| {
-            let Some(root) = widget.downcast_ref::<NshView>() else {
-                return glib::Propagation::Proceed;
-            };
-            match weak.upgrade() {
-                Some(surface) if surface.input_paused.get() => glib::Propagation::Stop,
-                Some(surface)
-                    if keys
-                        .upgrade()
-                        .and_then(|c| c.current_event())
-                        .is_some_and(|event| {
-                            crate::text_input::hold_shortcut_event(&surface, &event)
-                        }) =>
-                {
-                    glib::Propagation::Stop
+        let action = gtk::CallbackAction::new(move |widget, _| match weak.upgrade() {
+            Some(surface) if surface.input_paused.get() => glib::Propagation::Stop,
+            Some(surface)
+                if keys
+                    .upgrade()
+                    .and_then(|c| c.current_event())
+                    .is_some_and(|event| {
+                        crate::text_input::hold_shortcut_event(&surface, &event)
+                    }) =>
+            {
+                glib::Propagation::Stop
+            }
+            Some(surface) if controller_acts(&surface.keymap) => {
+                let root = widget
+                    .downcast_ref::<NshView>()
+                    .expect("shortcut's window root");
+                let fires = fires(&surface, root);
+                if !fires(&binding) {
+                    return glib::Propagation::Proceed;
                 }
-                Some(surface) if !controller_acts(&surface.keymap) => glib::Propagation::Proceed,
-                Some(surface) if fires(&surface, root, false)(&binding) => {
-                    fire(&surface, &binding, surface.keymap.press_time.get());
-                    if binding.pass_through {
-                        glib::Propagation::Proceed
-                    } else {
-                        glib::Propagation::Stop
+                if let Some(window) = widget.root().and_downcast::<gtk::Window>() {
+                    watch_releases(&surface, &window);
+                }
+                let held = &surface.keymap.held;
+                if repeat || held.get() != Some(id) {
+                    held.set(Some(id));
+                    crate::text_input::flush_in(root.upcast_ref());
+                    surface.event(
+                        ROOT_ID,
+                        EventKind::KeyCommand,
+                        EventPayload::Value(PayloadValue::Number(id as f64)),
+                    );
+                    if !pass_through && binding.keystroke.key != Key::Escape {
+                        crate::text_input::arm(&surface);
                     }
                 }
-                _ => glib::Propagation::Proceed,
+                if pass_through {
+                    glib::Propagation::Proceed
+                } else {
+                    glib::Propagation::Stop
+                }
             }
+            _ => glib::Propagation::Proceed,
         });
+        let Some(trigger) = gtk::ShortcutTrigger::parse_string(&trigger) else {
+            continue;
+        };
         controller.add_shortcut(gtk::Shortcut::new(Some(trigger), Some(action)));
     }
     root.add_controller(controller.clone());
     controllers.push((root.downgrade(), controller));
-    if let Some(window) = root.root().and_downcast::<gtk::Window>() {
-        watch_keys(surface, &window);
-    }
 }
 
 /// Removes the surface's shortcuts (the app stopped).
 pub(crate) fn clear(surface: &Surface) {
-    clear_bindings(surface);
-    for (window, keys) in surface.keymap.key_events.borrow_mut().drain(..) {
-        if let Some(window) = window.upgrade() {
-            window.remove_controller(&keys);
-        }
-    }
-    surface.keymap.held.set(None);
-    surface.keymap.press_time.set(0);
-}
-
-fn clear_bindings(surface: &Surface) {
     for (root, controller) in surface.keymap.controllers.borrow_mut().drain(..) {
         if let Some(root) = root.upgrade() {
             root.remove_controller(&controller);
         }
     }
+    for (window, keys) in surface.keymap.releases.borrow_mut().drain(..) {
+        if let Some(window) = window.upgrade() {
+            window.remove_controller(&keys);
+        }
+    }
+    surface.keymap.held.set(None);
+    surface.keymap.raw_fired.set(false);
     surface.keymap.triggers.borrow_mut().clear();
-    surface.keymap.fallbacks.borrow_mut().clear();
     surface.keymap.keymap.borrow_mut().take();
 }
 
-fn fire(surface: &Rc<Surface>, binding: &KeyBinding, time: u32) {
-    let held = &surface.keymap.held;
-    if binding.repeat || held.get().is_none_or(|(id, _)| id != binding.id) {
-        held.set(Some((binding.id, time)));
+/// An Edit menu command chosen in a menu (`role`, Copy): the bindings of
+/// its standard key (Ctrl+C) where the focus is decide first, as when the
+/// key is pressed, so a focused table copies its cells. Whether one took
+/// the command (one passing its key through does not: the focused
+/// widget's own action still runs).
+pub(crate) fn menu_command(surface: &Surface, role: nsh_core::desktop::MenuRole) -> bool {
+    menu_keystroke(role).is_some_and(|stroke| press(surface, stroke))
+}
+
+/// The keystroke of a menu command's standard shortcut off a Mac (Copy's
+/// Ctrl+C); none for a key other than a character's.
+fn menu_keystroke(role: nsh_core::desktop::MenuRole) -> Option<Keystroke> {
+    let shortcut = role.shortcut(false)?;
+    let nsh_core::desktop::Key::Char(c) = shortcut.key else {
+        return None;
+    };
+    Some(Keystroke {
+        modifiers: Modifiers {
+            ctrl: shortcut.ctrl,
+            alt: shortcut.alt,
+            shift: shortcut.shift,
+            cmd: shortcut.meta,
+            alt_graph: false,
+        },
+        key: Key::Char(c),
+    })
+}
+
+/// A key pressed without a GDK event (GTK takes no made-up ones; `nsh test
+/// --target linux`; a menu command, [`menu_command`]): the newest binding
+/// of `stroke` that fires where the focus is reports it, as its shortcut's
+/// action would. Whether it took the key: false if none fired or the one
+/// that did passes it through.
+pub(crate) fn press(surface: &Surface, stroke: Keystroke) -> bool {
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return true;
+    }
+    let keymap = surface.keymap.keymap.borrow().clone();
+    let Some(keymap) = keymap else {
+        return false;
+    };
+    let root = crate::window::key_root(surface);
+    let fires = fires(surface, &root);
+    let fired = keymap
+        .bindings()
+        .iter()
+        .rev()
+        .find(|b| b.keystroke == stroke && fires(b));
+    let consumed = fired.is_some_and(|b| !b.pass_through);
+    if let Some(binding) = fired {
+        crate::text_input::flush_in(root.upcast_ref());
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
             EventPayload::Value(PayloadValue::Number(binding.id as f64)),
         );
-        if binding.keystroke.key != Key::Escape && !binding.pass_through {
+        if consumed && binding.keystroke.key != Key::Escape {
             crate::text_input::arm(surface);
         }
     }
+    consumed
 }
 
 /// Replays capture-phase shortcut matching for a held GDK key event.
-pub(crate) fn press_gdk(surface: &Rc<Surface>, event: &gtk::gdk::Event) -> bool {
+pub(crate) fn press_gdk(surface: &Surface, event: &gtk::gdk::Event) -> bool {
     if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
         return true;
     }
-    let fires = LazyCell::new(|| fires(surface, &event_root(surface, event), false));
-    let matched = surface
-        .keymap
-        .triggers
-        .borrow()
-        .iter()
-        .find(|(trigger, binding)| {
-            !binding.fallback
-                && trigger.trigger(event, false) != gtk::gdk::KeyMatch::None
-                && fires(binding)
-        })
-        .map(|(_, binding)| *binding);
-    if let Some(binding) = matched {
-        fire(surface, &binding, event.time());
-        return !binding.pass_through;
-    }
-    false
-}
-
-/// Fallback bindings, run after the focused control, selection, scroll and
-/// navigation all left `event` unhandled.
-pub(crate) fn unhandled(
-    surface: &Rc<Surface>,
-    root: &NshView,
-    event: Option<&gtk::gdk::Event>,
-) -> bool {
-    let Some(event) = event else {
-        return false;
+    let root = LazyCell::new(|| event_root(surface, event));
+    let (fired, binding) = {
+        let fires = LazyCell::new(|| fires(surface, &root));
+        let triggers = surface.keymap.triggers.borrow();
+        pick(
+            &triggers[..],
+            || root.id(),
+            false,
+            |claim| fires(&claim.binding),
+            |trigger| trigger.trigger(event, false),
+        )
     };
-    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
-        return true;
-    }
-    let fires = LazyCell::new(|| fires(surface, root, true));
-    let matched = surface
-        .keymap
-        .fallbacks
-        .borrow()
-        .iter()
-        .find(|(trigger, binding)| {
-            trigger.trigger(event, false) != gtk::gdk::KeyMatch::None && fires(binding)
-        })
-        .map(|(_, binding)| *binding);
-    if let Some(binding) = matched {
-        fire(surface, &binding, event.time());
-        return !binding.pass_through;
-    }
-    false
-}
-
-/// A key pressed without a GDK event (GTK takes no made-up ones; `nsh test
-/// --target linux`): the newest binding of `stroke` that fires where the
-/// focus is reports it, as its shortcut's action would. Whether it took
-/// the key: false if none fired or the one that did passes it through.
-#[cfg(any(feature = "dev", all(test, feature = "js")))]
-pub(crate) fn press(surface: &Rc<Surface>, stroke: Keystroke) -> bool {
-    press_in_phase(surface, stroke, false)
-}
-
-#[cfg(all(test, feature = "js"))]
-pub(crate) fn press_fallback(surface: &Rc<Surface>, stroke: Keystroke) -> bool {
-    press_in_phase(surface, stroke, true)
-}
-
-#[cfg(any(feature = "dev", all(test, feature = "js")))]
-fn press_in_phase(surface: &Rc<Surface>, stroke: Keystroke, fallback: bool) -> bool {
-    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
-        return true;
-    }
-    if cfg!(feature = "dev") && stroke.reloads(Os::Linux) {
-        return false;
-    }
-    if crate::text_input::composing_focused(surface) {
-        return false;
-    }
-    let Some(keymap) = surface.keymap.keymap.borrow().clone() else {
-        return false;
-    };
-    let root = crate::window::key_root(surface);
-    let Some((editing, control, path)) = focus_context(surface, &root) else {
-        return false;
-    };
-    let found = if fallback {
-        keymap.find_fallback_at_with(root.id(), stroke, editing, control, false, |id| {
-            path.contains(&id)
-        })
-    } else {
-        keymap.find_at_with(root.id(), stroke, editing, control, false, |id| {
-            path.contains(&id)
-        })
-    };
-    if let Some(id) = found.fired() {
+    let consumed = fired == RawFire::Consumed;
+    if let Some(binding) = binding {
+        crate::text_input::flush_in(root.upcast_ref());
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
-            EventPayload::Value(PayloadValue::Number(id as f64)),
+            EventPayload::Value(PayloadValue::Number(f64::from(binding.id))),
         );
-        if stroke.key != Key::Escape && found.consumed() {
+        if consumed && binding.keystroke.key != Key::Escape {
             crate::text_input::arm(surface);
         }
     }
-    found.consumed()
+    consumed
 }
 
 /// Whether a binding fires for `event` where the focus is: the application
@@ -326,24 +320,20 @@ pub(crate) fn claims(surface: &Surface, event: &gtk::gdk::Event) -> bool {
     if surface.input_paused.get() {
         return true;
     }
-    let fires = LazyCell::new(|| fires(surface, &event_root(surface, event), false));
-    surface
-        .keymap
-        .triggers
-        .borrow()
-        .iter()
-        .any(|(trigger, binding)| {
-            !binding.pass_through
-                && trigger.trigger(event, false) != gtk::gdk::KeyMatch::None
-                && fires(binding)
-        })
+    let fires = LazyCell::new(|| fires(surface, &event_root(surface, event)));
+    surface.keymap.triggers.borrow().iter().any(|claim| {
+        !claim.binding.pass_through
+            && claim.trigger.trigger(event, false) != gtk::gdk::KeyMatch::None
+            && fires(&claim.binding)
+    })
 }
 
-/// Tracks native key events before GTK dispatches global shortcut actions.
-fn watch_keys(surface: &Surface, window: &gtk::Window) {
-    let mut events = surface.keymap.key_events.borrow_mut();
-    events.retain(|(w, _)| w.upgrade().is_some());
-    if events
+/// Listens to the releases of `window` (once per window), so that a held
+/// key's binding fires again after it is released.
+fn watch_releases(surface: &Surface, window: &gtk::Window) {
+    let mut releases = surface.keymap.releases.borrow_mut();
+    releases.retain(|(w, _)| w.upgrade().is_some());
+    if releases
         .iter()
         .any(|(w, _)| w.upgrade().as_ref() == Some(window))
     {
@@ -351,21 +341,10 @@ fn watch_keys(surface: &Surface, window: &gtk::Window) {
     }
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let press_time = surface.keymap.press_time.clone();
-    keys.connect_key_pressed(move |keys, _, _, _| {
-        press_time.set(keys.current_event_time());
-        glib::Propagation::Proceed
-    });
     let held = surface.keymap.held.clone();
-    keys.connect_key_released(move |keys, _, _, _| {
-        // A synthetic release paired with a repeat carries the original press time.
-        let time = keys.current_event_time();
-        if time == 0 || held.get().is_some_and(|(_, press)| time != press) {
-            held.set(None);
-        }
-    });
+    keys.connect_key_released(move |_, _, _, _| held.set(None));
     window.add_controller(keys.clone());
-    events.push((window.downgrade(), keys));
+    releases.push((window.downgrade(), keys));
 }
 
 /// What the app's bindings did with a key a raw view hears.
@@ -395,21 +374,27 @@ pub(crate) fn forget(surface: &Surface) {
 /// controller then leaves the whole press alone ([`controller_acts`]), so
 /// an older binding of the same keystroke cannot report or consume it
 /// either.
-pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> RawFire {
+pub(crate) fn raw(surface: &Rc<Surface>, event: &gtk::gdk::Event, repeat: bool) -> RawFire {
     // This path makes the entire shortcut decision, even when a passing
     // binding's repeat reports nothing. The controller must not retry an
     // older match after it.
     surface.keymap.raw_fired.set(true);
-    // The root view of the window the key is in.
+    if surface.input_paused.get() && !crate::text_input::is_replaying(surface) {
+        return RawFire::Consumed;
+    }
+    if crate::text_input::hold_shortcut_event(surface, event) {
+        return RawFire::Consumed;
+    }
+    // The root view of the window the key is in, resolved only when needed.
     let root = LazyCell::new(|| event_root(surface, event));
     let (fired, binding) = {
-        let fires = LazyCell::new(|| fires(surface, &root, false));
+        let fires = LazyCell::new(|| fires(surface, &root));
         let triggers = surface.keymap.triggers.borrow();
         pick(
             &triggers[..],
             || root.id(),
             repeat,
-            |binding| fires(binding),
+            |claim| fires(&claim.binding),
             |trigger| trigger.trigger(event, false),
         )
     };
@@ -417,15 +402,88 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
         return fired;
     };
     if let Some(window) = root.root().and_downcast::<gtk::Window>() {
-        watch_keys(surface, &window);
+        watch_releases(surface, &window);
     }
-    surface.keymap.held.set(Some((binding.id, event.time())));
+    surface.keymap.held.set(Some(binding.id));
+    crate::text_input::flush_in(root.upcast_ref());
     surface.event(
         ROOT_ID,
         EventKind::KeyCommand,
         EventPayload::Value(PayloadValue::Number(f64::from(binding.id))),
     );
+    if fired == RawFire::Consumed && binding.keystroke.key != Key::Escape {
+        crate::text_input::arm(surface);
+    }
     fired
+}
+
+/// Runs the bindings of typed characters for a key the window's key
+/// controller hears that no binding takes where the focus is (none of
+/// their triggers matches, a passing one's either): its text is the
+/// character of the event's keyval (Shift's capital, a French layout's
+/// `é`, a Russian one's `ж`). An input method composes only in a text
+/// input, whose focus is editing: no binding takes typed text there.
+/// Reports the binding it fires; whether one took the key.
+pub(crate) fn typed(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> bool {
+    let keymap = surface.keymap.keymap.borrow().clone();
+    let Some(keymap) = keymap.filter(|k| k.takes_typed()) else {
+        return false;
+    };
+    let Some(key) = event.downcast_ref::<gtk::gdk::KeyEvent>() else {
+        return false;
+    };
+    let Some(text) = typed_text(key.keyval()) else {
+        return false;
+    };
+    // The root view of the window the key is in.
+    let root = event
+        .surface()
+        .and_then(|s| crate::window::root_at(surface, &s))
+        .unwrap_or_else(|| surface.root.clone());
+    let fires = fires(surface, &root);
+    let bound = surface.keymap.triggers.borrow().iter().any(|claim| {
+        claim.trigger.trigger(event, false) != gtk::gdk::KeyMatch::None && fires(&claim.binding)
+    });
+    if bound {
+        return false;
+    }
+    let mut focus = KeyFocus::default();
+    focus.editing = root
+        .root()
+        .and_then(|r| r.focus())
+        .is_some_and(|focus| !focus.is::<NshView>());
+    let modifiers = typed_modifiers(key.modifier_state(), key.consumed_modifiers());
+    match keymap.find_typed(root.id(), &text, modifiers, focus, repeat, false) {
+        KeyMatch::Fire(id) => {
+            surface.event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(id, &text),
+            );
+            true
+        }
+        found => found.consumed(),
+    }
+}
+
+/// The text `keyval` types: none for a key that types no character or a
+/// control character (Return, Tab).
+fn typed_text(keyval: gtk::gdk::Key) -> Option<String> {
+    keyval
+        .to_unicode()
+        .filter(|c| !c.is_control())
+        .map(String::from)
+}
+
+/// The modifiers of typed text held as `state`: AltGr typed it when the
+/// layout consumed Control or Alt in making the keyval (`consumed`). The
+/// AltGr key itself is a level shift GDK does not report as either.
+fn typed_modifiers(state: gtk::gdk::ModifierType, consumed: gtk::gdk::ModifierType) -> Modifiers {
+    use gtk::gdk::ModifierType as M;
+    Modifiers {
+        alt_graph: consumed.intersects(M::CONTROL_MASK | M::ALT_MASK),
+        ..crate::input::modifiers(state)
+    }
 }
 
 /// The binding of `claims` (newest first) whose window is `window`, whose
@@ -439,34 +497,31 @@ pub(crate) fn raw(surface: &Surface, event: &gtk::gdk::Event, repeat: bool) -> R
 /// partial one. Within a quality the newest eligible binding is the one, as
 /// before.
 fn pick(
-    claims: &[(gtk::ShortcutTrigger, KeyBinding)],
+    claims: &[Claim],
     window: impl Fn() -> NodeId,
     repeat: bool,
-    eligible: impl Fn(&KeyBinding) -> bool,
+    eligible: impl Fn(&Claim) -> bool,
     matches: impl Fn(&gtk::ShortcutTrigger) -> gtk::gdk::KeyMatch,
 ) -> (RawFire, Option<KeyBinding>) {
     // The newest partial match, kept until no exact match turns up. One
     // pass, no allocation: the hot path is a key press.
     let mut partial = None;
     let mut exact = None;
-    for (trigger, binding) in claims {
-        let quality = matches(trigger);
-        if quality == gtk::gdk::KeyMatch::None
-            || !binding.window.is_none_or(|w| w == window())
-            || !eligible(binding)
-        {
+    for claim in claims {
+        let binding = &claim.binding;
+        if binding.window.is_some_and(|w| w != window()) {
             continue;
         }
-        match quality {
-            gtk::gdk::KeyMatch::Exact => {
+        match matches(&claim.trigger) {
+            gtk::gdk::KeyMatch::Exact if eligible(claim) => {
                 exact = Some(*binding);
                 break;
             }
-            gtk::gdk::KeyMatch::Partial if partial.is_none() => {
+            gtk::gdk::KeyMatch::Partial if partial.is_none() && eligible(claim) => {
                 partial = Some(*binding);
             }
             _ => {}
-        };
+        }
     }
     let Some(binding) = exact.or(partial) else {
         return (RawFire::None, None);
@@ -503,46 +558,28 @@ fn event_root(surface: &Surface, event: &gtk::gdk::Event) -> NshView {
         .unwrap_or_else(|| surface.root.clone())
 }
 
-fn focus_context(surface: &Surface, root: &NshView) -> Option<(bool, bool, Vec<NodeId>)> {
-    let root_widget = root.upcast_ref::<gtk::Widget>();
-    let Some(focus) = root_widget.root().and_then(|r| r.focus()) else {
-        return Some((false, false, Vec::new()));
-    };
-    if !(focus.is_ancestor(root_widget) || &focus == root_widget) {
-        return None;
-    }
-    // A field's text widget, or a hosted widget (a web view).
-    let editing = !focus.is::<crate::view::NshView>();
-    let control = crate::key_focus::is_control(surface, &focus);
-    let path = crate::input::focus_path(surface, root, Some(focus));
-    Some((editing, control, path))
-}
-
-/// A pointer override must be eligible in the same window, focus and phase
-/// as the binding it supersedes.
-fn fires<'a>(
-    surface: &'a Surface,
-    root: &NshView,
-    fallback: bool,
-) -> impl Fn(&KeyBinding) -> bool + use<'a> {
-    let focus = focus_context(surface, root);
+/// Whether a binding fires in this window and focus. Pointer overrides
+/// must meet the same eligibility rules as the binding they supersede.
+fn fires<'a>(surface: &'a Surface, root: &NshView) -> impl Fn(&KeyBinding) -> bool + use<'a> {
+    let focus = root.root().and_then(|r| r.focus());
     let composing = crate::text_input::composing_focused(surface);
+    let in_window = focus
+        .as_ref()
+        .is_none_or(|focus| focus.is_ancestor(root) || focus == root.upcast_ref::<gtk::Widget>());
+    let editing = focus.as_ref().is_some_and(|focus| !focus.is::<NshView>());
+    let control = in_window
+        && !editing
+        && focus
+            .as_ref()
+            .is_some_and(|focus| crate::key_focus::is_control(surface, focus));
     let window = root.id();
     move |binding| {
-        let Some((editing, control, path)) = &focus else {
-            return false;
-        };
-        let eligible = |b: &KeyBinding| {
-            b.window.is_none_or(|w| w == window)
-                && b.fallback == fallback
-                && (b.in_text || !editing)
-                && b.within.is_none_or(|scope| path.contains(&scope))
-                && !skipped(b)
-        };
+        let eligible =
+            |b: &KeyBinding| b.window.is_none_or(|w| w == window) && (b.in_text || !editing);
         !composing
+            && in_window
             && eligible(binding)
             && (!control
-                || *editing
                 || surface
                     .keymap
                     .keymap
@@ -636,6 +673,23 @@ fn trigger(
 
 #[cfg(test)]
 mod tests {
+
+    /// An Edit menu command runs the bindings of the key an app writes for
+    /// it (`mod+c` for Copy, #4177).
+    #[test]
+    fn a_menu_command_is_the_key_its_bindings_name() {
+        use nsh_core::{desktop::MenuRole, keymap::Keystroke, platform::Os};
+        for (role, keys) in [
+            (MenuRole::Copy, "mod+c"),
+            (MenuRole::Cut, "mod+x"),
+            (MenuRole::Paste, "mod+v"),
+            (MenuRole::SelectAll, "mod+a"),
+        ] {
+            let bound = Keystroke::parse(keys, Os::Linux).unwrap();
+            assert_eq!(super::menu_keystroke(role), Some(bound), "{role:?}");
+        }
+        assert_eq!(super::menu_keystroke(MenuRole::About), None);
+    }
     use gtk4 as gtk;
     use nsh_core::{
         ROOT_ID,
@@ -669,6 +723,14 @@ mod tests {
         }
     }
 
+    /// `(trigger, binding)` pairs as [`super::set`] claims them.
+    fn claims(pairs: Vec<(gtk::ShortcutTrigger, KeyBinding)>) -> Vec<super::Claim> {
+        pairs
+            .into_iter()
+            .map(|(trigger, binding)| super::Claim { trigger, binding })
+            .collect()
+    }
+
     /// The lookup a raw view runs: the best match quality first (as
     /// `gtk::ShortcutController` picks), then the newest of the window's,
     /// `pass_through` respected, and a held key's auto-repeat once.
@@ -678,7 +740,7 @@ mod tests {
             // US plus Hebrew: with Hebrew active the physical US `w` types
             // `'`, so `mod+w` is only the layout's Latin-group fallback
             // while `mod+'` is the key the layout really names.
-            let triggers = vec![
+            let triggers = claims(vec![
                 (
                     trigger("<Control>w"),
                     KeyBinding::new(1, stroke("mod+w"), When::Always, false),
@@ -687,7 +749,7 @@ mod tests {
                     trigger("<Control>apostrophe"),
                     KeyBinding::new(2, stroke("mod+'"), When::Always, false),
                 ),
-            ];
+            ]);
             let both = matches([
                 ("<Control>w", gtk::gdk::KeyMatch::Partial),
                 ("<Control>apostrophe", gtk::gdk::KeyMatch::Exact),
@@ -723,7 +785,7 @@ mod tests {
     #[test]
     fn pick_respects_windows_before_match_quality() {
         run(|| {
-            let triggers = vec![
+            let triggers = claims(vec![
                 (
                     trigger("<Control>a"),
                     KeyBinding::new(1, stroke("mod+a"), When::Always, false).in_window(7),
@@ -734,7 +796,7 @@ mod tests {
                         .in_window(ROOT_ID)
                         .passing_through(true),
                 ),
-            ];
+            ]);
             let quality = matches([
                 ("<Control>a", gtk::gdk::KeyMatch::Exact),
                 ("<Control>b", gtk::gdk::KeyMatch::Partial),
@@ -760,7 +822,7 @@ mod tests {
     #[test]
     fn pick_skips_ineligible_bindings() {
         run(|| {
-            let triggers = vec![
+            let triggers = claims(vec![
                 (
                     trigger("<Control>a"),
                     KeyBinding::new(1, stroke("mod+a"), When::Always, false),
@@ -769,12 +831,17 @@ mod tests {
                     trigger("<Control>a"),
                     KeyBinding::new(2, stroke("mod+a"), When::Always, false).passing_through(true),
                 ),
-            ];
+            ]);
             let exact = matches([("<Control>a", gtk::gdk::KeyMatch::Exact)]);
             // The newest binding does not fire here: the older one is the
             // press's.
-            let (fired, binding) =
-                super::pick(&triggers, || ROOT_ID, false, |claim| claim.id == 1, &exact);
+            let (fired, binding) = super::pick(
+                &triggers,
+                || ROOT_ID,
+                false,
+                |claim| claim.binding.id == 1,
+                &exact,
+            );
             assert_eq!(fired, super::RawFire::Consumed);
             assert_eq!(binding.map(|binding| binding.id), Some(1));
             // None eligible: no binding takes the key at all.
@@ -789,10 +856,10 @@ mod tests {
         run(|| {
             // A repeat of an exact binding that fires once: consumed,
             // reported once already.
-            let once = vec![(
+            let once = claims(vec![(
                 trigger("<Control>a"),
                 KeyBinding::new(1, stroke("mod+a"), When::Always, false),
-            )];
+            )]);
             let exact = matches([("<Control>a", gtk::gdk::KeyMatch::Exact)]);
             let (fired, binding) = super::pick(&once, || ROOT_ID, true, |_| true, &exact);
             assert_eq!(fired, super::RawFire::Consumed);
@@ -800,10 +867,10 @@ mod tests {
 
             // A passing binding lets its auto-repeat go on as if it were
             // not there, partial or exact.
-            let passing = vec![(
+            let passing = claims(vec![(
                 trigger("<Control>b"),
                 KeyBinding::new(2, stroke("mod+b"), When::Always, false).passing_through(true),
-            )];
+            )]);
             let partial = matches([("<Control>b", gtk::gdk::KeyMatch::Partial)]);
             let (fired, binding) = super::pick(&passing, || ROOT_ID, true, |_| true, &partial);
             assert_eq!(fired, super::RawFire::None);
@@ -814,10 +881,10 @@ mod tests {
             assert_eq!(binding.map(|binding| binding.id), Some(2));
 
             // A binding that repeats keeps reporting on the repeats.
-            let repeating = vec![(
+            let repeating = claims(vec![(
                 trigger("<Control>c"),
                 KeyBinding::new(3, stroke("mod+c"), When::Always, true),
-            )];
+            )]);
             let exact = matches([("<Control>c", gtk::gdk::KeyMatch::Exact)]);
             let (fired, binding) = super::pick(&repeating, || ROOT_ID, true, |_| true, &exact);
             assert_eq!(fired, super::RawFire::Consumed);
@@ -826,7 +893,7 @@ mod tests {
             // The newest of two equal matches decides, so an older duplicate
             // (which the guard keeps the controller from acting on) never
             // takes the key.
-            let duplicates = vec![
+            let duplicates = claims(vec![
                 (
                     trigger("<Control>a"),
                     KeyBinding::new(4, stroke("mod+a"), When::Always, false).passing_through(true),
@@ -835,11 +902,112 @@ mod tests {
                     trigger("<Control>a"),
                     KeyBinding::new(5, stroke("mod+a"), When::Always, false),
                 ),
-            ];
+            ]);
             let exact = matches([("<Control>a", gtk::gdk::KeyMatch::Exact)]);
             let (fired, binding) = super::pick(&duplicates, || ROOT_ID, false, |_| true, &exact);
             assert_eq!(fired, super::RawFire::Passed, "the newest passes it on");
             assert_eq!(binding.map(|binding| binding.id), Some(4));
+        });
+    }
+
+    /// A keyval's text keeps its case and layout; control characters and
+    /// keys that type none are none.
+    #[test]
+    fn typed_text() {
+        use gtk::gdk::Key;
+        assert_eq!(super::typed_text(Key::A).as_deref(), Some("A"));
+        assert_eq!(super::typed_text(Key::a).as_deref(), Some("a"));
+        assert_eq!(super::typed_text(Key::eacute).as_deref(), Some("\u{e9}"));
+        assert_eq!(
+            super::typed_text(Key::Cyrillic_zhe).as_deref(),
+            Some("\u{436}")
+        );
+        assert_eq!(super::typed_text(Key::Return), None);
+        assert_eq!(super::typed_text(Key::Tab), None);
+        assert_eq!(super::typed_text(Key::Shift_L), None);
+    }
+
+    /// Control or Alt the layout consumed is AltGr; held for a shortcut,
+    /// they stay Control and Alt.
+    #[test]
+    fn typed_modifiers() {
+        use gtk::gdk::ModifierType as M;
+        let held = M::CONTROL_MASK | M::ALT_MASK;
+        let altgr = super::typed_modifiers(held, M::ALT_MASK | M::CONTROL_MASK);
+        assert!(altgr.alt_graph && altgr.ctrl && altgr.alt);
+        let shortcut = super::typed_modifiers(M::CONTROL_MASK, M::empty());
+        assert!(shortcut.ctrl && !shortcut.alt_graph);
+        let shift = super::typed_modifiers(M::SHIFT_MASK, M::SHIFT_MASK);
+        assert!(shift.shift && !shift.alt_graph);
+    }
+
+    #[test]
+    fn pick_defers_eligibility_and_skips_other_windows_before_matching() {
+        run(|| {
+            // Global bindings never resolve the window or focus eligibility on a non-match.
+            let global = claims(vec![(
+                trigger("<Control>a"),
+                KeyBinding::new(1, stroke("mod+a"), When::Always, false),
+            )]);
+            let window_calls = std::cell::Cell::new(0usize);
+            let eligible_calls = std::cell::Cell::new(0usize);
+            let (fired, binding) = super::pick(
+                &global,
+                || {
+                    window_calls.set(window_calls.get() + 1);
+                    ROOT_ID
+                },
+                false,
+                |_| {
+                    eligible_calls.set(eligible_calls.get() + 1);
+                    true
+                },
+                |_| gtk::gdk::KeyMatch::None,
+            );
+            assert_eq!(fired, super::RawFire::None);
+            assert!(binding.is_none());
+            assert_eq!(
+                window_calls.get(),
+                0,
+                "global bindings need no window lookup"
+            );
+            assert_eq!(eligible_calls.get(), 0, "eligibility deferred on non-match");
+
+            // Another window's scoped bindings are rejected before GTK trigger matching
+            // and never evaluate focus eligibility.
+            let scoped = claims(vec![
+                (
+                    trigger("<Control>a"),
+                    KeyBinding::new(2, stroke("mod+a"), When::Always, false).in_window(8),
+                ),
+                (
+                    trigger("<Control>b"),
+                    KeyBinding::new(3, stroke("mod+b"), When::Always, false).in_window(7),
+                ),
+            ]);
+            let match_calls = std::cell::Cell::new(0usize);
+            eligible_calls.set(0);
+            let (fired, binding) = super::pick(
+                &scoped,
+                || 7,
+                false,
+                |_| {
+                    eligible_calls.set(eligible_calls.get() + 1);
+                    true
+                },
+                |_| {
+                    match_calls.set(match_calls.get() + 1);
+                    gtk::gdk::KeyMatch::None
+                },
+            );
+            assert_eq!(fired, super::RawFire::None);
+            assert!(binding.is_none());
+            assert_eq!(
+                match_calls.get(),
+                1,
+                "other window's binding skipped before trigger matching"
+            );
+            assert_eq!(eligible_calls.get(), 0, "eligibility deferred on non-match");
         });
     }
 

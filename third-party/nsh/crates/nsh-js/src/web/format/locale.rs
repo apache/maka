@@ -6,15 +6,18 @@
 //! [`Languages::add`] registers per VM. A language without data resolves
 //! to the next requested one, then the device's, then `en-US`.
 //!
-//! A file holds a language's `numbers` and `dates`, every field present,
-//! and `regions`: by region (`"CH"`; `""` for a tag without one) the fields
-//! of `numbers` and `dates` that differ there, each replacing the
-//! language's.
+//! A file holds a language's `numbers`, `dates`, `lists` (the patterns
+//! `Intl.ListFormat` joins with) and `relative` time patterns, every field
+//! present, and `regions`: by region (`"CH"`; `""` for a tag without one)
+//! the fields of `numbers` and `dates` that differ there, each replacing
+//! the language's.
 
 use std::{collections::HashMap, rc::Rc, sync::OnceLock};
 
 use serde::Deserialize;
 use serde_json::Value;
+
+use super::relative::Relative;
 
 /// What a language (and its region) formats numbers with.
 #[derive(Clone, Debug, Deserialize)]
@@ -94,6 +97,33 @@ pub(crate) struct Names {
     pub(crate) weekdays_short: [String; 7],
 }
 
+/// The patterns `Intl.ListFormat` joins a list with (CLDR's
+/// `listPatterns`), by type and style.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Lists {
+    pub(crate) conjunction: Patterns,
+    pub(crate) disjunction: Patterns,
+    pub(crate) unit: Patterns,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Patterns {
+    pub(crate) long: Joint,
+    pub(crate) short: Joint,
+    pub(crate) narrow: Joint,
+}
+
+/// A list's patterns: the separator's place in the first pair, the pairs
+/// between, the last pair, and a list of two. `{0}` and `{1}` are the
+/// items, in order.
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Joint {
+    pub(crate) start: String,
+    pub(crate) middle: String,
+    pub(crate) end: String,
+    pub(crate) pair: String,
+}
+
 /// A resolved locale: its tag and data (shared: formats keep a clone).
 #[derive(Clone, Debug)]
 pub(crate) struct Locale {
@@ -101,6 +131,8 @@ pub(crate) struct Locale {
     pub(crate) tag: nsh_core::platform::Locale,
     pub(crate) numbers: Rc<Numbers>,
     pub(crate) dates: Rc<Dates>,
+    pub(crate) lists: Rc<Lists>,
+    pub(crate) relative: Rc<Relative>,
 }
 
 /// English's data, built into the runtime.
@@ -186,22 +218,27 @@ impl Languages {
         let value = self.data.get(&lang).unwrap_or_else(|| english());
         // Registered data was read once when added; English is the
         // runtime's own.
-        let (numbers, dates) = read(value, &region)
+        let (numbers, dates, lists, relative) = read(value, &region)
             .or_else(|_| read(english(), &region))
             .expect("English data");
         let locale = Locale {
             tag,
             numbers: Rc::new(numbers),
             dates: Rc::new(dates),
+            lists: Rc::new(lists),
+            relative: Rc::new(relative),
         };
         self.cache.insert(tag, locale.clone());
         locale
     }
 }
 
-/// `data`'s numbers and dates in `region`: the language's, with the
-/// region's fields over them.
-fn read(data: &Value, region: &str) -> Result<(Numbers, Dates), serde_json::Error> {
+/// `data`'s numbers, dates, lists and relative time patterns in `region`:
+/// the language's, with the region's fields over the numbers and dates.
+fn read(
+    data: &Value,
+    region: &str,
+) -> Result<(Numbers, Dates, Lists, Relative), serde_json::Error> {
     let over = data.get("regions").and_then(|r| r.get(region));
     let merged = |key: &str| {
         let mut base = data.get(key).cloned().unwrap_or(Value::Null);
@@ -219,7 +256,9 @@ fn read(data: &Value, region: &str) -> Result<(Numbers, Dates), serde_json::Erro
         numbers.compact_long = numbers.compact_short.clone();
     }
     let dates = Dates::deserialize(merged("dates"))?;
-    Ok((numbers, dates))
+    let lists = Lists::deserialize(data.get("lists").cloned().unwrap_or(Value::Null))?;
+    let relative = Relative::deserialize(data.get("relative").cloned().unwrap_or(Value::Null))?;
+    Ok((numbers, dates, lists, relative))
 }
 
 fn language(tag: &str) -> String {
@@ -303,6 +342,36 @@ mod tests {
                 dates.text.is_some(),
                 "{lang} has no pattern for dates with names"
             );
+        }
+    }
+
+    #[test]
+    fn every_language_joins_lists() {
+        for lang in nsh_i18n::LANGUAGES {
+            let lists = resolve(&[(*lang).to_owned()], "en-US").lists;
+            for (name, patterns) in [
+                ("conjunction", &lists.conjunction),
+                ("disjunction", &lists.disjunction),
+                ("unit", &lists.unit),
+            ] {
+                for (style, joint) in [
+                    ("long", &patterns.long),
+                    ("short", &patterns.short),
+                    ("narrow", &patterns.narrow),
+                ] {
+                    for (part, pattern) in [
+                        ("start", &joint.start),
+                        ("middle", &joint.middle),
+                        ("end", &joint.end),
+                        ("pair", &joint.pair),
+                    ] {
+                        assert!(
+                            pattern.contains("{0}") && pattern.contains("{1}"),
+                            "{lang} has no {name} {style} {part} pattern"
+                        );
+                    }
+                }
+            }
         }
     }
 

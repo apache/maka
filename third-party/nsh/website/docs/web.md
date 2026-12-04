@@ -12,7 +12,7 @@ Build web apps with Native Shell using the same components, styles and applicati
 
 `nsh package --target web` publishes the app as a static site for any web server or CDN ([Publish an app](#publish-an-app)), and `nsh run --target web` runs it in the browser while you edit it ([Develop in the browser](#develop-in-the-browser)). Every live demo on this site uses this web backend.
 
-Published TSX apps use the browser JavaScript engine. Packaging links each app its own runtime, holding only the `nsh/base` components and standard modules the app imports: an app built from the core components downloads about 1.1 MB. Syntax highlighting data loads when code is first highlighted.
+Published TSX apps use the browser JavaScript engine. Packaging links each app its own runtime, holding only the `nsh/base` components and standard modules the app imports: an app built from the core components downloads about 1.2 MB of code with Brotli. Syntax highlighting data loads when code is first highlighted.
 
 ## What runs where
 
@@ -45,7 +45,7 @@ Published apps behave as desktop apps in desktop browsers and as phone apps in p
 - **Addresses**: when the app is the whole page, [`UrlScheme.setUrl(url)`](../modules/nsh.md#urlscheme) sets the address of the current history entry, resolved against the page's address (or the site's `web.base`), and `UrlScheme.url()` reads it. The browser's back button goes back in the app: the stack's pages go back and the address becomes the entry's. An address the user types (a `#fragment`) is an entry of the app's at the pages shown, and a back or forward to an entry of the same pages tells the app the entry's address with [`UrlScheme.on("change")`](../modules/nsh.md#urlschemeonchange). `setUrl(url, { history: "push" })` makes such an entry for an address of the app's own, a tab or a filter.
 - **Touch**: only scroll views pan; the page itself never scrolls, zooms or pulls to refresh under the app, and taps have no delay. In an iframe, swipes the app does not take scroll the embedding page. Drags on views with native pans, pinches and the responder system are the app's.
 - **Accessibility**: `role`, `accessibilityLabel`, `accessibilityHint`, `accessibilityDescription`, `accessibilityState`, `accessibilityValue`, `accessibilityLiveRegion` and `accessibilityElementsHidden` become ARIA; `announce` speaks through a live region and `setAccessibilityFocus` moves the focus there (an input's into its field), or, while the user types in a field, reads the view out and leaves the focus in the field. Views under a dialog or alert are inert.
-- **Selection and menus**: in desktop browsers text is selectable by default, as on a web page, except inside interactive elements (views with press or touch handlers: buttons, pressable rows, tabs) and text with `userSelect: "none"` or `select-none`; dragging the mouse over it selects it, Ctrl/Cmd+C copies it line by line and Ctrl/Cmd+A selects all of the text the selection is in. In phone and tablet browsers only text with `userSelect: "text"` is selectable, as in native apps. The browser's context menu appears only in selectable text and inputs.
+- **Selection and menus**: in desktop browsers text is selectable by default, as on a web page, except inside interactive elements (views with press or touch handlers: buttons, pressable rows, tabs) and text with `userSelect: "none"` or `select-none`; dragging the mouse over it selects it, Ctrl/Cmd+C copies it line by line and Ctrl/Cmd+A selects all of the text the selection is in. In phone and tablet browsers only text with `userSelect: "text"` is selectable, as in native apps. A right click opens the browser's context menu by default. A view can show its own menu with `onContextMenu`.
 
 
 ## Apps with Rust components
@@ -148,7 +148,7 @@ page and files named after their content.
 |---|---|
 | `index.html` | The app's page: its name as the title, the icons, the colors of its `appearance`, a loading indicator, and a message when the app cannot load or start |
 | `manifest.webmanifest` | The name, id, icons and colors browsers install the app with |
-| `nsh.<digest>.js` | The DOM runtime, minified (79 KB, 22.5 KB with brotli) |
+| `nsh.<digest>.js` | The DOM runtime, minified (226 KB, 62 KB with brotli) |
 | `nsh.<digest>.wasm` | The Rust engine, layout and components, plus a Rust app’s own crate. TSX runs in browser JavaScript; packaging links it with only the components and standard modules the app's first screen imports. |
 | `nsh-<name>.<digest>.wasm` | Components, standard modules and shaders the app uses beyond its first screen: downloaded in the background after it shows |
 | `<file>.br`, `<file>.gz` | Each file compressed ahead of time, for hosts that send precompressed files |
@@ -208,8 +208,8 @@ gets the whole runtime, its crates included, in its `nsh.<digest>.wasm`. Measure
 
 | App | Uses | `nsh.<digest>.wasm` | gzip | Brotli |
 |---|---|---|---|---|
-| `examples/counter` | The core components | 3.96 MB | 1.32 MB | 0.97 MB |
-| `examples/gallery` | Every component, `zlib` and shaders | 4.13 MB | 1.36 MB | 1.01 MB |
+| `examples/counter` | The core components | 4.45 MB | 1.53 MB | 1.13 MB |
+| `examples/gallery` | Every component, `zlib` and shaders | 6.03 MB | 1.93 MB | 1.41 MB |
 
 #### One runtime for several apps
 
@@ -226,6 +226,12 @@ Serve them from one place (`--asset-url`) and the browser downloads them once fo
 
 Without the flag each app gets its own runtime, trimmed to what it uses, which is smaller for a site with one app.
 An app with Rust components of its own has its own runtime, and `--shared-runtime` fails for it.
+
+An app's own Rust UI set is linked the same way, component by component
+([Only the components the app imports](./rust.md#only-the-components-the-app-imports)): the components the first screen
+imports are in `nsh.<digest>.wasm`, and those only other screens import come with them. The rest of the set is in
+`nsh.<digest>.wasm` when the first screen imports the set; when only screens loaded later import it, it comes with
+those screens.
 
 ### Deploy it
 
@@ -324,7 +330,7 @@ The output directory holds:
 
 | File | What it is |
 |---|---|
-| `gallery/nsh.<digest>.wasm` | The gallery's runtime, linked for it by `nsh package` (it uses every component and `zlib`: about 11.8 MB, 3.6 MB gzipped) |
+| `gallery/nsh.<digest>.wasm` | The gallery's runtime, linked for it by `nsh package` with what its first screen uses (about 6.0 MB, 1.9 MB gzipped); the components of its other screens, `zlib` and shaders are side modules beside it |
 | `gallery/nsh-syntaxes.<digest>.bin` | The syntaxes the runtime highlights code with, fetched the first time a demo shows code in a language |
 | `nsh-playground.wasm` | The same plus NSH's TSX compiler, for the [playground](#the-playground) (about 8 MB, 2.4 MB gzipped) |
 | `gallery/nsh.<digest>.js` | The DOM runtime (minified): loads the wasm, applies batches, turns input into events |
@@ -424,7 +430,7 @@ const player = await createPlayer(container, {
 player.hostEvent("theme", { dark: true });
 ```
 
-A published app gets its host from `nsh.json`: `web.host` names a JS module in the app's directory, relative to `nsh.json`, that exports `createHost(player)`. `nsh package --target web` copies it into the site as `host.<digest>.js`, and the page runs `createHost` with the player before the app starts; what it returns (or resolves with) must have a `call` function, or the page shows that the app could not be loaded. The player `createHost` receives sends events from then on:
+A published app gets its host from `nsh.json`: `web.host` names a JS module in the app's directory, relative to `nsh.json`, that exports `createHost(player)`. `nsh package --target web` copies it into the site as `host.<digest>.js`, and the page runs `createHost` with the player before the app starts; what it returns (or resolves with) must have a `call` function, or the page shows that the app could not be loaded. The player `createHost` receives sends events from then on, and registers the page's [native components](./native-components.md#registering-on-the-web-javascript) (`player.registerComponent`):
 
 ```json
 {
@@ -601,7 +607,7 @@ The browser decides these, and the web backend follows it:
 
 - **Web views of other sites**: `WebView` is an `<iframe>`. Inline HTML (`html`) gets everything: `onMessage`, `postMessage`, `injectJavaScript`, the injected scripts and load events (it runs with an origin of its own, apart from the page). A page of another site only gets `postMessage` and load events with the URL it was given: browsers hide its navigations, title, history and errors from the page around it, and `userAgent` cannot be set.
 - **Videos with sound that start on their own**: `Video` is a `<video>` with every prop and event, but browsers only start a video with sound after a user gesture (muted videos play).
-- **Native components**: registered native components belong to the native apps that embed NSH; on the web their view stays empty, with a warning in the console.
+- **Native components**: the page registers them by name with `player.registerComponent` ([Registering on the web](./native-components.md#registering-on-the-web-javascript)); a name it does not register leaves its view empty, with a warning in the console.
 - **Platform services**: reading the clipboard (`Clipboard.readText`, also `hasText`) needs a secure context (HTTPS) and may ask the user. Images do not report `onProgress`.
 - **Text shaping details**: line breaking is a subset of UAX #14 (spaces, CJK, hyphens, and the line start and end rules of CJK punctuation: closing marks such as `。`, `，` and `」` stay off the start of a line, opening marks such as `（` and `「` off its end), with no hyphenation and no bidirectional reordering beyond the paragraph direction.
 

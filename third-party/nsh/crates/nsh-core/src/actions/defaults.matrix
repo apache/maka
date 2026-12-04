@@ -1,0 +1,197 @@
+# Every default action and its keys: context | action | macOS | Windows | Linux.
+# Written by `NSH_UPDATE_KEYMAP_MATRIX=1 cargo test -p nsh-core defaults_match_the_matrix`.
+(root) | command::Toggle | cmd+shift+p | ctrl+shift+p | ctrl+shift+p
+Calendar | calendar::Confirm | enter, space | enter, space | enter, space
+Calendar | calendar::NextDay | right | right | right
+Calendar | calendar::NextMonth | pagedown | pagedown | pagedown
+Calendar | calendar::NextWeek | down | down | down
+Calendar | calendar::NextYear | shift+pagedown | shift+pagedown | shift+pagedown
+Calendar | calendar::PreviousDay | left | left | left
+Calendar | calendar::PreviousMonth | pageup | pageup | pageup
+Calendar | calendar::PreviousWeek | up | up | up
+Calendar | calendar::PreviousYear | shift+pageup | shift+pageup | shift+pageup
+Calendar | calendar::WeekEnd | end | end | end
+Calendar | calendar::WeekStart | home | home | home
+Combobox | combobox::Close | escape | escape | escape
+Combobox | combobox::Confirm | enter | enter | enter
+Combobox | combobox::ConfirmInput | cmd+enter | ctrl+enter | ctrl+enter
+Combobox | combobox::SelectNext | down | down | down
+Combobox | combobox::SelectPrevious | up | up | up
+CommandPalette | command::Confirm | enter | enter | enter
+CommandPalette | command::SelectNext | down | down | down
+CommandPalette | command::SelectPrevious | up | up | up
+CommandPalette | overlay::Dismiss | escape | escape | escape
+DataTable | data_table::CancelEdit | escape | escape | escape
+DataTable | data_table::Copy | cmd+c | ctrl+c | ctrl+c
+DataTable | data_table::Edit | enter | enter | enter
+DataTable | data_table::SelectAll | cmd+a | ctrl+a | ctrl+a
+DataTable | data_table::SelectDown | down | down | down
+DataTable | data_table::SelectFirst | cmd+up | ctrl+home | ctrl+home
+DataTable | data_table::SelectLast | cmd+down | ctrl+end | ctrl+end
+DataTable | data_table::SelectLeft | left | left | left
+DataTable | data_table::SelectNextCell | tab | tab | tab
+DataTable | data_table::SelectPageDown | pagedown | pagedown | pagedown
+DataTable | data_table::SelectPageUp | pageup | pageup | pageup
+DataTable | data_table::SelectPreviousCell | shift+tab | shift+tab | shift+tab
+DataTable | data_table::SelectRight | right | right | right
+DataTable | data_table::SelectRowEnd | end | end | end
+DataTable | data_table::SelectRowStart | home | home | home
+DataTable | data_table::SelectUp | up | up | up
+Dialog | dialog::Confirm | enter | enter | enter
+Dialog | overlay::Dismiss | cmd+., escape | escape | escape
+Editor | editor::AddCaretAbove | cmd+alt+up | ctrl+alt+up | ctrl+alt+up
+Editor | editor::AddCaretBelow | cmd+alt+down | ctrl+alt+down | ctrl+alt+down
+Editor | editor::Backspace | backspace, ctrl+h | backspace | backspace
+Editor | editor::Copy | cmd+c | ctrl+c | ctrl+c
+Editor | editor::Cut | cmd+x | ctrl+x | ctrl+x
+Editor | editor::Delete | ctrl+d, delete | delete | delete
+Editor | editor::DeleteLine | cmd+shift+k | ctrl+shift+k | ctrl+shift+k
+Editor | editor::DeleteToLineEnd | cmd+delete, ctrl+k | ctrl+shift+delete | ctrl+shift+delete
+Editor | editor::DeleteToLineStart | cmd+backspace | ctrl+shift+backspace | ctrl+shift+backspace
+Editor | editor::DeleteWordLeft | alt+backspace | ctrl+backspace | ctrl+backspace
+Editor | editor::DeleteWordRight | alt+delete | ctrl+delete | ctrl+delete
+Editor | editor::DocumentEnd | cmd+down | ctrl+end | ctrl+end
+Editor | editor::DocumentStart | cmd+up | ctrl+home | ctrl+home
+Editor | editor::DuplicateLinesDown | alt+shift+down | alt+shift+down | alt+shift+down
+Editor | editor::DuplicateLinesUp | alt+shift+up | alt+shift+up | alt+shift+up
+Editor | editor::ExpandSelection | ctrl+shift+cmd+right | shift+alt+right | shift+alt+right
+Editor | editor::Find | cmd+f | ctrl+f | ctrl+f
+Editor | editor::FindNext | cmd+g | f3 | f3
+Editor | editor::FindPrevious | cmd+shift+g | shift+f3 | shift+f3
+Editor | editor::FindWithSelection | cmd+e | - | -
+Editor | editor::Fold | cmd+alt+[ | ctrl+shift+[ | ctrl+shift+[
+Editor | editor::GoToDefinition | ctrl+cmd+j | f12 | f12
+Editor | editor::Indent | cmd+], tab | ctrl+], tab | ctrl+], tab
+Editor | editor::JoinLines | ctrl+j | ctrl+j | ctrl+j
+Editor | editor::LineEnd | cmd+right, ctrl+e | end | end
+Editor | editor::LineStart | cmd+left, ctrl+a | home | home
+Editor | editor::MatchingBracket | cmd+shift+\ | ctrl+shift+\ | ctrl+shift+\
+Editor | editor::MoveDown | ctrl+n, down | down | down
+Editor | editor::MoveLeft | ctrl+b, left | left | left
+Editor | editor::MoveLinesDown | alt+down | alt+down | alt+down
+Editor | editor::MoveLinesUp | alt+up | alt+up | alt+up
+Editor | editor::MoveRight | ctrl+f, right | right | right
+Editor | editor::MoveUp | ctrl+p, up | up | up
+Editor | editor::Newline | enter, shift+enter | enter, shift+enter | enter, shift+enter
+Editor | editor::NewlineAbove | cmd+shift+enter | ctrl+shift+enter | ctrl+shift+enter
+Editor | editor::NewlineBelow | cmd+enter | ctrl+enter | ctrl+enter
+Editor | editor::Outdent | cmd+[, shift+tab | ctrl+[, shift+tab | ctrl+[, shift+tab
+Editor | editor::Paste | cmd+v | ctrl+v | ctrl+v
+Editor | editor::Redo | cmd+shift+z | ctrl+shift+z, ctrl+y | ctrl+shift+z
+Editor | editor::Rename | ctrl+cmd+e | f2 | f2
+Editor | editor::SelectAll | cmd+a | ctrl+a | ctrl+a
+Editor | editor::SelectAllOccurrences | cmd+shift+l | ctrl+shift+l | ctrl+shift+l
+Editor | editor::SelectDown | shift+down | shift+down | shift+down
+Editor | editor::SelectLeft | shift+left | shift+left | shift+left
+Editor | editor::SelectLine | cmd+l | ctrl+l | ctrl+l
+Editor | editor::SelectNextOccurrence | cmd+d | ctrl+d | ctrl+d
+Editor | editor::SelectRight | shift+right | shift+right | shift+right
+Editor | editor::SelectToDocumentEnd | cmd+shift+down | ctrl+shift+end | ctrl+shift+end
+Editor | editor::SelectToDocumentStart | cmd+shift+up | ctrl+shift+home | ctrl+shift+home
+Editor | editor::SelectToLineEnd | cmd+shift+right | shift+end | shift+end
+Editor | editor::SelectToLineStart | cmd+shift+left | shift+home | shift+home
+Editor | editor::SelectUp | shift+up | shift+up | shift+up
+Editor | editor::SelectWordLeft | alt+shift+left | ctrl+shift+left | ctrl+shift+left
+Editor | editor::SelectWordRight | alt+shift+right | ctrl+shift+right | ctrl+shift+right
+Editor | editor::ShowCodeActions | cmd+. | ctrl+. | ctrl+.
+Editor | editor::ShrinkSelection | ctrl+shift+cmd+left | shift+alt+left | shift+alt+left
+Editor | editor::SingleSelection | escape | escape | escape
+Editor | editor::SplitSelectionIntoLines | shift+alt+i | shift+alt+i | shift+alt+i
+Editor | editor::SubwordLeft | ctrl+alt+left | alt+left | alt+left
+Editor | editor::SubwordRight | ctrl+alt+right | alt+right | alt+right
+Editor | editor::ToggleBlockComment | shift+alt+a | shift+alt+a | shift+alt+a
+Editor | editor::ToggleComment | cmd+/ | ctrl+/ | ctrl+/
+Editor | editor::TransposeChars | ctrl+t | - | -
+Editor | editor::Undo | cmd+z | ctrl+z | ctrl+z
+Editor | editor::UndoSelection | cmd+u | - | -
+Editor | editor::Unfold | cmd+alt+] | ctrl+shift+] | ctrl+shift+]
+Editor | editor::WordLeft | alt+left | ctrl+left | ctrl+left
+Editor | editor::WordRight | alt+right | ctrl+right | ctrl+right
+Editor && completing | completion::Confirm | enter, tab | enter, tab | enter, tab
+Editor && completing | completion::Dismiss | escape | escape | escape
+Editor && completing | completion::SelectNext | ctrl+n, down | down | down
+Editor && completing | completion::SelectPageDown | pagedown | pagedown | pagedown
+Editor && completing | completion::SelectPageUp | pageup | pageup | pageup
+Editor && completing | completion::SelectPrevious | ctrl+p, up | up | up
+EmojiPicker | emoji_picker::Confirm | enter, space | enter, space | enter, space
+EmojiPicker | emoji_picker::SelectDown | down | down | down
+EmojiPicker | emoji_picker::SelectFirst | home | home | home
+EmojiPicker | emoji_picker::SelectLast | end | end | end
+EmojiPicker | emoji_picker::SelectNext | right | right | right
+EmojiPicker | emoji_picker::SelectPageDown | pagedown | pagedown | pagedown
+EmojiPicker | emoji_picker::SelectPageUp | pageup | pageup | pageup
+EmojiPicker | emoji_picker::SelectPrevious | left | left | left
+EmojiPicker | emoji_picker::SelectUp | up | up | up
+EmojiPicker | overlay::Dismiss | escape | escape | escape
+Listbox | listbox::Confirm | enter, space | enter, space | enter, space
+Listbox | listbox::SelectAll | cmd+a | ctrl+a | ctrl+a
+Listbox | listbox::SelectFirst | cmd+up, home | home | home
+Listbox | listbox::SelectLast | cmd+down, end | end | end
+Listbox | listbox::SelectNext | down | down | down
+Listbox | listbox::SelectPageDown | pagedown | pagedown | pagedown
+Listbox | listbox::SelectPageUp | pageup | pageup | pageup
+Listbox | listbox::SelectPrevious | up | up | up
+Menu | menu::CloseSubmenu | left | left | left
+Menu | menu::Confirm | enter, space | enter, space | enter, space
+Menu | menu::OpenSubmenu | right | right | right
+Menu | menu::SelectFirst | home | home | home
+Menu | menu::SelectLast | end | end | end
+Menu | menu::SelectNext | down | down | down
+Menu | menu::SelectPageDown | pagedown | pagedown | pagedown
+Menu | menu::SelectPageUp | pageup | pageup | pageup
+Menu | menu::SelectPrevious | up | up | up
+Menu | overlay::Dismiss | escape | escape | escape
+MenuBar | menu_bar::Open | down, enter, space | down, enter, space | down, enter, space
+MenuBar | menu_bar::SelectNext | right | right | right
+MenuBar | menu_bar::SelectPrevious | left | left | left
+MenuBar | overlay::Dismiss | escape | escape | escape
+NumberInput | number_input::Decrement | down | down | down
+NumberInput | number_input::Increment | up | up | up
+NumberInput | number_input::PageDecrement | pagedown | pagedown | pagedown
+NumberInput | number_input::PageIncrement | pageup | pageup | pageup
+Popover | overlay::Dismiss | escape | escape | escape
+RichEditor | rich_text::Indent | tab | tab | tab
+RichEditor | rich_text::InsertLink | cmd+k | ctrl+k | ctrl+k
+RichEditor | rich_text::Outdent | shift+tab | shift+tab | shift+tab
+RichEditor | rich_text::Redo | cmd+shift+z | ctrl+shift+z | ctrl+shift+z
+RichEditor | rich_text::ToggleBold | cmd+b | ctrl+b | ctrl+b
+RichEditor | rich_text::ToggleCode | cmd+e | ctrl+e | ctrl+e
+RichEditor | rich_text::ToggleItalic | cmd+i | ctrl+i | ctrl+i
+RichEditor | rich_text::ToggleStrikethrough | cmd+shift+x | ctrl+shift+x | ctrl+shift+x
+RichEditor | rich_text::ToggleUnderline | cmd+u | ctrl+u | ctrl+u
+RichEditor | rich_text::Undo | cmd+z | ctrl+z | ctrl+z
+Select | select::Close | escape | escape | escape
+Select | select::Open | enter, space | enter, space | enter, space
+Select | select::SelectNext | down | down | down
+Select | select::SelectPrevious | up | up | up
+Sheet | overlay::Dismiss | escape | escape | escape
+Slider | slider::Decrement | down, left | down, left | down, left
+Slider | slider::Increment | right, up | right, up | right, up
+Slider | slider::PageDecrement | pagedown | pagedown | pagedown
+Slider | slider::PageIncrement | pageup | pageup | pageup
+Slider | slider::ToMax | end | end | end
+Slider | slider::ToMin | home | home | home
+Tabs | tabs::SelectFirst | home | home | home
+Tabs | tabs::SelectLast | end | end | end
+Tabs | tabs::SelectNext | cmd+shift+], right | ctrl+tab, right | ctrl+tab, right
+Tabs | tabs::SelectPrevious | cmd+shift+[, left | ctrl+shift+tab, left | ctrl+shift+tab, left
+TextField | text::Copy | cmd+c | ctrl+c | ctrl+c
+TextField | text::Cut | cmd+x | ctrl+x | ctrl+x
+TextField | text::Paste | cmd+v | ctrl+v | ctrl+v
+TextField | text::Redo | cmd+shift+z | ctrl+shift+z, ctrl+y | ctrl+shift+z
+TextField | text::SelectAll | cmd+a | ctrl+a | ctrl+a
+TextField | text::Undo | cmd+z | ctrl+z | ctrl+z
+TimeField | time_field::Decrement | down | down | down
+TimeField | time_field::FocusNext | right, tab | right, tab | right, tab
+TimeField | time_field::FocusPrevious | left, shift+tab | left, shift+tab | left, shift+tab
+TimeField | time_field::Increment | up | up | up
+Tooltip | overlay::Dismiss | escape | escape | escape
+Tree | tree::Collapse | left | left | left
+Tree | tree::Confirm | enter, space | enter, space | enter, space
+Tree | tree::Expand | right | right | right
+Tree | tree::SelectFirst | cmd+up, home | home | home
+Tree | tree::SelectLast | cmd+down, end | end | end
+Tree | tree::SelectNext | down | down | down
+Tree | tree::SelectPageDown | pagedown | pagedown | pagedown
+Tree | tree::SelectPageUp | pageup | pageup | pageup
+Tree | tree::SelectPrevious | up | up | up

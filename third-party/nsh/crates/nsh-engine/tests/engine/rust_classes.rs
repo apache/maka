@@ -1095,7 +1095,12 @@ fn a_prop_that_fails_at_the_first_render_keeps_its_default_and_the_app_mounts() 
     let (texts, items) = mounted(&rx, 500);
     // A warning, as a host element's bad value: everything mounts, the
     // prop at its default, the others set; a valid value later applies.
-    assert_eq!(texts, ["before", "level 0", "after", "level 3"]);
+    // The first batch's texts, in no set order among their views, then the
+    // valid value.
+    let mut first = texts[..texts.len().min(3)].to_vec();
+    first.sort();
+    assert_eq!(first, ["after", "before", "level 0"]);
+    assert_eq!(texts[3..], ["level 3"]);
     assert!(items.contains("gauge"), "{items}");
 }
 

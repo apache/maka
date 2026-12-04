@@ -180,7 +180,12 @@ fn check_marks(source: &str) {
                     let has_tick = (width - 24..width)
                         .filter(|x| {
                             let pixel = &frame.pixels()[(y * width + x) * 4..][..3];
-                            pixel[0] >= 35 && pixel[0] <= 55 && pixel[1] >= 36 && pixel[2] >= 39
+                            pixel[0] >= 35
+                                && pixel[0] <= 55
+                                && pixel[1] >= 36
+                                && pixel[1] <= 58
+                                && pixel[2] >= 39
+                                && pixel[2] <= 65
                         })
                         .count()
                         >= 3;

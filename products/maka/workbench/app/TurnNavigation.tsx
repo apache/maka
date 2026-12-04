@@ -245,16 +245,16 @@ function NavigationMark(props: {
     keyboard = false;
   };
   const popup = signal<ViewRef | null>(null);
+  const popupFocused = signal(false);
   effect(() => {
-    const node = popup();
-    if (node && opened())
+    if (popupFocused() && opened())
       return keymap.bind(
         'escape',
         () => {
           close();
           trigger?.focus();
         },
-        { within: node, when: 'always' },
+        { when: 'always' },
       );
   });
   const showPreview = () => {
@@ -373,9 +373,15 @@ function NavigationMark(props: {
             onMouseEnter={keep}
             onMouseLeave={leave}
             focusable={!!props.sections && !props.sections.items(props.item().turnKey).length}
+            onFocusIn={() => popupFocused.set(true)}
+            onFocusOut={() => popupFocused.set(false)}
             ref={(node) => {
               popup.set(node);
-              if (keyboard && !props.sections?.items(props.item().turnKey).length) node.focus();
+              if (keyboard && !props.sections?.items(props.item().turnKey).length) {
+                popupFocused.set(true);
+                node.focus();
+              }
+              cleanup(() => popupFocused.set(false));
             }}
             style={{ gap: 6 }}
           >
@@ -389,7 +395,10 @@ function NavigationMark(props: {
                 }}
                 firstRef={(node) => {
                   firstHeading = node;
-                  if (keyboard) node.focus();
+                  if (keyboard) {
+                    popupFocused.set(true);
+                    node.focus();
+                  }
                 }}
               />
             </If>

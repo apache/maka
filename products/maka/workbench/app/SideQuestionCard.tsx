@@ -19,6 +19,7 @@
 
 import {
   cleanup,
+  effect,
   createAnimatedValue,
   keymap,
   signal,
@@ -28,6 +29,7 @@ import {
   type JSX,
 } from 'nsh';
 import { Input } from 'nsh/base';
+import { hasOpenModalSurface } from './ModalDialog';
 import type { AgentSession, QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
 import {
   hasComposerContent,
@@ -182,8 +184,11 @@ export function SideAskCard(props: {
   const text = signal('');
   const asking = signal(false);
   const failure = signal('');
-  let unbind: (() => void) | undefined;
-  cleanup(() => unbind?.());
+  const focused = signal(false);
+  effect(() => {
+    if (focused() && !hasOpenModalSurface())
+      return keymap.bind('escape', () => props.close(), { when: 'always' });
+  });
   const ask = () => {
     const question = text().trim();
     if (asking() || question === '') return;
@@ -195,14 +200,7 @@ export function SideAskCard(props: {
     });
   };
   return (
-    <View
-      ref={(node) => {
-        unbind?.();
-        unbind = node
-          ? keymap.bind('escape', () => props.close(), { when: 'always', within: node })
-          : undefined;
-      }}
-    >
+    <View onFocusIn={() => focused.set(true)} onFocusOut={() => focused.set(false)}>
       <SideHeader title={() => ''} close={props.close} />
       <If when={props.quotes.length > 0}>
         <View style={{ paddingTop: INSET, paddingHorizontal: INSET }}>

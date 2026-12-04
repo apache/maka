@@ -71,6 +71,21 @@ test("the environment serves every export of nsh/device and nsh/accessibility", 
   }
 });
 
+test("the input modality is the engine's, none before any input", () => {
+  const { env, writes } = environment();
+  assert.equal(env.api.inputModality(), null);
+  env.setInputModality("pointer");
+  assert.equal(env.modules["nsh/device"].inputModality(), "pointer");
+  env.setInputModality("keyboard");
+  assert.equal(env.api.inputModality(), "keyboard");
+  // A report of the same input writes nothing; the environment leaves it.
+  env.setInputModality("keyboard");
+  env.update(engine());
+  assert.equal(env.api.inputModality(), "keyboard");
+  assert.deepEqual(writes.slice(0, 2), ["pointer", "keyboard"]);
+  assert.equal(writes.filter(value => value === "keyboard").length, 1);
+});
+
 test("the browser reports no system wakes", () => {
   const { env } = environment();
   assert.equal(env.api.wakeCount(), 0);

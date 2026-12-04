@@ -54,6 +54,7 @@ function RecycledRows() {
     query,
     queryPlaceholder: () => 'Search skills…',
     queryComposing: () => false,
+    queryFocused: signal(false),
     queryInput: () => {},
     querySelection: () => {},
     queryComposition: () => {},

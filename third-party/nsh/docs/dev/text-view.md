@@ -57,6 +57,14 @@ colored with the theme's tokens; the app restyles each part over it.
   (`footnoteLabel`), code block and table action bars (`codeBlockHeader`, `renderTableActions`), and terminal borders /
   rules — carries `userSelect: "none"` (`Cx::chrome`, applied before part styles so apps can still override it), keeping
   selections, copies and `selectedText` aligned with `Document::plain_text()`.
+- **Long, settled lists** (`Cx::deferred_list`): always on, no prop. A top-level list with at least 96 items in a
+  view that is not streaming starts each run of 16 plain paragraph items as a single selectable text, laid out with
+  the rows' indent and the gaps between them so showing the rows moves little. A one-cell list in the parent
+  viewport's overscan asks for the original rows at the next frame (not in the render). Which runs a row has shown
+  is kept by the row (`ShownRuns`, made in the row's scope), so a render of it again (a prop, a theme) keeps them.
+  First and last items are always present as selection endpoints. Links, controls, attachments and nested blocks are
+  made eagerly in their runs; a streaming caret, classes or part styles that can change what a selection copies use
+  the ordinary list. Terminal and streaming views use the ordinary list too.
 - **Tables** (`Cx::table`) lay out as gpui-kit's: columns fit their content when there is room, shrink (their cells
   wrapping) down to a floor per column when the view is narrower, and below the floors the table scrolls horizontally
   (`tableScroll`; `tableScrollbar` hides its indicator, as `codeBlockScrollbar` a code block's). The cells are one CSS grid, so columns line up across rows: each column is a `minmax(<floor>,
@@ -266,6 +274,10 @@ and the blocks before it are the ones made earlier. With or without `options.str
 `Parser::markdown` makes of the whole text, which stays the reference (the module's tests read every prefix of their
 documents both ways, in steps of several sizes, and random documents).
 
+Rust apps that edit the `Document` before showing it read their text with a `text_view::MarkdownStream`, which
+keeps the same state: `MarkdownStream::new(parser)`, then `stream.update(source)` with the whole text on every change.
+It returns an owned `Document`, copying the blocks the stream still holds.
+
 The boundary moves to the start of a line when all of these hold:
 
 - the line before it is blank, and the scans that read lines with a state of their own are there in the state they
@@ -305,6 +317,18 @@ first set, a replaced text, and every update while nothing is kept) is the whole
 is converted as it is, footnotes too. A definition that arrives in a tail drops what was kept and has the whole
 text read from its start, in that update and the ones after it.
 
+A text read whole for its definitions keeps where each of its top-level blocks came from (`Edit`), so a text that
+replaces a part of it (an edit in a preview or an editor, not more text at its end) is read around what changed: the
+top-level blocks from the last paragraph and blank line before the first change to the first paragraph and blank line
+after the last one, parsed with the document's definitions after them, as a part a container cut apart is read. The
+blocks before and after are kept (shared, compared by pointer) when nothing they depend on changed: the region
+defines nothing, before or after the edit; its headings have the same texts, so the anchors after it stay; it
+refers to the same footnotes in the same order, so their numbers stay. Its anchors and footnote numbers continue
+those before it. Any of that not holding, an HTML block or a definition below the top level in the text, has the
+whole text read, as before. A 40 KB text whose one word changes reads a few hundred bytes plus its definitions;
+what is left grows with the document is the edit's copy of its block list and the scans that find the change
+(`performance.md` "`TextView` edits").
+
 So that the tail is not read first, only for its tree to be dropped, a tail with a line that looks like a
 definition is not read at all (`may_define`): outside fenced code, where a block can start (after a blank line,
 code, a heading or a rule, at an item's or an interrupting quote's start; a footnote's anywhere), a label and a
@@ -314,14 +338,30 @@ text, with the same document. It is narrow on purpose. `]:` is all over code and
 `[12:00]: build started`, a list of sources under a paragraph's first line), and taking any `]:` for a definition
 reads every such reply whole on each update.
 
-A reply that ends in one large block (a long table, list or code block) has that block after the boundary, so it
-is the part parsed again on each update: the blocks before it are still kept. So is a reply with no paragraph for a
-long stretch (lists, quotes or code one after another): the boundary stays after its last paragraph.
+A strict top-level GFM pipe table has a second boundary at its last complete row: its header and delimiter are
+unindented and every later line starts with an explicit pipe, no other block follows it, and it has no `$` or
+private preprocessing marker. Since every such line is necessarily a row of the same table, bounded groups of rows
+are parsed with the same header and delimiter by the normal GFM parser and stitched; while the table grows, the
+repaired source through the last complete row is compared and only the mutable suffix is read again. Escaped pipes,
+inline code, links, missing and extra cells and alignment remain markdown-rs's decisions. Lazy rows, indentation,
+a blank line or block after the table, nesting, definitions, plugins, `$` and any edit before the suffix use the
+general path. Regular grids keep the mounted cells of preceding rows and their column width floors. Editing the
+widest row can shrink the grid.
+
+A strict top-level fenced code block has a checkpoint at its last complete line. Its opening line is still parsed
+by markdown-rs once, so info and meta strings, character references, the `math` conversion and language
+extensions remain its decisions; completed content lines are literal and need only their opening indentation
+stripped. A closing fence and blank lines after it can enter the checkpoint, but any other block after the closer,
+tab-expanded indentation, a byte-order mark or private preprocessing character, plugins and edits before the
+suffix use the general path. Lists and fenced code outside this strict shape (nested in a container, for example)
+still use the outer boundary after the last paragraph.
 
 A long text given at once (a file opened, a reply shown whole) is read the same way, a part at a time
 (`parse_long`), because one parse of a whole text grows faster than the text does. The document is the one a single
-parse makes, and the module's tests hold the two to each other. A text the boundary cannot cross (one long table,
-list or code block) is read about as fast as by one parse; a text with definitions is read whole.
+parse makes, and the module's tests hold the two to each other. A strict table's row fragments and a strict fenced
+block's completed lines keep those long blocks near linear too; a text the boundary cannot cross (one long list or
+a non-strict or plugin-read code block) is read about as fast as by one parse, and a text with definitions is read
+whole.
 
 ## HTML
 
@@ -350,7 +390,7 @@ blocks are one blank row apart and nothing trails the last (`shown_before` skips
 rule); headings drop their `#` marks and take their level's color in bold,
 with a `─` rule under h1 only (`terminal_heading`); a quote is `▎` in the accent before muted text; code blocks and
 formulas are bands as wide as their longest line plus a Cell each side (`terminal_band`), a code block under its
-language label; an alert is one band across the body text's width, its icon and text a Cell in, and keeps a `│` in its
+language label (none with `codeBlockLanguageLabel` off, where the app names the language around the view); an alert is one band across the body text's width, its icon and text a Cell in, and keeps a `│` in its
 tint where the terminal draws no bands; tables fit the view by narrowing their widest column, never below
 `MIN_COLUMN` Cells (`fit_columns`, cached in one `computed` from the table's laid-out width, with cells and rules
 borrowing its column widths through `Memo::with`), their cells wrapping with the sides as tall as the row
@@ -379,8 +419,8 @@ module, which has everything.
   parses the blocks since the last paragraph, not the text before them (about 0.04 ms for a typical reply, at 20 KB
   as at 40 KB), and compares the kept blocks by pointer. What still grows with the document is the pass over its
   blocks: a pointer copied and compared per block in the document's and the rows' memos, then `Each`'s own pass over
-  its rows and the commit (`nsh-core`), about 1.2 µs a block in all (0.8 ms an update at 640 blocks). And the last
-  block itself: a reply ending in a 400-row table parses and shows that table again on each update. Replaced text,
+  its rows and the commit (`nsh-core`), about 1.2 µs a block in all (0.8 ms an update at 640 blocks).
+  Eligible streaming tables also reuse parsed and mounted rows. Replaced text,
   definitions, containers and MDX are parsed whole on each change; with plugins each change reads the text from its
   start, in parts when it is long. Baselines: `performance.md` "`TextView` streaming".
 - A long text given at once is read in parts ("Reading only what can change"), with plugins too: 1.9 MB of short

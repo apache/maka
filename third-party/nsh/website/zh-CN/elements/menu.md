@@ -21,12 +21,14 @@ iPad 跟随 UIKit 的水平尺寸类别，与系统自己的菜单一致：窗�
 - 浏览器和 Linux 上用键盘，在触发元素下方打开；
 - macOS 和 Windows 上由读屏软件打开。
 
-在获得焦点的触发元素上按 Return、Space 或 Down 键打开菜单时，键盘焦点落在第一个可用的条目上；按 Up 键打开时落在最后一个上，之后用方向键在条目间移动。按压打开时不聚焦任何条目；在弹出层中，之后按 Down 或 Home 键聚焦第一个可用的条目，按 Up 或 End 键聚焦最后一个，菜单外的输入框仍在编辑时也一样（比如触发元素旁的搜索框）；菜单里的输入框保留自己的方向键。Page Down 移到视图里最后一个可用的条目，Page Up 移到第一个，每次翻一屏，到头停住（`MenuList` 也一样，见[长列表](#长列表)）。在弹出层中，指针移到某个条目上时它获得键盘焦点，按键从指针下的条目接着走；给条目的 `focus:` 状态设和 `hover:` 一样的样式。在弹出层中按一个字母或数字，焦点跳到下一个文字（或 `accessibilityLabel`）以它开头的可用条目，与 `Select` 的列表一样：连按同一个字母在这些条目之间轮转，短时间内连续打几个字母按前缀匹配。它们只作用于焦点所在的那一级菜单或子菜单；菜单里的输入框照常接收字母；跳到视图外的条目会把它滚进来。
+在获得焦点的触发元素上按 Return、Space 或 Down 键打开菜单时，键盘焦点落在第一个可用的条目上；按 Up 键打开时落在最后一个上，之后用方向键在条目间移动。按压打开时不聚焦任何条目；之后按 Down 或 Home 键聚焦第一个可用的条目，按 Up 或 End 键聚焦最后一个，菜单外的输入框仍在编辑时也一样（比如触发元素旁的搜索框）；在 sheet 中用硬件键盘时，它们作用于 sheet 正显示的条目；菜单里的输入框保留自己的方向键。Page Down 移到视图里最后一个可用的条目，Page Up 移到第一个，每次翻一屏，到头停住（`MenuList` 也一样，见[长列表](#长列表)）。在弹出层中，指针移到某个条目上时它获得键盘焦点，按键从指针下的条目接着走；给条目的 `focus:` 状态设和 `hover:` 一样的样式。在弹出层中按一个字母或数字，焦点跳到下一个文字（或 `accessibilityLabel`）以它开头的可用条目，与 `Select` 的列表一样：连按同一个字母在这些条目之间轮转，短时间内连续打几个字母按前缀匹配，其间的 Space 也算在内。它们只作用于焦点所在的那一级菜单或子菜单；菜单里的输入框照常接收字母；跳到视图外的条目会把它滚进来。
 在弹出层和终端中，在 `Submenu` 的条目上按 Right、Return 或 Space 键打开它，键盘焦点落在它第一个可用的条目上；在它的条目上按 Left 键或按 Escape 键关闭它，焦点回到它的条目上。指针打开的子菜单，在方向键把焦点移到所在菜单的另一个条目时关闭。
 
 ```tsx tabs
-import { Text, View } from "nsh";
+import { Image, Text, View } from "nsh";
 import { Menu, MenuItem, MenuSeparator, Submenu } from "nsh/base";
+import chevronLeft from "./icons/chevron-left.svg"; // Lucide chevron-left
+import chevronRight from "./icons/chevron-right.svg"; // Lucide chevron-right
 
 function Item(props: { label: string; onSelect: () => void }) {
   return (
@@ -48,8 +50,18 @@ function FileMenu() {
       <Item label="Open…" onSelect={openFile} />
       <MenuSeparator class="my-1 h-px bg-gray-200" />
       <Submenu
-        trigger={<View class="px-3 py-2"><Text>Share ›</Text></View>}
-        back={<View class="px-3 py-2"><Text>‹ Back</Text></View>}
+        trigger={
+          <View class="flex-row items-center justify-between gap-2 px-3 py-2">
+            <Text>Share</Text>
+            <Image src={chevronRight} class="size-4 tint-muted-foreground" />
+          </View>
+        }
+        back={
+          <View class="flex-row items-center gap-2 px-3 py-2">
+            <Image src={chevronLeft} class="size-4 tint-muted-foreground" />
+            <Text>Back</Text>
+          </View>
+        }
       >
         <Item label="Mail" onSelect={mail} />
         <Item label="Copy link" onSelect={copyLink} />
@@ -60,8 +72,16 @@ function FileMenu() {
 ```
 
 ```rust tabs
-use nsh_base::{menu, menu_item, menu_separator, submenu};
+use nsh_base::{menu, menu_item, menu_separator, submenu, theme};
 use nsh_core::prelude::*;
+
+// Lucide chevron-right and chevron-left, in the crate's assets/icons.
+const CHEVRON_RIGHT: ImageAsset = asset!("icons/chevron-right.svg");
+const CHEVRON_LEFT: ImageAsset = asset!("icons/chevron-left.svg");
+
+fn icon(src: ImageAsset) -> impl IntoElement {
+    image(src).size(px(16.0)).tint_color(move || theme().muted_foreground)
+}
 
 fn item(label: &'static str, on_select: impl Fn() + 'static) -> impl IntoElement {
     menu_item()
@@ -81,8 +101,27 @@ fn file_menu() -> impl IntoElement {
         .child(menu_separator().h(px(1.0)).my_1().bg(rgb(0xe5e7eb)))
         .child(
             submenu()
-                .trigger(view().px_3().py_2().child(text("Share ›")))
-                .back(view().px_3().py_2().child(text("‹ Back")))
+                .trigger(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .child(text("Share"))
+                        .child(icon(CHEVRON_RIGHT)),
+                )
+                .back(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap_2()
+                        .px_3()
+                        .py_2()
+                        .child(icon(CHEVRON_LEFT))
+                        .child(text("Back")),
+                )
                 .child(item("Mail", || log::info!("mail")))
                 .child(item("Copy link", || log::info!("link"))),
         )
@@ -226,6 +265,54 @@ fn view_menu(sidebar: Signal<bool>, sort: Signal<&'static str>) -> impl IntoElem
 ```
 
 放在末端的标记则写在内容里，在条目上加 `group`，用 `group-checked:` 类设置它的样式。
+
+<a id="destructive-items"></a>
+
+## 破坏性条目
+
+删除、移除、停止这类操作的条目设置 `destructive`。条目会带上 `data-destructive` 属性，`data-destructive:` 类随之生效（例如标签用主题的 `destructive` 颜色、高亮带一层浅色）；在条目上加 `group`，图标可以用 `group-data-destructive:` 跟随。外观仍由应用决定，和其他状态一样；屏幕阅读器把它当作普通条目读出，所以标签要写清楚做什么（“删除”，而不是“确定”）。
+
+```tsx tabs
+import { Image, Text } from "nsh";
+import { MenuItem } from "nsh/base";
+import trash from "./icons/trash.svg"; // Lucide trash-2
+
+<MenuItem
+  destructive
+  onSelect={remove}
+  class="group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 data-destructive:text-destructive data-destructive:hover:bg-destructive/10 data-destructive:focus:bg-destructive/10"
+>
+  <Image src={trash} class="size-4 tint-muted-foreground group-data-destructive:tint-destructive" />
+  <Text>Delete</Text>
+</MenuItem>
+```
+
+```rust tabs
+use nsh_base::menu_item;
+use nsh_core::prelude::*;
+
+// Lucide trash-2, in the crate's assets/icons.
+const TRASH: ImageAsset = asset!("icons/trash.svg");
+
+fn delete_item(on_select: impl Fn() + 'static) -> impl IntoElement {
+    menu_item()
+        .destructive(true)
+        .on_select(on_select)
+        .app_class(Some(SharedString::from(
+            "group flex-row items-center gap-2 rounded-md px-3 py-2 hover:bg-gray-100 focus:bg-gray-100 \
+             data-destructive:text-destructive data-destructive:hover:bg-destructive/10 \
+             data-destructive:focus:bg-destructive/10",
+        )))
+        .child(
+            image(TRASH)
+                .size(px(16.0))
+                .app_class(Some(SharedString::from("tint-muted-foreground group-data-destructive:tint-destructive"))),
+        )
+        .child(text("Delete"))
+}
+```
+
+破坏性条目放在最后、分隔线之后，避免在选其他条目时误选。系统菜单的 `MenuButtonItem` 有自己的 `destructive`（见下文 MenuButton 一节）。
 
 <a id="entrance-and-exit"></a>
 
@@ -438,6 +525,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 |---|---|---|---|---|
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 不可选择；`disabled:` 样式生效。 |
 | `checked` | `.checked(..)` | `boolean` | 无 | 是否勾选，设置后它就是可勾选的条目；值由应用持有。 |
+| `destructive` | `.destructive(..)` | `boolean` | `false` | 破坏性操作：`data-destructive:` 类生效（见[破坏性条目](#destructive-items)）。 |
 | `checkedStyle` | `.checked_style(..)` | `StyleProp<ViewStyle>` | 无 | 勾选时的样式，与 `checked:` 类相同。 |
 | `role` | `.role(..)` | `AccessibilityRole` | 有 `checked` 时为 `"menuitemcheckbox"`，否则为 `"menuitem"` | 它对屏幕阅读器而言是什么；一组选项中的一个用 `"menuitemradio"`。 |
 | `indicatorClass`、`indicatorStyle` | `.indicator_class(..)`、`.indicator_style(..)` | `string`、`StyleProp<ViewStyle>` | 无 | 指示部件，位于内容之前；它的 `checked:` 和 `disabled:` 类跟随条目。 |
@@ -445,7 +533,7 @@ import { ContextMenu, MenuItem } from "nsh/base";
 | `closeOnSelect` | `.close_on_select(..)` | `boolean` | `true` | 选择它会关闭菜单。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 内容不足以说明时，屏幕阅读器读出的文字。 |
 | `accessibilityDescription` | `.accessibility_description(..)` | `string` | 无 | 名称之外的说明，屏幕阅读器在名称之后读出：例如这个选项做什么。 |
-| `children`、`class`、`style` | `.child(..)`、样式方法 | | 无 | 它的内容和外观，支持 `hover:`、`active:` 和 `checked:` 状态。 |
+| `children`、`class`、`style` | `.child(..)`、样式方法 | | 无 | 它的内容和外观，支持 `hover:`、`active:`、`checked:` 和 `data-destructive:` 状态。 |
 
 ### Submenu
 

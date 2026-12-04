@@ -22,7 +22,9 @@
 //!
 //! Texts that are leaves (#2066) moved, added, removed and cleared within
 //! one parent keep their layers in the children's order, and the list the
-//! parent reads them from in the same order (`leaf_order`).
+//! parent reads them from in the same order (`leaf_order`). A leaf whose
+//! box changes size but not its line keeps its picture as a text with a
+//! view does, never stretched into the new box (`leaf_keeps_picture`).
 //! `NSH_LEAF_BENCH_ONLY=1` times mounting, reversing, prepending to and
 //! clearing 1 000, 4 000 and 8 000 such leaves (`leaf_bench`;
 //! `NSH_LEAF_SIZES=8000` picks sizes).
@@ -49,11 +51,15 @@ use nsh_platform_macos::{
     AppOptions, AppView, ComponentContext, NativeComponent,
     objc2::{MainThreadMarker, MainThreadOnly, Message, rc::Retained},
     objc2_app_kit::{
-        NSAccessibility, NSApplication, NSBackingStoreType, NSUserInterfaceItemIdentification,
-        NSView, NSWindow, NSWindowOrderingMode, NSWindowStyleMask,
+        NSAccessibility, NSApplication, NSBackingStoreType, NSEvent, NSEventModifierFlags,
+        NSEventType, NSGraphicsContext, NSUserInterfaceItemIdentification, NSView, NSWindow,
+        NSWindowOrderingMode, NSWindowStyleMask,
     },
-    objc2_foundation::{NSArray, NSDate, NSPoint, NSRect, NSRunLoop, NSSize, NSString},
+    objc2_foundation::{
+        NSArray, NSDate, NSPoint, NSProcessInfo, NSRect, NSRunLoop, NSSize, NSString,
+    },
 };
+use objc2_quartz_core::CALayer;
 
 /// The rows the measured roots mount.
 static ROWS: AtomicUsize = AtomicUsize::new(0);
@@ -925,7 +931,7 @@ static LEAF_KEYS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 static LEAF_GENERATION: AtomicUsize = AtomicUsize::new(0);
 
 /// Keyed texts ([`LEAF_KEYS`]) in a plain view: every one a leaf, its
-/// layer in its parent's leaf layer with no view in the hierarchy.
+/// layer in its parent's layer with no view in the hierarchy.
 #[component]
 fn LeafRows() -> impl IntoElement {
     let generation = signal(LEAF_GENERATION.load(Ordering::SeqCst));
@@ -950,9 +956,10 @@ fn set_leaves(keys: Vec<usize>) {
     LEAF_GENERATION.fetch_add(1, Ordering::SeqCst);
 }
 
-/// The layers of the leaves of `view`, bottom to top: the sublayers of
-/// the plain layer they are in (the container layer's one with the most).
-fn leaf_layers(view: &NSView) -> Vec<usize> {
+/// The layers that show the leaves of `view`, bottom to top: the
+/// sublayers of its children's layer that stand among its children, not
+/// behind them as its own content and decoration do.
+fn leaf_layer_list(view: &NSView) -> Vec<Retained<CALayer>> {
     let Some(layer) = holder(view).layer() else {
         return Vec::new();
     };
@@ -960,13 +967,15 @@ fn leaf_layers(view: &NSView) -> Vec<usize> {
     let Some(sublayers) = (unsafe { layer.sublayers() }) else {
         return Vec::new();
     };
-    sublayers
+    sublayers.iter().filter(|l| l.zPosition() == 0.0).collect()
+}
+
+/// [`leaf_layer_list`], each layer by its address.
+fn leaf_layers(view: &NSView) -> Vec<usize> {
+    leaf_layer_list(view)
         .iter()
-        // SAFETY: as above.
-        .filter_map(|l| unsafe { l.sublayers() })
-        .max_by_key(|s| s.count())
-        .map(|s| s.iter().map(|l| Retained::as_ptr(&l) as usize).collect())
-        .unwrap_or_default()
+        .map(|l| Retained::as_ptr(l) as usize)
+        .collect()
 }
 
 /// Times one change of [`LEAF_KEYS`] until `done` holds of the leaf layers.
@@ -1000,18 +1009,27 @@ fn leaf_steps(mtm: MainThreadMarker, n: usize) -> [[Duration; 3]; 4] {
     [mount, reverse, prepend, clear]
 }
 
-/// The layers of the leaves `view`'s accessibility lists (its leaves'
-/// list, [`NshView::leaf_children`]), in its order.
-fn listed_leaf_layers(view: &NSView) -> Vec<usize> {
+/// Where the leaves `view`'s accessibility lists (its leaves' list,
+/// [`NshView::leaf_children`]) are, in its order: each leaf's view is at
+/// its layer's place.
+fn listed_leaf_places(view: &NSView) -> Vec<(f64, f64)> {
     view.accessibilityChildren()
         .map(|children| {
             children
                 .iter()
-                .filter_map(|c| c.downcast_ref::<NSView>().and_then(|v| v.layer()))
-                .map(|l| Retained::as_ptr(&l) as usize)
+                .filter_map(|c| c.downcast_ref::<NSView>().map(|v| v.frame().origin))
+                .map(|o| (o.x, o.y))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Where the layers of the leaves of `view` are, bottom to top.
+fn leaf_places(view: &NSView) -> Vec<(f64, f64)> {
+    leaf_layer_list(view)
+        .iter()
+        .map(|l| (l.position().x, l.position().y))
+        .collect()
 }
 
 /// Leaves moved, added, removed and cleared within one parent, and added
@@ -1051,8 +1069,8 @@ fn leaf_order(mtm: MainThreadMarker) {
             assert_eq!(known, *layer, "{keys:?}: the layer of {key}");
         }
         assert_eq!(
-            listed_leaf_layers(&leaves),
-            layers,
+            listed_leaf_places(&leaves),
+            leaf_places(&leaves),
             "{keys:?}: leaves listed as their layers are"
         );
         if n == 0 {
@@ -1099,6 +1117,176 @@ pub(super) fn bench_only() -> bool {
     std::env::var_os("NSH_MOUNT_BENCH_ONLY").is_some()
 }
 
+/// The width and height of the box of [`LeafBox`]'s text.
+static LEAF_BOX: Mutex<(f32, f32)> = Mutex::new((0.0, 0.0));
+static LEAF_BOX_GENERATION: AtomicUsize = AtomicUsize::new(0);
+
+fn set_leaf_box(width: f32, height: f32) {
+    *LEAF_BOX.lock().unwrap() = (width, height);
+    LEAF_BOX_GENERATION.fetch_add(1, Ordering::SeqCst);
+}
+
+/// The same text twice in boxes [`LEAF_BOX`] sizes, larger than its line
+/// throughout, so its line and its picture stay as they are: a leaf, and
+/// one a listener keeps a view in the hierarchy.
+#[component]
+fn LeafBox() -> impl IntoElement {
+    let generation = signal(LEAF_BOX_GENERATION.load(Ordering::SeqCst));
+    set_interval(Duration::from_millis(1), move || {
+        let now = LEAF_BOX_GENERATION.load(Ordering::SeqCst);
+        if generation.get_untracked() != now {
+            generation.set(now);
+        }
+    });
+    let size = move || {
+        generation.get();
+        *LEAF_BOX.lock().unwrap()
+    };
+    let label = move || {
+        text("Marketing services")
+            .w(move || Length::from(px(size().0)))
+            .h(move || Length::from(px(size().1)))
+    };
+    view()
+        .child(view().test_id("leaf-box").items_start().child(label()))
+        .child(
+            view()
+                .test_id("view-box")
+                .items_start()
+                .child(label().on_press(|| {})),
+        )
+}
+
+/// The first and last columns and rows with ink in `view`'s layer tree,
+/// rendered into a bitmap as it is (nothing is drawn for it).
+fn ink_box(view: &NSView) -> Option<[usize; 4]> {
+    let bounds = view.bounds();
+    let rep = view.bitmapImageRepForCachingDisplayInRect(bounds)?;
+    let cx = NSGraphicsContext::graphicsContextWithBitmapImageRep(&rep)?;
+    view.layer()?.renderInContext(&cx.CGContext());
+    cx.flushGraphics();
+    let (row, high) = (rep.bytesPerRow() as usize, rep.pixelsHigh() as usize);
+    let (wide, pixel) = (rep.pixelsWide() as usize, (rep.bitsPerPixel() / 8) as usize);
+    // SAFETY: the rep's own buffer, `row * high` bytes, alive with `rep`.
+    let data = unsafe { std::slice::from_raw_parts(rep.bitmapData(), row * high) };
+    let inked = |x: usize, y: usize| data[y * row + x * pixel..][..pixel].iter().any(|&b| b != 0);
+    let column = |x: usize| (0..high).any(|y| inked(x, y));
+    let line = |y: usize| (0..wide).any(|x| inked(x, y));
+    Some([
+        (0..wide).find(|&x| column(x))?,
+        (0..wide).rev().find(|&x| column(x))?,
+        (0..high).find(|&y| line(y))?,
+        (0..high).rev().find(|&y| line(y))?,
+    ])
+}
+
+/// A text that is a leaf keeps its picture when its box changes size but
+/// not its line, as a text with a view does: at its own size at the box's
+/// top left, never stretched or squeezed into the new box (cells whose
+/// width settles after they drew, #3742).
+fn leaf_keeps_picture(mtm: MainThreadMarker) {
+    set_leaf_box(240.0, 24.0);
+    let shown = Shown::new(mtm, false);
+    shown.app.load(Root::of::<LeafBox>().into());
+    let root = shown.view();
+    until("the texts' drawing", Duration::from_secs(5), || {
+        ["leaf-box", "view-box"]
+            .iter()
+            .all(|id| find(&root, id).is_some_and(|v| ink_box(&v).is_some()))
+    });
+    settle(0.1);
+    let leaf = find(&root, "leaf-box").expect("the leaf's parent");
+    let view = find(&root, "view-box").expect("the view's parent");
+    assert!(
+        leaf.subviews().is_empty() && holder(&leaf).subviews().is_empty(),
+        "the text is a leaf, with no view in the hierarchy"
+    );
+    assert!(
+        !holder(&view).subviews().is_empty(),
+        "the text with a listener is a view"
+    );
+    let ink = ink_box(&leaf).expect("the leaf's ink");
+    assert_eq!(ink_box(&view), Some(ink), "the leaf draws as the view");
+    // Narrower, wider and taller.
+    for (width, height) in [(200.0, 24.0), (300.0, 24.0), (240.0, 40.0)] {
+        set_leaf_box(width, height);
+        settle(0.2);
+        let now = ink_box(&leaf).expect("the leaf's ink");
+        assert_eq!(
+            now[..2],
+            ink[..2],
+            "the leaf in a {width}×{height} box is as wide as in a 240×24 one"
+        );
+        assert_eq!(
+            ink_box(&view),
+            Some(now),
+            "the leaf in a {width}×{height} box draws as the view"
+        );
+    }
+    println!("mount: leaf picture: ok ({ink:?})");
+}
+
+static MIXED_PRESSES: AtomicUsize = AtomicUsize::new(0);
+
+/// A row of a text cell, a leaf (#3807), and a cell holding a pressable
+/// view: the row has both leaves and child views.
+#[component]
+fn MixedRow() -> impl IntoElement {
+    let cell = || {
+        view()
+            .role(AccessibilityRole::Cell)
+            .w(px(150.0))
+            .h(px(40.0))
+    };
+    view().child(
+        view()
+            .test_id("mixed-row")
+            .flex_row()
+            .child(cell().child(text("Name")))
+            .child(cell().child(view().w(px(100.0)).h(px(30.0)).on_press(|| {
+                MIXED_PRESSES.fetch_add(1, Ordering::SeqCst);
+            }))),
+    )
+}
+
+/// A press on a view beside leaves reaches it: picking goes through all of
+/// a row's children in their order, not only its leaves (#3807).
+fn mixed_press(mtm: MainThreadMarker) {
+    let shown = Shown::new(mtm, false);
+    shown.app.load(Root::of::<MixedRow>().into());
+    let root = shown.view();
+    until("the row", Duration::from_secs(5), || {
+        find(&root, "mixed-row").is_some_and(|row| !holder(&row).subviews().is_empty())
+    });
+    settle(0.2);
+    let row = find(&root, "mixed-row").expect("the row");
+    assert!(
+        !leaf_layer_list(&row).is_empty(),
+        "the text cell is a leaf beside the pressable cell's view"
+    );
+    // The middle of the pressable view: 200 points in, 15 down from the
+    // top of the 600 point tall window.
+    let at = NSPoint::new(200.0, 585.0);
+    let event = |kind| {
+        NSEvent::mouseEventWithType_location_modifierFlags_timestamp_windowNumber_context_eventNumber_clickCount_pressure(
+            kind, at, NSEventModifierFlags::empty(),
+            NSProcessInfo::processInfo().systemUptime(), shown.window.windowNumber(), None, 1, 1, 0.0,
+        )
+        .unwrap()
+    };
+    let target = root.hitTest(at).expect("the input root");
+    target.mouseDown(&event(NSEventType::LeftMouseDown));
+    settle(0.1);
+    target.mouseUp(&event(NSEventType::LeftMouseUp));
+    settle(0.2);
+    assert_eq!(
+        MIXED_PRESSES.load(Ordering::SeqCst),
+        1,
+        "a press on the view beside the leaf reaches it"
+    );
+    println!("mount: mixed row press: ok");
+}
+
 /// The benchmark alone, in a process nothing else ran in: as the former
 /// `tests/mount.rs` ran it with `NSH_MOUNT_BENCH_ONLY`.
 pub(super) fn bench_alone() {
@@ -1114,6 +1302,8 @@ pub(super) fn run() {
     ordering(mtm);
     deleted_subtree(mtm);
     leaf_order(mtm);
+    leaf_keeps_picture(mtm);
+    mixed_press(mtm);
     if std::env::var_os("NSH_MOUNT_BENCH").is_some() {
         bench(mtm);
     }

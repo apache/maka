@@ -113,12 +113,14 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                 .child(
                     view()
                         .flex_shrink_0()
-                        .h(move || props.scroll_padding_top.get()),
+                        .h(move || super::controller::clamp_inset(props.content_inset.get()).top),
                 )
                 .child(
                     view()
                         .relative()
                         .flex_shrink_0()
+                        .ml(move || super::controller::clamp_inset(props.content_inset.get()).left)
+                        .mr(move || super::controller::clamp_inset(props.content_inset.get()).right)
                         .h(move || Length::from(height()))
                         .child(
                             when(
@@ -151,9 +153,9 @@ pub(crate) fn render(dv: Dv) -> impl IntoElement {
                         .child(add_controls(dv.clone())),
                 )
                 .child(
-                    view()
-                        .flex_shrink_0()
-                        .h(move || props.scroll_padding_bottom.get()),
+                    view().flex_shrink_0().h(move || {
+                        super::controller::clamp_inset(props.content_inset.get()).bottom
+                    }),
                 ),
         )
 }

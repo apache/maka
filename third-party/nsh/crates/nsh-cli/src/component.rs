@@ -11,7 +11,7 @@
 //! one directory, `nsh/`, laid out as the distribution, with its record
 //! `components/<name>.json`: the version and revision it was built at,
 //! which must be this CLI's (a nightly's components are replaced every
-//! night; a CLI of another night is told to `nsh update`).
+//! night; a CLI of another night is told to `nsh upgrade`).
 //!
 //! `nsh component pack` (hidden, the release workflow's) moves each
 //! component out of a distribution into its archive, leaving the core.
@@ -85,6 +85,20 @@ pub(crate) const COMPONENTS: &[Component] = &[
         paths: &["runtime/windows/nsh-windows-app.link/bin"],
         per_host: false,
         hosts: Some(&["windows-x86_64"]),
+    },
+    Component {
+        name: "macos-linker",
+        what: "linker of the macOS runner (`nsh package --target macos`)",
+        paths: &["runtime/macos/nsh-macos-app.link/linker"],
+        per_host: false,
+        hosts: Some(&["macos-arm64"]),
+    },
+    Component {
+        name: "linux-linker",
+        what: "linker of the Linux runner (`nsh package --target linux`)",
+        paths: &["runtime/linux/nsh-linux-app.link/linker"],
+        per_host: false,
+        hosts: Some(&["linux-x86_64"]),
     },
     Component {
         name: "gpui",
@@ -388,7 +402,7 @@ fn install(root: &Path, component: &Component, from: &Path) -> anyhow::Result<()
         let this = Record::this_build();
         return Err(anyhow::Error::new(OtherBuild).context(format!(
             "the release's `{}` was built from {} ({}), this nsh from {} ({}): \
-             run `nsh update` and try again",
+             run `nsh upgrade` and try again",
             component.name, record.version, record.commit, this.version, this.commit
         )));
     }
@@ -629,7 +643,7 @@ mod tests {
 
     fn sha256(bytes: &[u8]) -> String {
         use sha2::{Digest as _, Sha256};
-        format!("{:x}", Sha256::digest(bytes))
+        crate::hex(&Sha256::digest(bytes))
     }
 
     #[test]
@@ -747,7 +761,7 @@ mod tests {
         fs::write(tui.record(&from), serde_json::to_vec(&other).unwrap()).unwrap();
         let root = dir.join("root");
         let error = install(&root, tui, &from).unwrap_err().to_string();
-        assert!(error.contains("nsh update"), "{error}");
+        assert!(error.contains("nsh upgrade"), "{error}");
         assert!(!tui.installed(&root));
         let _ = fs::remove_dir_all(&dir);
     }
@@ -770,7 +784,7 @@ mod tests {
             serde_json::to_vec(&Record::this_build()).unwrap(),
         )
         .unwrap();
-        // Installed, but left by another release: `nsh update` and `ensure`
+        // Installed, but left by another release: `nsh upgrade` and `ensure`
         // replace it instead of using it.
         assert!(ios.installed(&root));
         assert!(!ios.current(&root));

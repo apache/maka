@@ -26,9 +26,9 @@
 //! - **Menus** are `gio::Menu` models: separators split sections, each
 //!   item is an action of a group inserted on the window (`nsh.item-N`;
 //!   checkable items are stateful boolean actions, so the menu shows the
-//!   check), disabled items disabled actions. The menu bar is a
-//!   `gtk::PopoverMenuBar` above the app, not shown while the title bar is
-//!   hidden or in full screen; shortcuts are dispatched by the window's
+//!   check), disabled items disabled actions. Windows show no
+//!   menu bar: the app opens its menus where it wants (a menu button in
+//!   its title bar), while the application menu's shortcuts are dispatched by the window's
 //!   key decision ([`crate::key_focus::press`]) after the app's own
 //!   bindings (`keymap::claims`) and the focused view's raw keys and
 //!   capture, and before its defaults, so a capture takes a menu key. The
@@ -48,7 +48,7 @@ use nsh_core::{
     EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
         CloseReason, DesktopCommand, Key, MenuItem, MenuRole, Shortcut, TitleBarOptions,
-        TitleBarStyle, WindowEvent,
+        TitleBarStyle,
     },
     geometry::{Edges, Points},
 };
@@ -99,10 +99,9 @@ pub(crate) struct Chrome {
     /// The last primary press (ms, surface coordinates), for double
     /// presses.
     last_press: Cell<Option<(u32, f64, f64)>>,
-    /// The app listens to quit requests
-    /// (`DesktopCommand::SetQuitOnRequest(false)`): Ctrl+Q and the Quit
-    /// item ask it ([`ask_quit`]).
-    asks_quit: Cell<bool>,
+    /// The quit request the app has not answered yet, and its options
+    /// ([`crate::quit_request`]).
+    pub(crate) quit_requests: crate::quit_request::QuitRequests,
 }
 
 /// Ties the chrome to the `AppView`'s widgets (`AppView::new`).
@@ -132,7 +131,7 @@ pub(crate) fn menu_bar_slot(surface: &Surface) -> Option<gtk::Box> {
 }
 
 /// The window the surface is in.
-fn window(surface: &Surface) -> Option<gtk::Window> {
+pub(crate) fn window(surface: &Surface) -> Option<gtk::Window> {
     surface.root.root().and_downcast::<gtk::Window>()
 }
 
@@ -181,7 +180,12 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::Request(request) => crate::window::main_request(surface, request),
         DesktopCommand::SetMenu(menu) => {
-            *c.menu.borrow_mut() = menu.clone();
+            // Completed with the standard Edit menu and Quit item.
+            *c.menu.borrow_mut() = menu.as_ref().map(|items| {
+                let mut bar = nsh_core::desktop::menu_bar(items, false);
+                nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                bar.into()
+            });
             if let Some(window) = window(surface) {
                 install_menu(surface, &window);
             }
@@ -191,11 +195,19 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         }
         DesktopCommand::SetQuitMode(_) => {}
         DesktopCommand::Quit => {
+            crate::quit_request::approve(surface);
             crate::app::quit();
         }
-        DesktopCommand::SetQuitOnRequest(quit) => c.asks_quit.set(!quit),
-        // Additional quit request sources are currently macOS-only.
-        DesktopCommand::SetQuitRequestOptions(_) | DesktopCommand::CancelQuitRequest => {}
+        DesktopCommand::SetQuitOnRequest(quit) => {
+            crate::quit_request::set_listening(surface, !quit)
+        }
+        DesktopCommand::SetQuitRequestOptions(options) => {
+            crate::quit_request::set_options(surface, *options)
+        }
+        DesktopCommand::CancelQuitRequest => {
+            crate::quit_request::answer(surface);
+        }
+        DesktopCommand::PerformMenuRole(role) => choose(surface, 0, Some(*role)),
         // Quits as above, then the runner starts the app again.
         DesktopCommand::Restart => crate::app::restart(),
         // Addressed to a dialog root ([`crate::window`]).
@@ -218,15 +230,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
 /// to quit requests, it hears this one ([`WindowEvent::QuitRequest`]) and
 /// decides, and this is true; false when quitting goes on.
 pub(crate) fn ask_quit(surface: &Surface) -> bool {
-    if !surface.chrome.asks_quit.get() {
-        return false;
-    }
-    surface.event(
-        ROOT_ID,
-        EventKind::Window,
-        EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
-    );
-    true
+    crate::quit_request::ask(surface, false)
 }
 
 /// The main window's title bar (its `titleBar` attribute).
@@ -741,7 +745,11 @@ fn install_menu(surface: &Rc<Surface>, window: &gtk::Window) {
     } else {
         Some(shortcuts.into())
     };
-    set_menu_bar(surface, Some(&model));
+    // Linux windows show no menu bar of their own: the app decides where
+    // its menus open (a menu button in its title bar). The menu's
+    // shortcuts and actions stay.
+    let _ = model;
+    set_menu_bar(surface, None);
 }
 
 /// The application menu's shortcut for `event`, as GTK's
@@ -951,13 +959,18 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
                 _ => "selection.select-all",
             };
             // Once the menu closed and gave the focus back to the field.
+            // The bindings of the role's key where the focus is come first,
+            // as when the key is pressed (a focused table copies its
+            // cells); else the focused widget's own action.
             let weak = Rc::downgrade(surface);
             glib::idle_add_local_once(move || {
-                let focus = weak
-                    .upgrade()
-                    .and_then(|s| window(&s))
-                    .and_then(|w| GtkWindowExt::focus(&w));
-                if let Some(focus) = focus {
+                let Some(surface) = weak.upgrade() else {
+                    return;
+                };
+                if crate::keymap::menu_command(&surface, role) {
+                    return;
+                }
+                if let Some(focus) = window(&surface).and_then(|w| GtkWindowExt::focus(&w)) {
                     let _ = focus.activate_action(name, None);
                 }
             });
@@ -965,29 +978,11 @@ pub(crate) fn choose(surface: &Rc<Surface>, id: u32, role: Option<MenuRole>) {
         _ => {}
     }
     if id != 0 {
+        crate::text_input::flush_in(crate::window::key_root(surface).upcast_ref());
         surface.event(
             ROOT_ID,
             EventKind::Menu,
             EventPayload::Map(vec![("id", PayloadValue::Number(id as f64))]),
         );
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use nsh_core::desktop::DesktopCommand;
-
-    use crate::gtk_test;
-
-    #[test]
-    fn quit_requests_ask_the_app_only_while_it_listens() {
-        gtk_test::run(|| {
-            let surface = gtk_test::surface();
-            assert!(!super::ask_quit(&surface), "quits as before");
-            super::command(&surface, &DesktopCommand::SetQuitOnRequest(false));
-            assert!(super::ask_quit(&surface), "the app decides");
-            super::command(&surface, &DesktopCommand::SetQuitOnRequest(true));
-            assert!(!super::ask_quit(&surface), "quits again");
-        });
     }
 }

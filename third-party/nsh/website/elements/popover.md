@@ -160,7 +160,8 @@ with inline styles. When the user asks for less motion, it appears and goes at o
 | `popupClass`, `popupStyle` | `.popup_class(..)`, `.popup_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The look of the popup, the box the content is in. |
 | `popupStartingClass`, `popupStartingStyle` | `.popup_starting_class(..)`, `.popup_starting_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup's look in its first frame, over its own: its transitions run from it. |
 | `popupEndingClass`, `popupEndingStyle` | `.popup_ending_class(..)`, `.popup_ending_style(..)` | `string`, `StyleProp<ViewStyle>` | none | The popup's look once closed, over its own: it stays while its transitions run. |
-| `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it; it is placed against it. While the popover is open its `aria-expanded:` classes and `expandedStyle` apply. |
+| `anchor` | `.anchor(..)` | `ViewRef` | none | An external element in the same root view to place the popup against instead of `trigger`. Placement only; existing focus restoration and outside-press rules for the trigger still apply. |
+| `trigger` | `.trigger(..)` | `JSX.Element` | none | What opens it; it is placed against it unless `anchor` is set. While the popover is open its `aria-expanded:` classes and `expandedStyle` apply. |
 | `children` | `.child(..)` | `JSX.Element` | none | The content. |
 
 ## Events

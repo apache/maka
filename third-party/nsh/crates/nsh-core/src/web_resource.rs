@@ -2,12 +2,15 @@
 //! app serves ([`WebView::url_scheme`](crate::element::WebView::url_scheme)),
 //! answered by the app's handler with bytes and a MIME type.
 //!
-//! The page refers to them as to any subresource (`<img src="app-image:1">`,
-//! `fetch("app-image:1")`), and the platform's web engine loads them through
+//! The page refers to them as to any subresource
+//! (`<img src="app-image://img/1">`, `fetch("app-image://img/1")`), and the
+//! platform's web engine loads them through
 //! its own scheme handler (WebKit's `WKURLSchemeHandler` on iOS and macOS,
-//! `webkit_web_context_register_uri_scheme` on Linux): the bytes reach the
-//! page's process as they are, without being encoded into a script or a
-//! `data:` URL and without waiting behind the page's scripts.
+//! `webkit_web_context_register_uri_scheme` on Linux, WebView2's custom
+//! scheme registrations and `WebResourceRequested` on Windows, which
+//! registers an app's schemes once, with its first web views): the bytes
+//! reach the page's process as they are, without being encoded into a
+//! script or a `data:` URL and without waiting behind the page's scripts.
 //!
 //! The platform calls the handler on its main thread, with a
 //! [`WebResourceRequest`] the app answers then or later, from any thread
@@ -21,6 +24,11 @@
 //!
 //! The schemes are read when the platform makes the web view, as
 //! `incognito` is: a web view serves the schemes of its first props.
+//!
+//! URLs of the form `scheme://host/path` reach the handler as the page
+//! wrote them on every platform. Windows reads a scheme's URLs as it reads
+//! `https` ones, so that pages may `fetch` them: there `scheme:name/rest`
+//! arrives as `scheme://name/rest`, its first segment a host in lower case.
 
 use std::{
     fmt,
@@ -109,10 +117,18 @@ impl WebResource {
     }
 
     /// The MIME type the platform answers with:
-    /// `application/octet-stream` when none is set.
+    /// `application/octet-stream` when none is set, or when it has control
+    /// characters, which no MIME type has and which would end the response's
+    /// header line.
     #[doc(hidden)]
     pub fn mime_type_or_default(&self) -> &str {
         if self.mime_type.is_empty() {
+            "application/octet-stream"
+        } else if self.mime_type.chars().any(char::is_control) {
+            log::warn!(
+                "web view: the MIME type {:?} has control characters; answering application/octet-stream",
+                self.mime_type
+            );
             "application/octet-stream"
         } else {
             &self.mime_type
@@ -151,7 +167,8 @@ impl WebResourceRequest {
         (request, WebResourceCancel(cancelled))
     }
 
-    /// The URL requested (`app-image:1`), as the page's engine resolved it.
+    /// The URL requested (`app-image://img/1`), as the page's engine
+    /// resolved it.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -229,7 +246,7 @@ mod tests {
         Arc<Mutex<Vec<Option<WebResource>>>>,
     ) {
         let answers = Arc::new(Mutex::new(Vec::new()));
-        let (request, cancel) = WebResourceRequest::new("app-image:1", "GET", {
+        let (request, cancel) = WebResourceRequest::new("app-image://img/1", "GET", {
             let answers = answers.clone();
             move |answer| answers.lock().unwrap().push(answer)
         });
@@ -251,7 +268,7 @@ mod tests {
     #[test]
     fn answers_once() {
         let (request, _cancel, answers) = new_request();
-        assert_eq!(request.url(), "app-image:1");
+        assert_eq!(request.url(), "app-image://img/1");
         assert_eq!(request.method(), "GET");
         let resource = WebResource::new("image/png", vec![1, 2, 3]);
         std::thread::spawn(move || request.respond(resource))
@@ -283,6 +300,10 @@ mod tests {
         assert!(answers.lock().unwrap().is_empty());
         assert_eq!(
             WebResource::default().mime_type_or_default(),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            WebResource::new("text/html\r\nSet-Cookie: a=b", vec![]).mime_type_or_default(),
             "application/octet-stream"
         );
     }

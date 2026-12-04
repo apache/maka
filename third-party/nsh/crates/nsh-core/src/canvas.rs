@@ -8,6 +8,7 @@
 mod damage;
 mod hit;
 pub mod render;
+pub mod tiles;
 
 use std::sync::Arc;
 

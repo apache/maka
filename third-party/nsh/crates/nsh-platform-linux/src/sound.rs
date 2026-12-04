@@ -795,11 +795,16 @@ mod tests {
 
     #[test]
     fn plays_overlap_and_end() {
-        let pcm = decode(tone(100), Duration::from_secs(5)).unwrap().pcm;
+        // Each play first sweeps the voices whose length has passed on the
+        // clock, so sound 1's plays outlast any pause between the calls
+        // (twice as fast, a 100 ms one ended before the next call on a
+        // loaded runner). Sound 2 is the short one that ends on its own.
+        let long = decode(tone(1000), Duration::from_secs(5)).unwrap().pcm;
+        let short = decode(tone(100), Duration::from_secs(5)).unwrap().pcm;
         let mut mixer = Mixer::with_sink("fakesink").unwrap();
-        mixer.play(1, &pcm, 1.0, 1.0).unwrap();
-        mixer.play(1, &pcm, 0.5, 2.0).unwrap();
-        mixer.play(2, &pcm, 1.0, 1.0).unwrap();
+        mixer.play(1, &long, 1.0, 1.0).unwrap();
+        mixer.play(1, &long, 0.5, 2.0).unwrap();
+        mixer.play(2, &short, 1.0, 1.0).unwrap();
         assert_eq!(mixer.voices(), 3);
         mixer.stop(1);
         assert_eq!(mixer.voices(), 1);

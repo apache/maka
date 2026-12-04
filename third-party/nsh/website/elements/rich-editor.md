@@ -123,7 +123,7 @@ Scrolling does not report a change; use `onScroll` for the offset.
 On iOS and Android the editor selects as the platform's own text views do. A long press selects the word under the
 finger, and moving the finger after it extends the selection by whole words; a long press on blank space places the
 caret. A double tap selects a word, a triple tap the paragraph. The selection a touch made has a handle at each end
-(`selectionHandle`, a dot in the theme's `primary`), which the finger drags to move that end. When the finger lifts,
+(`selectionHandle`, a dot in the theme's `primary`; on iOS it ends a stem of the same color along the end's line), which the finger drags to move that end. When the finger lifts,
 the system's edit menu opens over the selection with Cut, Copy, Paste and Select All; a tap on the selection opens it
 again, and a tap on the caret opens Paste and Select All. The menu offers only what applies: Select All is left out
 once everything is selected, and a read-only editor offers Copy and Select All. Each action is a transaction of the editor, so the
@@ -206,8 +206,8 @@ is copied with `transform_copied`.
 
 Files reach the app, which decides what they become (an image node, an attachment, a link to an uploaded copy); the
 editor inserts nothing for them and keeps its selection, where the app inserts what it makes of them. A paste of
-images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris } }`: `files` the images with
-their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs. Set `pasteMaxSize` in bytes to limit which
+images or of files copied in a file manager calls `onPasteFiles` with `{ paste: { files, tooLarge, uris, text, html } }`: `files` the images with
+their bytes (`{ name, mime, data }`), `uris` the copied files' `file:` URLs, `text` and `html` any text copied along with them (an Office copy carries a picture of the selection with its text), for the app to insert instead of the files if it prefers. Set `pasteMaxSize` in bytes to limit which
 files the editor reads. Larger ones appear in `tooLarge` as `{ name, mime, size }`, including when every file is over the limit.
 On the desktops, files dragged from another application onto
 the editor call its `onFileDrop` with `{ uris, mimeTypes }`, as a [view's file drops](./view.md#desktop-file-drops)

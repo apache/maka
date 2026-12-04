@@ -31,6 +31,7 @@ import {
   raisedShadow,
   textTooltip,
 } from '../../../../products/maka/workbench/app/ui';
+import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { ProjectMcp } from '../../../../products/maka/workbench/app/ProjectMcpConsent';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { cleanup, effect, inputAction, signal, Text, View, Image } from 'nsh';
@@ -302,9 +303,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     if (session?.sessionId === owner && props.active() && !continueDisabled())
       void session.continueRun(source, backend);
   };
-  let unbind = () => {};
-  cleanup(() => unbind());
-  const cardRoot = signal<ViewRef | null>(null);
+  const cardFocused = signal(false);
   const toolbarWidth = signal(0);
   const narrowToolbar = () =>
     platform.idiom !== 'terminal' &&
@@ -326,20 +325,16 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     platform.idiom === 'terminal' || keymap.label('mod+c') !== keymap.label('ctrl+c');
   effect(() => {
     const owner = props.session();
-    const node = cardRoot();
     if (
       controlCClearsDraft &&
-      node &&
+      cardFocused() &&
       props.active() &&
+      !hasOpenModalSurface() &&
       owner?.editable() &&
       owner.run() === null &&
       owner.draft()
     )
-      return keymap.bind('ctrl+c', completion.clearDraft, {
-        when: 'notEditing',
-        within: node,
-        fallback: true,
-      });
+      return keymap.bind('ctrl+c', completion.clearDraft, { when: 'notEditing' });
   });
   effect(() => {
     const owner = props.session();
@@ -366,8 +361,12 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     else props.stopAction()();
   };
   effect(() => {
-    const node = cardRoot();
-    if (node) return keymap.bind('escape', escapeComposer, { when: 'notEditing', within: node });
+    if (cardFocused() && props.active() && !hasOpenModalSurface())
+      return keymap.bind('escape', escapeComposer, { when: 'notEditing' });
+  });
+  effect(() => {
+    if (cardFocused() && props.active() && !hasOpenModalSurface())
+      return keymap.bind('mod+u', () => toggleAttachments(), { when: 'always' });
   });
   const workspaceLabel = () => {
     const path = props.session()?.workspace() ?? pending()?.workspace();
@@ -764,17 +763,8 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           }}
         </Each>
         <View
-          ref={(node) => {
-            cardRoot.set(node);
-            unbind();
-            unbind = keymap.bind(
-              'mod+u',
-              () => {
-                toggleAttachments();
-              },
-              { when: 'always', within: node },
-            );
-          }}
+          onFocusIn={() => cardFocused.set(true)}
+          onFocusOut={() => cardFocused.set(false)}
           accessibilityLabel={tr('Conversation composer')}
           style={{
             flexShrink: 0,

@@ -86,8 +86,10 @@ nsh component remove gpui
 | `gpui` | The [GPUI](./gpui.md) development host (`--target gpui`) | Every platform, built for it |
 | `tui` | The terminal development host (`--target tui`) | Every platform, built for it |
 | `windows-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target windows`) | Windows x86_64 |
+| `macos-linker` | The same for macOS (`nsh package --target macos`) | macOS arm64 |
+| `linux-linker` | The linker that gives a TSX app's executable only the parts of `nsh/base` it imports (`nsh package --target linux`) | Linux x86_64 |
 
-A component always comes from the same build as the CLI. `nsh update` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh update` first.
+A component always comes from the same build as the CLI. `nsh upgrade` adds the installed components again from the release it updates to. A nightly build's components are replaced every night, so a nightly `nsh` from an earlier night asks you to run `nsh upgrade` first.
 
 ## For apps written in Rust
 
@@ -176,13 +178,24 @@ Apps written in Rust build their runner with NSH's crates on crates.io at the CL
 
 ## Updating
 
-`nsh update` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh update nightly` moves to the nightly build of `main`, `nsh update stable` goes back to the latest release.
+`nsh upgrade` updates an installed `nsh` to the latest build of its channel: the latest release, or the latest nightly for a nightly build. Naming a channel switches to it, as `rustup update nightly` does: `nsh upgrade nightly` moves to the nightly build of `main`, `nsh upgrade stable` goes back to the latest release.
 
 ```sh
-nsh update
+nsh upgrade
 ```
 
-It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+It downloads the same archive as the install scripts, checks its SHA-256, replaces the whole distribution directory and adds the components that were installed again. What NSH keeps in its home (`~/.nsh` by default, the same directory) stays: installed nshm (`nshms`), their shared builds (`builds`) and a `--source` checkout (`source`). Running the install script again keeps them too. Homebrew, Scoop and mise update the `nsh` they installed themselves (`brew upgrade nsh`, `scoop update nsh`, `mise upgrade`).
+
+### Updating from 0.7.x on macOS
+
+On macOS, `nsh update` in 0.7.1 and 0.7.2 puts the new release in `~/nsh` instead of `~/.nsh` ([#4002](https://github.com/longbridge/nsh/issues/4002)): `nsh` is then not found, because `~/.local/bin/nsh` still points into `~/.nsh`. The update runs the old `nsh`'s updater, so the new release cannot prevent it. Move the distribution back; the command does nothing when `~/.nsh` exists or `~/nsh` holds no `nsh`:
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+```
+
+Then run `nsh update` once more (in 0.8 it updates `nsh` itself, as `nsh upgrade` does now): it adds back the components the update could not. nshm installed in `~/.nsh/nshms` are installed again, at the versions `nsh.lock` pins, the next time each app builds (`nsh run`, `nsh package`).
 
 ## Building from source
 

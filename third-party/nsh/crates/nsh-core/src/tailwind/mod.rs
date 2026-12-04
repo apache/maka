@@ -26,7 +26,7 @@ pub(crate) mod palette;
 mod theme;
 mod utilities;
 
-use std::sync::Arc;
+use std::{rc::Rc, sync::Arc};
 
 use rustc_hash::FxHashMap;
 
@@ -365,7 +365,7 @@ impl Condition {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Rule {
     cond: Condition,
-    decls: Vec<Decl>,
+    decls: Rc<[Decl]>,
     /// Variant order: plain utilities first, then by Tailwind's order.
     rank: Rank,
     /// `!`: applied after everything else.
@@ -511,7 +511,7 @@ impl Rule {
                 states,
                 ..Condition::default()
             },
-            decls,
+            decls: Rc::from(decls),
             rank: rank.into(),
             important: false,
             theme: false,
@@ -683,6 +683,14 @@ pub struct ClassList {
     unknown: Vec<Box<str>>,
 }
 
+/// Interaction states do not match a disabled view.
+fn normalized(mut rule: Rule) -> Rule {
+    if rule.cond.states & state::INTERACTION != 0 {
+        rule.cond.not_states |= state::DISABLED;
+    }
+    rule
+}
+
 impl ClassList {
     /// [`deps`] bits.
     #[inline]
@@ -783,7 +791,7 @@ impl ClassList {
                 if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
                     continue;
                 }
-                for decl in &rule.decls {
+                for decl in rule.decls.iter() {
                     match decl {
                         Decl::Default(key, value) => {
                             let _ = style.apply_value(*key, value);
@@ -805,7 +813,7 @@ impl ClassList {
                 continue;
             }
             important |= rule.important;
-            for decl in &rule.decls {
+            for decl in rule.decls.iter() {
                 decl.apply(
                     cx.env.dark,
                     rule.important,
@@ -876,7 +884,7 @@ impl ClassList {
                 .filter(|r| r.important && !r.cond.pseudo())
             {
                 if rule.cond.matches(cx, data) {
-                    for decl in &rule.decls {
+                    for decl in rule.decls.iter() {
                         decl.apply(
                             cx.env.dark,
                             rule.important,
@@ -931,7 +939,7 @@ impl ClassList {
             if rule.cond.pseudo() || !rule.cond.matches(cx, data) {
                 continue;
             }
-            for decl in &rule.decls {
+            for decl in rule.decls.iter() {
                 if let Some(c) = decl.sets_text_color(cx.env.dark) {
                     out[usize::from(rule.important)] = c;
                 }
@@ -956,10 +964,8 @@ impl ClassList {
         list
     }
 
-    fn add(&mut self, mut rule: Rule) {
-        if rule.cond.states & state::INTERACTION != 0 {
-            rule.cond.not_states |= state::DISABLED;
-        }
+    fn add(&mut self, rule: Rule) {
+        let rule = normalized(rule);
         self.deps |= rule.cond.deps();
         self.tracked |= rule.cond.states & !(state::DISABLED | state::ACCESSIBILITY);
         if rule.cond.states & state::FOCUS_WITHIN != 0 {
@@ -970,7 +976,7 @@ impl ClassList {
             self.flags |= rule_flags::PSEUDO;
         }
         let interactive = !pseudo && rule.cond.interactive();
-        for d in &rule.decls {
+        for d in rule.decls.iter() {
             self.deps |= d.deps();
             if !pseudo {
                 if d.is_default() {
@@ -997,6 +1003,7 @@ impl ClassList {
         for rule in &over.rules {
             list.add(rule.clone());
         }
+        list.deps |= over.deps;
         list.groups.extend(over.groups.iter().cloned());
         list.unknown.extend(over.unknown.iter().cloned());
         list.tracked |= over.tracked;
@@ -1006,11 +1013,47 @@ impl ClassList {
     }
 }
 
+/// The greatest number of parsed class tokens kept before the cache is cleared.
+const TOKEN_CACHE: usize = 4096;
+
+/// Parsed class tokens shared by class strings of one engine.
+#[derive(Debug, Default)]
+struct TokenCache {
+    entries: FxHashMap<Box<str>, Option<Token>>,
+}
+
+impl TokenCache {
+    fn parse(&mut self, theme: &Theme, token: &str) -> Option<Token> {
+        if let Some(parsed) = self.entries.get(token) {
+            return parsed.clone();
+        }
+        let parsed = parse_token(theme, token);
+        if self.entries.len() >= TOKEN_CACHE {
+            self.entries.clear();
+        }
+        self.entries.insert(token.into(), parsed.clone());
+        parsed
+    }
+
+    /// Token values changed under the same names: entries that cannot
+    /// substitute them are still valid. Unknown entries are not: they may
+    /// be substitutions whose old values did not parse.
+    fn retain_token_independent(&mut self) {
+        self.entries.retain(|_, parsed| {
+            matches!(
+                parsed,
+                Some(Token::Rule(_) | Token::Group(_) | Token::Ignored)
+            )
+        });
+    }
+}
+
 /// The class cache and theme of one engine.
 #[derive(Debug, Default)]
 pub struct Tailwind {
     theme: Theme,
     cache: FxHashMap<Box<str>, std::rc::Rc<ClassList>>,
+    token_cache: TokenCache,
 }
 
 impl Tailwind {
@@ -1025,6 +1068,7 @@ impl Tailwind {
         theme.share_tokens(&self.theme);
         self.theme = theme;
         self.cache.clear();
+        self.token_cache.entries.clear();
     }
 
     /// Takes design tokens `theme`. Returns which classes
@@ -1039,9 +1083,11 @@ impl Tailwind {
         }
         let changed = if current.same_names(&tokens) {
             self.cache.retain(|_, list| list.deps & deps::THEME == 0);
+            self.token_cache.retain_token_independent();
             deps::THEME
         } else {
             self.cache.clear();
+            self.token_cache.entries.clear();
             u16::MAX
         };
         self.theme.replace_tokens(Arc::new(tokens));
@@ -1064,7 +1110,11 @@ impl Tailwind {
         if let Some(c) = self.cache.get(classes) {
             return (c.clone(), false);
         }
-        let parsed = std::rc::Rc::new(parse(&self.theme, classes));
+        let parsed = std::rc::Rc::new(parse_with_cache(
+            &self.theme,
+            classes,
+            &mut self.token_cache,
+        ));
         // Class strings are static in practice; a bound keeps generated
         // ones (`w-[${n}px]`) from growing the cache forever.
         if self.cache.len() >= 4096 {
@@ -1077,9 +1127,18 @@ impl Tailwind {
 
 /// Parses a class string.
 pub fn parse(theme: &Theme, classes: &str) -> ClassList {
+    parse_tokens(classes, |token| parse_token(theme, token))
+}
+
+/// [`parse`] with its tokens shared through `cache`.
+fn parse_with_cache(theme: &Theme, classes: &str, cache: &mut TokenCache) -> ClassList {
+    parse_tokens(classes, |token| cache.parse(theme, token))
+}
+
+fn parse_tokens(classes: &str, mut parse_token: impl FnMut(&str) -> Option<Token>) -> ClassList {
     let mut list = ClassList::default();
     for token in classes.split_ascii_whitespace() {
-        match parse_token(theme, token) {
+        match parse_token(token) {
             Some(Token::Rule(rule)) => list.add(rule),
             Some(Token::Themed(rule, dark)) => {
                 list.add(rule);
@@ -1092,6 +1151,10 @@ pub fn parse(theme: &Theme, classes: &str) -> ClassList {
                 list.groups.push(name);
             }
             Some(Token::Ignored) => {}
+            Some(Token::UnknownThemed) => {
+                list.deps |= deps::THEME;
+                list.unknown.push(token.into());
+            }
             None => list.unknown.push(token.into()),
         }
     }
@@ -1101,6 +1164,7 @@ pub fn parse(theme: &Theme, classes: &str) -> ClassList {
     list
 }
 
+#[derive(Debug, Clone)]
 enum Token {
     Rule(Rule),
     /// A utility naming theme tokens: one rule, or one per appearance.
@@ -1108,32 +1172,79 @@ enum Token {
     Group(Box<str>),
     /// Accepted, but has no effect natively (`antialiased`; [`ignored`]).
     Ignored,
+    /// A utility naming theme tokens whose substituted values do not parse.
+    UnknownThemed,
 }
 
-/// Splits `token` at `:` outside brackets: variants, then the utility.
-fn split_variants(token: &str) -> Vec<&str> {
-    let mut parts = Vec::new();
-    let mut depth = 0i32;
-    let mut start = 0;
-    for (i, c) in token.char_indices() {
-        match c {
-            '[' | '(' => depth += 1,
-            ']' | ')' => depth -= 1,
-            ':' if depth == 0 => {
-                parts.push(&token[start..i]);
-                start = i + 1;
+/// `token` split at `:` outside brackets: an iterator over its variants,
+/// then the utility.
+struct VariantSplit<'a> {
+    utility: &'a str,
+    variants: Variants<'a>,
+    has_variants: bool,
+}
+
+struct Variants<'a> {
+    rest: &'a str,
+    done: bool,
+}
+
+impl<'a> Iterator for Variants<'a> {
+    type Item = &'a str;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        let mut depth = 0i32;
+        for (i, b) in self.rest.bytes().enumerate() {
+            match b {
+                b'[' | b'(' => depth += 1,
+                b']' | b')' => depth -= 1,
+                b':' if depth == 0 => {
+                    let part = &self.rest[..i];
+                    self.rest = &self.rest[i + 1..];
+                    return Some(part);
+                }
+                _ => {}
             }
+        }
+        self.done = true;
+        Some(self.rest)
+    }
+}
+
+/// Splits `token` at `:` outside brackets, without collecting the parts.
+fn split_variants(token: &str) -> VariantSplit<'_> {
+    let mut depth = 0i32;
+    let mut utility_start = 0;
+    for (i, b) in token.bytes().enumerate() {
+        match b {
+            b'[' | b'(' => depth += 1,
+            b']' | b')' => depth -= 1,
+            b':' if depth == 0 => utility_start = i + 1,
             _ => {}
         }
     }
-    parts.push(&token[start..]);
-    parts
+    let has_variants = utility_start != 0;
+    let variants = if has_variants {
+        &token[..utility_start - 1]
+    } else {
+        ""
+    };
+    VariantSplit {
+        utility: &token[utility_start..],
+        variants: Variants {
+            rest: variants,
+            done: !has_variants,
+        },
+        has_variants,
+    }
 }
 
 fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
-    let parts = split_variants(token);
-    let (utility, variants) = parts.split_last()?;
-    let mut utility = *utility;
+    let split = split_variants(token);
+    let mut utility = split.utility;
     // `!p-4` (v3) or `p-4!` (v4): important.
     let mut important = false;
     if let Some(u) = utility.strip_prefix('!') {
@@ -1143,7 +1254,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
         utility = u;
         important = true;
     }
-    if variants.is_empty() {
+    if !split.has_variants {
         if utility == "group" {
             return Some(Token::Group("".into()));
         }
@@ -1153,7 +1264,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
     }
     let mut cond = Condition::default();
     let mut rank = Rank::default();
-    for v in variants {
+    for v in split.variants {
         rank.add(variant(theme, v, &mut cond)?);
     }
     if ignored(utility) {
@@ -1170,7 +1281,7 @@ fn parse_token(theme: &Theme, token: &str) -> Option<Token> {
     }
     Some(Token::Rule(Rule {
         cond,
-        decls,
+        decls: Rc::from(decls),
         rank,
         important,
         theme: false,
@@ -1213,22 +1324,39 @@ fn themed(
         selection: cond.selection,
         ..Condition::default()
     };
-    let parse = |dark: bool| {
-        let decls = utilities::parse(theme, &tokens.substitute(utility, dark)?)?;
+    // Substituting is what makes the utility theme-dependent; whether the
+    // value then parses decides only if it is a rule or an unknown class.
+    let dark_only = cond.dark == Some(true);
+    let light_substitution = if dark_only {
+        None
+    } else {
+        tokens.substitute(utility, false)
+    };
+    let dark_substitution = tokens.substitute(utility, true);
+    if light_substitution.is_none() && dark_substitution.is_none() {
+        return None;
+    }
+    let parse = |substituted: Option<String>| {
+        let decls = utilities::parse(theme, &substituted?)?;
         (!pseudo.pseudo() || pseudo.pseudo_color(&decls).is_some()).then_some(decls)
     };
     let rule = |cond: Condition, decls: Vec<Decl>| Rule {
         cond,
-        decls,
+        decls: Rc::from(decls),
         rank: rank.clone(),
         important,
         theme: true,
     };
     // `dark:bg-primary` only needs the dark values.
-    if cond.dark == Some(true) {
-        return Some(Token::Themed(rule(cond, parse(true)?), None));
+    if dark_only {
+        return Some(match parse(dark_substitution) {
+            Some(decls) => Token::Themed(rule(cond, decls), None),
+            None => Token::UnknownThemed,
+        });
     }
-    let (light, dark) = (parse(false)?, parse(true)?);
+    let (Some(light), Some(dark)) = (parse(light_substitution), parse(dark_substitution)) else {
+        return Some(Token::UnknownThemed);
+    };
     if light == dark {
         return Some(Token::Themed(rule(cond, light), None));
     }

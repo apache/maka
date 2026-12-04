@@ -1,0 +1,29 @@
+name: Android SDK
+description: >
+  Installs the Android SDK the distribution's Android runtime needs (`javac`
+  + `d8`, platform 35, an NDK) into a self-hosted runner's tool cache, which
+  later jobs on that machine reuse, and points ANDROID_HOME at it. GitHub's
+  runners have one already. Runs after Java 17 is set up.
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        # Android's command-line tools 19.0.
+        CMDLINE_TOOLS: commandlinetools-linux-13114758_latest.zip
+      run: |
+        sdk="$RUNNER_TOOL_CACHE/android-sdk"
+        sdkmanager="$sdk/cmdline-tools/latest/bin/sdkmanager"
+        if [[ ! -x "$sdkmanager" ]]; then
+          curl -fsSL -o "$RUNNER_TEMP/cmdline-tools.zip" "https://dl.google.com/android/repository/$CMDLINE_TOOLS"
+          rm -rf "$RUNNER_TEMP/cmdline-tools" "$sdk/cmdline-tools/latest"
+          unzip -q "$RUNNER_TEMP/cmdline-tools.zip" -d "$RUNNER_TEMP"
+          mkdir -p "$sdk/cmdline-tools"
+          mv "$RUNNER_TEMP/cmdline-tools" "$sdk/cmdline-tools/latest"
+        fi
+        yes | "$sdkmanager" --sdk_root="$sdk" --licenses > /dev/null || true
+        "$sdkmanager" --sdk_root="$sdk" "platforms;android-35" "build-tools;35.0.0" "ndk;27.3.13750724" > /dev/null
+        ls "$sdk" "$sdk/ndk"
+        echo "ANDROID_HOME=$sdk" >> "$GITHUB_ENV"
+        echo "ANDROID_SDK_ROOT=$sdk" >> "$GITHUB_ENV"

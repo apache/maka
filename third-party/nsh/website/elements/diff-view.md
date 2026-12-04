@@ -162,6 +162,18 @@ changed character in a sentence marks only itself. A line that changed almost en
 <DiffView oldValue={before()} newValue={after()} language="md" layout="unified" inline="word" indicators="classic" class="flex-1" />
 ```
 
+## Ignoring whitespace
+
+`ignoreWhitespace` compares lines with their whitespace removed, so a line that changed only in spaces, tabs or
+indentation is unchanged, as `git diff -w` and code review tools' "Hide whitespace" do. The lines show as they are,
+and a whitespace-only change reads as context. Line breaks are not whitespace here: a missing final line break is
+still a change. A patch's hunks are compared the same way; a hunk that changes only whitespace keeps its header and
+lines and counts no change.
+
+```tsx
+<DiffView oldValue={before()} newValue={after()} ignoreWhitespace class="flex-1" />
+```
+
 ## Collapsed lines
 
 Around each change `contextLines` unchanged lines show (3 by default); the unchanged lines between changes, and those
@@ -460,7 +472,7 @@ works as below, beside it.
 The line numbers select lines of a side: a press selects one, a Shift-press extends the selection to it, and dragging
 the mouse over the numbers selects those it goes over. `onLineSelectionChange` reports the lines as `range` (`DiffLineRange`:
 `{ side, start, end }`, lines from 0, `null` for none), and a press of a number also reports
-`onLineNumberPress({ line })` (`{ side, line }`). The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
+`onLineNumberPress({ line })` (`{ side, line, number }`: pass the 0-based `line` back to `DiffAnnotation`, `DiffLineRange`, and `setSelectedLines`; use the 1-based `number` for display or matching source/patch line numbers, including any patch offset). With `selectLineOnPress`, tapping code selects that line and emits `onLineNumberPress` too while long presses keep text selection. The ref reads the selection (`selectedLines()`, `selectedText()`) and sets it.
 
 `annotations` puts the app's content under lines: each `{ id, side, line }` is drawn by `renderAnnotation` across its
 line's side (the whole view when unified), as tall as it lays out, and shows while its line does. `renderAddAnnotation`
@@ -546,6 +558,7 @@ and the rows and sides grow with it.
 | `newValue` | `.new_value(..)` | `string` | | The new text. |
 | `patch` | `.patch(..)` | `string` | | A unified diff of one file or several, shown when `oldValue` and `newValue` are not set. |
 | `language` | `.language(..)` | `string` | plain text (a patch: each file's) | A language's name, alias, extension or file name. |
+| `ignoreWhitespace` | `.ignore_whitespace(..)` | `boolean` | `false` | Lines that differ only in whitespace are unchanged. |
 | `layout` | `.layout(..)` | `"split" \| "unified"` | `"split"` | Side by side or one column. |
 | `inline` | `.inline(..)` | `"wordAlt" \| "word" \| "char" \| "none"` | `"wordAlt"` | What is highlighted within changed lines. |
 | `indicators` | `.indicators(..)` | `"bars" \| "classic" \| "none"` | `"bars"` | How changed lines are marked beside their numbers. |
@@ -559,6 +572,8 @@ and the rows and sides grow with it.
 | `renderSeparator` | `.render_separator(..)` | `(separator: DiffSeparator) => JSX.Element` | | Draws the separators of collapsed lines. |
 | `renderHunkActions` | `.render_hunk_actions(..)` | `(hunk: DiffHunk) => JSX.Element` | | The app's actions on each change. |
 | `softWrap` | `.soft_wrap(..)` | `boolean` | `false` | Long lines wrap at the side's width. |
+| `contentInset` | `.content_inset(EdgeInsets { .. })` | `Partial<Edges>` | | Extra space around the rows in the scroll content (for example `top` to scroll under a translucent header, `bottom` for controls floating over the diff, and `left`/`right` for horizontal margins). |
+| `selectLineOnPress` | `.select_line_on_press(..)` | `boolean` | `false` | A tap on code selects that line like a tap in the gutter and emits `onLineNumberPress` (long presses keep text selection). |
 | `annotations` | `.annotations(..)` | `DiffAnnotation[]` | `[]` | The app's content under lines: `{ id, side, line }`. |
 | `renderAnnotation` | `.render_annotation(..)` | `(annotation: DiffAnnotation) => JSX.Element` | | Draws an annotation under its line. |
 | `renderAddAnnotation` | `.render_add_annotation(..)` | `(range: DiffLineRange) => JSX.Element` | | The app's control to add an annotation, beside the hovered line and the last selected one. |
@@ -572,7 +587,7 @@ and the rows and sides grow with it.
 | Event | Rust | Description |
 |---|---|---|
 | `onChange` | `.on_change(\|change: &DiffChange\| ..)` | A change was kept or reverted: `{ change }`, the texts now (`{ oldValue, newValue }`). |
-| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number was pressed: `{ line }`, a `{ side, line }`. |
+| `onLineNumberPress` | `.on_line_number_press(\|line: &DiffLine\| ..)` | A line number (or code line when `selectLineOnPress` is set) was pressed: `{ line }`, a `{ side, line, number }`. |
 | `onLineSelectionChange` | `.on_line_selection_change(\|range: &Option<DiffLineRange>\| ..)` | The selected lines changed: `{ range }`, a `{ side, start, end }` or `null`. |
 | `onStatsChange` | `.on_stats_change(\|stats: &DiffStats\| ..)` | The counts changed: `{ stats }`, a `{ added, deleted, hunks }`. It fires once when the view is made and again each time the texts are diffed to other counts, for a "+8 −8 · 5 changes" line. |
 | `onFileToggle` | `.on_file_toggle(\|file: &DiffFile\| ..)` | A file of the patch was collapsed or expanded (its header, or the ref): `{ file }`, the `DiffFile` now. |

@@ -152,7 +152,6 @@ mod tests {
         headless_fixture(
             &format!("tests/fixtures/{entry}"),
             Size::new(px(480.0), px(200.0)),
-            true,
         )
     }
 
@@ -161,7 +160,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/restored-remote-session.tsx",
             Size::new(px(1050.0), px(650.0)),
-            true,
         );
         app.wait_for("text:The computer is unavailable.").unwrap();
         assert!(!app.shows("text:Recent local workspace"));
@@ -175,7 +173,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/discovery.tsx",
             Size::new(px(1100.0), px(900.0)),
-            false,
         );
         app.wait_for("text:Earlier discovery").unwrap();
         app.wait_for("text:Please stop this recommendation.")
@@ -285,7 +282,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/discovery.tsx",
             Size::new(px(1100.0), px(900.0)),
-            false,
         );
         app.wait_for("role:button[Proactive discovery]").unwrap();
         app.press("role:button[Proactive discovery]").unwrap();
@@ -326,7 +322,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/discovery.tsx",
             Size::new(px(1100.0), px(900.0)),
-            false,
         );
         app.wait_for("role:button[Proactive discovery]").unwrap();
         app.press("role:button[Proactive discovery]").unwrap();
@@ -393,7 +388,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/discovery.tsx",
             Size::new(px(1100.0), px(900.0)),
-            false,
         );
         app.wait_for("role:button[Proactive discovery]").unwrap();
         app.press("role:button[Proactive discovery]").unwrap();
@@ -484,7 +478,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/turn-usage.tsx",
             Size::new(px(600.0), px(480.0)),
-            false,
         );
         let input = "role:button[Input tokens: 1.2k (2/3 requests) · Show exact token count]";
         app.wait_for(input).unwrap();
@@ -501,7 +494,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/request-metrics.tsx",
             Size::new(px(460.0), px(420.0)),
-            false,
         );
         app.wait_for("text:1h 43m 4s").unwrap();
         app.wait_for("text:325 ms").unwrap();
@@ -527,7 +519,6 @@ mod tests {
     fn headless_fixture_with_locales(
         entry: &str,
         viewport: Size<Points>,
-        native_focus_scopes: bool,
         idiom: nsh_core::platform::Idiom,
         locales: Option<Vec<String>>,
     ) -> nsh_testing::Headless {
@@ -555,7 +546,6 @@ mod tests {
             environment: Environment {
                 os: Os::MacOs,
                 idiom,
-                native_focus_scopes,
                 ..Environment::default()
             },
             ui_sets: sets,
@@ -567,23 +557,13 @@ mod tests {
     fn headless_fixture_in(
         entry: &str,
         viewport: Size<Points>,
-        native_focus_scopes: bool,
         idiom: nsh_core::platform::Idiom,
     ) -> nsh_testing::Headless {
-        headless_fixture_with_locales(entry, viewport, native_focus_scopes, idiom, None)
+        headless_fixture_with_locales(entry, viewport, idiom, None)
     }
 
-    fn headless_fixture(
-        entry: &str,
-        viewport: Size<Points>,
-        native_focus_scopes: bool,
-    ) -> nsh_testing::Headless {
-        headless_fixture_in(
-            entry,
-            viewport,
-            native_focus_scopes,
-            Environment::default().idiom,
-        )
+    fn headless_fixture(entry: &str, viewport: Size<Points>) -> nsh_testing::Headless {
+        headless_fixture_in(entry, viewport, Environment::default().idiom)
     }
 
     #[test]
@@ -591,7 +571,6 @@ mod tests {
         let mut app = headless_fixture_in(
             "tests/fixtures/current-file-reveal.tsx",
             Size::new(px(620.0), px(460.0)),
-            true,
             nsh_core::platform::Idiom::Desktop,
         );
         let button = "role:button[Reveal in Finder]";
@@ -629,7 +608,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/permission-settings.tsx",
             Size::new(px(760.0), px(1200.0)),
-            false,
         );
         app.wait_for("text:Connected to a remote device.").unwrap();
         app.wait_for("text:Maka Dev").unwrap();
@@ -831,7 +809,6 @@ mod tests {
         let mut app = headless_fixture_with_locales(
             "tests/fixtures/tool-card-order.tsx",
             Size::new(px(900.0), px(1400.0)),
-            false,
             Environment::default().idiom,
             Some(vec!["en".into(), "de".into()]),
         );
@@ -916,7 +893,6 @@ mod tests {
         let mut app = headless_fixture_in(
             "tests/fixtures/tool-card-order.tsx",
             Size::new(px(900.0), px(1400.0)),
-            false,
             nsh_core::platform::Idiom::Terminal,
         );
         app.wait_for("text:/TAIL/").unwrap();
@@ -1074,8 +1050,6 @@ mod tests {
                 environment: Environment {
                     os,
                     idiom,
-                    native_focus_scopes: true,
-                    fallback_key_bindings: true,
                     ..Environment::default()
                 },
                 ui_sets: sets,
@@ -2968,7 +2942,6 @@ mod tests {
         let mut tui = headless_fixture_in(
             "tests/fixtures/models-settings.tsx",
             Size::new(px(640.0), px(384.0)),
-            true,
             nsh_core::platform::Idiom::Terminal,
         );
         tui.wait_for("text:Checking external agents…").unwrap();
@@ -3382,7 +3355,6 @@ mod tests {
         let mut tui = headless_fixture_in(
             "tests/fixtures/models-settings.tsx",
             Size::new(px(640.0), px(384.0)),
-            true,
             nsh_core::platform::Idiom::Terminal,
         );
         tui.press_key("f7").unwrap();
@@ -3413,7 +3385,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/sidebar-sort-segment.tsx",
             Size::new(px(320.0), px(640.0)),
-            true,
         );
         app.wait_for("role:tablist[Conversation grouping]").unwrap();
         app.wait_for("label:Collapse Alpha").unwrap();
@@ -3445,7 +3416,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/sidebar-project-menu.tsx",
             Size::new(px(800.0), px(560.0)),
-            true,
         );
         let status =
             |app: &mut nsh_testing::Headless, renames: usize, archives: usize, archived: usize| {
@@ -3523,7 +3493,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/subagent-panel-menu.tsx",
             Size::new(px(800.0), px(560.0)),
-            true,
         );
 
         app.wait_for("label:3 subagents").unwrap();
@@ -3590,7 +3559,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/sidebar-add-project.tsx",
             Size::new(px(800.0), px(560.0)),
-            true,
         );
         let approx = |a: f32, b: f32, msg: &str| {
             assert!((a - b).abs() <= 0.5, "{msg}: left={a}, right={b}");
@@ -3895,7 +3863,6 @@ mod tests {
             viewport: Size::new(px(192.0), px(680.0)),
             environment: Environment {
                 os: Os::MacOs,
-                native_focus_scopes: true,
                 ..Environment::default()
             },
             clock,
@@ -4298,7 +4265,6 @@ mod tests {
         let mut tui = headless_fixture_in(
             "tests/fixtures/connection-models.tsx",
             Size::new(px(640.0), px(480.0)),
-            true,
             nsh_core::platform::Idiom::Terminal,
         );
         tui.wait_for("label:Edit connection OpenRouter").unwrap();
@@ -4319,7 +4285,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/connection-create.tsx",
             Size::new(px(900.0), px(760.0)),
-            true,
         );
         type ObservedInputs = Arc<Mutex<HashMap<nsh_core::NodeId, (bool, bool, String)>>>;
         let inputs: ObservedInputs = Arc::new(Mutex::new(HashMap::new()));
@@ -4566,7 +4531,6 @@ mod tests {
         let mut app = headless_fixture_in(
             "tests/fixtures/usage-limits.tsx",
             Size::new(px(640.0), px(960.0)),
-            true,
             nsh_core::platform::Idiom::Desktop,
         );
         let bounds = |app: &nsh_testing::Headless, sel: &str| {
@@ -4714,7 +4678,6 @@ mod tests {
         let mut wide = headless_fixture_in(
             "tests/fixtures/usage-limits.tsx",
             Size::new(px(900.0), px(960.0)),
-            true,
             nsh_core::platform::Idiom::Desktop,
         );
         wide.wait_for("text:Gemini Models").unwrap();
@@ -4739,7 +4702,6 @@ mod tests {
         let mut narrow = headless_fixture_in(
             "tests/fixtures/usage-limits.tsx",
             Size::new(px(460.0), px(960.0)),
-            true,
             nsh_core::platform::Idiom::Desktop,
         );
         narrow.wait_for("text:Gemini Models").unwrap();
@@ -4755,7 +4717,6 @@ mod tests {
         let mut popover_app = headless_fixture_in(
             "tests/fixtures/usage-limits.tsx",
             Size::new(px(640.0), px(480.0)),
-            true,
             nsh_core::platform::Idiom::Desktop,
         );
         popover_app.wait_for("text:Gemini Models").unwrap();
@@ -4779,7 +4740,6 @@ mod tests {
         let mut tui = headless_fixture_in(
             "tests/fixtures/usage-limits.tsx",
             Size::new(px(640.0), px(480.0)),
-            true,
             nsh_core::platform::Idiom::Terminal,
         );
         tui.wait_for("text:88%").unwrap();
@@ -4824,7 +4784,6 @@ mod tests {
         let mut app = headless_fixture(
             "tests/fixtures/selection-context-copy.tsx",
             Size::new(px(800.0), px(900.0)),
-            false,
         );
         app.wait_for("text:/Alpha beta gamma/").unwrap();
         app.wait_for("text:User first second third fourth").unwrap();

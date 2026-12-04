@@ -67,8 +67,8 @@ use nsh_core::{
 };
 
 use crate::dock::{
-    AreaCx, DockAreaLayout, DockAreaProps, DockLayout, DockNode, DockPanel, DockPanelOptions,
-    DockPlacement, DockRegion, area_view,
+    AreaCx, DockAreaEvent, DockAreaLayout, DockAreaProps, DockLayout, DockNode, DockPanel,
+    DockPanelOptions, DockPlacement, DockRegion, area_view,
 };
 
 /// The sidebar's width outside iOS (iPadOS's default for a split view's
@@ -384,8 +384,15 @@ fn dock_columns(props: SplitViewProps, visibility: Visibility, triple: Memo<bool
     // The layouts' ids are made once for each number of columns, so a
     // change of what shows keeps every group of the area.
     let layouts = computed(move || Layouts::new(triple.get()));
-    let layout =
-        computed(move || layouts.with(|l| l.layout(triple.get(), visibility.get(), compact.get())));
+    // The widths the user dragged the columns to, laid over the layout
+    // the visibility and size class give, so a resize outlives the drag
+    // and a change of what shows.
+    let resized = signal(Resized::default());
+    let layout = computed(move || {
+        let mut layout = layouts.with(|l| l.layout(triple.get(), visibility.get(), compact.get()));
+        resized.with(|r| r.apply(&mut layout));
+        layout
+    });
     let panels = computed(move || {
         let content_shown = compact.get() || visibility.get().shows_content();
         vec![DockPanelOptions {
@@ -410,7 +417,18 @@ fn dock_columns(props: SplitViewProps, visibility: Visibility, triple: Memo<bool
     };
     // The user resizes the columns by their handles (`resizable` on);
     // nothing else changes the area's layout: no tabs, no drawers.
-    let a = AreaCx::new(area, |_| {}, true);
+    let a = AreaCx::new(
+        area,
+        move |event| {
+            if let DockAreaEvent::LayoutChange(next) = event {
+                let mut r = resized.get_untracked();
+                if r.take(&next) {
+                    resized.set(r);
+                }
+            }
+        },
+        true,
+    );
     area_view(a)
 }
 
@@ -459,6 +477,54 @@ impl Layouts {
             sidebar.open = Some(visibility.shows_sidebar(triple));
         }
         layout
+    }
+}
+
+/// The column widths the user resized to: the sidebar's (the left dock)
+/// and the center split's slots (the content's in three columns).
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Resized {
+    sidebar: Option<Points>,
+    center: Vec<Option<Points>>,
+}
+
+impl Resized {
+    /// Takes the sizes of a layout the area reports; only the full layout
+    /// (the sidebar docked) has them. Whether anything changed.
+    fn take(&mut self, layout: &DockAreaLayout) -> bool {
+        let Some(left) = layout.left.as_ref() else {
+            return false;
+        };
+        let mut next = self.clone();
+        if let Some(size) = left.size {
+            next.sidebar = Some(size);
+        }
+        if let DockNode::Split { sizes, .. } = &layout.center
+            && sizes.iter().any(Option::is_some)
+        {
+            next.center = sizes.clone();
+        }
+        let changed = next != *self;
+        *self = next;
+        changed
+    }
+
+    /// Lays the kept sizes over `layout` (the full one; the compact one has
+    /// no sizes to keep).
+    fn apply(&self, layout: &mut DockAreaLayout) {
+        let Some(left) = layout.left.as_mut() else {
+            return;
+        };
+        if self.sidebar.is_some() {
+            left.size = self.sidebar;
+        }
+        if let DockNode::Split {
+            sizes, children, ..
+        } = &mut layout.center
+            && self.center.len() == children.len()
+        {
+            *sizes = self.center.clone();
+        }
     }
 }
 

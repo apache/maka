@@ -523,6 +523,11 @@ final class TouchTracker {
                         && ((Box) c).overflow.contains(pt[0], pt[1]))) continue;
                 View hit = deepest(c, pt[0], pt[1]);
                 if (hit != null) return hit;
+                // A native component's own views (a tab bar's items) are no
+                // nodes, but take touches: the component box stands for them,
+                // also under box-none (#4056).
+                if (inside && v instanceof ComponentBox && !(c instanceof Node)
+                        && c.getVisibility() == View.VISIBLE) return v;
             }
         }
         if (pointerEvents == 2) return null;

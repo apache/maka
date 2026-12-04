@@ -864,6 +864,48 @@ pub(crate) fn announce(surface: &Rc<Surface>, text: &str) {
     }
 }
 
+/// The dev host's update prompt showed: it is the window's last element,
+/// and assistive technologies read that a build waits.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_shown(surface: &Rc<Surface>) {
+    if clients_listening() {
+        uia::prompt_shown(surface);
+    }
+}
+
+/// The dev host's update prompt went away; `focused` when it had the focus,
+/// which goes back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_hidden(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    uia::structure_changed(surface);
+    if focused {
+        dev_prompt_focus(surface, false);
+    }
+}
+
+/// The dev host's update prompt took the keyboard focus (F6), or gave it
+/// back to the app's element.
+#[cfg(feature = "dev")]
+pub(crate) fn dev_prompt_focus(surface: &Rc<Surface>, focused: bool) {
+    if !clients_listening() {
+        return;
+    }
+    if focused {
+        uia::prompt_focused(surface);
+    } else if let Some(view) = focused_view(surface) {
+        uia::focus_changed(surface, &view);
+    }
+}
+
+#[cfg(feature = "dev")]
+fn focused_view(surface: &Surface) -> Option<NshView> {
+    let view = focused(surface)?;
+    exposed(&view).ok().flatten()
+}
+
 /// Activates an element as a tap would: its `activate` action when it
 /// declares one, else a press. False when it has neither.
 pub(crate) fn activate(surface: &Surface, view: &NshView) -> bool {
@@ -1101,7 +1143,7 @@ mod tests {
     ///   └ 22 text "Footer"
     fn tree() -> (NshView, Vec<NshView>) {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let plain = view(2, ViewKind::View, Accessibility::default());
         let title = text(4, "Title");
         let button = pressable(6, Accessibility::default());
@@ -1202,7 +1244,7 @@ mod tests {
     #[test]
     fn a_scroll_views_content_is_read_in_screen_order() {
         let root = view(0, ViewKind::View, Accessibility::default());
-        root.set_invalidate(Rc::new(|_, _| {}));
+        root.set_invalidate(Rc::new(|_| {}));
         let list = view(2, ViewKind::Scroll, Accessibility::default());
         list.insert_before(&root, None);
         for (id, y) in [(4, 160.0), (6, 200.0), (8, 80.0), (10, 120.0)] {

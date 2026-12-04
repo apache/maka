@@ -18,7 +18,7 @@
  */
 
 import { tr } from './locale';
-import { cleanup, computed, signal, Text, View, List } from 'nsh';
+import { cleanup, computed, effect, signal, Text, View, List } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, ViewStyle } from 'nsh';
 import { keymap } from 'nsh';
@@ -58,8 +58,16 @@ export function Palette(props: {
       gap: 12,
       borderRadius: radius(8),
     }) satisfies ViewStyle;
-  let removeSearchKeys = () => {};
-  cleanup(() => removeSearchKeys());
+  const searchFocused = signal(false);
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('enter', activate, { when: 'always' }));
+    // One Escape closes the palette, as its close button says; a
+    // text field alone would only lose the focus.
+    cleanup(keymap.bind('escape', () => props.close(props.instance), { when: 'always' }));
+  });
   const matches = computed(() => {
     const needle = query().toLowerCase().trim();
     return props.commands.filter((entry) =>
@@ -90,21 +98,8 @@ export function Palette(props: {
       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8, paddingHorizontal: 8 }}>
         <Icon name="search" color={C.muted} />
         <Input
-          ref={(node) => {
-            removeSearchKeys();
-            const unbind = [
-              keymap.bind('up', () => move(-1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('down', () => move(1), { when: 'always', repeat: true, within: node }),
-              keymap.bind('enter', activate, { when: 'always', within: node }),
-              // One Escape closes the palette, as its close button says; a
-              // text field alone would only lose the focus.
-              keymap.bind('escape', () => props.close(props.instance), {
-                when: 'always',
-                within: node,
-              }),
-            ];
-            removeSearchKeys = () => unbind.forEach((remove) => remove());
-          }}
+          onFocus={() => searchFocused.set(true)}
+          onBlur={() => searchFocused.set(false)}
           testID="palette-search"
           accessibilityLabel={tr('Search commands')}
           autoFocus

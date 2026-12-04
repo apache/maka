@@ -50,8 +50,8 @@ use std::{
 use nsh_core::{
     Color, EventKind, EventPayload, ImageSource, PayloadValue, ROOT_ID,
     desktop::{
-        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowEvent,
-        WindowKind, WindowRequest, menu_icon,
+        DesktopCommand, Key, MenuAction, MenuItem, MenuLabels, MenuRole, Shortcut, WindowKind,
+        WindowRequest, menu_icon,
     },
     geometry::{Edges, Points},
 };
@@ -172,7 +172,10 @@ pub(crate) struct Chrome {
     /// platform's own menus and the role items with no label of their own
     /// show them.
     pub(crate) labels: RefCell<MenuLabels>,
-    /// The application menu.
+    /// The application menu as the app set it.
+    app_menu: RefCell<Option<Arc<[MenuItem]>>>,
+    /// The application menu shown: the app's, completed with the standard
+    /// menus ([`nsh_core::desktop::menu_bar`]), titled in the current labels.
     menu: RefCell<Option<Arc<[MenuItem]>>>,
     /// The menu bars shown: one per window that shows the application menu
     /// ([`shows_bar`]).
@@ -190,10 +193,9 @@ pub(crate) struct Chrome {
     tracked_popup: RefCell<Option<Arc<[MenuItem]>>>,
     #[cfg(feature = "dev")]
     test_choice: Cell<Option<(u32, Option<MenuRole>)>>,
-    /// The app listens to quit requests
-    /// (`DesktopCommand::SetQuitOnRequest(false)`): the Quit item and its
-    /// Ctrl+Q ask it ([`ask_quit`]).
-    asks_quit: Cell<bool>,
+    /// Whether the app listens to quit requests, the request it has not
+    /// answered yet, and its options ([`crate::quit_request`]).
+    pub(crate) quit_requests: crate::quit_request::QuitRequests,
 }
 
 impl Chrome {
@@ -437,9 +439,26 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         DesktopCommand::Quit => quit(surface),
         // The core applies it; the platform sees it for completeness.
         DesktopCommand::SetQuitMode(_) => {}
-        DesktopCommand::SetQuitOnRequest(quit) => set_quit_on_request(surface, *quit),
-        // Additional quit request sources are currently macOS-only.
-        DesktopCommand::SetQuitRequestOptions(_) | DesktopCommand::CancelQuitRequest => {}
+        DesktopCommand::SetQuitOnRequest(quit) => {
+            crate::quit_request::set_listening(surface, !quit)
+        }
+        DesktopCommand::SetQuitRequestOptions(options) => {
+            crate::quit_request::set_options(surface, *options);
+        }
+        DesktopCommand::CancelQuitRequest => {
+            crate::quit_request::answer(surface);
+        }
+        // As the bar's item of the role, for the window that has the focus.
+        DesktopCommand::PerformMenuRole(role) => {
+            // SAFETY: reads this thread's active window.
+            let active = unsafe { windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow() };
+            let hwnd = if active.0.is_null() {
+                surface.hwnd()
+            } else {
+                active
+            };
+            choose(surface, hwnd, 0, Some(*role), None);
+        }
         // Quits as above, then the runner starts the app again; an
         // embedding app's window is its own.
         DesktopCommand::Restart => {
@@ -448,7 +467,8 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
             }
         }
         DesktopCommand::SetMenu(menu) => {
-            *c.menu.borrow_mut() = menu.clone();
+            *c.app_menu.borrow_mut() = menu.clone();
+            complete_menu(surface);
             show_menu_bar(surface);
         }
         // The Win32 menu bar always shows.
@@ -456,6 +476,7 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &DesktopCommand) {
         // The edit menus read them as they open, the menu bars now.
         DesktopCommand::SetMenuLabels(labels) => {
             c.labels.replace((**labels).clone());
+            complete_menu(surface);
             show_menu_bar(surface);
         }
         DesktopCommand::PopupMenu { items, at } => {
@@ -610,29 +631,12 @@ pub(crate) fn popup_tray(surface: &Surface, items: Arc<[MenuItem]>, at: (f32, f3
     );
 }
 
-pub(crate) fn set_quit_on_request(surface: &Surface, quit: bool) {
-    surface.chrome.asks_quit.set(!quit);
-}
-
-/// The user asked to quit (the Quit item, its Ctrl+Q): while the app
-/// listens to quit requests, it hears this one ([`WindowEvent::QuitRequest`])
-/// and decides, and this is true; false when quitting goes on.
-fn ask_quit(surface: &Surface) -> bool {
-    if !surface.chrome.asks_quit.get() {
-        return false;
-    }
-    surface.event(
-        ROOT_ID,
-        EventKind::Window,
-        EventPayload::Window(Box::new(WindowEvent::QuitRequest)),
-    );
-    true
-}
-
 /// Quits the app, as its `quit` role: the windows close without asking
 /// (`closeOnPress` is not read), then the message loop ends, also while a
-/// tray icon would keep it running.
+/// tray icon would keep it running. It approves a pending quit request,
+/// the session's end included.
 pub(crate) fn quit(surface: &Surface) {
+    crate::quit_request::answer(surface);
     crate::window_close::close(surface);
     // SAFETY: a plain call. The loop gets `WM_QUIT` only after the posted
     // close: the window closes first.
@@ -2337,6 +2341,18 @@ fn show_menu_bar(surface: &Surface) {
     }
 }
 
+/// Makes the application menu shown from the app's: completed with the
+/// standard Edit menu and Exit item in the current labels.
+fn complete_menu(surface: &Surface) {
+    let c = &surface.chrome;
+    let shown = c.app_menu.borrow().as_ref().map(|items| {
+        let mut bar = nsh_core::desktop::menu_bar(items, false);
+        c.labels.borrow().title_menus(&mut bar);
+        bar.into()
+    });
+    *c.menu.borrow_mut() = shown;
+}
+
 /// Gives window `hwnd` the application menu as its menu bar, made anew, or
 /// takes its bar away when it shows none ([`shows_bar`]).
 fn update_bar(surface: &Surface, hwnd: HWND) {
@@ -2453,7 +2469,8 @@ fn choose(
     match role {
         // An embedding app's window is its own to close or keep.
         Some(MenuRole::Quit) if top_level(host) => {
-            if !ask_quit(surface) {
+            // The app hears it and decides while it listens.
+            if !crate::quit_request::ask(surface, false) {
                 quit(surface);
             }
         }
@@ -3045,16 +3062,6 @@ mod tests {
 
     fn selection(text: &NshView) -> Option<(u32, u32)> {
         text.state().text.as_ref().unwrap().area_range.get()
-    }
-
-    #[test]
-    fn quit_requests_ask_the_app_only_while_it_listens() {
-        let surface = Surface::new(Environment::default());
-        assert!(!ask_quit(&surface), "quits as before");
-        surface.chrome.asks_quit.set(true);
-        assert!(ask_quit(&surface), "the app decides");
-        surface.chrome.asks_quit.set(false);
-        assert!(!ask_quit(&surface), "quits again");
     }
 
     #[test]

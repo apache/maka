@@ -247,6 +247,7 @@ import {
   type MessageViewState,
 } from '../../../../products/maka/workbench/app/MessageRow';
 import { InlineSections, MarkdownToc } from '../../../../products/maka/workbench/app/MarkdownToc';
+import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
 import { createTurnToc } from '../../../../products/maka/workbench/app/turnToc';
 import { compactTranscriptSize } from '../../../../products/maka/workbench/app/QuickBar';
 import { FinalActions } from '../../../../products/maka/workbench/app/FinalActions';
@@ -375,6 +376,7 @@ export type ConversationHandle = Omit<
   focus(): void;
   /** A null target follows the current live turn; `reload` reads the tail again. */
   jumpLatest(turnId: string | null, reload?: boolean): void;
+  navigateAdjacentTurn(direction: -1 | 1): void;
   refresh(): Promise<any>;
   sessionRevision(): number;
   workspaceUnavailable(): boolean;
@@ -483,6 +485,8 @@ type ConversationProps = {
   openAutomations?(sessionId: string): void;
   /** Shows only the latest exchange, as tall as its content, with no header. */
   compact?: boolean;
+  /** Reports whether this transcript currently owns notEditing Alt+Up/Down turn navigation. */
+  onTurnNavActive?(active: boolean): void;
 };
 function indexRows(items: readonly Row[]) {
   const byId = new Map<string, Row>();
@@ -515,12 +519,7 @@ const historyFollowThreshold = 24;
 
 export function Conversation(props: ConversationProps) {
   const host = useHost();
-  const root = signal<ViewRef | null>(null);
-  effect(() => {
-    const stop = props.stopAction();
-    const node = root();
-    if (node) return keymap.bind('escape', stop, { when: 'always', within: node });
-  });
+  const focused = signal(false);
   const client = props.client;
   const sessionId = client.sessionId;
   const historyRows = signal(new HistoryRows(), { equals: false });
@@ -563,6 +562,11 @@ export function Conversation(props: ConversationProps) {
   const archived = signal(false);
   const run = signal<ConversationStatus>('loading');
   const runId = signal<RunId | null>(null);
+  effect(() => {
+    const stop = props.stopAction();
+    if (focused() && props.visible() && !hasOpenModalSurface() && runId() !== null)
+      return keymap.bind('escape', stop, { when: 'always' });
+  });
   const runBackend = signal<AgentRunBackend | null>(null);
   const toolProgressById = computed(
     () =>
@@ -3431,13 +3435,11 @@ export function Conversation(props: ConversationProps) {
     if (item) void navigateTurn(item).catch(report);
   };
   effect(() => {
-    const node = root();
-    if (!node || props.compact || !props.visible() || !ready()) return;
-    return keymap.bind(
-      { 'alt+up': () => navigateAdjacentTurn(-1), 'alt+down': () => navigateAdjacentTurn(1) },
-      { within: node, when: 'notEditing' },
+    props.onTurnNavActive?.(
+      focused() && !props.compact && props.visible() && !hasOpenModalSurface() && ready(),
     );
   });
+  cleanup(() => props.onTurnNavActive?.(false));
   // A slow disk retains one in-flight snapshot and one replaceable latest
   // edit, rather than one complete draft and Promise closure per keystroke.
   const startSave = () => {
@@ -4857,6 +4859,7 @@ export function Conversation(props: ConversationProps) {
   const inspectorSideBySide = signal(false);
   const inspectorWidth = 284;
   const ownHandle: ConversationHandle = {
+    navigateAdjacentTurn,
     inspectorInset: () =>
       inspectorOpen() && inspectorSideBySide() && !ownHandle.empty() ? inspectorWidth : 0,
     sessionId,
@@ -6087,7 +6090,8 @@ export function Conversation(props: ConversationProps) {
   if (props.compact)
     return (
       <View
-        ref={(node) => root.set(node)}
+        onFocusIn={() => focused.set(true)}
+        onFocusOut={() => focused.set(false)}
         onLayout={({ bounds: frame }) => readingSize.set(frame.size)}
         style={{
           flexShrink: 1,
@@ -6132,7 +6136,8 @@ export function Conversation(props: ConversationProps) {
     );
   return (
     <View
-      ref={(node) => root.set(node)}
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       style={{
         flex: ownHandle.empty() ? 0 : 1,
         flexBasis: 'auto',

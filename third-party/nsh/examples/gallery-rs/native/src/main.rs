@@ -41,6 +41,8 @@ compile_error!(
 );
 
 // Registered asset URIs keep the layout the development hosts serve them in.
+// The files are this crate's `assets/` (`@gallery-native/<path>`), read from
+// there: a release build (`cargo run --release`) has no `AssetFile::source`.
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn asset_directory(registry: &nsh_core::element::Registry) -> std::io::Result<std::path::PathBuf> {
     let executable = std::env::current_exe()?;
@@ -48,14 +50,20 @@ fn asset_directory(registry: &nsh_core::element::Registry) -> std::io::Result<st
         .parent()
         .expect("the executable has a directory")
         .join("gallery-rs-assets");
+    let assets = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets");
+    let own = concat!("@", env!("CARGO_PKG_NAME"), "/");
     for file in registry.asset_files() {
+        let source = file
+            .path()
+            .strip_prefix(own)
+            .expect("the gallery ships its own crate's files");
         let destination = base.join(file.path());
         std::fs::create_dir_all(
             destination
                 .parent()
                 .expect("an asset has a parent directory"),
         )?;
-        std::fs::copy(file.source, destination)?;
+        std::fs::copy(assets.join(source), destination)?;
     }
     Ok(base)
 }

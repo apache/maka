@@ -34,7 +34,7 @@ use nsh_core::{
 };
 ```
 
-In the AppKit and Win32 backends, the menus NSH builds and role items without an explicit label follow the language selected by `nsh/i18n`, including changes while the app runs. Built-in menu translations cover English, Japanese, Simplified Chinese and Traditional Chinese; other languages fall back to English. An item's own `label` always takes precedence.
+In the AppKit and Win32 backends, the menus NSH builds and role items without an explicit label follow the language selected by `nsh/i18n`, including changes while the app runs. Built-in menu translations cover English, Japanese, Simplified Chinese, Traditional Chinese, Korean, Spanish, French, German, Portuguese, Russian and Italian; other languages fall back to English. An item's own `label` always takes precedence.
 
 ## isAvailable
 
@@ -197,7 +197,7 @@ Each platform shows a kind as its own windows of that role: an `NSPanel` on macO
 | Group | Attribute | Description |
 |---|---|---|
 | Chrome | `title` | Shown in the title bar, the taskbar, the window switcher and to assistive technologies. In a browser there is no window: the page's title is its [`Head`](./nsh-web.md#head)'s, shown on its tab. |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar. |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`: the system's title bar, or a title bar of the app's own ([below](#a-title-bar-of-your-own)). `controlsOffset` (`{ x, y }`) places macOS's traffic lights in a hidden title bar; it has no effect on Windows (caption buttons stay at the top right) or Linux (GTK follows the desktop's button layout). |
 | | `frame` | `"default"`, or `"none"`: no title bar or border, the app draws everything. |
 | Size | `minSize`, `maxSize` | The least and largest content size the user may give it, `{ width, height }` in points; `null` clears it. |
 | | `aspectRatio` | The shape the user's resizes keep the content at: width divided by height (`16 / 9`), so a video or a canvas fills the window as the user drags an edge or a corner. `null` clears it. It limits only the user's resizes: `setBounds`, `sizeToContent` and maximizing do not keep it, and the window keeps its current size until the user resizes it. Windows and macOS keep it (in GPUI apps, macOS only); Linux does not yet ([below](#aspect-ratio)). |
@@ -489,7 +489,7 @@ the system ending the app (the user logging out, the machine shutting down) runs
 applies to standalone apps on macOS, Windows and Linux; a GPUI app that owns the window gets the request as
 `CloseRequest::Quit`.
 
-Standalone macOS apps can include the system's requests in the same confirmation:
+Standalone macOS, Windows and Linux apps can include the system's requests in the same confirmation:
 
 ```tsx
 Application.setQuitRequestOptions({ system: true });
@@ -511,6 +511,18 @@ app's cleanup runs, then AppKit terminates the process. Rust hosts put that clea
 after `run_app`. `cancelQuitRequest()` cancels the system request and keeps the app running. An unanswered system
 request is cancelled after 110 seconds, before AppKit's logout timeout. Removing the last listener or changing the
 options also cancels a pending request.
+
+On Windows, the app answers the system at once and holds the session open while it decides. Windows lists it among
+the apps that keep the session from ending, and the session ends once `quit()` has quit the app. `cancelQuitRequest()`
+keeps the app running, and the user can still end the session from that screen, which quits the app as before. An
+installer that closes the app (the Restart Manager) and a forced shutdown always quit without asking.
+
+On Linux, the request comes only where a session manager asks apps before the session ends: the GNOME session manager,
+or the XDG desktop portal's Inhibit in a Flatpak or Snap sandbox. There the app holds a logout inhibitor while it
+decides, and the session manager lists it among the apps keeping the session open. `quit()` releases it and quits the
+app; `cancelQuitRequest()` keeps the app running and keeps the inhibitor until one of the app's windows has the focus
+again, so the logout stays refused. Without a session manager (most tiling compositors), nothing asks before the
+session ends: the app runs its cleanup and quits as before, also when systemd stops it with SIGTERM.
 
 While a confirmation is pending, repeated Quit requests share it. If a system request arrives during that
 confirmation, the same answer also approves or cancels the system request.
@@ -712,7 +724,7 @@ packaged app. [`examples/tray`](https://github.com/longbridge/nsh/tree/main/exam
 
 ## A title bar of your own
 
-With the title bar hidden (`titleBar: { style: "hidden" }`), the app draws its own bar and says which parts of it move the window, with `.window_drag(true)` in Rust and `desktop={{ windowDrag: true }}` in TSX. The first window takes `titleBar` from nsh.json's [`window`](#the-app-host-and-the-first-window), so its first frame already has it; every `<Window>` also takes it as a prop.
+With the title bar hidden (`titleBar: { style: "hidden" }`), the app draws its own bar and says which parts of it move the window, with `.window_drag(true)` in Rust and `desktop={{ windowDrag: true }}` in TSX. Only those views move the window: every `<Window>` you declare needs them, and so does the main window on Windows and Linux. The first window takes `titleBar` from nsh.json's [`window`](#the-app-host-and-the-first-window), so its first frame already has it; every `<Window>` also takes it as a prop.
 
 ```tsx tabs
 import { Text, View } from "nsh";
@@ -908,6 +920,7 @@ The desktops report the windows' state and the displays. On iOS, Android and the
 const Menu: {
   setApplicationMenu(items: MenuItem[] | null): void;
   setMenuBar(mode: "shown" | "autoHide"): void;
+  perform(role: MenuRole): void;
   popup(items: MenuItem[], at?: Point): Promise<void>;
 };
 ```
@@ -916,11 +929,33 @@ const Menu: {
 |---|---|
 | `setApplicationMenu(items)` | Sets the application menu: one submenu per top-level item (`File`, `Edit`, ...). On macOS it is the menu bar, whose first menu is the app menu (AppKit titles it with the app's name). On Windows it is the menu bar of each normal window (not of dialogs, panels, popups or overlays), except while the window's title bar is hidden or it is in full screen, and window roles such as `close` act on the window whose menu, or whose shortcut, was used. Window model v2 does not yet show it on Linux: there the menu goes to the app host, so draw the app's own controls (a `⋯` button opening `Menu.popup`) and bind their shortcuts with `keymap`. `null` restores the platform's default menu. |
 | `setMenuBar(mode)` | On Windows and Linux in GPUI apps, where the window draws the application menu as a bar above the app: `"shown"` (the default) shows it always; `"autoHide"` shows it after Alt is pressed and released alone, until Alt alone hides it again, as in Windows and GNOME apps. F10 and Alt with a menu's initial open a menu either way, and the bar shows while it is open. macOS's menu bar is the system's. Rust: `set_menu_bar(mode)`. |
+| `perform(role)` | Runs `role` as the application menu's item of that role does: `"copy"`, `"paste"` and the other edit roles act on the focused field, window roles on the focused window, and `"quit"` asks as the Quit item does. For menus the app draws itself. Standalone desktop apps; elsewhere it does nothing. Rust: `perform_menu_role(role)`. |
 | `popup(items, at?)` | Shows a context menu with its top left corner at `at` (the window's coordinates, in points: an `onContextMenu`'s `e.pagePosition`), or at the pointer. The promise resolves once the menu closes, whether an item was chosen or not: a button that opened it can stay pressed until then. |
 
 In Rust, `set_application_menu(items)` takes a `Vec<MenuItem>` (`None` restores the platform's default menu), and `popup_menu(items)` (at the pointer) and `popup_menu_at(items, at)` return an `Answer<()>` that comes once the menu closes (awaiting it is optional). An item's handler runs under the owner that set the menu, while that owner lives.
 
 Call `setApplicationMenu` again to change the menu. Inside an `effect` it follows the signals it reads: a check mark or a disabled state that depends on app state stays current.
+
+### Standard menus
+
+Every application menu gets the platform's standard menus, so an app lists only its own: on macOS, the app menu (About, Hide, Hide Others, Show All, Quit) first, an Edit menu after the app's first menu, and a Window menu (Minimize, Zoom, Full Screen, Close) last; on Windows and Linux, the Edit menu after the first menu and Exit at the end of the first menu. The edit roles pass Undo, Redo, Cut, Copy, Paste and Select All to the focused text field, and the platform labels the added items in the app's language. A menu that already has the part keeps its own: an edit role anywhere keeps NSH's Edit menu out, About or Hide in the first menu makes it the app menu, a window role makes a Window menu. On macOS, a `quit` role in another menu (a cross-platform File menu's Exit) moves to the app menu. Without `setApplicationMenu`, macOS shows the standard bar and Windows and Linux show none.
+
+### A menu bar in the title bar
+
+An app that draws its own title bar on Windows and Linux shows the same menu with `MenuBar` from `nsh/base`: it draws what `setApplicationMenu` set, with the standard menus above, and runs each choice as the platform's menu does. On macOS it draws nothing, because the menus are in the system menu bar. It has no look of its own; style its parts with classes.
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="h-7 justify-center rounded-md px-2.5 text-[13px] hover:bg-accent aria-expanded:bg-accent"
+  popupClass="min-w-[220px] rounded-lg border border-border bg-popover p-1 shadow-lg"
+  itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] hover:bg-accent focus:bg-accent disabled:opacity-50"
+  checkClass="w-3.5"
+  shortcutClass="text-xs text-muted-foreground"
+  separatorClass="mx-1 my-1 h-px bg-border"
+/>
+```
 
 ### Menu items
 
@@ -993,30 +1028,20 @@ On the GPUI backend, a native component with the keyboard focus sees each key fi
 
 ```tsx tabs
 import { effect, signal } from "nsh";
-import { platform } from "nsh";
 import { Menu } from "nsh/desktop";
 
-const mac = platform.os === "macos";
 const wrap = signal(true);
 
+// The app's own menus only: NSH adds the app menu, Edit and Window on
+// macOS, and Edit and Exit on Windows and Linux.
 effect(() => {
   Menu.setApplicationMenu([
-    mac && {
-      label: "My App",
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { role: "quit" }],
-    },
     {
       label: "File",
       submenu: [
         { label: "New", shortcut: "mod+n", onSelect: () => createDocument() },
         { label: "Open…", shortcut: "mod+o", onSelect: () => openDocument() },
-        !mac && { type: "separator" },
-        !mac && { role: "quit", label: "Exit" },
       ],
-    },
-    {
-      label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }],
     },
     {
       label: "View",
@@ -1033,50 +1058,25 @@ effect(() => {
 use nsh_core::{
     desktop::MenuRole,
     element::desktop::{MenuItem, set_application_menu},
-    platform::Os,
     prelude::*,
 };
 
 #[component]
 fn AppMenu() -> impl IntoElement {
-    let mac = os() == Os::MacOs;
     let wrap = signal(true);
     effect(move || {
-        let mut menus = Vec::new();
-        if mac {
-            menus.push(MenuItem::submenu("My App", [
-                MenuItem::role(MenuRole::About),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Hide),
-                MenuItem::role(MenuRole::HideOthers),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Quit),
-            ]));
-        }
-        let mut file = vec![
-            MenuItem::new("New").shortcut("mod+n").on_select(create_document),
-            MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
-        ];
-        if !mac {
-            file.push(MenuItem::separator());
-            file.push(MenuItem::role(MenuRole::Quit).label("Exit"));
-        }
-        menus.push(MenuItem::submenu("File", file));
-        menus.push(MenuItem::submenu("Edit", [
-            MenuItem::role(MenuRole::Undo),
-            MenuItem::role(MenuRole::Redo),
-            MenuItem::separator(),
-            MenuItem::role(MenuRole::Cut),
-            MenuItem::role(MenuRole::Copy),
-            MenuItem::role(MenuRole::Paste),
-        ]));
-        menus.push(MenuItem::submenu("View", [
-            MenuItem::new("Word Wrap")
-                .checked(wrap.get())
-                .on_select(move || wrap.update(|w| *w = !*w)),
-            MenuItem::role(MenuRole::ToggleFullScreen),
-        ]));
-        set_application_menu(menus);
+        set_application_menu(vec![
+            MenuItem::submenu("File", [
+                MenuItem::new("New").shortcut("mod+n").on_select(create_document),
+                MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
+            ]),
+            MenuItem::submenu("View", [
+                MenuItem::new("Word Wrap")
+                    .checked(wrap.get())
+                    .on_select(move || wrap.update(|w| *w = !*w)),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+            ]),
+        ]);
     });
     view()
 }

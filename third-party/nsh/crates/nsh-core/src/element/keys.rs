@@ -4,11 +4,13 @@
 //! `Prop::Keymap`) and reports a match with the root's `KeyCommand` event.
 //! The core makes that table of JS's bindings and the views', and runs a
 //! view's handler itself; the others go to JS. Views' binding ids start at
-//! [`FIRST_ID`], above any JS gives, so the two never meet.
+//! [`FIRST_ID`], above any JS gives, so the two never meet. A view's
+//! binding of typed characters ([`super::on_key_char`]) is in the table's
+//! own list ([`crate::keymap::Keymap::find_typed`]); the platform reports
+//! it with its id and the text.
 
 use std::rc::Rc;
 
-use super::element_ref::RefTarget;
 use crate::keymap::KeyBinding;
 
 /// A view's shortcut handler: it gets the keystroke as written.
@@ -21,7 +23,6 @@ pub(crate) const FIRST_ID: u32 = 1 << 31;
 /// (what the handler gets), the handler and the window it was bound in.
 pub(crate) struct ViewKey {
     pub(crate) binding: KeyBinding,
-    pub(crate) within: Option<RefTarget>,
     /// The dialog root of the window of the app's own whose tree bound
     /// it; `None` outside one (the window is then where its owner's
     /// component is: [`ViewKeys::bindings`]).
@@ -33,6 +34,9 @@ pub(crate) struct ViewKey {
     pub(crate) owner: super::Owner,
     pub(crate) text: Rc<str>,
     pub(crate) handler: KeyHandler,
+    /// It takes typed characters ([`super::on_key_char`]), not its
+    /// keystroke; its handler gets the text typed.
+    pub(crate) typed: bool,
 }
 
 /// The views' bindings, oldest first (the newest that may fire wins).
@@ -42,36 +46,39 @@ pub(crate) struct ViewKeys {
     pub(crate) list: Vec<ViewKey>,
     /// The list changed since the core last made the table.
     pub(crate) changed: bool,
+    /// The tree topology changed while bindings exist; re-check attached owners.
+    pub(crate) tree_changed: bool,
     /// The last table left out a binding whose window was not mounted
     /// yet: the core makes it again once it is.
     pub(crate) unplaced: bool,
+    /// Distinct component hosts that own active view keys and their last
+    /// resolved window (`None` when detached from the live tree).
+    host_windows: Vec<(crate::NodeId, Option<crate::NodeId>)>,
 }
 
 impl ViewKeys {
     /// Adds a binding; its id.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn add(
         &mut self,
         make: impl FnOnce(u32) -> KeyBinding,
-        within: Option<RefTarget>,
         text: Rc<str>,
         handler: KeyHandler,
         window: Option<super::ElementRef>,
         app: bool,
         owner: super::Owner,
+        typed: bool,
     ) -> u32 {
         let id = FIRST_ID + self.next;
         self.next += 1;
-        if let Some(target) = &within {
-            target.watch_keys();
-        }
         self.list.push(ViewKey {
             binding: make(id),
-            within,
             text,
             handler,
             window,
             app,
             owner,
+            typed,
         });
         self.changed = true;
         id
@@ -82,11 +89,7 @@ impl ViewKeys {
     pub(crate) fn remove(&mut self, id: u32) -> Option<ViewKey> {
         let i = self.list.iter().position(|k| k.binding.id == id)?;
         self.changed = true;
-        let removed = self.list.remove(i);
-        if let Some(target) = &removed.within {
-            target.unwatch_keys();
-        }
-        Some(removed)
+        Some(self.list.remove(i))
     }
 
     /// The bindings as the platform matches them, each in its window's
@@ -96,20 +99,73 @@ impl ViewKeys {
     /// placed in a window of its own sees no such context, yet its keys
     /// are that window's. One made in the app root (its owner resolves to
     /// no window) is app-wide, as a binding made there in JS is.
+    /// Those of typed characters ([`ViewKey::typed`]) come second.
+    /// Clears cached host-window resolutions when no view keys are active.
+    pub(crate) fn clear_host_windows(&mut self) {
+        self.host_windows.clear();
+    }
+
+    /// Whether any active view keys belong to a component host whose tree
+    /// attachment or window can change on `Op::Insert` / `Op::Remove`.
+    pub(crate) fn has_tracked_hosts(&self) -> bool {
+        !self.host_windows.is_empty()
+    }
+
+    /// Whether `host` owns active view keys.
+    pub(crate) fn tracks_host(&self, host: crate::NodeId) -> bool {
+        self.host_windows.iter().any(|&(h, _)| h == host)
+    }
+
+    /// Whether any tracked component host's attached window state changed since
+    /// the last [`Self::bindings`] call (for example, detached via `Op::Remove`
+    /// before `Op::Release`, re-inserted via `Op::Insert`, or moved across
+    /// windows).
+    pub(crate) fn hosts_changed(
+        &self,
+        mut window_of_host: impl FnMut(crate::NodeId) -> Option<crate::NodeId>,
+    ) -> bool {
+        self.host_windows
+            .iter()
+            .any(|&(host, prev)| window_of_host(host) != prev)
+    }
+
     pub(crate) fn bindings(
         &mut self,
-        mut window_of: impl FnMut(super::Owner) -> crate::NodeId,
-    ) -> Vec<KeyBinding> {
+        mut owner_host_window: impl FnMut(
+            super::Owner,
+        ) -> (Option<crate::NodeId>, Option<crate::NodeId>),
+    ) -> (Vec<KeyBinding>, Vec<KeyBinding>) {
         let mut unplaced = false;
-        let bindings = self
+        // Bindings share a few owners (a component's effect binds many):
+        // each is looked up once.
+        let mut known: Vec<(super::Owner, Option<crate::NodeId>)> = Vec::new();
+        let mut hosts: Vec<(crate::NodeId, Option<crate::NodeId>)> = Vec::new();
+        let mut resolve_owner = |owner: super::Owner| -> Option<crate::NodeId> {
+            if let Some(&(_, window)) = known.iter().find(|(o, _)| *o == owner) {
+                return window;
+            }
+            let (host, window) = owner_host_window(owner);
+            known.push((owner, window));
+            if let Some(host) = host
+                && !hosts.iter().any(|&(h, _)| h == host)
+            {
+                hosts.push((host, window));
+            }
+            window
+        };
+        let bindings: Vec<(bool, KeyBinding)> = self
             .list
             .iter()
             .filter_map(|k| {
+                let typed = k.typed;
+                // A component host detached from the tree (`Op::Remove` before
+                // `Op::Release`) must not keep active shortcuts in any window.
+                let owner_window = resolve_owner(k.owner)?;
                 if k.app {
-                    return Some(k.binding);
+                    return Some((typed, k.binding));
                 }
                 let window = match k.window {
-                    None => window_of(k.owner),
+                    None => owner_window,
                     Some(element) => match element.node() {
                         Some(node) => node,
                         None => {
@@ -118,18 +174,19 @@ impl ViewKeys {
                         }
                     },
                 };
-                let mut binding = k.binding;
-                if let Some(target) = &k.within {
-                    binding.within = Some(target.node()?);
-                }
                 if window == crate::ROOT_ID {
-                    return Some(binding);
+                    return Some((typed, k.binding));
                 }
-                Some(binding.in_window(window))
+                Some((typed, k.binding.in_window(window)))
             })
             .collect();
         self.unplaced = unplaced;
-        bindings
+        self.host_windows = hosts;
+        let (typed, keys): (Vec<_>, Vec<_>) = bindings.into_iter().partition(|(t, _)| *t);
+        (
+            keys.into_iter().map(|(_, b)| b).collect(),
+            typed.into_iter().map(|(_, b)| b).collect(),
+        )
     }
 
     /// Binding `id`'s keystroke as written and its handler.

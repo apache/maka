@@ -56,6 +56,7 @@ import type { FileView, Host, Output } from './host';
 import { MermaidView } from './MermaidView';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
+import { hasOpenModalSurface } from './ModalDialog';
 import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from './ImageViewer';
 import { toast } from './toastStore';
 import { tr } from './locale';
@@ -760,16 +761,14 @@ function SourceEditorView(props: {
 
   let editorRef: EditorRef | undefined;
   let containerNode: ViewRef | undefined;
-  let unbindKeys: (() => void)[] = [];
-  let unbindFindEsc: (() => void) | undefined;
+  const containerFocused = signal(false);
+  const findFocused = signal(false);
   let flashTimer: ReturnType<typeof setTimeout> | undefined;
   let hoverTimer: ReturnType<typeof setTimeout> | undefined;
   let hoverSeq = 0;
   let pointerInHover = false;
 
   cleanup(() => {
-    for (const fn of unbindKeys) fn();
-    unbindFindEsc?.();
     clearTimeout(flashTimer);
     clearTimeout(hoverTimer);
   });
@@ -889,23 +888,20 @@ function SourceEditorView(props: {
     }, 180);
   };
 
-  const bindShortcuts = (node: ViewRef | null) => {
-    containerNode = node ?? undefined;
-    for (const fn of unbindKeys) fn();
-    unbindKeys = [];
-    if (!node) return;
-    unbindKeys.push(
-      keymap.bind('mod+s', () => void model.save(), { within: node, when: 'always' }),
-      keymap.bind('mod+f', () => void openFind(), { within: node, when: 'always' }),
-      keymap.bind(
-        'shift+f12',
-        () => {
-          if (props.navigation) void props.navigation.findReferences(primaryPosition());
-        },
-        { within: node },
-      ),
+  effect(() => {
+    if (!containerFocused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('mod+s', () => void model.save(), { when: 'always', overFocused: true }));
+    cleanup(keymap.bind('mod+f', () => void openFind(), { when: 'always', overFocused: true }));
+    cleanup(
+      keymap.bind('shift+f12', () => {
+        if (props.navigation) void props.navigation.findReferences(primaryPosition());
+      }),
     );
-  };
+  });
+  effect(() => {
+    if (finding() && findFocused() && !hasOpenModalSurface())
+      return keymap.bind('escape', () => closeFind(), { when: 'always' });
+  });
 
   const buildNoteInput = (draft: FileDraftNote, comment: string) => ({
     ...(draft.editId ? { id: draft.editId } : {}),
@@ -946,7 +942,14 @@ function SourceEditorView(props: {
     (model.stale() ? tr('The workspace may have changed. Refresh for current contents.') : '');
 
   return (
-    <View ref={bindShortcuts} style={{ flex: 1, minHeight: 0, gap: 6 }}>
+    <View
+      ref={(node) => {
+        containerNode = node ?? undefined;
+      }}
+      onFocusIn={() => containerFocused.set(true)}
+      onFocusOut={() => containerFocused.set(false)}
+      style={{ flex: 1, minHeight: 0, gap: 6 }}
+    >
       <View
         style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
       >
@@ -1043,12 +1046,8 @@ function SourceEditorView(props: {
 
       <If when={finding()}>
         <View
-          ref={(node) => {
-            unbindFindEsc?.();
-            unbindFindEsc = node
-              ? keymap.bind('escape', () => closeFind(), { when: 'always', within: node })
-              : undefined;
-          }}
+          onFocusIn={() => findFocused.set(true)}
+          onFocusOut={() => findFocused.set(false)}
           style={{
             flexDirection: 'row',
             alignItems: 'center',
@@ -1059,7 +1058,12 @@ function SourceEditorView(props: {
           }}
         >
           <Input
-            ref={(node: InputRef | null) => node?.focus()}
+            ref={(node: InputRef | null) => {
+              if (!node) return;
+              findFocused.set(true);
+              node.focus();
+              cleanup(() => findFocused.set(false));
+            }}
             value={findQuery()}
             onChange={({ value }) => findQuery.set(value)}
             onSubmit={() => editorRef?.run('findNext')}

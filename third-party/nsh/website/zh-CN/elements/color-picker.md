@@ -207,6 +207,7 @@ fn primary(color: Signal<Hsla>) -> impl IntoElement {
 | `placeholder` | `.placeholder(..)` | `string` | 无 | 字段为空时显示。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 不接受输入。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器为字段读出的内容。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述字段的元素（错误或帮助文字），每次聚焦时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `class`、`style` | 样式方法 | `string`、`StyleProp<TextStyle>` | 无 | 字段本身，一个文本输入框。 |
 
 通道字段在输入数字时即修改颜色，数值限制在通道范围内；整个颜色的字段在失去焦点或提交时，若文本能读成颜色才修改。离开字段时，值会按字段的形式重新写出。

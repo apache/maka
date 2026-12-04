@@ -19,6 +19,7 @@ function Item(props: { label: string; onSelect?: () => void; checked?: boolean; 
       indicatorClass={menuIndicator}
       indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={ui().accent} />}
       closeOnSelect={!props.keepOpen}
+      destructive={props.danger}
       {...menuItemLook()}
     >
       <If when={props.inset}>

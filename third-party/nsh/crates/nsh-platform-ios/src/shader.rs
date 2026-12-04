@@ -333,6 +333,16 @@ impl Shaders {
         let Some(s) = self.views.get_mut(&id) else {
             return;
         };
+        let bounds = s.host.bounds().size;
+        let unmasked = s.sync_size(bounds, s.scale);
+        if bounds.width <= 0.0 || bounds.height <= 0.0 || s.view.is_collapsed() {
+            s.view.finish_transition();
+            let children = unmasked.then(|| s.children.clone()).flatten();
+            if let Some(children) = children {
+                self.sync_mask(&children);
+            }
+            return;
+        }
         // The running transition's frame (copied on the GPU), or the
         // children.
         let from_frame = s.masked && s.view.set_input_from_frame(renderer, ShaderInput::From);
@@ -346,7 +356,9 @@ impl Shaders {
         }
         let now = Instant::now();
         s.view.start_transition(duration, now);
-        s.stale = true;
+        if s.view.has_transition() {
+            s.mark(true);
+        }
         let changed = s
             .update_masked(&self.renderer, now)
             .then(|| s.children.clone())
@@ -750,7 +762,10 @@ impl ShaderState {
 
     fn sync_size(&mut self, bounds: CGSize, scale: CGFloat) -> bool {
         let (w, h) = (bounds.width as f32, bounds.height as f32);
-        match self.view.set_size(size(Points(w), Points(h)), scale as f32) {
+        match self
+            .view
+            .update_size(size(Points(w), Points(h)), scale as f32)
+        {
             nsh_engine::shader::SizeChange::Unchanged => false,
             nsh_engine::shader::SizeChange::Collapsed => {
                 self.stale = false;

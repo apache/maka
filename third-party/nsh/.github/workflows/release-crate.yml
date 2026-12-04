@@ -34,6 +34,10 @@ on:
         required: false
         type: boolean
         default: false
+      github-runners:
+        description: "Publish from GitHub's runner only, not a self-hosted one"
+        required: false
+        type: boolean
 
 permissions:
   contents: read
@@ -52,11 +56,13 @@ env:
   DRY_RUN: ${{ inputs.dry-run && '--dry-run' || '' }}
 
 jobs:
+  # On a self-hosted runner first (docs/dev/tooling.md "Runners"), unless
+  # the run or the variable `RELEASE_RUNNERS=github` asks for GitHub's.
   publish:
     # 24.04 has GTK 4.14 and Pango 1.52+, what `nsh-platform-linux` needs to
     # build when `cargo publish` verifies it.
-    runs-on: ubuntu-24.04
-    steps:
+    runs-on: ${{ (inputs.github-runners == true || vars.RELEASE_RUNNERS == 'github') && 'ubuntu-24.04' || fromJSON('["public", "Linux", "X64"]') }}
+    steps: &publish
       - uses: actions/checkout@v6
         with:
           ref: ${{ env.TAG }}
@@ -86,7 +92,6 @@ jobs:
       # Wayland / xkbcommon / fontconfig libraries, GTK 3 and WebKitGTK 4.1
       # (feature `webview`) and GStreamer (feature `video`), as in gpui.yml.
       - name: Install Linux dependencies
-        if: runner.environment == 'github-hosted'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -99,7 +104,20 @@ jobs:
             libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev
 
       - name: Setup Rust
+        if: runner.environment == 'github-hosted'
         uses: dtolnay/rust-toolchain@stable
+
+      # The self-hosted runners are shared: install the toolchain without
+      # making it the machine's default.
+      - name: Setup Rust (self-hosted)
+        if: runner.environment == 'self-hosted'
+        run: |
+          bin="${CARGO_HOME:-$HOME/.cargo}/bin"
+          export PATH="$bin:$PATH"
+          command -v rustup || curl -fsSL https://sh.rustup.rs | sh -s -- -y --no-modify-path --default-toolchain none
+          rustup toolchain install stable --profile minimal
+          rustup toolchain install
+          echo "$bin" >> "$GITHUB_PATH"
 
       # Prints the packages of a workspace that are published and whose
       # version is not on crates.io yet, as `-p <name>` arguments.
@@ -142,3 +160,11 @@ jobs:
           else
             cargo publish $packages
           fi
+
+  # Published again from GitHub's runner when the self-hosted one failed:
+  # crates already on crates.io are skipped, so it finishes what is left.
+  publish-github:
+    needs: publish
+    if: ${{ !cancelled() && needs.publish.result == 'failure' && !(inputs.github-runners == true || vars.RELEASE_RUNNERS == 'github') }}
+    runs-on: ubuntu-24.04
+    steps: *publish

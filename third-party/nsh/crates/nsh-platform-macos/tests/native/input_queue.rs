@@ -39,21 +39,13 @@ use serde_json::json;
 
 pub(super) fn run() {
     const SOURCE: &str = r#"
-        import { View, host, keymap, mount, signal } from "nsh";
+        import { View, effect, host, keymap, mount, signal } from "nsh";
         import { Input } from "nsh/base";
         import { Window } from "nsh/desktop";
         function App() {
             const page = signal(0);
             const hint = signal("First hint");
             const text = signal("");
-            let unbind = () => {};
-            const bindScoped = (input: any) => {
-                unbind();
-                unbind = input
-                    ? keymap.bind("down", () => host.post("report", ["down", page()]),
-                        {when: "always", within: input})
-                    : () => {};
-            };
             keymap.bind("f6", () => {
                 hint.set("Updated hint");
                 text.set("");
@@ -62,22 +54,34 @@ pub(super) fn run() {
                 {when: "notEditing"});
             const launcher = Window.open(() => <View style={{flex: 1}}>
                 <Each of={[page()]} key={value => value}>
-                    {() => <View style={{pointerEvents: page() === 2 ? "none" : "auto"}}>
-                        <Input autoFocus submitBehavior="submit"
-                            placeholder={hint()}
-                            value={text()}
-                            style={{height: 36}}
-                            onFocus={() => host.post("report", ["focused", page()])}
-                            onChange={({value}) => {
-                                text.set(value);
-                                host.post("report", ["typed", page(), value]);
-                            }}
-                            onSubmit={() => {
-                                text.set("");
-                                page.set(page() + 1);
-                            }}
-                            ref={bindScoped} />
-                    </View>}
+                    {() => {
+                        const inputFocused = signal(false);
+                        effect(() => {
+                            if (inputFocused()) {
+                                return keymap.bind("down", () => host.post("report", ["down", page()]),
+                                    {when: "always"});
+                            }
+                        });
+                        return <View style={{pointerEvents: page() === 2 ? "none" : "auto"}}>
+                            <Input autoFocus submitBehavior="submit"
+                                placeholder={hint()}
+                                value={text()}
+                                style={{height: 36}}
+                                onFocus={() => {
+                                    inputFocused.set(true);
+                                    host.post("report", ["focused", page()]);
+                                }}
+                                onBlur={() => inputFocused.set(false)}
+                                onChange={({value}) => {
+                                    text.set(value);
+                                    host.post("report", ["typed", page(), value]);
+                                }}
+                                onSubmit={() => {
+                                    text.set("");
+                                    page.set(page() + 1);
+                                }} />
+                        </View>;
+                    }}
                 </Each>
             </View>, {
                 id: "queue-probe", title: "NSH queued input probe", kind: "popup", activate: false,

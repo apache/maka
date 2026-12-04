@@ -225,7 +225,7 @@ dynamic(move || if wide.get() { two_columns() } else { one_column() })
 - `each`'s row gets its item and its index as signals: a moved row keeps its nodes and updates its index binding.
 - `.when(bool, ..)` and `.children(Option)` stay, with a plain `bool` / `Option`, for choices made once when the view
   is built. A choice that changes is a `when` (structure) or a `.style_when` (style).
-- Lists: `virtual_list(count, move |index| row(index))` makes each cell's content once; when the cell shows another
+- Lists: `list(count, move |index| row(index))` makes each cell's content once; when the cell shows another
   row, its `index: ReadSignal<usize>` changes and only the bindings that read it run. This is how JS's list cells work
   (`list::bind` writes the cell's item and index signals). Today every live cell renders again whenever the owner does.
 
@@ -257,7 +257,7 @@ dynamic(move || if wide.get() { two_columns() } else { one_column() })
 - `resource(source, fetcher)` (TS: `resource`): a render effect reads the source and spawns the load, whose task the
   next run (or the owner's disposal) drops, cancelling what it awaited; the value, error and state are signals, and
   which load counts is `nsh_core::resource::Runs`, the JS face's too.
-- Platform services (`dialog`, `set_clipboard`, `clipboard_string`, `announce`, `image_size`, ...) become free
+- Platform services (`dialog`, `set_clipboard_text`, `clipboard_text`, `announce`, `image_size`, ...) become free
   functions on the current runtime, as `nsh/*` modules are free functions in TSX. `Context`, `RenderCx` and `AsyncCx`
   go; `ModuleCx` keeps only what a module call needs.
 - `on_back_press(f)`: registered for as long as its owner lives. Listening only while something holds is an effect:

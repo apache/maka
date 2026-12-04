@@ -25,7 +25,7 @@ use nsh_core::{
     ModalAnimation, ModalConfig, ModalPresentation, NavShader, NodeId, PayloadValue, Points,
     ScreenAnimation, ScreenConfig, SheetDetent, Size,
     desktop::{MenuAction, MenuItem},
-    element::header::{KeptContent, same_right_buttons},
+    element::header::{KeptContent, same_buttons},
 };
 use nsh_engine::EngineControl;
 use objc2::{
@@ -40,14 +40,14 @@ use objc2_quartz_core::{CAMediaTiming, CATransaction, CATransform3D, CATransitio
 use objc2_ui_kit::{
     NSDirectionalRectEdge, NSForegroundColorAttributeName, UIAction,
     UIAdaptivePresentationControllerDelegate, UIBarButtonItem, UIBarButtonItemStyle,
-    UIBarButtonSystemItem, UIBehavioralStyle, UIColor, UIEdgeInsets, UIGestureRecognizer,
-    UIGestureRecognizerDelegate, UIImage, UIInterfaceOrientationMask, UIMenu, UIMenuElement,
-    UIMenuElementAttributes, UIMenuElementState, UIMenuOptions, UIModalPresentationStyle,
-    UIModalTransitionStyle, UINavigationBar, UINavigationBarAppearance, UINavigationController,
-    UINavigationControllerDelegate, UINavigationItem, UINavigationItemLargeTitleDisplayMode,
-    UIPresentationController, UIResponder, UIScrollView, UISheetPresentationController,
-    UISheetPresentationControllerDelegate, UISheetPresentationControllerDetent,
-    UISheetPresentationControllerDetentIdentifierLarge,
+    UIBarButtonSystemItem, UIBehavioralStyle, UIButton, UIButtonConfiguration, UIColor,
+    UIControlEvents, UIEdgeInsets, UIGestureRecognizer, UIGestureRecognizerDelegate, UIImage,
+    UIInterfaceOrientationMask, UIMenu, UIMenuElement, UIMenuElementAttributes, UIMenuElementState,
+    UIMenuOptions, UIModalPresentationStyle, UIModalTransitionStyle, UINavigationBar,
+    UINavigationBarAppearance, UINavigationController, UINavigationControllerDelegate,
+    UINavigationItem, UINavigationItemLargeTitleDisplayMode, UIPresentationController, UIResponder,
+    UIScrollView, UISheetPresentationController, UISheetPresentationControllerDelegate,
+    UISheetPresentationControllerDetent, UISheetPresentationControllerDetentIdentifierLarge,
     UISheetPresentationControllerDetentIdentifierMedium,
     UISheetPresentationControllerDetentResolutionContext, UIView, UIViewAutoresizing,
     UIViewController, UIViewControllerTransitionCoordinator,
@@ -1488,7 +1488,8 @@ impl BarItemTarget {
     }
 }
 
-/// The target of a trailing `ios.headerRightItems` button without a menu:
+/// The target of an `ios.headerLeftItems` / `ios.headerRightItems` button
+/// without a menu:
 /// reports the root's `Menu` event with the item's press id. The id is a
 /// [`Cell`] so a kept button can take the current binding's id without
 /// rebuilding the `UIBarButtonItem`.
@@ -1551,12 +1552,13 @@ type SystemBarItem = (
     Retained<BarItemTarget>,
 );
 
-/// Trailing `ios.headerRightItems`: the description, buttons and press
-/// targets kept while the buttons' identity stays (UIKit holds targets
-/// weakly). Targets are one per button (`None` when it has a menu), so a
-/// re-bind can refresh `press_id` by index. Rebuilding a bar button
-/// flashes it, so menus, labels, `disabled` and press ids update in place.
-type RightItemsBar = (
+/// `ios.headerLeftItems` / `ios.headerRightItems`: the description,
+/// buttons and press targets kept while the buttons' identity stays (UIKit
+/// holds targets weakly). Targets are one per button (`None` when it has a
+/// menu), so a re-bind can refresh `press_id` by index. Rebuilding a bar
+/// button flashes it, so menus, labels, `disabled` and press ids update in
+/// place.
+type ItemsBar = (
     Vec<HeaderItem>,
     Vec<Retained<UIBarButtonItem>>,
     Vec<Option<Retained<HeaderItemTarget>>>,
@@ -1768,7 +1770,7 @@ fn menu_children(
 }
 
 /// A bar button from its content only (no menu, target or action yet).
-fn make_right_item_content(
+fn make_header_item_content(
     mtm: MainThreadMarker,
     content: &HeaderItemContent,
     fallback_title: &str,
@@ -1813,6 +1815,11 @@ fn make_right_item_content(
                 None,
             )
         },
+        HeaderItemContent::SymbolTitle { symbol, title } => {
+            let button = symbol_title_button(mtm);
+            show_symbol_title(mtm, &button, symbol, title);
+            UIBarButtonItem::initWithCustomView(UIBarButtonItem::alloc(mtm), &button)
+        }
         _ => unsafe {
             UIBarButtonItem::initWithTitle_style_target_action(
                 UIBarButtonItem::alloc(mtm),
@@ -1825,9 +1832,36 @@ fn make_right_item_content(
     }
 }
 
-/// Title / image, menu, label, enabled and press id on an existing trailing
-/// bar button (label and symbol content only: system items are rebuilt).
-fn update_right_item(
+/// The system button standing in a bar button that shows an SF Symbol and
+/// a title: a `UIBarButtonItem` with both shows only its image, so the item
+/// takes this button as its custom view, which the bar places as it places
+/// its own buttons.
+fn symbol_title_button(mtm: MainThreadMarker) -> Retained<UIButton> {
+    let config = UIButtonConfiguration::plainButtonConfiguration(mtm);
+    UIButton::buttonWithConfiguration_primaryAction(&config, None)
+}
+
+/// Shows `symbol` (`title` alone for a name SF Symbols does not have) and
+/// `title` on `button` ([`symbol_title_button`]).
+fn show_symbol_title(mtm: MainThreadMarker, button: &UIButton, symbol: &str, title: &str) {
+    let config = button
+        .configuration()
+        .unwrap_or_else(|| UIButtonConfiguration::plainButtonConfiguration(mtm));
+    config.setImage(system_image(symbol).as_deref());
+    config.setTitle(Some(&NSString::from_str(title)));
+    // The gap UIKit leaves between a symbol and its label in a menu row.
+    config.setImagePadding(4.0);
+    button.setConfiguration(Some(&config));
+}
+
+/// The system button of a bar button that shows a symbol and a title.
+fn custom_button(item: &UIBarButtonItem) -> Option<Retained<UIButton>> {
+    item.customView()?.downcast::<UIButton>().ok()
+}
+
+/// Title / image, menu, label, enabled and press id on an existing bar
+/// button (label and symbol content only: system items are rebuilt).
+fn update_header_item(
     mtm: MainThreadMarker,
     item: &HeaderItem,
     button: &UIBarButtonItem,
@@ -1851,12 +1885,21 @@ fn update_right_item(
                 button.setImage(None);
             }
         },
+        KeptContent::SymbolTitle { name, title } => {
+            if let Some(custom) = custom_button(button) {
+                show_symbol_title(mtm, &custom, name, title);
+            }
+        }
         KeptContent::Unchanged => {}
     }
-    if let Some(menu) = &item.menu {
-        button.setMenu(Some(&make_menu(mtm, menu, mounter)));
-    } else {
-        button.setMenu(None);
+    let menu = item.menu.as_ref().map(|menu| make_menu(mtm, menu, mounter));
+    match custom_button(button) {
+        Some(custom) => {
+            custom.setShowsMenuAsPrimaryAction(menu.is_some());
+            custom.setMenu(menu.as_deref());
+            custom.setEnabled(kept.enabled);
+        }
+        None => button.setMenu(menu.as_deref()),
     }
     if let Some(target) = target {
         // The previous binding's handlers are gone; take this binding's id
@@ -1864,13 +1907,30 @@ fn update_right_item(
         target.set_press_id(item.press_id);
     }
     button.setEnabled(kept.enabled);
-    {
-        use objc2_ui_kit::NSObjectUIAccessibility;
-        // `None` clears a label an earlier binding set.
-        let label = kept.label.map(NSString::from_str);
-        button.setAccessibilityLabel(label.as_deref(), mtm);
-    }
+    set_shares_background(button, kept.shares_background);
+    // `None` clears a label an earlier binding set.
+    set_item_label(mtm, button, kept.label);
     set_item_id(button, item);
+}
+
+/// Whether `button` shares its glass background with its neighbors:
+/// `sharesBackground` is iOS 26's, and earlier versions draw no such
+/// background, so they skip it.
+fn set_shares_background(button: &UIBarButtonItem, shares: bool) {
+    if button.respondsToSelector(objc2::sel!(setSharesBackground:)) {
+        button.setSharesBackground(shares);
+    }
+}
+
+/// VoiceOver's label of a bar button, on the system button it shows when
+/// it has one (what VoiceOver reads there; its title without a label).
+fn set_item_label(mtm: MainThreadMarker, button: &UIBarButtonItem, label: Option<&str>) {
+    use objc2_ui_kit::NSObjectUIAccessibility;
+    let label = label.map(NSString::from_str);
+    button.setAccessibilityLabel(label.as_deref(), mtm);
+    if let Some(custom) = custom_button(button) {
+        custom.setAccessibilityLabel(label.as_deref(), mtm);
+    }
 }
 
 /// The button's accessibility identifier from the item's `key`, as a view's
@@ -1880,10 +1940,14 @@ fn set_item_id(button: &UIBarButtonItem, item: &HeaderItem) {
     // SAFETY: UIBarButtonItem's `UIAccessibilityIdentification` setter, an
     // optional string.
     let _: () = unsafe { msg_send![button, setAccessibilityIdentifier: id.as_deref()] };
+    if let Some(custom) = custom_button(button) {
+        // SAFETY: UIView's `UIAccessibilityIdentification` setter, as above.
+        let _: () = unsafe { msg_send![&*custom, setAccessibilityIdentifier: id.as_deref()] };
+    }
 }
 
-/// One trailing `ios.headerRightItems` button.
-fn make_right_item(
+/// One `ios.headerLeftItems` / `ios.headerRightItems` button.
+fn make_header_item(
     mtm: MainThreadMarker,
     item: &HeaderItem,
     mounter: SharedMounter,
@@ -1894,25 +1958,45 @@ fn make_right_item(
         HeaderItemContent::Symbol(s) => s.as_ref(),
         _ => "",
     });
-    let button = make_right_item_content(mtm, &item.content, fallback);
+    let button = make_header_item_content(mtm, &item.content, fallback);
+    let custom = custom_button(&button);
     if let Some(menu) = &item.menu {
-        // With no primary action, a tap opens the menu (iOS 14+).
-        button.setMenu(Some(&make_menu(mtm, menu, &mounter)));
+        let menu = make_menu(mtm, menu, &mounter);
+        match &custom {
+            Some(custom) => {
+                custom.setMenu(Some(&menu));
+                custom.setShowsMenuAsPrimaryAction(true);
+            }
+            // With no primary action, a tap opens the menu (iOS 14+).
+            None => button.setMenu(Some(&menu)),
+        }
         targets.push(None);
     } else {
         let target = HeaderItemTarget::new(mtm, item.press_id, mounter);
         // SAFETY: UIKit holds the target weakly; the caller keeps it as long
         // as the button, and `nshPress:` is its action.
         unsafe {
-            button.setTarget(Some(&*target));
-            button.setAction(Some(objc2::sel!(nshPress:)));
+            match &custom {
+                Some(custom) => custom.addTarget_action_forControlEvents(
+                    Some(&*target),
+                    objc2::sel!(nshPress:),
+                    UIControlEvents::PrimaryActionTriggered,
+                ),
+                None => {
+                    button.setTarget(Some(&*target));
+                    button.setAction(Some(objc2::sel!(nshPress:)));
+                }
+            }
         }
         targets.push(Some(target));
     }
+    if let Some(custom) = &custom {
+        custom.setEnabled(!item.disabled);
+    }
     button.setEnabled(!item.disabled);
+    set_shares_background(&button, item.shares_background);
     if let Some(label) = item.label.as_deref() {
-        use objc2_ui_kit::NSObjectUIAccessibility;
-        button.setAccessibilityLabel(Some(&NSString::from_str(label)), mtm);
+        set_item_label(mtm, &button, Some(label));
     }
     set_item_id(&button, item);
     button
@@ -2050,7 +2134,13 @@ impl StackHost {
     /// Gives the navigation controller to `split`, as its column.
     pub(crate) fn join_split(&mut self, split: NodeId) {
         self.split = Some(split);
-        // The split adds it as its child (taking it out of any parent).
+        // The split shows the navigation controller's view in its column: take
+        // the view out of the stack's container first (`leave_split` puts it
+        // back), or UIKit finds it in the root controller's hierarchy and
+        // refuses the split as its parent.
+        if let Some(view) = self.nav.viewIfLoaded() {
+            view.removeFromSuperview();
+        }
         self.contained = false;
     }
 
@@ -2333,9 +2423,10 @@ pub(crate) struct ScreenHost {
     /// (UIKit keeps a bar button's target weakly).
     left_system: RefCell<Option<SystemBarItem>>,
     right_system: RefCell<Option<SystemBarItem>>,
-    /// Trailing `ios.headerRightItems`: rebuilt when the description
-    /// changes (a menu item's `checked` or `title` included).
-    right_items: RefCell<Option<RightItemsBar>>,
+    /// `ios.headerLeftItems` / `ios.headerRightItems`: rebuilt when the
+    /// buttons change ([`same_buttons`]), updated in place otherwise.
+    left_items: RefCell<Option<ItemsBar>>,
+    right_items: RefCell<Option<ItemsBar>>,
     /// The screen's root view, placed by the core.
     pub(crate) view: Retained<NshView>,
     pub(crate) config: ScreenConfig,
@@ -2355,6 +2446,7 @@ impl ScreenHost {
             config: ScreenConfig::default(),
             left_system: RefCell::new(None),
             right_system: RefCell::new(None),
+            left_items: RefCell::new(None),
             right_items: RefCell::new(None),
         }
     }
@@ -2406,52 +2498,63 @@ impl ScreenHost {
             item.map(BarButton::System)
                 .or_else(|| symbol.clone().map(BarButton::Symbol))
         };
-        let left = system(
-            true,
-            &self.left_system,
-            c.left,
-            look(c.left_system_item, &c.left_symbol),
-        )
-        .or_else(|| custom(c.left));
-        nav_item.setLeftBarButtonItem(left.as_deref());
-        nav_item.setLeftItemsSupplementBackButton(true);
-        // `headerRightItems` (non-empty) wins over the single system /
-        // symbol button and leaves `headerRight`'s view out of the bar.
-        if !c.right_items.is_empty() {
-            self.right_system.borrow_mut().take();
-            let mut kept = self.right_items.borrow_mut();
+        // `headerLeftItems` / `headerRightItems` (non-empty) win over the
+        // single system / symbol button and leave the slot's view out of
+        // the bar.
+        let items = |kept: &RefCell<Option<ItemsBar>>, items: &[HeaderItem]| {
+            let mut kept = kept.borrow_mut();
             // Rebuild only when the buttons themselves change; a menu's
             // `checked` state would otherwise flash the bar on every choice.
             let rebuild = kept
                 .as_ref()
-                .is_none_or(|(items, ..)| !same_right_buttons(items, &c.right_items));
+                .is_none_or(|(cached, ..)| !same_buttons(cached, items));
             if rebuild {
                 if let Some(mounter) = press.clone() {
                     let mut targets = Vec::new();
-                    let buttons: Vec<_> = c
-                        .right_items
+                    let buttons: Vec<_> = items
                         .iter()
-                        .map(|item| make_right_item(mtm, item, mounter.clone(), &mut targets))
+                        .map(|item| make_header_item(mtm, item, mounter.clone(), &mut targets))
                         .collect();
-                    *kept = Some((c.right_items.clone(), buttons, targets));
+                    *kept = Some((items.to_vec(), buttons, targets));
                 } else {
                     *kept = None;
                 }
             } else if let Some((cached, buttons, targets)) = kept.as_mut()
-                && cached != &c.right_items
+                && cached.as_slice() != items
             {
                 if let Some(mounter) = press.clone() {
                     for (item, (button, target)) in
-                        c.right_items.iter().zip(buttons.iter().zip(targets.iter()))
+                        items.iter().zip(buttons.iter().zip(targets.iter()))
                     {
-                        update_right_item(mtm, item, button, target.as_deref(), &mounter);
+                        update_header_item(mtm, item, button, target.as_deref(), &mounter);
                     }
                 }
-                *cached = c.right_items.clone();
+                *cached = items.to_vec();
             }
-            let array = kept
-                .as_ref()
-                .map(|(_, buttons, _)| NSArray::from_retained_slice(buttons));
+            kept.as_ref()
+                .map(|(_, buttons, _)| NSArray::from_retained_slice(buttons))
+        };
+        if !c.left_items.is_empty() {
+            self.left_system.borrow_mut().take();
+            let array = items(&self.left_items, &c.left_items);
+            nav_item.setLeftBarButtonItems(array.as_deref());
+        } else {
+            self.left_items.borrow_mut().take();
+            let left = system(
+                true,
+                &self.left_system,
+                c.left,
+                look(c.left_system_item, &c.left_symbol),
+            )
+            .or_else(|| custom(c.left));
+            // The whole list, as for the trailing slot below.
+            let left: Vec<Retained<UIBarButtonItem>> = left.into_iter().collect();
+            nav_item.setLeftBarButtonItems(Some(&NSArray::from_retained_slice(&left)));
+        }
+        nav_item.setLeftItemsSupplementBackButton(true);
+        if !c.right_items.is_empty() {
+            self.right_system.borrow_mut().take();
+            let array = items(&self.right_items, &c.right_items);
             nav_item.setRightBarButtonItems(array.as_deref());
         } else {
             self.right_items.borrow_mut().take();
@@ -2536,6 +2639,42 @@ impl ScreenHost {
     pub(crate) fn set_hides_bottom_bar(&self, hides: bool) {
         // SAFETY: UIKit's property on the controller this screen wraps.
         let _: () = unsafe { msg_send![&*self.controller, setHidesBottomBarWhenPushed: hides] };
+    }
+
+    /// `ios={{ zoomTransition }}`: the page zooms from and back into
+    /// `source` (UIKit's `.zoom`, iOS 18+, with its interactive swipe back
+    /// and pinch), or moves with its animation without one. Before the
+    /// push that shows it: the navigation controller reads it then, and
+    /// again on the way back.
+    pub(crate) fn set_zoom_source(&self, source: Option<&UIView>) {
+        // `preferredTransition` is iOS 18+ (nsh supports iOS 15).
+        if !self
+            .controller
+            .respondsToSelector(objc2::sel!(setPreferredTransition:))
+        {
+            return;
+        }
+        let Some(source) = source else {
+            self.controller.setPreferredTransition(None);
+            return;
+        };
+        // Weak: the page below may let the view go (a list recycling its
+        // cell); UIKit then zooms from the page's center.
+        let source = objc2::rc::Weak::from(source);
+        type Context = objc2_ui_kit::UIZoomTransitionSourceViewProviderContext;
+        let provider = block2::RcBlock::new(move |_: std::ptr::NonNull<Context>| -> *mut UIView {
+            // Autoreleased, as the block's return is not retained.
+            source
+                .load()
+                .map_or(std::ptr::null_mut(), Retained::autorelease_return)
+        });
+        // SAFETY: the block returns a view or null, as UIKit expects.
+        let transition = unsafe {
+            objc2_ui_kit::UIViewControllerTransition::zoomWithOptions_sourceViewProvider(
+                None, &provider,
+            )
+        };
+        self.controller.setPreferredTransition(Some(&transition));
     }
 }
 

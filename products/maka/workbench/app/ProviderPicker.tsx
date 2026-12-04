@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, computed, inputAction, keymap, Text, type InputRef } from 'nsh';
+import { cleanup, computed, effect, inputAction, keymap, signal, Text, type InputRef } from 'nsh';
 import type { SettingsProviderSummary } from '../../../../packages/plugin-sdk/src/index';
 import { sameValue } from '../../../../plugins/shared/value';
 import { BrandIcon } from './BrandIcon';
@@ -77,8 +77,13 @@ export function ProviderPicker(props: {
 }) {
   const o = props.owner;
   let input: InputRef | undefined;
-  let unbind = () => {};
-  cleanup(() => unbind());
+  const searchFocused = signal(false);
+  effect(() => {
+    if (!searchFocused()) return;
+    return keymap.bind('escape', () => !dis() && (o.providerQuery() ? clear() : o.back()), {
+      when: 'always',
+    });
+  });
   const retry = async () => {
     const f = o.failedProvider();
     await (f ? o.chooseProvider(f) : o.loadProviders(false));
@@ -123,11 +128,10 @@ export function ProviderPicker(props: {
           const top = dis() ? undefined : hits()[0];
           if (top) void o.chooseProvider(top.target.identity, 'providers', top.targetExternal);
         }}
+        onFocus={() => searchFocused.set(true)}
+        onBlur={() => searchFocused.set(false)}
         ref={(node) => {
           input = node;
-          unbind();
-          const esc = () => !dis() && (o.providerQuery() ? clear() : o.back());
-          unbind = keymap.bind('escape', esc, { within: node, when: 'always' });
         }}
       />
       <If when={!!o.error() && has()}>

@@ -88,6 +88,7 @@ export function SelectionToolbar(props: {
         onCancel={() => props.selection.clear()}
       >
         <View
+          focusable={false}
           style={{
             ...floatingStyle(),
             flexDirection: 'row',

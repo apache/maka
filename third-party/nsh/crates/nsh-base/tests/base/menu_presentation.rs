@@ -16,7 +16,7 @@ use nsh_core::{
     prelude::*,
 };
 use nsh_engine::EngineConfig;
-use nsh_testing::Headless;
+use nsh_testing::{DragOptions, Headless};
 
 const GONE: Duration = Duration::from_secs(5);
 
@@ -214,4 +214,92 @@ fn a_held_finger_opens_an_ipads_context_menu_at_the_finger() {
     app.wait(Duration::from_millis(600)).unwrap();
     app.wait_for("Share").unwrap();
     app.wait_for("At: 140,145").unwrap();
+}
+
+#[derive(Clone, PartialEq, Props)]
+struct LongMenuProps {
+    rows: usize,
+}
+
+/// A menu of `rows` items, each `item-<n>`, on a phone.
+#[component]
+fn LongMenu(props: LongMenuProps) -> impl IntoElement {
+    let rows = props.rows;
+    view().pt(px(100.0)).pl(px(40.0)).child(
+        (0..rows).fold(
+            menu().trigger(
+                view()
+                    .test_id("file")
+                    .w(px(80.0))
+                    .h(px(30.0))
+                    .child(text("File")),
+            ),
+            |menu, n| {
+                menu.child(
+                    menu_item().child(
+                        view()
+                            .test_id(&*format!("item-{n}").leak())
+                            .h(px(44.0))
+                            .child(text(format!("Item {n}"))),
+                    ),
+                )
+            },
+        ),
+    )
+}
+
+fn phone_menu(rows: usize) -> Headless {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<LongMenu>(move || {
+            LongMenuProps { rows }
+        }))
+    };
+    config.environment.os = Os::Ios;
+    config.environment.idiom = Idiom::Phone;
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    app.press("id:file").unwrap();
+    app.wait_for("Item 0").unwrap();
+    // The sheet slides in before its pan takes drags.
+    app.wait(Duration::from_millis(500)).unwrap();
+    app
+}
+
+fn swipe(app: &mut Headless, from: &str, dy: f32) {
+    app.drag(from, point(px(0.0), px(dy)), DragOptions::default())
+        .unwrap();
+}
+
+#[test]
+fn a_swipe_down_on_a_phones_menu_sheet_closes_it() {
+    let mut app = phone_menu(3);
+    swipe(&mut app, "id:item-1", 200.0);
+    app.wait_for_gone("Item 0", GONE).unwrap();
+}
+
+#[test]
+fn a_short_drag_brings_a_phones_menu_sheet_back() {
+    let mut app = phone_menu(3);
+    swipe(&mut app, "id:item-0", 20.0);
+    app.wait(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Item 0"), "a short, slow drag lets it come back");
+    swipe(&mut app, "id:item-0", 200.0);
+    app.wait_for_gone("Item 0", GONE).unwrap();
+}
+
+#[test]
+fn a_menu_sheets_long_list_scrolls_to_its_top_before_the_sheet_moves() {
+    let mut app = phone_menu(40);
+    // Up: the list scrolls.
+    swipe(&mut app, "id:item-6", -300.0);
+    app.wait(Duration::from_millis(300)).unwrap();
+    assert!(app.shows("Item 10"));
+    // Down from a scrolled list: it scrolls back to its top, still open.
+    swipe(&mut app, "id:item-10", 400.0);
+    app.wait(Duration::from_millis(600)).unwrap();
+    assert!(app.shows("Item 0"), "the list took the drag down");
+    // At its top, a drag down is the sheet's.
+    swipe(&mut app, "id:item-2", 300.0);
+    app.wait_for_gone("Item 0", GONE).unwrap();
 }

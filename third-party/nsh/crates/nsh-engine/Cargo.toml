@@ -31,7 +31,7 @@ net = ["dep:ureq"]
 # `shader`: the native backends' shader renderer (`shader`) and GPU views'
 # runtime (`gpu`), on wgpu. Without it both have the same API and find no
 # GPU, so shader views and GPU views draw nothing.
-shader = ["dep:wgpu", "dep:nsh-gpu", "dep:pollster", "nsh-core/shader", "dep:objc2", "dep:objc2-metal", "dep:objc2-core-foundation", "dep:block2", "dep:windows"]
+shader = ["dep:wgpu", "dep:nsh-gpu", "dep:pollster", "nsh-core/shader", "dep:objc2-metal", "dep:objc2-core-foundation", "dep:block2", "dep:windows"]
 
 # The native WebSocket client (tokio-tungstenite, rustls). Without it
 # `connect` of `websocket` rejects with ERR_FEATURE_UNAVAILABLE_ON_PLATFORM.
@@ -63,10 +63,10 @@ nsh-updater = { workspace = true, optional = true }
 env_filter.workspace = true
 
 # Apple: shader frames on IOSurfaces (`shader`; the type is in the API with
-# or without it).
+# or without it), and an autorelease pool on the engine thread.
 [target.'cfg(target_vendor = "apple")'.dependencies]
 objc2-io-surface.workspace = true
-objc2 = { workspace = true, optional = true }
+objc2.workspace = true
 objc2-metal = { workspace = true, optional = true }
 objc2-core-foundation = { workspace = true, optional = true }
 block2 = { workspace = true, optional = true }

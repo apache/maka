@@ -55,8 +55,8 @@ pub(crate) fn request(surface: &Rc<Surface>, id: u32, request: &FileRequest) {
     surface.control(|c| control = Some(c.clone()));
     let Some(control) = control else { return };
     // A window handle is an address the other thread only hands to the
-    // dialog as its owner.
-    let owner = dialog_owner(surface).0 as isize;
+    // dialog as its owner (null when no window of the surface is visible).
+    let owner = crate::presenting::window_for(surface).map_or(0, |h| h.0 as isize);
     let request = request.clone();
     let spawned = std::thread::Builder::new()
         .name("nsh-paths".into())
@@ -214,8 +214,9 @@ fn configure(
 ///
 /// `dialog` belongs to this thread's COM apartment.
 unsafe fn show(dialog: &IFileDialog, owner: HWND) -> windows::core::Result<bool> {
+    let owner = (!owner.is_invalid()).then_some(owner);
     // SAFETY: as the caller promises.
-    match unsafe { dialog.Show(Some(owner)) } {
+    match unsafe { dialog.Show(owner) } {
         Ok(()) => Ok(true),
         Err(e) if e.code() == HRESULT::from_win32(ERROR_CANCELLED.0) => Ok(false),
         Err(e) => Err(e),
@@ -230,8 +231,8 @@ pub(crate) fn pick_files(surface: &Rc<Surface>, id: u32, request: &FilePickReque
     surface.control(|c| control = Some(c.clone()));
     let Some(control) = control else { return };
     // A window handle is an address the other thread only hands to the
-    // dialog as its owner.
-    let owner = surface.hwnd().0 as isize;
+    // dialog as its owner (null when no window of the surface is visible).
+    let owner = crate::presenting::window_for(surface).map_or(0, |h| h.0 as isize);
     let request = request.clone();
     let spawned = std::thread::Builder::new()
         .name("nsh-picker".into())

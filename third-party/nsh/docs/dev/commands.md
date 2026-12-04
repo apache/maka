@@ -81,11 +81,17 @@ cargo test -p nsh-platform-windows -p nsh-windows-host -p nsh-windows-app       
 cd website && bun run dev                                                       # the documentation site (builds the player too)
 ```
 
+`cargo xtask` takes what its cargo builds wrote from the target directory Cargo resolves for the workspace, so
+`CARGO_TARGET_DIR` and `build.target-dir` apply to it as to any build. Its own outputs stay in the checkout's
+`target/`: `target/android`, where a checkout's `nsh` looks for the Android runtime, the web playground's separate
+build, the iOS SDK's and the website demos' intermediate files, and the `nsh-compat` checkout.
+
 `nsh-platform-ios` only compiles for `target_os = "ios"` (iOS devices, the iOS simulator and Catalyst); on a macOS
 host it is an empty crate, so always run clippy on platform code with the Catalyst target. That target is for
 compiling; to run an app on macOS use the default AppKit host, and `--target catalyst` only for Catalyst-specific work. Likewise
 `nsh-platform-android` is empty off Android: check it with `cargo xtask android` (which sets up the NDK linker, `CC`,
-`AR` and bindgen's sysroot) and `cargo xtask clippy-android`. `nsh-platform-linux` and its hosts are empty off Linux:
+`AR` and bindgen's sysroot) and `cargo xtask clippy-android`. CI's iOS and Android workflows run these two clippy checks, and compile the Android
+Java runtime with its tests, on pull requests that touch the crates they build. `nsh-platform-linux` and its hosts are empty off Linux:
 check them on Linux, with the GTK 4 (≥ 4.14) and GStreamer (core and base plug-ins, for sounds) development packages
 installed. `nsh-platform-macos` and its hosts are
 empty off macOS (`target_os = "macos"`, not Catalyst). `nsh-platform-windows` and its hosts are empty off Windows:

@@ -15,6 +15,7 @@ import PaintObjectPosition from "./paint-object-position";
 import PaintShadows from "./paint-shadows";
 import PaintTailwind from "./paint-tailwind";
 import PaintText from "./paint-text";
+import PaintTextIndent from "./paint-text-indent";
 import StateStyles from "./state-styles";
 import StateChecked from "./state-checked";
 import StateIndeterminate from "./state-indeterminate";
@@ -33,6 +34,7 @@ const cases: Record<string, () => JSX.Element> = {
   "paint-object-position": PaintObjectPosition,
   "paint-shadows": PaintShadows,
   "paint-text": PaintText,
+  "paint-text-indent": PaintTextIndent,
   "paint-tailwind": PaintTailwind,
   "state-styles": StateStyles,
   "state-checked": StateChecked,

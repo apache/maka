@@ -33,5 +33,54 @@
       "weekdaysShort": ["(일)", "(월)", "(화)", "(수)", "(목)", "(금)", "(토)"]
     },
     "cjk": true
+  },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} 및 {1}", "pair": "{0} 및 {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} 및 {1}", "pair": "{0} 및 {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} 및 {1}", "pair": "{0} 및 {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} 또는 {1}", "pair": "{0} 또는 {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} 또는 {1}", "pair": "{0} 또는 {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} 또는 {1}", "pair": "{0} 또는 {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"},
+      "short": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"},
+      "narrow": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"other": "{0}초 전"}, "future": {"other": "{0}초 후"}, "relative": {"0": "지금"}},
+      "minute": {"past": {"other": "{0}분 전"}, "future": {"other": "{0}분 후"}, "relative": {"0": "현재 분"}},
+      "hour": {"past": {"other": "{0}시간 전"}, "future": {"other": "{0}시간 후"}, "relative": {"0": "현재 시간"}},
+      "day": {"past": {"other": "{0}일 전"}, "future": {"other": "{0}일 후"}, "relative": {"0": "오늘", "1": "내일", "2": "모레", "-2": "그저께", "-1": "어제"}},
+      "week": {"past": {"other": "{0}주 전"}, "future": {"other": "{0}주 후"}, "relative": {"0": "이번 주", "1": "다음 주", "-1": "지난주"}},
+      "month": {"past": {"other": "{0}개월 전"}, "future": {"other": "{0}개월 후"}, "relative": {"0": "이번 달", "1": "다음 달", "-1": "지난달"}},
+      "quarter": {"past": {"other": "{0}분기 전"}, "future": {"other": "{0}분기 후"}, "relative": {"0": "이번 분기", "1": "다음 분기", "-1": "지난 분기"}},
+      "year": {"past": {"other": "{0}년 전"}, "future": {"other": "{0}년 후"}, "relative": {"0": "올해", "1": "내년", "-1": "작년"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0}초 전"}, "future": {"other": "{0}초 후"}, "relative": {"0": "지금"}},
+      "minute": {"past": {"other": "{0}분 전"}, "future": {"other": "{0}분 후"}, "relative": {"0": "현재 분"}},
+      "hour": {"past": {"other": "{0}시간 전"}, "future": {"other": "{0}시간 후"}, "relative": {"0": "현재 시간"}},
+      "day": {"past": {"other": "{0}일 전"}, "future": {"other": "{0}일 후"}, "relative": {"0": "오늘", "1": "내일", "2": "모레", "-2": "그저께", "-1": "어제"}},
+      "week": {"past": {"other": "{0}주 전"}, "future": {"other": "{0}주 후"}, "relative": {"0": "이번 주", "1": "다음 주", "-1": "지난주"}},
+      "month": {"past": {"other": "{0}개월 전"}, "future": {"other": "{0}개월 후"}, "relative": {"0": "이번 달", "1": "다음 달", "-1": "지난달"}},
+      "quarter": {"past": {"other": "{0}분기 전"}, "future": {"other": "{0}분기 후"}, "relative": {"0": "이번 분기", "1": "다음 분기", "-1": "지난 분기"}},
+      "year": {"past": {"other": "{0}년 전"}, "future": {"other": "{0}년 후"}, "relative": {"0": "올해", "1": "내년", "-1": "작년"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0}초 전"}, "future": {"other": "{0}초 후"}, "relative": {"0": "지금"}},
+      "minute": {"past": {"other": "{0}분 전"}, "future": {"other": "{0}분 후"}, "relative": {"0": "현재 분"}},
+      "hour": {"past": {"other": "{0}시간 전"}, "future": {"other": "{0}시간 후"}, "relative": {"0": "현재 시간"}},
+      "day": {"past": {"other": "{0}일 전"}, "future": {"other": "{0}일 후"}, "relative": {"0": "오늘", "1": "내일", "2": "모레", "-2": "그저께", "-1": "어제"}},
+      "week": {"past": {"other": "{0}주 전"}, "future": {"other": "{0}주 후"}, "relative": {"0": "이번 주", "1": "다음 주", "-1": "지난주"}},
+      "month": {"past": {"other": "{0}개월 전"}, "future": {"other": "{0}개월 후"}, "relative": {"0": "이번 달", "1": "다음 달", "-1": "지난달"}},
+      "quarter": {"past": {"other": "{0}분기 전"}, "future": {"other": "{0}분기 후"}, "relative": {"0": "이번 분기", "1": "다음 분기", "-1": "지난 분기"}},
+      "year": {"past": {"other": "{0}년 전"}, "future": {"other": "{0}년 후"}, "relative": {"0": "올해", "1": "내년", "-1": "작년"}}
+    }
   }
 }

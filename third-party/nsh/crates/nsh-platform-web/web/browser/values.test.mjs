@@ -62,13 +62,21 @@ test("memory growth refreshes the view and property writes cannot change prototy
   assert.equal(values.retained, 0);
 });
 
-test("exhausted generations are retired and disposal invalidates delayed work", () => {
+test("exhausted generations rest until the next accounting and disposal invalidates delayed work", () => {
   const values = new Values();
   values.slots.push({ value: {}, refs: 1, generation: 4095 });
   const last = ((4095 << 20) | 4) >>> 0;
   values.release(last);
+  // Not reused while a call into Wasm may still hold the released id.
   const next = values.put({});
   assert.equal(next, 5);
+  assert.throws(() => values.get(last), ReferenceError);
+  values.release(next);
+  // The next accounting runs outside every call: the slot starts over.
+  values.collect(() => {});
+  assert.deepEqual([values.put({}), values.put({})], [4, ((1 << 20) | 5) >>> 0]);
+  assert.throws(() => values.get(last), ReferenceError);
+  assert.equal(values.slots.length, 6);
   values.dispose();
   values.dispose();
   values.release(next);
@@ -77,6 +85,17 @@ test("exhausted generations are retired and disposal invalidates delayed work", 
   assert.equal(values.retained, 0);
 });
 
+
+test("ids past generation 2048 are released when Wasm passes them as negative i32", () => {
+  const values = new Values();
+  values.slots.push({ value: undefined, refs: 0, generation: 2048 });
+  values.freeSlots.push(4);
+  const id = values.put({});
+  assert.equal(id, ((2048 << 20) | 4) >>> 0);
+  values.release(id | 0);
+  assert.equal(values.retained, 0);
+  assert.equal(values.put({}), ((2049 << 20) | 4) >>> 0);
+});
 
 test("bytes and dates cross app realms without relying on instanceof", () => {
   const values = new Values();

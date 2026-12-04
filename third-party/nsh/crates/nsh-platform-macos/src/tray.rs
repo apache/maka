@@ -153,11 +153,7 @@ pub(crate) fn set(surface: &Surface, tray: Option<&Tray>) {
         button.sendActionOn(NSEventMask::LeftMouseUp | NSEventMask::RightMouseUp);
         set_title(&button, &tray.title, tray.title_placement);
     }
-    item.status.setMenu(if tray.click == 0 {
-        item.menu.as_deref()
-    } else {
-        None
-    });
+    attach_menu(&item, mtm);
     if item.icon.as_ref() != Some(&tray.icon) {
         item.icon = Some(tray.icon.clone());
         item.icon_load = set_icon(surface, &item.status, tray.icon.as_ref());
@@ -174,13 +170,25 @@ pub(crate) fn relabel(surface: &Surface) {
         item.menu = (!item.menu_items.is_empty())
             .then(|| chrome::menu(surface, "", &item.menu_items, &mut loads));
         item.menu_icons = loads;
-        item.status.setMenu(if item.click == 0 {
-            item.menu.as_deref()
-        } else {
-            None
-        });
+        attach_menu(&item, surface.mtm);
     }
     ITEM.set(Some(item));
+}
+
+/// Gives the item its menu. Without an `onClick` the item opens it on any
+/// click. With one, a click reports to the app, and the menu is the
+/// button's context menu instead: AppKit then offers `AXShowMenu`
+/// (VoiceOver's VO-Shift-M) on the button and opens the menu on a
+/// Control-click, while a secondary click still opens it below the item
+/// ([`open_menu`]).
+fn attach_menu(item: &Item, mtm: MainThreadMarker) {
+    let clicks = item.click != 0;
+    item.status
+        .setMenu(item.menu.as_deref().filter(|_| !clicks));
+    if let Some(button) = item.status.button(mtm) {
+        // SAFETY: the menu lives in the item, as long as the button.
+        unsafe { button.setMenu(item.menu.as_deref().filter(|_| clicks)) };
+    }
 }
 
 /// Shows `title` on the `position` side of the icon, in the menu bar's font, each run in its
@@ -190,6 +198,20 @@ fn set_title(button: &NSStatusBarButton, title: &[TrayTitleRun], position: TrayT
     if title.is_empty() {
         button.setTitle(&NSString::new());
         button.setImagePosition(NSCellImagePosition::ImageOnly);
+        return;
+    }
+    // The image's side is the other one: `ImageRight` puts the title left.
+    let image_position = match position {
+        TrayTitlePlacement::Right => NSCellImagePosition::ImageLeft,
+        TrayTitlePlacement::Left => NSCellImagePosition::ImageRight,
+    };
+    // Without a color of its own the title is a plain one: AppKit draws it
+    // as other status items' titles, dimmed with them when the menu bar is
+    // inactive, which a title with an explicit foreground color is not
+    // (#3803).
+    if let Some(plain) = plain_title(title) {
+        button.setTitle(&NSString::from_str(&plain));
+        button.setImagePosition(image_position);
         return;
     }
     let whole: String = title.iter().map(|run| run.text.as_str()).collect();
@@ -231,11 +253,15 @@ fn set_title(button: &NSStatusBarButton, title: &[TrayTitleRun], position: TrayT
         at += len;
     }
     button.setAttributedTitle(&text);
-    // The image's side is the other one: `ImageRight` puts the title left.
-    button.setImagePosition(match position {
-        TrayTitlePlacement::Right => NSCellImagePosition::ImageLeft,
-        TrayTitlePlacement::Left => NSCellImagePosition::ImageRight,
-    });
+    button.setImagePosition(image_position);
+}
+
+/// The title's text when no run has a color, to be set as a plain title.
+fn plain_title(title: &[TrayTitleRun]) -> Option<String> {
+    title
+        .iter()
+        .all(|run| run.color.is_none())
+        .then(|| title.iter().map(|run| run.text.as_str()).collect())
 }
 
 /// Gives the item `icon` once it has loaded (now when it is in memory), or
@@ -343,4 +369,25 @@ pub(crate) fn release(key: u64) {
             .flatten()
     });
     drop(item);
+}
+
+#[cfg(test)]
+mod tests {
+    use nsh_core::color::rgb;
+
+    use super::*;
+
+    /// A title without colors is set as a plain title, which AppKit dims
+    /// with the menu bar; one colored run keeps the attributed title
+    /// (#3803).
+    #[test]
+    fn a_title_without_colors_is_plain() {
+        let plain = [TrayTitleRun::new("3"), TrayTitleRun::new(" new")];
+        assert_eq!(plain_title(&plain).as_deref(), Some("3 new"));
+        let colored = [
+            TrayTitleRun::new("3").color(rgb(0xff3b30)),
+            TrayTitleRun::new(" new"),
+        ];
+        assert_eq!(plain_title(&colored), None);
+    }
 }

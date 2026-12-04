@@ -124,6 +124,7 @@ The content is one of three props, read in this order:
   URL ends where CJK text or a curly quote starts: `https://example.com。下一句` links `https://example.com`. A URL
   written in angle brackets (`<https://zh.wikipedia.org/wiki/中文>`) or as a link keeps every character.
   A tag that names no HTML element and no `tag` extension (`<US tech>`, `<公司名>`) shows as written.
+  Strikethrough takes two tildes (`~~gone~~`); one is text, as in `~1.1M` or `100~200`.
 - **`html`**: HTML as a reader shows it. Text, structure and inline formatting come through, text colors too (a
   `<span style="color: …">` or a `<font color="…">` is a `textStyle` in its color); scripts, styles, form
   controls and hidden elements stay out. A fragment or a whole page both work (a page shows its body). A table has
@@ -146,7 +147,7 @@ The content is one of three props, read in this order:
 
 ```rust tabs
 use nsh_base::text_view;
-use nsh_base::text_view::{Block, Document, Inline};
+use nsh_base::text_view::{Block, ColumnAlign, Document, Inline};
 use nsh_core::prelude::*;
 
 fn shipping() -> impl IntoElement {
@@ -155,7 +156,12 @@ fn shipping() -> impl IntoElement {
 
 fn total() -> impl IntoElement {
     text_view().document(Document::new(vec![
-        Block::Heading { level: 2, content: vec![Inline::text("Total")], anchor: None },
+        Block::Heading {
+            level: 2,
+            content: vec![Inline::text("Total")],
+            anchor: None,
+            align: ColumnAlign::None,
+        },
         Block::paragraph(vec![Inline::Strong { content: vec![Inline::text("$42.00")] }]),
     ]))
 }
@@ -296,6 +302,9 @@ stays as written. Once the reply ends (`streaming` off), the text is read as wri
 blocks that are complete are read once and keep their views, and each update reads and makes again only the block
 being written, so a long reply stays cheap to update.
 
+When a reply appends rows to a regular Markdown table, the default graphical view keeps the
+completed cells mounted. Column widths adjust as the current row grows or is edited.
+
 `streamingCaret` follows the end of the document: inline at the end of the last text, wherever the last block ends (a
 paragraph, a list item, a code block, a table's last cell), else on a line of its own after the last block (a rule,
 content of a render function). Remove it when the reply is done.
@@ -345,8 +354,8 @@ blocks can fade in with the app's animations.
 Links are [pressable spans](./text.md#links). A press on one calls `onLinkPress` with `{ url }`; the app decides what it opens (a page of its own, a
 [`WebView`](./web-view.md), a scroll to a heading). Headings have anchors (GitHub's: `## Getting started` is
 `#getting-started`), so a link to `#getting-started` arrives as that string, and a footnote reference arrives as
-`#footnote-<label>`. In a terminal Tab reaches each link and footnote reference in turn, and Return presses the focused
-one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
+`#footnote-<label>`. In a terminal and in a browser Tab reaches each link and footnote reference in turn, and Return
+presses the focused one: `onLinkPress` hears it as it hears a press. The event also has the modifier keys held when the press began
 (`modifiers`, as a press's), so an app can open a Command-click (Control off macOS) in the browser and route a plain
 one itself; a press from the keyboard or an assistive technology holds none.
 
@@ -406,6 +415,57 @@ window as the browser does, with no `onLinkPress`; a right click shows the brows
 the app's, reported by `onLinkPress`. A path goes under the site's base, as a `Link`'s `href` does. Anchors of the
 document (`#…`) and links to the app's own routes (a scheme of the app's, such as `myapp:`) are pressable text,
 reported on every click with its modifier keys.
+
+## Context menu
+
+On the desktops, a right click on a link opens a menu to open it or copy its URL: **Open Link** does what a press on
+the link does (`onLinkPress`, and opening it with `links="open"`), **Copy Link** puts its URL on the clipboard.
+`contextMenu` lists the menu's items, in order, and takes the app's own: an item of the app's shows on every right click
+in the view, over a link and outside, and a choice of any item reports its `id` and, when the menu was opened on a
+link, its `url` (`onContextMenuSelect`). The built-in items are `openLink`, `copyLink` (shown over links) and
+`copy`, the platform's Copy of the selection; a `label` replaces their own.
+
+```tsx tabs
+<TextView
+  markdown={reply}
+  selectable
+  contextMenu={[
+    { id: "openLink" },
+    { id: "copyLink" },
+    { id: "copy" },
+    { id: "quote", label: "Quote in Reply" },
+  ]}
+  onContextMenuSelect={({ id, url }) => {
+    if (id === "quote") quoteSelection(url);
+  }}
+/>
+```
+
+```rust tabs
+use nsh_base::{TextViewContextMenuSelectEvent, TextViewMenuItem, text_view};
+
+text_view()
+    .markdown(reply)
+    .selectable(true)
+    .context_menu(vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY),
+        TextViewMenuItem::new("quote").with_label("Quote in Reply"),
+    ])
+    .on_context_menu_select(|e: &TextViewContextMenuSelectEvent| {
+        if e.id == "quote" {
+            quote_selection(e.url.clone());
+        }
+    })
+```
+
+The default is the link's two items, so a right click outside links keeps the platform's own menu (Copy and Select
+All over a selection). `contextMenu={[]}` leaves every right click to the platform. Whether the text outside links
+listens, which an item of the app's or `copy` asks for, is read when the view is made; the items themselves follow
+changes. The menu is the system's (`Menu.popup` of `nsh/desktop`), so it looks as each desktop's menus do. On the web,
+a link to a page is an `<a href>` and the browser shows its own menu for links. On iOS and Android a held finger keeps
+the platform's own text gestures.
 
 ## Render functions
 
@@ -657,6 +717,7 @@ same fields (`MarkdownOptions { streaming: true, ..Default::default() }`):
 | `images` | `boolean` | `true` | Images: `![alt](src)` and `<img>`; `false` shows their `alt` text. |
 | `frontmatter` | `boolean` | `false` | YAML front matter (`---` … `---` first) becomes a custom node `frontmatter` whose `text` is the YAML. |
 | `mdx` | `boolean` | `false` | MDX: JSX elements are custom nodes named by their tag, `{expressions}` custom nodes `expression`; raw HTML is then read as text. |
+| `preserveLineBreaks` | `boolean` | `false` | Keep single line breaks in paragraphs (and literal inline fallbacks such as unresolved references or raw HTML when `html` is `false`) as line breaks instead of flowing them as spaces; headings keep default folding. |
 | `streaming` | `boolean` | `false` | The text is still arriving: syntax its end leaves open shows as if it were closed. |
 
 ## The document model
@@ -666,12 +727,12 @@ come from `nsh/base`: `TextViewDocument`, `TextViewBlock`, `TextViewInline`, `Te
 `TextViewListItem`, `TextViewImage`, `TextViewFootnote`, `TextViewAlert` and `TextViewCustomNode`. In Rust they are
 the types of `nsh_base::text_view` (`Document`, `Block`, `Inline`, `CodeBlock`, `Table`, `ListItem`, `Image`,
 `Footnote`, `Alert`, `CustomNode`): `Block` and `Inline` are enums whose variants are the types below in PascalCase
-(`Block::Heading { level, content, anchor }`, `Inline::Strong { content }`), with the same fields in snake case.
+(`Block::Heading { level, content, anchor, align }`, `Inline::Strong { content }`), with the same fields in snake case.
 
 | Block `type` | Fields |
 |---|---|
-| `paragraph` | `content` |
-| `heading` | `level` (1–6), `content`, `anchor?` |
+| `paragraph` | `content`, `align?` (`"left"`, `"center"`, `"right"`: HTML's `<p align="center">`, or a block in a `<div align="center">`) |
+| `heading` | `level` (1–6), `content`, `anchor?`, `align?` (as a paragraph's) |
 | `blockquote` | `children`, `alert?` (`"note"`, `"tip"`, `"important"`, `"warning"`, `"caution"`) |
 | `list` | `ordered?`, `start?`, `loose?`, `items` (`{ checked?, children }`) |
 | `codeBlock` | `language?`, `meta?`, `code`, `id?`, `content?`, `wrap?` |
@@ -727,7 +788,7 @@ fn copy_reply(reply: Signal<SharedString>) -> impl IntoElement {
     button()
         .on_press(move || {
             let document = TextView::parse(reply.get().to_string(), None, None);
-            set_clipboard(TextView::plain_text(document));
+            set_clipboard_text(TextView::plain_text(document));
         })
         .child(text("Copy"))
 }
@@ -741,6 +802,10 @@ Rust views use the same component from the `nsh-base` crate, with the examples a
 are Rust's own: an app's highlighter, typed styles by part and Markdown plugins, each given to every `TextView` below
 a view with `provide_context`. The document types are under `nsh_base::text_view`, where `Parser` also reads
 documents with plugins (`Parser::new().plugin(..).markdown(source)`).
+
+To change a streaming reply's document before showing it, keep one `MarkdownStream::new(parser)` from the same
+module per reply and call `stream.update(source)` with the whole reply on every change. It reads again only the blocks
+that can still change, as `TextView` does with `markdown`, and returns a `Document` you can edit and pass as `document`.
 
 ### Syntax highlighting
 
@@ -897,7 +962,9 @@ impl Abbreviations {
 | `styles` | `.styles(..)` | `TextViewStyles` | `{}` | Inline styles by part (each a `StyleProp<TextStyle>`), over the classes. |
 | `selectable` | `.selectable(..)` | `boolean` | `false` | The document is selectable as one: a selection runs across its paragraphs, headings, cells and code blocks ([Text selection](./text-selection.md)). |
 | `links` | `.links(..)` | `"report" \| "open"` | `"report"` | What a press on a link does: reports it (`onLinkPress`), and with `"open"` also opens a link to another site or app outside the app ([Links](#links)). |
+| `contextMenu` | `.context_menu(..)` | `TextViewMenuItem[]` (`{ id, label? }`) | `[{ id: "openLink" }, { id: "copyLink" }]` | The items of the menu a right click opens on the desktops: the built-in `openLink`, `copyLink` (over links) and `copy`, and the app's ([Context menu](#context-menu)). |
 | `codeBlockScrollbar` | `.code_block_scrollbar(..)` | `boolean` | `true` | Code blocks show their horizontal scroll indicator. |
+| `codeBlockLanguageLabel` | `.code_block_language_label(..)` | `boolean` | `true` | Code blocks name their language above the code in a terminal. Turn it off when the app shows the language itself, in a header of its own around the view; the code is still highlighted by its language. |
 | `tableScrollbar` | `.table_scrollbar(..)` | `boolean` | `true` | Tables show their horizontal scroll indicator. |
 | `streamingCaret` | `.streaming_caret(..)` | `JSX.Element` | | Shown at the end of the document: inline after the last text, else on its own line. |
 | `renderCustom` | `.render_custom(\|node\| ..)` | `(node: TextViewCustomNode) => JSX.Element` | | Shows custom nodes. |
@@ -917,8 +984,9 @@ parts with [`TextViewParts`](#typed-part-styles).
 | Event | Rust | Description |
 |---|---|---|
 | `onLinkPress` | `.on_link_press(\|event: &TextViewLinkPressEvent\| ..)` | A link was pressed: `{ url, modifiers }`: its URL, `#anchor` for a heading, `#footnote-<label>` for a footnote, and the modifier keys held. |
+| `onContextMenuSelect` | `.on_context_menu_select(\|event: &TextViewContextMenuSelectEvent\| ..)` | An item of the context menu was chosen, after a built-in one did its part: `{ id, url? }`, the link's URL when the menu was opened on one. |
 | `onCodeBlockAction` | `.on_code_block_action(\|event: &TextViewCodeActionEvent\| ..)` | A code block's action was pressed (after `copy` copied). |
-| `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds }`, the selected text as Copy takes it and its box, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
+| `onSelectionChange` | `.on_selection_change(\|event: &TextViewSelectionEvent\| ..)` | The selection of a `selectable` `TextView` changed: `{ text, start, bounds, pageBounds, dragging }`, the selected text as Copy takes it, its box, and whether a drag is still active, `""` once nothing is selected ([Reading the selection](./text-selection.md#reading-the-selection)). Inside a selectable view the outer view reports instead. |
 
 ## Methods
 

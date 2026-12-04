@@ -71,12 +71,12 @@ pub struct RichEditorProps {
     /// Leaves Tab and Shift+Tab to the platform's focus navigation.
     /// App key bindings can still capture them explicitly.
     #[prop(default)]
-    pub tab_navigation: Prop<bool>,
+    pub tab_focus_mode: Prop<bool>,
     /// Marks the hidden native input sink read-only while not editable so
     /// embedded hosts withhold IME admission instead of emitting
     /// ReadonlyInput.
     #[prop(default)]
-    pub readonly_sink: Prop<bool>,
+    pub input_read_only: Prop<bool>,
     /// The largest pasted file read, in bytes. Larger files reach
     /// `onPasteFiles` in `tooLarge` with only their name, MIME type and size.
     /// By default files of any size are read, as for an `Input`.
@@ -196,6 +196,11 @@ pub struct RichEditorPastedFiles {
     pub too_large: Vec<RichEditorUnreadFile>,
     /// `file:` URLs of local files copied in a file manager.
     pub uris: Vec<String>,
+    /// Plain text copied along with the files (an Office copy carries a
+    /// picture of the selection as well as its text), or empty.
+    pub text: String,
+    /// The same content as HTML when the clipboard had it, or empty.
+    pub html: String,
 }
 
 /// A `RichEditor`'s selection, in document positions.

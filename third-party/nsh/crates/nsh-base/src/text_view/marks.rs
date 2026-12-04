@@ -139,7 +139,7 @@ fn collect_inlines(inlines: &[Inline], container: &mut Container, next_leaf: &mu
 fn collect_blocks(blocks: &[Block], containers: &mut Vec<Container>, next_leaf: &mut usize) {
     for block in blocks {
         match block {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 let mut container = Container::new();
                 collect_inlines(content, &mut container, next_leaf);
                 if !container.plain.is_empty() {
@@ -430,7 +430,7 @@ fn rewrite_blocks(
 ) {
     for block in blocks {
         match block {
-            Block::Paragraph { content } | Block::Heading { content, .. } => {
+            Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                 rewrite_inlines(content, next_leaf, leaf_marks, marks);
             }
             Block::Blockquote { children, .. } => {
@@ -609,7 +609,7 @@ mod tests {
         fn walk(blocks: &[Block], out: &mut Vec<(String, String, bool)>) {
             for block in blocks {
                 match block {
-                    Block::Paragraph { content } | Block::Heading { content, .. } => {
+                    Block::Paragraph { content, .. } | Block::Heading { content, .. } => {
                         collect_marked_texts(content, out);
                     }
                     Block::Blockquote { children, .. } => walk(children, out),

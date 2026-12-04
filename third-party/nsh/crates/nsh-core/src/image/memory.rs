@@ -195,8 +195,12 @@ impl Budget {
                 break;
             }
         }
-        let evicted = before.saturating_sub(self.used());
-        if self.evicted.fetch_add(evicted, Ordering::Relaxed) + evicted >= GIVE_BACK_AFTER {
+        self.reclaim(before.saturating_sub(self.used()));
+    }
+
+    fn reclaim(&self, freed: usize) {
+        if freed > 0 && self.evicted.fetch_add(freed, Ordering::Relaxed) + freed >= GIVE_BACK_AFTER
+        {
             self.evicted.store(0, Ordering::Relaxed);
             give_back();
         }
@@ -246,6 +250,7 @@ struct Entry<V> {
     value: V,
     cost: usize,
     leases: u32,
+    /// Drop immediately when its last lease ends rather than retaining in the LRU.
     transient: bool,
     /// When it was last used (its place in `unused` while not in use).
     stamp: u64,
@@ -313,15 +318,18 @@ where
     /// lease returned, and evicts what no longer fits in the budget. An
     /// entry already there is replaced, its leases carried over.
     pub fn insert(&self, key: K, value: V, cost: usize) -> Lease {
-        self.insert_with_lifetime(key, value, cost, false)
+        self.insert_with(key, value, cost, false)
     }
 
-    /// Keeps an entry only until its last display lease is released.
-    pub fn insert_transient(&self, key: K, value: V, cost: usize) -> Lease {
-        self.insert_with_lifetime(key, value, cost, true)
+    /// Like [`Self::insert`], but drops the entry as soon as its last lease
+    /// ends rather than retaining it in the LRU. Used for unique, unrepeatable
+    /// sources such as `ImageSrc::rgba` pixel buffers.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    pub(crate) fn insert_transient(&self, key: K, value: V, cost: usize) -> Lease {
+        self.insert_with(key, value, cost, true)
     }
 
-    fn insert_with_lifetime(&self, key: K, value: V, cost: usize, transient: bool) -> Lease {
+    fn insert_with(&self, key: K, value: V, cost: usize, transient: bool) -> Lease {
         let budget = &self.inner.budget;
         let stamp = budget.tick();
         let old = {
@@ -446,7 +454,7 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Inner<K, V> {
                 return;
             }
             if entry.transient || entry.cost > self.budget.limit() {
-                // Larger than the whole budget: it goes with its view.
+                // Transient (unique) or larger than the whole budget: goes with its view.
                 state.entries.remove(key)
             } else {
                 entry.stamp = self.budget.tick();
@@ -456,8 +464,11 @@ impl<K: Hash + Eq + Clone + Send, V: Send> Inner<K, V> {
             }
         };
         if let Some(entry) = dropped {
-            self.budget.used.fetch_sub(entry.cost, Ordering::Relaxed);
+            let cost = entry.cost;
+            self.budget.used.fetch_sub(cost, Ordering::Relaxed);
             self.evicted(key, &entry.value);
+            drop(entry);
+            self.budget.reclaim(cost);
         }
         self.budget.enforce();
     }
@@ -617,44 +628,6 @@ mod tests {
     const MB: usize = 1 << 20;
 
     #[test]
-    fn transient_entries_release_pixels_only_after_the_last_display_lease() {
-        let budget = Budget::new(4 * MB);
-        let released = Arc::new(Mutex::new(Vec::new()));
-        let events = released.clone();
-        let cache = MemoryCache::with_on_evict(&budget, move |key, _: &u8| {
-            events.lock().unwrap().push(*key);
-        });
-        let first = cache.insert_transient("frame", 17, MB);
-        let cloned = first.clone();
-        let (pixels, hit) = cache.get(&"frame").unwrap();
-        assert_eq!(pixels, 17);
-        drop(first);
-        drop(cloned);
-        assert!(cache.contains(&"frame"));
-        assert_eq!(budget.used(), MB);
-        assert!(released.lock().unwrap().is_empty());
-        drop(hit);
-        assert!(cache.get(&"frame").is_none());
-        assert_eq!(budget.used(), 0);
-        assert_eq!(*released.lock().unwrap(), vec!["frame"]);
-    }
-
-    #[test]
-    fn normal_entries_remain_reusable_after_their_display_lease_ends() {
-        let budget = Budget::new(MB);
-        let cache = MemoryCache::new(&budget);
-        drop(cache.insert("photo", 23_u8, MB));
-        let (pixels, lease) = cache.get(&"photo").unwrap();
-        assert_eq!(pixels, 23);
-        drop(lease);
-        assert_eq!(budget.used(), MB);
-        assert!(cache.contains(&"photo"));
-        budget.clear();
-        assert!(cache.get(&"photo").is_none());
-        assert_eq!(budget.used(), 0);
-    }
-
-    #[test]
     fn unused_entries_go_oldest_first() {
         let budget = Budget::new(3 * MB);
         let cache = MemoryCache::new(&budget);
@@ -789,5 +762,56 @@ mod tests {
             wanted(photo, size(Points(300.0), Points(0.0)), ResizeMode::Cover),
             300
         );
+    }
+
+    #[test]
+    fn transient_entries_release_only_after_the_last_display_lease() {
+        let budget = Budget::new(4 * MB);
+        let evicted = Arc::new(Mutex::new(Vec::new()));
+        let log = evicted.clone();
+        let cache = MemoryCache::with_on_evict(&budget, move |k: &&str, _: &u8| {
+            log.lock().unwrap().push(*k);
+        });
+        let first = cache.insert_transient("frame-1", 1_u8, MB);
+        let second = first.clone();
+        assert!(cache.contains(&"frame-1"));
+        assert_eq!(budget.used(), MB);
+
+        drop(first);
+        assert!(cache.contains(&"frame-1"));
+        assert_eq!(budget.used(), MB);
+        assert!(evicted.lock().unwrap().is_empty());
+
+        drop(second);
+        assert!(!cache.contains(&"frame-1"));
+        assert_eq!(budget.used(), 0);
+        assert_eq!(*evicted.lock().unwrap(), vec!["frame-1"]);
+    }
+
+    #[test]
+    fn transient_stream_preserves_cached_static_entries() {
+        let budget = Budget::new(32 * MB);
+        let cache = MemoryCache::new(&budget);
+        for i in 0..8 {
+            drop(cache.insert(format!("static-{i}"), i, MB));
+        }
+        assert_eq!(budget.used(), 8 * MB);
+
+        // Streaming 60 transient 4 MiB frames (240 MiB total) must never evict
+        // the unleased static entries or leave dead frame bytes behind.
+        let mut current: Option<Lease> = None;
+        for i in 0..60 {
+            let next = cache.insert_transient(format!("frame-{i}"), i, 4 * MB);
+            current = Some(next);
+        }
+        assert_eq!(budget.used(), 12 * MB);
+        drop(current);
+        assert_eq!(budget.used(), 8 * MB);
+        for i in 0..8 {
+            assert!(
+                cache.contains(&format!("static-{i}")),
+                "static-{i} should remain cached"
+            );
+        }
     }
 }

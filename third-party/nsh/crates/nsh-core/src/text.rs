@@ -1368,15 +1368,42 @@ impl TextLayout {
     }
 }
 
-impl PartialEq for TextLayout {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
 impl fmt::Debug for TextLayout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("TextLayout")
+    }
+}
+
+/// What a text block asks of its engine besides its characters, runs and
+/// attachments: CSS's `text-indent`, and whatever a later release adds.
+///
+/// Passed to [`TextEngine::prepare_with`]; an engine that does not opt into
+/// that method lays the text out without them, as it did before.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
+pub struct TextOptions {
+    /// `textIndent`: how far the first line of each paragraph starts in
+    /// from the leading edge, in points. `None` is no indent.
+    ///
+    /// CSS's `text-indent` also takes a negative value, which hangs the
+    /// first line into the margin; the engines here cannot do that the
+    /// same way on every platform (DirectWrite has no width to hang into,
+    /// Pango indents the lines after the first instead, a terminal has no
+    /// margin), so a value that is not positive is no indent, as
+    /// [`Self::indent`] keeps it.
+    pub indent: Option<Points>,
+}
+
+impl TextOptions {
+    /// Sets [`Self::indent`], dropping a value that is not positive (or
+    /// not finite): it would hang the first line, which no engine does the
+    /// same way on every platform.
+    #[must_use]
+    pub fn indent(mut self, indent: impl Into<Option<Points>>) -> Self {
+        self.indent = indent
+            .into()
+            .filter(|indent| indent.0.is_finite() && indent.0 > 0.0);
+        self
     }
 }
 
@@ -1403,6 +1430,18 @@ pub trait TextEngine {
     ) -> Self::Prepared {
         let _ = alignments;
         self.prepare(text)
+    }
+
+    /// Prepares text with the block's [`TextOptions`]. Existing engines keep
+    /// their layout until they opt into this extension.
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let _ = options;
+        self.prepare_aligned(text, alignments)
     }
 
     /// Size of the prepared text with an optional maximum width.
@@ -1524,6 +1563,15 @@ impl<T: TextEngine> TextEngine for std::rc::Rc<T> {
         alignments: &AttachmentAlignments,
     ) -> Self::Prepared {
         (**self).prepare_aligned(text, alignments)
+    }
+
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        (**self).prepare_with(text, alignments, options)
     }
 
     fn breaks_lines_greedily(&self) -> bool {
@@ -1742,6 +1790,9 @@ pub struct ApproxPrepared {
     strut_font: Points,
     line: Points,
     max_lines: u32,
+    /// `textIndent`: how far each paragraph's first line starts in, in
+    /// points (0 by default).
+    indent: Points,
     attachments: Vec<TextAttachment>,
     astral: Vec<u32>,
     breaks: Vec<usize>,
@@ -1752,20 +1803,6 @@ impl ApproxPrepared {
     #[doc(hidden)]
     pub fn chars(&self) -> usize {
         self.chars
-    }
-
-    fn width(&self, start: usize, end: usize) -> Points {
-        let base = Points((end - start) as f32 * self.font.0 * 0.55);
-        if self.attachments.is_empty() {
-            return base;
-        }
-        let utf16 = |k| k + self.astral.partition_point(|&i| (i as usize) < k);
-        let (start, end) = (utf16(start), utf16(end));
-        let advance = self.font * 0.55;
-        self.attachments
-            .iter()
-            .filter(|a| (start..end).contains(&(a.index as usize)))
-            .fold(base, |width, a| width + (a.width - advance))
     }
 }
 
@@ -1778,6 +1815,7 @@ impl Default for ApproxPrepared {
             strut_font: font,
             line: font * 1.2,
             max_lines: 0,
+            indent: Points::ZERO,
             attachments: Vec::new(),
             astral: Vec::new(),
             breaks: Vec::new(),
@@ -1786,14 +1824,15 @@ impl Default for ApproxPrepared {
 }
 
 /// A deterministic, platform-free [`TextEngine`] for headless runs and
-/// tests: a glyph is `0.55 × font size` wide (in the largest span's font),
-/// an attachment has its own width, and lines are as tall as the spans' `lineHeight` (or `1.2 × font size`
+/// tests: every character is `0.55 × font size` wide (in the largest span's
+/// font) and lines are as tall as the spans' `lineHeight` (or `1.2 × font size`
 /// by default); a text with line breaks measures as wide as its widest line and
 /// as tall as its lines (each wrapped on its own), their baseline placed with
 /// half-leading around the natural `1.2 × font size` ascent (its descent 0 when
 /// unspaced, its x height `0.5 × font size`), where attachments are placed by
 /// [`TextAttachment::ascent`] on the line their character wraps to (its lines,
-/// carets and hits are those of one line).
+/// carets and hits are those of one line). A `textIndent` starts each
+/// paragraph's first line that far in and narrows it by as much.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ApproxTextEngine;
 
@@ -1835,6 +1874,7 @@ impl TextEngine for ApproxTextEngine {
             },
             line,
             max_lines: text.max_lines,
+            indent: Points::ZERO,
             attachments: text
                 .attachments
                 .iter()
@@ -1848,6 +1888,18 @@ impl TextEngine for ApproxTextEngine {
         }
     }
 
+    fn prepare_with(
+        &self,
+        text: &AttributedText,
+        alignments: &AttachmentAlignments,
+        options: &TextOptions,
+    ) -> Self::Prepared {
+        let mut prepared = self.prepare_aligned(text, alignments);
+        // `TextOptions` keeps an indent that is not positive out.
+        prepared.indent = options.indent.unwrap_or(Points::ZERO);
+        prepared
+    }
+
     /// The first line's baseline from the top of the box (natural ascent plus
     /// half-leading).
     fn first_baseline(&self, prepared: &Self::Prepared, _: Points) -> Option<Points> {
@@ -1857,23 +1909,42 @@ impl TextEngine for ApproxTextEngine {
 
     fn measure(&self, prepared: &Self::Prepared, max_width: Option<Points>) -> Size<Points> {
         // The order of the products is kept: it decides the last bit.
-        let wrap = |width: Points| match max_width {
-            Some(max) if width > max && max > Points::ZERO => (max, (width / max).ceil()),
-            _ => (width, 1.0),
+        let wrap = |chars: usize| {
+            let width = Points(chars as f32 * prepared.font.0 * 0.55);
+            match max_width {
+                // No indent: the historic product order decides the last
+                // bit, and with it how many lines a width gives.
+                Some(max) if max > Points::ZERO && prepared.indent == Points::ZERO => {
+                    match width > max {
+                        true => (max, (width / max).ceil()),
+                        false => (width, 1.0),
+                    }
+                }
+                Some(max) if max > Points::ZERO => {
+                    // A paragraph's first line starts `indent` in, so it
+                    // holds `indent` less and is `indent` wider as a box.
+                    let first = (max - prepared.indent).max(Points::ZERO);
+                    if width <= first {
+                        (width + prepared.indent, 1.0)
+                    } else {
+                        (
+                            first + prepared.indent,
+                            1.0 + ((width - first) / max).ceil(),
+                        )
+                    }
+                }
+                _ => (width + prepared.indent, 1.0),
+            }
         };
         let (width, mut lines) = match prepared.breaks.is_empty() {
-            true => wrap(prepared.width(0, prepared.chars)),
-            false => {
-                let mut start = 0;
-                prepared
-                    .breaks
-                    .iter()
-                    .fold((Points::ZERO, 0.0), |(w, n), &c| {
-                        let (lw, ln) = wrap(prepared.width(start, start + c));
-                        start += c + 1;
-                        (w.max(lw), n + ln)
-                    })
-            }
+            true => wrap(prepared.chars),
+            false => prepared
+                .breaks
+                .iter()
+                .fold((Points::ZERO, 0.0), |(w, n), &c| {
+                    let (lw, ln) = wrap(c);
+                    (w.max(lw), n + ln)
+                }),
         };
         if prepared.max_lines > 0 {
             lines = lines.min(prepared.max_lines as f32);
@@ -1917,7 +1988,13 @@ impl TextEngine for ApproxTextEngine {
             .attachments
             .iter()
             .map(|a| {
-                let (row, x) = approx_place(layout.char_at(a.index) as usize, prepared, size.width);
+                let (row, x) = approx_place(
+                    layout.char_at(a.index) as usize,
+                    prepared.chars,
+                    font,
+                    &prepared.breaks,
+                    size.width,
+                );
                 if prepared.max_lines > 0 && row >= prepared.max_lines as f32 {
                     return None;
                 }
@@ -1981,30 +2058,35 @@ impl TextEngine for ApproxTextEngine {
 /// when the text has line breaks): its line, counted from 0, and its x. A
 /// line wraps as `measure` wraps it: at the box's width, the characters
 /// running on.
-fn approx_place(k: usize, prepared: &ApproxPrepared, width: Points) -> (f32, Points) {
-    let whole = [prepared.chars];
-    let lines: &[usize] = if prepared.breaks.is_empty() {
-        &whole
-    } else {
-        &prepared.breaks
+fn approx_place(
+    k: usize,
+    chars: usize,
+    font: Points,
+    breaks: &[usize],
+    width: Points,
+) -> (f32, Points) {
+    let whole = [chars];
+    let lines: &[usize] = if breaks.is_empty() { &whole } else { breaks };
+    // The order of the products is `measure`'s: it decides the last bit.
+    let wraps = |chars: usize| {
+        let w = Points(chars as f32 * font.0 * 0.55);
+        match w > width && width > Points::ZERO {
+            true => (w / width).ceil(),
+            false => 1.0,
+        }
     };
     let (mut row, mut start) = (0.0, 0);
     for (i, &n) in lines.iter().enumerate() {
-        let w = prepared.width(start, start + n);
-        let wraps = if w > width && width > Points::ZERO {
-            (w / width).ceil()
-        } else {
-            1.0
-        };
         if k <= start + n || i + 1 == lines.len() {
-            let x = prepared.width(start, k);
-            if wraps <= 1.0 {
+            let x = Points(k.saturating_sub(start) as f32 * font.0 * 0.55);
+            let n_wraps = wraps(n);
+            if n_wraps <= 1.0 {
                 return (row, x);
             }
-            let wrapped = (x / width).floor().min(wraps - 1.0);
+            let wrapped = (x / width).floor().min(n_wraps - 1.0);
             return (row + wrapped, x - width * wrapped);
         }
-        row += wraps;
+        row += wraps(n);
         start += n + 1;
     }
     (row, Points::ZERO)
@@ -2136,6 +2218,13 @@ pub(crate) struct MeasureCache {
     /// The commit of a burst of resizes under way (`Core::set_resizing`):
     /// text it did not find near the screen is not measured.
     pub(crate) resizing: Option<u32>,
+    /// The height of a line of each style (with the paragraph's strut) a
+    /// text far from the screen was estimated in, measured on one
+    /// character ([`MeasureCache::line`]): a few styles make most texts.
+    lines: Vec<(ResolvedTextStyle, Option<ResolvedTextStyle>, Points)>,
+    /// How many times the text engine measured a text, which no clearing
+    /// resets ([`crate::WorkCounts::text_measures`]).
+    pub(crate) measures: u64,
 }
 
 impl Default for MeasureCache {
@@ -2146,12 +2235,17 @@ impl Default for MeasureCache {
             pixel_ratio: 1.0,
             cell: None,
             resizing: None,
+            lines: Vec::new(),
+            measures: 0,
         }
     }
 }
 
 impl MeasureCache {
     const GENERATION: usize = 512;
+    /// The most line heights [`MeasureCache::learn_line`] keeps; a text in
+    /// another style is estimated as before.
+    const LINES: usize = 32;
 
     /// The device pixels per point the measurements are rounded to.
     pub(crate) fn pixel_ratio(&self) -> f32 {
@@ -2202,6 +2296,33 @@ impl MeasureCache {
     pub(crate) fn clear(&mut self) {
         self.current.clear();
         self.previous.clear();
+        self.lines.clear();
+    }
+
+    /// The height of a line of text in `style` under `strut`, as measured
+    /// and kept by [`MeasureCache::learn_line`].
+    pub(crate) fn line(
+        &self,
+        style: &ResolvedTextStyle,
+        strut: &Option<ResolvedTextStyle>,
+    ) -> Option<Points> {
+        self.lines
+            .iter()
+            .find(|(s, t, _)| s == style && t == strut)
+            .map(|&(_, _, line)| line)
+    }
+
+    /// Keeps the height of a line of text in `style` under `strut`, up to
+    /// [`MeasureCache::LINES`] styles.
+    pub(crate) fn learn_line(
+        &mut self,
+        style: ResolvedTextStyle,
+        strut: Option<ResolvedTextStyle>,
+        line: Points,
+    ) {
+        if self.lines.len() < Self::LINES {
+            self.lines.push((style, strut, line));
+        }
     }
 
     #[inline]
@@ -2320,16 +2441,32 @@ fn woff_tables_size(data: &[u8]) -> Result<Option<u64>, String> {
 /// 1). A WOFF or WOFF2 font's is the one of the font it holds.
 pub fn font_family(data: &[u8]) -> Result<String, String> {
     let data = font_data(data)?;
-    let face = ttf_parser::Face::parse(&data, 0).map_err(|e| format!("not a font: {e}"))?;
-    let name = |id| {
-        face.names()
-            .into_iter()
-            .filter(|n| n.name_id == id && n.is_unicode())
-            .find_map(|n| n.to_string())
-    };
-    name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-        .or_else(|| name(ttf_parser::name_id::FAMILY))
+    let font = parse_font(&data).map_err(|e| format!("not a font: {e}"))?;
+    font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+        .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
         .ok_or_else(|| "the font has no family name".to_owned())
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
 }
 
 #[cfg(test)]
@@ -2899,13 +3036,14 @@ mod tests {
         let ttf: &[u8] =
             include_bytes!("../../../tests/compat/cases/layout/fonts/Pacifico-Regular.ttf");
         let face = |data: &[u8]| {
-            let face = ttf_parser::Face::parse(data, 0).expect("a font");
-            let family = face
-                .names()
-                .into_iter()
-                .find(|n| n.name_id == ttf_parser::name_id::FAMILY && n.is_unicode())
-                .and_then(|n| n.to_string());
-            (family, face.number_of_glyphs(), face.glyph_index('P'))
+            use skrifa::{MetadataProvider as _, raw::TableProvider as _};
+            let font = parse_font(data).expect("a font");
+            let family = font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME);
+            (
+                family,
+                font.maxp().expect("maxp").num_glyphs(),
+                font.charmap().map('P'),
+            )
         };
         let original = face(ttf);
         assert_eq!(original.0.as_deref(), Some("Pacifico"));

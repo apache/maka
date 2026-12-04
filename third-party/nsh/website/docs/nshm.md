@@ -113,8 +113,8 @@ It lists the nshm in `nsh.json` `"dependencies"` by its package name, as `Cargo.
 NSH resolves one version of each nshm the app reaches, including the nshm its nshm depend on: the newest version every requirement accepts. It pins them in `nsh.lock` beside `nsh.json` (commit both with the app), and every command builds with the locked versions, so the app builds the same on every machine until you change them:
 
 ```sh
-nsh upgrade                # every nshm to the newest version its requirement accepts
-nsh upgrade nsh-omarchy    # only this one
+nsh update                 # every nshm to the newest version its requirement accepts (nsh-extra to this nsh's)
+nsh update nsh-omarchy     # only this one
 nsh remove nsh-omarchy     # out of nsh.json, nsh.lock and the app's crate
 ```
 
@@ -122,7 +122,7 @@ Each version is installed once per machine, in `~/.nsh/nshms` (`NSH_HOME` moves 
 
 A Rust nshm is also added to the `[dependencies]` of the app's own crate when it has one, so the app's Rust uses it directly. An app whose nshm include a Rust one gets hosts built with it, as an app with a crate of its own does, so its development machine and CI need the Rust toolchain ([Building with Rust](./rust.md)). An app whose nshm are all TSX builds with `nsh` alone.
 
-The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A version requirement that nsh's version does not meet is an error that names both. A `"path"`, `"github"` or `"git"` entry for it is used as written.
+The hosts of an app whose Rust comes from nshm only are built with the nsh that runs the app: a release with its crates from crates.io, a nightly with those of its own commit, an `nsh` built in a checkout with the checkout's. `nsh-extra` is released together with nsh, so an app that asks for it by version gets the `nsh-extra` of that same nsh (an app with a crate of its own, the one of the nsh its crate uses), and `nsh.lock` records which. A requirement written for an earlier nsh (`"^0.7"` under nsh 0.8) takes this nsh's, and `nsh update` moves the requirement to that version; one for a later nsh is an error that names both and asks to upgrade nsh with `nsh upgrade`, as `bun upgrade` upgrades Bun. A `"path"`, `"github"` or `"git"` entry for it is used as written.
 
 An app with a crate of its own can also depend on a Rust nshm in its `Cargo.toml` alone, as on any other crate, from crates.io, Git (a crate in a subdirectory of the repository too) or a path. `nsh` finds the Rust nshm among the crate's dependencies, direct or not, and links them as it links those of `"dependencies"`: their `#[native_module]` entries run when the app starts, with the features the crate turns on, in `nsh run`, `nsh test` and the packages alike, and TSX imports them by their specifiers. One listed in `"dependencies"` too is linked once.
 
@@ -167,7 +167,7 @@ linked one depends on is linked whatever the app's entry for it says.
 
 An app listing them in the older `"modules"` array still builds; the next `nsh add` rewrites it as `"dependencies"`, keeping each requirement (a bare name becomes `"*"`) and what `nsh.lock` pinned.
 
-[CLI: nsh add](./cli.md#nsh-add) covers every source form; [nsh upgrade](./cli.md#nsh-upgrade) and [nsh remove](./cli.md#nsh-remove) the others.
+[CLI: nsh add](./cli.md#nsh-add) covers every source form; [nsh update](./cli.md#nsh-update) and [nsh remove](./cli.md#nsh-remove) the others.
 
 ## nsh-extra
 
@@ -182,6 +182,14 @@ crate, imported from `nsh-extra` in TSX and called as `nsh_extra::<module>` in R
 | `push` | `Push` | Receives remote notifications from any push service on iOS, and on Android through the service's binding |
 | `share` | `Share` | Hands text, a link or local files to the system's share sheet on iOS, Android, macOS and the web |
 | `speech` | `Speech` | Turns what the user says into text as they speak, on macOS, iOS, Android, Windows and the web |
+
+### Camera
+
+`Camera` takes one photo with the system's camera: iOS shows its camera full screen, Android starts the camera app.
+
+```sh
+nsh add nsh-extra --features camera
+```
 
 ```tsx
 import { Camera } from "nsh-extra";
@@ -784,7 +792,7 @@ Add another crate with `cargo new --lib ext/<name>`, give it a `#[native_module(
 
 ### A Rust nshm
 
-A Rust nshm is an ordinary Cargo library with a `#[native_module("<specifier>")]` entry at its root, the same as an app's own crate: the specifier is what TSX imports, and the function registers what it exports ([Extending a Rust app with TSX](./rust.md#extending-a-rust-app-with-tsx)). A small one:
+A Rust nshm is an ordinary Cargo library with a `#[native_module("<specifier>")]` entry at its root, the same as an app's own crate: the specifier is what TSX imports, and the function registers what it exports ([Extending a Rust app with TSX](./rust.md#extending-a-rust-app-with-tsx)); a TSX app's web runtime links only the components it imports ([Only the components the app imports](./rust.md#only-the-components-the-app-imports)). A small one:
 
 ```toml
 # Cargo.toml
@@ -857,6 +865,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `ios.infoPlist` | Keys of the iOS app's `Info.plist`, as `nsh.json`'s `ios.infoPlist` |
 | `ios.infoPlistStrings` | The text of those keys in other languages, by language, as `nsh.json`'s `ios.infoPlistStrings` ([Packaging](./packaging.md#infoplist-text-in-other-languages)) |
 | `ios.entitlements` | The iOS app's entitlements |
+| `ios.linkerArgs` | Arguments of the linker that links the app's iOS binary, each one an entry of its own: `-ObjC` for a static framework's categories, `-Wl,-rpath,/usr/lib/swift` for its Swift code, `-force_load` and the archive as the entry after it |
 | `macos.infoPlist` | Keys of the macOS app's `Info.plist`, as `nsh.json`'s `macos.infoPlist` |
 | `macos.infoPlistStrings` | The text of those keys in other languages, as `ios.infoPlistStrings` |
 | `macos.entitlements` | The macOS app's entitlements |
@@ -864,6 +873,14 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `android.queries` | `<intent>`, `<package>` and `<provider>` elements of the manifest's `<queries>` |
 | `android.application` | `<service>`, `<receiver>`, `<provider>`, `<activity>` and `<meta-data>` elements of `<application>`; `${applicationId}` is the app's package, other placeholders the app's `android.manifestPlaceholders` |
 | `android.libraries` | Java libraries, jar, Android library (`.aar`) and dex files relative to the crate's `Cargo.toml`, packaged as `nsh.json`'s `android.libraries` are ([Java code](./packaging.md#java-code)) |
+
+```toml
+[package.metadata.nsh.ios]
+# A static framework's categories load, and its Swift code finds its runtime.
+linkerArgs = ["-ObjC", "-Wl,-rpath,/usr/lib/swift"]
+```
+
+Each entry is one argument of the linker, not of `rustc` (`-ObjC`, `-Wl,-rpath,/usr/lib/swift`). A framework a crate depends on is not one of them: `cargo:rustc-link-lib=framework=<name>` in its `build.rs` already reaches the app's binary, and this key is for what that cannot say. The arguments join the app's iOS binary in the order the crates are read, each crate's entries together so a `-force_load` keeps the archive after it, and a development host built for the app links them too, so `nsh run` and `nsh test` need nothing extra.
 
 A crate does not set `android.manifestPlaceholders`, which is an error: the values of placeholders (a service's key) are
 the app's, set in its `nsh.json`. The version of an Android library two crates carry in different versions is the one
@@ -987,4 +1004,4 @@ After `nsh add nsh-harmony`, the app's `nsh run`, `nsh dev`, `nsh test` and `nsh
 
 ## Security
 
-An nshm's build scripts and procedural macros run when the app builds, and its code, TSX or Rust, runs with the app's permissions. Any crate in the app's dependency graph can also add system permissions, manifest components, Java and Android libraries (with their native code) and entitlements to the packaged app through `[package.metadata.nsh]`. Review its source and the changes to `nsh.lock` as you review the app's own code.
+An nshm's build scripts and procedural macros run when the app builds, and its code, TSX or Rust, runs with the app's permissions. Any crate in the app's dependency graph can also add system permissions, manifest components, Java and Android libraries (with their native code), entitlements and linker arguments to the packaged app through `[package.metadata.nsh]`. Review its source and the changes to `nsh.lock` as you review the app's own code.

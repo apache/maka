@@ -17,9 +17,11 @@ Taffy layout and the native modules are the same as on every other platform, so 
 everywhere. `os()` (`platform.os` in TSX) is the OS it runs on (macOS, Windows or Linux) and TSX's `desktop={{…}}`
 props apply.
 
-Every element and module of the [macOS](./macos.md) (AppKit), [Windows](./windows.md) (Win32) and
-[Linux](./linux.md) (GTK) backends is there; where GPUI draws something its own way, [Differences](#differences)
-says how.
+The backend covers what NSH content needs inside a GPUI app: drawing, layout, text, input, focus, accessibility and
+the components NSH builds from its own views. Application and window features (menus, the Dock, notifications,
+packaging, window chrome) belong to the GPUI app that embeds NSH, and the backend does not follow the
+[macOS](./macos.md), [Windows](./windows.md) and [Linux](./linux.md) backends feature for feature. A feature they
+have may do nothing here; [Differences](#differences) lists where GPUI draws or behaves differently.
 
 ## How it works
 
@@ -148,8 +150,8 @@ the view owns its host window (`AppView::own_window`), regardless of whether you
   nsh.json `window` settings applied before its first frame. A plain JS root opens in an
   implicit first window ([The app host and the first window](../modules/nsh-desktop.md#the-app-host-and-the-first-window)).
   GPUI's host window still follows the old main-window model: it is not a v2 hidden host. On Linux the empty host
-  shows as it opens, before the app's windows. The legacy `"defaultVisible"` key no longer controls host visibility.
-  The backend is 待平台验证.
+  shows as it opens, before the app's windows. The legacy `"defaultVisible"` key is ignored with a warning.
+  The backend still has to be verified on each platform.
 - `run_app(source, options)` starts GPUI and runs one app in a window until it closes (what the development host does).
 - `AppView::register_component(name, factory)` registers a native component of yours before loading
   ([Native components](./native-components.md)).

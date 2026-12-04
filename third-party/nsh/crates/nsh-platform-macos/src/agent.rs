@@ -233,11 +233,11 @@ fn mouse(window: &NSWindow, kind: NSEventType, x: f64, y: f64, clicks: isize) {
     };
     match kind {
         NSEventType::LeftMouseDown => {
-            let focused = window
+            let focused = crate::popup::focus_window(window)
                 .firstResponder()
                 .is_some_and(|f| std::ptr::eq(Retained::as_ptr(&f).cast(), Retained::as_ptr(&web)));
             if !focused {
-                window.makeFirstResponder(Some(&web));
+                crate::popup::make_first_responder(window, Some(&web));
             }
             web.mouseDown(&event);
         }
@@ -299,9 +299,14 @@ fn in_window(ns: &NSView, rect: NSRect) -> Option<Bounds<Points>> {
     if ns.isHiddenOrHasHiddenAncestor() {
         return None;
     }
-    // Window coordinates (from the bottom left), as the content view's are.
-    let rect = ns.convertRect_toView(rect, None);
-    let height = window.contentView()?.frame().size.height;
+    // Window coordinates (from the bottom left), as the content view's are;
+    // a view of an overlay's panel, in its window's ([`crate::popup`]).
+    let mut rect = ns.convertRect_toView(rect, None);
+    let owner = crate::popup::key_window(window.clone());
+    if owner != window {
+        rect = owner.convertRectFromScreen(window.convertRectToScreen(rect));
+    }
+    let height = owner.contentView()?.frame().size.height;
     Some(Bounds::new(
         point(
             Points(rect.origin.x as f32),
@@ -735,6 +740,10 @@ impl Native for MacNative {
     }
 
     fn window_screenshot(&self, window: NodeId) -> Result<Vec<u8>, String> {
+        // As with the main window: the window server shows a commit a
+        // frame or two after it is made.
+        self.on_main(|_, _| objc2_quartz_core::CATransaction::flush());
+        std::thread::sleep(PRESENT);
         self.on_main(move |surface, _| {
             let window =
                 crate::window::window_of(surface, window).ok_or("no such window is open")?;

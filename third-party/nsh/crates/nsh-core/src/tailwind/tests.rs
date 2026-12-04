@@ -602,6 +602,15 @@ fn typography() {
     let (_, props) = styled_with("truncate", ClassEnvironment::default(), (390.0, 844.0), 0);
     assert_eq!(props.number_of_lines, Some(1));
     assert_eq!(props.no_wrap, Some(true));
+    // `text-indent`: Tailwind's spacing steps in points, `em` relative to
+    // the font size, and no negative class (the first line would hang).
+    assert_eq!(styled("indent-4").text.text_indent, Some(px(16.0)));
+    let negative = parse(&themed(), "-indent-2");
+    let unknown: Vec<&str> = negative.unknown().iter().map(|s| &**s).collect();
+    assert_eq!(unknown, ["-indent-2"]);
+    let s = styled("indent-[2em]");
+    assert_eq!(s.text.text_indent, None);
+    assert_eq!(s.text.text_indent_em, Some(2.0));
 }
 
 #[test]
@@ -975,7 +984,9 @@ fn transitions_and_animations() {
     assert!(t.properties.has(crate::effects::TransitionProps::COLORS));
     assert!(!t.properties.has(crate::effects::TransitionProps::TRANSFORM));
     let s = styled("transition");
-    assert_eq!(s.view.transition.unwrap().duration, 150.0);
+    let t = s.view.transition.unwrap();
+    assert_eq!(t.duration, 150.0);
+    assert!(t.properties.has(crate::effects::TransitionProps::FILTER));
     // NSH's spring: it times itself, so the duration is kept but not used.
     let t = styled("transition-transform ease-spring-[620,36]")
         .view
@@ -2413,4 +2424,186 @@ mod text_color_opacity {
         assert_eq!(s.text.font_size, Some(px(18.0)));
         assert_eq!(s.text.line_height, Some(px(28.0)));
     }
+}
+
+fn split(token: &str) -> (Vec<&str>, &str) {
+    let split = split_variants(token);
+    (split.variants.collect(), split.utility)
+}
+
+#[test]
+fn variants_split_at_colons_outside_brackets() {
+    assert_eq!(split("p-4"), (Vec::new(), "p-4"));
+    assert_eq!(split("hover:focus:p-4"), (vec!["hover", "focus"], "p-4"));
+    assert_eq!(
+        split("min-[600px]:max-[700px]:w-4"),
+        (vec!["min-[600px]", "max-[700px]"], "w-4")
+    );
+    assert_eq!(
+        split("data-[state:open]:bg-black"),
+        (vec!["data-[state:open]"], "bg-black")
+    );
+    assert_eq!(
+        split("bg-[url(http://example.test/x)]"),
+        (Vec::new(), "bg-[url(http://example.test/x)]")
+    );
+    assert_eq!(split(":p-4"), (vec![""], "p-4"));
+    assert_eq!(split("hover::p-4"), (vec!["hover", ""], "p-4"));
+    assert_eq!(split("hover[:p-4"), (Vec::new(), "hover[:p-4"));
+}
+
+fn applied(theme: &Theme, list: &ClassList, dark: bool) -> Style {
+    let group = |_: &str| 0;
+    let cx = Context {
+        env: ClassEnvironment {
+            dark,
+            ..ClassEnvironment::default()
+        },
+        window: crate::geometry::size_pt(390.0, 844.0),
+        rtl: false,
+        states: 0,
+        position: 0,
+        group: &group,
+    };
+    let mut style = Style::default();
+    list.apply(&cx, theme, &mut style, &mut ClassProps::default(), |_| {});
+    style
+}
+
+fn background(theme: &Theme, list: &ClassList, dark: bool) -> Color {
+    applied(theme, list, dark).view.background_color
+}
+
+#[test]
+fn cached_tokens_follow_theme_token_generations() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
+    );
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+
+    let list = tailwind.get("bg-brand").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+    let before = background(tailwind.theme(), &list, false);
+    assert_eq!(before, Color::from(tokens.color("brand").unwrap().light));
+
+    let missing = tailwind.get("bg-other").0;
+    assert_eq!(missing.unknown().len(), 1);
+
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
+    );
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("bg-brand").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+    let after = background(tailwind.theme(), &list, false);
+    assert_eq!(after, Color::from(tokens.color("brand").unwrap().light));
+    assert_ne!(before, after);
+
+    let mut renamed = crate::element::Tokens::default();
+    renamed.set_color(
+        "other",
+        crate::element::AdaptiveColor::rgb(0x0000ff, 0x0000ff),
+    );
+    assert_eq!(tailwind.set_tokens(&renamed), Some(u16::MAX));
+    let list = tailwind.get("bg-other").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+}
+
+#[test]
+fn token_values_reparse_previously_unknown_substitutions() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let list = tailwind.get("w-(--width)").0;
+    assert_eq!(list.unknown().len(), 1);
+    assert_ne!(list.deps() & deps::THEME, 0);
+
+    tokens.set_number("width", 4.0);
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    let list = tailwind.get("w-(--width)").0;
+    assert!(list.unknown().is_empty(), "{:?}", list.unknown());
+    let style = applied(tailwind.theme(), &list, false);
+    assert_eq!(style.layout.size.width, taffy::Dimension::length(4.0));
+}
+
+#[test]
+fn merged_class_lists_keep_their_union_of_dependencies() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    let base = tailwind.get("p-4").0;
+    let over = tailwind.get("w-(--width)").0;
+    assert_eq!(over.unknown().len(), 1);
+    assert_ne!(over.deps() & deps::THEME, 0);
+
+    let merged = base.merged(&over);
+    assert_eq!(merged.deps(), base.deps() | over.deps());
+}
+
+#[test]
+fn selective_token_invalidation_keeps_only_token_independent_cache_entries() {
+    let mut tokens = crate::element::Tokens::default();
+    tokens.set_number("width", -1.0);
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0x00ff00, 0x00ff00),
+    );
+    let mut tailwind = Tailwind::new();
+    tailwind.set_tokens(&tokens);
+    tailwind.get("p-4");
+    tailwind.get("bg-brand");
+    tailwind.get("nope-1");
+    tailwind.get("w-(--width)");
+    assert_eq!(tailwind.token_cache.entries.len(), 4);
+    assert!(matches!(
+        tailwind.token_cache.entries.get("w-(--width)"),
+        Some(Some(Token::UnknownThemed))
+    ));
+
+    tokens.set_color(
+        "brand",
+        crate::element::AdaptiveColor::rgb(0xff0000, 0xff0000),
+    );
+    assert_eq!(tailwind.set_tokens(&tokens), Some(deps::THEME));
+    assert_eq!(tailwind.token_cache.entries.len(), 1);
+    assert!(matches!(
+        tailwind.token_cache.entries.get("p-4"),
+        Some(Some(Token::Rule(_)))
+    ));
+}
+
+#[test]
+fn cached_unknown_tokens_are_reported_in_every_new_string() {
+    let mut tailwind = Tailwind::new();
+    for classes in ["nope-1 px-3", "nope-1 py-2"] {
+        let list = tailwind.get(classes).0;
+        assert_eq!(list.unknown(), [Box::<str>::from("nope-1")]);
+    }
+}
+
+#[test]
+fn token_cache_is_bounded() {
+    let mut tailwind = Tailwind::new();
+    for i in 0..TOKEN_CACHE + 17 {
+        let class = format!("w-[{i}px]");
+        tailwind.get(&class);
+    }
+    assert!(tailwind.token_cache.entries.len() <= TOKEN_CACHE);
+}
+
+#[test]
+fn set_theme_reparses_cached_tokens() {
+    let mut tailwind = Tailwind::new();
+    let before = tailwind.get("p-4").0;
+    let theme = Theme::from_json(r#"{"spacing":8}"#).unwrap();
+    tailwind.set_theme(theme);
+    assert!(tailwind.token_cache.entries.is_empty());
+    let after = tailwind.get("p-4").0;
+    assert_ne!(before, after);
 }

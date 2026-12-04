@@ -167,8 +167,8 @@ pub struct TextSelectionEvent {
     /// is in a list item, as of the event. Before [`Self::anchor`] in the
     /// list when the user selected backward.
     pub focus: Option<TextSelectionEndpoint>,
-    /// True while a pointer drag is still extending the selection; flips to
-    /// false once the pointer goes up so overlays anchored at
+    /// True while a pointer or selection-handle drag is still extending the
+    /// selection; flips to `false` once the drag ends so overlays anchored at
     /// [`Self::page_bounds`] can appear without flickering mid-drag.
     pub dragging: bool,
 }
@@ -180,7 +180,7 @@ pub struct TextSelectionEvent {
 pub struct TextSelectionEndpoint {
     /// The item's key, as the list names it: a TSX `List`'s
     /// `keyExtractor`, else the item's `key` or `id`, else its index. A
-    /// Rust component's list (`virtual_list`) in a TSX `List`'s item leaves
+    /// Rust component's list (`list`) in a TSX `List`'s item leaves
     /// the key to that item; with no TSX list around, its row goes by its
     /// index. The index is written in decimal.
     pub key: String,
@@ -416,7 +416,8 @@ pub enum HintReason {
     Pointer,
     /// The keyboard focus came to its anchor, or left it.
     Focus,
-    /// Escape was pressed while it was shown.
+    /// Escape was pressed while it was shown. The core no longer asks
+    /// with it: a hint binds no key.
     Escape,
     /// It left the view.
     View,
@@ -622,7 +623,7 @@ pub(crate) fn selected_text(p: &EventPayload) -> Option<Cow<'_, TextSelectionEve
         page_bounds: optional_bounds("pageBounds"),
         anchor: endpoint(anchor),
         focus: endpoint(focus),
-        dragging: flag(p, "dragging"),
+        dragging: matches!(field(p, "dragging"), Some(PayloadValue::Bool(true))),
     }))
 }
 
@@ -986,5 +987,29 @@ mod tests {
             super::composition(&ended).unwrap().into_owned(),
             super::Composition::default()
         );
+    }
+
+    #[test]
+    fn selected_text_reads_dragging_state() {
+        use crate::{EventPayload, PayloadValue};
+        let active = EventPayload::Map(vec![
+            ("text", PayloadValue::Str("hello".into())),
+            ("start", PayloadValue::Number(2.0)),
+            ("dragging", PayloadValue::Bool(true)),
+        ]);
+        let ev = super::selected_text(&active).unwrap();
+        assert_eq!(ev.text, "hello");
+        assert_eq!(ev.start, Some(2));
+        assert!(ev.dragging);
+
+        let settled = EventPayload::Map(vec![
+            ("text", PayloadValue::Str("hello".into())),
+            ("start", PayloadValue::Number(2.0)),
+            ("dragging", PayloadValue::Bool(false)),
+        ]);
+        assert!(!super::selected_text(&settled).unwrap().dragging);
+
+        let omitted = EventPayload::Map(vec![("text", PayloadValue::Str("hello".into()))]);
+        assert!(!super::selected_text(&omitted).unwrap().dragging);
     }
 }

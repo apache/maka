@@ -7,9 +7,10 @@ group: publishing
 
 # 发布
 
-发布指把打包好的应用发布到应用商店：iOS 发布到 App Store Connect，Android 发布到 Google Play，Linux 发布到 Flathub，Windows 发布到 Microsoft Store，都用 `nsh publish <platform>`。每个商店都从 `nsh.json` 读取应用标识和商店文案，所以一次发布只需要打包好的文件。[打包](./packaging.md)先生成这个文件，也介绍不经商店的交付方式：压缩包、安装程序、AppImage、Flatpak 和 MSIX 文件，签名与公证，以及 Web 应用的托管。
+发布指把打包好的应用发布到应用商店：iOS 和 macOS 发布到 App Store Connect，Android 发布到 Google Play，Linux 发布到 Flathub，Windows 发布到 Microsoft Store，都用 `nsh publish <platform>`。每个商店都从 `nsh.json` 读取应用标识和商店文案，所以一次发布只需要打包好的文件。[打包](./packaging.md)先生成这个文件，也介绍不经商店的交付方式：压缩包、安装程序、AppImage、Flatpak 和 MSIX 文件，签名与公证，以及 Web 应用的托管。
 
 - [iOS](#publish-to-the-app-store)：App Store Connect 和 TestFlight
+- [macOS](#publish-to-the-mac-app-store)：Mac App Store
 - [Android](#publish-to-google-play)：Google Play
 - [Linux](#publish-to-flathub)：Flathub
 - [Windows](#publish-to-the-microsoft-store)：Microsoft Store
@@ -19,11 +20,12 @@ group: publishing
 | 平台 | `nsh package` 写出什么 | 商店 | `nsh publish` 做什么 |
 |---|---|---|---|
 | iOS | 已签名的 `.ipa` | App Store Connect：先 TestFlight，再 App Store | 上传 IPA，等待处理完成，分发给 TestFlight 群组，填写 App Store 版本和商店文案，带 `--submit` 时提交审核（`nsh publish ios`） |
+| macOS | Mac App Store `.pkg`（`--format pkg`） | App Store Connect：先 TestFlight，再 Mac App Store | 与 iOS 相同，面向 Mac 应用（`nsh publish macos`） |
 | Android | 已签名的 `.aab`（或 `.apk`） | Google Play | 上传 bundle 并发布到某个轨道，未用 `--track` 指定时为内部测试，支持分阶段发布、推广和商店文案（`nsh publish android`） |
 | Linux | `.tar.gz`（也可以是 AppImage、Flatpak） | Flathub | 为发布压缩包写出 Flathub manifest；Pull Request 由你提交（`nsh publish linux`） |
 | Windows | `.msix`（也可以是 `.zip` 和安装程序） | Microsoft Store | 把包提交认证（`nsh publish windows`） |
 
-`nsh publish status <platform>` 报告商店中的现状，`nsh publish doctor <platform>` 检查配置和凭据，不做任何改动。首个版本的商店审核，以及只能在控制台设置的内容（定价、年龄分级、隐私详情），仍在各商店的控制台中完成。macOS 和 Web 目前在 NSH 中没有商店上传，以直接下载或静态站点的方式交付，见打包中的 [macOS](./packaging.md#sign-notarize-and-distribute) 和 [Web](./packaging.md#host-the-site)；不经商店的 Windows 和 Linux 应用也一样（[Windows](./packaging.md#sign-and-distribute)、[Linux](./packaging.md#distribute)）。
+`nsh publish status <platform>` 报告商店中的现状，`nsh publish doctor <platform>` 检查配置和凭据，不做任何改动。首个版本的商店审核，以及只能在控制台设置的内容（定价、年龄分级、隐私详情），仍在各商店的控制台中完成。Web 应用以静态站点交付，不经 Mac App Store 的 Mac 应用以经过公证的下载交付，见打包中的 [Web](./packaging.md#host-the-site) 和 [macOS](./packaging.md#sign-notarize-and-distribute)；不经商店的 Windows 和 Linux 应用也一样（[Windows](./packaging.md#sign-and-distribute)、[Linux](./packaging.md#distribute)）。
 
 不带平台的 `nsh publish <ENTRY> --key … --cert …` 生成的是用于 [OTA 更新](./ota-updates.md)和[签名包](./signed-packages.md)的签名包，不是商店上传。
 
@@ -116,13 +118,14 @@ store/en-US/android/phoneScreenshots/1.png   # a store's own image types, by pla
 | 商店 | 标识 | 发布 |
 |---|---|---|
 | App Store | `store.ios.appId` | `nsh publish ios <App.ipa>` |
+| Mac App Store | `store.macos.appId` | `nsh publish macos <App.pkg>` |
 | Google Play | `id`（包名） | `nsh publish android <App.aab>` |
 | Flathub | `id`；压缩包下载地址 `store.linux.archiveUrl` | `nsh publish linux <App.tar.gz>` |
 | Microsoft Store | `store.windows.productId`（包标识在 `windows`） | `nsh publish windows <App.msix>` |
 
 `nsh publish status <store>` 与 `nsh publish doctor <store>` 读取同一份配置。Google Play 使用 `shortDescription` 和 `store/<locale>/android/<type>/` 中的图片；Flathub 以 `en-US` 文案的 `subtitle` 作为 AppStream 摘要。
 
-语言使用 App Store Connect 的 BCP 47 标签（`en-US`、`zh-Hans`）。截图按设备类别分组、按显示顺序排列：`phone` 对应 6.9 英寸 iPhone（`APP_IPHONE_67`），`tablet` 对应 13 英寸 iPad（`APP_IPAD_PRO_3GEN_129`）；`APP_IPHONE_65` 等 App Store Connect 尺寸名原样使用。截图集只在图片变化时替换。未给出的字段保持商店中的现值。`releaseNotes`（`release_notes.txt`）是所有商店共用的更新说明，也接受 `whatsNew` 和 `whats_new.txt`。App Store Connect 不接受应用首个版本的更新说明。`nsh.json` 不认识的键会被忽略。
+语言使用 App Store Connect 的 BCP 47 标签（`en-US`、`zh-Hans`）。截图按设备类别分组、按显示顺序排列：`phone` 对应 6.9 英寸 iPhone（`APP_IPHONE_67`），`tablet` 对应 13 英寸 iPad（`APP_IPAD_PRO_3GEN_129`），`desktop` 对应 Mac App Store（`APP_DESKTOP`，2880×1800 或 Apple 列出的其他 16:10 尺寸）；`APP_IPHONE_65` 等 App Store Connect 尺寸名原样使用。截图集只在图片变化时替换。未给出的字段保持商店中的现值。`releaseNotes`（`release_notes.txt`）是所有商店共用的更新说明，也接受 `whatsNew` 和 `whats_new.txt`。App Store Connect 不接受应用首个版本的更新说明，所以 `nsh publish` 在首个版本中不写入它。`nsh.json` 不认识的键会被忽略。
 
 ## 自动化
 
@@ -262,7 +265,7 @@ nsh publish ios .nsh/out/Notes.ipa
 3. 创建一个构建上传，按 Apple 要求的分片流式上传 IPA，并提交它的 MD5 校验和。
 4. 打印上传 ID 和应用的 TestFlight 页面。
 5. 等待 Apple 处理构建（`--timeout` 分钟，默认 60），按 `store.ios.usesNonExemptEncryption` 回答出口合规问题，并把构建分发给 `store.ios.betaGroups`（或 `--beta-group`）中的 TestFlight 群组。
-6. 创建或复用以 IPA 版本号命名的 App Store 版本，关联该构建，设置发布方式，并写入[商店文案](#store-listing)和截图。**只有**带 `--submit` 时才提交 App 审核。
+6. 创建或复用以 IPA 版本号命名的 App Store 版本，关联该构建，设置发布方式，并写入[商店文案](#store-listing)和截图。App Store Connect 每个平台只保留一个可编辑的版本：若另一个版本仍在准备中（新应用的记录自带 "1.0"），它会改用 IPA 的版本号，`nsh publish` 会提示这一点。**只有**带 `--submit` 时才提交 App 审核。
 
 | 参数 | 含义 |
 |---|---|
@@ -307,6 +310,41 @@ nsh publish doctor ios          # read-only: credentials, nsh.json, listing, app
 | 描述文件不覆盖应用的 id（打包时） | 为应用的 bundle ID 或覆盖它的通配 ID 创建 App Store 描述文件。 |
 
 Apple 在处理时发现的问题（缺少用途说明、图标带透明、描述文件缺少某项 entitlement）会通过邮件通知，并显示在 App Store Connect 的构建版本上；在 `nsh.json` 中修正，提高 `build`，再重新打包上传。
+
+## 发布到 Mac App Store
+
+`nsh publish macos <PKG>` 像 [`nsh publish ios`](#publish-to-the-app-store) 交付 IPA 一样交付 Mac App Store 安装包：上传到 App Store Connect，等待处理，回答出口合规问题，把构建分发给 TestFlight 群组，准备 App Store 版本及其商店文案，带 `--submit` 时提交审核。凭据和参数与 iOS 相同。
+
+### 首次发布之前
+
+按打包中的 [Mac App Store](./packaging.md#the-mac-app-store) 一节准备：证书、bundle identifier、Mac App Store 描述文件、App Store Connect 中的应用记录，以及沙盒化的配置。把记录的 Apple ID 写入 `nsh.json` 的 `store.macos.appId`。iOS 和 macOS 共用一条记录（通用购买）的应用，给 `store.ios.appId` 和 `store.macos.appId` 同一个 ID。
+
+```json
+{
+  "store": {
+    "macos": { "appId": "6840480893", "usesNonExemptEncryption": false, "release": "manual" }
+  }
+}
+```
+
+`store.macos` 接受与 `store.ios` 相同的键：`appId`、`usesNonExemptEncryption`、`betaGroups` 和 `release`。商店文案是应用共用的那份（`store.locales`、`store/`），Mac 截图放在 `store/<locale>/screenshots/desktop/`。
+
+### 上传
+
+```sh
+nsh package --target macos --arch universal --format pkg \
+  --sign "Apple Distribution: Example Inc (ABCDE12345)" \
+  --profile Notes_Mac_App_Store.provisionprofile \
+  --installer-sign "3rd Party Mac Developer Installer: Example Inc (ABCDE12345)"
+nsh publish doctor macos
+nsh publish macos .nsh/out/Notes.pkg
+```
+
+安装包的版本和构建号取自它的 `Distribution` 文件，由 `productbuild` 根据应用的 `Info.plist` 写入；每次上传都需要新的 `build`。与 iOS 一样，仍在准备中的版本（例如新应用记录自带的 "1.0"）会改用安装包的版本号。`nsh publish status macos` 报告最新的版本和构建。
+
+### 只能在 App Store Connect 中设置的内容
+
+首次发布时，在 App Store Connect 中设置 `nsh publish` 不处理的内容：类别、年龄分级、App 隐私、价格与供应范围，以及 App 审核的联系人和备注。审核人员无法配置外部服务，所以要在审核备注中说明如何试用依赖外部服务的功能。
 
 ## 发布到 Google Play
 
@@ -506,7 +544,7 @@ Linux 上的商店是 Flathub：用户通过 GNOME Software、KDE Discover 或 `
 | `store.linux.screenshots` | 截图 URL，第一张为默认截图。Flathub 至少需要一张 |
 | `store.linux.archiveUrl` | 每个版本压缩包的下载地址，`{version}` 替换为 `nsh.json` 的 `version` |
 | `linux.flatpak.runtimeVersion` | GNOME runtime 版本，默认为 NSH 测试所用的版本 |
-| `linux.flatpak.finishArgs` | 替换沙盒权限。默认：Wayland（X11 兜底）、IPC、GPU 和网络 |
+| `linux.flatpak.finishArgs` | 替换沙盒权限。默认：Wayland（X11 兜底）、IPC、GPU 和网络。有托盘图标的应用加上 `--talk-name=org.kde.StatusNotifierWatcher` |
 
 `store` 由 `nsh publish` 的所有商店共用，只需填写一次（见[商店文案](#store-listing)）。文案取 `en-US`（没有时取第一个语言），也可以写在 `store/en-US/` 下的文件里（`subtitle.txt`、`description.txt`、`keywords.txt`）。Flathub 用 `id` 命名应用。
 

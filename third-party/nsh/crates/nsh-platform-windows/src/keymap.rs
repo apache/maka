@@ -11,18 +11,21 @@
 //!
 //! Keys are matched by virtual key code: letters and digits are the same
 //! on every layout (a Cyrillic layout's keys have the US layout's codes),
-//! punctuation by the US layout's `VK_OEM_*` keys.
+//! punctuation by the US layout's `VK_OEM_*` keys. A key no binding takes
+//! is typed text for the bindings of typed characters (a list's
+//! typeahead, [`Keymap::find_typed`]): the character `TranslateMessage`
+//! queued for it (`WM_CHAR`), as the layout in use types it.
 
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 use nsh_core::{
     EventKind, EventPayload, PayloadValue, ROOT_ID,
-    keymap::{Key, KeyFocus, Keymap, Keystroke, Modifiers},
+    keymap::{Key, KeyFocus, KeyMatch, Keymap, Keystroke, Modifiers},
     platform::Os,
 };
 use windows::Win32::UI::{
     Input::KeyboardAndMouse::GetFocus,
-    WindowsAndMessaging::{MSG, PM_REMOVE, PeekMessageW, WM_CHAR, WM_SYSCHAR},
+    WindowsAndMessaging::{MSG, PM_NOREMOVE, PM_REMOVE, PeekMessageW, WM_CHAR, WM_SYSCHAR},
 };
 
 use crate::{input::KeyEvent, surface::Surface};
@@ -43,77 +46,82 @@ pub(crate) fn clear(surface: &Surface) {
     surface.keymap.table.borrow_mut().take();
 }
 
-/// A key down: whether one of the bindings consumes it (it fired one, or,
-/// held, repeats one). A binding passing the key through fires and leaves
-/// it to the window.
-pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
-    key_in_phase(surface, event, Phase::Ordinary)
-}
-
-pub(crate) fn fallback_key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
-    key_in_phase(surface, event, Phase::Fallback)
-}
-
-/// Before copying a selection around a field, let the focused editor's
-/// own binding take it. App-level shortcuts don't get this priority.
-pub(crate) fn scoped_copy(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
-    key_in_phase(surface, event, Phase::ScopedCopy)
-}
-
-enum Phase {
-    Ordinary,
-    Fallback,
-    ScopedCopy,
-}
-
-fn key_in_phase(surface: &Rc<Surface>, event: &KeyEvent, phase: Phase) -> bool {
+/// Before copying a selection around a focused field, let the focused view's
+/// own `for_focus` copy binding (such as `RichEditor` with an active document
+/// selection) take the key. App-level shortcuts (`for_focus == false`) do not
+/// preempt a visible text selection.
+pub(crate) fn for_focus_copy(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
     let Some(table) = surface.keymap.table.borrow().clone() else {
         return false;
     };
     let Some(keystroke) = keystroke(event) else {
         return false;
     };
-    // The dev host's Ctrl+R reloads, whatever the app binds.
-    if cfg!(feature = "dev") && keystroke.reloads(Os::Windows) {
-        return false;
-    }
-    if keystroke.key == Key::Escape && crate::text_input::composing_focused(surface) {
-        return false;
-    }
-    let mut focus = KeyFocus::default();
-    focus.editing = crate::text_input::focused(surface).is_some();
-    focus.control = crate::keyboard::focused_control(surface).is_some()
-        || crate::input::focused_control(surface).is_some();
-    let path = surface.focus_path();
     let window = surface.input_root().id();
-    let found = table.find_eligible(
-        window,
-        keystroke,
-        focus,
-        event.repeat,
-        |binding| match phase {
-            Phase::ScopedCopy => {
-                !binding.fallback
-                    && !binding.pass_through
-                    && binding.for_focus
-                    && path.first().is_some_and(|id| binding.within == Some(*id))
-            }
-            Phase::Ordinary | Phase::Fallback => {
-                binding.fallback == matches!(phase, Phase::Fallback)
-                    && binding.within.is_none_or(|id| path.contains(&id))
-            }
-        },
-    );
+    let binding = table.bindings().iter().rev().find(|b| {
+        b.for_focus && b.in_text && b.keystroke == keystroke && b.window.is_none_or(|w| w == window)
+    });
+    let Some(binding) = binding else {
+        return false;
+    };
+    let found = match (event.repeat && !binding.repeat, binding.pass_through) {
+        (true, true) => KeyMatch::None,
+        (true, false) => KeyMatch::Held,
+        (false, true) => KeyMatch::Notify(binding.id),
+        (false, false) => KeyMatch::Fire(binding.id),
+    };
     if let Some(id) = found.fired() {
         surface.event(
             ROOT_ID,
             EventKind::KeyCommand,
             EventPayload::Value(PayloadValue::Number(id as f64)),
         );
-        if keystroke.key != Key::Escape {
+    }
+    if found.consumed() && event.translated {
+        drop_char(surface);
+    }
+    found.consumed()
+}
+
+/// A key down: whether one of the bindings consumes it (it fired one, or,
+/// held, repeats one). A binding passing the key through fires and leaves
+/// it to the window.
+pub(crate) fn key(surface: &Rc<Surface>, event: &KeyEvent) -> bool {
+    let Some(table) = surface.keymap.table.borrow().clone() else {
+        return false;
+    };
+    let keystroke = keystroke(event);
+    // The dev host's Ctrl+R reloads, whatever the app binds.
+    if cfg!(feature = "dev") && keystroke.is_some_and(|k| k.reloads(Os::Windows)) {
+        return false;
+    }
+    if crate::text_input::composing_focused(surface) {
+        return false;
+    }
+    let editing = crate::text_input::focused(surface).is_some();
+    // Only the bindings of the window the key is in (and JS's) take it.
+    let window = surface.input_root().id();
+    // Return and Space press a focused control: a binding of the focus
+    // takes them first, any other leaves them to the control
+    // (`crate::keyboard::activate`).
+    let control = crate::keyboard::focused_control(surface).is_some();
+    let found = keystroke.map_or(KeyMatch::None, |keystroke| {
+        table.find_at(window, keystroke, editing, control, event.repeat)
+    });
+    if let Some(id) = found.fired() {
+        surface.event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            EventPayload::Value(PayloadValue::Number(id as f64)),
+        );
+        if keystroke.is_some_and(|k| k.key != Key::Escape) && found.consumed() {
             crate::text_input::arm(surface);
         }
     }
+    let found = match found {
+        KeyMatch::None if table.takes_typed() => typed(surface, &table, event, window, editing),
+        found => found,
+    };
     if found.consumed() && event.translated {
         // Only characters this key's translation made may go: a key that
         // was never translated (a captured private message, input
@@ -122,6 +130,86 @@ fn key_in_phase(surface: &Rc<Surface>, event: &KeyEvent, phase: Phase) -> bool {
         drop_char(surface);
     }
     found.consumed()
+}
+
+/// What the bindings of typed characters do with a key no binding took:
+/// its text is the character `TranslateMessage` queued for it, still in
+/// the queue. A key it did not translate, a dead key (`WM_DEADCHAR`) and a
+/// key an input method composes (`VK_PROCESSKEY`: the IME takes it and
+/// queues no `WM_CHAR` for it) type none. AltGr is Ctrl+Alt here: with
+/// both held, a key that types a character typed it on the layout's AltGr
+/// level. Reports the binding it fires.
+fn typed(
+    surface: &Surface,
+    table: &Keymap,
+    event: &KeyEvent,
+    window: nsh_core::NodeId,
+    editing: bool,
+) -> KeyMatch {
+    if !event.translated || event.sys || event.vk == VK_PROCESSKEY {
+        return KeyMatch::None;
+    }
+    let mut msg = MSG::default();
+    // SAFETY: a look at this thread's queue (no removal), with a local out
+    // value.
+    let queued = unsafe {
+        PeekMessageW(
+            &mut msg,
+            Some(keyboard_window(surface)),
+            WM_CHAR,
+            WM_CHAR,
+            PM_NOREMOVE,
+        )
+    };
+    let Some(text) = queued
+        .as_bool()
+        .then(|| typed_text(msg.wParam.0 as u16))
+        .flatten()
+    else {
+        return KeyMatch::None;
+    };
+    let mut focus = KeyFocus::default();
+    focus.editing = editing;
+    let found = table.find_typed(
+        window,
+        &text,
+        typed_modifiers(event.modifiers),
+        focus,
+        event.repeat,
+        false,
+    );
+    if let KeyMatch::Fire(id) = found {
+        surface.event(
+            ROOT_ID,
+            EventKind::KeyCommand,
+            nsh_core::keymap::typed_payload(id, &text),
+        );
+    }
+    found
+}
+
+/// `VK_PROCESSKEY`: a key the input method took.
+const VK_PROCESSKEY: u16 = 0xE5;
+
+/// The text of a `WM_CHAR`'s UTF-16 unit: none for a control character
+/// (Ctrl+A's 0x01, Return) or half of a surrogate pair (a character
+/// beyond the BMP comes as two messages; only the first is in view).
+fn typed_text(unit: u16) -> Option<String> {
+    char::from_u32(u32::from(unit))
+        .filter(|c| !c.is_control())
+        .map(String::from)
+}
+
+/// The modifiers of typed text: Ctrl+Alt is AltGr (Windows reports the
+/// AltGr key as both).
+fn typed_modifiers(m: crate::input::Modifiers) -> Modifiers {
+    Modifiers {
+        ctrl: m.ctrl,
+        alt: m.alt,
+        shift: m.shift,
+        cmd: m.meta,
+        alt_graph: m.ctrl && m.alt,
+    }
 }
 
 /// Removes the characters `TranslateMessage` queued for the consumed key:
@@ -174,48 +262,7 @@ fn key_of(vk: u16) -> Option<Key> {
 
 #[cfg(test)]
 mod tests {
-    use nsh_core::keymap::{Key, KeyBinding, When};
-
-    use super::*;
-    use crate::{input, view::NshView};
-
-    #[test]
-    fn focused_controls_keep_activation_keys_unless_the_binding_is_theirs() {
-        let surface = Surface::new(Default::default());
-        let button = NshView::new(2, nsh_core::ViewKind::View);
-        button.state_mut().events.set(EventKind::Press, true);
-        button.insert_before(&surface.root, None);
-        crate::text_input::focus_view(&surface, &button);
-
-        for fallback in [false, true] {
-            for vk in [0x0D, 0x20] {
-                let event = KeyEvent::synthetic(vk, true, false, input::Modifiers::default());
-                for (for_focus, within, window, expected) in [
-                    (false, Some(button.id()), Some(ROOT_ID), false),
-                    (true, Some(button.id()), Some(ROOT_ID), true),
-                    (true, Some(99), Some(ROOT_ID), false),
-                    (true, Some(button.id()), Some(99), false),
-                ] {
-                    let mut binding =
-                        KeyBinding::new(1, keystroke(&event).unwrap(), When::Always, false);
-                    binding.for_focus = for_focus;
-                    binding.fallback = fallback;
-                    binding.within = within;
-                    binding.window = window;
-                    set(&surface, Arc::new(Keymap::new(vec![binding])));
-                    assert_eq!(
-                        if fallback {
-                            fallback_key(&surface, &event)
-                        } else {
-                            key(&surface, &event)
-                        },
-                        expected,
-                        "vk={vk} fallback={fallback} for_focus={for_focus} within={within:?} window={window:?}"
-                    );
-                }
-            }
-        }
-    }
+    use nsh_core::keymap::Key;
 
     #[test]
     fn virtual_keys() {
@@ -224,5 +271,30 @@ mod tests {
         assert_eq!(super::key_of(0x74), Some(Key::F(5)));
         assert_eq!(super::key_of(0xBF), Some(Key::Char('/')));
         assert_eq!(super::key_of(0x10), None);
+    }
+
+    /// A `WM_CHAR` unit's text keeps its case and layout; control
+    /// characters and lone surrogates are none.
+    #[test]
+    fn typed_text() {
+        assert_eq!(super::typed_text(u16::from(b'A')).as_deref(), Some("A"));
+        assert_eq!(super::typed_text(0xE9).as_deref(), Some("\u{e9}"));
+        assert_eq!(super::typed_text(0x436).as_deref(), Some("\u{436}"));
+        assert_eq!(super::typed_text(0x01), None);
+        assert_eq!(super::typed_text(0x0D), None);
+        assert_eq!(super::typed_text(0xD83D), None);
+    }
+
+    /// Ctrl+Alt is AltGr; Ctrl alone is not.
+    #[test]
+    fn typed_modifiers() {
+        let m = |ctrl, alt| crate::input::Modifiers {
+            ctrl,
+            alt,
+            ..Default::default()
+        };
+        assert!(super::typed_modifiers(m(true, true)).alt_graph);
+        assert!(!super::typed_modifiers(m(true, false)).alt_graph);
+        assert!(!super::typed_modifiers(m(false, true)).alt_graph);
     }
 }

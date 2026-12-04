@@ -15,9 +15,10 @@ demo: el-select
 选择框负责行为：值（应用持有的，或它自己保存的）、打开状态、键盘、输入跳转、搜索、分组、高亮的行以及屏幕阅读器听到的内容。外观由应用决定：应用为触发元素、弹出层、列表、行、分组标题和搜索框设置样式，或者自己绘制行。
 
 ```tsx tabs
-import { mount, signal, Text, View } from "nsh";
+import { Image, mount, signal, Text, View } from "nsh";
 import { Select } from "nsh/base";
 import { Window } from "nsh/desktop";
+import chevronDown from "./icons/chevron-down.svg"; // Lucide chevron-down
 
 const FRUITS = [
   { value: "apple", title: "苹果" },
@@ -43,7 +44,7 @@ function App() {
       trigger={
         <View class="h-9 w-48 flex-row items-center justify-between rounded-md border border-input px-3 hover:bg-accent active:bg-accent focus-visible:ring-2 focus-visible:ring-ring">
           <Text class={fruit() ? "text-foreground" : "text-muted-foreground"}>{title() ?? "选择水果"}</Text>
-          <Text class="text-muted-foreground">▾</Text>
+          <Image src={chevronDown} class="size-4 tint-muted-foreground" />
         </View>
       }
     />
@@ -60,6 +61,9 @@ mount(() => (
 ```rust tabs
 use nsh_base::{SelectEntry, SelectItem, select, theme};
 use nsh_core::prelude::*;
+
+// Lucide chevron-down, in the crate's assets/icons.
+const CHEVRON_DOWN: ImageAsset = asset!("icons/chevron-down.svg");
 
 const FRUITS: [(&str, &str); 5] = [
     ("apple", "苹果"),
@@ -113,7 +117,11 @@ fn fruit_select() -> impl IntoElement {
                 .border_color(move || theme().input)
                 .hover(|s| s.bg(move || theme().accent))
                 .child(text(title))
-                .child(text("▾").text_color(move || theme().muted_foreground)),
+                .child(
+                    image(CHEVRON_DOWN)
+                        .size(px(16.0))
+                        .tint_color(move || theme().muted_foreground),
+                ),
         )
         .render_item(|item: &SelectEntry| {
             view()
@@ -289,6 +297,7 @@ const split = (title: string, q: string) => {
 | `cleanable` | `.cleanable(..)` | `boolean` | `false` | 有选中条目时显示清除按钮；按下会清空值（`onChange({ value: null })`）。 |
 | `disabled` | `.disabled(..)` | `boolean` | `false` | 保持关闭：触发元素不接受按压和键盘焦点，并应用 `disabled:` 样式。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | 无 | 屏幕阅读器对它的称呼：这次选择是关于什么的。 |
+| `accessibilityDescribedBy` | `.accessibility_described_by(..)` | `ViewRef \| null` | 无 | 描述它的元素（错误或帮助文字），每次聚焦触发器时在名称之后读出。同 view 的 `accessibilityDescribedBy`。 |
 | `placement` | `.placement(..)` | `"top" \| "bottom" \| "left" \| "right"` | `"bottom"` | 桌面：列表位于触发元素的哪一侧；只有另一侧放得下时放在另一侧。 |
 | `align` | `.align(..)` | `"start" \| "center" \| "end"` | `"start"` | 桌面：它如何与触发元素对齐。 |
 | `offset` | `.offset(..)` | `number` | `0` | 桌面：触发元素与列表之间的间距。 |
@@ -360,7 +369,7 @@ const split = (title: string, q: string) => {
 
 ## 键盘
 
-在桌面平台上，Tab 可以到达未 `disabled` 的选择框的触发元素。列表关闭时，Down、Up、Return 和 Space 会打开它并高亮选中的条目（没有选中时，Up 高亮最后一个可用条目，其他键高亮第一个），字母和数字会选中标题以已输入内容开头的条目，与原生选择框一样。列表打开时：
+在桌面平台上，Tab 可以到达未 `disabled` 的选择框的触发元素。列表关闭时，Down、Up、Return 和 Space 会打开它并高亮选中的条目（没有选中时，Up 高亮最后一个可用条目，其他键高亮第一个），字母和数字会选中标题以已输入内容开头的条目，与原生选择框一样；大写字母按对应的字母匹配，快速连续输入字母时，中间的 Space 接在已输入内容后面（`new z`），而不会打开列表。列表打开时：
 
 | 按键 | 作用 |
 |---|---|
@@ -368,12 +377,12 @@ const split = (title: string, q: string) => {
 | Home、End | 第一个或最后一个可用条目（搜索框有键盘焦点时归搜索框使用）。 |
 | Page Down、Page Up | 向后或向前一页。 |
 | Return | 选中高亮的条目并关闭列表。 |
-| Space | 选中高亮的条目（没有搜索框时）。 |
+| Space | 选中高亮的条目（没有搜索框时）；正在连续输入字母时，接在已输入内容后面。 |
 | 字母、数字 | 下一个标题以最近一秒内输入内容开头的条目（没有搜索框时）。 |
 | Escape | 不选择，关闭列表。 |
 | Tab、Shift+Tab | 关闭列表（`reason: "focus"`），焦点移到下一个或上一个控件。 |
 
-列表关闭后，键盘焦点回到触发元素，除非一次外部按压、Tab 或选择的 `onChange` 把它带到了别处。在 macOS 和 iOS 上，由指针打开的列表则把焦点还回打开之前的位置：像 AppKit 和 UIKit 一样，那里的按压不移动焦点，触发元素从未获得焦点，所以 Space 和 Return 会交给应用的快捷键，而不会再次打开列表。指针移过的行会被高亮；按键移动到的高亮行会滚动到可见位置。
+列表关闭后，键盘焦点回到触发元素，除非一次外部按压、Tab 或选择的 `onChange` 把它带到了别处。在 macOS 和 iOS 上，由指针打开的列表则把焦点还回打开之前的位置：像 AppKit 和 UIKit 一样，那里的按压不移动焦点，触发元素从未获得焦点，所以 Space 和 Return 会交给应用的快捷键，而不会再次打开列表。指针移过的行会被高亮，指针离开时高亮随之消失；按键给出的高亮则保留。按键移动到的高亮行会滚动到可见位置。
 
 <a id="on-each-device"></a>
 

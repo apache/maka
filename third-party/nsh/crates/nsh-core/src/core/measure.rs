@@ -5,7 +5,7 @@
 
 use super::{Core, Key, Kind, NO_KEY, ScrollState, list::ListState};
 use crate::{
-    EventPayload, JsonValue, PayloadValue,
+    EventPayload, HeaderSlot, JsonValue, PayloadValue,
     geometry::{Bounds, Point, Points, point, rect},
     mount::MountItem,
     ops::{Command, NodeId, RevealOptions, ScrollAlignment},
@@ -395,6 +395,25 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Whether view `key` is a root view of its own, so positions in it do
+    /// not add its ancestors': modals, input accessories and the header
+    /// items a native header places. A screen's drawn `header` slot (no
+    /// native header, as on desktop) is a view in its screen.
+    fn own_root_view(&self, key: Key) -> bool {
+        let n = &self.nodes[key as usize];
+        match n.kind {
+            Kind::Modal | Kind::InputAccessory => true,
+            Kind::HeaderItem => {
+                self.native_header()
+                    || !n
+                        .root
+                        .as_ref()
+                        .is_some_and(|r| r.slot == HeaderSlot::Header)
+            }
+            _ => false,
+        }
+    }
+
     /// Where view `id` is, from the last layout; `None` when it is not in
     /// the tree or was never laid out.
     pub fn measure(&self, id: NodeId) -> Option<Measurement> {
@@ -413,10 +432,7 @@ impl<M: TextEngine> Core<M> {
             let n = &self.nodes[k as usize];
             // Modals (and the views UIKit places) are root views of their
             // own: positions are in them. A screen fills its stack.
-            if matches!(
-                n.kind,
-                Kind::Modal | Kind::HeaderItem | Kind::InputAccessory
-            ) {
+            if self.own_root_view(k) {
                 break;
             }
             // Spans and raw text have no view; text attachments are placed
@@ -499,10 +515,7 @@ impl<M: TextEngine> Core<M> {
         let (mut width, mut height) = (size.width.0, size.height.0);
         while k != NO_KEY {
             let n = &self.nodes[k as usize];
-            if matches!(
-                n.kind,
-                Kind::Modal | Kind::HeaderItem | Kind::InputAccessory
-            ) {
+            if self.own_root_view(k) {
                 break;
             }
             if n.layout.is_some() && valid(&n.frame) {

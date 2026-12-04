@@ -162,10 +162,13 @@ pub struct DiffChange {
 pub struct DiffLine {
     /// The side.
     pub side: DiffSide,
-    /// The line's index in the diff's text for this side, from 0.
+    /// The line's index in the diff's text for this side, from 0. Use this
+    /// with other 0-based `DiffView` APIs such as [`DiffAnnotation::line`],
+    /// [`DiffLineRange`], and `setSelectedLines`.
     pub line: u32,
-    /// The one-based line number shown in the gutter, including any patch offset.
-    pub number: u32,
+    /// The one-based line number shown in the gutter, including any patch
+    /// offset. Use this for display or matching source/patch line numbers.
+    pub number: u64,
 }
 
 /// Lines `start` to `end` (both included, from 0) of a side: the lines
@@ -263,6 +266,11 @@ pub struct DiffViewProps {
     /// The language, as the editor's `language` (a name, an extension or a
     /// file name); default plain text (with a `patch`, its file's).
     pub language: Prop<Option<SharedString>>,
+    /// Whitespace changes do not count (default false): lines that differ
+    /// only in whitespace are unchanged. A line break is not whitespace
+    /// here: a missing final line break still differs.
+    #[prop(default)]
+    pub ignore_whitespace: Prop<bool>,
     /// Side by side (default) or one over the other.
     #[prop(default)]
     pub layout: Prop<DiffLayout>,
@@ -311,16 +319,15 @@ pub struct DiffViewProps {
     /// sideways; a split row is as tall as its taller side.
     #[prop(default)]
     pub soft_wrap: Prop<bool>,
+    /// Extra space around the diff content in its scroll view (e.g. `top` to
+    /// scroll under a translucent header, `bottom` for controls floating over
+    /// the diff, `left`/`right` for horizontal margins).
+    #[prop(default)]
+    pub content_inset: Prop<EdgeInsets>,
     /// A tap on code selects that line just like a tap in the gutter and
     /// emits `onLineNumberPress`. Text selection still owns long presses.
     #[prop(default)]
     pub select_line_on_press: Prop<bool>,
-    /// Extra space before the rows, so the diff can scroll under a translucent header.
-    #[prop(default)]
-    pub scroll_padding_top: Prop<Points>,
-    /// Extra space after the rows in the scroll view, for controls that float over the diff.
-    #[prop(default)]
-    pub scroll_padding_bottom: Prop<Points>,
     /// The app's content under lines (review comments), each drawn by
     /// `renderAnnotation`.
     #[prop(default)]

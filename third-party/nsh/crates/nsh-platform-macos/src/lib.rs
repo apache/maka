@@ -55,6 +55,7 @@ mod navigation;
 mod net;
 mod panels;
 mod picker;
+mod popup;
 mod presenting;
 mod screen_color;
 mod scroll;

@@ -350,6 +350,12 @@ fn decode_entities(s: &str) -> String {
     out
 }
 
+/// Whether cleaned JSX text is only spacing: what is left of whitespace
+/// written on one line between children (`<Text>a</Text> <Text>b</Text>`).
+fn is_spacing(text: &str) -> bool {
+    text.trim().is_empty()
+}
+
 /// How many values `children` give (text that is not only whitespace,
 /// elements, fragments and expressions).
 fn child_count(children: &[JSXChild<'_>]) -> usize {
@@ -817,10 +823,11 @@ impl<'a> Compiler<'a, '_> {
                 }
             }
         }
-        if core != "text" {
+        let shows_text = core == "text";
+        if !shows_text {
             self.check_unshown_text(core, &el.children);
         }
-        self.host_children(&v, el.children, g, body);
+        self.host_children(&v, el.children, shows_text, g, body);
         v
     }
 
@@ -834,8 +841,8 @@ impl<'a> Compiler<'a, '_> {
         for child in children {
             let (text, span) = match child {
                 JSXChild::Text(t) => match clean_text(&t.value) {
-                    Some(text) => (text, trimmed_span(t.span, &t.value)),
-                    None => continue,
+                    Some(text) if !is_spacing(&text) => (text, trimmed_span(t.span, &t.value)),
+                    _ => continue,
                 },
                 JSXChild::ExpressionContainer(c) => match &c.expression {
                     JSXExpression::StringLiteral(s) => (s.value.to_string(), s.span),
@@ -957,11 +964,14 @@ impl<'a> Compiler<'a, '_> {
     }
 
     /// A host element's children: static ones made and appended in order,
-    /// runs of dynamic ones inserted before the next static one.
+    /// runs of dynamic ones inserted before the next static one. Spacing
+    /// between children (`<Text>a</Text> <Text>b</Text>`) is kept only where
+    /// text shows: elsewhere it would be a node that shows nothing.
     fn host_children(
         &mut self,
         v: &str,
         children: oxc::allocator::Vec<'a, JSXChild<'a>>,
+        shows_text: bool,
         g: &mut Gen<'a>,
         body: &mut String,
     ) {
@@ -973,7 +983,9 @@ impl<'a> Compiler<'a, '_> {
         for child in children {
             match child {
                 JSXChild::Text(t) => {
-                    if let Some(text) = clean_text(&t.value) {
+                    if let Some(text) = clean_text(&t.value)
+                        && (shows_text || !is_spacing(&text))
+                    {
                         let tv = self.var();
                         let make = self.use_helper("text");
                         body.push_str(&format!("const {tv} = {make}({});", quote(&text)));
@@ -1778,6 +1790,28 @@ mod tests {
             </View>;"#,
         )
         .unwrap();
+    }
+
+    #[test]
+    fn spacing_between_children_stays_only_where_text_shows() {
+        // A space between elements on one line used to be reported as unshown
+        // text, with a reversed label span (a panic in debug builds).
+        let code = flat(
+            &compile(
+                r#"import { Text, View } from "nsh";
+            export const a = <View><Text>a</Text> <Text>b</Text></View>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(!code.contains(r#"(" ")"#), "{code}");
+        let code = flat(
+            &compile(
+                r#"import { Text } from "nsh";
+            export const a = <Text><Text>a</Text> <Text>b</Text></Text>;"#,
+            )
+            .unwrap(),
+        );
+        assert!(code.contains(r#"(" ")"#), "{code}");
     }
 
     #[test]

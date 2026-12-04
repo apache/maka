@@ -475,6 +475,16 @@ pub trait Ret: Sized {
     /// Adds the classes the type names (an instance's).
     #[doc(hidden)]
     fn classes(_out: &mut Vec<&'static ClassDef>) {}
+    /// The value boxed for a call JS waits for, where Rust's reactive graph
+    /// runs (a function with `cx`, a task): a [`super::Signal`] starts
+    /// mirroring itself to JS here.
+    #[doc(hidden)]
+    fn boxed(self) -> Box<dyn super::ToJs>
+    where
+        Self: 'static,
+    {
+        Box::new(self)
+    }
 }
 
 impl<T: JsValue> Ret for T {
@@ -826,7 +836,7 @@ pub(crate) mod __private {
 
     /// The result of a call JS waits for, boxed for its reply.
     pub fn boxed<T: Ret + 'static>(value: T) -> JsResult {
-        Ok(Box::new(value))
+        Ok(value.boxed())
     }
 
     /// [`boxed`] of a `Result`: an `Err` rejects (a [`crate::element::JsError`]
@@ -835,7 +845,7 @@ pub(crate) mod __private {
         value: Result<T, E>,
     ) -> JsResult {
         match value {
-            Ok(v) => Ok(Box::new(v)),
+            Ok(v) => Ok(v.boxed()),
             Err(e) => Err(e.into_thrown()),
         }
     }

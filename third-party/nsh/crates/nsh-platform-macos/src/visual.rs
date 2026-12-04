@@ -51,10 +51,6 @@ use crate::{
     view::NshView,
 };
 
-// CIFilter is used through Objective-C; link its framework for class registration.
-#[link(name = "CoreImage", kind = "framework")]
-unsafe extern "C" {}
-
 /// Backdrop blurs sit below the background.
 const BACKDROP_Z: CGFloat = -1024.0 - 0.5;
 /// Shadows sit below the background and the children.
@@ -602,7 +598,7 @@ impl Visual {
     ) {
         let text = kind == crate::decor::Kind::Text;
         let effects = style.effects.as_deref();
-        self.set_foreground_blur(layer, style, kind);
+        self.set_foreground_blur(Some(view), layer, style, kind);
         let shadows = effects.map_or(&[][..], |e| &e.box_shadows[..]);
         let outer: Vec<&BoxShadow> = shadows
             .iter()
@@ -999,6 +995,7 @@ impl Visual {
     /// Filters the already decoded layer tree; no image requests or bitmap baking.
     fn set_foreground_blur(
         &mut self,
+        view: Option<&NSView>,
         layer: &CALayer,
         style: &ViewStyle,
         kind: crate::decor::Kind,
@@ -1014,8 +1011,12 @@ impl Visual {
         };
         if radius <= Points::ZERO {
             if self.foreground_blur.take().is_some() {
-                // SAFETY: this Visual owns the foreground filter list.
+                // SAFETY: this Visual is the sole owner of the view layer's
+                // Core Image filter list.
                 unsafe { layer.setFilters(None) };
+                if let Some(view) = view {
+                    view.setLayerUsesCoreImageFilters(false);
+                }
             }
             return;
         }
@@ -1026,19 +1027,31 @@ impl Visual {
         {
             return;
         }
-        // SAFETY: Core Image is linked above; CIFilter's documented factory and
-        // inputRadius KVC take NSString and NSNumber. CALayer supplies inputImage
-        // from its composited content, including child image layers.
+        // SAFETY: QuartzCore registers Core Image's CIFilter class; CIFilter's
+        // documented factory and inputRadius KVC take NSString and NSNumber.
+        // CALayer supplies inputImage from its composited content.
         unsafe {
-            let filter = self.foreground_blur.get_or_insert_with(|| {
-                let class = AnyClass::get(c"CIFilter").expect("Core Image CIFilter");
+            if self.foreground_blur.is_none() {
+                let Some(class) = AnyClass::get(c"CIFilter") else {
+                    return;
+                };
                 let filter: Option<Retained<AnyObject>> =
                     msg_send![class, filterWithName: ns_string!("CIGaussianBlur")];
-                let filter = filter.expect("Core Image CIGaussianBlur");
+                let Some(filter) = filter else {
+                    return;
+                };
                 let _: () = msg_send![&*filter, setName: ns_string!("nshForegroundBlur")];
-                (filter, Points::ZERO)
-            });
+                self.foreground_blur = Some((filter, Points::ZERO));
+            }
+            let Some(filter) = self.foreground_blur.as_mut() else {
+                return;
+            };
             if filter.1 == Points::ZERO {
+                if let Some(view) = view {
+                    // Layer-backed NSViews require opting into Core Image
+                    // filters before attaching CIFilters to `layer.filters`.
+                    view.setLayerUsesCoreImageFilters(true);
+                }
                 let _: () = msg_send![&*filter.0,
                     setValue: &*NSNumber::new_f64(radius.0 as f64),
                     forKey: ns_string!("inputRadius")];
@@ -1541,24 +1554,22 @@ mod tests {
         };
         let layer = CALayer::new();
         let mut visual = Visual::default();
-        visual.set_foreground_blur(&layer, &style("none"), crate::decor::Kind::View);
-        assert!(layer.filters().is_none());
-        visual.set_foreground_blur(&layer, &style("blur(18px)"), crate::decor::Kind::View);
-        let filters = layer.filters().unwrap();
-        assert_eq!(filters.len(), 1);
-        assert!(layer.backgroundFilters().is_none());
+        visual.set_foreground_blur(None, &layer, &style("blur(18px)"), crate::decor::Kind::View);
+        assert_eq!(layer.filters().map(|f| f.count()), Some(1));
+        assert!(!visual.is_empty());
         for (filter, expected) in [("blur(9px)", 9.0), ("blur(3px) blur(5px)", 8.0)] {
-            visual.set_foreground_blur(&layer, &style(filter), crate::decor::Kind::View);
+            visual.set_foreground_blur(None, &layer, &style(filter), crate::decor::Kind::View);
             // SAFETY: this named CIFilter's documented numeric inputRadius.
             let radius: Retained<NSNumber> = unsafe {
                 msg_send![&layer, valueForKeyPath: ns_string!("filters.nshForegroundBlur.inputRadius")]
             };
             assert_eq!(radius.doubleValue(), expected, "{filter}");
         }
-        visual.set_foreground_blur(&layer, &style("none"), crate::decor::Kind::View);
+        visual.set_foreground_blur(None, &layer, &style("none"), crate::decor::Kind::View);
         assert!(layer.filters().is_none());
         assert!(visual.is_empty());
         visual.set_foreground_blur(
+            None,
             &layer,
             &style("blur(18px) brightness(2)"),
             crate::decor::Kind::Image,
