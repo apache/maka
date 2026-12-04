@@ -438,3 +438,14 @@ test('chat spacing defaults to standard and restores the choice alongside text s
   await reopened.settings.appearance.whenIdle();
   assert.equal(saved.get('appearance-chat-line-spacing'), 'standard');
 });
+
+test('windows desktop applies the optical Segoe UI Variable stack by default and on reset', async (t) => {
+  const storage = { getItem: async () => null, async setItem() {} };
+  const win = await setup(t, storage, 'windows');
+  await win.root.initializeAppearance();
+  assert.match(win.fixture.fonts.at(-1), /Segoe UI Variable Text/);
+  win.settings.appearance.choosePreset('paper');
+  assert.equal(win.fixture.fonts.at(-1), look.fontFamilies.serif);
+  win.settings.appearance.resetLook();
+  assert.match(win.fixture.fonts.at(-1), /Segoe UI Variable Text/);
+});

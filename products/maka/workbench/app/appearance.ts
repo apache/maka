@@ -136,8 +136,16 @@ function createAppearanceOwner() {
     void applyTextSize(scale);
     persist(TEXT_SIZE, String(scale));
   };
+  // On Windows desktop, prefer Segoe UI Variable / Segoe UI for full 400-700 optical weights
+  // (Chinese Windows defaults SPI_GETNONCLIENTMETRICS to Microsoft YaHei UI, which lacks 500/600).
+  const defaultSansFont = () =>
+    platform.os === 'windows' && platform.idiom !== 'terminal'
+      ? '"Segoe UI Variable Text", "Segoe UI", "Noto Sans SC", "Microsoft YaHei UI", sans-serif'
+      : undefined;
+  const effectiveFont = (value: Look | null) =>
+    value?.cssVars.theme['font-sans'] ?? defaultSansFont();
   const applyFont = (value: Look | null) => {
-    const font = value?.cssVars.theme['font-sans'];
+    const font = effectiveFont(value);
     try {
       setTheme(font ? { cssVars: { theme: { 'font-sans': font } } } : null);
     } catch {
@@ -146,9 +154,9 @@ function createAppearanceOwner() {
   };
   const showLook = (value: Look | null) => {
     const shown = value && value.base === 'default' && unchanged(value) ? null : value;
-    const font = look()?.cssVars.theme['font-sans'];
+    const font = effectiveFont(look());
     look.set(shown);
-    if (shown?.cssVars.theme['font-sans'] !== font) applyFont(shown);
+    if (effectiveFont(shown) !== font) applyFont(shown);
   };
   const saveLook = () => persist(LOOK, JSON.stringify(look()));
   /** Shows `next`; `save` once the change ends (a picker let go), which can be undone. */
@@ -269,6 +277,7 @@ function createAppearanceOwner() {
     initialize(): Promise<void> {
       if (initialization.kind !== 'uninitialized' || !ownTitleBar) return Promise.resolve();
       initialization = { kind: 'loading', pending: initialization.pending };
+      if (defaultSansFont() && look() === null) applyFont(null);
       return Promise.all([
         restore(THEME, (value) => {
           if (value === 'light' || value === 'dark' || value === 'system') {

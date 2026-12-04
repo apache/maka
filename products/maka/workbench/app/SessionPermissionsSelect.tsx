@@ -48,6 +48,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  popupEnterMotion,
 } from './ui';
 
 const accessChoices: AgentWorkspaceAccess[] = [
@@ -194,6 +195,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       align="start"
       offset={8}
       margin={8}
+      {...popupEnterMotion('up')}
       style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1, maxWidth: '100%' }}
       popupStyle={{
         ...floatingStyle(),

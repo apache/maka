@@ -67,6 +67,7 @@ import {
   captionTextStyle,
   composerToolbarChevronSize,
   composerToolbarControlStyle,
+  popupEnterMotion,
   controlDisabledStyle,
   floatingStyle,
   menuDetailTextStyle,
@@ -159,6 +160,7 @@ export function ModelSelect(props: {
       align="end"
       offset={8}
       margin={8}
+      {...popupEnterMotion('up')}
       style={{ minWidth: 0, flexShrink: 1, maxWidth: '100%', alignItems: 'flex-end' }}
       popupStyle={{
         ...floatingStyle(),

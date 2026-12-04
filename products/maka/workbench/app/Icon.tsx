@@ -7,8 +7,45 @@ import { platform } from 'nsh';
 import { lucide, type LucideElement } from './lucide';
 import { materialSymbols } from './materialSymbols';
 
+/** Crisp 24x24 geometric stroked icons harmonized to Material Symbols weight 300. */
+const customVectors = {
+  bot: [
+    { tag: 'path', d: 'M12 8V4H8' },
+    { tag: 'rect', x: 4, y: 8, width: 16, height: 12, rx: 3 },
+    { tag: 'line', x1: 2, y1: 14, x2: 4, y2: 14 },
+    { tag: 'line', x1: 20, y1: 14, x2: 22, y2: 14 },
+    { tag: 'line', x1: 9.5, y1: 13, x2: 9.5, y2: 15.2 },
+    { tag: 'line', x1: 14.5, y1: 13, x2: 14.5, y2: 15.2 },
+  ],
+  plug: [
+    { tag: 'path', d: 'M12 22v-5' },
+    { tag: 'path', d: 'M9 8V2' },
+    { tag: 'path', d: 'M15 8V2' },
+    { tag: 'path', d: 'M18 8v5a6 6 0 0 1-12 0V8Z' },
+  ],
+  puzzle: [
+    { tag: 'rect', x: 3, y: 3, width: 7.5, height: 7.5, rx: 1.8 },
+    { tag: 'rect', x: 13.5, y: 3, width: 7.5, height: 7.5, rx: 1.8 },
+    { tag: 'rect', x: 3, y: 13.5, width: 7.5, height: 7.5, rx: 1.8 },
+    { tag: 'path', d: 'M17.25 13.5v7.5' },
+    { tag: 'path', d: 'M13.5 17.25h7.5' },
+  ],
+  store: [
+    { tag: 'path', d: 'M3 9.5 4.8 4.5A1.5 1.5 0 0 1 6.2 3.5h11.6a1.5 1.5 0 0 1 1.4 1l1.8 5' },
+    { tag: 'path', d: 'M3 9.5a3 3 0 0 0 6 0 3 3 0 0 0 6 0 3 3 0 0 0 6 0' },
+    { tag: 'path', d: 'M5 12v7a1.5 1.5 0 0 0 1.5 1.5h11A1.5 1.5 0 0 0 19 19v-7' },
+  ],
+  remote: [
+    { tag: 'circle', cx: 12, cy: 12, r: 2 },
+    { tag: 'path', d: 'M16.24 7.76a6 6 0 0 1 0 8.48' },
+    { tag: 'path', d: 'M7.76 16.24a6 6 0 0 1 0-8.48' },
+    { tag: 'path', d: 'M19.07 4.93a10 10 0 0 1 0 14.14' },
+    { tag: 'path', d: 'M4.93 19.07a10 10 0 0 1 0-14.14' },
+  ],
+} satisfies Record<string, LucideElement[]>;
+
 const icons = {
-  book: { material: 'menu_book', glyph: '📖' },
+  book: { lucide: 'book', glyph: '📖' },
   back: { material: 'keyboard_arrow_left', glyph: '‹' },
   sidebar: { material: 'dock_to_right', glyph: '◫' },
   split: { material: 'view_column_2', glyph: '◫' },
@@ -58,7 +95,11 @@ const icons = {
   shield: { material: 'shield', glyph: '◇' },
   lock: { material: 'lock', glyph: '▣' },
   activity: { material: 'schedule', glyph: '◌' },
-  bot: { material: 'smart_toy', glyph: '◌' },
+  bot: { vector: 'bot', glyph: '◌' },
+  plug: { vector: 'plug', glyph: '∞' },
+  puzzle: { vector: 'puzzle', glyph: '▢' },
+  store: { vector: 'store', glyph: '▤' },
+  remote: { vector: 'remote', glyph: '◎' },
   conversation: { material: 'chat_bubble', glyph: '▱' },
   user: { material: 'person', glyph: '●' },
   inbox: { material: 'inbox', glyph: '?' },
@@ -119,13 +160,15 @@ const icons = {
   string,
   | { material: keyof typeof materialSymbols; glyph: string }
   | { lucide: keyof typeof lucide; glyph: string }
+  | { vector: keyof typeof customVectors; glyph: string }
 >;
 
 /** Transport controls retain their filled affordance. */
 const alwaysFilled = new Set<string>(['play', 'stop', 'pause']);
 
-/** Stroke width matching Material Symbols weight 300 (about 45/960) on Lucide's 24-point grid. */
-const lucideLineWidth = 1.125;
+/** Optical stroke width on a 24-point grid (~1px at 16px, bolder when active/filled). */
+const lucideLineWidth = 1.45;
+const lucideFilledLineWidth = 1.8;
 
 const paths = new Map<string, Path2D>();
 function path(d: string): Path2D {
@@ -231,12 +274,16 @@ export function Icon(props: { name: IconName; color: string; size?: number; fill
           return;
         }
         const spec = icons[props.name];
-        if ('lucide' in spec) {
+        if ('lucide' in spec || 'vector' in spec) {
           cx.scale(size / 24, size / 24);
-          cx.lineWidth = lucideLineWidth;
+          cx.lineWidth = props.filled ? lucideFilledLineWidth : lucideLineWidth;
           cx.lineCap = 'round';
           cx.lineJoin = 'round';
-          for (const el of lucide[spec.lucide] as LucideElement[]) draw(cx, el);
+          const elements =
+            'lucide' in spec
+              ? (lucide[spec.lucide] as LucideElement[])
+              : customVectors[spec.vector];
+          for (const el of elements) draw(cx, el);
           return;
         }
         const symbol = materialSymbols[spec.material];

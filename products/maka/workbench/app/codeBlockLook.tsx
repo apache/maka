@@ -40,7 +40,7 @@ export function codeBlockStyles(color: string, corner: number) {
   return {
     codeBlock: {
       backgroundColor: C.card,
-      borderColor: C.line,
+      borderColor: C.lineSoft,
       borderRadius: radius(corner),
       borderWidth: lineWidth(),
     },
@@ -48,11 +48,17 @@ export function codeBlockStyles(color: string, corner: number) {
     codeBlockHeader:
       platform.idiom === 'terminal'
         ? { color: C.muted }
-        : { color: C.muted, paddingHorizontal: 12, paddingTop: 8 },
+        : {
+            color: C.muted,
+            paddingHorizontal: 14,
+            paddingVertical: 8,
+            borderBottomWidth: lineWidth(),
+            borderBottomColor: C.lineSoft,
+          },
     // The desktop starts the language where the code starts.
     codeBlockLanguage:
       platform.idiom === 'terminal'
         ? secondaryTextStyle
-        : { ...secondaryTextStyle, paddingLeft: 4 },
+        : { ...secondaryTextStyle, paddingLeft: 2 },
   };
 }

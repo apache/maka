@@ -117,9 +117,10 @@ export type FontChoice = 'system' | 'serif' | 'mono' | 'geometric';
 export const fontChoices: FontChoice[] = ['system', 'serif', 'mono', 'geometric'];
 // Lists as CSS writes them: each platform draws with the first family it has.
 export const fontFamilies: Record<Exclude<FontChoice, 'system'>, string> = {
-  serif: 'Georgia, "Songti SC", "Noto Serif CJK SC", serif',
-  mono: 'Menlo, Consolas, "PingFang SC", monospace',
-  geometric: 'Futura, "Century Gothic", "PingFang SC", sans-serif',
+  serif: 'Georgia, "Songti SC", "Noto Serif SC", "Noto Serif CJK SC", serif',
+  mono: '"Cascadia Mono", "JetBrains Mono", Menlo, Consolas, "PingFang SC", "Noto Sans SC", monospace',
+  geometric:
+    'Futura, "Segoe UI Variable Display", "Century Gothic", "PingFang SC", "Noto Sans SC", sans-serif',
 };
 /** The choice a font family is, or null for one typed by name. */
 export const fontChoice = (family: string | undefined): FontChoice | null =>
