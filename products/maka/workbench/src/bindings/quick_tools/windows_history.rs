@@ -25,6 +25,7 @@ use std::{io::Cursor, path::Path};
 
 const MAX_BINARY: usize = 16 * 1024 * 1024;
 const MAX_PIXELS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SIDE: u32 = 16_384;
 const TEXT: &str = "public.utf8-plain-text";
 const FILES: &str = "public.file-url";
 const PNG: &str = "public.png";
@@ -118,14 +119,19 @@ fn encode(image: &DynamicImage, format: ImageFormat) -> image::ImageResult<Vec<u
     Ok(bytes.into_inner())
 }
 
-fn bounded(decoder: impl ImageDecoder) -> Option<DynamicImage> {
+fn bounded(mut decoder: impl ImageDecoder) -> Option<DynamicImage> {
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > (MAX_PIXELS_BYTES / 4) as u64
+    if !(1..=MAX_SIDE).contains(&width)
+        || !(1..=MAX_SIDE).contains(&height)
+        || u64::from(width) * u64::from(height) > (MAX_PIXELS_BYTES / 4) as u64
         || decoder.total_bytes() > MAX_PIXELS_BYTES as u64
     {
         return None;
     }
-    DynamicImage::from_decoder(decoder).ok()
+    let orientation = decoder.orientation().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some(image)
 }
 
 fn decode(bytes: &[u8]) -> Option<DynamicImage> {
@@ -133,6 +139,8 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_PIXELS_BYTES as u64);
     reader.limits(limits);
     bounded(reader.into_decoder().ok()?)
@@ -165,19 +173,37 @@ fn file_picture(files: &[String]) -> Option<DynamicImage> {
     decode(&bytes)
 }
 
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+};
+
+const REQUIRES_RECALL: u32 = FILE_ATTRIBUTE_OFFLINE.0
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+
+fn local_attributes(info: FILE_ATTRIBUTE_TAG_INFO) -> bool {
+    use windows::Win32::System::SystemServices::{IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_MASK};
+    info.FileAttributes & REQUIRES_RECALL == 0
+        && (info.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0
+            || info.ReparseTag & !IO_REPARSE_TAG_CLOUD_MASK == IO_REPARSE_TAG_CLOUD)
+}
+
 fn open_local_file(path: &Path) -> Option<std::fs::File> {
     use std::{
         fs::OpenOptions,
-        os::windows::fs::{MetadataExt, OpenOptionsExt},
+        os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
         path::{Component, PathBuf, Prefix},
     };
     use windows::{
         Win32::{
+            Foundation::HANDLE,
             Storage::FileSystem::{
-                FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
-                FILE_ATTRIBUTE_RECALL_ON_OPEN, FILE_ATTRIBUTE_REPARSE_POINT,
-                FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_OPEN_REPARSE_POINT,
-                FILE_READ_ATTRIBUTES, FILE_SHARE_READ, GetDriveTypeW, GetFileAttributesW,
+                FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_NO_RECALL,
+                FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+                FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_TYPE_DISK,
+                FileAttributeTagInfo, GetDriveTypeW, GetFileAttributesW,
+                GetFileInformationByHandleEx, GetFileType,
             },
             System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
         },
@@ -203,10 +229,6 @@ fn open_local_file(path: &Path) -> Option<std::fs::File> {
         return None;
     }
 
-    let skip = FILE_ATTRIBUTE_REPARSE_POINT.0
-        | FILE_ATTRIBUTE_OFFLINE.0
-        | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
-        | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
     let flags = FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_OPEN_NO_RECALL.0;
     let mut current = PathBuf::from(format!(r"\\?\{}:\", char::from(letter)));
     let mut directories = Vec::new();
@@ -222,29 +244,46 @@ fn open_local_file(path: &Path) -> Option<std::fs::File> {
         // Query attributes without opening the content stream of a cloud placeholder.
         let name = windows::core::HSTRING::from(current.as_os_str());
         // SAFETY: name is NUL-terminated and lives through the call.
-        if unsafe { GetFileAttributesW(&name) } & skip != 0 {
+        if unsafe { GetFileAttributesW(&name) } & REQUIRES_RECALL != 0 {
             return None; // Includes INVALID_FILE_ATTRIBUTES (all bits set).
         }
         let directory = parts.peek().is_some();
         let mut options = OpenOptions::new();
-        options.share_mode(FILE_SHARE_READ.0);
+        let shared = FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0;
         if directory {
             options
-                .access_mode(FILE_READ_ATTRIBUTES.0)
+                .access_mode(FILE_TRAVERSE.0 | FILE_READ_ATTRIBUTES.0)
+                .share_mode(shared)
                 .custom_flags(flags | FILE_FLAG_BACKUP_SEMANTICS.0);
         } else {
-            options.read(true).custom_flags(flags);
+            options
+                .read(true)
+                .share_mode(shared | FILE_SHARE_DELETE.0)
+                .custom_flags(flags);
         }
         let handle = options.open(&current).ok()?;
-        let meta = handle.metadata().ok()?;
-        if meta.file_attributes() & skip != 0 {
+        let raw = HANDLE(handle.as_raw_handle());
+        let mut info = FILE_ATTRIBUTE_TAG_INFO::default();
+        // SAFETY: raw is borrowed from the live file; info matches the class and buffer size.
+        unsafe {
+            if !directory && GetFileType(raw) != FILE_TYPE_DISK {
+                return None;
+            }
+            GetFileInformationByHandleEx(
+                raw,
+                FileAttributeTagInfo,
+                (&raw mut info).cast(),
+                size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+            )
+            .ok()?;
+        }
+        if !local_attributes(info)
+            || directory != (info.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0 != 0)
+        {
             return None;
         }
         if !directory {
-            return meta.is_file().then_some(handle);
-        }
-        if !meta.is_dir() {
-            return None;
+            return Some(handle);
         }
         // Pin parents against replacement/redirection until we have the file handle.
         directories.push(handle);
@@ -278,23 +317,32 @@ fn entry(copy: Copy) -> Option<ClipboardEntry> {
             (PNG, STANDARD.encode(png))
         }
     };
-    let preview = |side: u32| {
-        let image = picture.as_ref()?;
-        let thumb = image.thumbnail(side.min(image.width()), side.min(image.height()));
+    let dimensions = picture
+        .as_ref()
+        .map(|image| format!("{} × {}", image.width(), image.height()));
+    let fit = |image: DynamicImage, side| {
+        if image.width().max(image.height()) <= side {
+            image
+        } else {
+            image.thumbnail(side, side)
+        }
+    };
+    let url = |image: &DynamicImage| {
         Some(format!(
             "data:image/png;base64,{}",
-            STANDARD.encode(encode(&thumb, ImageFormat::Png).ok()?)
+            STANDARD.encode(encode(image, ImageFormat::Png).ok()?)
         ))
     };
+    let picture = picture.map(|image| fit(image, 640));
+    let preview = picture.as_ref().and_then(url);
+    let thumbnail = picture.and_then(|image| url(&fit(image, 40)));
     Some(ClipboardEntry {
         format: format.into(),
         data,
         paths,
-        thumbnail: preview(40),
-        preview: preview(640),
-        dimensions: picture
-            .as_ref()
-            .map(|image| format!("{} × {}", image.width(), image.height())),
+        thumbnail,
+        preview,
+        dimensions,
     })
 }
 
@@ -408,11 +456,99 @@ mod tests {
     }
 
     #[test]
+    fn jpeg_preview_respects_exif_orientation() {
+        use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+        let mut bytes = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut bytes);
+        // Little-endian TIFF with one SHORT entry: Orientation (0x0112) = 6.
+        encoder
+            .set_exif_metadata(vec![
+                b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+                0, 0,
+            ])
+            .unwrap();
+        encoder.encode_image(&DynamicImage::new_rgb8(8, 5)).unwrap();
+        let image = decode(&bytes).unwrap();
+        assert_eq!((image.width(), image.height()), (5, 8));
+    }
+
+    #[test]
+    fn local_image_can_be_previewed_while_open_for_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("剪贴板图片.png");
+        DynamicImage::new_rgb8(3, 2).save(&path).unwrap();
+        let _writer = std::fs::File::options().write(true).open(&path).unwrap();
+        assert!(file_picture(&[path.to_str().unwrap().into()]).is_some());
+        let _reader = open_local_file(&path).unwrap();
+        std::fs::rename(path, temp.path().join("renamed.png")).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_png_before_decoding_pixels() {
+        // A valid RGB8 IHDR advertising 60,000 x 60,000, without a huge pixel buffer.
+        let mut square = encode(&DynamicImage::new_rgb8(1, 1), ImageFormat::Png).unwrap();
+        square[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        square[20..24].copy_from_slice(&60_000u32.to_be_bytes());
+        square[29..33].copy_from_slice(&0x0fb0_e215u32.to_be_bytes());
+        let strip = encode(&DynamicImage::new_rgb8(100_000, 1), ImageFormat::Png).unwrap();
+        for (bytes, dims) in [(square, (60_000, 60_000)), (strip, (100_000, 1))] {
+            let reader = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png);
+            assert_eq!(reader.into_dimensions().unwrap(), dims);
+            assert!(decode(&bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn only_resident_cloud_reparse_points_are_eligible() {
+        use windows::Win32::System::SystemServices::{
+            IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_F, IO_REPARSE_TAG_MOUNT_POINT,
+            IO_REPARSE_TAG_SYMLINK,
+        };
+        let eligible = |tag, extra| {
+            local_attributes(FILE_ATTRIBUTE_TAG_INFO {
+                FileAttributes: FILE_ATTRIBUTE_REPARSE_POINT.0 | extra,
+                ReparseTag: tag,
+            })
+        };
+        for tag in [IO_REPARSE_TAG_CLOUD, IO_REPARSE_TAG_CLOUD_F] {
+            assert!(eligible(tag, 0));
+            for attr in [
+                FILE_ATTRIBUTE_OFFLINE,
+                FILE_ATTRIBUTE_RECALL_ON_OPEN,
+                FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+            ] {
+                assert!(!eligible(tag, attr.0));
+            }
+        }
+        for tag in [IO_REPARSE_TAG_MOUNT_POINT, IO_REPARSE_TAG_SYMLINK] {
+            assert!(!eligible(tag, 0));
+        }
+    }
+
+    #[test]
+    fn does_not_follow_directory_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("target")).unwrap();
+        std::fs::write(temp.path().join(r"target\image.png"), b"image").unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .current_dir(temp.path())
+            .args(["/d", "/c", "mklink", "/J", "junction", "target"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let linked = temp.path().join(r"junction\image.png");
+        assert!(linked.is_file());
+        assert!(open_local_file(&linked).is_none());
+    }
+
+    #[test]
     fn skipped_files_keep_the_original_file_list() {
         let temp = tempfile::tempdir().unwrap();
         let path = |name: &str| temp.path().join(name).to_str().unwrap().to_owned();
         let valid = path("picture.png");
         DynamicImage::new_rgb8(2, 2).save(&valid).unwrap();
+        // The default NTFS data stream exists, but is not an eligible path.
+        assert!(open_local_file(Path::new(&format!("{valid}::$DATA"))).is_none());
         std::fs::copy(&valid, path("picture.txt")).unwrap();
         std::fs::write(path("bad.png"), b"not a PNG").unwrap();
         std::fs::create_dir(path("dir.png")).unwrap();
@@ -424,6 +560,10 @@ mod tests {
             .set_len(MAX_BINARY as u64 + 1)
             .unwrap();
         let mut cases = vec![
+            vec![format!(r"\\.\{valid}")],
+            vec![format!(r"\\?\{valid}")],
+            vec![r"C:picture.png".into()],
+            vec![path(r"dir.png\..\picture.png")],
             vec![valid.clone(), valid.clone()],
             vec![r"\\localhost\C$\picture.png".into()],
             vec![r"\\?\UNC\localhost\C$\picture.png".into()],
