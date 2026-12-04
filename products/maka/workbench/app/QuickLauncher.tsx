@@ -117,7 +117,6 @@ import {
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
-  isDark,
   layered,
   lineWidth,
   menuDetailTextStyle,
@@ -133,6 +132,7 @@ import {
   selectedRowStyle,
   textTooltip,
   titleTextStyle,
+  topHighlightStyle,
   fontSizes,
   fontWeights,
   secondaryTextStyle,
@@ -164,9 +164,7 @@ const frameStyle = () =>
     borderRadius: radius(16),
     borderWidth: lineWidth(),
     borderColor: C.lineSoft,
-    ...(platform.idiom === 'terminal'
-      ? {}
-      : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}` }),
+    ...topHighlightStyle(),
     overflow: 'hidden',
   }) as const;
 
@@ -997,7 +995,9 @@ export function Launcher(props: {
           <If when={props.scope() !== null}>
             <View style={{ height: QUICK_BAR_SLOT, justifyContent: 'center' }}>
               <Button
-                accessibilityLabel={props.scope()!.entry.title}
+                focusable={false}
+                accessibilityLabel={`${props.scope()!.entry.title} · ${tr('Back')}`}
+                tooltip={textTooltip(() => `${tr('Back')} (${keymap.label('escape')})`)}
                 onPress={() => {
                   props.leave();
                   refocus();
@@ -1009,21 +1009,37 @@ export function Launcher(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                   gap: 4,
-                  backgroundColor: C.card,
+                  backgroundColor: C.floatingRaised,
                   borderWidth: lineWidth(),
                   borderColor: C.lineSoft,
                 }}
-                hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
-                activeStyle={{ backgroundColor: layered(C.card, 'press') }}
-                focusStyle={quietFocusStyle()}
+                hoverStyle={{ backgroundColor: layered(C.floatingRaised, 'hover') }}
+                activeStyle={{ backgroundColor: layered(C.floatingRaised, 'press') }}
               >
                 <If
-                  when={props.scope()!.entry.icon === 'maka'}
+                  when={props.scope()!.entry.image?.() !== undefined}
                   else={
-                    <Icon name={props.scope()!.entry.icon as QuickIcon} size={14} color={C.muted} />
+                    <If
+                      when={props.scope()!.entry.icon === 'maka'}
+                      else={
+                        <Icon
+                          name={props.scope()!.entry.icon as QuickIcon}
+                          size={14}
+                          color={C.secondary}
+                        />
+                      }
+                    >
+                      <MakaMark size={14} />
+                    </If>
                   }
                 >
-                  <MakaMark size={14} />
+                  <Image
+                    src={props.scope()!.entry.image!()!}
+                    style={[
+                      { width: 14, height: 14, borderRadius: radius(4), flexShrink: 0 },
+                      { objectFit: 'contain' },
+                    ]}
+                  />
                 </If>
                 <Text
                   style={{
@@ -1035,6 +1051,7 @@ export function Launcher(props: {
                 >
                   {props.scope()!.entry.title}
                 </Text>
+                <Icon name="close" size={12} color={C.muted} />
               </Button>
             </View>
           </If>
@@ -1295,7 +1312,7 @@ export function Launcher(props: {
                   onPress={() => confirm.set(null)}
                 />
                 <SettingsButton
-                  label={confirm()!.title}
+                  label={confirm()?.title ?? tr('Confirm')}
                   tone="danger"
                   onPress={() => {
                     const action = confirm();

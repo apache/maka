@@ -53,6 +53,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  selectedRowStyle,
   stateLayer,
   fontSizes,
   fontWeights,
@@ -180,10 +181,10 @@ function ShortcutRecorder(props: {
           borderRadius: radius(PILL),
           borderWidth: lineWidth(),
           borderColor: props.recording ? C.accent : C.line,
-          backgroundColor: props.recording ? stateLayer('selected') : C.sheet,
           alignItems: 'center',
           justifyContent: 'center',
         }}
+        selectedStyle={selectedRowStyle()}
         hoverStyle={quietHoverStyle()}
         activeStyle={quietActiveStyle()}
         focusStyle={quietFocusStyle()}

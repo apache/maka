@@ -139,7 +139,7 @@ export function QuickRow(props: {
             else={
               <Icon
                 name={props.icon as QuickIcon}
-                color={props.selected ? (props.previewRow ? C.accentText : C.text) : C.muted}
+                color={props.selected ? C.text : C.muted}
                 size={16}
                 filled={props.selected}
               />
@@ -169,8 +169,8 @@ export function QuickRow(props: {
           flexShrink: 1,
           minWidth: 0,
           maxWidth: props.pluginName ? '50%' : props.previewRow ? '86%' : '60%',
-          fontWeight: fontWeights.medium,
-          color: props.previewRow && props.selected ? C.accentText : C.text,
+          fontWeight: props.selected ? fontWeights.medium : fontWeights.regular,
+          color: C.text,
           numberOfLines: 1,
           textOverflow: 'ellipsis',
         }}
@@ -285,7 +285,9 @@ export function QuickFooter(props: {
           <QuickKeycap label="↵" />
         </Button>
       </If>
-      <View style={{ width: 1, height: 12, backgroundColor: C.lineSoft }} />
+      <If when={Boolean(props.menu)}>
+        <View style={{ width: 1, height: 12, backgroundColor: C.lineSoft }} />
+      </If>
       {props.menu}
     </View>
   );

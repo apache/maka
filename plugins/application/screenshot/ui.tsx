@@ -44,6 +44,7 @@ import {
   quietHoverStyle,
   radius,
   selectedRowStyle,
+  swatchFocusStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -108,10 +109,13 @@ const TOOLS = [
 ] as const;
 type Tool = (typeof TOOLS)[number][0];
 
-const BAR = 38;
-const INK_BAR = 34;
+const TOOL_BUTTON = 30;
+const SIZE_BUTTON = 24;
+const PLATE_PADDING = 4;
 const GAP = 8;
 const EDGE = 8;
+const barHeight = () => TOOL_BUTTON + PLATE_PADDING * 2 + lineWidth() * 2;
+const inkBarHeight = () => SIZE_BUTTON + PLATE_PADDING * 2 + lineWidth() * 2;
 const plate = () =>
   ({
     flexDirection: 'row',
@@ -136,13 +140,13 @@ function CardButton(props: { label: string; primary?: boolean; onPress(): void }
         paddingHorizontal: 12,
         borderRadius: radius(PILL),
         justifyContent: 'center',
-        backgroundColor: props.primary ? C.action : C.cardRaised,
+        backgroundColor: props.primary ? C.action : C.floatingRaised,
       }}
       hoverStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.cardRaised, 'hover'),
+        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'hover'),
       }}
       activeStyle={{
-        backgroundColor: props.primary ? C.actionHover : layered(C.cardRaised, 'press'),
+        backgroundColor: props.primary ? C.actionHover : layered(C.floatingRaised, 'press'),
       }}
       focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
@@ -164,7 +168,7 @@ function ToolButton(props: {
   label: string;
   icon: Parameters<typeof Icon>[0]['name'];
   selected?: boolean;
-  accent?: boolean;
+  primary?: boolean;
   onPress(): void;
 }) {
   return (
@@ -174,23 +178,23 @@ function ToolButton(props: {
       selected={props.selected}
       onPress={props.onPress}
       style={{
-        width: 30,
-        height: 30,
-        borderRadius: radius(8),
+        width: TOOL_BUTTON,
+        height: TOOL_BUTTON,
+        borderRadius: radius(PILL),
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: props.accent ? C.action : 'transparent',
+        backgroundColor: props.primary ? C.action : 'transparent',
       }}
-      selectedStyle={props.accent ? undefined : selectedRowStyle()}
-      hoverStyle={props.accent ? { backgroundColor: C.actionHover } : quietHoverStyle()}
-      activeStyle={props.accent ? { backgroundColor: C.actionHover } : quietActiveStyle()}
-      focusStyle={props.accent ? actionFocusStyle() : quietFocusStyle()}
+      selectedStyle={props.primary ? undefined : selectedRowStyle()}
+      hoverStyle={props.primary ? { backgroundColor: C.actionHover } : quietHoverStyle()}
+      activeStyle={props.primary ? { backgroundColor: C.actionHover } : quietActiveStyle()}
+      focusStyle={props.primary ? actionFocusStyle() : quietFocusStyle()}
     >
       <Icon
         name={props.icon}
         size={16}
         filled={props.selected}
-        color={props.accent ? C.onAction : props.selected ? C.text : C.muted}
+        color={props.primary ? C.onAction : props.selected ? C.text : C.muted}
       />
     </Button>
   );
@@ -239,7 +243,8 @@ function Toolbar(props: {
   const { tool, color, size } = props.ink;
   const command = props.command;
   const inked = () => tool() !== null && tool() !== 'mosaic';
-  const at = () => place(props.selection, props.screen, BAR + (inked() ? GAP + INK_BAR : 0));
+  const at = () =>
+    place(props.selection, props.screen, barHeight() + (inked() ? GAP + inkBarHeight() : 0));
   return (
     <View
       onMouseUp={(event) => {
@@ -278,10 +283,10 @@ function Toolbar(props: {
         <ToolButton label={tr('Pin to screen')} icon="pin" onPress={() => command('pin')} />
         <ToolButton label={tr('Save')} icon="download" onPress={() => command('save')} />
         <ToolButton label={tr('Cancel')} icon="close" onPress={() => command('cancel')} />
-        <ToolButton label={tr('Copy')} icon="check" accent onPress={() => command('copy')} />
+        <ToolButton label={tr('Copy')} icon="check" primary onPress={() => command('copy')} />
       </View>
       <If when={inked()}>
-        <View style={[plate(), { height: INK_BAR, gap: 4, paddingHorizontal: 8 }]}>
+        <View style={[plate(), { gap: 4, paddingHorizontal: 8 }]}>
           <Each of={SIZES} key={(entry: (typeof SIZES)[number]) => entry[0]}>
             {(entry) => {
               const [name, label, dot] = entry();
@@ -340,7 +345,7 @@ function Toolbar(props: {
                   }}
                   hoverStyle={{ borderColor: C.text }}
                   activeStyle={{ borderColor: C.text }}
-                  focusStyle={quietFocusStyle()}
+                  focusStyle={swatchFocusStyle()}
                 />
               );
             }}
@@ -506,11 +511,11 @@ function Overlay(props: {
           }}
           style={{
             position: 'absolute',
-            left: Math.max(0, Math.min(textAt()!.x, props.screen.width - 220)),
-            top: Math.max(0, Math.min(textAt()!.y, props.screen.height - 52)),
+            left: Math.max(EDGE, Math.min(textAt()!.x, props.screen.width - 220 - EDGE)),
+            top: Math.max(EDGE, Math.min(textAt()!.y, props.screen.height - 60 - EDGE)),
             ...inputTextStyle,
             width: 220,
-            height: 52,
+            height: 60,
             padding: 8,
             borderRadius: radius(8),
             borderWidth: lineWidth(),
@@ -558,7 +563,7 @@ function Overlay(props: {
               maxWidth: 420,
               gap: 8,
               padding: 16,
-              borderRadius: radius(16),
+              borderRadius: radius(24),
               borderWidth: lineWidth(),
               borderColor: C.lineSoft,
               backgroundColor: C.floating,

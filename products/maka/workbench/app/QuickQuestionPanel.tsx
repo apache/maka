@@ -28,11 +28,11 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import {
   C,
+  captionTextStyle,
   controlDisabledStyle,
   controlStyle,
   floatingStyle,
   lineWidth,
-  menuDetailTextStyle,
   menuRowStyle,
   menuRowHoverStyle,
   IconButton,
@@ -140,7 +140,7 @@ export function QuickQuestionPanel(props: {
                 }}
               >
                 <Icon name="expand" size={16} color={C.muted} />
-                <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>
+                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
                   {tr('Continue as a conversation')}
                 </Text>
               </MenuItem>
@@ -156,7 +156,7 @@ export function QuickQuestionPanel(props: {
                 }}
               >
                 <Icon name="back" size={16} color={C.muted} />
-                <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>{tr('Back')}</Text>
+                <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>{tr('Back')}</Text>
               </MenuItem>
             </Menu>
           </>

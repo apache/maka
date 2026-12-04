@@ -517,6 +517,17 @@ export const actionFocusStyle = () =>
         outlineColor: focusRingColor(),
         outlineOffset: 2,
       };
+/** Keyboard focus on a solid color swatch: an outer accent ring on desktop, accent border on
+ * terminal so focus never hides the swatch's own fill. */
+export const swatchFocusStyle = () =>
+  platform.idiom === 'terminal'
+    ? { borderColor: C.accent }
+    : {
+        outlineStyle: 'solid' as const,
+        outlineWidth: 2,
+        outlineColor: focusRingColor(),
+        outlineOffset: 2,
+      };
 // Elevation. A lifted surface is drawn the same way at every level: a 1-point highlight along its
 // top edge, a ring of ink in place of a border where it has none, and two shadows, a large soft one
 // pulled in at its edges and a small contact one. Dark shadows are several times stronger, since
@@ -536,6 +547,11 @@ const elevationShadow = (level: 1 | 2 | 3) =>
     : level === 2
       ? lift([14, 36, -4], [4, 12, -2])
       : lift([24, 56, -12], [6, 16, -4]);
+/** A 1-point top-edge highlight for frameless floating popups whose drop shadow comes from the OS. */
+export const topHighlightStyle = () =>
+  platform.idiom === 'terminal'
+    ? {}
+    : { boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}` };
 /** Level 2, the one shadow under what floats (menus, popovers, a floating composer). */
 export const floatingElevation = () => floatingShadow(elevationShadow(2));
 /** Level 3, a modal dialog's shadow: the floating one, farther. */
