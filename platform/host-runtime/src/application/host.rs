@@ -815,7 +815,7 @@ impl Host {
                 authority.local()?;
                 wire::write(
                     &mut output,
-                    &Response::BuiltinServerStatus(Ok(self.builtin_server_status())),
+                    &Response::BuiltinServerStatus(self.builtin_server_status().await),
                 )
                 .await
             }
