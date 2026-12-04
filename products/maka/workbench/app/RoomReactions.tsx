@@ -597,7 +597,11 @@ export function RoomQuickReactBar(props: {
                       }
                     : { backgroundColor: stateLayer('hover') }
                 }
-                activeStyle={motionEnabled() ? { transform: [{ scale: 0.9 }] } : undefined}
+                activeStyle={
+                  motionEnabled()
+                    ? { backgroundColor: stateLayer('press'), transform: [{ scale: 0.9 }] }
+                    : { backgroundColor: stateLayer('press') }
+                }
                 focusStyle={controlFocusStyle()}
               >
                 <Text style={{ fontSize: fontSizes.secondary }}>{emoji()}</Text>

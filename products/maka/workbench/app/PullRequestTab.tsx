@@ -364,7 +364,8 @@ export function PullRequestTab(props: {
     const url = detail()?.htmlUrl;
     if (!url) return;
     try {
-      if ((await Clipboard.writeText(url)) === 'failed') {
+      const outcome = await Clipboard.writeText(url);
+      if (outcome === 'failed') {
         toast.show({
           id: 'pr-link.copy',
           tone: 'danger',
@@ -372,7 +373,7 @@ export function PullRequestTab(props: {
         });
         return;
       }
-      copiedLink.set(true);
+      if (outcome === 'written') copiedLink.set(true);
     } catch (reason) {
       toast.show({
         id: 'pr-link.copy',

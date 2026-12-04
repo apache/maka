@@ -28,6 +28,7 @@ import {
   LayoutAnimation,
   platform,
   reduceMotion,
+  split,
   windowSize,
 } from 'nsh';
 import { Icon } from './Icon';
@@ -672,7 +673,16 @@ export type ButtonProps = ButtonForwardProps & {
  * cannot silently ship without visual feedback; custom hover/active styles must be paired.
  */
 export function Button(props: ButtonProps) {
-  const surface = () => props.surface ?? 'quiet';
+  const [own, rest] = split(props as BaseButtonProps & { surface?: ButtonSurface; fill?: string }, [
+    'surface',
+    'fill',
+    'hoverStyle',
+    'activeStyle',
+    'focusVisibleStyle',
+    'disabledStyle',
+    'children',
+  ]);
+  const surface = () => own.surface ?? 'quiet';
   const defaultHover = () => {
     switch (surface()) {
       case 'bare':
@@ -680,7 +690,7 @@ export function Button(props: ButtonProps) {
       case 'subtle':
         return { backgroundColor: stateLayer('quiet') };
       case 'filled':
-        return filledHoverStyle(props.fill ?? C.cardRaised);
+        return filledHoverStyle(own.fill ?? C.cardRaised);
       case 'action':
         return actionHoverStyle();
       case 'quiet':
@@ -695,57 +705,28 @@ export function Button(props: ButtonProps) {
       case 'quiet':
         return quietActiveStyle();
       case 'filled':
-        return filledActiveStyle(props.fill ?? C.cardRaised);
+        return filledActiveStyle(own.fill ?? C.cardRaised);
       case 'action':
         return actionActiveStyle();
     }
   };
   const hasExplicitFocus = () =>
-    props.focusStyle !== undefined || props.focusVisibleStyle !== undefined;
+    props.focusStyle !== undefined || own.focusVisibleStyle !== undefined;
   return (
     <BaseButton
-      ref={props.ref}
-      class={props.class}
-      testID={props.testID}
-      role={props.role}
-      accessibilityLabel={props.accessibilityLabel}
-      accessibilityHint={props.accessibilityHint}
-      accessibilityDescription={props.accessibilityDescription}
-      accessibilityState={props.accessibilityState}
-      tooltip={props.tooltip}
-      hitSlop={props.hitSlop}
-      disabled={props.disabled}
-      selected={props.selected}
-      busy={props.busy}
-      style={props.style}
-      selectedStyle={props.selectedStyle}
-      hoverStyle={'hoverStyle' in props ? props.hoverStyle : defaultHover()}
-      activeStyle={'activeStyle' in props ? props.activeStyle : defaultActive()}
-      focusStyle={
-        hasExplicitFocus()
-          ? props.focusStyle
-          : surface() === 'bare'
-            ? undefined
-            : surface() === 'action'
-              ? actionFocusStyle()
-              : quietFocusStyle()
-      }
+      {...rest}
+      hoverStyle={'hoverStyle' in own ? own.hoverStyle : defaultHover()}
+      activeStyle={'activeStyle' in own ? own.activeStyle : defaultActive()}
       focusVisibleStyle={
         hasExplicitFocus()
-          ? props.focusVisibleStyle
-          : surface() === 'bare'
-            ? quietFocusStyle()
-            : undefined
+          ? own.focusVisibleStyle
+          : surface() === 'action'
+            ? actionFocusStyle()
+            : quietFocusStyle()
       }
-      disabledStyle={props.disabledStyle ?? controlDisabledStyle}
-      onPress={props.onPress}
-      onPressDown={props.onPressDown}
-      onPressUp={props.onPressUp}
-      onMouseEnter={props.onMouseEnter}
-      onMouseLeave={props.onMouseLeave}
-      onLayout={props.onLayout}
+      disabledStyle={own.disabledStyle ?? controlDisabledStyle}
     >
-      {props.children}
+      {own.children}
     </BaseButton>
   );
 }
@@ -809,7 +790,7 @@ export function ActionButton(props: {
         ...(segment() ? raisedControlStyle() : {}),
         ...props.style,
       }}
-      focusStyle={
+      focusVisibleStyle={
         primary()
           ? actionFocusStyle()
           : terminal && !quiet()

@@ -106,7 +106,6 @@ export function BannerNotice(props: {
         <Button
           accessibilityLabel={props.actionLabel}
           onPress={props.onAction}
-          class="active:opacity-70"
           style={{
             minHeight: 34,
             paddingHorizontal: 12,
@@ -135,6 +134,7 @@ export function BannerNotice(props: {
           style={{
             width: 44,
             height: 44,
+            borderRadius: 22,
             alignItems: 'center',
             justifyContent: 'center',
           }}

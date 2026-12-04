@@ -240,7 +240,7 @@ export function ApprovalCard(props: {
         <View
           role={props.onPress ? 'button' : undefined}
           onPress={props.onPress}
-          class={props.onPress ? 'active:opacity-75' : undefined}
+          class={props.onPress ? 'active:bg-row-pressed' : undefined}
           style={{ gap: 6 }}
         >
           <View

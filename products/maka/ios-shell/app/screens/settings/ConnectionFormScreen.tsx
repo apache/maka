@@ -425,12 +425,13 @@ export function ConnectionFormScreen(
                 if (!code) return;
                 hapticSelection();
                 void Clipboard.writeText(code).then(
-                  (result) =>
-                    showToast(
-                      result === 'failed'
-                        ? tr('Copy code') + ' · ' + tr('Unavailable')
-                        : tr('Copied'),
-                    ),
+                  (result) => {
+                    if (result === 'written') {
+                      showToast(tr('Copied'));
+                    } else if (result === 'failed') {
+                      showToast(tr('Copy code') + ' · ' + tr('Unavailable'));
+                    }
+                  },
                   () => showToast(tr('Copy code') + ' · ' + tr('Unavailable')),
                 );
               }}

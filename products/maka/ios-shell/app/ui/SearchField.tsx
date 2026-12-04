@@ -68,6 +68,7 @@ export function SearchField(props: {
           style={{
             width: 28,
             height: 28,
+            borderRadius: 14,
             alignItems: 'center',
             justifyContent: 'center',
           }}
