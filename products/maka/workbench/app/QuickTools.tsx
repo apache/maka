@@ -45,7 +45,7 @@ import { SettingsAnchor } from './SettingsAnchor';
 import { settingsItems } from './settingsSearchCatalog';
 import type { SettingsSearchItem } from '../../../../packages/plugin-sdk/src/workbench.js';
 import { createSettingsList } from './settingsList';
-import { C } from './ui';
+import { stateLayer } from './ui';
 import { PluginIcon } from './PluginIcon';
 import { sameValue } from '../../../../plugins/shared/value';
 import { localizedPresentation, searchLabels, tr } from './locale';
@@ -563,7 +563,8 @@ export function QuickToolsSettings(props: {
                       focusable
                       onFocus={() => list.select(item().key)}
                       style={{
-                        backgroundColor: list.active() === item().key ? C.raised : undefined,
+                        backgroundColor:
+                          list.active() === item().key ? stateLayer('selected') : undefined,
                       }}
                     >
                       <If
