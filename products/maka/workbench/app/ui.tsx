@@ -715,8 +715,8 @@ export function Button(props: ButtonProps) {
   return (
     <BaseButton
       {...rest}
-      hoverStyle={'hoverStyle' in own ? own.hoverStyle : defaultHover()}
-      activeStyle={'activeStyle' in own ? own.activeStyle : defaultActive()}
+      hoverStyle={'hoverStyle' in props ? own.hoverStyle : defaultHover()}
+      activeStyle={'activeStyle' in props ? own.activeStyle : defaultActive()}
       focusVisibleStyle={
         hasExplicitFocus()
           ? own.focusVisibleStyle

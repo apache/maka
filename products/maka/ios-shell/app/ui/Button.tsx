@@ -49,7 +49,7 @@ export function Button(props: ButtonProps) {
   };
 
   const resolvedActiveStyle = () => {
-    if ('activeStyle' in own) return own.activeStyle;
+    if ('activeStyle' in props) return own.activeStyle;
     if (own.bare || hasExplicitClassActive()) return undefined;
     return { backgroundColor: token('row-pressed') };
   };
