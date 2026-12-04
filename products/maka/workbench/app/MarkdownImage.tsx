@@ -77,7 +77,7 @@ export function MarkdownImageView(props: {
         source.set({ uri });
         return;
       }
-      const stream = await host.readFile({ sessionId, path: selected.path });
+      const stream = await host.readFile({ sessionId, path: selected.path, imageOnly: true });
       if (!owns() || reading !== request) {
         await stream.close();
         return;
