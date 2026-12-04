@@ -28,13 +28,18 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import {
   C,
+  controlDisabledStyle,
   controlStyle,
   floatingStyle,
+  lineWidth,
+  menuDetailTextStyle,
   menuRowStyle,
   menuRowHoverStyle,
   IconButton,
+  quietActiveStyle,
   quietHoverStyle,
   quietFocusStyle,
+  selectedRowStyle,
 } from './ui';
 
 export function QuickQuestionPanel(props: {
@@ -107,16 +112,19 @@ export function QuickQuestionPanel(props: {
               trigger={
                 <Button
                   accessibilityLabel={tr('Launcher actions')}
+                  selected={menu()}
                   style={{
                     ...controlStyle(),
                     width: 32,
                     paddingHorizontal: 8,
                     alignItems: 'center',
                   }}
+                  selectedStyle={selectedRowStyle()}
                   hoverStyle={quietHoverStyle()}
+                  activeStyle={quietActiveStyle()}
                   focusStyle={quietFocusStyle()}
                 >
-                  <Icon name="more" color={C.secondary} />
+                  <Icon name="more" size={16} color={menu() ? C.text : C.muted} />
                 </Button>
               }
             >
@@ -124,29 +132,44 @@ export function QuickQuestionPanel(props: {
                 disabled={busy()}
                 style={menuRowStyle()}
                 hoverStyle={menuRowHoverStyle()}
+                focusStyle={menuRowHoverStyle()}
+                disabledStyle={controlDisabledStyle}
                 onSelect={() => {
                   menu.set(false);
                   props.promote();
                 }}
               >
-                <Text style={{ color: C.text }}>{tr('Continue as a conversation')}</Text>
+                <Icon name="expand" size={16} color={C.muted} />
+                <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>
+                  {tr('Continue as a conversation')}
+                </Text>
               </MenuItem>
               <MenuItem
                 disabled={busy()}
                 style={menuRowStyle()}
                 hoverStyle={menuRowHoverStyle()}
+                focusStyle={menuRowHoverStyle()}
+                disabledStyle={controlDisabledStyle}
                 onSelect={() => {
                   menu.set(false);
                   props.back();
                 }}
               >
-                <Text style={{ color: C.text }}>{tr('Back')}</Text>
+                <Icon name="back" size={16} color={C.muted} />
+                <Text style={{ ...menuDetailTextStyle, color: C.text, flex: 1 }}>{tr('Back')}</Text>
               </MenuItem>
             </Menu>
           </>
         }
       />
-      <View style={{ flexShrink: 1, minHeight: 0, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
+      <View
+        style={{
+          flexShrink: 1,
+          minHeight: 0,
+          borderTopWidth: lineWidth(),
+          borderTopColor: C.lineSoft,
+        }}
+      >
         <List
           ref={list}
           each={rows()}
