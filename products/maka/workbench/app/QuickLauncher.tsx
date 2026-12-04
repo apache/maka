@@ -1280,7 +1280,7 @@ export function Launcher(props: {
               style={{
                 ...secondaryTextStyle,
                 paddingHorizontal: 16,
-                paddingVertical: 20,
+                paddingVertical: 24,
                 color: C.muted,
               }}
             >
@@ -1429,6 +1429,7 @@ export function Launcher(props: {
                           accessibilityLabel={item().action.title}
                           style={{
                             ...menuRowStyle(),
+                            paddingVertical: 2,
                             minWidth: 184,
                             ...(active() ? menuRowHoverStyle() : {}),
                           }}
@@ -1447,6 +1448,7 @@ export function Launcher(props: {
                               ...menuDetailTextStyle,
                               color: destructive() ? C.danger : C.text,
                               flex: 1,
+                              minWidth: 0,
                             }}
                           >
                             {item().action.title}
