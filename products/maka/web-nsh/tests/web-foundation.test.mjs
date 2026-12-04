@@ -19,9 +19,15 @@
 
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { base64ToBytes, bytesToBase64, contentDigest } from '../src/lib/contentDigest.ts';
+import {
+  base64ToBytes,
+  bytesToBase64,
+  contentDigest,
+  decodeWorkspacePathLabel,
+  svgToDataUri,
+} from '../src/lib/contentDigest.ts';
 import { collectCapturedFile } from '../src/lib/fileCapture.ts';
-import { SessionOperationStore } from '../src/lib/sessionOperations.ts';
+import { SessionOperationStore, stageWebIntake } from '../src/lib/sessionOperations.ts';
 import {
   encodeFrame,
   FrameDecoder,
@@ -1381,4 +1387,118 @@ test('pre-ready aborted throws HostMutationRejectedError, query rejects on clean
     (e) => e instanceof MutationUnsettledError && /unconfirmed/i.test(e.message),
   );
   client.close();
+});
+
+test('decodeWorkspacePathLabel decodes UTF-8 base64 WorkspacePath, sanitizes control chars, and rejects invalid inputs', () => {
+  const encode = (s) => bytesToBase64(new TextEncoder().encode(s));
+  assert.equal(
+    decodeWorkspacePathLabel({ bytesBase64: encode('src/文档/README.md') }),
+    'src/文档/README.md',
+  );
+  assert.equal(decodeWorkspacePathLabel({ bytesBase64: encode('a\nb\u0000c') }), 'a\uFFFDb\uFFFDc');
+  assert.equal(decodeWorkspacePathLabel('plain/path.ts'), 'plain/path.ts');
+  assert.throws(() => decodeWorkspacePathLabel(null), /Invalid workspace path/);
+  assert.throws(() => decodeWorkspacePathLabel({}), /Invalid workspace path/);
+  assert.throws(
+    () => decodeWorkspacePathLabel({ bytesBase64: '!!!not-base64!!!' }),
+    /Invalid workspace path/,
+  );
+});
+
+test('svgToDataUri encodes UTF-8 SVG into a data URI', () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg"><text>图表</text></svg>';
+  const uri = svgToDataUri(svg);
+  assert.ok(uri.startsWith('data:image/svg+xml;base64,'));
+  const decoded = new TextDecoder().decode(
+    base64ToBytes(uri.slice('data:image/svg+xml;base64,'.length)),
+  );
+  assert.equal(decoded, svg);
+});
+
+test('beginIntake and stageWebIntake/beginStagedUpload upload pasted images and survive immediate dispose', async () => {
+  const uploads = [];
+  const store = new SessionOperationStore();
+  const scope = store.createSessionScope({
+    authScope: 'user-a',
+    authEpoch: 1,
+    rootId: 'root-1',
+    sessionId: 'sess-paste',
+    getRpc: async () => ({
+      async mutateWithReceipt(endpoint, method, input, options) {
+        uploads.push({ endpoint, method, input, bytes: options?.binaryAttachments?.file });
+        return {
+          reference: { op: options?.requestId },
+          receipt: {
+            kind: 'recorded',
+            outcome: {
+              kind: 'returned',
+              result: {
+                kind: 'success',
+                value: {
+                  kind: 'uploaded',
+                  attachment: {
+                    id: 'att-1',
+                    sessionId: 'sess-paste',
+                    name: input.name,
+                    mimeType: 'image/png',
+                    bytes: input.bytes,
+                  },
+                },
+              },
+            },
+            cleanup: { kind: 'confirmed' },
+          },
+        };
+      },
+      async readReceipt() {
+        return null;
+      },
+    }),
+  });
+
+  // 1. Direct paste into existing session via beginIntake
+  const png = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 1, 2]);
+  const intake = scope.beginIntake({
+    kind: 'paste',
+    uris: [],
+    files: [{ name: 'clip.png', mime: 'image/png', data: png }],
+  });
+  const events = [];
+  for (;;) {
+    const next = await intake.next();
+    if (next === null) break;
+    events.push(next.kind);
+  }
+  assert.deepEqual(events, ['reading', 'uploading', 'complete']);
+  assert.equal(uploads.length, 1);
+  assert.equal(uploads[0].method, 'uploadAttachment');
+  assert.equal(uploads[0].input.name, 'clip.png');
+  assert.deepEqual(uploads[0].bytes, png);
+
+  // 2. Pending-session staging + beginStagedUpload followed immediately by dispose()
+  const staged = stageWebIntake({
+    kind: 'paste',
+    uris: [],
+    files: [{ name: 'staged.png', mime: 'image/png', data: png }],
+  });
+  assert.equal(staged.kind, 'files');
+  assert.equal(staged.files.length, 1);
+  assert.ok(staged.files[0].imageUri()?.startsWith('data:image/png;base64,'));
+  const stagedStream = scope.beginStagedUpload(staged.files[0]);
+  staged.files[0].dispose();
+  assert.equal(staged.files[0].imageUri(), null);
+  const stagedEvents = [];
+  for (;;) {
+    const next = await stagedStream.next();
+    if (next === null) break;
+    stagedEvents.push(next.kind);
+  }
+  assert.deepEqual(stagedEvents, ['reading', 'uploading', 'complete']);
+  assert.equal(uploads.length, 2);
+  assert.equal(uploads[1].input.name, 'staged.png');
+
+  // 3. URI paste emits text event
+  const uriStream = scope.beginIntake({ kind: 'paste', uris: ['file:///tmp/a.txt'], files: [] });
+  assert.deepEqual(await uriStream.next(), { kind: 'text', text: 'file:///tmp/a.txt' });
+  assert.equal(await uriStream.next(), null);
 });

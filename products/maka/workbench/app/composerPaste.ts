@@ -140,25 +140,48 @@ export function createComposerPaste<Owner extends PasteOwner>(options: {
       );
       return () => unbind.forEach((remove) => remove());
     });
-  const drop = (owner: Owner, event: { uris: string[] }) => {
+  const drop = (
+    owner: Owner,
+    event: {
+      uris: string[];
+      files?: { file: File | null; name: string; type: string; size: number; status?: string }[];
+    },
+  ) => {
     const target = capture(owner);
     if (!target) return;
-    const input: ComposerIntake = { kind: 'paste', uris: event.uris, files: [] };
-    if (platform.idiom === 'terminal') {
-      intake(target, input);
-      return;
-    }
-    win?.focus();
-    intake(target, input, (text) => {
-      if (!unchanged(target)) {
-        insert(target, text);
+    const dispatch = (input: ComposerIntake) => {
+      if (platform.idiom === 'terminal' || !win) {
+        intake(target, input);
         return;
       }
-      dropped = { target, text };
-      // A fresh focus receipt is needed even if the background field kept focus.
-      target.node.blur();
-      target.node.focus();
-    });
+      win.focus();
+      intake(target, input, (text) => {
+        if (!unchanged(target)) {
+          insert(target, text);
+          return;
+        }
+        dropped = { target, text };
+        // A fresh focus receipt is needed even if the background field kept focus.
+        target.node.blur();
+        target.node.focus();
+      });
+    };
+    const droppedFiles = (event.files ?? []).filter(
+      (entry): entry is typeof entry & { file: File } => entry.file !== null,
+    );
+    if (event.uris.length === 0 && droppedFiles.length > 0) {
+      void Promise.all(
+        droppedFiles.map(async (entry) => ({
+          name: entry.name || entry.file.name || 'attachment',
+          mime: entry.type || entry.file.type || 'application/octet-stream',
+          data: new Uint8Array(await entry.file.arrayBuffer()),
+        })),
+      )
+        .then((files) => dispatch({ kind: 'paste', uris: [], files }))
+        .catch((reason) => report(target.owner, reason));
+      return;
+    }
+    dispatch({ kind: 'paste', uris: event.uris, files: [] });
   };
   return {
     bindClipboard,

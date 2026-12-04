@@ -18,11 +18,18 @@
  */
 
 import {
+  cleanup,
+  effect,
+  Image,
+  keymap,
   Scroll,
   signal,
   Text,
   View,
+  type Bounds,
+  type ImageStyle,
   type InputRef,
+  type JSX,
   type StyleProp,
   type TextStyle,
   type ViewRef,
@@ -32,11 +39,27 @@ import { Button, Input } from 'nsh/base';
 import { randomUuid } from './lib/webRpc';
 import { pickBrowserFiles, type PickedBrowserFile } from './webBridge';
 
+const MAX_PASTE_FILE_BYTES = 20 * 1024 * 1024;
+const MAX_COMPOSER_HEIGHT = 176;
+
 export type ComposerInputState = {
-  value: string;
-  selection: { start: number; end: number };
-  composing: boolean;
-  count: number;
+  readonly value: string;
+  readonly selection: { start: number; end: number };
+  readonly composing: boolean;
+  readonly count: number;
+};
+
+export type ComposerReplacement = {
+  start: number;
+  end: number;
+  text: string;
+  expectedText: string;
+  expectedSelection: { start: number; end: number };
+};
+
+export type ComposerPastePayload = {
+  uris: string[];
+  files: { name: string; mime: string; data: Uint8Array }[];
 };
 
 export type ComposerInputRef = {
@@ -45,10 +68,10 @@ export type ComposerInputRef = {
   blur(): void;
   status(): Promise<ComposerInputState>;
   setSelection(start: number, end?: number): void;
-  replaceRange(start: number, end: number, text: string): void;
+  replaceRange(request: ComposerReplacement): Promise<boolean>;
   insertText(text: string): void;
   contentHeight(): Promise<number | null>;
-  caretBounds(): Promise<{ x: number; y: number; width: number; height: number } | null>;
+  caretBounds(): Promise<Bounds | null>;
 };
 
 export type ComposerInputProps = {
@@ -80,63 +103,149 @@ export type ComposerInputProps = {
   onCompositionChange?(event: { composing: boolean }): void;
   onSubmit?(event: { text: string }): void;
   onKey?(event: { key: string }): void;
-  onPasteFiles?(event: unknown): void;
+  onPasteFiles?(event: ComposerPastePayload): void;
   onFocus?(): void;
   onBlur?(): void;
 };
+
+function estimateComposerHeight(
+  value: string,
+  lineHeight: number,
+  width: number,
+  fontSize: number,
+): number {
+  const lines = value.split('\n');
+  if (width <= 0) {
+    return Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight, lines.length * lineHeight));
+  }
+  // Approximate average glyph width conservatively so long wrapped paragraphs grow cleanly.
+  const charsPerLine = Math.max(8, Math.floor(width / Math.max(6, fontSize * 0.58)));
+  let visualLines = 0;
+  for (const line of lines) {
+    visualLines += Math.max(1, Math.ceil(line.length / charsPerLine));
+  }
+  return Math.min(MAX_COMPOSER_HEIGHT, Math.max(lineHeight, visualLines * lineHeight));
+}
 
 export function ComposerInput(props: ComposerInputProps) {
   let inputRef: InputRef | undefined;
   let containerRef: ViewRef | undefined;
   let count = props.valueCount ?? 0;
-  let selection = { start: props.value.length, end: props.value.length };
   let currentValue = props.value;
+  let selection = { start: props.value.length, end: props.value.length };
   let composing = false;
-  let measuredHeight = 24;
+  let containerWidth = 0;
+  let lastLocalCaret: Bounds | null = null;
+  let lastPageCaret: Bounds | null = null;
+
+  const lineHeight = () => props.styles?.root?.lineHeight ?? 20;
+  const fontSize = () => props.styles?.root?.fontSize ?? 14;
+
+  // Keep internal shadow in sync when the parent resets or restores the controlled draft.
+  effect(() => {
+    const next = props.value;
+    if (next !== currentValue) {
+      currentValue = next;
+      const len = next.length;
+      if (selection.start > len || selection.end > len) {
+        selection = { start: len, end: len };
+      }
+    }
+  });
+
+  const liveState: ComposerInputState = {
+    get value() {
+      return currentValue;
+    },
+    get selection() {
+      return { ...selection };
+    },
+    get composing() {
+      return composing;
+    },
+    get count() {
+      return count;
+    },
+  };
+
+  const applyEdit = (start: number, end: number, text: string) => {
+    const s = Math.max(0, Math.min(start, currentValue.length));
+    const e = Math.max(s, Math.min(end, currentValue.length));
+    const next = currentValue.slice(0, s) + text + currentValue.slice(e);
+    currentValue = next;
+    count += 1;
+    const caret = s + text.length;
+    selection = { start: caret, end: caret };
+    props.onChange?.({ value: next, count });
+    inputRef?.setSelection(caret, caret);
+    props.onSelectionChange?.({ ...selection });
+  };
+
+  const handle: ComposerInputRef = {
+    get node() {
+      return inputRef ?? containerRef;
+    },
+    focus() {
+      inputRef?.focus();
+    },
+    blur() {
+      inputRef?.blur();
+    },
+    async status() {
+      return liveState;
+    },
+    setSelection(start: number, end?: number) {
+      const s = Math.max(0, Math.min(start, currentValue.length));
+      const e = Math.max(0, Math.min(end ?? s, currentValue.length));
+      selection = { start: s, end: e };
+      inputRef?.setSelection(s, e);
+      props.onSelectionChange?.({ ...selection });
+    },
+    async replaceRange(request: ComposerReplacement): Promise<boolean> {
+      if (props.readOnly || composing) return false;
+      if (
+        currentValue !== request.expectedText ||
+        selection.start !== request.expectedSelection.start ||
+        selection.end !== request.expectedSelection.end ||
+        request.start < 0 ||
+        request.start > request.end ||
+        request.end > currentValue.length
+      ) {
+        return false;
+      }
+      applyEdit(request.start, request.end, request.text);
+      return true;
+    },
+    insertText(text: string) {
+      applyEdit(selection.start, selection.end, text);
+    },
+    async contentHeight() {
+      return estimateComposerHeight(currentValue, lineHeight(), containerWidth, fontSize());
+    },
+    async caretBounds(): Promise<Bounds | null> {
+      if (lastPageCaret && lastPageCaret.size.height > 0) {
+        return lastPageCaret;
+      }
+      const target = inputRef ?? containerRef;
+      const measured = target ? await target.measure() : null;
+      if (!measured) return null;
+      if (lastLocalCaret && lastLocalCaret.size.height > 0) {
+        return {
+          origin: {
+            x: measured.pagePosition.x + lastLocalCaret.origin.x,
+            y: measured.pagePosition.y + lastLocalCaret.origin.y,
+          },
+          size: { ...lastLocalCaret.size },
+        };
+      }
+      return {
+        origin: { ...measured.pagePosition },
+        size: { width: 1, height: lineHeight() },
+      };
+    },
+  };
 
   const publishRef = () => {
-    const handle: ComposerInputRef = {
-      get node() {
-        return inputRef ?? containerRef;
-      },
-      focus() {
-        inputRef?.focus();
-      },
-      blur() {
-        inputRef?.blur();
-      },
-      async status() {
-        return { value: currentValue, selection: { ...selection }, composing, count };
-      },
-      setSelection(start: number, end?: number) {
-        const s = Math.max(0, Math.min(start, currentValue.length));
-        const e = Math.max(0, Math.min(end ?? s, currentValue.length));
-        selection = { start: s, end: e };
-        inputRef?.setSelection(s, e);
-        props.onSelectionChange?.({ ...selection });
-      },
-      replaceRange(start: number, end: number, text: string) {
-        const s = Math.max(0, Math.min(start, currentValue.length));
-        const e = Math.max(s, Math.min(end, currentValue.length));
-        const next = currentValue.slice(0, s) + text + currentValue.slice(e);
-        currentValue = next;
-        count += 1;
-        const caret = s + text.length;
-        selection = { start: caret, end: caret };
-        props.onChange?.({ value: next, count });
-        inputRef?.setSelection(caret, caret);
-        props.onSelectionChange?.({ ...selection });
-      },
-      insertText(text: string) {
-        handle.replaceRange(selection.start, selection.end, text);
-      },
-      async contentHeight() {
-        return measuredHeight;
-      },
-      async caretBounds() {
-        return null;
-      },
-    };
     props.ref?.(handle);
   };
 
@@ -147,9 +256,9 @@ export function ComposerInput(props: ComposerInputProps) {
         publishRef();
       }}
       onLayout={({ bounds }) => {
-        if (bounds.size.height > 0) measuredHeight = bounds.size.height;
+        if (bounds.size.width > 0) containerWidth = bounds.size.width;
       }}
-      style={[{ flex: 1, minHeight: 24 }, props.style]}
+      style={[{ flex: 1, minHeight: lineHeight() }, props.style]}
     >
       <Input
         ref={(node) => {
@@ -160,14 +269,16 @@ export function ComposerInput(props: ComposerInputProps) {
         accessibilityLabel={props.accessibilityLabel}
         multiline
         submitBehavior="submit"
+        pasteBehavior="insert"
+        pasteMaxSize={MAX_PASTE_FILE_BYTES}
         readonly={Boolean(props.readOnly)}
         value={props.value}
         placeholder={props.placeholder}
         style={[
           {
             flex: 1,
-            minHeight: 24,
-            maxHeight: 176,
+            minHeight: lineHeight(),
+            maxHeight: MAX_COMPOSER_HEIGHT,
             backgroundColor: 'transparent',
             borderWidth: 0,
             padding: 0,
@@ -175,21 +286,47 @@ export function ComposerInput(props: ComposerInputProps) {
           props.styles?.root,
         ]}
         onChange={({ value }) => {
+          const prev = currentValue;
           currentValue = value;
           count += 1;
-          selection = { start: value.length, end: value.length };
+          // Preserve caret position when editing mid-string if selectionChange hasn't fired yet.
+          if (selection.start === selection.end && selection.start === prev.length) {
+            selection = { start: value.length, end: value.length };
+          } else {
+            const delta = value.length - prev.length;
+            const nextPos = Math.max(0, Math.min(value.length, selection.start + delta));
+            selection = { start: nextPos, end: nextPos };
+          }
           props.onChange?.({ value, count });
-          props.onSelectionChange?.(selection);
+          props.onSelectionChange?.({ ...selection });
         }}
         onSelectionChange={(range) => {
           if (range && typeof range.start === 'number' && typeof range.end === 'number') {
             selection = { start: range.start, end: range.end };
-            props.onSelectionChange?.(selection);
+            props.onSelectionChange?.({ ...selection });
           }
+        }}
+        onCaretMove={(event) => {
+          if (event?.bounds) lastLocalCaret = event.bounds;
+          if (event?.pageBounds) lastPageCaret = event.pageBounds;
         }}
         onCompositionChange={(event) => {
           composing = Boolean(event?.composing);
           props.onCompositionChange?.({ composing });
+        }}
+        onPaste={(event) => {
+          const rawFiles = event?.files ?? [];
+          const uris = event?.uris ?? [];
+          if (rawFiles.length === 0 && uris.length === 0) return;
+          void Promise.all(
+            rawFiles.map(async (file) => ({
+              name: file.name || 'attachment',
+              mime: file.type || 'application/octet-stream',
+              data: new Uint8Array(await file.arrayBuffer()),
+            })),
+          ).then((files) => {
+            props.onPasteFiles?.({ uris, files });
+          });
         }}
         onSubmit={(event) => {
           // Platform Input only emits onSubmit on bare Return when NOT Shift/Alt+Return
@@ -299,21 +436,99 @@ export function AttachmentPicker(props: {
   );
 }
 
+const MERMAID_FENCE_RE = /```mermaid\s*\n([\s\S]*?)\n```/g;
+
+function extractMermaidBlocks(markdown: string): string[] {
+  const blocks: string[] = [];
+  for (const match of markdown.matchAll(MERMAID_FENCE_RE)) {
+    const body = match[1]?.trim();
+    if (body) blocks.push(body);
+  }
+  return blocks;
+}
+
 export function MarkdownFileEditor(props: {
+  initialValue?: string;
   value?: string;
   readOnly?: boolean;
-  onChange?(event: { value: string }): void;
+  accessibilityLabel?: string;
+  linkColor?: string;
+  renderDiagram?(source: string): JSX.Element;
+  styles?: {
+    root?: TextStyle;
+    content?: ViewStyle;
+    caret?: ViewStyle;
+    nodes?: Record<string, TextStyle>;
+  };
   style?: StyleProp<ViewStyle>;
+  onChange?(event: { value: string }): void;
+  onSave?(): void;
+  onFind?(): void;
 }) {
+  const text = signal(props.initialValue ?? props.value ?? '');
+  let rootRef: ViewRef | undefined;
+  let unbinds: (() => void)[] = [];
+
+  cleanup(() => {
+    for (const unbind of unbinds) unbind();
+    unbinds = [];
+  });
+
+  effect(() => {
+    if (props.value !== undefined && props.value !== text()) {
+      text.set(props.value);
+    }
+  });
+
+  const bindShortcuts = (node: ViewRef | undefined) => {
+    for (const unbind of unbinds) unbind();
+    unbinds = [];
+    rootRef = node;
+    if (!node) return;
+    if (props.onSave) {
+      unbinds.push(keymap.bind('mod+s', () => props.onSave?.(), { within: node }));
+    }
+    if (props.onFind) {
+      unbinds.push(keymap.bind('mod+f', () => props.onFind?.(), { within: node }));
+    }
+  };
+
+  const diagrams = () => (props.renderDiagram ? extractMermaidBlocks(text()) : []);
+
   return (
-    <View style={[{ flex: 1, minHeight: 0 }, props.style]}>
-      <Input
-        multiline
-        readonly={Boolean(props.readOnly)}
-        value={props.value ?? ''}
-        onChange={({ value }) => props.onChange?.({ value })}
-        style={{ flex: 1, minHeight: 160, backgroundColor: 'transparent' }}
-      />
+    <View
+      ref={(node) => {
+        if (node !== rootRef) bindShortcuts(node);
+      }}
+      style={[{ flex: 1, minHeight: 0 }, props.style]}
+    >
+      <Scroll style={{ flex: 1, minHeight: 0 }}>
+        <View style={[{ gap: 12 }, props.styles?.content]}>
+          <Input
+            accessibilityLabel={props.accessibilityLabel}
+            multiline
+            readonly={Boolean(props.readOnly)}
+            value={text()}
+            onChange={({ value }) => {
+              text.set(value);
+              props.onChange?.({ value });
+            }}
+            style={[
+              {
+                flex: 1,
+                minHeight: 240,
+                backgroundColor: 'transparent',
+                borderWidth: 0,
+                padding: 0,
+              },
+              props.styles?.root,
+            ]}
+          />
+          <Each of={diagrams()} key={(source, index) => `${index}:${source.length}`}>
+            {(source) => props.renderDiagram!(source())}
+          </Each>
+        </View>
+      </Scroll>
     </View>
   );
 }
@@ -326,6 +541,44 @@ export function TerminalGrid(props: { text?: string; style?: StyleProp<ViewStyle
   );
 }
 
-export function LiveImage(props: { source?: string | null; style?: StyleProp<ViewStyle> }) {
-  return <View style={[{ flex: 1, minHeight: 0 }, props.style]} />;
+export type LiveImageFrame = {
+  mimeType: string;
+  dataBase64: string;
+  width: number;
+  height: number;
+};
+
+export function LiveImage(props: {
+  frame?: LiveImageFrame | null;
+  onLoad?(event: { width: number; height: number }): void;
+  onError?(event: { message: string }): void;
+  style?: StyleProp<ViewStyle>;
+}) {
+  const src = () => {
+    const frame = props.frame;
+    if (!frame || !frame.mimeType || !frame.dataBase64) return '';
+    return `data:${frame.mimeType};base64,${frame.dataBase64}`;
+  };
+  return (
+    <Image
+      src={src()}
+      fadeDuration={0}
+      retainPrevious
+      style={[
+        { width: '100%', height: '100%' },
+        { objectFit: 'contain' },
+        props.style as StyleProp<ImageStyle>,
+      ]}
+      onLoad={({ size }) => {
+        if (props.frame) {
+          props.onLoad?.({ width: size.width, height: size.height });
+        }
+      }}
+      onError={({ message }) => {
+        if (props.frame) {
+          props.onError?.({ message });
+        }
+      }}
+    />
+  );
 }

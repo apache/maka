@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { base64ToBytes, contentDigest } from './contentDigest.ts';
+import { base64ToBytes, bytesToBase64, contentDigest } from './contentDigest.ts';
 import {
   HostMutationRejectedError,
   HostOfflineError,
@@ -87,6 +87,128 @@ export type UploadStatusCallback = (status: {
   name: string;
   error?: string;
 }) => void;
+
+export type ByteUploadFile = {
+  name: string;
+  mime?: string;
+  bytes: Uint8Array;
+};
+
+export interface WebStagedFile {
+  readonly id: string;
+  metadata(): { name: string; bytes: number };
+  imageUri(): string | null;
+  dispose(): void;
+  /** Snapshot payload for beginStagedUpload (read synchronously before dispose). */
+  snapshot(): ByteUploadFile | null;
+}
+
+export type WebIntakeInput =
+  | { kind: 'clipboard' }
+  | {
+      kind: 'paste';
+      uris: string[];
+      files: { name: string; mime: string; data: Uint8Array }[];
+    }
+  | { kind: 'files'; paths: string[] };
+
+const MAX_STAGED_PREVIEW_BYTES = 20 * 1024 * 1024;
+
+export function stageWebIntake(
+  input: WebIntakeInput | null | undefined,
+): { kind: 'text'; text: string } | { kind: 'files'; files: WebStagedFile[] } {
+  if (!input || input.kind !== 'paste') {
+    return { kind: 'text', text: '' };
+  }
+  if (input.files.length > 0) {
+    const files: WebStagedFile[] = input.files.map((entry) => {
+      const id = randomUuid();
+      const name = entry.name || 'attachment';
+      const mime = entry.mime || 'application/octet-stream';
+      let bytes: Uint8Array | null =
+        entry.data instanceof Uint8Array ? new Uint8Array(entry.data) : new Uint8Array(entry.data);
+      const size = bytes.byteLength;
+      let cachedPreview: string | null | undefined;
+      return {
+        id,
+        metadata: () => ({ name, bytes: size }),
+        imageUri: () => {
+          if (cachedPreview !== undefined) return cachedPreview;
+          if (!bytes || !mime.startsWith('image/') || bytes.byteLength > MAX_STAGED_PREVIEW_BYTES) {
+            cachedPreview = null;
+            return null;
+          }
+          cachedPreview = `data:${mime};base64,${bytesToBase64(bytes)}`;
+          return cachedPreview;
+        },
+        snapshot: () => (bytes ? { name, mime, bytes } : null),
+        dispose: () => {
+          bytes = null;
+          cachedPreview = null;
+        },
+      };
+    });
+    return { kind: 'files', files };
+  }
+  if (input.uris.length > 0) {
+    return { kind: 'text', text: input.uris.join('\n') };
+  }
+  return { kind: 'text', text: '' };
+}
+
+export type UploadIntakeStream = {
+  next(): Promise<unknown>;
+  close(): void;
+};
+
+function createAsyncQueueStream(): {
+  stream: UploadIntakeStream;
+  push(value: unknown): void;
+  finish(): void;
+  closed(): boolean;
+} {
+  const queue: unknown[] = [];
+  let done = false;
+  let waiter: ((value: unknown) => void) | null = null;
+  const deliver = (value: unknown) => {
+    if (waiter) {
+      const resolve = waiter;
+      waiter = null;
+      resolve(value);
+    } else {
+      queue.push(value);
+    }
+  };
+  return {
+    stream: {
+      next() {
+        if (queue.length > 0) return Promise.resolve(queue.shift()!);
+        if (done) return Promise.resolve(null);
+        return new Promise((resolve) => {
+          waiter = resolve;
+        });
+      },
+      close() {
+        if (done) return;
+        done = true;
+        if (waiter) {
+          const resolve = waiter;
+          waiter = null;
+          resolve(null);
+        }
+      },
+    },
+    push(value: unknown) {
+      if (!done) deliver(value);
+    },
+    finish() {
+      if (done) return;
+      done = true;
+      deliver(null);
+    },
+    closed: () => done,
+  };
+}
 
 export type SessionRpcAdapter = {
   query?<T = unknown>(endpoint: string, method: string, input: unknown): Promise<T>;
@@ -457,6 +579,72 @@ export class SessionOperationStore {
       if (state.disposed) {
         throw new HostOfflineError('disconnected', 'Authentication session changed.');
       }
+    };
+
+    const uploadByteFiles = async (
+      files: ByteUploadFile[],
+      onStatus?: UploadStatusCallback,
+    ): Promise<MutationOperationReply[]> => {
+      assertLiveScope();
+      let map = state.uploads.get(skey);
+      if (!map) {
+        map = new Map();
+        state.uploads.set(skey, map);
+      }
+      const results: MutationOperationReply[] = [];
+      let firstError: unknown = null;
+      for (const file of files) {
+        assertLiveScope();
+        const opId = randomUuid();
+        const bytes = file.bytes;
+        const digest = contentDigest(bytes);
+        const op: TrackedUploadOperation = {
+          id: opId,
+          authEpoch,
+          rootId,
+          sessionId,
+          upload: { name: file.name, bytes: bytes.byteLength },
+          receipt: null,
+          abandoned: false,
+        };
+        map.set(opId, op);
+        this.notifyUploads(state, skey);
+        onStatus?.({ kind: 'reading', operationId: opId, name: file.name });
+        onStatus?.({ kind: 'uploading', operationId: opId, name: file.name });
+        try {
+          const rpc = await getLiveRpc();
+          const reply = await rpc.mutateWithReceipt(
+            'agent',
+            'uploadAttachment',
+            { sessionId, name: file.name, bytes: bytes.byteLength, digest },
+            {
+              requestId: opId,
+              binaryAttachments: { file: bytes },
+              onPrepared: (reference) => {
+                assertLiveScope();
+                op.reference = reference;
+              },
+            },
+          );
+          assertLiveScope();
+          op.reference = reply.reference ?? op.reference;
+          op.receipt = reply.receipt;
+          this.notifyUploads(state, skey);
+          onStatus?.({ kind: 'complete', operationId: opId, name: file.name });
+          results.push(reply);
+        } catch (cause) {
+          if (state.disposed) throw cause;
+          const msg = cause instanceof Error ? cause.message : String(cause);
+          if (cause instanceof HostMutationRejectedError && op.reference === undefined) {
+            op.abandoned = true;
+          }
+          this.notifyUploads(state, skey);
+          onStatus?.({ kind: 'failed', operationId: opId, name: file.name, error: msg });
+          if (firstError === null) firstError = cause;
+        }
+      }
+      if (firstError !== null) throw firstError;
+      return results;
     };
 
     const hydrateScope = async () => {
@@ -1163,66 +1351,49 @@ export class SessionOperationStore {
         };
       },
       uploadBrowserFiles: async (files: PickedBrowserFile[], onStatus?: UploadStatusCallback) => {
-        assertLiveScope();
-        let map = state.uploads.get(skey);
-        if (!map) {
-          map = new Map();
-          state.uploads.set(skey, map);
-        }
-        const results: MutationOperationReply[] = [];
-        let firstError: unknown = null;
-        for (const file of files) {
-          assertLiveScope();
-          const opId = randomUuid();
-          const bytes = base64ToBytes(file.dataBase64);
-          const digest = contentDigest(bytes);
-          const op: TrackedUploadOperation = {
-            id: opId,
-            authEpoch,
-            rootId,
-            sessionId,
-            upload: { name: file.name, bytes: bytes.byteLength },
-            receipt: null,
-            abandoned: false,
-          };
-          map.set(opId, op);
-          this.notifyUploads(state, skey);
-          onStatus?.({ kind: 'reading', operationId: opId, name: file.name });
-          onStatus?.({ kind: 'uploading', operationId: opId, name: file.name });
-          try {
-            const rpc = await getLiveRpc();
-            const reply = await rpc.mutateWithReceipt(
-              'agent',
-              'uploadAttachment',
-              { sessionId, name: file.name, bytes: bytes.byteLength, digest },
-              {
-                requestId: opId,
-                binaryAttachments: { file: bytes },
-                onPrepared: (reference) => {
-                  assertLiveScope();
-                  op.reference = reference;
-                },
-              },
-            );
-            assertLiveScope();
-            op.reference = reply.reference ?? op.reference;
-            op.receipt = reply.receipt;
-            this.notifyUploads(state, skey);
-            onStatus?.({ kind: 'complete', operationId: opId, name: file.name });
-            results.push(reply);
-          } catch (cause) {
-            if (state.disposed) throw cause;
-            const msg = cause instanceof Error ? cause.message : String(cause);
-            if (cause instanceof HostMutationRejectedError && op.reference === undefined) {
-              op.abandoned = true;
-            }
-            this.notifyUploads(state, skey);
-            onStatus?.({ kind: 'failed', operationId: opId, name: file.name, error: msg });
-            if (firstError === null) firstError = cause;
+        const byteFiles: ByteUploadFile[] = files.map((file) => ({
+          name: file.name,
+          mime: file.mimeType,
+          bytes: base64ToBytes(file.dataBase64),
+        }));
+        return uploadByteFiles(byteFiles, onStatus);
+      },
+      beginIntake: (input: WebIntakeInput): UploadIntakeStream => {
+        const q = createAsyncQueueStream();
+        if (input.kind === 'paste') {
+          if (input.files.length > 0) {
+            const byteFiles: ByteUploadFile[] = input.files.map((file) => ({
+              name: file.name || 'attachment',
+              mime: file.mime || 'application/octet-stream',
+              bytes: file.data instanceof Uint8Array ? file.data : new Uint8Array(file.data),
+            }));
+            void uploadByteFiles(byteFiles, (status) => q.push(status))
+              .catch(() => {})
+              .finally(() => q.finish());
+          } else if (input.uris.length > 0) {
+            q.push({ kind: 'text', text: input.uris.join('\n') });
+            q.finish();
+          } else {
+            q.finish();
           }
+        } else {
+          q.finish();
         }
-        if (firstError !== null) throw firstError;
-        return results;
+        return q.stream;
+      },
+      beginStagedUpload: (file: WebStagedFile): UploadIntakeStream => {
+        const q = createAsyncQueueStream();
+        // Capture bytes synchronously before the caller's finally block disposes the staged file.
+        const captured = typeof file?.snapshot === 'function' ? file.snapshot() : null;
+        if (captured) {
+          void uploadByteFiles([captured], (status) => q.push(status))
+            .catch(() => {})
+            .finally(() => q.finish());
+        } else {
+          q.push({ kind: 'notice', error: 'The staged attachment is no longer available.' });
+          q.finish();
+        }
+        return q.stream;
       },
       terminal: () => ({
         list: async () => [],
