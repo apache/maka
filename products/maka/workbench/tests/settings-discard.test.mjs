@@ -1089,6 +1089,7 @@ test('role snapshot restore migrates legacy skillsText drafts and preserves proj
   restored.activate();
   await settled();
   assert.deepEqual(freshScope.workspace(), projectWorkspace);
+  assert.deepEqual(restored.writableLocations(), ['project:maka', 'user:maka']);
   assert.deepEqual(skillQueries, [projectWorkspace]);
   assert.deepEqual(restored.editor().values.skills, ['deep-code-review', 'simplify-audit']);
   restored.addCustomSkill('extra-skill');

@@ -923,6 +923,16 @@ export function createRoleSettings(
       else {
         const current = editor()!;
         void loadSkills(current.values.location);
+        if (!current.original) {
+          const read = ++generation;
+          const ws = editorWorkspaceInput();
+          void host
+            .query('agent', 'roles', ws ? { workspace: ws } : {})
+            .then((view) => {
+              if (alive && read === generation) applyView(view);
+            })
+            .catch(() => {});
+        }
         void Promise.all([loadModels(true), readSelectedModel()]);
       }
     },

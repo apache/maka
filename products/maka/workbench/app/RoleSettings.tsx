@@ -616,7 +616,6 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                           alignItems: 'flex-start',
                           backgroundColor: selected() ? stateLayer('selected') : undefined,
                         }}
-                        hoverStyle={{ backgroundColor: stateLayer('hover') }}
                         focusStyle={quietFocusStyle()}
                         onPress={() => owner.toggleSkill(entry())}
                       >
@@ -751,7 +750,6 @@ function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }
                       alignItems: 'center',
                       justifyContent: 'center',
                     }}
-                    hoverStyle={{ backgroundColor: stateLayer('hover') }}
                     focusStyle={quietFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >

@@ -11622,8 +11622,8 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
         "installation":{"source":{"kind":"directory","path":"/src"},"directory":"check"}});
     let bad_launch = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let bad_launch_q = bad_launch.clone();
-    let skill_list_changed_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let skill_list_changed_q = skill_list_changed_once.clone();
+    let skill_list_stage = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let skill_list_stage_q = skill_list_stage.clone();
     let (discovery_tx, mut discoveries) = mpsc::unbounded_channel();
     let source_q = source.clone();
     let package_q = package.clone();
@@ -11695,7 +11695,18 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
                 ]}]})
             }
             ("skills", "list") => {
-                if skill_list_changed_q.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                let has_cursor = !data["input"]["cursor"].is_null();
+                let stage = skill_list_stage_q.load(std::sync::atomic::Ordering::SeqCst);
+                if !has_cursor && stage == 0 {
+                    skill_list_stage_q.store(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut stale = skill.clone();
+                    stale["reference"] = json!("stale-ref");
+                    stale["name"] = json!("Stale skill");
+                    json!({"kind":"page","revision":"skill-old","preferenceRevision":2,
+                        "entries":[stale],"after":{"revision":"skill-old","query":"","offset":1},
+                        "targets":[{"location":"user:agents","path":"/skills"}],"writable":true})
+                } else if has_cursor && stage == 1 {
+                    skill_list_stage_q.store(2, std::sync::atomic::Ordering::SeqCst);
                     json!({"kind":"changed"})
                 } else {
                     json!({"kind":"page","revision":"skill-basis","preferenceRevision":3,
@@ -11821,6 +11832,7 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
     app.type_text("label:Name", "New reviewer").unwrap();
     app.press("label:Skills").unwrap();
     app.wait_for("label:Release checklist").unwrap();
+    assert!(!app.shows("label:Stale skill"));
     app.press("label:Release checklist").unwrap();
     app.press("label:Done").unwrap();
     app.press("label:Save").unwrap();
