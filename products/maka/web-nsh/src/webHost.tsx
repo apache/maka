@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { signal } from 'nsh';
+import { batch, signal } from 'nsh';
 import type { MirrorReply, MirrorRequest } from '../../../../plugins/shared/makaServer.ts';
 import {
   MakaServerApi,
@@ -316,7 +316,6 @@ class WebHostRuntime {
   readonly locale = signal('en');
   readonly authRevision = signal(0);
 
-  private authEpoch = 0;
   private authAttemptSeq = 0;
   private authCommitChain: Promise<void> = Promise.resolve();
   private origin = '';
@@ -409,23 +408,24 @@ class WebHostRuntime {
     info: WhoAmI,
     dir: DirectorySnapshot,
   ): WhoAmI {
-    this.authEpoch += 1;
-    this.closeAllRpc();
-    this.rootWrites.clear();
-    this.hostOperations.clear();
-    this.sessionOps.clearAll();
-    this.token = clean;
-    this.authScope = contentDigest(new TextEncoder().encode(clean)).slice(7, 23);
-    this.api = client;
-    this.directory.set(dir);
-    if (dir.hosts.length > 0) {
-      const online = dir.hosts.find((h) => h.online && h.revokedAtMs === null);
-      this.activeRootId.set((online ?? dir.hosts[0])!.rootId);
-    } else {
-      this.activeRootId.set(null);
-    }
-    this.whoami.set(info);
-    this.authRevision.update((v) => v + 1);
+    batch(() => {
+      this.authRevision.update((v) => v + 1);
+      this.closeAllRpc();
+      this.rootWrites.clear();
+      this.hostOperations.clear();
+      this.sessionOps.clearAll();
+      this.token = clean;
+      this.authScope = contentDigest(new TextEncoder().encode(clean)).slice(7, 23);
+      this.api = client;
+      this.directory.set(dir);
+      if (dir.hosts.length > 0) {
+        const online = dir.hosts.find((h) => h.online && h.revokedAtMs === null);
+        this.activeRootId.set((online ?? dir.hosts[0])!.rootId);
+      } else {
+        this.activeRootId.set(null);
+      }
+      this.whoami.set(info);
+    });
     return info;
   }
 
@@ -492,18 +492,19 @@ class WebHostRuntime {
         browserStorageRemove(STORAGE_TOKEN_KEY, true),
         browserStorageRemove(STORAGE_TOKEN_KEY, false),
       ]);
-      this.authEpoch += 1;
-      this.closeAllRpc();
-      this.rootWrites.clear();
-      this.hostOperations.clear();
-      this.sessionOps.clearAll();
-      this.authScope = 'anon';
-      this.token = '';
-      this.api = null;
-      this.whoami.set(null);
-      this.directory.set(null);
-      this.activeRootId.set(null);
-      this.authRevision.update((v) => v + 1);
+      batch(() => {
+        this.authRevision.update((v) => v + 1);
+        this.closeAllRpc();
+        this.rootWrites.clear();
+        this.hostOperations.clear();
+        this.sessionOps.clearAll();
+        this.authScope = 'anon';
+        this.token = '';
+        this.api = null;
+        this.whoami.set(null);
+        this.directory.set(null);
+        this.activeRootId.set(null);
+      });
     });
   }
 
@@ -527,10 +528,10 @@ class WebHostRuntime {
 
   async refreshDirectory(): Promise<DirectorySnapshot | null> {
     const api = this.api;
-    const epoch = this.authEpoch;
+    const epoch = this.authRevision();
     if (!api) return null;
     const dir = await api.directory();
-    if (epoch !== this.authEpoch) return null;
+    if (epoch !== this.authRevision()) return null;
     this.directory.set(dir);
     if (!this.activeRootId() && dir.hosts.length > 0) {
       const online = dir.hosts.find((h) => h.online && h.revokedAtMs === null);
@@ -540,7 +541,7 @@ class WebHostRuntime {
   }
 
   async getRpc(rootId: string): Promise<MakaWebRpcClient> {
-    const epoch = this.authEpoch;
+    const epoch = this.authRevision();
     const live = this.liveClients.get(rootId);
     if (live) return live;
     const pending = this.rpcPool.get(rootId);
@@ -550,13 +551,13 @@ class WebHostRuntime {
     const promise = MakaWebRpcClient.connect(api, rootId, {
       origin: this.origin,
       onDisconnect: () => {
-        if (epoch !== this.authEpoch) return;
+        if (epoch !== this.authRevision()) return;
         this.liveClients.delete(rootId);
         this.rpcPool.delete(rootId);
       },
     })
       .then((client) => {
-        if (epoch !== this.authEpoch) {
+        if (epoch !== this.authRevision()) {
           client.close();
           throw new HostOfflineError('disconnected', 'Signed out while connecting.');
         }
@@ -566,7 +567,7 @@ class WebHostRuntime {
         return client;
       })
       .catch((err) => {
-        if (epoch === this.authEpoch) this.rpcPool.delete(rootId);
+        if (epoch === this.authRevision()) this.rpcPool.delete(rootId);
         throw err;
       });
     this.rpcPool.set(rootId, promise);
@@ -688,7 +689,7 @@ class WebHostRuntime {
       utf8Attachments?: Record<string, string>,
     ) => {
       const rootId = resolveRoot();
-      const epoch = this.authEpoch;
+      const epoch = this.authRevision();
       const operationId = randomUuid();
       const rpc = await this.getRpc(rootId);
       const tracked: TrackedHostOperation = {
@@ -707,13 +708,13 @@ class WebHostRuntime {
         requestId: operationId,
         utf8Attachments,
         onPrepared: (reference) => {
-          if (epoch !== this.authEpoch) return;
+          if (epoch !== this.authRevision()) return;
           tracked.reference = reference;
           this.hostOperations.set(operationId, tracked);
         },
         onSettled: (reply, cleanupError, wireCleanupConfirmed, wireCleanupError) => {
           tracked.inFlight = false;
-          if (epoch !== this.authEpoch) return;
+          if (epoch !== this.authRevision()) return;
           tracked.reference = reply.reference ?? tracked.reference;
           tracked.receipt = reply.receipt;
           tracked.outerCleanupError = wireCleanupError;
@@ -744,7 +745,7 @@ class WebHostRuntime {
 
     const pendingFor = (kind: TrackedHostOperationKind) => {
       const rootId = resolveRoot();
-      const epoch = this.authEpoch;
+      const epoch = this.authRevision();
       const out = [];
       for (const item of this.hostOperations.values()) {
         if (item.authEpoch === epoch && item.rootId === rootId && item.kind === kind) {
@@ -756,7 +757,7 @@ class WebHostRuntime {
 
     const recoverFor = async (kind: TrackedHostOperationKind, id: string) => {
       const rootId = resolveRoot();
-      const epoch = this.authEpoch;
+      const epoch = this.authRevision();
       const item = this.hostOperations.get(id);
       if (!item || item.authEpoch !== epoch || item.rootId !== rootId || item.kind !== kind) {
         throw new Error(`Unknown ${kind} operation: ${id}`);
@@ -791,7 +792,7 @@ class WebHostRuntime {
 
     const dismissFor = (kind: TrackedHostOperationKind, id: string) => {
       const item = this.hostOperations.get(id);
-      if (item && item.authEpoch === this.authEpoch && item.kind === kind) {
+      if (item && item.authEpoch === this.authRevision() && item.kind === kind) {
         this.hostOperations.delete(id);
       }
     };
@@ -804,7 +805,7 @@ class WebHostRuntime {
       utf8Attachments?: Record<string, string>,
     ) => {
       const rootId = resolveRoot();
-      const epoch = this.authEpoch;
+      const epoch = this.authRevision();
       const operationId = randomUuid();
       const rpc = await this.getRpc(rootId);
       const tracked: TrackedHostOperation = {
@@ -825,7 +826,7 @@ class WebHostRuntime {
             requestId: operationId,
             utf8Attachments,
             onPrepared: (reference) => {
-              if (epoch !== this.authEpoch) return;
+              if (epoch !== this.authRevision()) return;
               tracked.reference = reference;
               this.hostOperations.set(operationId, tracked);
             },
@@ -834,7 +835,7 @@ class WebHostRuntime {
         tracked.reference = reply.reference ?? tracked.reference;
         tracked.receipt = reply.receipt;
         tracked.outerCleanupError = wireCleanupError;
-        if (epoch === this.authEpoch) {
+        if (epoch === this.authRevision()) {
           if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
             this.hostOperations.delete(operationId);
           } else {
@@ -853,14 +854,14 @@ class WebHostRuntime {
 
     const getOrCreateSessionScope = (sessionId: string) => {
       const rootId = resolveRoot();
-      const scopeEpoch = this.authEpoch;
+      const scopeEpoch = this.authRevision();
       return this.sessionOps.createSessionScope({
         authScope: this.authScope,
         authEpoch: scopeEpoch,
         rootId,
         sessionId,
         getRpc: async () => {
-          if (scopeEpoch !== this.authEpoch) {
+          if (scopeEpoch !== this.authRevision()) {
             throw new HostOfflineError('disconnected', 'Authentication session changed.');
           }
           return this.getRpc(rootId);
@@ -1012,7 +1013,7 @@ class WebHostRuntime {
         method: string,
         input: unknown,
       ) => {
-        const epoch = this.authEpoch;
+        const epoch = this.authRevision();
         const key = `${epoch}:${operationId}`;
         const rpc = await this.getRpc(rootId);
         let record = this.rootWrites.get(key);
@@ -1112,7 +1113,7 @@ class WebHostRuntime {
         }
       },
       rootPendingWrites: async (rootId: string) => {
-        const epoch = this.authEpoch;
+        const epoch = this.authRevision();
         const out = [];
         for (const item of this.rootWrites.values()) {
           if (item.authEpoch === epoch && item.rootId === rootId && !item.settledReply) {

@@ -235,25 +235,42 @@ export function extractAttachmentIds(attachments: readonly DraftAttachmentLike[]
   return ids;
 }
 
+type StoreLifetime = {
+  disposed: boolean;
+  drafts: Map<string, SessionDraftState>;
+  sends: Map<string, TrackedSendOperation>;
+  uploads: Map<string, Map<string, TrackedUploadOperation>>;
+  uploadListeners: Map<string, Set<(operations: TrackedUploadOperation[]) => void>>;
+  uploadClosers: Set<() => void>;
+  hydratedKeys: Set<string>;
+  hydrating: Map<string, Promise<void>>;
+  commitChains: Map<string, Promise<void>>;
+};
+
+function createStoreLifetime(): StoreLifetime {
+  return {
+    disposed: false,
+    drafts: new Map(),
+    sends: new Map(),
+    uploads: new Map(),
+    uploadListeners: new Map(),
+    uploadClosers: new Set(),
+    hydratedKeys: new Set(),
+    hydrating: new Map(),
+    commitChains: new Map(),
+  };
+}
+
 /**
- * Auth-epoch- and root-scoped owner for per-session drafts, send reservations,
+ * Auth-lifetime- and root-scoped owner for per-session drafts, send reservations,
  * unsettled send reconciliation, and browser attachment uploads.
+ * Each auth transition swaps to a fresh isolated StoreLifetime so stale scopes
+ * physically cannot touch the new lifetime's in-memory state.
  */
 export class SessionOperationStore {
-  private readonly drafts = new Map<string, SessionDraftState>();
-  private readonly sends = new Map<string, TrackedSendOperation>();
-  private readonly uploads = new Map<string, Map<string, TrackedUploadOperation>>();
-  private readonly uploadListeners = new Map<
-    string,
-    Set<(operations: TrackedUploadOperation[]) => void>
-  >();
-  private readonly uploadClosers = new Set<() => void>();
-  private readonly hydratedKeys = new Set<string>();
-  private readonly hydrating = new Map<string, Promise<void>>();
-  private readonly commitChains = new Map<string, Promise<void>>();
-  private readonly priorGenerationIo = new Map<string, Promise<void>>();
+  private state: StoreLifetime = createStoreLifetime();
+  private readonly storageKeyIo = new Map<string, Promise<void>>();
   private readonly storage?: OperationStorage;
-  private generation = 0;
 
   constructor(storage?: OperationStorage) {
     this.storage = storage;
@@ -268,73 +285,70 @@ export class SessionOperationStore {
   }
 
   clearAll() {
-    this.generation += 1;
-    for (const [key, chain] of this.commitChains) {
-      const prev = this.priorGenerationIo.get(key);
-      const combined = prev
-        ? Promise.all([prev, chain]).then(
-            () => undefined,
-            () => undefined,
-          )
-        : chain;
-      this.priorGenerationIo.set(key, combined);
-    }
-    this.drafts.clear();
-    this.sends.clear();
-    this.uploads.clear();
-    this.hydratedKeys.clear();
-    this.hydrating.clear();
-    this.commitChains.clear();
-    for (const close of [...this.uploadClosers]) close();
-    this.uploadClosers.clear();
-    this.uploadListeners.clear();
+    const previous = this.state;
+    previous.disposed = true;
+    for (const close of [...previous.uploadClosers]) close();
+    previous.uploadClosers.clear();
+    previous.uploadListeners.clear();
+    this.state = createStoreLifetime();
   }
 
-  private commitForKey<T>(skey: string, action: () => Promise<T>): Promise<T> {
-    const previous = this.commitChains.get(skey) ?? Promise.resolve();
+  private runStorageIo<T>(key: string, action: () => Promise<T>): Promise<T> {
+    const previous = this.storageKeyIo.get(key) ?? Promise.resolve();
     const result = previous.catch(() => {}).then(action);
     const tail = result.then(
       () => undefined,
       () => undefined,
     );
-    this.commitChains.set(skey, tail);
+    this.storageKeyIo.set(key, tail);
     void tail.finally(() => {
-      if (this.commitChains.get(skey) === tail) {
-        this.commitChains.delete(skey);
+      if (this.storageKeyIo.get(key) === tail) {
+        this.storageKeyIo.delete(key);
+      }
+    });
+    return result;
+  }
+
+  private commitForKey<T>(
+    state: StoreLifetime,
+    skey: string,
+    action: () => Promise<T>,
+  ): Promise<T> {
+    const previous = state.commitChains.get(skey) ?? Promise.resolve();
+    const result = previous.catch(() => {}).then(action);
+    const tail = result.then(
+      () => undefined,
+      () => undefined,
+    );
+    state.commitChains.set(skey, tail);
+    void tail.finally(() => {
+      if (state.commitChains.get(skey) === tail) {
+        state.commitChains.delete(skey);
       }
     });
     return result;
   }
 
   private hydrate(
+    state: StoreLifetime,
     authScope: string,
     authEpoch: number,
     rootId: string,
     sessionId: string,
-    expectedGeneration: number,
   ): Promise<void> {
-    if (expectedGeneration !== this.generation) {
+    if (state.disposed) {
       return Promise.reject(
         new HostOfflineError('disconnected', 'Authentication session changed.'),
       );
     }
     const skey = this.scopeKey(authScope, rootId, sessionId);
-    if (this.hydratedKeys.has(skey) || !this.storage) return Promise.resolve();
-    const existing = this.hydrating.get(skey);
+    if (state.hydratedKeys.has(skey) || !this.storage) return Promise.resolve();
+    const existing = state.hydrating.get(skey);
     if (existing) return existing;
+    const key = this.storageKey(authScope, rootId, sessionId);
     const promise = (async () => {
-      const prior = this.priorGenerationIo.get(skey);
-      if (prior) {
-        await prior;
-        if (this.priorGenerationIo.get(skey) === prior) {
-          this.priorGenerationIo.delete(skey);
-        }
-      }
-      if (expectedGeneration !== this.generation) {
-        throw new HostOfflineError('disconnected', 'Authentication session changed.');
-      }
-      const raw = await this.storage!.get(this.storageKey(authScope, rootId, sessionId));
-      if (expectedGeneration !== this.generation) {
+      const raw = await this.runStorageIo(key, () => this.storage!.get(key));
+      if (state.disposed) {
         throw new HostOfflineError('disconnected', 'Authentication session changed.');
       }
       if (raw) {
@@ -342,8 +356,8 @@ export class SessionOperationStore {
           draft?: SessionDraftState;
           sends?: TrackedSendOperation[];
         };
-        if (parsed.draft && !this.drafts.has(skey)) {
-          this.drafts.set(skey, {
+        if (parsed.draft && !state.drafts.has(skey)) {
+          state.drafts.set(skey, {
             revision: typeof parsed.draft.revision === 'number' ? parsed.draft.revision : 0,
             text: typeof parsed.draft.text === 'string' ? parsed.draft.text : '',
             attachments: Array.isArray(parsed.draft.attachments) ? parsed.draft.attachments : [],
@@ -363,19 +377,19 @@ export class SessionOperationStore {
         }
         if (Array.isArray(parsed.sends)) {
           for (const item of parsed.sends) {
-            if (item && typeof item.id === 'string' && !this.sends.has(item.id)) {
-              this.sends.set(item.id, { ...item, authEpoch });
+            if (item && typeof item.id === 'string' && !state.sends.has(item.id)) {
+              state.sends.set(item.id, { ...item, authEpoch });
             }
           }
         }
       }
-      this.hydratedKeys.add(skey);
+      state.hydratedKeys.add(skey);
     })().finally(() => {
-      if (this.hydrating.get(skey) === promise) {
-        this.hydrating.delete(skey);
+      if (state.hydrating.get(skey) === promise) {
+        state.hydrating.delete(skey);
       }
     });
-    this.hydrating.set(skey, promise);
+    state.hydrating.set(skey, promise);
     return promise;
   }
 
@@ -401,26 +415,27 @@ export class SessionOperationStore {
   ): Promise<void> {
     if (!this.storage) return;
     const key = this.storageKey(authScope, rootId, sessionId);
-    if (this.isDraftEmpty(draft) && sends.length === 0) {
-      await this.storage.remove(key);
-      return;
-    }
-    await this.storage.set(key, JSON.stringify({ draft, sends }));
+    await this.runStorageIo(key, () =>
+      this.isDraftEmpty(draft) && sends.length === 0
+        ? this.storage!.remove(key)
+        : this.storage!.set(key, JSON.stringify({ draft, sends })),
+    );
   }
 
-  private getOrInitDraft(skey: string): SessionDraftState {
-    let draft = this.drafts.get(skey);
+  private getOrInitDraft(state: StoreLifetime, skey: string): SessionDraftState {
+    let draft = state.drafts.get(skey);
     if (!draft) {
       draft = { revision: 0, text: '', attachments: [], quotes: [] };
-      this.drafts.set(skey, draft);
+      state.drafts.set(skey, draft);
     }
     return draft;
   }
 
-  private notifyUploads(skey: string) {
-    const map = this.uploads.get(skey);
+  private notifyUploads(state: StoreLifetime, skey: string) {
+    if (state.disposed) return;
+    const map = state.uploads.get(skey);
     const list = map ? [...map.values()] : [];
-    const listeners = this.uploadListeners.get(skey);
+    const listeners = state.uploadListeners.get(skey);
     if (!listeners) return;
     for (const listener of listeners) {
       listener(list);
@@ -435,18 +450,18 @@ export class SessionOperationStore {
     getRpc: () => Promise<SessionRpcAdapter>;
   }) {
     const { authScope, authEpoch, rootId, sessionId, getRpc } = params;
-    const scopeGeneration = this.generation;
+    const state = this.state;
     const skey = this.scopeKey(authScope, rootId, sessionId);
 
     const assertLiveScope = () => {
-      if (scopeGeneration !== this.generation) {
+      if (state.disposed) {
         throw new HostOfflineError('disconnected', 'Authentication session changed.');
       }
     };
 
     const hydrateScope = async () => {
       assertLiveScope();
-      await this.hydrate(authScope, authEpoch, rootId, sessionId, scopeGeneration);
+      await this.hydrate(state, authScope, authEpoch, rootId, sessionId);
       assertLiveScope();
     };
 
@@ -470,16 +485,14 @@ export class SessionOperationStore {
 
     const commitScope = async <T>(action: () => Promise<T>): Promise<T> => {
       assertLiveScope();
-      return this.commitForKey(skey, async () => {
-        assertLiveScope();
+      return this.commitForKey(state, skey, async () => {
         await hydrateScope();
-        assertLiveScope();
         return action();
       });
     };
 
     const pendingList = (): TrackedSendOperation[] =>
-      [...this.sends.values()].filter(
+      [...state.sends.values()].filter(
         (item) =>
           item.authEpoch === authEpoch &&
           item.rootId === rootId &&
@@ -529,7 +542,7 @@ export class SessionOperationStore {
       },
     ): Promise<void> =>
       commitScope(async () => {
-        const current = this.sends.get(opId);
+        const current = state.sends.get(opId);
         if (
           !current ||
           current.authEpoch !== authEpoch ||
@@ -544,11 +557,11 @@ export class SessionOperationStore {
           .filter(
             (item): item is TrackedSendOperation => item !== null && item.status !== 'settled',
           );
-        await persistAndPublish(this.drafts.get(skey), nextSends, () => {
+        await persistAndPublish(state.drafts.get(skey), nextSends, () => {
           if (!next || next.status === 'settled') {
-            this.sends.delete(opId);
+            state.sends.delete(opId);
           } else {
-            this.sends.set(opId, next);
+            state.sends.set(opId, next);
           }
         });
       });
@@ -621,14 +634,14 @@ export class SessionOperationStore {
       loadDraft: async () => {
         await hydrateScope();
         assertLiveScope();
-        const existing = this.drafts.get(skey);
+        const existing = state.drafts.get(skey);
         return existing
           ? cloneDraft(existing)
           : { revision: 0, text: '', attachments: [], quotes: [] };
       },
       saveDraft: (expectedRevision: number, edit: Record<string, unknown>) =>
         commitScope(async () => {
-          const cur = this.getOrInitDraft(skey);
+          const cur = this.getOrInitDraft(state, skey);
           if (expectedRevision !== cur.revision) {
             throw new Error(
               `Draft revision conflict: expected ${expectedRevision}, actual ${cur.revision}`,
@@ -663,15 +676,15 @@ export class SessionOperationStore {
             consumed: false,
           };
           await persistAndPublish(next, pendingList(), () => {
-            this.drafts.set(skey, next);
+            state.drafts.set(skey, next);
             if (settledUploads.length > 0) {
-              const uploadMap = this.uploads.get(skey);
+              const uploadMap = state.uploads.get(skey);
               if (uploadMap) {
                 let removed = false;
                 for (const uploadId of settledUploads) {
                   if (uploadMap.delete(uploadId)) removed = true;
                 }
-                if (removed) this.notifyUploads(skey);
+                if (removed) this.notifyUploads(state, skey);
               }
             }
           });
@@ -679,7 +692,7 @@ export class SessionOperationStore {
         }),
       reserveSend: (expectedRevision: number, selection: Record<string, unknown>) =>
         commitScope(async () => {
-          const cur = this.getOrInitDraft(skey);
+          const cur = this.getOrInitDraft(state, skey);
           if (expectedRevision !== cur.revision) {
             throw new Error(
               `Draft revision conflict: expected ${expectedRevision}, actual ${cur.revision}`,
@@ -720,14 +733,14 @@ export class SessionOperationStore {
             consumed: true,
           };
           await persistAndPublish(clearedDraft, [...pendingList(), record], () => {
-            this.sends.set(opId, record);
-            this.drafts.set(skey, clearedDraft);
+            state.sends.set(opId, record);
+            state.drafts.set(skey, clearedDraft);
           });
           return opId;
         }),
       confirmSend: async (opId: string) => {
         await hydrateScope();
-        const record = this.sends.get(opId);
+        const record = state.sends.get(opId);
         if (
           !record ||
           record.authEpoch !== authEpoch ||
@@ -851,7 +864,7 @@ export class SessionOperationStore {
       },
       retrySend: async (opId: string, selection: Record<string, unknown>) => {
         await hydrateScope();
-        const initial = this.sends.get(opId);
+        const initial = state.sends.get(opId);
         if (
           !initial ||
           initial.authEpoch !== authEpoch ||
@@ -881,7 +894,7 @@ export class SessionOperationStore {
           }
         }
         return commitScope(async () => {
-          const prev = this.sends.get(opId);
+          const prev = state.sends.get(opId);
           if (
             !prev ||
             prev.authEpoch !== authEpoch ||
@@ -911,16 +924,16 @@ export class SessionOperationStore {
             createdAt: Date.now(),
           };
           const nextSends = [...pendingList().filter((item) => item.id !== opId), nextRecord];
-          await persistAndPublish(this.drafts.get(skey), nextSends, () => {
-            this.sends.delete(opId);
-            this.sends.set(newId, nextRecord);
+          await persistAndPublish(state.drafts.get(skey), nextSends, () => {
+            state.sends.delete(opId);
+            state.sends.set(newId, nextRecord);
           });
           return newId;
         });
       },
       restoreSend: (opId: string, expectedRevision: number) =>
         commitScope(async () => {
-          const record = this.sends.get(opId);
+          const record = state.sends.get(opId);
           if (
             !record ||
             record.authEpoch !== authEpoch ||
@@ -929,7 +942,7 @@ export class SessionOperationStore {
           ) {
             throw new Error(`Unknown send operation: ${opId}`);
           }
-          const cur = this.getOrInitDraft(skey);
+          const cur = this.getOrInitDraft(state, skey);
           if (expectedRevision !== cur.revision) {
             throw new Error(
               `Draft revision conflict: expected ${expectedRevision}, actual ${cur.revision}`,
@@ -988,14 +1001,14 @@ export class SessionOperationStore {
           };
           const nextSends = pendingList().filter((item) => item.id !== opId);
           await persistAndPublish(restored, nextSends, () => {
-            this.drafts.set(skey, restored);
-            this.sends.delete(opId);
+            state.drafts.set(skey, restored);
+            state.sends.delete(opId);
           });
           return cloneDraft(restored);
         }),
       dismissSend: (opId: string) =>
         commitScope(async () => {
-          const record = this.sends.get(opId);
+          const record = state.sends.get(opId);
           if (
             record &&
             record.authEpoch === authEpoch &&
@@ -1003,14 +1016,14 @@ export class SessionOperationStore {
             record.sessionId === sessionId
           ) {
             const nextSends = pendingList().filter((item) => item.id !== opId);
-            await persistAndPublish(this.drafts.get(skey), nextSends, () => {
-              this.sends.delete(opId);
+            await persistAndPublish(state.drafts.get(skey), nextSends, () => {
+              state.sends.delete(opId);
             });
           }
         }),
       sendDelivery: async (opId: string) => {
         await hydrateScope();
-        const record = this.sends.get(opId);
+        const record = state.sends.get(opId);
         if (!record) return 'unknown';
         const queued = queuedSendInfo(record);
         if (!queued) {
@@ -1021,7 +1034,7 @@ export class SessionOperationStore {
       },
       recover: async (opId: string) => {
         await hydrateScope();
-        const record = this.sends.get(opId);
+        const record = state.sends.get(opId);
         if (
           !record ||
           record.authEpoch !== authEpoch ||
@@ -1039,7 +1052,7 @@ export class SessionOperationStore {
       },
       abandonUnprepared: (opId: string) =>
         commitScope(async () => {
-          const record = this.sends.get(opId);
+          const record = state.sends.get(opId);
           if (
             !record ||
             record.authEpoch !== authEpoch ||
@@ -1060,19 +1073,19 @@ export class SessionOperationStore {
             status: 'abandoned',
           };
           const nextSends = pendingList().map((item) => (item.id === opId ? updated : item));
-          await persistAndPublish(this.drafts.get(skey), nextSends, () => {
-            this.sends.set(opId, updated);
+          await persistAndPublish(state.drafts.get(skey), nextSends, () => {
+            state.sends.set(opId, updated);
           });
           return toClientSendOperation(updated);
         }),
       findUpload: async (opId: string) => {
         assertLiveScope();
-        const op = this.uploads.get(skey)?.get(opId);
+        const op = state.uploads.get(skey)?.get(opId);
         return op ? { ...op } : null;
       },
       recoverUpload: async (opId: string) => {
         assertLiveScope();
-        const op = this.uploads.get(skey)?.get(opId);
+        const op = state.uploads.get(skey)?.get(opId);
         if (!op) throw new Error(`Unknown upload operation: ${opId}`);
         if (op.reference !== undefined && !op.receipt) {
           const rpc = await getLiveRpc();
@@ -1080,21 +1093,21 @@ export class SessionOperationStore {
           assertLiveScope();
           if (observed && observed.receipt.kind !== 'not_recorded') {
             op.receipt = observed.receipt;
-            this.notifyUploads(skey);
+            this.notifyUploads(state, skey);
           }
         }
         return op;
       },
       abandonUpload: async (opId: string) => {
         assertLiveScope();
-        const op = this.uploads.get(skey)?.get(opId);
+        const op = state.uploads.get(skey)?.get(opId);
         if (!op) throw new Error(`Unknown upload operation: ${opId}`);
         op.abandoned = true;
-        this.notifyUploads(skey);
+        this.notifyUploads(state, skey);
         return op;
       },
       watchUploads: () => {
-        if (scopeGeneration !== this.generation) {
+        if (state.disposed) {
           return {
             next: () => Promise.resolve(null),
             close() {},
@@ -1116,16 +1129,16 @@ export class SessionOperationStore {
           }
         };
 
-        let listeners = this.uploadListeners.get(skey);
+        let listeners = state.uploadListeners.get(skey);
         if (!listeners) {
           listeners = new Set();
-          this.uploadListeners.set(skey, listeners);
+          state.uploadListeners.set(skey, listeners);
         }
         const closeWatcher = () => {
           if (closed) return;
           closed = true;
           listeners?.delete(push);
-          this.uploadClosers.delete(closeWatcher);
+          state.uploadClosers.delete(closeWatcher);
           if (waiter) {
             const resolve = waiter;
             waiter = null;
@@ -1133,9 +1146,9 @@ export class SessionOperationStore {
           }
         };
         listeners.add(push);
-        this.uploadClosers.add(closeWatcher);
+        state.uploadClosers.add(closeWatcher);
         // Emit initial snapshot so attachmentDraft exits its restoring state.
-        const current = this.uploads.get(skey);
+        const current = state.uploads.get(skey);
         push(current ? [...current.values()] : []);
 
         return {
@@ -1151,10 +1164,10 @@ export class SessionOperationStore {
       },
       uploadBrowserFiles: async (files: PickedBrowserFile[], onStatus?: UploadStatusCallback) => {
         assertLiveScope();
-        let map = this.uploads.get(skey);
+        let map = state.uploads.get(skey);
         if (!map) {
           map = new Map();
-          this.uploads.set(skey, map);
+          state.uploads.set(skey, map);
         }
         const results: MutationOperationReply[] = [];
         let firstError: unknown = null;
@@ -1173,7 +1186,7 @@ export class SessionOperationStore {
             abandoned: false,
           };
           map.set(opId, op);
-          this.notifyUploads(skey);
+          this.notifyUploads(state, skey);
           onStatus?.({ kind: 'reading', operationId: opId, name: file.name });
           onStatus?.({ kind: 'uploading', operationId: opId, name: file.name });
           try {
@@ -1194,16 +1207,16 @@ export class SessionOperationStore {
             assertLiveScope();
             op.reference = reply.reference ?? op.reference;
             op.receipt = reply.receipt;
-            this.notifyUploads(skey);
+            this.notifyUploads(state, skey);
             onStatus?.({ kind: 'complete', operationId: opId, name: file.name });
             results.push(reply);
           } catch (cause) {
-            if (scopeGeneration !== this.generation) throw cause;
+            if (state.disposed) throw cause;
             const msg = cause instanceof Error ? cause.message : String(cause);
             if (cause instanceof HostMutationRejectedError && op.reference === undefined) {
               op.abandoned = true;
             }
-            this.notifyUploads(skey);
+            this.notifyUploads(state, skey);
             onStatus?.({ kind: 'failed', operationId: opId, name: file.name, error: msg });
             if (firstError === null) firstError = cause;
           }
