@@ -20,6 +20,7 @@
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { join, relative, resolve } from 'node:path';
+import { transformSync } from 'esbuild';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const SCAN_DIRS = [
@@ -51,146 +52,30 @@ function walk(dir, files = []) {
   return files;
 }
 
-/**
- * Lightweight JS/TS lexer that yields identifier, string, and punctuation tokens
- * while skipping comments and template literal bodies.
- */
-function tokenize(source) {
-  const tokens = [];
-  const n = source.length;
-  let i = 0;
-
-  function skipQuoted(quote) {
-    const start = i + 1;
-    i++;
-    while (i < n) {
-      if (source[i] === '\\') {
-        i += 2;
-        continue;
-      }
-      if (source[i] === '\n') {
-        return source.slice(start, i);
-      }
-      if (source[i] === quote) {
-        const value = source.slice(start, i);
-        i++;
-        return value;
-      }
-      i++;
-    }
-    return source.slice(start);
-  }
-
-  function skipTemplate() {
-    i++;
-    while (i < n) {
-      if (source[i] === '\\') {
-        i += 2;
-        continue;
-      }
-      if (source[i] === '`') {
-        i++;
-        return;
-      }
-      i++;
-    }
-  }
-
-  while (i < n) {
-    const c = source[i];
-    if (c === ' ' || c === '\t' || c === '\r' || c === '\n') {
-      i++;
-      continue;
-    }
-    if (c === '/' && source[i + 1] === '/') {
-      i += 2;
-      while (i < n && source[i] !== '\n') i++;
-      continue;
-    }
-    if (c === '/' && source[i + 1] === '*') {
-      i += 2;
-      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++;
-      i += 2;
-      continue;
-    }
-    if (c === "'" || c === '"') {
-      tokens.push({ kind: 'string', value: skipQuoted(c) });
-      continue;
-    }
-    if (c === '`') {
-      skipTemplate();
-      tokens.push({ kind: 'template', value: '' });
-      continue;
-    }
-    if (/[A-Za-z_$]/u.test(c)) {
-      const start = i;
-      i++;
-      while (i < n && /[\w$]/u.test(source[i])) i++;
-      tokens.push({ kind: 'ident', value: source.slice(start, i) });
-      continue;
-    }
-    tokens.push({ kind: 'punct', value: c });
-    i++;
-  }
-  return tokens;
-}
+// With comments stripped, template literals lowered, JSX transformed, and
+// verbatimModuleSyntax enabled, esbuild emits real value imports as canonical
+// top-level `import ... from "nsh/base";` statements starting at column 0.
+const EMITTED_IMPORT_RE =
+  /^import\s+(?:[A-Za-z_$][\w$]*\s*,\s*)?\{([^}]*)\}\s*from\s*"nsh\/base";$/gmu;
 
 /** Returns true if the source has a value `import` declaration pulling `Button` from `nsh/base`. */
-export function hasBareButtonImport(source) {
-  const tokens = tokenize(source);
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i];
-    if (tok.kind !== 'ident' || tok.value !== 'import') continue;
-    // Ignore member access like `foo.import`.
-    if (i > 0 && tokens[i - 1].kind === 'punct' && tokens[i - 1].value === '.') continue;
-
-    let j = i + 1;
-    // Skip `import type { ... }`
-    if (tokens[j]?.kind === 'ident' && tokens[j].value === 'type') continue;
-    // Optional default import before named clause: `import Default, { ... }`
-    if (
-      tokens[j]?.kind === 'ident' &&
-      tokens[j + 1]?.kind === 'punct' &&
-      tokens[j + 1].value === ','
-    ) {
-      j += 2;
-    }
-    if (tokens[j]?.kind !== 'punct' || tokens[j].value !== '{') continue;
-    j++;
-
-    let importsButton = false;
-    while (j < tokens.length && !(tokens[j].kind === 'punct' && tokens[j].value === '}')) {
-      // Skip `type Foo` specifier
-      if (
-        tokens[j].kind === 'ident' &&
-        tokens[j].value === 'type' &&
-        tokens[j + 1]?.kind === 'ident' &&
-        tokens[j + 1].value !== 'as'
-      ) {
-        j += 2;
-      } else if (tokens[j].kind === 'ident') {
-        if (tokens[j].value === 'Button') importsButton = true;
-        j++;
-      } else {
-        j++;
-        continue;
-      }
-      // Optional `as Alias`
-      if (
-        tokens[j]?.kind === 'ident' &&
-        tokens[j].value === 'as' &&
-        tokens[j + 1]?.kind === 'ident'
-      ) {
-        j += 2;
-      }
-      if (tokens[j]?.kind === 'punct' && tokens[j].value === ',') j++;
-    }
-    if (tokens[j]?.kind !== 'punct' || tokens[j].value !== '}') continue;
-    j++;
-    if (tokens[j]?.kind !== 'ident' || tokens[j].value !== 'from') continue;
-    j++;
-    if (tokens[j]?.kind === 'string' && tokens[j].value === 'nsh/base' && importsButton) {
-      return true;
+export function hasBareButtonImport(source, loader = 'tsx') {
+  const { code } = transformSync(source, {
+    loader,
+    format: 'esm',
+    jsx: 'transform',
+    legalComments: 'none',
+    supported: { 'template-literal': false },
+    tsconfigRaw: { compilerOptions: { verbatimModuleSyntax: true } },
+  });
+  for (const match of code.matchAll(EMITTED_IMPORT_RE)) {
+    for (const specifier of match[1].split(',')) {
+      const imported = specifier
+        .trim()
+        .split(/\s+as\s+/u)[0]
+        ?.trim()
+        .replace(/^['"]|['"]$/gu, '');
+      if (imported === 'Button') return true;
     }
   }
   return false;
@@ -202,7 +87,9 @@ export function findViolations(repoRoot = root) {
     for (const file of walk(join(repoRoot, dir))) {
       const rel = relative(repoRoot, file).replace(/\\/gu, '/');
       if (ALLOWED.has(rel)) continue;
-      if (hasBareButtonImport(readFileSync(file, 'utf8'))) violations.push(rel);
+      const source = readFileSync(file, 'utf8');
+      const loader = file.endsWith('.tsx') ? 'tsx' : 'ts';
+      if (hasBareButtonImport(source, loader)) violations.push(rel);
     }
   }
   return violations;
