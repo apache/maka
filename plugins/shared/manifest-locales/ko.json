@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "대화",
   "pkg.maka.dictation.description": "macOS의 빠른 도구에서 음성으로 검색하거나 질문합니다.",
   "pkg.maka.dictation.displayName": "받아쓰기",
-  "pkg.maka.file-search.description": "macOS의 빠른 실행기에서 \"파일\" 또는 f와 이름을 입력해 선택한 폴더에서 파일을 찾습니다.",
+  "pkg.maka.file-search.description": "macOS 및 Windows의 빠른 실행기에서 \"파일\" 또는 f와 이름을 입력해 선택한 폴더에서 파일을 찾습니다.",
   "pkg.maka.file-search.displayName": "파일 검색",
   "pkg.maka.quick-library.description": "설정에서 관리하는 스니펫, 메모, 링크를 빠른 실행기에서 바로 검색합니다.",
   "pkg.maka.quick-library.displayName": "빠른 라이브러리",

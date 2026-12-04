@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "会話",
   "pkg.maka.dictation.description": "macOS のクイックツールに話しかけて、検索や質問を入力します。",
   "pkg.maka.dictation.displayName": "音声入力",
-  "pkg.maka.file-search.description": "macOS のクイックランチャーで「ファイル」または f に続けて名前を入力し、選択したフォルダー内のファイルを検索します。",
+  "pkg.maka.file-search.description": "macOS または Windows のクイックランチャーで「ファイル」または f に続けて名前を入力し、選択したフォルダー内のファイルを検索します。",
   "pkg.maka.file-search.displayName": "ファイル検索",
   "pkg.maka.quick-library.description": "設定で管理するスニペット、メモ、リンクをクイックランチャーからすぐに検索できます。",
   "pkg.maka.quick-library.displayName": "クイックライブラリ",

@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "對話",
   "pkg.maka.dictation.description": "在 macOS 快捷面板中說話，輸入搜尋詞或問題。",
   "pkg.maka.dictation.displayName": "語音聽寫",
-  "pkg.maka.file-search.description": "在 macOS 的快速啟動器輸入「檔案」或 f 加名稱，尋找所選目錄中的檔案。",
+  "pkg.maka.file-search.description": "在 macOS 和 Windows 的快速啟動器輸入「檔案」或 f 加名稱，尋找所選目錄中的檔案。",
   "pkg.maka.file-search.displayName": "檔案搜尋",
   "pkg.maka.quick-library.description": "在設定裡管理片段、筆記和連結，在快速啟動器裡隨時搜尋。",
   "pkg.maka.quick-library.displayName": "快速資料",

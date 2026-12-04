@@ -65,6 +65,22 @@ use uuid::Uuid;
 const AGENT: &str = "agent";
 const EDITOR: &str = "composer";
 
+fn absolute_local_path(path: String) -> Result<String, String> {
+    if std::path::Path::new(&path).is_absolute() {
+        Ok(path)
+    } else {
+        Err("Expected an absolute local path.".into())
+    }
+}
+
+#[test]
+fn local_actions_require_absolute_paths() {
+    for path in ["relative.txt", "https://example.org", ""] {
+        assert!(absolute_local_path(path.into()).is_err());
+    }
+    assert!(absolute_local_path(std::env::temp_dir().display().to_string()).is_ok());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HostFilesystem {
     Native,
@@ -1075,6 +1091,17 @@ impl ApplicationHost {
         execute(owner, quick_tools::search_file_names(query)).await
     }
 
+    pub async fn file_search_folders(this: Instance<Self>) -> Result<Vec<String>, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, async {
+            tokio::task::spawn_blocking(file_search::personal_folders)
+                .await
+                .map_err(|err| err.to_string())
+        })
+        .await
+    }
+
     pub async fn scoped_file_search(
         this: Instance<Self>,
         query: String,
@@ -1141,9 +1168,13 @@ impl ApplicationHost {
     }
 
     pub async fn open_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
-        let owner = this.with(|host| host.owner.clone());
         drop(this);
-        execute(owner, quick_tools::open_local_path(path)).await
+        nsh_core::element::open_path(absolute_local_path(path)?).await
+    }
+
+    pub async fn reveal_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
+        drop(this);
+        nsh_core::element::reveal_path(absolute_local_path(path)?).await
     }
 
     pub async fn clipboard_text_change(

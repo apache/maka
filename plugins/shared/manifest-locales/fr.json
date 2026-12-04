@@ -51,7 +51,7 @@
   "pkg.maka.conversations.displayName": "Conversations",
   "pkg.maka.dictation.description": "Parlez dans Outils rapides pour effectuer une recherche ou poser une question sur macOS.",
   "pkg.maka.dictation.displayName": "Dictée vocale",
-  "pkg.maka.file-search.description": "Saisissez « f » ou « fichier » suivi d’un nom dans le lanceur rapide pour rechercher des fichiers dans vos dossiers sélectionnés sur macOS.",
+  "pkg.maka.file-search.description": "Saisissez « f » ou « fichier » suivi d’un nom dans le lanceur rapide pour rechercher des fichiers dans vos dossiers sélectionnés sur macOS et Windows.",
   "pkg.maka.file-search.displayName": "Recherche de fichiers",
   "pkg.maka.quick-library.description": "Des extraits, notes et liens gérés dans les Paramètres, accessibles en une recherche depuis le lanceur rapide.",
   "pkg.maka.quick-library.displayName": "Bibliothèque rapide",
