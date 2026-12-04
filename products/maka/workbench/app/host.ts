@@ -204,6 +204,8 @@ export function createHost(application: UiHost) {
       ? (uri: string) => nativeResolveImageUri(uri)
       : undefined,
     markdownSource,
+    revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
+      nativeHost.revealWorkspaceFile(sessionId, path),
     openBrowser: (target: string) => nativeHost.openBrowser(target),
     async openLink(target: string, sessionId: string) {
       const source = await markdownSource(sessionId, target);

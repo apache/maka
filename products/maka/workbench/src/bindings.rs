@@ -1321,6 +1321,44 @@ impl ApplicationHost {
         .await
     }
 
+    pub async fn reveal_workspace_file(
+        this: Instance<Self>,
+        session_id: String,
+        path: JsonValue,
+    ) -> Result<(), String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        if owner.filesystem != HostFilesystem::Native {
+            return Err("Requires local Host".into());
+        }
+        let path = execute(owner.clone(), async move {
+            let client = source.resolve(&owner).await?;
+            if !client.is_local_owner().await || client.source().state_domain != owner.local_root_id
+            {
+                return Err("Requires local Host".into());
+            }
+            // A UI import with a matching schema is not authority over the local filesystem.
+            let bound = client.describe(AGENT).await?;
+            let original = owner.client().describe(AGENT).await?;
+            if bound.provider != original.provider || bound.export != original.export {
+                return Err("Reveal requires the local workspace service".into());
+            }
+            require_contract(AGENT, "resolveRevealTarget", &bound.contract)?;
+            let target = client
+                .query(
+                    AGENT,
+                    "resolveRevealTarget",
+                    serde_json::json!({
+                        "sessionId": session_id, "path": path
+                    }),
+                )
+                .await?;
+            serde_json::from_value::<String>(target).map_err(|_| "Invalid reveal target".into())
+        })
+        .await?;
+        nsh_core::element::reveal_path(path).await
+    }
+
     pub async fn open_browser(this: Instance<Self>, target: String) -> Result<(), String> {
         let owner = this.with(|host| host.owner.clone());
         drop(this);

@@ -94,6 +94,8 @@ export function errorText(reason: unknown, fallback: MessageKey, values?: UiText
     case 'client journal still has active preparation':
     case 'client operation ended before dispatch':
       return '';
+    case 'agent_reveal_missing':
+      return message('This file no longer exists.');
     case 'agent_files_private':
       return message('This conversation cannot read that path.');
     case 'files_hard_link':
