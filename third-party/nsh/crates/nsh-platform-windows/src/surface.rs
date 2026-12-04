@@ -284,6 +284,7 @@ pub(crate) struct Surface {
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
     /// Videos, web views and registered native components.
     pub(crate) native: crate::native::NativeState,
+    pub(crate) window_modifiers: std::cell::OnceCell<crate::WindowModifiers>,
     /// The app's keyboard shortcuts ([`crate::keymap`]).
     pub(crate) keymap: crate::keymap::KeymapState,
     /// Hosted items drawn by the last frame ([`Hosted::placed`]).
@@ -386,6 +387,7 @@ impl Surface {
             image_cache: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
+            window_modifiers: Default::default(),
             keymap: Default::default(),
             placed: RefCell::default(),
             composition: RefCell::default(),

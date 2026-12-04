@@ -188,9 +188,13 @@ fn run(
         .take_requests();
     carry_out(requests, &runtime);
     refuse_reloads(reloading, runtime.handle());
-    let result = run_app_with_config(shell.attach(config), window_options(), move |is_active| {
-        active.send_replace(is_active);
-    });
+    let result = run_app_with_config(
+        shell.attach(config),
+        window_options(&shell),
+        move |is_active| {
+            active.send_replace(is_active);
+        },
+    );
     updater_exit.wait_for_in_flight_swap();
     if !*updating_rx.borrow() {
         runtime.block_on(host::quit(bindings));
@@ -216,6 +220,7 @@ pub(crate) fn run_wsl(
     } = first;
     let (active, foreground) = watch::channel(false);
     let (shell, requests) = Shell::new(foreground);
+    let options = window_options(&shell);
     let Requests {
         exits,
         mut folders,
@@ -252,7 +257,7 @@ pub(crate) fn run_wsl(
         closed_rx,
         runtime.handle().clone(),
     ));
-    let result = run_app_with_config(initial, window_options(), move |is_active| {
+    let result = run_app_with_config(initial, options, move |is_active| {
         active.send_replace(is_active);
     });
     // Only reached if the Direct2D UI thread failed to start; normal shutdown exits
@@ -267,10 +272,30 @@ pub(crate) fn run_wsl(
     }
 }
 
-fn window_options() -> AppOptions {
+fn launcher_ctrl_transition(
+    held: &std::sync::atomic::AtomicBool,
+    keys: nsh_core::keymap::Modifiers,
+) -> Option<bool> {
+    let next = keys.ctrl && !(keys.alt || keys.shift || keys.cmd);
+    (held.swap(next, std::sync::atomic::Ordering::AcqRel) != next).then_some(next)
+}
+
+fn window_options(shell: &Shell) -> AppOptions {
+    let held = shell.launcher_ctrl.clone();
+    let events = shell.events.clone();
     let components = nsh_platform_windows::Components::default();
     crate::screenshot_windows::stage::register(&components);
     AppOptions {
+        window_modifiers: Some(nsh_platform_windows::WindowModifiers {
+            id: "quick-launcher".into(),
+            changed: std::sync::Arc::new(move |keys| {
+                if let Some(next) = launcher_ctrl_transition(&held, keys)
+                    && let Some(host) = events.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+                {
+                    let _ = host.send("quickLauncher.commandChanged", JsonValue::Bool(next));
+                }
+            }),
+        }),
         components,
         app_id: APP_ID.into(),
         title: TITLE.into(),
@@ -518,6 +543,41 @@ mod tests {
     use super::*;
 
     const WM_CLOSE: u32 = 0x0010;
+
+    #[test]
+    fn launcher_snapshot_requires_control_alone() {
+        use nsh_core::keymap::Modifiers;
+        use std::sync::atomic::Ordering;
+        let (_, foreground) = watch::channel(false);
+        let (shell, _) = Shell::new(foreground);
+        let observer = window_options(&shell).window_modifiers.unwrap();
+        let ctrl = Modifiers {
+            ctrl: true,
+            ..Default::default()
+        };
+        let held = Default::default();
+        assert_eq!(launcher_ctrl_transition(&held, ctrl), Some(true));
+        assert_eq!(launcher_ctrl_transition(&held, ctrl), None);
+        assert_eq!(
+            launcher_ctrl_transition(&held, Modifiers::default()),
+            Some(false)
+        );
+        assert_eq!(launcher_ctrl_transition(&held, Modifiers::default()), None);
+        for other in [
+            Modifiers { alt: true, ..ctrl },
+            Modifiers {
+                shift: true,
+                ..ctrl
+            },
+            Modifiers { cmd: true, ..ctrl },
+            Modifiers::default(),
+        ] {
+            (observer.changed)(ctrl);
+            assert!(shell.launcher_ctrl.load(Ordering::Acquire));
+            (observer.changed)(other);
+            assert!(!shell.launcher_ctrl.load(Ordering::Acquire));
+        }
+    }
 
     #[component]
     fn WorkbenchChrome() -> impl IntoElement {

@@ -45,7 +45,7 @@ use windows::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForWindow},
             Input::{
                 KeyboardAndMouse::{
-                    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
+                    GetAsyncKeyState, GetFocus, GetKeyState, ReleaseCapture, SetCapture, SetFocus,
                     VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON,
                     VK_RWIN, VK_SHIFT, VK_XBUTTON1, VK_XBUTTON2,
                 },
@@ -109,6 +109,7 @@ const DISPATCH_CLASS: PCWSTR = w!("NshDispatcher");
 
 /// What a window's `GWLP_USERDATA` points to.
 struct WindowData {
+    modifier_observer: std::cell::OnceCell<crate::WindowModifiers>,
     surface: Weak<Surface>,
     /// Closing it ends the message loop when it is the last one.
     top_level: bool,
@@ -244,6 +245,7 @@ pub(crate) fn create(
 ) -> windows::core::Result<HWND> {
     register_classes();
     let data = Box::new(WindowData {
+        modifier_observer: Default::default(),
         surface: Rc::downgrade(surface),
         top_level: parent.is_none(),
         tracking: Cell::new(crate::chrome::Tracking::default()),
@@ -353,6 +355,7 @@ pub(crate) fn create_app_window(
         ex |= WS_EX_NOREDIRECTIONBITMAP.0;
     }
     let data = Box::new(WindowData {
+        modifier_observer: Default::default(),
         surface: Rc::downgrade(surface),
         top_level: false,
         tracking: Cell::new(crate::chrome::Tracking::default()),
@@ -1049,6 +1052,12 @@ fn key_event(msg: u32, wparam: WPARAM, lparam: LPARAM) -> KeyEvent {
     }
 }
 
+pub(crate) fn observe_modifiers(hwnd: HWND, observer: crate::WindowModifiers) {
+    if let Some(data) = data(hwnd) {
+        let _ = data.modifier_observer.set(observer);
+    }
+}
+
 /// The modifiers held now.
 pub(crate) fn modifiers() -> Modifiers {
     // SAFETY: plain state queries.
@@ -1059,6 +1068,38 @@ pub(crate) fn modifiers() -> Modifiers {
         alt: down(VK_MENU.0),
         meta: down(VK_LWIN.0) || down(VK_RWIN.0),
     }
+}
+
+/// Hints describe the keyboard now, rather than the state of one queued key
+/// message (notably AltGr's synthetic Ctrl down followed by right Alt down).
+fn observed_modifiers(
+    msg: u32,
+    key: usize,
+    focused: impl Fn() -> bool,
+    down: impl Fn(VIRTUAL_KEY) -> bool,
+) -> Option<Modifiers> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    };
+    match msg {
+        WM_ACTIVATE if key & 0xffff == 0 => return Some(Modifiers::default()),
+        WM_DESTROY | WM_KILLFOCUS | WM_CANCELMODE | WM_ENTERMENULOOP => {
+            return Some(Modifiers::default());
+        }
+        WM_SHOWWINDOW if key == 0 => return Some(Modifiers::default()),
+        WM_SETFOCUS | WM_EXITMENULOOP if focused() => {}
+        WM_SETFOCUS => return Some(Modifiers::default()),
+        WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP | WM_NSH_KEYDOWN
+        | WM_NSH_SYSKEYDOWN
+            if crate::input::is_modifier(key as u16) && focused() => {}
+        _ => return None,
+    }
+    Some(Modifiers {
+        ctrl: down(VK_CONTROL) || down(VK_LCONTROL) || down(VK_RCONTROL),
+        alt: down(VK_MENU) || down(VK_LMENU) || down(VK_RMENU),
+        shift: down(VK_SHIFT) || down(VK_LSHIFT) || down(VK_RSHIFT),
+        meta: down(VK_LWIN) || down(VK_RWIN),
+    })
 }
 
 /// The [`WindowData`] of `hwnd`, when it is one of this process's windows
@@ -1302,6 +1343,18 @@ fn handle(
 ) -> Option<LRESULT> {
     if surface.testing() && users_pointer(msg) {
         return None;
+    }
+    if let Some(observer) = data.modifier_observer.get() {
+        // SAFETY: read-only queries for a live HWND on its owning thread.
+        let state = observed_modifiers(
+            msg,
+            wparam.0,
+            || unsafe { GetFocus() == hwnd && IsWindowVisible(hwnd).as_bool() },
+            |vk| unsafe { GetAsyncKeyState(i32::from(vk.0)) < 0 },
+        );
+        if let Some(state) = state {
+            (observer.changed)(state.core());
+        }
     }
     // A captured key down, as the thread's hook left it: its characters
     // were never made. Report it and run the key logic as for any other
@@ -2560,6 +2613,43 @@ mod tests {
         }
         // SAFETY: default handling.
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    }
+
+    #[test]
+    fn launcher_modifier_messages_resample_both_sides_and_clear_on_blur_or_hide() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_LCONTROL, VK_RCONTROL, VK_RMENU};
+        let sample = |msg, key, focused, keys: &[VIRTUAL_KEY]| {
+            observed_modifiers(msg, key, || focused, |vk| keys.contains(&vk))
+        };
+        let ctrl = Some(Modifiers {
+            ctrl: true,
+            ..Default::default()
+        });
+        let none = Some(Modifiers::default());
+        let key = usize::from(VK_CONTROL.0);
+        assert_eq!(sample(WM_SETFOCUS, 0, true, &[VK_LCONTROL]), ctrl);
+        assert_eq!(
+            sample(WM_KEYDOWN, key, true, &[VK_LCONTROL, VK_RCONTROL]),
+            ctrl
+        );
+        assert_eq!(sample(WM_KEYUP, key, true, &[VK_RCONTROL]), ctrl);
+        assert_eq!(sample(WM_KEYUP, key, true, &[]), none);
+        assert_eq!(sample(WM_KILLFOCUS, 0, false, &[VK_RCONTROL]), none);
+        assert_eq!(sample(WM_SHOWWINDOW, 0, false, &[VK_RCONTROL]), none);
+        assert_eq!(sample(WM_KEYDOWN, key, false, &[VK_LCONTROL]), None);
+        for msg in [WM_CANCELMODE, WM_ENTERMENULOOP, WM_DESTROY] {
+            assert_eq!(sample(msg, 0, true, &[VK_CONTROL]), none);
+        }
+        assert_eq!(sample(WM_ACTIVATE, 1 << 16, true, &[VK_CONTROL]), none);
+        assert_eq!(sample(WM_ACTIVATE, 1, true, &[]), None);
+        assert_eq!(sample(WM_EXITMENULOOP, 0, true, &[VK_CONTROL]), ctrl);
+        assert_eq!(sample(WM_EXITMENULOOP, 0, false, &[VK_CONTROL]), None);
+        assert_eq!(sample(WM_SETFOCUS, 0, false, &[VK_CONTROL]), none);
+        assert_eq!(sample(WM_SHOWWINDOW, 1, true, &[]), None);
+        assert_eq!(sample(WM_KEYDOWN, 0x41, true, &[VK_CONTROL]), None);
+        assert_eq!(sample(WM_NSH_KEYDOWN, key, true, &[VK_CONTROL]), ctrl);
+        let altgr = sample(WM_KEYDOWN, key, true, &[VK_LCONTROL, VK_RMENU]).unwrap();
+        assert!(altgr.ctrl && altgr.alt);
     }
 
     #[test]
