@@ -51,17 +51,18 @@ struct Frame {
     picture: Arc<Picture>,
     origin: POINT,
     scale: f64,
+    windows: Vec<area::Area>,
     boxes: Arc<OnceLock<Vec<area::Area>>>,
     bitmap: RefCell<Option<ID2D1Bitmap1>>,
 }
 
 impl Frame {
     fn target(&self, at: Pixel) -> Option<area::Area> {
-        self.boxes
-            .get()?
-            .iter()
-            .find(|area| area.contains(at))
-            .copied()
+        snapping::target(
+            &self.windows,
+            self.boxes.get().map(Vec::as_slice).unwrap_or_default(),
+            at,
+        )
     }
 }
 
@@ -137,11 +138,16 @@ impl Stage {
             .as_f64()
             .filter(|scale| scale.is_finite() && *scale > 0.)
             .ok_or("Missing display scale")?;
-        let rect = area::Area {
-            x: number("x")? - i64::from(desktop.left),
-            y: number("y")? - i64::from(desktop.top),
+        let display = area::Area {
+            x: number("x")?,
+            y: number("y")?,
             width: number("width")?,
             height: number("height")?,
+        };
+        let rect = area::Area {
+            x: display.x - i64::from(desktop.left),
+            y: display.y - i64::from(desktop.top),
+            ..display
         };
         let whole = area::Area {
             x: 0,
@@ -177,9 +183,10 @@ impl Stage {
         self.frame = Some(Frame {
             picture,
             origin: POINT {
-                x: desktop.left + rect.x as i32,
-                y: desktop.top + rect.y as i32,
+                x: display.x as i32,
+                y: display.y as i32,
             },
+            windows: snapping::on_display(&desktop.windows, display, (8.0 * scale).round() as i64),
             scale,
             boxes,
             bitmap: RefCell::default(),
@@ -659,6 +666,7 @@ mod tests {
                 height: 180,
                 pixels: vec![255; 240 * 180 * 4],
             },
+            windows: vec![area::Area::spanning((-217, 15), (-165, 60))],
             left: -240,
             top: 0,
         }));
@@ -671,7 +679,7 @@ mod tests {
                 onSelection:rect=>{if(blankEvents >= 2) return;
                     if(rect !== null) {host.post('test.finish',{message:'Blank click produced a selection'});return;}
                     if(++blankEvents !== 2) return;
-                    stage.command('begin',{x:Math.fround(23/1.5),y:10});stage.command('end',{x:50,y:40});
+                    const edge={x:Math.fround(23/1.5),y:10};stage.command('begin',edge);stage.command('end',edge);
                     stage.command('tool',{tool:'rectangle'});stage.command('ink',{color:'#ff0000',size:'small'});
                     stage.command('begin',{x:17,y:12});stage.command('move',{x:45,y:38});stage.command('interrupt');
                     stage.command('begin',{x:16,y:16});stage.command('move',{x:36,y:30});stage.command('end',{x:40,y:32});stage.command('save');},

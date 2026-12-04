@@ -36,6 +36,7 @@ use windows_sys::Win32::{
 static FROZEN: Mutex<Option<Arc<Desktop>>> = Mutex::new(None);
 struct Desktop {
     id: uuid::Uuid,
+    windows: Vec<area::Area>,
     picture: Picture,
     left: i32,
     top: i32,
@@ -65,11 +66,13 @@ pub(crate) fn capture(call: HostCall) {
                 SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
                 windows_sys::Win32::Graphics::Dwm::DwmFlush();
             }
+            let windows = snapping::on_screen();
             match snapshot() {
                 Ok((picture, left, top)) => {
                     let id = uuid::Uuid::new_v4();
                     *FROZEN.lock().unwrap() = Some(Arc::new(Desktop {
                         id,
+                        windows,
                         picture,
                         left,
                         top,
@@ -337,6 +340,7 @@ fn write_picture(path: &Path, picture: &Picture) -> Result<(), String> {
 }
 
 mod pin;
+mod snapping;
 pub(crate) mod stage;
 mod surface;
 
