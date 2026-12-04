@@ -89,11 +89,7 @@ export async function createHost(player) {
         }
         case 'storageGet': {
           const store = args?.session ? sessionStorage : localStorage;
-          try {
-            return store.getItem(String(args?.key || ''));
-          } catch {
-            return null;
-          }
+          return store.getItem(String(args?.key || ''));
         }
         case 'storageSet': {
           const store = args?.session ? sessionStorage : localStorage;

@@ -23,6 +23,7 @@ import {
   HostOfflineError,
   MutationUnsettledError,
   type MutationOperationReply,
+  jsonEqual,
   randomUuid,
 } from './webRpc.ts';
 import type { PickedBrowserFile } from '../webBridge.ts';
@@ -43,6 +44,7 @@ export type SessionDraftState = {
   quotes: unknown[];
   mentions?: string[];
   replyTo?: string | null;
+  consumed?: boolean;
 };
 
 export type SendOperationStatus =
@@ -182,6 +184,18 @@ function isBusinessRejectedSend(receipt: MutationOperationReply['receipt'] | nul
   return kind === 'rejected' || kind === 'not_your_worker';
 }
 
+function isRetryableSend(record: TrackedSendOperation): boolean {
+  if (record.abandoned) return true;
+  if (record.receipt?.kind === 'recorded' && record.receipt.outcome.kind === 'not_executed') {
+    return true;
+  }
+  return isBusinessRejectedSend(record.receipt);
+}
+
+function attachmentKey(item: DraftAttachmentLike): string {
+  return typeof item === 'string' ? item : item.id;
+}
+
 function classifySendReceipt(
   receipt: MutationOperationReply['receipt'] | null,
   sessionId: string,
@@ -315,6 +329,7 @@ export class SessionOperationStore {
             ...(typeof parsed.draft.replyTo === 'string' || parsed.draft.replyTo === null
               ? { replyTo: parsed.draft.replyTo }
               : {}),
+            ...(parsed.draft.consumed === true ? { consumed: true } : {}),
           });
         }
         if (Array.isArray(parsed.sends)) {
@@ -338,6 +353,8 @@ export class SessionOperationStore {
   private isDraftEmpty(draft: SessionDraftState | undefined): boolean {
     if (!draft) return true;
     return (
+      draft.revision === 0 &&
+      !draft.consumed &&
       !draft.text &&
       draft.attachments.length === 0 &&
       draft.quotes.length === 0 &&
@@ -531,6 +548,7 @@ export class SessionOperationStore {
             quotes: Array.isArray(edit?.quotes) ? edit.quotes : cur.quotes,
             ...(mentions !== undefined ? { mentions: [...mentions] } : {}),
             ...(replyTo !== undefined ? { replyTo } : {}),
+            consumed: false,
           };
           await this.persistSnapshot(authScope, rootId, sessionId, next, pendingList());
           this.drafts.set(skey, next);
@@ -560,6 +578,9 @@ export class SessionOperationStore {
             (item) => item.draft.revision === expectedRevision && !item.abandoned,
           );
           if (existing) return existing.id;
+          if (cur.consumed) {
+            throw new Error('saved draft revision changed before sending');
+          }
 
           const opId = randomUuid();
           const frozen = cloneDraft(cur);
@@ -575,13 +596,16 @@ export class SessionOperationStore {
             abandoned: false,
             createdAt: Date.now(),
           };
+          // Match native journal/write.rs: consuming a draft clears its content and marks it
+          // consumed WITHOUT advancing revision, so held edits save against the same revision.
           const clearedDraft: SessionDraftState = {
-            revision: cur.revision + 1,
+            revision: cur.revision,
             text: '',
             attachments: [],
             quotes: [],
             ...(cur.mentions !== undefined ? { mentions: [] } : {}),
             ...(cur.replyTo !== undefined ? { replyTo: null } : {}),
+            consumed: true,
           };
           await this.persistSnapshot(authScope, rootId, sessionId, clearedDraft, [
             ...pendingList(),
@@ -679,21 +703,18 @@ export class SessionOperationStore {
           return { operationId: opId, reply };
         } catch (cause) {
           if (cause instanceof HostMutationRejectedError) {
-            const receipt: MutationOperationReply['receipt'] = {
-              kind: 'recorded',
-              outcome: {
-                kind: 'returned',
-                result: { kind: 'failure', diagnostic: cause.message },
-              },
-            };
-            await commitSendUpdate(opId, (current) => ({
-              next: { ...current, receipt, status: 'failed' },
-            }));
-            const updated = this.sends.get(opId);
-            return {
-              operationId: opId,
-              reply: { reference: updated?.reference ?? opId, receipt },
-            };
+            if (!wasPrepared) {
+              // Rejected during preparation before confirm: never dispatched on Host.
+              // Mark abandoned locally without fabricating a Host execution receipt.
+              await commitSendUpdate(opId, (current) => ({
+                next: { ...current, abandoned: true, status: 'abandoned' },
+              }));
+            } else {
+              await commitSendUpdate(opId, (current) => ({
+                next: { ...current, status: 'unsettled' },
+              }));
+            }
+            throw cause;
           }
           if (cause instanceof MutationUnsettledError) {
             await commitSendUpdate(opId, (current) => ({
@@ -717,8 +738,65 @@ export class SessionOperationStore {
         await this.hydrate(authScope, authEpoch, rootId, sessionId);
         return pendingList().map(toClientSendOperation);
       },
-      retrySend: (opId: string, selection: Record<string, unknown>) =>
-        this.commitForKey(skey, async () => {
+      retrySend: async (opId: string, selection: Record<string, unknown>) => {
+        await this.hydrate(authScope, authEpoch, rootId, sessionId);
+        const initial = this.sends.get(opId);
+        if (
+          !initial ||
+          initial.authEpoch !== authEpoch ||
+          initial.rootId !== rootId ||
+          initial.sessionId !== sessionId
+        ) {
+          throw new Error(`Unknown send operation: ${opId}`);
+        }
+        let cancelledProof = false;
+        if (!isRetryableSend(initial)) {
+          const queued = queuedSendInfo(initial);
+          if (!queued) {
+            throw new MutationUnsettledError(
+              'Original send must be confirmed unsent before retrying.',
+              initial.reference,
+            );
+          }
+          // Check Host queue ledger OUTSIDE the storage commit chain so RPCs are never serialized.
+          const rpc = await getRpc();
+          if (typeof rpc.query !== 'function') {
+            throw new MutationUnsettledError(
+              'Original send must be confirmed unsent before retrying.',
+              initial.reference,
+            );
+          }
+          let revision = queued.revision;
+          for (;;) {
+            const reply = (await rpc.query('agent', 'queueMessage', {
+              sessionId,
+              messageId: queued.messageId,
+              expectedRevision: revision,
+            })) as Record<string, unknown> | null;
+            if (!reply || typeof reply !== 'object') {
+              throw new Error('Invalid message delivery result.');
+            }
+            if (reply.kind === 'revision_conflict') {
+              if (typeof reply.actual !== 'number' || !Number.isInteger(reply.actual)) {
+                throw new Error('Invalid queue revision.');
+              }
+              revision = reply.actual;
+              continue;
+            }
+            if (reply.kind === 'missing' && reply.reason === 'cancelled') {
+              cancelledProof = true;
+              break;
+            }
+            if (reply.kind === 'missing' && reply.reason === 'delivered') {
+              await commitSendUpdate(opId, () => ({ next: null }));
+            }
+            throw new MutationUnsettledError(
+              'Original send must be confirmed unsent before retrying.',
+              initial.reference,
+            );
+          }
+        }
+        return this.commitForKey(skey, async () => {
           await this.hydrate(authScope, authEpoch, rootId, sessionId);
           const prev = this.sends.get(opId);
           if (
@@ -729,13 +807,9 @@ export class SessionOperationStore {
           ) {
             throw new Error(`Unknown send operation: ${opId}`);
           }
-          if (
-            prev.status === 'dispatched' ||
-            prev.status === 'unsettled' ||
-            prev.status === 'queued'
-          ) {
+          if (!isRetryableSend(prev) && !(cancelledProof && queuedSendInfo(prev) !== null)) {
             throw new MutationUnsettledError(
-              'Cannot resend while previous send outcome is unsettled or queued.',
+              'Original send must be confirmed unsent before retrying.',
               prev.reference,
             );
           }
@@ -764,7 +838,8 @@ export class SessionOperationStore {
           this.sends.delete(opId);
           this.sends.set(newId, nextRecord);
           return newId;
-        }),
+        });
+      },
       restoreSend: (opId: string, expectedRevision: number) =>
         this.commitForKey(skey, async () => {
           await this.hydrate(authScope, authEpoch, rootId, sessionId);
@@ -783,9 +858,56 @@ export class SessionOperationStore {
               `Draft revision conflict: expected ${expectedRevision}, actual ${cur.revision}`,
             );
           }
+          // Match native journal/write.rs: merge the unsent draft with any unconsumed current
+          // draft instead of overwriting newly typed text or attachments.
+          const existingText = cur.consumed ? '' : cur.text;
+          const nextAttachments: DraftAttachmentLike[] = cur.consumed ? [] : [...cur.attachments];
+          const existingMentions = cur.consumed ? undefined : cur.mentions;
+          const existingReplyTo = cur.consumed ? null : (cur.replyTo ?? null);
+          const nextQuotes: unknown[] = cur.consumed ? [] : [...cur.quotes];
+
+          const restoredText = record.draft.text;
+          const nextText = !restoredText
+            ? existingText
+            : !existingText.trim() || existingText === restoredText
+              ? restoredText
+              : `${existingText}\n\n${restoredText}`;
+
+          for (const attachment of record.draft.attachments) {
+            const key = attachmentKey(attachment);
+            if (!nextAttachments.some((existing) => attachmentKey(existing) === key)) {
+              nextAttachments.push(attachment);
+            }
+          }
+
+          let nextMentions: string[] | undefined;
+          if (existingMentions !== undefined || record.draft.mentions !== undefined) {
+            nextMentions = [...(existingMentions ?? [])];
+            for (const mention of record.draft.mentions ?? []) {
+              if (!nextMentions.includes(mention)) nextMentions.push(mention);
+            }
+          }
+
+          for (const quote of record.draft.quotes) {
+            if (!nextQuotes.some((existing) => jsonEqual(existing, quote))) {
+              nextQuotes.push(quote);
+            }
+          }
+          if (nextQuotes.length > 16) {
+            throw new Error('restored draft exceeds the quote limit');
+          }
+
+          const hasReplyField = cur.replyTo !== undefined || record.draft.replyTo !== undefined;
+          const nextReplyTo = existingReplyTo ?? record.draft.replyTo ?? null;
+
           const restored: SessionDraftState = {
-            ...cloneDraft(record.draft),
             revision: cur.revision + 1,
+            text: nextText,
+            attachments: nextAttachments,
+            quotes: nextQuotes,
+            ...(nextMentions !== undefined ? { mentions: nextMentions } : {}),
+            ...(hasReplyField ? { replyTo: nextReplyTo } : {}),
+            consumed: false,
           };
           const nextSends = pendingList().filter((item) => item.id !== opId);
           await this.persistSnapshot(authScope, rootId, sessionId, restored, nextSends);
@@ -1021,14 +1143,8 @@ export class SessionOperationStore {
             results.push(reply);
           } catch (cause) {
             const msg = cause instanceof Error ? cause.message : String(cause);
-            if (cause instanceof HostMutationRejectedError) {
-              op.receipt = {
-                kind: 'recorded',
-                outcome: {
-                  kind: 'returned',
-                  result: { kind: 'failure', diagnostic: msg },
-                },
-              };
+            if (cause instanceof HostMutationRejectedError && op.reference === undefined) {
+              op.abandoned = true;
             }
             this.notifyUploads(skey);
             onStatus?.({ kind: 'failed', operationId: opId, name: file.name, error: msg });

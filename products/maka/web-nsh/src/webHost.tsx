@@ -34,6 +34,7 @@ import {
   MakaWebRpcClient,
   MutationUnsettledError,
   type MutationOperationReply,
+  jsonEqual,
   randomUuid,
 } from './lib/webRpc';
 import {
@@ -153,13 +154,15 @@ export function settingsSecretAttachments(
 export function isHostOperationSettled(
   receipt: MutationOperationReply['receipt'] | null,
   cleanupError: string | null = null,
+  wireCleanupConfirmed = false,
 ): boolean {
   if (cleanupError !== null) return false;
   if (!receipt || receipt.kind !== 'recorded') return false;
   const outcomeKnown =
     receipt.outcome.kind === 'returned' || receipt.outcome.kind === 'not_executed';
   if (!outcomeKnown) return false;
-  return receipt.cleanup?.kind === 'confirmed';
+  if (receipt.cleanup) return receipt.cleanup.kind === 'confirmed';
+  return wireCleanupConfirmed;
 }
 
 function decodeBase64UrlJson(encoded: string): Record<string, unknown> {
@@ -222,7 +225,7 @@ async function resolveHostImageUri(
       throw new Error('The original image could not be verified.');
     }
     for (const key of expectedKeys) {
-      if (JSON.stringify(page[key]) !== JSON.stringify(read[key])) {
+      if (!jsonEqual(page[key], read[key])) {
         throw new Error('The original image could not be verified.');
       }
     }
@@ -310,6 +313,7 @@ class WebHostRuntime {
   readonly locale = signal('en');
 
   private authEpoch = 0;
+  private authAttemptSeq = 0;
   private origin = '';
   private token = '';
   private api: MakaServerApi | null = null;
@@ -352,27 +356,30 @@ class WebHostRuntime {
   async initialize(origin: string) {
     this.origin = origin.replace(/\/+$/, '');
     this.locale.set(await getBrowserLocale());
-    const savedModel = await browserStorageGet(STORAGE_RECENT_MODEL_KEY);
-    if (savedModel) {
-      try {
-        this.recentModelCache = JSON.parse(savedModel);
-      } catch {
-        this.recentModelCache = null;
-      }
+    try {
+      const savedModel = await browserStorageGet(STORAGE_RECENT_MODEL_KEY);
+      if (savedModel) this.recentModelCache = JSON.parse(savedModel);
+    } catch {
+      this.recentModelCache = null;
     }
-    const savedWs = await browserStorageGet(STORAGE_RECENT_WORKSPACES_KEY);
-    if (savedWs) {
-      try {
+    try {
+      const savedWs = await browserStorageGet(STORAGE_RECENT_WORKSPACES_KEY);
+      if (savedWs) {
         const parsed = JSON.parse(savedWs);
         if (Array.isArray(parsed)) this.recentWorkspacesCache = parsed;
-      } catch {
-        this.recentWorkspacesCache = [];
       }
+    } catch {
+      this.recentWorkspacesCache = [];
     }
     // Restore persisted credential without rewriting or downgrading its storage location.
-    const sessionToken = await browserStorageGet(STORAGE_TOKEN_KEY, true);
-    const persistedToken = await browserStorageGet(STORAGE_TOKEN_KEY, false);
-    const savedToken = sessionToken ?? persistedToken;
+    let savedToken: string | null = null;
+    try {
+      const sessionToken = await browserStorageGet(STORAGE_TOKEN_KEY, true);
+      const persistedToken = await browserStorageGet(STORAGE_TOKEN_KEY, false);
+      savedToken = sessionToken ?? persistedToken;
+    } catch {
+      savedToken = null;
+    }
     if (savedToken) {
       try {
         await this.activateToken(savedToken);
@@ -386,8 +393,12 @@ class WebHostRuntime {
     clean: string,
     client: MakaServerApi,
     info: WhoAmI,
-    epoch: number,
+    attempt: number,
   ): Promise<WhoAmI> {
+    if (attempt !== this.authAttemptSeq) {
+      throw new HostOfflineError('disconnected', 'Authentication session changed.');
+    }
+    const epoch = ++this.authEpoch;
     this.closeAllRpc();
     this.rootWrites.clear();
     this.hostOperations.clear();
@@ -405,34 +416,30 @@ class WebHostRuntime {
 
   private async activateToken(token: string): Promise<WhoAmI> {
     const clean = token.trim();
-    const epoch = ++this.authEpoch;
+    const attempt = ++this.authAttemptSeq;
     const client = new MakaServerApi(clean);
     const info = await client.whoami();
-    if (epoch !== this.authEpoch) {
-      throw new HostOfflineError('disconnected', 'Authentication session changed.');
-    }
-    return this.publishSignedIn(clean, client, info, epoch);
+    return this.publishSignedIn(clean, client, info, attempt);
   }
 
   async signIn(token: string, persist = true): Promise<WhoAmI> {
     const clean = token.trim();
-    const epoch = ++this.authEpoch;
+    const attempt = ++this.authAttemptSeq;
     const client = new MakaServerApi(clean);
     const info = await client.whoami();
-    if (epoch !== this.authEpoch) {
+    if (attempt !== this.authAttemptSeq) {
       throw new HostOfflineError('disconnected', 'Authentication session changed.');
     }
+    // Clear the non-selected store first and install the candidate token last so a storage
+    // failure never leaves an uncommitted candidate token recoverable on reload.
     if (persist) {
-      await browserStorageSet(STORAGE_TOKEN_KEY, clean, false);
       await browserStorageRemove(STORAGE_TOKEN_KEY, true);
+      await browserStorageSet(STORAGE_TOKEN_KEY, clean, false);
     } else {
-      await browserStorageSet(STORAGE_TOKEN_KEY, clean, true);
       await browserStorageRemove(STORAGE_TOKEN_KEY, false);
+      await browserStorageSet(STORAGE_TOKEN_KEY, clean, true);
     }
-    if (epoch !== this.authEpoch) {
-      throw new HostOfflineError('disconnected', 'Authentication session changed.');
-    }
-    return this.publishSignedIn(clean, client, info, epoch);
+    return this.publishSignedIn(clean, client, info, attempt);
   }
 
   setServerConsoleOpener(opener: ((section?: 'fleet' | 'config' | 'storage') => void) | null) {
@@ -452,6 +459,7 @@ class WebHostRuntime {
       browserStorageRemove(STORAGE_TOKEN_KEY, true),
       browserStorageRemove(STORAGE_TOKEN_KEY, false),
     ]);
+    this.authAttemptSeq += 1;
     this.authEpoch += 1;
     this.closeAllRpc();
     this.rootWrites.clear();
@@ -668,11 +676,11 @@ class WebHostRuntime {
           tracked.reference = reference;
           this.hostOperations.set(operationId, tracked);
         },
-        onSettled: (reply, cleanupError) => {
+        onSettled: (reply, cleanupError, wireCleanupConfirmed) => {
           if (epoch !== this.authEpoch) return;
           tracked.reference = reply.reference ?? tracked.reference;
           tracked.receipt = reply.receipt;
-          if (isHostOperationSettled(reply.receipt, cleanupError)) {
+          if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
             this.hostOperations.delete(operationId);
           } else {
             this.hostOperations.set(operationId, tracked);
@@ -752,18 +760,23 @@ class WebHostRuntime {
         receipt: null,
         abandoned: false,
       };
-      const reply = await rpc.mutateWithReceipt(endpoint, method, input, {
-        requestId: operationId,
-        utf8Attachments,
-        onPrepared: (reference) => {
-          if (epoch !== this.authEpoch) return;
-          tracked.reference = reference;
-          this.hostOperations.set(operationId, tracked);
+      const { reply, cleanupError, wireCleanupConfirmed } = await rpc.executeMutation(
+        endpoint,
+        method,
+        input,
+        {
+          requestId: operationId,
+          utf8Attachments,
+          onPrepared: (reference) => {
+            if (epoch !== this.authEpoch) return;
+            tracked.reference = reference;
+            this.hostOperations.set(operationId, tracked);
+          },
         },
-      });
+      );
       tracked.reference = reply.reference ?? tracked.reference;
       tracked.receipt = reply.receipt;
-      if (isHostOperationSettled(reply.receipt)) {
+      if (isHostOperationSettled(reply.receipt, cleanupError, wireCleanupConfirmed)) {
         this.hostOperations.delete(operationId);
       }
       return { operationId, reply };

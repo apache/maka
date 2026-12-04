@@ -49,7 +49,7 @@ export async function openBrowserUrl(url: string): Promise<void> {
 }
 
 export async function browserStorageGet(key: string, session = false): Promise<string | null> {
-  if (!canCall()) return null;
+  if (!canCall()) throw new Error('Browser storage is unavailable.');
   const val = await nshHost.call('storageGet', { key, session });
   return typeof val === 'string' ? val : null;
 }

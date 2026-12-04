@@ -26,6 +26,7 @@ import {
   encodeFrame,
   FrameDecoder,
   HostMutationRejectedError,
+  jsonEqual,
   MakaWebRpcClient,
   MutationUnsettledError,
 } from '../src/lib/webRpc.ts';
@@ -743,10 +744,25 @@ test('SessionOperationStore preserves rejected/queued sends, tracks queued deliv
   assert.equal(pendingRejected[0].draft.revision, 1);
   assert.equal(pendingRejected[0].correlation.draft.text, 'first');
 
-  // Restore draft from rejected send brings back original text & attachments.
+  // reserveSend MUST NOT increment revision: held edit saves against revision 1 -> advances to 2!
+  const held = await scope.saveDraft(1, {
+    text: 'new draft',
+    attachments: [{ id: 'att-new', name: 'b.txt', mimeType: 'text/plain', bytes: 2 }],
+    mentions: ['m-new'],
+    replyTo: 'reply-new',
+  });
+  assert.equal(held.revision, 2);
+
+  // Restore draft from rejected send MERGES old text/attachments with current held draft instead of clobbering!
   const restored = await scope.restoreSend(rejOpId, 2);
-  assert.equal(restored.text, 'first');
-  assert.equal(restored.attachments.length, 1);
+  assert.equal(restored.revision, 3);
+  assert.equal(restored.text, 'new draft\n\nfirst');
+  assert.deepEqual(
+    restored.attachments.map((a) => (typeof a === 'string' ? a : a.id)),
+    ['att-new', 'att-9'],
+  );
+  assert.deepEqual(restored.mentions, ['m-new']);
+  assert.equal(restored.replyTo, 'reply-new');
   assert.deepEqual(await scope.pending(), []);
 
   // 3. Host returns returned/success { kind: 'queued' } -> stays in pending, sendDelivery queries queueMessage!
@@ -913,6 +929,168 @@ test('openMutation rejects on preparation abort without fabricating a receipt an
   assert.equal(ev.kind, 'finished');
   assert.equal(ev.cleanupError, 'cleanup disk full');
   assert.equal(settledCleanup, 'cleanup disk full');
-  assert.equal(ev.reply.receipt.cleanup.kind, 'failed');
+  assert.equal(ev.reply.receipt.cleanup.kind, 'unconfirmed');
+  client.close();
+});
+
+test('SessionOperationStore handles queued->cancelled retrySend and preparation abort without fake receipts', async () => {
+  const kv = new Map();
+  const storage = {
+    get: async (k) => kv.get(k) ?? null,
+    set: async (k, v) => {
+      kv.set(k, v);
+    },
+    remove: async (k) => {
+      kv.delete(k);
+    },
+  };
+  let mode = 'prepare_abort';
+  let queueReply = { kind: 'ready' };
+  const rpc = {
+    async query(_endpoint, method) {
+      assert.equal(method, 'queueMessage');
+      return queueReply;
+    },
+    async mutateWithReceipt(_endpoint, _method, _input, options) {
+      if (mode === 'prepare_abort') {
+        throw new HostMutationRejectedError('workspace_unavailable');
+      }
+      await options?.onPrepared?.({ op: 'q-ref' });
+      return {
+        reference: { op: 'q-ref' },
+        receipt: {
+          kind: 'recorded',
+          outcome: {
+            kind: 'returned',
+            result: {
+              kind: 'success',
+              value: { kind: 'queued', sessionId: 's-2', messageId: 'm-2', revision: 1 },
+            },
+          },
+        },
+      };
+    },
+    async readReceipt() {
+      return null;
+    },
+  };
+
+  const store = new SessionOperationStore(storage);
+  const scope = store.createSessionScope({
+    authScope: 'u1',
+    authEpoch: 1,
+    rootId: 'r1',
+    sessionId: 's-2',
+    getRpc: async () => rpc,
+  });
+
+  const d1 = await scope.saveDraft(0, { text: 'important' });
+  const op1 = await scope.reserveSend(d1.revision, {});
+  // Preparation abort rethrows diagnostic, marks abandoned=true, leaves receipt=null (no fake Host receipt!).
+  await assert.rejects(
+    scope.confirmSend(op1),
+    (e) => e instanceof HostMutationRejectedError && /workspace_unavailable/.test(e.message),
+  );
+  const afterAbort = await scope.pending();
+  assert.equal(afterAbort.length, 1);
+  assert.equal(afterAbort[0].abandoned, true);
+  assert.equal(afterAbort[0].receipt, null);
+  assert.equal(afterAbort[0].reference, null);
+
+  // Consumed revision 1 cannot be reserved a second time after abandon, but abandoned op CAN be retried!
+  await assert.rejects(scope.reserveSend(1, {}), /saved draft revision changed before sending/);
+  mode = 'queued';
+  const op2 = await scope.retrySend(op1, {});
+  await scope.confirmSend(op2);
+
+  // While still queued (ready), retrySend is blocked.
+  await assert.rejects(scope.retrySend(op2, {}), (e) => e instanceof MutationUnsettledError);
+
+  // Once queueMessage reports cancelled, retrySend succeeds!
+  queueReply = { kind: 'missing', reason: 'cancelled' };
+  const op3 = await scope.retrySend(op2, {});
+  assert.notEqual(op3, op2);
+  const pendingAfterRetry = await scope.pending();
+  assert.equal(pendingAfterRetry.length, 1);
+  assert.equal(pendingAfterRetry[0].id, op3);
+});
+
+test('openSubscription throws on finished cleanup.Err, executeMutation preserves outer cleanupError, and jsonEqual ignores key order', async () => {
+  assert.equal(jsonEqual({ kind: 'uploaded', id: 'img' }, { id: 'img', kind: 'uploaded' }), true);
+  assert.equal(jsonEqual({ a: [1, { x: 2, y: 3 }] }, { a: [1, { y: 3, x: 2 }] }), true);
+  assert.equal(jsonEqual({ a: 1 }, { a: 2 }), false);
+
+  let activeMethod = '';
+  const client = await MakaWebRpcClient.connect(
+    {
+      async requestWebTicket() {
+        return { status: 'ready', websocketPath: '/ws?ticket=cleanup-checks' };
+      },
+    },
+    'root-c',
+    {
+      origin: 'http://127.0.0.1:3341',
+      createWebSocket: () =>
+        new MockWebSocket((msg, sock) => {
+          if (msg.request?.kind === 'connect') {
+            sock.deliver({
+              kind: 'connected',
+              value: {
+                version: msg.version,
+                epoch: 1,
+                session: 's-c',
+                source: { stateDomain: 'web', deployment: 'd1', revision: 1 },
+                consumers: { agent: 'c-agent', settings: 'c-settings' },
+                catalogue: {
+                  endpoints: {
+                    agent: { registration_epoch: 1 },
+                    settings: { registration_epoch: 1 },
+                  },
+                },
+              },
+            });
+          } else if (msg.request?.kind === 'call') {
+            sock.deliver({ kind: 'accepted' });
+          } else if ('endpoint' in msg) {
+            activeMethod = msg.method;
+          } else if (typeof msg === 'object' && !('kind' in msg) && !('endpoint' in msg)) {
+            sock.deliver({ kind: 'ready' });
+            if (activeMethod === 'catalog') {
+              sock.deliver({ kind: 'subscribed' });
+            } else {
+              sock.deliver({ kind: 'prepared', reference: { a: 1, b: 2 } });
+            }
+          } else if (msg.kind === 'pull') {
+            sock.deliver({
+              kind: 'finished',
+              result: { Ok: null },
+              cleanup: { Err: 'finish failed' },
+            });
+          } else if (msg.kind === 'confirm') {
+            sock.deliver({
+              kind: 'mutation',
+              reply: {
+                // Reordered keys in reference must still match!
+                reference: { b: 2, a: 1 },
+                receipt: {
+                  kind: 'recorded',
+                  outcome: { kind: 'returned', result: { kind: 'success', value: { ok: true } } },
+                  cleanup: { kind: 'confirmed' },
+                },
+              },
+              cleanup: { Err: 'outer finish failed' },
+            });
+          }
+        }),
+    },
+  );
+
+  const sub = await client.openSubscription('agent', 'catalog', { sub: true });
+  await assert.rejects(sub.next(), /finish failed/);
+
+  const exec = await client.executeMutation('settings', 'save', { key: 'v' });
+  assert.equal(exec.cleanupError, 'outer finish failed');
+  assert.equal(exec.wireCleanupConfirmed, false);
+  assert.equal(exec.reply.receipt.cleanup.kind, 'confirmed');
   client.close();
 });

@@ -360,35 +360,25 @@ function extractWireCleanup(cleanup: WireCleanup | undefined): {
   return { confirmed: false, error: null };
 }
 
-function applyWireCleanup(
+export interface MutationExecutionResult {
+  reply: MutationOperationReply;
+  cleanupError: string | null;
+  wireCleanupConfirmed: boolean;
+}
+
+function inspectWireCleanup(
   reply: MutationOperationReply,
   wireCleanup: WireCleanup | undefined,
-): { reply: MutationOperationReply; cleanupError: string | null } {
+): MutationExecutionResult {
   const wire = extractWireCleanup(wireCleanup);
-  if (reply.receipt.kind !== 'recorded') {
-    return { reply, cleanupError: wire.error };
-  }
-  const receiptCleanup = reply.receipt.cleanup;
-  const receiptCleanupError = receiptCleanup?.kind === 'failed' ? receiptCleanup.diagnostic : null;
-  const cleanupError = wire.error ?? receiptCleanupError;
-  let nextCleanup = receiptCleanup;
-  if (wire.error !== null && receiptCleanup?.kind !== 'confirmed') {
-    nextCleanup = { kind: 'failed', diagnostic: wire.error };
-  } else if (!receiptCleanup && wire.confirmed) {
-    nextCleanup = { kind: 'confirmed' };
-  }
-  if (nextCleanup === receiptCleanup) {
-    return { reply, cleanupError };
-  }
+  const receiptCleanupError =
+    reply.receipt.kind === 'recorded' && reply.receipt.cleanup?.kind === 'failed'
+      ? reply.receipt.cleanup.diagnostic
+      : null;
   return {
-    reply: {
-      ...reply,
-      receipt: {
-        ...reply.receipt,
-        cleanup: nextCleanup,
-      },
-    },
-    cleanupError,
+    reply,
+    cleanupError: wire.error ?? receiptCleanupError,
+    wireCleanupConfirmed: wire.confirmed,
   };
 }
 
@@ -410,9 +400,31 @@ export function randomUuid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+export function jsonEqual(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null || typeof a !== 'object') return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!jsonEqual(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  const recA = a as Record<string, unknown>;
+  const recB = b as Record<string, unknown>;
+  const keysA = Object.keys(recA).filter((k) => recA[k] !== undefined);
+  const keysB = Object.keys(recB).filter((k) => recB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(recB, key)) return false;
+    if (!jsonEqual(recA[key], recB[key])) return false;
+  }
+  return true;
+}
+
 function referencesMatch(expected: unknown, actual: unknown): boolean {
   if (expected === undefined || actual === undefined) return true;
-  return JSON.stringify(expected) === JSON.stringify(actual);
+  return jsonEqual(expected, actual);
 }
 
 class FramedSocket {
@@ -844,7 +856,7 @@ export class MakaWebRpcClient {
    * preserving `requestId` and invoking `onPrepared(reference)` before confirming so callers
    * can reconcile unsettled operations without re-dispatching.
    */
-  async mutateWithReceipt(
+  async executeMutation(
     endpoint: string,
     method: string,
     input: unknown,
@@ -855,7 +867,7 @@ export class MakaWebRpcClient {
       requestId?: string;
       onPrepared?: (reference: unknown) => void | Promise<void>;
     },
-  ): Promise<MutationOperationReply> {
+  ): Promise<MutationExecutionResult> {
     const socket = await this.openCallChannel(
       endpoint,
       method,
@@ -905,22 +917,7 @@ export class MakaWebRpcClient {
               preparedReference,
             );
           }
-          return applyWireCleanup(reply.reply, reply.cleanup).reply;
-        }
-        if (reply.kind === 'finished' && reply.result) {
-          if ('Ok' in reply.result) {
-            return {
-              reference: preparedReference,
-              receipt: {
-                kind: 'recorded',
-                outcome: {
-                  kind: 'returned',
-                  result: { kind: 'success', value: reply.result.Ok },
-                },
-              },
-            };
-          }
-          throw new HostMutationRejectedError(reply.result.Err, preparedReference);
+          return inspectWireCleanup(reply.reply, reply.cleanup);
         }
         if (reply.kind === 'aborted' || reply.kind === 'binding_retired') {
           throw new HostMutationRejectedError(
@@ -950,6 +947,22 @@ export class MakaWebRpcClient {
     }
   }
 
+  async mutateWithReceipt(
+    endpoint: string,
+    method: string,
+    input: unknown,
+    options?: {
+      onProgress?: (value: unknown) => void;
+      utf8Attachments?: Record<string, string>;
+      binaryAttachments?: Record<string, Uint8Array>;
+      requestId?: string;
+      onPrepared?: (reference: unknown) => void | Promise<void>;
+    },
+  ): Promise<MutationOperationReply> {
+    const result = await this.executeMutation(endpoint, method, input, options);
+    return result.reply;
+  }
+
   async mutate<T>(
     endpoint: string,
     method: string,
@@ -960,13 +973,16 @@ export class MakaWebRpcClient {
     requestId?: string,
     onPrepared?: (reference: unknown) => void | Promise<void>,
   ): Promise<T> {
-    const reply = await this.mutateWithReceipt(endpoint, method, input, {
+    const { reply, cleanupError } = await this.executeMutation(endpoint, method, input, {
       onProgress,
       utf8Attachments,
       binaryAttachments,
       requestId,
       onPrepared,
     });
+    if (cleanupError !== null) {
+      throw new MutationUnsettledError(cleanupError, reply.reference);
+    }
     const receipt = reply.receipt;
     if (receipt.kind === 'recorded') {
       if (receipt.outcome.kind === 'returned') {
@@ -1037,6 +1053,9 @@ export class MakaWebRpcClient {
             return reply.value as T;
           }
           if (reply.kind === 'finished') {
+            if (reply.cleanup && 'Err' in reply.cleanup) {
+              throw new Error(reply.cleanup.Err);
+            }
             if (reply.result && 'Err' in reply.result) {
               throw new Error(reply.result.Err);
             }
@@ -1074,7 +1093,11 @@ export class MakaWebRpcClient {
       utf8Attachments?: Record<string, string>;
       binaryAttachments?: Record<string, Uint8Array>;
       onPrepared?: (reference: unknown) => void | Promise<void>;
-      onSettled?: (reply: MutationOperationReply, cleanupError: string | null) => void;
+      onSettled?: (
+        reply: MutationOperationReply,
+        cleanupError: string | null,
+        wireCleanupConfirmed: boolean,
+      ) => void;
     },
   ): Promise<{
     operationId: string;
@@ -1096,14 +1119,13 @@ export class MakaWebRpcClient {
       operationId,
     );
     let preparedReference: unknown;
-    let immediateSettled: { reply: MutationOperationReply; cleanupError: string | null } | null =
-      null;
+    let immediateSettled: MutationExecutionResult | null = null;
     try {
       const first = await socket.read<TransportReply>();
       if (first.kind === 'prepared') {
         preparedReference = first.reference;
       } else if (first.kind === 'mutation' && first.reply) {
-        immediateSettled = applyWireCleanup(first.reply, first.cleanup);
+        immediateSettled = inspectWireCleanup(first.reply, first.cleanup);
       } else if (first.kind === 'aborted' || first.kind === 'binding_retired') {
         throw new HostMutationRejectedError(first.reason ?? 'Host mutation aborted.');
       } else {
@@ -1141,7 +1163,11 @@ export class MakaWebRpcClient {
         if (finished) return null;
         if (immediateSettled) {
           finished = true;
-          options?.onSettled?.(immediateSettled.reply, immediateSettled.cleanupError);
+          options?.onSettled?.(
+            immediateSettled.reply,
+            immediateSettled.cleanupError,
+            immediateSettled.wireCleanupConfirmed,
+          );
           return {
             kind: 'finished',
             reply: immediateSettled.reply,
@@ -1194,39 +1220,8 @@ export class MakaWebRpcClient {
                 preparedReference,
               );
             }
-            const settled = applyWireCleanup(reply.reply, reply.cleanup);
-            options?.onSettled?.(settled.reply, settled.cleanupError);
-            return {
-              kind: 'finished',
-              reply: settled.reply,
-              cleanupError: settled.cleanupError,
-            };
-          }
-          if (reply.kind === 'finished' && reply.result) {
-            const rawReply: MutationOperationReply =
-              'Ok' in reply.result
-                ? {
-                    reference: preparedReference,
-                    receipt: {
-                      kind: 'recorded',
-                      outcome: {
-                        kind: 'returned',
-                        result: { kind: 'success', value: reply.result.Ok },
-                      },
-                    },
-                  }
-                : {
-                    reference: preparedReference,
-                    receipt: {
-                      kind: 'recorded',
-                      outcome: {
-                        kind: 'returned',
-                        result: { kind: 'failure', diagnostic: reply.result.Err },
-                      },
-                    },
-                  };
-            const settled = applyWireCleanup(rawReply, reply.cleanup);
-            options?.onSettled?.(settled.reply, settled.cleanupError);
+            const settled = inspectWireCleanup(reply.reply, reply.cleanup);
+            options?.onSettled?.(settled.reply, settled.cleanupError, settled.wireCleanupConfirmed);
             return {
               kind: 'finished',
               reply: settled.reply,
