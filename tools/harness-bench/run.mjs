@@ -36,11 +36,12 @@ import { climbCliff, generateStressScenario, stressParameters, stressSuites } fr
 const exec = promisify(execFile);
 const directory = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(directory, '../..');
-const builtIns = ['smoke-edit', 'concurrency-fanout', 'long-compaction', 'chaos-recovery', 'mcp-smoke-edit'];
+const builtIns = ['smoke-edit', 'concurrency-fanout', 'long-compaction', 'chaos-recovery', 'mcp-smoke-edit', 'multi-message'];
 const defaultTimeoutMs = 120_000;
 const defaultClusterRssGib = 32;
 const defaultCliffSteps = '4,8,16,32,64,128,256,512,1024,2048,4096';
 const prompt = 'Complete the benchmark task in this workspace. Use the supplied tools to inspect, edit, and verify files as directed, then return the final answer with its requested markers.';
+const followUpMessages = spec => spec.steps.flatMap(step => step.finalAnswer?.thenUserMessage ?? []);
 const usage = [
   'Usage: node tools/harness-bench/run.mjs <command> [flags]',
   '  preflight [--harnesses a,b] [--json]',
@@ -48,10 +49,10 @@ const usage = [
   '      [--latency-profile instant|frontier|degraded] [--provider-dialect <dialect>]',
   '      [--timeout-ms 120000] [--sigkill-after-ms <ms>] [--resume-after-kill]',
   '  calibrate [--scenario smoke-edit] [--lanes 16]',
-  '  matrix --harnesses a,b [--scenarios smoke-edit,concurrency-fanout,long-compaction,chaos-recovery,mcp-smoke-edit]',
+  '  matrix --harnesses a,b [--scenarios smoke-edit,concurrency-fanout,long-compaction,chaos-recovery,mcp-smoke-edit,multi-message]',
   '      [--lanes 1] [--runs 1]',
   '  stress --suite deep-grind|burst-flood|cliff-ramp|chaos-storm|firehose|all --harnesses a,b',
-  '      [--turns <n>] [--parallel <n>] [--output-bytes <n>] [--steps ' + defaultCliffSteps + ']',
+  '      [--turns <n>] [--parallel <n>] [--output-bytes <n>] [--messages <n>] [--steps ' + defaultCliffSteps + ']',
   '      [--lanes <n>] [--latency-profile instant|frontier] [--chunk-chars 4] [--wire-poison]',
   '      [--max-cluster-rss-gib <GiB>] [--timeout-ms <ms>]',
   '  The cliff RSS cap defaults to 16 GiB (32 elsewhere). Chaos timeout defaults to 90000 ms (120000 elsewhere).',
@@ -70,7 +71,7 @@ const commandOptions = {
   },
   stress: {
     ...sharedOptions, suite: string, harnesses: string, turns: string, parallel: string,
-    'output-bytes': string, steps: string, 'chunk-chars': string, 'wire-poison': boolean,
+    'output-bytes': string, messages: string, steps: string, 'chunk-chars': string, 'wire-poison': boolean,
     'latency-profile': string, 'timeout-ms': string, 'provider-dialect': string,
   },
   calibrate: { ...sharedOptions, scenario: string },
@@ -184,7 +185,7 @@ async function prepareLane({ output, adapter, spec, origin, admin, repeat, laneI
     });
     lane.registered = true;
     lane.context = {
-      ...identity, repoRoot, prompt, track: spec.track, workspace: workspaceDir, isolatedDir,
+      ...identity, repoRoot, prompt, followUps: followUpMessages(spec), track: spec.track, workspace: workspaceDir, isolatedDir,
       scopedOrigin: origin, apiKey, mcpAuditPath, tempDirs,
       resumeAfterKill: options.resumeAfterKill,
     };
@@ -507,6 +508,11 @@ async function runBatch({ output, adapter, spec, origin, admin, repeat, runId, o
 
 async function benchmark({ scenario, adapters, provenance, output, options, signal, calibrate }) {
   const { source: spec, path } = scenario;
+  if (followUpMessages(spec).length) {
+    const single = adapters.filter(adapter => !adapter.multiMessage).map(adapter => adapter.id);
+    if (single.length) throw new Error(spec.scenario + ' sends several user messages; unsupported by ' + single.join(', '));
+    if (options.sigkillAfterMs !== undefined) throw new Error(spec.scenario + ' sends several user messages and cannot use --sigkill-after-ms');
+  }
   const runId = randomUUID();
   const plannedStdoutBytes = spec.steps.flatMap(step => step.parallelBatch ?? [step])
     .reduce((bytes, action) => bytes + (action.largeOutput?.bytes ?? 0), 0);
@@ -653,8 +659,8 @@ function overview(rows) {
   return lines.join('\n');
 }
 
-function overviewRow(scenario, track, harness, summary, unsupported = false) {
-  const result = unsupported ? 'N/A (unsupported track)' : summary
+function overviewRow(scenario, track, harness, summary, unsupported = null) {
+  const result = unsupported ? 'N/A (' + unsupported + ')' : summary
     ? Math.round(summary.runs * summary.successRate) + '/' + summary.runs + ' passed' : 'Failed';
   return { scenario, track, harness, result, summary, unsupported };
 }
@@ -669,7 +675,10 @@ async function matrix({ scenarios, adapters, provenance, output, options, signal
       break;
     }
     const { scenario: name, track } = scenario.source;
-    const compatible = adapters.filter(adapter => adapter.supportedTracks.includes(track));
+    const multiMessage = followUpMessages(scenario.source).length > 0;
+    const unsupported = adapter => !adapter.supportedTracks.includes(track) ? 'unsupported track'
+      : multiMessage && !adapter.multiMessage ? 'single message only' : null;
+    const compatible = adapters.filter(adapter => !unsupported(adapter));
     const folder = 'scenario-' + (index + 1);
     let summary = [];
     if (compatible.length) {
@@ -683,7 +692,7 @@ async function matrix({ scenarios, adapters, provenance, output, options, signal
     }
     for (const adapter of adapters) {
       rows.push(overviewRow(name, track, adapter.id, summary.find(item => item.harness === adapter.id),
-        !adapter.supportedTracks.includes(track)));
+        unsupported(adapter)));
     }
   }
   const table = overview(rows);
@@ -708,8 +717,12 @@ function stressConfig(values) {
   const parallel = integer(values.parallel, 'parallel', undefined, 4);
   if (parallel > 128) throw new Error('--parallel must be at most 128');
   const outputBytes = integer(values['output-bytes'], 'output-bytes');
+  const messages = integer(values.messages, 'messages');
+  if (messages !== undefined && (suites.some(suite => suite !== 'deep-grind') || messages > (turns ?? 1000))) {
+    throw new Error('--messages applies only to deep-grind and must not exceed its turns');
+  }
   if (outputBytes > 4 * 1024 ** 2) throw new Error('--output-bytes must be at most 4 MiB (4194304)');
-  return { suites, steps, turns, parallel, outputBytes, latency,
+  return { suites, steps, turns, parallel, outputBytes, messages, latency,
     chunkChars: integer(values['chunk-chars'], 'chunk-chars', 4), wirePoison: values['wire-poison'] ?? false };
 }
 

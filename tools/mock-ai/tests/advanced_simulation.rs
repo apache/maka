@@ -247,6 +247,7 @@ async fn responses_retry_keeps_call_identity_across_transports_until_all_receipt
             CanonicalAction::FinalAnswer {
                 text: "Both files read.".into(),
                 expect_markers: vec!["Both files read.".into()],
+                then_user_message: None,
             },
         );
     for (attempt, at, emit) in [
