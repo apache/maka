@@ -25,6 +25,7 @@ use std::{io::Cursor, path::Path};
 
 const MAX_BINARY: usize = 16 * 1024 * 1024;
 const MAX_PIXELS_BYTES: usize = 64 * 1024 * 1024;
+const MAX_SIDE: u32 = 16_384;
 const TEXT: &str = "public.utf8-plain-text";
 const FILES: &str = "public.file-url";
 const PNG: &str = "public.png";
@@ -118,14 +119,19 @@ fn encode(image: &DynamicImage, format: ImageFormat) -> image::ImageResult<Vec<u
     Ok(bytes.into_inner())
 }
 
-fn bounded(decoder: impl ImageDecoder) -> Option<DynamicImage> {
+fn bounded(mut decoder: impl ImageDecoder) -> Option<DynamicImage> {
     let (width, height) = decoder.dimensions();
-    if u64::from(width) * u64::from(height) > (MAX_PIXELS_BYTES / 4) as u64
+    if !(1..=MAX_SIDE).contains(&width)
+        || !(1..=MAX_SIDE).contains(&height)
+        || u64::from(width) * u64::from(height) > (MAX_PIXELS_BYTES / 4) as u64
         || decoder.total_bytes() > MAX_PIXELS_BYTES as u64
     {
         return None;
     }
-    DynamicImage::from_decoder(decoder).ok()
+    let orientation = decoder.orientation().ok()?;
+    let mut image = DynamicImage::from_decoder(decoder).ok()?;
+    image.apply_orientation(orientation);
+    Some(image)
 }
 
 fn decode(bytes: &[u8]) -> Option<DynamicImage> {
@@ -133,9 +139,127 @@ fn decode(bytes: &[u8]) -> Option<DynamicImage> {
         .with_guessed_format()
         .ok()?;
     let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SIDE);
+    limits.max_image_height = Some(MAX_SIDE);
     limits.max_alloc = Some(MAX_PIXELS_BYTES as u64);
     reader.limits(limits);
     bounded(reader.into_decoder().ok()?)
+}
+
+fn file_picture(files: &[String]) -> Option<DynamicImage> {
+    use std::io::Read;
+
+    let [file] = files else { return None };
+    let path = Path::new(file);
+    let ext = path.extension()?.to_str()?;
+    if !["png", "jpg", "jpeg", "webp", "gif", "bmp"]
+        .iter()
+        .any(|e| ext.eq_ignore_ascii_case(e))
+    {
+        return None;
+    }
+    let file = open_local_file(path)?;
+    let size = file.metadata().ok()?.len();
+    if size > MAX_BINARY as u64 {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(MAX_BINARY as u64 + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() > MAX_BINARY {
+        return None;
+    }
+    decode(&bytes)
+}
+
+use windows::Win32::Storage::FileSystem::{
+    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
+};
+
+const REQUIRES_RECALL: u32 = FILE_ATTRIBUTE_OFFLINE.0
+    | FILE_ATTRIBUTE_RECALL_ON_OPEN.0
+    | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS.0;
+
+fn local_drive_path(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    use windows::{
+        Win32::{
+            Storage::FileSystem::GetDriveTypeW,
+            System::WindowsProgramming::{DRIVE_FIXED, DRIVE_REMOVABLE},
+        },
+        core::PCWSTR,
+    };
+
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else {
+        return false;
+    };
+    let (Prefix::Disk(letter) | Prefix::VerbatimDisk(letter)) = prefix.kind() else {
+        return false;
+    };
+    if parts.next() != Some(Component::RootDir) || !parts.all(|c| matches!(c, Component::Normal(name) if name.to_str().is_some_and(|s| !s.contains([':', '\0'])))) {
+        return false;
+    }
+    let root = [letter.into(), b':'.into(), b'\\'.into(), 0];
+    // SAFETY: root is a terminated drive root.
+    matches!(
+        unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) },
+        DRIVE_FIXED | DRIVE_REMOVABLE
+    )
+}
+
+fn open_local_file(path: &Path) -> Option<std::fs::File> {
+    use std::{
+        ffi::OsString,
+        os::windows::{
+            ffi::OsStringExt,
+            fs::{MetadataExt, OpenOptionsExt},
+            io::AsRawHandle,
+        },
+    };
+    use windows::{
+        Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                FILE_ATTRIBUTE_DIRECTORY, FILE_FLAG_OPEN_NO_RECALL, FILE_NAME_NORMALIZED,
+                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TYPE_DISK,
+                GetFileAttributesW, GetFileType, GetFinalPathNameByHandleW,
+            },
+        },
+        core::HSTRING,
+    };
+
+    if !local_drive_path(path) {
+        return None;
+    }
+    let name = HSTRING::from(path.as_os_str());
+    // SAFETY: name owns a terminated path. INVALID_FILE_ATTRIBUTES also fails this check.
+    if unsafe { GetFileAttributesW(&name) } & REQUIRES_RECALL != 0 {
+        return None;
+    }
+    let file = std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0 | FILE_SHARE_DELETE.0)
+        .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
+        .open(path)
+        .ok()?;
+    let handle = HANDLE(file.as_raw_handle());
+    // SAFETY: file owns the handle throughout both queries.
+    if unsafe { GetFileType(handle) } != FILE_TYPE_DISK
+        || file.metadata().ok()?.file_attributes() & (FILE_ATTRIBUTE_DIRECTORY.0 | REQUIRES_RECALL)
+            != 0
+    {
+        return None;
+    }
+    let mut resolved = vec![0u16; 32768];
+    // SAFETY: resolved is writable and the API receives its capacity as a slice.
+    let n =
+        unsafe { GetFinalPathNameByHandleW(handle, &mut resolved, FILE_NAME_NORMALIZED) } as usize;
+    if n == 0 || n >= resolved.len() {
+        return None;
+    }
+    local_drive_path(Path::new(&OsString::from_wide(&resolved[..n]))).then_some(file)
 }
 
 fn entry(copy: Copy) -> Option<ClipboardEntry> {
@@ -144,6 +268,7 @@ fn entry(copy: Copy) -> Option<ClipboardEntry> {
     let (format, data) = match copy {
         Copy::Text(text) => (TEXT, text),
         Copy::Files(files) => {
+            picture = file_picture(&files);
             paths = files;
             (FILES, String::new())
         }
@@ -163,23 +288,32 @@ fn entry(copy: Copy) -> Option<ClipboardEntry> {
             (PNG, STANDARD.encode(png))
         }
     };
-    let preview = |side: u32| {
-        let image = picture.as_ref()?;
-        let thumb = image.thumbnail(side.min(image.width()), side.min(image.height()));
+    let dimensions = picture
+        .as_ref()
+        .map(|image| format!("{} × {}", image.width(), image.height()));
+    let fit = |image: DynamicImage, side| {
+        if image.width().max(image.height()) <= side {
+            image
+        } else {
+            image.thumbnail(side, side)
+        }
+    };
+    let url = |image: &DynamicImage| {
         Some(format!(
             "data:image/png;base64,{}",
-            STANDARD.encode(encode(&thumb, ImageFormat::Png).ok()?)
+            STANDARD.encode(encode(image, ImageFormat::Png).ok()?)
         ))
     };
+    let picture = picture.map(|image| fit(image, 640));
+    let preview = picture.as_ref().and_then(url);
+    let thumbnail = picture.and_then(|image| url(&fit(image, 40)));
     Some(ClipboardEntry {
         format: format.into(),
         data,
         paths,
-        thumbnail: preview(40),
-        preview: preview(640),
-        dimensions: picture
-            .as_ref()
-            .map(|image| format!("{} × {}", image.width(), image.height())),
+        thumbnail,
+        preview,
+        dimensions,
     })
 }
 
@@ -268,6 +402,171 @@ mod tests {
     use windows_sys::Win32::System::StationsAndDesktops::{
         CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
     };
+
+    #[test]
+    fn single_image_file_keeps_paths_and_adds_bounded_previews() {
+        let temp = tempfile::tempdir().unwrap();
+        for ext in ["PNG", "JPG", "JPEG", "GIF", "WEBP", "BMP"] {
+            let path = temp.path().join(format!("picture.{ext}"));
+            DynamicImage::new_rgb8(800, 400).save(&path).unwrap();
+            let paths = vec![path.to_str().unwrap().to_owned()];
+            let item = entry(Copy::Files(paths.clone())).unwrap();
+            assert_eq!(item.format, FILES);
+            assert_eq!(item.paths, paths);
+            assert!(item.data.is_empty());
+            assert_eq!(item.dimensions.as_deref(), Some("800 × 400"));
+            for (url, side) in [(item.thumbnail, 40), (item.preview, 640)] {
+                let url = url.unwrap();
+                let bytes = STANDARD
+                    .decode(url.strip_prefix("data:image/png;base64,").unwrap())
+                    .unwrap();
+                let image = image::load_from_memory_with_format(&bytes, ImageFormat::Png).unwrap();
+                assert_eq!((image.width(), image.height()), (side, side / 2));
+            }
+        }
+    }
+
+    #[test]
+    fn jpeg_preview_respects_exif_orientation() {
+        use image::{ImageEncoder, codecs::jpeg::JpegEncoder};
+        let mut bytes = Vec::new();
+        let mut encoder = JpegEncoder::new(&mut bytes);
+        // Little-endian TIFF with one SHORT entry: Orientation (0x0112) = 6.
+        encoder
+            .set_exif_metadata(vec![
+                b'I', b'I', 42, 0, 8, 0, 0, 0, 1, 0, 0x12, 1, 3, 0, 1, 0, 0, 0, 6, 0, 0, 0, 0, 0,
+                0, 0,
+            ])
+            .unwrap();
+        encoder.encode_image(&DynamicImage::new_rgb8(8, 5)).unwrap();
+        let image = decode(&bytes).unwrap();
+        assert_eq!((image.width(), image.height()), (5, 8));
+    }
+
+    #[test]
+    fn local_image_can_be_previewed_while_open_for_writing() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("剪贴板图片.png");
+        DynamicImage::new_rgb8(3, 2).save(&path).unwrap();
+        let _writer = std::fs::File::options().write(true).open(&path).unwrap();
+        assert!(file_picture(&[path.to_str().unwrap().into()]).is_some());
+        let _reader = open_local_file(&path).unwrap();
+        std::fs::rename(path, temp.path().join("renamed.png")).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_png_before_decoding_pixels() {
+        // A valid RGB8 IHDR advertising 60,000 x 60,000, without a huge pixel buffer.
+        let mut square = encode(&DynamicImage::new_rgb8(1, 1), ImageFormat::Png).unwrap();
+        square[16..20].copy_from_slice(&60_000u32.to_be_bytes());
+        square[20..24].copy_from_slice(&60_000u32.to_be_bytes());
+        square[29..33].copy_from_slice(&0x0fb0_e215u32.to_be_bytes());
+        let strip = encode(&DynamicImage::new_rgb8(100_000, 1), ImageFormat::Png).unwrap();
+        for (bytes, dims) in [(square, (60_000, 60_000)), (strip, (100_000, 1))] {
+            let reader = ImageReader::with_format(Cursor::new(&bytes), ImageFormat::Png);
+            assert_eq!(reader.into_dimensions().unwrap(), dims);
+            assert!(decode(&bytes).is_none());
+        }
+    }
+
+    #[test]
+    fn verbatim_long_local_path_gets_thumbnail() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp
+            .path()
+            .canonicalize()
+            .unwrap()
+            .join("a".repeat(120))
+            .join("b".repeat(120))
+            .join("pictures");
+        let path = dir.join("image.png");
+        assert!(path.to_str().unwrap().starts_with(r"\\?\"));
+        assert!(path.as_os_str().len() > 260);
+        std::fs::create_dir_all(dir).unwrap();
+        DynamicImage::new_rgb8(3, 2).save(&path).unwrap();
+        assert!(
+            entry(Copy::Files(vec![path.to_str().unwrap().into()]))
+                .unwrap()
+                .thumbnail
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn local_directory_junction_gets_thumbnail() {
+        let temp = tempfile::tempdir().unwrap();
+        std::fs::create_dir(temp.path().join("target")).unwrap();
+        DynamicImage::new_rgb8(3, 2)
+            .save(temp.path().join(r"target\image.png"))
+            .unwrap();
+        let status = std::process::Command::new("cmd.exe")
+            .current_dir(temp.path())
+            .args(["/d", "/c", "mklink", "/J", "junction", "target"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let linked = temp.path().join(r"junction\image.png");
+        assert!(linked.is_file());
+        assert!(
+            entry(Copy::Files(vec![linked.to_str().unwrap().into()]))
+                .unwrap()
+                .thumbnail
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn skipped_files_keep_the_original_file_list() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name).to_str().unwrap().to_owned();
+        let valid = path("picture.png");
+        DynamicImage::new_rgb8(2, 2).save(&valid).unwrap();
+        // The default NTFS data stream exists, but is not an eligible path.
+        assert!(open_local_file(Path::new(&format!("{valid}::$DATA"))).is_none());
+        std::fs::copy(&valid, path("picture.txt")).unwrap();
+        std::fs::write(path("bad.png"), b"not a PNG").unwrap();
+        std::fs::create_dir(path("dir.png")).unwrap();
+        std::fs::copy(&valid, path("large.png")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path("large.png"))
+            .unwrap()
+            .set_len(MAX_BINARY as u64 + 1)
+            .unwrap();
+        let mut cases = vec![
+            vec![format!(r"\\.\{valid}")],
+            vec![r"C:picture.png".into()],
+            vec![path(r"dir.png\..\picture.png")],
+            vec![valid.clone(), valid.clone()],
+            vec![r"\\localhost\C$\picture.png".into()],
+            vec![r"\\?\UNC\localhost\C$\picture.png".into()],
+        ];
+        for name in [
+            "absent.png",
+            "bad.png",
+            "picture.txt",
+            "dir.png",
+            "large.png",
+        ] {
+            cases.push(vec![path(name)]);
+        }
+        let offline = path("offline.png");
+        std::fs::copy(&valid, &offline).unwrap();
+        use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_OFFLINE, SetFileAttributesW};
+        let name = windows::core::HSTRING::from(&offline);
+        // SAFETY: name owns the terminated path to our temporary file.
+        unsafe { SetFileAttributesW(&name, FILE_ATTRIBUTE_OFFLINE) }.unwrap();
+        cases.push(vec![offline]);
+        for paths in cases {
+            let item = entry(Copy::Files(paths.clone())).unwrap();
+            assert_eq!(item.format, FILES);
+            assert_eq!(item.paths, paths);
+            assert!(item.data.is_empty());
+            assert!(
+                item.thumbnail.is_none() && item.preview.is_none() && item.dimensions.is_none()
+            );
+        }
+    }
 
     #[test]
     fn isolated_windows_history_round_trip() {
