@@ -321,6 +321,9 @@ impl Statement for CreateRoom {
             "INSERT INTO agent_rooms(owner,session) VALUES(?,?) ON CONFLICT(owner,session) DO NOTHING",
             params![owner, &self.session],
         )? > 0;
+        if changed {
+            crate::memory::automatic::revocation::disable(c, &owner, &self.session)?;
+        }
         Ok(Prepared {
             value: (),
             changed,

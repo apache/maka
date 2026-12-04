@@ -25,6 +25,14 @@ use maka_agent_facts::{
 use maka_plugin_core::operation::{OperationCleanup, OperationOutcome, Receipt};
 use rusqlite::{OptionalExtension, params};
 
+pub(crate) fn sets_message_backend(spec: &RunSpec) -> bool {
+    matches!(spec.origin, maka_agent_facts::durable::RunOrigin::Local)
+        && matches!(
+            spec.trigger,
+            Trigger::Message { .. } | Trigger::CheckpointHandoff { .. }
+        )
+}
+
 fn index_admission(
     c: &Connection,
     spec: &RunSpec,
@@ -32,13 +40,8 @@ fn index_admission(
     owner: &str,
     admission: i64,
 ) -> Result<(), StoreError> {
-    let message_backend = matches!(spec.origin, maka_agent_facts::durable::RunOrigin::Local)
-        && matches!(
-            spec.trigger,
-            Trigger::Message { .. } | Trigger::CheckpointHandoff { .. }
-        );
     c.prepare_cached("INSERT INTO agent_catalog_runs(run,owner,session,admission_sequence,message_backend) VALUES(?,?,?,?,?) ON CONFLICT(run) DO NOTHING")?
-        .execute(params![run, owner, spec.session_id, admission, message_backend])?;
+        .execute(params![run, owner, spec.session_id, admission, sets_message_backend(spec)])?;
     Ok(())
 }
 

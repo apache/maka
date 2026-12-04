@@ -87,6 +87,29 @@ pub struct AuxiliaryJournal {
     request: Uuid,
 }
 impl UsageStore {
+    /// Called before the new owner dispatches automatic memory work.
+    pub async fn recover_automatic_memory_usage(
+        &self,
+        owner: &RunOwner,
+        at: UnixMillis,
+    ) -> Result<(), Error> {
+        let owner = serde_json::to_string(owner).map_err(StoreError::from)?;
+        while let Some(request) = self
+            .data
+            .query(PendingAutomaticUsage(owner.clone()))
+            .await?
+        {
+            let journal = AuxiliaryJournal {
+                data: self.data.clone(),
+                request,
+            };
+            journal
+                .append(journal.settlement(Outcome::Unknown, at))
+                .await?;
+        }
+        Ok(())
+    }
+
     /// Rebuild only this auxiliary request's derived accounting from retained canonical bytes.
     pub async fn rebuild_auxiliary(&self, request: Uuid) -> Result<(), Error> {
         self.data.write(RebuildAuxiliary(request)).await?;
@@ -118,6 +141,18 @@ impl UsageStore {
                 Some(bytes),
             ),
         ))
+    }
+}
+struct PendingAutomaticUsage(String);
+impl Query for PendingAutomaticUsage {
+    type Output = Option<Uuid>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let request: Option<String> = c.prepare_cached(
+            "SELECT request FROM agent_usage_aux_specs WHERE owner=? AND automatic_pending=1 LIMIT 1",
+        )?.query_row([self.0], |row| row.get(0)).optional()?;
+        request
+            .map(|id| Uuid::parse_str(&id).map_err(|error| invalid(error.to_string())))
+            .transpose()
     }
 }
 impl AuxiliaryJournal {
@@ -179,7 +214,9 @@ fn validate_spec(spec: &AuxiliarySpec) -> Result<(), StoreError> {
         .map_err(|e| invalid(e.to_string()))?;
     spec.accounting.validate().map_err(invalid)?;
     match &spec.source {
-        AuxiliarySource::SessionTitle { execution } | AuxiliarySource::Agent { execution, .. }
+        AuxiliarySource::SessionTitle { execution }
+        | AuxiliarySource::MemoryExtraction { execution, .. }
+        | AuxiliarySource::Agent { execution, .. }
             if execution.session_id != spec.session =>
         {
             return Err(invalid("auxiliary source Session differs"));
@@ -188,6 +225,14 @@ fn validate_spec(spec: &AuxiliarySpec) -> Result<(), StoreError> {
             if operation_id.is_empty() || operation_id.chars().any(char::is_control) =>
         {
             return Err(invalid("invalid auxiliary Agent operation"));
+        }
+        AuxiliarySource::MemoryExtraction {
+            operation,
+            claim_attempt,
+            attempt,
+            ..
+        } if operation.is_nil() || *claim_attempt == 0 || *attempt == 0 => {
+            return Err(invalid("invalid auxiliary memory extraction operation"));
         }
         AuxiliarySource::HostEffect { .. } => {
             return Err(invalid(
@@ -308,8 +353,9 @@ impl Statement for AuxiliaryWrite {
                 }
                 validate_source(c, &spec)?;
                 let content_id = put(c, bytes)?;
-                c.execute("INSERT INTO agent_usage_aux_specs(request,owner,session,source_key,spec_content_id) VALUES(?,?,?,?,?)",
-                    params![self.request.to_string(),serde_json::to_string(&spec.owner)?,spec.session,key,content_id])?;
+                let automatic = matches!(spec.source, AuxiliarySource::MemoryExtraction { .. });
+                c.execute("INSERT INTO agent_usage_aux_specs(request,owner,session,source_key,spec_content_id,automatic_pending) VALUES(?,?,?,?,?,?)",
+                    params![self.request.to_string(),serde_json::to_string(&spec.owner)?,spec.session,key,content_id,automatic])?;
                 spec
             }
             AuxiliaryEvent::UsageObserved { .. } | AuxiliaryEvent::Settled { .. } => {
@@ -324,6 +370,14 @@ impl Statement for AuxiliaryWrite {
                     AuxiliaryEvent::Settled { .. }
                 ) {
                     return Err(invalid("auxiliary request is already settled"));
+                }
+                if matches!(event, AuxiliaryEvent::Settled { .. })
+                    && matches!(spec.source, AuxiliarySource::MemoryExtraction { .. })
+                {
+                    c.prepare_cached(
+                        "UPDATE agent_usage_aux_specs SET automatic_pending=0 WHERE request=?",
+                    )?
+                    .execute([self.request.to_string()])?;
                 }
                 spec
             }
@@ -359,7 +413,9 @@ impl Statement for AuxiliaryWrite {
 
 fn validate_source(c: &Connection, spec: &AuxiliarySpec) -> Result<(), StoreError> {
     match &spec.source {
-        AuxiliarySource::Agent { execution, .. } | AuxiliarySource::SessionTitle { execution } => {
+        AuxiliarySource::Agent { execution, .. }
+        | AuxiliarySource::SessionTitle { execution }
+        | AuxiliarySource::MemoryExtraction { execution, .. } => {
             let (owner,session,version,digest,bytes): (String,String,u32,Option<String>,Option<Vec<u8>>) = c.query_row(
                 "SELECT r.owner,r.session,r.schema_version,b.content_sha256,maka_content_bytes(b.payload,b.encoding) FROM agent_run_specs r
                  LEFT JOIN contents b ON b.id=r.spec_content_id WHERE r.run=?",
@@ -375,6 +431,28 @@ fn validate_source(c: &Connection, spec: &AuxiliarySpec) -> Result<(), StoreErro
                 || run.turn_id != execution.turn_id
             {
                 return Err(invalid("auxiliary source Run provenance differs"));
+            }
+            if let AuxiliarySource::MemoryExtraction {
+                operation,
+                claim_attempt,
+                ..
+            } = &spec.source
+            {
+                let maka_agent_facts::durable::BackendSpec::Model { binding, .. } = &run.backend
+                else {
+                    return Err(invalid("auxiliary memory extraction backend differs"));
+                };
+                if binding != &spec.accounting.binding {
+                    return Err(invalid("auxiliary memory extraction model differs"));
+                }
+                crate::memory::automatic::check_usage(
+                    c,
+                    &spec.owner,
+                    &spec.session,
+                    execution.run_id,
+                    *operation,
+                    *claim_attempt,
+                )?;
             }
         }
         AuxiliarySource::ApplicationOperation {

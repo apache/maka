@@ -145,7 +145,12 @@ async fn switching_compacts_with_previous_model_before_target_input() {
         .unwrap();
     let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(180), async {
         let base = rig.directory.path().to_path_buf();
-        let boot = bootstrap(&base, format!("http://{}/v1", rig.model_listener.local_addr()?), true).await?;
+        let boot = bootstrap_with(&base, format!("http://{}/v1", rig.model_listener.local_addr()?), |cfg| {
+            cfg["todo"] = json!(true);
+            cfg["tools"] = json!([{"name":"MarkMemory","description":"Review this discussion after completion",
+                "target":{"kind":"export","name":"agent"},"method":"requestMemoryExtraction","input":"json","result":"json","confirmation":"preapproved"}]);
+        }).await?;
+        let can_mark = |wire: &Value| wire["tools"].as_array().is_some_and(|tools| tools.iter().any(|t| t["name"] == "MarkMemory"));
         rig.attach_host(root(&base, false).await?, boot.deployment, boot.gateway, true, Some(observation)).await?;
         let client = rig.client.as_ref().ok_or("client missing")?;
         let mut selections = Vec::new();
@@ -170,13 +175,16 @@ async fn switching_compacts_with_previous_model_before_target_input() {
         quiescent_message(client, session, &sent["messageId"]).await?;
         let created = call(client, "agent", "create", json!({"title":"Portable handoff","automaticTitle":false,"labels":[],"workspace":{"kind":"directory","path":base.join("workspace")}})).await?;
         let session = created["session"]["id"].as_str().ok_or("session missing")?;
+        call(client, "agent", "setAutomaticMemory", json!({"sessionId":session,"enabled":true})).await?;
         let sent = call(client, "agent", "send", json!({"sessionId":session,"message":format!("fixture-handoff/{}",selections[1]["connectionId"].as_str().unwrap()),"backend":selections[0]})).await?;
-        let _main = received.recv().await.ok_or("handoff main missing")?;
+        let main = received.recv().await.ok_or("handoff main missing")?;
+        assert!(can_mark(&main), "{main}");
         let portable = received.recv().await.ok_or("portable summary missing")?;
         assert_eq!(portable["model"], "llama3.2");
         assert!(portable.to_string().contains("handoff-call"));
         assert!(!portable.to_string().contains("compaction_trigger"));
         let next = received.recv().await.ok_or("target missing")?;
+        assert!(!can_mark(&next), "{next}");
         assert_eq!(next["model"], "llama3.1");
         assert!(next.to_string().contains("Portable checkpoint for the new model."));
         quiescent_message(client, session, &sent["messageId"]).await?;
@@ -189,7 +197,10 @@ async fn switching_compacts_with_previous_model_before_target_input() {
             let mut stopped_request = None;
             let mut stopped_execution = None;
             let mut old_input = format!("old-input-{scenario}");
-            if scenario == "stopped" { old_input.push_str(&" padding".repeat(8_000)); }
+            if scenario == "stopped" {
+                call(client, "agent", "setAutomaticMemory", json!({"sessionId":session,"enabled":true})).await?;
+                old_input.push_str(&" padding".repeat(8_000));
+            }
             for (index, message) in [old_input, format!("new-input-{scenario}")].into_iter().enumerate() {
                 if scenario == "stopped" && index == 1 {
                     let original: &Value = stopped_execution.as_ref().unwrap();
@@ -280,6 +291,10 @@ async fn switching_compacts_with_previous_model_before_target_input() {
                 else { assert!(second.to_string().contains("old-input-fallback")); }
             }
             let next = received.recv().await.ok_or("B request missing")?;
+            if scenario == "stopped" {
+                assert!(can_mark(&first), "{first}");
+                assert!(!can_mark(&next), "{next}");
+            }
             assert_eq!(next["model"], "llama3.1");
             assert!(!next.to_string().contains("compaction_trigger"));
             let marker = match scenario {

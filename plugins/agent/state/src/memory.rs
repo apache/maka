@@ -27,6 +27,7 @@ use maka_event_log::{
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
+pub mod automatic;
 pub mod extraction;
 mod matching;
 pub(crate) mod migrate_pinned;

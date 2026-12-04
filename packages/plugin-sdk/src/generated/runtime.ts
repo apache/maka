@@ -1444,6 +1444,14 @@ export type UsageAuxiliarySource =
       [k: string]: unknown | undefined;
     }
   | {
+      kind: 'memory_extraction';
+      execution: ExecutionIdentity;
+      operation: string;
+      claim_attempt: number;
+      attempt: number;
+      [k: string]: unknown | undefined;
+    }
+  | {
       kind: 'agent';
       execution: ExecutionIdentity;
       operation_id: string;

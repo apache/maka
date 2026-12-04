@@ -172,6 +172,7 @@ impl Owner {
         let request = PreparedRequest {
             id: RequestId(key.into()),
             message_id: source.message.message_id,
+            enqueue_memory_epoch: spec.automatic_memory_epoch,
             spec,
             source: source_blob.reference().clone(),
             resources: resources.reference().clone(),
@@ -363,6 +364,7 @@ impl Owner {
             .transpose()
             .map_err(|e| e.to_string())?;
         let spec = RunSpec {
+            automatic_memory_epoch: basis.automatic_memory_epoch,
             memory_admission: basis.memory_admission,
             memory_projection: memory.as_ref().map(|blob| blob.reference().clone()),
             schema_version: SCHEMA_VERSION,

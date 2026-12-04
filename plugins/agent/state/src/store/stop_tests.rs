@@ -223,6 +223,7 @@ pub(crate) fn spec() -> (RunSpec, Vec<ContentBlob>) {
         allowed_tools: None,
         mcp_revision: None,
         compaction_prompt: None,
+        automatic_memory_epoch: None,
         memory_admission: Default::default(),
         memory_projection: None,
         system_prompt: reference.clone(),
@@ -316,6 +317,7 @@ fn prepare_message(
     let request = PreparedRequest {
         id: RequestId(format!("request-{message}")),
         message_id: message.into(),
+        enqueue_memory_epoch: spec.automatic_memory_epoch,
         spec,
         source: source.reference().clone(),
         resources: resources.reference().clone(),
@@ -1128,6 +1130,7 @@ async fn cold_v53_upgrade_rebuilds_queue_projections_before_contents_encoding() 
     let req_att = PreparedRequest {
         id: RequestId("req-att".into()),
         message_id: "msg-att".into(),
+        enqueue_memory_epoch: att_spec.automatic_memory_epoch,
         spec: att_spec,
         source: src_att.reference().clone(),
         resources: empty_resources.reference().clone(),
@@ -2457,5 +2460,413 @@ async fn admission_records_the_original_receiver_without_changing_the_frozen_spe
         );
     }
     drop(store);
+    root.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn automatic_memory_coalesces_only_marked_completions_and_recovers_a_finite_claim() {
+    use crate::memory::automatic::{
+        Check, Finish, FinishOutcome, InterruptedClaims, Mark, Ready, Set, Status,
+    };
+    use maka_agent_facts::accounting::{Activity, AuxiliarySource, ModelEvidence, Outcome};
+    use maka_agent_facts::memory::{AutomaticMemoryOutcome, MemoryAdmission};
+
+    async fn terminate(store: &Store, run: RunId, terminal: Terminal) {
+        let claim = store.claim(run).await.unwrap();
+        let view = store.frontier(run).await.unwrap();
+        store
+            .append(
+                &claim,
+                Head::from(&view),
+                vec![Change::new(
+                    Fact::RunTerminated {
+                        terminal,
+                        diagnostic: None,
+                    },
+                    UnixMillis(20),
+                )],
+                vec![],
+            )
+            .await
+            .unwrap();
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let (root, store) = open_through(directory.path(), true, 71).await;
+    let (mut spec, contents) = spec();
+    spec.memory_admission = MemoryAdmission::Disabled;
+    let owner = spec.owner.clone();
+    let session = spec.session_id.clone();
+    let binding = root
+        .attach_workspace("automatic-test", &serde_json::json!({}))
+        .await
+        .unwrap();
+    spec.permission_basis.binding.id = binding.id;
+    root.create_session(
+        &session,
+        &session,
+        &serde_json::json!({
+            "workspace": binding,
+            "boundary_revision": 0,
+            "backend": {"kind":"model"},
+        }),
+        1,
+    )
+    .await
+    .unwrap();
+
+    let status = || Status {
+        owner: owner.clone(),
+        session: session.clone(),
+        master_epoch: 0,
+        before_sequence: None,
+    };
+    let set = |basis| Set {
+        owner: owner.clone(),
+        session: session.clone(),
+        master_epoch: 0,
+        authority: Arc::new(()),
+        grant: Some(("fixture-project".into(), basis)),
+    };
+    let ready = || Ready {
+        now: 2000,
+        owner: owner.clone(),
+    };
+    let mark = |run| Mark {
+        run,
+        project: "fixture-project".into(),
+        master_epoch: 0,
+        authority: Arc::new(()),
+    };
+
+    let admission = Admission::new(spec.clone(), UnixMillis(10), contents.clone());
+    let old = admission.run();
+    store.admit(admission).await.unwrap();
+    drop(store);
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let data = root.data_writer().unwrap();
+    assert!(!data.query(status()).await.unwrap().0.enabled);
+    let enabled = data.write(set(spec.permission_basis)).await.unwrap();
+    assert!(enabled.settled_through > 0);
+    assert!(!data.write(mark(old)).await.unwrap());
+    terminate(&store, old, Terminal::Completed).await;
+    assert!(data.query(ready()).await.unwrap().is_none());
+
+    spec.automatic_memory_epoch = Some(enabled.epoch);
+    let mut first_source = None;
+    for (index, terminal) in [
+        Terminal::Cancelled,
+        Terminal::Completed,
+        Terminal::Completed,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut spec = spec.clone();
+        spec.turn_id = format!("automatic-turn-{index}");
+        spec.trigger = Trigger::Message {
+            message_id: format!("automatic-message-{index}"),
+        };
+        let admission = Admission::new(spec, UnixMillis(21 + index as i64), contents.clone());
+        let run = admission.run();
+        store.admit(admission).await.unwrap();
+        if index == 0 {
+            first_source = Some(
+                store
+                    .session_history(owner.clone(), session.clone())
+                    .run_source(run)
+                    .await
+                    .unwrap()
+                    .admission_sequence,
+            );
+        }
+        assert!(data.write(mark(run)).await.unwrap());
+        assert!(data.write(mark(run)).await.unwrap());
+        if index < 2 {
+            assert!(data.query(ready()).await.unwrap().is_none());
+        }
+        terminate(&store, run, terminal).await;
+    }
+    let mut plan = data.query(ready()).await.unwrap().unwrap();
+    let pending_tail = plan.through.unwrap();
+    plan.limit_to_first_source();
+    // Exercise the same statement on both sides of an optimistic rollback.
+    let replay_operation = {
+        use maka_event_log::{connection::Query, writeback::Statement};
+        let db = rusqlite::Connection::open(
+            directory
+                .path()
+                .join("root")
+                .join(maka_event_log::root::ROOT_DATABASE),
+        )
+        .unwrap();
+        db.execute_batch("SAVEPOINT optimistic").unwrap();
+        let operation = plan.execute(&db).unwrap().value.unwrap().operation;
+        db.execute_batch("ROLLBACK TO optimistic").unwrap();
+        db.execute("UPDATE session_control SET configuration=json_set(configuration,'$.boundary_revision',1) WHERE id=?1", [&session]).unwrap();
+        assert!(
+            plan.fit(first_source.unwrap(), 8192, false)
+                .execute(&db)
+                .unwrap()
+                .is_none()
+        );
+        db.execute_batch("ROLLBACK TO optimistic; RELEASE optimistic")
+            .unwrap();
+        operation
+    };
+    let prefix = data.write(plan).await.unwrap().unwrap();
+    assert_eq!(prefix.operation, replay_operation);
+    assert_eq!(Some(prefix.cut.through_sequence), first_source);
+    assert!(prefix.cut.through_sequence < pending_tail);
+    assert_eq!(prefix.after, enabled.settled_through);
+    data.write(Finish {
+        work: prefix.clone(),
+        outcome: FinishOutcome::Failed {
+            reason: "model configuration unavailable".into(),
+            retry_at: 2000,
+        },
+    })
+    .await
+    .unwrap();
+    drop((data, store));
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let data = root.data_writer().unwrap();
+    let early = data
+        .query(Ready {
+            owner: owner.clone(),
+            now: 1999,
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(early.retry_at, 2000);
+    assert!(data.write(early).await.unwrap().is_none());
+    let retry = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.cut, prefix.cut);
+    assert_eq!(retry.operation, prefix.operation);
+    data.write(Finish {
+        work: retry,
+        outcome: FinishOutcome::Failed {
+            reason: "model configuration unavailable".into(),
+            retry_at: 2000,
+        },
+    })
+    .await
+    .unwrap();
+    let first = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    let pending = data.query(status()).await.unwrap().0;
+    assert_eq!(pending.pending_through, Some(first.cut.through_sequence));
+    assert_eq!(first.after, prefix.cut.through_sequence);
+    assert_eq!(first.cut.through_sequence, pending_tail);
+
+    drop((data, store));
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let data = root.data_writer().unwrap();
+    let mut interrupted = data
+        .query(InterruptedClaims {
+            owner: owner.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(interrupted.len(), 1);
+    let claim_before_restart = interrupted.pop().unwrap();
+    assert_eq!(claim_before_restart.operation, first.operation);
+    data.write(Finish {
+        work: claim_before_restart,
+        outcome: FinishOutcome::Failed {
+            reason: "interrupted".into(),
+            retry_at: 2000,
+        },
+    })
+    .await
+    .unwrap();
+    let retry = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.operation, retry.operation);
+    assert_eq!(first.cut, retry.cut);
+    assert_eq!(retry.attempt, first.attempt + 1);
+    assert!(
+        !data
+            .write(Finish {
+                work: first,
+                outcome: FinishOutcome::Failed {
+                    reason: "stale attempt".into(),
+                    retry_at: 2000
+                }
+            })
+            .await
+            .unwrap()
+    );
+    assert!(
+        data.write(Finish {
+            work: retry.clone(),
+            outcome: FinishOutcome::Failed {
+                reason: "extraction budget exhausted".into(),
+                retry_at: 2000
+            }
+        })
+        .await
+        .unwrap()
+    );
+    let settled = data.query(status()).await.unwrap().0;
+    assert_eq!(settled.settled_through, retry.cut.through_sequence);
+    assert_eq!(settled.pending_through, None);
+    assert_eq!(settled.receipts[0].operation_id, Some(retry.operation));
+    assert!(
+        matches!(&settled.receipts[0].outcome, AutomaticMemoryOutcome::Failed { reason } if reason == "extraction budget exhausted")
+    );
+
+    let mut next = spec.clone();
+    next.turn_id = "next-automatic-turn".into();
+    next.trigger = Trigger::Message {
+        message_id: "next-automatic-message".into(),
+    };
+    let admission = Admission::new(next, UnixMillis(30), contents);
+    let run = admission.run();
+    store.admit(admission).await.unwrap();
+    assert!(data.write(mark(run)).await.unwrap());
+    terminate(&store, run, Terminal::Completed).await;
+    let next = data
+        .write(data.query(ready()).await.unwrap().unwrap())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next.after, settled.settled_through);
+    data.query(Check { work: next.clone() }).await.unwrap();
+
+    let usage = store.usage();
+    let source = store
+        .session_history(owner.clone(), session.clone())
+        .run_source(next.run)
+        .await
+        .unwrap();
+    let (journal, started) = usage
+        .auxiliary(
+            crate::usage::AuxiliarySpec {
+                schema_version: crate::usage::SCHEMA_VERSION,
+                owner: owner.clone(),
+                session: session.clone(),
+                source: AuxiliarySource::MemoryExtraction {
+                    execution: source.execution(),
+                    operation: next.operation,
+                    claim_attempt: next.attempt,
+                    attempt: 3,
+                },
+                accounting: ModelEvidence {
+                    model_id: next.binding.model.clone(),
+                    binding: next.binding.clone(),
+                    purpose: maka_agent_facts::context::ModelPurpose::Summary,
+                    quote: None,
+                },
+                language: spec.language,
+            },
+            UnixMillis(32),
+        )
+        .unwrap();
+    journal.append(started).await.unwrap();
+    let observed = maka_agent_facts::model::ModelUsage {
+        input_tokens: Some(27),
+        ..Default::default()
+    };
+    journal
+        .append(journal.usage(observed.clone(), UnixMillis(33)))
+        .await
+        .unwrap();
+
+    let revision = root
+        .get_session::<serde_json::Value>(&session)
+        .await
+        .unwrap()
+        .unwrap()
+        .revision;
+    let change_boundary = |configuration: &mut serde_json::Value| {
+        configuration["boundary_revision"] = 1.into();
+        Ok(())
+    };
+    // The paired grant still names the old boundary. Its rejection must roll back
+    // both the Host edit and the proposed replacement grant.
+    assert!(
+        root.write_session_metadata_with(
+            &session,
+            revision,
+            change_boundary,
+            &data,
+            set(spec.permission_basis)
+        )
+        .await
+        .is_err()
+    );
+    data.query(Check { work: next.clone() }).await.unwrap();
+    root.update_session_metadata(&session, revision, change_boundary)
+        .await
+        .unwrap();
+    assert!(data.query(Check { work: next.clone() }).await.is_err());
+    data.write(Finish {
+        work: next.clone(),
+        outcome: FinishOutcome::Skipped("session permission changed".into()),
+    })
+    .await
+    .unwrap();
+    let revoked = data.query(status()).await.unwrap().0;
+    assert!(!revoked.enabled);
+    assert_eq!(revoked.settled_through, next.cut.through_sequence);
+    assert_eq!(revoked.receipts[0].operation_id, Some(next.operation));
+    assert!(matches!(
+        &revoked.receipts[0].outcome,
+        AutomaticMemoryOutcome::Skipped { .. }
+    ));
+    assert!(data.query(ready()).await.unwrap().is_none());
+    drop((journal, usage));
+    drop((data, store));
+    root.close().await.unwrap();
+    let (root, store) = open(directory.path(), false).await;
+    let usage = store.usage();
+    usage
+        .recover_automatic_memory_usage(&owner, UnixMillis(40))
+        .await
+        .unwrap();
+    usage
+        .recover_automatic_memory_usage(&owner, UnixMillis(42))
+        .await
+        .unwrap();
+    let attempts = usage
+        .activity(
+            crate::usage::UsageQuery {
+                from: 0.0,
+                to: 100.0,
+                owner: Some(owner),
+                session_id: Some(session),
+                through: None,
+            },
+            Default::default(),
+            None,
+        )
+        .await
+        .unwrap()
+        .attempts;
+    let [Activity::Model(attempt)] = attempts.as_slice() else {
+        panic!("unexpected attempts: {attempts:?}")
+    };
+    assert_eq!(attempt.outcome, Outcome::Unknown);
+    assert_eq!(attempt.completed_at, 40.0);
+    assert_eq!(attempt.usage, observed);
+    assert!(
+        matches!(&attempt.origin, maka_agent_facts::accounting::Origin::Auxiliary { source: AuxiliarySource::MemoryExtraction { operation, .. } } if *operation == next.operation)
+    );
+    drop((usage, store));
     root.close().await.unwrap();
 }
