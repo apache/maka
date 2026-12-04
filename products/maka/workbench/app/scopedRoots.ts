@@ -207,3 +207,83 @@ export function groupLogicalProjects(
   }
   return [...groups.values()];
 }
+
+export const SIDEBAR_AUTO_LOAD_THRESHOLD = 240;
+
+export function shouldAutoLoadMore(
+  offsetY: number,
+  contentHeight: number,
+  viewportHeight: number,
+  threshold = SIDEBAR_AUTO_LOAD_THRESHOLD,
+): boolean {
+  if (viewportHeight <= 0) return false;
+  return contentHeight - viewportHeight - offsetY <= threshold;
+}
+
+export type AutoLoadRequest<K = string> = {
+  /** Visible row count when the paging demand began. */
+  startVisibleRows: number;
+  /** Context key (scope/filter/collapsed signature) that owns this demand. */
+  contextKey: K;
+  /** Number of raw pages already fetched for this demand without visible progress. */
+  pagesWithoutProgress: number;
+};
+
+/**
+ * Evaluates whether a sidebar list should keep paging, clear its satisfied demand,
+ * or start an underfill demand.
+ *
+ * Driven by **visible row progress + remaining paging demand**, never a fixed
+ * 3-page cutoff that would deadlock NSH List's `onLoadMore` on identical row counts
+ * when a large collapsed/capped project spans multiple pages before the next project.
+ */
+export function evaluateAutoLoad<K>(state: {
+  request: AutoLoadRequest<K> | null;
+  contextKey: K;
+  visibleRows: number;
+  viewportRows: number;
+  hasMore: boolean;
+  loading: boolean;
+  blocked: boolean;
+}):
+  | { kind: 'clear' }
+  | { kind: 'start'; next: AutoLoadRequest<K> }
+  | { kind: 'fetch' }
+  | { kind: 'idle' } {
+  const { request, contextKey, visibleRows, viewportRows, hasMore, loading, blocked } = state;
+  if (request) {
+    if (request.contextKey !== contextKey || !hasMore || visibleRows > request.startVisibleRows) {
+      return { kind: 'clear' };
+    }
+    if (visibleRows < request.startVisibleRows) {
+      return {
+        kind: 'start',
+        next: {
+          startVisibleRows: visibleRows,
+          contextKey,
+          pagesWithoutProgress: 0,
+        },
+      };
+    }
+    if (loading || blocked) return { kind: 'idle' };
+    return { kind: 'fetch' };
+  }
+  if (loading || blocked || !hasMore) return { kind: 'idle' };
+  if (viewportRows > 0 && visibleRows < viewportRows) {
+    return {
+      kind: 'start',
+      next: {
+        startVisibleRows: visibleRows,
+        contextKey,
+        pagesWithoutProgress: 0,
+      },
+    };
+  }
+  return { kind: 'idle' };
+}
+
+export function toggleCollapsedGroup(current: ReadonlySet<string>, key: string): Set<string> {
+  const next = new Set(current);
+  if (!next.delete(key)) next.add(key);
+  return next;
+}

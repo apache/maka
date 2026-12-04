@@ -1402,6 +1402,15 @@ function App(
         serverSearch.set(true);
       }}
       openRooms={openRemoteRooms}
+      onSessionRemoved={(ref) => {
+        if (selection().rootId === ref.rootId && selection().sessionId === ref.sessionId) {
+          const generation = ++navigationGeneration;
+          void switchSelection(
+            { rootId: ref.rootId, sessionId: null, kind: 'agent' },
+            () => alive && !blocked() && navigationGeneration === generation,
+          );
+        }
+      }}
       offline={(root) => {
         computersDialog.set(false);
         chooseTarget(root.rootId);

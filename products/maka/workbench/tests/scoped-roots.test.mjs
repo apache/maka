@@ -25,7 +25,10 @@ import {
   groupLogicalProjects,
   mergeCatalogHeads,
   normalizeRepositoryIdentity,
+  evaluateAutoLoad,
   sessionKey,
+  shouldAutoLoadMore,
+  toggleCollapsedGroup,
 } from '../app/scopedRoots.ts';
 
 const session = (
@@ -176,4 +179,71 @@ test('one logical repository preserves each Root and checkout and leaves unident
     groups.slice(1).map((group) => group.checkouts[0].rootId),
     ['desk', 'laptop'],
   );
+});
+
+test('sidebar auto-load triggers near bottom or when content is shorter than viewport', () => {
+  assert.equal(shouldAutoLoadMore(0, 1000, 0), false);
+  assert.equal(shouldAutoLoadMore(0, 2000, 600), false);
+  assert.equal(shouldAutoLoadMore(1159, 2000, 600), false);
+  assert.equal(shouldAutoLoadMore(1160, 2000, 600), true);
+  assert.equal(shouldAutoLoadMore(0, 400, 600), true);
+});
+
+test('toggleCollapsedGroup collapses and expands project groups immutably', () => {
+  const empty = new Set();
+  const collapsed = toggleCollapsedGroup(empty, 'repo:maka');
+  assert.equal(empty.has('repo:maka'), false);
+  assert.equal(collapsed.has('repo:maka'), true);
+  const expanded = toggleCollapsedGroup(collapsed, 'repo:maka');
+  assert.equal(expanded.has('repo:maka'), false);
+});
+
+test('auto-load advances through a large collapsed project spanning multiple pages to reveal the next project', () => {
+  // Simulate 5 pages belonging to a collapsed/capped project (0 visible row increase),
+  // followed by page 6 revealing a new project (+2 visible rows).
+  const pageVisibleDeltas = [0, 0, 0, 0, 0, 2];
+  let visibleRows = 12; // full viewport (10 rows)
+  let page = 0;
+  let request = { startVisibleRows: visibleRows, contextKey: 'all:all', pagesWithoutProgress: 0 };
+
+  while (page < pageVisibleDeltas.length) {
+    const step = evaluateAutoLoad({
+      request,
+      contextKey: 'all:all',
+      visibleRows,
+      viewportRows: 10,
+      hasMore: page < pageVisibleDeltas.length,
+      loading: false,
+      blocked: false,
+    });
+    assert.equal(step.kind, 'fetch', `expected page ${page + 1} to keep fetching`);
+    visibleRows += pageVisibleDeltas[page];
+    page += 1;
+    request = { ...request, pagesWithoutProgress: request.pagesWithoutProgress + 1 };
+  }
+
+  assert.equal(page, 6);
+  assert.equal(visibleRows, 14);
+  const settled = evaluateAutoLoad({
+    request,
+    contextKey: 'all:all',
+    visibleRows,
+    viewportRows: 10,
+    hasMore: true,
+    loading: false,
+    blocked: false,
+  });
+  assert.equal(settled.kind, 'clear');
+
+  // Once cleared and viewport is filled, no eager fetch fires without a new scroll demand.
+  const idle = evaluateAutoLoad({
+    request: null,
+    contextKey: 'all:all',
+    visibleRows,
+    viewportRows: 10,
+    hasMore: true,
+    loading: false,
+    blocked: false,
+  });
+  assert.equal(idle.kind, 'idle');
 });

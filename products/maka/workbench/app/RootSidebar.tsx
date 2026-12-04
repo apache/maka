@@ -17,30 +17,53 @@
  * under the License.
  */
 
-import { Scroll, Text, View, platform, reduceMotion, signal, type JSX } from 'nsh';
-import { Button, Input, Tab, Tabs } from 'nsh/base';
+import { cleanup, effect, Scroll, Text, View, platform, reduceMotion, signal, type JSX } from 'nsh';
+import { Button, ContextMenu, Input, Menu, Tab, Tabs } from 'nsh/base';
 import { inlineTitleBar, topChromeBar } from './chrome';
+import { createHost, HostProvider, type Host } from './host';
 import { Icon } from './Icon';
 import { InteractionAction } from './InteractionComposer';
+import { LoadingIndicator } from './Loading';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { HeroMark } from './QuickBar';
 import { tr } from './locale';
 import type { RootCatalog } from './rootCatalog';
-import type { ConnectRoot } from './rootClient';
+import { scopeRoot, type ConnectRoot } from './rootClient';
 import {
   sessionKey,
   checkoutKey,
   checkoutPath,
+  shouldAutoLoadMore,
+  toggleCollapsedGroup,
   type ProjectCheckout,
   type RootInfo,
   type ScopedCatalogRow,
   type ScopedSessionRef,
 } from './scopedRoots';
+import { SessionActions } from './SessionActions';
+import {
+  performSessionAction,
+  sessionActionTarget,
+  unwrapControlReceipt,
+  type SessionAction,
+  type SessionActionTarget,
+} from './sessionLifecycle';
+import { SessionMenuItems, type SessionMenuAction } from './SessionMenu';
+import { sessionStatusCaption } from './sessionStatus';
+import {
+  formatSidebarRelativeTime,
+  isValidRelativeTimestamp,
+  nextMinuteTickDelay,
+} from './sidebarRelativeTime';
 import { errorText, renderText } from './text';
+import { toast } from './toastStore';
 import {
   C,
   compact,
   controlDisabledStyle,
+  controlFocusStyle,
+  controlHoverStyle,
+  floatingStyle,
   fontSizes,
   fontWeights,
   IconButton,
@@ -58,6 +81,7 @@ import {
   selectedRowStyle,
   SidebarTitleRow,
   stateLayer,
+  textTooltip,
   titleTextStyle,
 } from './ui';
 
@@ -200,6 +224,13 @@ function FilterSwitch(props: {
   );
 }
 
+type PendingRootSessionAction = {
+  ref: ScopedSessionRef;
+  session: SessionActionTarget;
+  action: SessionMenuAction;
+  host: Host;
+};
+
 export function RootSidebar(props: {
   catalog: RootCatalog;
   roots(): RootInfo[];
@@ -217,94 +248,357 @@ export function RootSidebar(props: {
   searchServer(): void;
   offline(root: RootInfo): void;
   openRooms(root: RootInfo): void;
+  onSessionRemoved?(ref: ScopedSessionRef): void;
   local(): void;
   toggle(): void;
   dialog?: boolean;
   pin?: () => void;
   suppressHover(): void;
 }) {
+  let alive = true;
+  const collapsed = signal<Set<string>>(new Set());
+  const actions = signal<PendingRootSessionAction | null>(null);
+  const relativeTimeNow = signal(Date.now());
+  const scrollMetrics = signal({
+    offsetY: 0,
+    contentHeight: 0,
+    viewportHeight: 0,
+  });
+  let relativeTick: ReturnType<typeof setTimeout> | null = null;
+  const scheduleRelativeTick = () => {
+    if (!alive) return;
+    relativeTick = setTimeout(() => {
+      if (!alive) return;
+      relativeTimeNow.set(Date.now());
+      scheduleRelativeTick();
+    }, nextMinuteTickDelay(Date.now()));
+  };
+  scheduleRelativeTick();
+  cleanup(() => {
+    alive = false;
+    if (relativeTick) clearTimeout(relativeTick);
+  });
+
+  const toggleGroup = (key: string) => collapsed.set(toggleCollapsedGroup(collapsed(), key));
+
   const machine = (rootId: string) =>
     props.roots().find((root) => root.rootId === rootId)?.name ?? rootId;
+
+  const isRootConnected = (rootId: string) =>
+    props.roots().some((root) => root.rootId === rootId && root.connected);
 
   const canCreate = () =>
     !props.creating() &&
     Boolean(props.target()?.connected && props.target()?.endpoints.includes('agent'));
 
+  let actionIntent = 0;
+  const invalidateActionIntent = () => {
+    actionIntent += 1;
+  };
+  cleanup(invalidateActionIntent);
+
+  const openSessionAction = (row: ScopedCatalogRow, action: SessionMenuAction) => {
+    if (!alive || row.mirrored || !isRootConnected(row.ref.rootId)) return;
+    const intent = ++actionIntent;
+    void Promise.resolve(scopeRoot(row.ref.rootId))
+      .then((scopedApplication) => {
+        if (!alive || intent !== actionIntent || !isRootConnected(row.ref.rootId)) return;
+        const scoped = createHost(scopedApplication);
+        actions.set({
+          ref: row.ref,
+          session: sessionActionTarget(row.session),
+          action,
+          host: scoped,
+        });
+      })
+      .catch((cause) => {
+        if (!alive || intent !== actionIntent) return;
+        toast.show({
+          id: 'workbench.root-session-action-error',
+          tone: 'danger',
+          message: renderText(errorText(cause, 'Could not open the conversation.')),
+        });
+      });
+  };
+
+  const runSessionAction = async (target: PendingRootSessionAction, action: SessionAction) => {
+    const result = await performSessionAction(
+      async (method, input) =>
+        unwrapControlReceipt(method, (await target.host.control(method, input)).reply),
+      action,
+    );
+    props.catalog.refresh();
+    if (result.kind === 'forked') {
+      props.open({
+        rootId: target.ref.rootId,
+        sessionId: result.session.id,
+        kind: result.session.kind === 'room' ? 'room' : 'agent',
+      });
+    } else if (result.kind === 'removed') {
+      props.onSessionRemoved?.(target.ref);
+    }
+  };
+
+  // Automatically fetch the next page when scrolled near the bottom or when visible rows do not
+  // yet fill the sidebar viewport, driven by visible-row progress rather than unbounded loops.
+  let lastAutoLoadedRows = -1;
+  let lastAutoLoadScrollY = -1;
+  let lastAutoLoadGroupCount = -1;
+  effect(() => {
+    const merged = props.catalog.merged();
+    const groups = props.catalog.groups();
+    const collapsedSet = collapsed();
+    const { offsetY, contentHeight, viewportHeight } = scrollMetrics();
+    if (!merged.hasMore || merged.loading || merged.waitingFor !== null) return;
+    if (!shouldAutoLoadMore(offsetY, contentHeight, viewportHeight)) {
+      lastAutoLoadedRows = -1;
+      return;
+    }
+    const allCollapsed = groups.length > 0 && groups.every((group) => collapsedSet.has(group.key));
+    const scrolledFurther = offsetY > lastAutoLoadScrollY + 4;
+    const discoveredNewGroup = groups.length > lastAutoLoadGroupCount;
+    // Prevent an underfilled, all-collapsed sidebar from eagerly draining every remote page
+    // when no new project groups are appearing and the user has not scrolled further.
+    if (allCollapsed && !scrolledFurther && !discoveredNewGroup && lastAutoLoadedRows >= 0) {
+      return;
+    }
+    if (merged.rows.length === lastAutoLoadedRows && !scrolledFurther) return;
+    lastAutoLoadedRows = merged.rows.length;
+    lastAutoLoadScrollY = offsetY;
+    lastAutoLoadGroupCount = groups.length;
+    props.catalog.more();
+  });
+
   const sessionRow = (item: () => ScopedCatalogRow, inGroup: boolean): JSX.Element => {
+    const hovered = signal(false);
+    const focusedWithin = signal(false);
+    const menuOpen = signal(false);
     const isSelected = () =>
       sessionKey(item().ref) === (props.selected() && sessionKey(props.selected()!));
+    const canAct = () => !item().mirrored && isRootConnected(item().ref.rootId);
+    const working = () =>
+      item().session.activity === 'working' || Boolean(item().session.hasActiveChildren);
     const waiting = () => item().session.activity === 'waiting';
+    const unread = () => Boolean(item().session.hasUnread);
+    const updatedAt = () => item().session.updatedAt;
+    const actionsShown = () =>
+      canAct() &&
+      (platform.idiom === 'terminal' ||
+        hovered() ||
+        focusedWithin() ||
+        menuOpen() ||
+        isSelected() ||
+        (actions()?.ref.rootId === item().ref.rootId &&
+          actions()?.session.id === item().session.id));
+    const lane = () =>
+      working()
+        ? 'working'
+        : waiting() || unread()
+          ? 'unread'
+          : isValidRelativeTimestamp(updatedAt())
+            ? 'time'
+            : null;
     const meta = () => {
+      const multiComputer = props.roots().length > 1;
       const host = machine(item().ref.rootId);
-      if (inGroup) return host;
+      if (inGroup) return multiComputer ? host : '';
       const path = shortPath(checkoutPath(item().session));
+      if (!multiComputer) return path;
       return path ? `${host} · ${path}` : host;
     };
-    return (
-      <Button
-        selected={isSelected()}
-        accessibilityLabel={tr('{title} on {computer}', {
-          title: item().session.title || tr('Untitled conversation'),
-          computer: machine(item().ref.rootId),
-        })}
-        onPress={() => props.open(item().ref)}
+    const menuItems = () => (
+      <SessionMenuItems
+        session={sessionActionTarget(item().session)}
+        select={(action) => openSessionAction(item(), action)}
+      />
+    );
+    const rowContent = (
+      <View
+        onMouseEnter={() => hovered.set(true)}
+        onMouseLeave={() => hovered.set(false)}
+        onFocusIn={() => focusedWithin.set(true)}
+        onFocusOut={() => focusedWithin.set(false)}
         style={{
-          minHeight: 32,
-          paddingLeft: inGroup ? 32 : 8,
-          paddingRight: 8,
-          paddingVertical: 4,
+          flexDirection: 'row',
+          alignItems: 'center',
+          minHeight: 34,
           borderRadius: radius(8),
-          alignItems: 'stretch',
-          justifyContent: 'center',
-          gap: 2,
           backgroundColor: 'transparent',
-          ...(isSelected() ? selectedRowStyle() : {}),
+          ...(isSelected()
+            ? selectedRowStyle()
+            : hovered()
+              ? { backgroundColor: stateLayer('quiet') }
+              : {}),
         }}
-        hoverStyle={{ backgroundColor: stateLayer(isSelected() ? 'selected' : 'quiet') }}
-        activeStyle={{ backgroundColor: stateLayer('press') }}
-        focusStyle={quietFocusStyle()}
       >
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          <Text
-            style={[
-              {
-                fontSize: fontSizes.body,
-                lineHeight: 20,
-                fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
-                color: C.text,
-                flex: 1,
-                minWidth: 0,
-              },
-              { numberOfLines: 1 },
-            ]}
-          >
-            {item().session.title || tr('Untitled conversation')}
-          </Text>
-          <If when={waiting()}>
-            <View
-              style={{
-                width: 6,
-                height: 6,
-                borderRadius: 3,
-                flexShrink: 0,
-                backgroundColor: C.accent,
-              }}
-            />
-          </If>
-        </View>
-        <Text
-          style={[
-            {
-              fontSize: fontSizes.small,
-              lineHeight: 16,
-              color: C.muted,
-            },
-            { numberOfLines: 1 },
-          ]}
+        <Button
+          selected={isSelected()}
+          accessibilityLabel={tr('{title} on {computer}', {
+            title: item().session.title || tr('Untitled conversation'),
+            computer: machine(item().ref.rootId),
+          })}
+          onPress={() => {
+            invalidateActionIntent();
+            props.open(item().ref);
+          }}
+          style={{
+            flex: 1,
+            minWidth: 0,
+            minHeight: 34,
+            paddingLeft: inGroup ? 28 : 8,
+            paddingRight: actionsShown() ? 4 : lane() !== null ? 44 : 8,
+            paddingVertical: 4,
+            borderRadius: radius(8),
+            alignItems: 'stretch',
+            justifyContent: 'center',
+            gap: 2,
+          }}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
+          focusStyle={quietFocusStyle()}
         >
-          {meta()}
-        </Text>
-      </Button>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+            <If when={item().session.pinned}>
+              <Icon name="pin" size={12} color={C.muted} />
+            </If>
+            <Text
+              style={[
+                {
+                  fontSize: fontSizes.body,
+                  lineHeight: 20,
+                  fontWeight: isSelected() ? fontWeights.medium : fontWeights.regular,
+                  color: C.text,
+                  flex: 1,
+                  minWidth: 0,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {item().session.title || tr('Untitled conversation')}
+            </Text>
+          </View>
+          <If when={Boolean(meta())}>
+            <Text
+              style={[
+                {
+                  fontSize: fontSizes.small,
+                  lineHeight: 16,
+                  color: C.muted,
+                },
+                { numberOfLines: 1 },
+              ]}
+            >
+              {meta()}
+            </Text>
+          </If>
+        </Button>
+        <If when={platform.idiom !== 'terminal' && lane() !== null && !actionsShown()}>
+          <If
+            when={lane() === 'time'}
+            else={
+              <View
+                style={[
+                  {
+                    position: 'absolute',
+                    right: 8,
+                    top: 0,
+                    bottom: 0,
+                    width: 16,
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                  },
+                  { pointerEvents: 'none' },
+                ]}
+              >
+                <If
+                  when={lane() === 'working'}
+                  else={
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: C.accent,
+                      }}
+                    />
+                  }
+                >
+                  <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                </If>
+              </View>
+            }
+          >
+            <View
+              accessibilityElementsHidden
+              style={[
+                {
+                  position: 'absolute',
+                  right: 8,
+                  top: 0,
+                  bottom: 0,
+                  justifyContent: 'center',
+                },
+                { pointerEvents: 'none' },
+              ]}
+            >
+              <Text
+                style={[
+                  {
+                    ...menuDetailTextStyle,
+                    color: C.muted,
+                    textAlign: 'right',
+                    fontVariant: ['tabular-nums'],
+                  },
+                  { numberOfLines: 1 },
+                ]}
+              >
+                {formatSidebarRelativeTime(updatedAt(), relativeTimeNow(), tr('now'))}
+              </Text>
+            </View>
+          </If>
+        </If>
+        <If when={canAct()}>
+          <Menu
+            offset={4}
+            margin={8}
+            align="end"
+            popupStyle={floatingStyle()}
+            onOpenChange={({ open }) => menuOpen.set(open)}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Actions for {title}', {
+                  title: item().session.title || tr('Untitled conversation'),
+                })}
+                style={{
+                  width: 32,
+                  height: 32,
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  borderRadius: radius(8),
+                  opacity: actionsShown() ? 1 : 0,
+                }}
+                hoverStyle={controlHoverStyle()}
+                focusStyle={controlFocusStyle()}
+              >
+                <Icon name="more" size={16} color={C.muted} />
+              </Button>
+            }
+          >
+            {menuItems}
+          </Menu>
+        </If>
+      </View>
+    );
+    return (
+      <ContextMenu
+        disabled={!canAct()}
+        offset={4}
+        margin={8}
+        popupStyle={floatingStyle()}
+        onOpenChange={({ open }) => menuOpen.set(open)}
+        trigger={rowContent}
+      >
+        {menuItems}
+      </ContextMenu>
     );
   };
 
@@ -351,9 +645,38 @@ export function RootSidebar(props: {
         </If>
       </View>
 
-      <Scroll style={{ flex: 1, minHeight: 0, marginTop: 8 }}>
-        <View style={{ gap: 4, paddingBottom: 8 }}>
-          <View style={{ minHeight: 28, justifyContent: 'center', paddingHorizontal: 8 }}>
+      <Scroll
+        style={{ flex: 1, minHeight: 0, marginTop: 8 }}
+        onLayout={({ bounds: frame }) =>
+          scrollMetrics.update((prev) => ({
+            ...prev,
+            viewportHeight: frame.size.height,
+          }))
+        }
+        onScroll={(event) => {
+          scrollMetrics.set({
+            offsetY: event.offset.y,
+            contentHeight: event.contentSize.height,
+            viewportHeight: event.size.height,
+          });
+        }}
+      >
+        <View
+          onLayout={({ bounds: frame }) =>
+            scrollMetrics.update((prev) => ({
+              ...prev,
+              contentHeight: frame.size.height,
+            }))
+          }
+          style={{ gap: 4, paddingBottom: 8 }}
+        >
+          <View
+            style={{
+              minHeight: 28,
+              justifyContent: 'center',
+              paddingHorizontal: 8,
+            }}
+          >
             <Text role="header" style={[sectionHeaderTextStyle(), { numberOfLines: 1 }]}>
               {tr('Computers')}
             </Text>
@@ -456,13 +779,17 @@ export function RootSidebar(props: {
                           flexShrink: 0,
                         }}
                       >
-                        <If when={!root().connected && !connecting()}>
+                        <If when={!connecting()}>
                           <View
                             style={{
                               width: 6,
                               height: 6,
                               borderRadius: 3,
-                              backgroundColor: root().mirrored ? C.warning : C.muted,
+                              backgroundColor: root().connected
+                                ? C.success
+                                : root().mirrored
+                                  ? C.warning
+                                  : C.muted,
                             }}
                           />
                         </If>
@@ -622,7 +949,13 @@ export function RootSidebar(props: {
                 key={({ root, reason }) => JSON.stringify([root.rootId, String(reason)])}
               >
                 {(item) => (
-                  <Text style={{ fontSize: fontSizes.small, lineHeight: 16, color: C.warning }}>
+                  <Text
+                    style={{
+                      fontSize: fontSizes.small,
+                      lineHeight: 16,
+                      color: C.warning,
+                    }}
+                  >
                     {item().root.name} ·{' '}
                     {renderText(errorText(item().reason, 'Could not open the conversation.'))}
                   </Text>
@@ -656,151 +989,209 @@ export function RootSidebar(props: {
             }
           >
             <Each of={props.catalog.groups()} key={(group) => group.key}>
-              {(group) => (
-                <View style={{ gap: 2, marginTop: 8 }}>
-                  <View
-                    style={{
-                      height: 32,
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                      paddingHorizontal: 8,
-                    }}
-                  >
-                    <Icon name="folderOpen" size={16} color={C.muted} />
-                    <Text
-                      style={[
-                        {
-                          fontSize: fontSizes.body,
-                          lineHeight: 20,
-                          fontWeight: fontWeights.medium,
-                          color: C.text,
+              {(group) => {
+                const open = () => !collapsed().has(group().key);
+                const connectedCheckouts = () =>
+                  group().checkouts.filter((item) =>
+                    props
+                      .roots()
+                      .some(
+                        (root) =>
+                          root.rootId === item.rootId &&
+                          root.connected &&
+                          root.endpoints.includes('agent'),
+                      ),
+                  );
+                const defaultCheckout = () => {
+                  const list = connectedCheckouts();
+                  return (
+                    list.find((item) => item.rootId === props.target()?.rootId) ?? list[0] ?? null
+                  );
+                };
+                return (
+                  <View style={{ gap: 2, marginTop: 8 }}>
+                    <View
+                      style={{
+                        height: 32,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                      }}
+                    >
+                      <Button
+                        accessibilityLabel={tr(open() ? 'Collapse {name}' : 'Expand {name}', {
+                          name: group().name,
+                        })}
+                        onPress={() => toggleGroup(group().key)}
+                        style={{
                           flex: 1,
                           minWidth: 0,
-                        },
-                        { numberOfLines: 1 },
-                      ]}
-                    >
-                      {group().name}
-                    </Text>
-                  </View>
-                  <Each
-                    of={group().checkouts.filter((item) =>
-                      props.roots().some((root) => root.rootId === item.rootId && root.connected),
-                    )}
-                    key={({ rootId, path }) => checkoutKey(rootId, path)}
-                  >
-                    {(checkout) => {
-                      const isSelectedCheckout = () =>
-                        props.checkout()?.rootId === checkout().rootId &&
-                        props.checkout()?.path === checkout().path;
-                      return (
-                        <Button
-                          accessibilityLabel={tr('Use {path} on {computer}', {
-                            path: checkout().path,
-                            computer: machine(checkout().rootId),
-                          })}
-                          selected={isSelectedCheckout()}
-                          onPress={() => props.choose(checkout().rootId, checkout())}
-                          style={{
-                            minHeight: 28,
-                            paddingLeft: 32,
-                            paddingRight: 8,
-                            paddingVertical: 4,
-                            borderRadius: radius(8),
-                            flexDirection: 'row',
-                            alignItems: 'center',
-                            justifyContent: 'flex-start',
-                            gap: 4,
-                            backgroundColor: 'transparent',
-                            ...(isSelectedCheckout() ? selectedRowStyle() : {}),
-                          }}
-                          hoverStyle={{
-                            backgroundColor: stateLayer(
-                              isSelectedCheckout() ? 'selected' : 'quiet',
-                            ),
-                          }}
-                          activeStyle={{ backgroundColor: stateLayer('press') }}
-                          focusStyle={quietFocusStyle()}
+                          height: 32,
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 8,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(8),
+                        }}
+                        hoverStyle={{ backgroundColor: stateLayer('quiet') }}
+                        activeStyle={{ backgroundColor: stateLayer('press') }}
+                        focusStyle={quietFocusStyle()}
+                      >
+                        <Icon name={open() ? 'folderOpen' : 'folder'} size={16} color={C.muted} />
+                        <Text
+                          style={[
+                            {
+                              fontSize: fontSizes.body,
+                              lineHeight: 20,
+                              fontWeight: fontWeights.medium,
+                              color: C.text,
+                              flex: 1,
+                              minWidth: 0,
+                            },
+                            { numberOfLines: 1 },
+                          ]}
                         >
-                          <Text
-                            style={[
-                              {
-                                fontSize: fontSizes.small,
-                                lineHeight: 16,
-                                fontWeight: isSelectedCheckout()
-                                  ? fontWeights.medium
-                                  : fontWeights.regular,
-                                color: isSelectedCheckout() ? C.text : C.secondary,
-                                flexShrink: 0,
-                              },
-                              { numberOfLines: 1 },
-                            ]}
-                          >
-                            {machine(checkout().rootId)}
-                          </Text>
-                          <Text
-                            style={[
-                              {
-                                fontSize: fontSizes.small,
-                                lineHeight: 16,
-                                color: C.muted,
-                                flex: 1,
-                                minWidth: 0,
-                              },
-                              { numberOfLines: 1 },
-                            ]}
-                          >
-                            · {checkout().path}
-                          </Text>
-                          <If when={isSelectedCheckout()}>
-                            <Icon name="check" size={16} color={C.accentText} />
-                          </If>
+                          {/^[\/]|^[A-Za-z]:[\/]/.test(group().name)
+                            ? shortPath(group().name)
+                            : group().name}
+                        </Text>
+                        <Icon name={open() ? 'up' : 'down'} size={14} color={C.muted} />
+                      </Button>
+                      <If when={Boolean(defaultCheckout())}>
+                        <Button
+                          accessibilityLabel={tr('New conversation in {name}', {
+                            name: group().name,
+                          })}
+                          tooltip={textTooltip(() =>
+                            tr('New conversation in {name}', {
+                              name: group().name,
+                            }),
+                          )}
+                          disabled={props.creating()}
+                          onPress={() => {
+                            const target = defaultCheckout();
+                            if (!target) return;
+                            props.choose(target.rootId, target);
+                            props.newConversation();
+                          }}
+                          style={{
+                            width: 32,
+                            height: 32,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            borderRadius: radius(8),
+                          }}
+                          hoverStyle={controlHoverStyle()}
+                          focusStyle={controlFocusStyle()}
+                          disabledStyle={controlDisabledStyle}
+                        >
+                          <Icon name="squarePen" color={C.muted} />
                         </Button>
-                      );
-                    }}
-                  </Each>
-                  <Each of={group().sessions} key={(item) => sessionKey(item.ref)}>
-                    {(item) => sessionRow(item, true)}
-                  </Each>
-                </View>
-              )}
-            </Each>
-          </If>
-
-          <If when={props.catalog.merged().hasMore && props.catalog.merged().waitingFor === null}>
-            <Button
-              accessibilityLabel={tr('Load more')}
-              onPress={props.catalog.more}
-              style={{
-                height: 32,
-                paddingHorizontal: 8,
-                borderRadius: radius(8),
-                alignItems: 'flex-start',
-                justifyContent: 'center',
+                      </If>
+                    </View>
+                    <If when={open()}>
+                      <If when={connectedCheckouts().length > 1}>
+                        <Each
+                          of={connectedCheckouts()}
+                          key={({ rootId, path }) => checkoutKey(rootId, path)}
+                        >
+                          {(checkout) => {
+                            const isSelectedCheckout = () =>
+                              props.checkout()?.rootId === checkout().rootId &&
+                              props.checkout()?.path === checkout().path;
+                            return (
+                              <Button
+                                accessibilityLabel={tr('Use {path} on {computer}', {
+                                  path: checkout().path,
+                                  computer: machine(checkout().rootId),
+                                })}
+                                selected={isSelectedCheckout()}
+                                onPress={() => props.choose(checkout().rootId, checkout())}
+                                style={{
+                                  minHeight: 28,
+                                  paddingLeft: 28,
+                                  paddingRight: 8,
+                                  paddingVertical: 4,
+                                  borderRadius: radius(8),
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  justifyContent: 'flex-start',
+                                  gap: 6,
+                                  backgroundColor: 'transparent',
+                                  ...(isSelectedCheckout() ? selectedRowStyle() : {}),
+                                }}
+                                hoverStyle={{
+                                  backgroundColor: stateLayer(
+                                    isSelectedCheckout() ? 'selected' : 'quiet',
+                                  ),
+                                }}
+                                activeStyle={{ backgroundColor: stateLayer('press') }}
+                                focusStyle={quietFocusStyle()}
+                              >
+                                <Text
+                                  style={[
+                                    {
+                                      fontSize: fontSizes.small,
+                                      lineHeight: 16,
+                                      fontWeight: isSelectedCheckout()
+                                        ? fontWeights.medium
+                                        : fontWeights.regular,
+                                      color: isSelectedCheckout() ? C.text : C.secondary,
+                                      flexShrink: 0,
+                                    },
+                                    { numberOfLines: 1 },
+                                  ]}
+                                >
+                                  {machine(checkout().rootId)}
+                                </Text>
+                                <Text
+                                  style={{
+                                    fontSize: fontSizes.small,
+                                    lineHeight: 16,
+                                    color: C.muted,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  ·
+                                </Text>
+                                <Text
+                                  style={[
+                                    {
+                                      fontSize: fontSizes.small,
+                                      lineHeight: 16,
+                                      color: C.muted,
+                                      flex: 1,
+                                      minWidth: 0,
+                                    },
+                                    { numberOfLines: 1 },
+                                  ]}
+                                >
+                                  {checkout().path}
+                                </Text>
+                                <If when={isSelectedCheckout()}>
+                                  <Icon name="check" size={16} color={C.accentText} />
+                                </If>
+                              </Button>
+                            );
+                          }}
+                        </Each>
+                      </If>
+                      <Each of={group().sessions} key={(item) => sessionKey(item.ref)}>
+                        {(item) => sessionRow(item, true)}
+                      </Each>
+                    </If>
+                  </View>
+                );
               }}
-              hoverStyle={{ backgroundColor: stateLayer('quiet') }}
-              activeStyle={{ backgroundColor: stateLayer('press') }}
-              focusStyle={quietFocusStyle()}
-            >
-              <Text
-                style={{
-                  fontSize: fontSizes.secondary,
-                  lineHeight: 20,
-                  color: C.secondary,
-                }}
-              >
-                {tr('Load more')}
-              </Text>
-            </Button>
+            </Each>
           </If>
         </View>
       </Scroll>
 
       <View
         style={{
-          borderTopWidth: lineWidth(),
-          borderTopColor: C.lineSoft,
+          ...(platform.idiom === 'terminal'
+            ? { borderTopWidth: lineWidth(), borderTopColor: C.lineSoft }
+            : {}),
           paddingTop: 8,
           marginTop: 4,
           gap: 2,
@@ -808,6 +1199,40 @@ export function RootSidebar(props: {
       >
         <SidebarNavRow icon="globe" label={tr('Maka Server')} onPress={props.configureServer} />
       </View>
+
+      <Each of={actions() ? [actions()!] : []} key={(target) => target}>
+        {(item) => {
+          const target = item();
+          return (
+            <HostProvider value={target.host}>
+              <SessionActions
+                session={target.session}
+                action={target.action}
+                current={() => alive && actions() === target}
+                close={() => {
+                  invalidateActionIntent();
+                  if (actions() === target) actions.set(null);
+                }}
+                notice={(msg) =>
+                  toast.show({
+                    id: 'workbench.root-session-action-error',
+                    tone: 'danger',
+                    message: renderText(msg),
+                  })
+                }
+                change={(action) => runSessionAction(target, action)}
+                openSession={(sessionId) => {
+                  props.open({
+                    rootId: target.ref.rootId,
+                    sessionId,
+                    kind: target.ref.kind,
+                  });
+                }}
+              />
+            </HostProvider>
+          );
+        }}
+      </Each>
     </View>
   );
 }
@@ -854,7 +1279,14 @@ export function RootEmptyState(props: {
           </Text>
         </If>
       </View>
-      <View style={{ flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: 8 }}>
+      <View
+        style={{
+          flexDirection: 'row',
+          flexWrap: 'wrap',
+          justifyContent: 'center',
+          gap: 8,
+        }}
+      >
         <InteractionAction
           label={props.retryCreation ? tr('Retry') : tr('New conversation')}
           primary
@@ -985,7 +1417,11 @@ export function ConnectComputer(props: {
       <If when={failure()}>
         <Text
           role="alert"
-          style={{ fontSize: fontSizes.secondary, lineHeight: 20, color: C.danger }}
+          style={{
+            fontSize: fontSizes.secondary,
+            lineHeight: 20,
+            color: C.danger,
+          }}
         >
           {failure()}
         </Text>
