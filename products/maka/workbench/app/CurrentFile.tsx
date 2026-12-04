@@ -129,6 +129,7 @@ export type CurrentFileModel = {
   stale(): boolean;
   activate(): void;
   suspend(): void;
+  reveal?: () => Promise<void>;
   refresh(): void;
   dispose(): void;
 };
@@ -351,6 +352,10 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   const model: CurrentFileModel = {
     target,
     anchor,
+    reveal:
+      host.localFolderPicker && platform.idiom === 'desktop'
+        ? () => host.revealWorkspaceFile(target.sessionId, target.path)
+        : undefined,
     setAnchor(next) {
       anchor.set(next);
     },
@@ -513,6 +518,12 @@ export function CurrentFile(props: {
         return '';
     }
   };
+  const emptyReveal = () => {
+    const value = model.state();
+    return (
+      value.kind === 'binary' || (value.kind === 'unsupported' && value.fileKind === 'directory')
+    );
+  };
   const emptyMessage = () => {
     if (failed()) return error();
     if (model.state().kind === 'loading') return tr('Reading current file…');
@@ -521,6 +532,13 @@ export function CurrentFile(props: {
 
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
+      <If
+        when={model.reveal && (model.state().kind === 'image' || model.state().kind === 'changed')}
+      >
+        <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+          <RevealFile model={model} />
+        </View>
+      </If>
       <If when={!readable()}>
         <Scroll
           accessibilityLabel={tr('File preview status')}
@@ -568,6 +586,9 @@ export function CurrentFile(props: {
                 >
                   {emptyMessage()}
                 </Text>
+                <If when={emptyReveal()}>
+                  <RevealFile model={model} primary />
+                </If>
                 <If when={view()?.kind === 'changed' && model.state().kind !== 'loading'}>
                   <RetryCurrentFile model={model} />
                 </If>
@@ -683,6 +704,34 @@ function FileAction(props: {
         <Text style={{ ...captionTextStyle, color: C.text }}>{props.label}</Text>
       </If>
     </Button>
+  );
+}
+
+function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
+  const reveal = props.model.reveal;
+  if (!reveal) return null;
+  const label = () =>
+    platform.os === 'macos'
+      ? tr('Reveal in Finder')
+      : platform.os === 'windows'
+        ? tr('Show in File Explorer')
+        : tr('Reveal in file manager');
+  return (
+    <FileAction
+      label={label()}
+      icon={props.primary ? undefined : 'folder'}
+      onPress={inputAction(async () => {
+        try {
+          await reveal();
+        } catch (reason) {
+          toast.show({
+            id: 'current-file.reveal',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not reveal this item.')),
+          });
+        }
+      }, null)}
+    />
   );
 }
 
@@ -902,6 +951,9 @@ function SourceEditorView(props: {
       <View
         style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
       >
+        <If when={model.state().kind === 'text'}>
+          <RevealFile model={model} />
+        </If>
         <If when={markdown}>
           <FileAction
             icon={formatted() ? 'code' : 'markdown'}

@@ -5355,6 +5355,14 @@ export interface ServiceMethods {
             absolute: string;
           };
     };
+    resolveRevealTarget: {
+      mode: 'query';
+      input: {
+        sessionId: string;
+        path: Runtime.WorkspacePath;
+      };
+      output: string;
+    };
     respond: {
       mode: 'mutation';
       input: Runtime.AgentInteractionRespond;

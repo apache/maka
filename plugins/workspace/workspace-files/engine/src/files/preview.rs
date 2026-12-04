@@ -74,6 +74,15 @@ impl Directory {
         policy: Option<&maka_sandbox::filesystem::Compiled>,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
+        self.check_read_policy(path, policy)?;
+        self.read_file(path, version, cancel)
+    }
+
+    fn check_read_policy(
+        &self,
+        path: &WorkspacePath,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+    ) -> io::Result<()> {
         if let Some(policy) = policy {
             let relative =
                 gix::path::from_bstring(path.bytes()?).map_err(|_| error("files_invalid_path"))?;
@@ -81,7 +90,7 @@ impl Directory {
                 return Err(error("files_private"));
             }
         }
-        self.read_file(path, version, cancel)
+        Ok(())
     }
 
     fn capture_file(
@@ -179,6 +188,36 @@ impl Directory {
             content,
             data: bytes,
         }))
+    }
+
+    /// Select an existing, non-link workspace entry without reading its contents.
+    pub fn reveal_target(
+        &self,
+        path: &WorkspacePath,
+        policy: Option<&maka_sandbox::filesystem::Compiled>,
+        cancel: &AtomicBool,
+    ) -> io::Result<PathBuf> {
+        self.check_read_policy(path, policy)?;
+        let (parent, name) = self.file_parent(path, cancel)?;
+        let target = parent.anchors.last().expect("file parent");
+        let absolute = target.path.join(&name);
+        let meta = target.directory.symlink_metadata(&name)?;
+        if meta.file_type().is_symlink() || !(meta.is_file() || meta.is_dir()) {
+            return Err(error("files_private"));
+        }
+        let canonical = dunce::canonicalize(&absolute)?;
+        // On case-insensitive filesystems the leaf spelling may change.
+        // Check the resolved entry against the same access boundaries.
+        if canonical.parent() != Some(target.path.as_path())
+            || canonical
+                .file_name()
+                .is_none_or(|name| parent.excluded_child(&target.path, name))
+            || policy.is_some_and(|p| !p.access(&canonical).can_read())
+        {
+            return Err(error("files_private"));
+        }
+        parent.validate_inner()?;
+        Ok(canonical)
     }
 
     fn file_parent(

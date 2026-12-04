@@ -74,10 +74,12 @@ fn markdown_paths_refer_to_the_bound_workspace_and_follow_its_read_policy() {
             FileReadPath::Workspace(path.clone())
         );
     }
-    let external = f.temp.path().canonicalize().unwrap().join("outside.png");
+    let external = dunce::canonicalize(f.temp.path())
+        .unwrap()
+        .join("outside.png");
     let denied = Policy {
         default: Access::Deny,
-        rules: vec![Rule::subtree(&f.root, Access::Read)],
+        rules: vec![Rule::subtree(dir.root_path(), Access::Read)],
         deny_globs: vec![],
     }
     .compile()
@@ -108,6 +110,90 @@ fn markdown_paths_refer_to_the_bound_workspace_and_follow_its_read_policy() {
         )
         .is_err()
     );
+}
+
+#[test]
+fn reveal_respects_the_filesystems_leaf_spelling() {
+    let f = Fixture::new();
+    let dir = f.open(None).unwrap();
+    let actual = f.root.join("README.md");
+    fs::write(&actual, []).unwrap();
+    let path = WorkspacePath::from_bytes(b"readme.md").unwrap();
+    let result = dir.reveal_target(&path, None, &AtomicBool::new(false));
+    if f.root.join("readme.md").try_exists().unwrap() {
+        assert_eq!(result.unwrap(), dunce::canonicalize(actual).unwrap());
+    } else {
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+    for private in [b"CONTROL".as_slice(), b"BUSINESS-ROOT"] {
+        let path = WorkspacePath::from_bytes(private).unwrap();
+        assert!(
+            dir.reveal_target(&path, None, &AtomicBool::new(false))
+                .is_err()
+        );
+    }
+}
+
+#[test]
+fn reveal_requires_an_existing_permitted_workspace_entry() {
+    use maka_sandbox::filesystem::{Access, Policy};
+    let f = Fixture::new();
+    let dir = f.open(None).unwrap();
+    let cancel = AtomicBool::new(false);
+    let denied = Policy {
+        default: Access::Deny,
+        rules: vec![],
+        deny_globs: vec![],
+    }
+    .compile()
+    .unwrap();
+    let folder = "录音 文件";
+    let name = format!("{folder}/新 录音.wav");
+    fs::create_dir(f.root.join(folder)).unwrap();
+    fs::write(f.root.join(&name), []).unwrap();
+    for relative in [folder, name.as_str()] {
+        let path = WorkspacePath::from_bytes(relative.as_bytes()).unwrap();
+        assert_eq!(
+            dir.reveal_target(&path, None, &cancel).unwrap(),
+            dunce::canonicalize(f.root.join(relative)).unwrap()
+        );
+        assert!(dir.reveal_target(&path, Some(&denied), &cancel).is_err());
+    }
+    let crate::path::FileReadPath::Workspace(link) = dir
+        .resolve_link(format!("{folder}/").into_bytes(), None)
+        .unwrap()
+    else {
+        panic!("workspace directory link classified as external")
+    };
+    assert_eq!(link, WorkspacePath::from_bytes(folder.as_bytes()).unwrap());
+    for private in ["business-root", "control"] {
+        let path = WorkspacePath::from_bytes(private.as_bytes()).unwrap();
+        assert!(dir.reveal_target(&path, None, &cancel).is_err());
+    }
+    #[cfg(unix)]
+    {
+        let link = f.root.join("alias");
+        std::os::unix::fs::symlink(f.temp.path(), link).unwrap();
+        for spelling in ["alias", "alias/workspace"] {
+            let path = WorkspacePath::from_bytes(spelling.as_bytes()).unwrap();
+            assert!(dir.reveal_target(&path, None, &cancel).is_err());
+        }
+    }
+    let path = WorkspacePath::from_bytes(name.as_bytes()).unwrap();
+    fs::remove_file(f.root.join(name)).unwrap();
+    assert_eq!(
+        dir.reveal_target(&path, None, &cancel).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    fs::rename(f.root.join(folder), f.temp.path().join("moved")).unwrap();
+    assert_eq!(
+        dir.reveal_target(&link, None, &cancel).unwrap_err().kind(),
+        io::ErrorKind::NotFound
+    );
+    let traversal = WorkspacePath {
+        bytes_base64: "Li4vb3V0c2lkZQ==".into(),
+    };
+    assert!(dir.reveal_target(&traversal, None, &cancel).is_err());
 }
 
 fn names(page: &FilePage) -> Vec<Vec<u8>> {
@@ -506,7 +592,17 @@ async fn ancestor_move_wakes_without_reading_the_moved_outside_directory() {
         .unwrap()
         .unwrap();
     let moved = f.temp.path().join("outside");
-    fs::rename(f.root.join("parent"), &moved).unwrap();
+    let rename = fs::rename(f.root.join("parent"), &moved);
+    // Windows can pin the ancestor against renames for the lifetime of the watch.
+    #[cfg(windows)]
+    if rename.as_ref().is_err_and(|e| e.raw_os_error() == Some(32)) {
+        assert!(!moved.exists());
+        watch.close().await.unwrap();
+        drop(directory);
+        fs::rename(f.root.join("parent"), &moved).unwrap();
+        return;
+    }
+    rename.unwrap();
     fs::write(moved.join("target/private-outside"), "outside sentinel\n").unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(10), watch.changed())
         .await
