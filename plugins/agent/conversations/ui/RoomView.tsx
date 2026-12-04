@@ -32,7 +32,11 @@ import { HostProvider, type Host } from '../../../../products/maka/workbench/app
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
 import { WindowDialog } from '../../../../products/maka/workbench/app/ModalDialog';
 import { C, Header } from '../../../../products/maka/workbench/app/ui';
-import { PANEL_INSET } from '../../../../products/maka/workbench/app/chrome';
+import {
+  floatingSidebarDialogTop,
+  PANEL_INSET,
+  topChromeBar,
+} from '../../../../products/maka/workbench/app/chrome';
 import { tr } from '../../../../products/maka/workbench/app/locale';
 import { createResources } from '../../../workspace/workspace-files/ui/resources';
 import { ResourcePane } from '../../../workspace/workspace-files/ui/ResourcePane';
@@ -98,13 +102,28 @@ export function RoomView(props: {
   const navigationDocked = () => input.sidebarExpanded() && navigationFits();
   const floatingNavigation = signal(false);
   const sidebarHover = createSidebarHover(
-    () => !navigationDocked() && !floatingNavigation() && input.visible() && !input.blocked(),
+    () =>
+      !navigationDocked() &&
+      !floatingNavigation() &&
+      input.active() &&
+      input.visible() &&
+      !input.blocked(),
   );
   const closeNavigation = () => floatingNavigation.set(false);
-  const toggleNavigation = () => {
-    if (input.blocked() || !input.visible()) return;
-    if (navigationFits()) input.setSidebarExpanded(!navigationDocked());
-    else floatingNavigation.set(!floatingNavigation());
+  const toggleNavigation = (options?: { suppressHover?: boolean }) => {
+    if (input.blocked() || !input.active() || !input.visible()) return;
+    if (navigationFits()) {
+      if (navigationDocked()) {
+        if (options?.suppressHover) sidebarHover.suppressUntilExit();
+        input.setSidebarExpanded(false);
+      } else {
+        sidebarHover.close();
+        input.setSidebarExpanded(true);
+      }
+    } else {
+      sidebarHover.close();
+      floatingNavigation.set(!floatingNavigation());
+    }
   };
   const previewDocked = () => resources.shown() && canDockPreview();
   const canOpenSideAgent = () =>
@@ -113,7 +132,7 @@ export function RoomView(props: {
     sidePaneRoom(navigationDocked(), previewDocked()) > 0;
 
   effect(() => {
-    if (navigationFits() || !input.visible()) closeNavigation();
+    if (navigationFits() || !input.active() || !input.visible()) closeNavigation();
   });
 
   const openAgentFromRoom = (id: string) => {
@@ -160,6 +179,11 @@ export function RoomView(props: {
   input.attach({
     title: rooms.title,
     open: rooms.open,
+    sidebar: {
+      shown: () => navigationDocked() || floatingNavigation(),
+      toggle: toggleNavigation,
+      hover: sidebarHover.hover,
+    },
     async flush() {
       await rooms.flush();
       if (sideAgentId() !== null && sideHandle) {
@@ -251,10 +275,14 @@ export function RoomView(props: {
         <WindowDialog
           animation="none"
           onOpenChange={closeNavigation}
-          style={{ flex: 1, backgroundColor: C.scrim }}
+          style={{
+            flex: 1,
+            paddingTop: floatingSidebarDialogTop(),
+            backgroundColor: C.scrim,
+          }}
         >
           <View style={{ flex: 1, width: '100%', maxWidth: 320, backgroundColor: C.chrome }}>
-            <View style={{ paddingTop: PANEL_INSET }}>
+            <View style={{ paddingTop: topChromeBar ? 0 : PANEL_INSET }}>
               <Header
                 title={tr('Rooms')}
                 browser={{

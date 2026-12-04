@@ -20,7 +20,7 @@
 import { cleanup, createAnimatedValue, Image, inputAction, keymap, signal, Text, View } from 'nsh';
 import type { PinchEvent, PressEvent, ViewRef, WheelEvent } from 'nsh';
 import { Button } from 'nsh/base';
-import { controlsLeft, controlsRight, ownTitleBar, TITLE_BAR_HEIGHT } from './chrome';
+import { controlsLeft, controlsRight, ownTitleBar, windowTitleBarHeight } from './chrome';
 import { WindowDialog } from './ModalDialog';
 import { Icon } from './Icon';
 import { tr } from './locale';
@@ -377,7 +377,7 @@ export function ImageViewer(props: {
           top: 0,
           left: 0,
           right: 0,
-          minHeight: TITLE_BAR_HEIGHT,
+          minHeight: windowTitleBarHeight,
           paddingTop: 6,
           paddingBottom: 6,
           paddingLeft: 16 + controlsLeft(true),
@@ -408,7 +408,7 @@ export function ImageViewer(props: {
                 top: 0,
                 right: 0,
                 width: controlsRight(true),
-                height: TITLE_BAR_HEIGHT,
+                height: windowTitleBarHeight,
                 backgroundColor: C.chrome,
                 borderBottomLeftRadius: radius(8),
               },

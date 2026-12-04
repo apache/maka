@@ -54,7 +54,7 @@ import type { SettingsOperations } from './settingsOperations';
 import { contributionTitle } from './plugins/context';
 import { Icon } from './Icon';
 import { tr } from './locale';
-import { controlsRight, ownTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, windowDrag } from './chrome';
+import { inlineTitleBar, PANEL_INSET, TITLE_BAR_HEIGHT, topChromeBar, windowDrag } from './chrome';
 import { InlineCallout } from './Feedback';
 import { hasOpenModalSurface } from './ModalDialog';
 import { toast } from './toastStore';
@@ -513,7 +513,7 @@ export function ModelSettings(props: {
     </Each>
   );
   const narrowBackBar = () => {
-    if (ownTitleBar) {
+    if (inlineTitleBar) {
       return (
         <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
           <View
@@ -536,7 +536,7 @@ export function ModelSettings(props: {
           flexDirection: 'row',
           alignItems: 'center',
           paddingHorizontal: 8,
-          paddingTop: 8,
+          paddingTop: topChromeBar ? 4 : 8,
         }}
       >
         {backToApp(false)}
@@ -544,19 +544,7 @@ export function ModelSettings(props: {
     );
   };
   const wide = signal(false);
-  const panelWidth = signal(0);
   const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
-  // Keep the header centered on the same axis as the body while keeping long titles
-  // and trailing actions clear of Windows/Linux window controls at medium widths.
-  const headerPaddingRight = () => {
-    if (terminal) return 0;
-    if (!rail()) return settingsGutter;
-    const clearance = controlsRight(true) - PANEL_INSET;
-    if (clearance <= 0) return settingsGutter;
-    const width = panelWidth();
-    const sideMargin = width > 0 ? Math.max(0, (width - columnMaxWidth()) / 2) : 0;
-    return settingsGutter + Math.max(0, clearance - sideMargin - settingsGutter);
-  };
   return (
     <View
       style={{
@@ -584,7 +572,7 @@ export function ModelSettings(props: {
                 flexWrap: 'wrap',
                 alignItems: 'center',
                 paddingHorizontal: 8,
-                paddingTop: terminal ? 0 : ownTitleBar ? 0 : 4,
+                paddingTop: terminal ? 0 : inlineTitleBar ? 0 : 4,
                 paddingBottom: terminal ? 0 : 8,
                 gap: terminal ? 8 : 2,
               }}
@@ -601,12 +589,12 @@ export function ModelSettings(props: {
             width: 224,
             flexShrink: 0,
             backgroundColor: terminal ? C.background : C.chrome,
-            paddingTop: terminal ? 0 : ownTitleBar ? 0 : 12,
+            paddingTop: terminal ? 0 : inlineTitleBar ? 0 : topChromeBar ? 4 : 12,
             gap: terminal ? 0 : 8,
             ...(terminal ? { borderRightWidth: 1, borderRightColor: C.line } : {}),
           }}
         >
-          {ownTitleBar ? (
+          {inlineTitleBar ? (
             <TitleBar style={{ height: TITLE_BAR_HEIGHT }}>
               <View />
             </TitleBar>
@@ -633,23 +621,20 @@ export function ModelSettings(props: {
         </View>
       </If>
       <View
-        onLayout={({ bounds: { size } }) => {
-          if (panelWidth() !== size.width) panelWidth.set(size.width);
-        }}
         style={{
           flex: 1,
           minWidth: 0,
           minHeight: 0,
           margin: terminal ? 0 : PANEL_INSET,
           marginLeft: terminal || rail() ? 0 : PANEL_INSET,
-          marginTop: terminal ? 0 : rail() ? PANEL_INSET : 0,
+          marginTop: terminal ? 0 : topChromeBar ? 0 : rail() ? PANEL_INSET : 0,
           ...(terminal && rail() ? { paddingLeft: 16 } : {}),
           backgroundColor: terminal ? undefined : C.panel,
           borderRadius: terminal ? 0 : radius(12),
           overflow: 'hidden',
         }}
       >
-        <View desktop={rail() ? windowDrag : undefined}>
+        <View desktop={rail() && inlineTitleBar ? windowDrag : undefined}>
           <View
             style={{
               width: '100%',
@@ -659,7 +644,7 @@ export function ModelSettings(props: {
               gap: 8,
               minHeight: terminal ? 16 : rail() ? 56 : 48,
               paddingLeft: settingsGutter + settingsInset,
-              paddingRight: headerPaddingRight(),
+              paddingRight: terminal ? 0 : settingsGutter,
             }}
           >
             <If when={page()?.nested() ?? false}>
