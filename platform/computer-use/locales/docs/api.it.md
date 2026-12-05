@@ -23,7 +23,7 @@ Punti di ingresso (la selezione emette lo stato iniziale):
   Le voci delle finestre includono `pid` e `bindable`. Seleziona una finestra con `bindable: true`.
   Un'associazione non disponibile include `bindingError`. Le voci associabili su macOS includono anche
   `applicationId` e `appPath`. Il consenso dell'app e l'identità attiva vengono verificati al momento dell'associazione.
-- `const app = await cua.getApp("Name / bundle ID / app path")` o `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` o `getApp({windowId}, {emit?})`.
   macOS avvia un'app non ancora aperta. Su Windows getApp seleziona una finestra già aperta;
   usa `await cua.computer.launch_app({app: appId})` con un ID da cua.listApps(),
   poi aggiorna l'inventario e seleziona la sua finestra esatta.

@@ -13,7 +13,7 @@ Computer Use 是獨立且持久的 JavaScript REPL，直接呼叫 cua_repl；無
   macOS 傳入已觀察的 app PID 時，會包含該 app 的浮動面板。
   視窗項目包含 `pid` 和 `bindable`，請選擇 `bindable: true` 的視窗。無法繫結的項目包含
   `bindingError`。macOS 可繫結視窗另提供 `applicationId` 和 `appPath`，繫結時會檢查目前視窗身分和應用程式授權。
-- `const app = await cua.getApp("Name / bundle ID / app path")` 或 `getApp({windowId})`。
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` 或 `getApp({windowId}, {emit?})`。
   macOS 會啟動缺少的應用程式。Windows getApp 選擇已開啟的視窗；先使用來自 cua.listApps() 的 ID 呼叫 `await cua.computer.launch_app({app: appId})`，再重新整理清單並選擇確切視窗。名稱有歧義時選擇確切視窗。Linux 要求應用程式已開啟。
 - `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
 - `const browser = await cua.getBrowser({id? , url?})`：只選擇，不開啟分頁。目標 URL 無需已開啟；有多個可用提供者時指定 ID。

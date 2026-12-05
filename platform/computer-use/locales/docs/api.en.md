@@ -23,7 +23,7 @@ Entry points (selection emits initial state):
   Window entries include `pid` and `bindable`. Select a window with `bindable: true`.
   An unavailable binding includes `bindingError`. Bindable macOS entries also include
   `applicationId` and `appPath`. App consent and live identity are checked when binding.
-- `const app = await cua.getApp("Name / bundle ID / app path")` or `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` or `getApp({windowId}, {emit?})`.
   macOS launches a missing app. Windows getApp selects an already open window;
   use `await cua.computer.launch_app({app: appId})` with an ID from cua.listApps(),
   then refresh inventory and select its exact window.

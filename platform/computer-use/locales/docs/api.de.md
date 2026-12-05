@@ -14,7 +14,7 @@ Einstiegspunkte (Auswahl gibt den Anfangszustand aus):
   Übergeben Sie eine beobachtete App-PID, um unter macOS deren schwebende Panels einzubeziehen.
   Fenstereinträge enthalten `pid` und `bindable`. Wählen Sie ein Fenster mit `bindable: true`.
   Eine nicht verfügbare Bindung enthält `bindingError`. Bindbare macOS-Einträge enthalten zusätzlich `applicationId` und `appPath`. App-Einwilligung und Live-Identität werden beim Binden geprüft.
-- `const app = await cua.getApp("Name / bundle ID / app path")` oder `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` oder `getApp({windowId}, {emit?})`.
   macOS startet eine fehlende App. Unter Windows wählt `getApp` ein bereits geöffnetes Fenster aus; verwenden Sie `await cua.computer.launch_app({app: appId})` mit einer ID aus `cua.listApps()`, aktualisieren Sie dann das Inventar und wählen Sie das exakte Fenster.
   Wählen Sie bei mehrdeutigen Namen ein exaktes Fenster. Linux setzt voraus, dass die Anwendung bereits geöffnet ist.
 - `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.

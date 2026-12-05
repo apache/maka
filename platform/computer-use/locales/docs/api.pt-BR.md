@@ -23,7 +23,7 @@ Pontos de entrada (a seleção emite o estado inicial):
   As entradas de janela incluem `pid` e `bindable`. Selecione uma janela com `bindable: true`.
   Um vínculo indisponível inclui `bindingError`. Entradas vinculáveis do macOS também incluem
   `applicationId` e `appPath`. O consentimento do aplicativo e a identidade ativa são verificados ao vincular.
-- `const app = await cua.getApp("Name / bundle ID / app path")` ou `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` ou `getApp({windowId}, {emit?})`.
   O macOS abre um aplicativo que não esteja em execução. No Windows, getApp seleciona uma janela já aberta;
   use `await cua.computer.launch_app({app: appId})` com um ID de cua.listApps(),
   depois atualize o inventário e selecione sua janela exata.

@@ -13,7 +13,7 @@ Computer Use는 독립적인 영구 JavaScript REPL입니다. `cua_repl`을 직�
   macOS에서 관찰된 앱 PID를 전달하면 해당 앱의 플로팅 패널도 포함됩니다.
   창 항목에는 `pid`와 `bindable`이 포함됩니다. `bindable: true`인 창을 선택하세요.
   바인딩할 수 없는 항목에는 `bindingError`가 포함됩니다. 바인딩 가능한 macOS 항목에는 `applicationId`와 `appPath`도 포함됩니다. 바인딩 시 앱 동의 여부와 실시간 신원이 확인됩니다.
-- `const app = await cua.getApp("Name / bundle ID / app path")` 또는 `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` 또는 `getApp({windowId}, {emit?})`.
   macOS에서는 실행되지 않은 앱을 자동으로 실행합니다. Windows의 `getApp`은 이미 열려 있는 창을 선택합니다. 앱을 실행하려면 `cua.listApps()`에서 얻은 ID로 `await cua.computer.launch_app({app: appId})`를 호출한 뒤 목록을 새로고침하여 정확한 창을 선택하세요. 이름이 모호할 때는 정확한 창을 선택하세요. Linux에서는 앱이 이미 열려 있어야 합니다.
 - `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
 - `const browser = await cua.getBrowser({id? , url?})`: 탭을 열지 않고 브라우저만 선택합니다. 이동할 URL이 이미 열려 있을 필요는 없습니다. 여러 제공자가 있을 때는 ID를 지정하세요.
