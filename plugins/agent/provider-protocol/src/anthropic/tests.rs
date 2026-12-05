@@ -324,3 +324,33 @@ fn opaque_result_requires_the_id_of_a_server_call() {
         [Event::Error(_)]
     ));
 }
+
+#[test]
+fn normal_completion_keeps_unreported_cache_write_as_none() {
+    for (usage, cache_read, cache_write) in [
+        (json!({"input_tokens":40,"output_tokens":10}), None, None),
+        (
+            json!({"input_tokens":40,"output_tokens":10,"cache_read_input_tokens":15,"cache_creation_input_tokens":0}),
+            Some(15),
+            Some(0),
+        ),
+        (
+            json!({"input_tokens":40,"output_tokens":10,"cache_creation_input_tokens":25}),
+            None,
+            Some(25),
+        ),
+    ] {
+        let raw = json!({"type":"message","id":"m","model":"m","usage":usage,"stop_reason":"end_turn","content":[]});
+        let decoded = response::decode(
+            raw.to_string().as_bytes(),
+            response::Options::default(),
+            &mut || "unused".into(),
+        )
+        .unwrap();
+        let usage = decoded.finish.usage.unwrap();
+        assert_eq!(
+            (usage.cache_read, usage.cache_write),
+            (cache_read, cache_write)
+        );
+    }
+}

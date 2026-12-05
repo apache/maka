@@ -142,6 +142,7 @@ pub struct ModelRequestTraceFinished {
     pub at: UnixMillis,
     pub outcome: Outcome,
     pub usage: ModelUsage,
+    pub model_time_ms: Option<u64>,
     pub diagnostic: Option<String>,
 }
 
@@ -189,10 +190,11 @@ pub struct ModelRequestContextTrace {
 }
 
 impl HistoryDataSource {
-    /// Usage of the main model attempts in a single live-history Run.
+    /// Usage of the main model attempts in a single Run.
     pub async fn main_model_usage(
         &self,
         run: RunId,
+        stop: Option<&CancellationToken>,
     ) -> Result<(Option<ModelUsage>, Option<PromptCacheUsage>), StoreError> {
         match self {
             Self::Live { history, cut } => {
@@ -205,7 +207,11 @@ impl HistoryDataSource {
                     ))
                     .await
             }
-            Self::Snapshot(_) => Ok((None, None)),
+            Self::Snapshot(snapshot) => {
+                snapshot
+                    .query_main_model_usage(ReadSnapshotMainModelUsage(snapshot.clone(), run), stop)
+                    .await
+            }
         }
     }
 
@@ -240,6 +246,67 @@ impl HistoryDataSource {
     }
 }
 
+struct MainModelUsageAccumulator {
+    seen: bool,
+    input: Option<u64>,
+    output: Option<u64>,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    reasoning: Option<u64>,
+}
+
+impl MainModelUsageAccumulator {
+    fn new() -> Self {
+        Self {
+            seen: false,
+            input: Some(0),
+            output: Some(0),
+            cache_read: Some(0),
+            cache_write: Some(0),
+            reasoning: Some(0),
+        }
+    }
+
+    fn push(&mut self, usage: &ModelUsage, cache_read_reported: bool) {
+        self.seen = true;
+        let sum = |total: Option<u64>, next: Option<u64>| {
+            total.zip(next).and_then(|(a, b)| a.checked_add(b))
+        };
+        self.input = sum(self.input, usage.input_tokens);
+        self.output = sum(self.output, usage.output_tokens);
+        let valid_read = usage
+            .cache_read_tokens
+            .filter(|value| Some(*value) <= usage.input_tokens)
+            .filter(|value| *value != 0 || cache_read_reported);
+        self.cache_read = sum(self.cache_read, valid_read);
+        self.cache_write = sum(self.cache_write, usage.cache_write_tokens);
+        self.reasoning = sum(self.reasoning, usage.reasoning_tokens);
+    }
+
+    fn finish(self) -> (Option<ModelUsage>, Option<PromptCacheUsage>) {
+        if !self.seen {
+            return (None, None);
+        }
+        let cache = self
+            .input
+            .zip(self.cache_read)
+            .and_then(|(i, r)| PromptCacheUsage::new(i, r));
+        let tokens = (self.input.is_some()
+            || self.output.is_some()
+            || self.cache_read.is_some()
+            || self.cache_write.is_some()
+            || self.reasoning.is_some())
+        .then_some(ModelUsage {
+            input_tokens: self.input,
+            output_tokens: self.output,
+            cache_read_tokens: self.cache_read,
+            cache_write_tokens: self.cache_write,
+            reasoning_tokens: self.reasoning,
+        });
+        (tokens, cache)
+    }
+}
+
 struct ReadMainModelUsage(HistoryNamespace, HistoryCut, RunId);
 impl Query for ReadMainModelUsage {
     type Output = (Option<ModelUsage>, Option<PromptCacheUsage>);
@@ -253,7 +320,8 @@ impl Query for ReadMainModelUsage {
         };
         let mut statement = c.prepare_cached(
             "SELECT r.input,r.cache_read,
-                json_extract(maka_content_text(b.payload,b.encoding),'$.fact.protocol.cacheReadReported'), r.output
+                json_extract(maka_content_text(b.payload,b.encoding),'$.fact.protocol.cacheReadReported'),
+                r.output,r.cache_write,r.reasoning
              FROM agent_session_history h INDEXED BY agent_session_history_run
              JOIN agent_usage_calls u ON u.request='model:'||h.run||':'||h.attempt
                   AND u.admission_sequence=h.sequence
@@ -271,34 +339,116 @@ impl Query for ReadMainModelUsage {
             sql::bind_u64(cut.through_sequence)?,
             serde_json::to_string(&ModelPurpose::Main)?,
         ])?;
-        let (mut input, mut output, mut read) = (Some(0u64), Some(0u64), Some(0u64));
-        let mut seen = false;
+        let mut acc = MainModelUsageAccumulator::new();
         while let Some(row) = rows.next()? {
-            seen = true;
-            let attempt_input = counter(row.get(0)?)?;
-            let attempt_read = counter(row.get(1)?)?;
-            let attempt_output = counter(row.get(3)?)?;
-            let sum =
-                |total: Option<u64>, next| total.zip(next).and_then(|(a, b)| a.checked_add(b));
-            input = sum(input, attempt_input);
-            output = sum(output, attempt_output);
-            read = sum(
-                read,
-                attempt_read.filter(|value| Some(*value) <= attempt_input),
-            );
-            if attempt_read == Some(0) && row.get::<_, Option<bool>>(2)? != Some(true) {
-                read = None;
+            let usage = ModelUsage {
+                input_tokens: counter(row.get(0)?)?,
+                output_tokens: counter(row.get(3)?)?,
+                cache_read_tokens: counter(row.get(1)?)?,
+                cache_write_tokens: counter(row.get(4)?)?,
+                reasoning_tokens: counter(row.get(5)?)?,
+            };
+            let cache_read_reported = row.get::<_, Option<bool>>(2)? == Some(true);
+            acc.push(&usage, cache_read_reported);
+        }
+        Ok(acc.finish())
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct ReadSnapshotMainModelUsage(Snapshot, RunId);
+impl Query for ReadSnapshotMainModelUsage {
+    type Output = IndexedRead<(Option<ModelUsage>, Option<PromptCacheUsage>)>;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let Self(snapshot, run) = self;
+        let bound = match snapshot_bound(c, &snapshot) {
+            Ok(bound) => bound,
+            Err(IndexedReadError::NeedsRebuild(snapshots)) => {
+                return Ok(IndexedRead::NeedsRebuild(snapshots));
+            }
+            Err(IndexedReadError::Store(error)) => return Err(error),
+        };
+        let mut statement = c.prepare_cached(
+            "SELECT entry_json FROM agent_history_snapshot_entries
+             WHERE snapshot=? AND kind='fact' AND run=?
+               AND fact_kind='model_attempt_prepared' AND sequence<=?
+             ORDER BY sequence",
+        )?;
+        let mut rows = statement.query(params![
+            snapshot.id().to_string(),
+            run.to_string(),
+            sql::bind_u64(bound)?,
+        ])?;
+        let mut step_purposes = std::collections::BTreeMap::<StepId, ModelPurpose>::new();
+        let mut acc = MainModelUsageAccumulator::new();
+        while let Some(row) = rows.next()? {
+            let original = copied_fact(c, &snapshot, &row.get::<_, String>(0)?, bound)?;
+            let step = original
+                .step
+                .ok_or_else(|| invalid("main model usage missing Step"))?;
+            let purpose = match step_purposes.get(&step) {
+                Some(purpose) => *purpose,
+                None => {
+                    let raw: Option<String> = c.query_row(
+                        "SELECT model_json FROM agent_history_snapshot_entries INDEXED BY agent_history_snapshot_step
+                         WHERE snapshot=? AND kind='fact' AND run=? AND json_extract(entry_json,'$.step')=?
+                           AND fact_kind IN ('step_prepared','proactive_summary_prepared')
+                           AND sequence<=? ORDER BY sequence LIMIT 1",
+                        params![
+                            snapshot.id().to_string(),
+                            run.to_string(),
+                            step.to_string(),
+                            sql::bind_u64(original.sequence)?,
+                        ],
+                        |row| row.get(0),
+                    )?;
+                    let ModelMetadata::Prepared { accounting, .. } =
+                        serde_json::from_str(&raw.ok_or_else(|| {
+                            invalid("main model usage copied request metadata is not complete")
+                        })?)?
+                    else {
+                        return Err(invalid("main model usage missing copied preparation"));
+                    };
+                    accounting.validate().map_err(invalid)?;
+                    step_purposes.insert(step, accounting.purpose);
+                    accounting.purpose
+                }
+            };
+            if purpose != ModelPurpose::Main {
+                continue;
+            }
+            match copied_closed(c, &snapshot, bound, &original, "model_closed")? {
+                Some((closed, ModelMetadata::Closed { usage, .. })) => {
+                    let cache_read_reported = if usage.cache_read_tokens == Some(0) {
+                        let record: RecordedFact =
+                            snapshot.metadata_in_snapshot(c, run, &closed.body)?;
+                        match record.fact {
+                            Fact::ModelClosed { protocol, .. } => {
+                                protocol
+                                    .get("cacheReadReported")
+                                    .and_then(serde_json::Value::as_bool)
+                                    == Some(true)
+                            }
+                            _ => {
+                                return Err(invalid(
+                                    "main model usage closure body differs from its original fact",
+                                ));
+                            }
+                        }
+                    } else {
+                        false
+                    };
+                    acc.push(&usage, cache_read_reported);
+                }
+                Some(_) => {
+                    return Err(invalid("main model usage invalid copied closure"));
+                }
+                None => {
+                    acc.push(&ModelUsage::default(), false);
+                }
             }
         }
-        let cache = input
-            .zip(read)
-            .and_then(|(i, r)| PromptCacheUsage::new(i, r));
-        let tokens = (seen && (input.is_some() || output.is_some())).then_some(ModelUsage {
-            input_tokens: input,
-            output_tokens: output,
-            ..Default::default()
-        });
-        Ok((tokens, cache))
+        Ok(IndexedRead::Ready(acc.finish()))
     }
 }
 
@@ -375,6 +525,7 @@ impl Query for ReadRequestTraces {
                                     at: closed.at,
                                     outcome: closed.outcome,
                                     usage: closed.usage,
+                                    model_time_ms: closed.model_time_ms,
                                     diagnostic,
                                 })
                             })
@@ -463,7 +614,10 @@ impl Query for ReadRequestTraces {
                     let finished = copied_closed(c, snapshot, bound, &original, "model_closed")?
                         .map(|(closed, evidence)| {
                             let ModelMetadata::Closed {
-                                at, outcome, usage, ..
+                                at,
+                                outcome,
+                                usage,
+                                model_time_ms,
                             } = evidence
                             else {
                                 return Err(invalid("request trace invalid copied closure"));
@@ -477,6 +631,7 @@ impl Query for ReadRequestTraces {
                                 at,
                                 outcome,
                                 usage,
+                                model_time_ms,
                                 diagnostic,
                             })
                         })
@@ -1406,5 +1561,75 @@ fn latest_checkpoint(
                 recorded,
             }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage(
+        input_tokens: Option<u64>,
+        output_tokens: Option<u64>,
+        cache_read_tokens: Option<u64>,
+        cache_write_tokens: Option<u64>,
+        reasoning_tokens: Option<u64>,
+    ) -> ModelUsage {
+        ModelUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            reasoning_tokens,
+        }
+    }
+
+    #[test]
+    fn main_model_usage_accumulator_preserves_reported_counters_and_bounds() {
+        let sum = |rows: &[(ModelUsage, bool)]| {
+            let mut acc = MainModelUsageAccumulator::new();
+            for (row, reported) in rows {
+                acc.push(row, *reported);
+            }
+            acc.finish()
+        };
+
+        assert_eq!(sum(&[]), (None, None));
+        assert_eq!(sum(&[(ModelUsage::default(), false)]), (None, None));
+
+        // Missing counter clears only its dimension; explicit zero cache_read counts when reported.
+        assert_eq!(
+            sum(&[
+                (
+                    usage(Some(80), Some(20), Some(30), Some(10), Some(7)),
+                    false
+                ),
+                (usage(Some(90), Some(15), Some(0), Some(5), None), true),
+            ]),
+            (
+                Some(usage(Some(170), Some(35), Some(30), Some(15), None)),
+                PromptCacheUsage::new(170, 30),
+            ),
+        );
+
+        // Unreported zero cache_read and cache_read > input invalidate cache_read in both places.
+        for (row, reported) in [
+            (usage(Some(100), Some(10), Some(0), None, None), false),
+            (usage(Some(100), Some(10), Some(101), None, None), true),
+        ] {
+            assert_eq!(
+                sum(&[(row, reported)]),
+                (Some(usage(Some(100), Some(10), None, None, None)), None),
+            );
+        }
+
+        // Overflow clears only the overflowing counter; sparse non-I/O counters still yield Some.
+        assert_eq!(
+            sum(&[
+                (usage(Some(u64::MAX), None, None, None, Some(7)), false),
+                (usage(Some(1), None, None, None, Some(3)), false),
+            ]),
+            (Some(usage(None, None, None, None, Some(10))), None),
+        );
     }
 }

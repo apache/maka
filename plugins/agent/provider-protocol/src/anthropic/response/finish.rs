@@ -63,11 +63,7 @@ pub(crate) fn normalized_usage(
         input: input_reported.then_some(counts.input),
         uncached_input: input_reported.then_some(i128::from(counts.uncached_input)),
         cache_read: usage.cache_read_input_tokens,
-        cache_write: if reported_only {
-            usage.cache_creation_input_tokens
-        } else {
-            Some(counts.cache_write)
-        },
+        cache_write: usage.cache_creation_input_tokens,
         output,
         reasoning: counts.reasoning,
         text: output
