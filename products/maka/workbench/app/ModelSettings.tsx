@@ -473,7 +473,7 @@ export function ModelSettings(props: {
       }}
       disabledStyle={controlDisabledStyle}
     >
-      <Icon name="back" color={terminal ? C.secondary : C.muted} />
+      <Icon name="back" color={C.secondary} />
       <Text
         style={[
           {
@@ -527,7 +527,7 @@ export function ModelSettings(props: {
           <Icon
             name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
             size={16}
-            color={contributed()?.key === item().key ? C.text : terminal ? C.secondary : C.muted}
+            color={contributed()?.key === item().key ? C.text : C.secondary}
             filled={contributed()?.key === item().key}
           />
           <Text

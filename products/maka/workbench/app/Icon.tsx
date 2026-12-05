@@ -124,8 +124,8 @@ const icons = {
 /** Transport controls retain their filled affordance. */
 const alwaysFilled = new Set<string>(['play', 'stop', 'pause']);
 
-/** Stroke width matching Material Symbols weight 300 (about 45/960) on Lucide's 24-point grid. */
-const lucideLineWidth = 1.125;
+/** Stroke width matching Material Symbols weight 500 (about 68/960) on Lucide's 24-point grid. */
+const lucideLineWidth = 1.7;
 
 const paths = new Map<string, Path2D>();
 function path(d: string): Path2D {
@@ -189,7 +189,7 @@ function draw(cx: CanvasRenderingContext2D, el: LucideElement) {
 export type IconName = keyof typeof icons;
 
 /**
- * Material Symbols Rounded (weight 300) icon. `filled` draws the filled variant, used
+ * Material Symbols Rounded (weight 500) icon. `filled` draws the filled variant, used
  * for selected and active states.
  */
 export function Icon(props: { name: IconName; color: string; size?: number; filled?: boolean }) {

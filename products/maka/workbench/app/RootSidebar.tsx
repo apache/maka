@@ -139,7 +139,7 @@ export function SidebarNavRow(props: {
       <Icon
         name={props.icon}
         size={16}
-        color={props.selected ? C.text : terminal ? C.secondary : C.muted}
+        color={props.selected ? C.text : C.secondary}
         filled={props.selected}
       />
       <Text
@@ -1116,7 +1116,11 @@ export function RootSidebar(props: {
                         activeStyle={{ backgroundColor: stateLayer('press') }}
                         focusStyle={quietFocusStyle()}
                       >
-                        <Icon name={open() ? 'folderOpen' : 'folder'} size={16} color={C.muted} />
+                        <Icon
+                          name={open() ? 'folderOpen' : 'folder'}
+                          size={16}
+                          color={C.secondary}
+                        />
                         <Text
                           style={[
                             {

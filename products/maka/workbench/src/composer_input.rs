@@ -312,7 +312,8 @@ impl NodeView for ReferenceView {
                 Painter::new()
                     .scale(icon_size / 24.0, icon_size / 24.0)
                     .stroke_color(Hsla::from(props.token_color.get()))
-                    .line_width(2.0)
+                    // Match Material Symbols weight 500 (~68/960) on Lucide's 24-point grid.
+                    .line_width(1.7)
                     .line_cap(LineCap::Round)
                     .line_join(LineJoin::Round)
                     .stroke_svg(&props.token_icon.get())
