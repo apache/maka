@@ -18,15 +18,24 @@
  */
 
 import { mount, signal, Text, View, windowSize } from 'nsh';
-import type { AgentSession } from '../../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentSession,
+  AgentSessionActivity,
+} from '../../../../../packages/plugin-sdk/src/index.js';
 import { HostProvider, type Host } from '../../app/host';
 import { installWorkbenchLocaleCatalog } from '../../app/localeCatalog';
 import { SessionActions } from '../../app/SessionActions';
 import { SessionFamilyBreadcrumb, SessionFamilyTrigger } from '../../app/SessionFamily';
 import type { SessionMenuAction } from '../../app/SessionMenu';
 import type { SessionAction, SessionActionTarget } from '../../app/sessionLifecycle';
+import { Button } from '../../app/ui';
 
-const makeChild = (id: string, title: string, createdAt: number): AgentSession =>
+const makeChild = (
+  id: string,
+  title: string,
+  createdAt: number,
+  options?: { activity?: AgentSessionActivity; updatedAt?: number },
+): AgentSession =>
   ({
     id,
     revision: 1,
@@ -35,9 +44,9 @@ const makeChild = (id: string, title: string, createdAt: number): AgentSession =
     labels: [],
     archived: false,
     pinned: false,
-    activity: 'idle',
+    activity: options?.activity ?? 'idle',
     createdAt,
-    updatedAt: createdAt,
+    updatedAt: options?.updatedAt ?? createdAt,
     parentSessionId: 's-parent',
     workspace: { path: '/work/app', projectId: 'p-1' },
   }) as unknown as AgentSession;
@@ -105,6 +114,21 @@ function Fixture() {
             {`beside:${beside().join(',')} archived:${archived().join(',')} removed:${removed().join(',')} opened:${openedHere().join(',')}`}
           </Text>
           <View style={{ flexDirection: 'row', gap: 8, alignItems: 'center' }}>
+            <Button
+              accessibilityLabel="Load mixed statuses"
+              onPress={() => {
+                children.set([
+                  makeChild('m-idle-old', 'Idle Old', 1, { activity: 'idle', updatedAt: 10 }),
+                  makeChild('m-idle-new', 'Idle New', 2, { activity: 'idle', updatedAt: 50 }),
+                  makeChild('m-work-old', 'Work Old', 10, { activity: 'working', updatedAt: 90 }),
+                  makeChild('m-work-new', 'Work New', 20, { activity: 'working', updatedAt: 25 }),
+                  makeChild('m-wait-old', 'Wait Old', 5, { activity: 'waiting', updatedAt: 30 }),
+                  makeChild('m-wait-new', 'Wait New', 15, { activity: 'waiting', updatedAt: 60 }),
+                ]);
+              }}
+            >
+              <Text>Mix</Text>
+            </Button>
             <Text>{visible() ? 'visible' : 'hidden'}</Text>
             <SessionFamilyBreadcrumb
               sessionId="s-1"

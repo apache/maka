@@ -24,20 +24,39 @@ export type FamilyMember = {
   activity: 'idle' | 'working' | 'waiting';
 };
 
+const ACTIVITY_RANK: Record<FamilyMember['activity'], number> = {
+  waiting: 0,
+  working: 1,
+  idle: 2,
+};
+
 /**
- * Keep family members in stable creation order so switching siblings by position
- * or shortcut never jumps as status changes.
+ * Order family members by attention priority so waiting and running subagents
+ * stay above the fold:
+ *   1. waiting — most recently updated first
+ *   2. working — newest created first (avoids row jumps while streaming updates updatedAt)
+ *   3. idle    — most recently updated first (just-finished work sits right below active)
  */
 export function sortFamilySessions<T extends FamilyMember>(sessions: readonly T[]): T[] {
   return [...sessions].sort((a, b) => {
+    const rankDiff = ACTIVITY_RANK[a.activity] - ACTIVITY_RANK[b.activity];
+    if (rankDiff !== 0) return rankDiff;
+
     const aCreated = a.createdAt ?? a.updatedAt;
     const bCreated = b.createdAt ?? b.updatedAt;
-    if (aCreated !== bCreated) return aCreated - bCreated;
+
+    if (a.activity === 'working') {
+      if (bCreated !== aCreated) return bCreated - aCreated;
+      return a.id.localeCompare(b.id);
+    }
+
+    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+    if (bCreated !== aCreated) return bCreated - aCreated;
     return a.id.localeCompare(b.id);
   });
 }
 
-/** Step to the previous (-1) or next (1) sibling in stable creation order, clamped at edges. */
+/** Step to the previous (-1) or next (1) sibling in popover display order, clamped at edges. */
 export function siblingTarget<T extends FamilyMember>(
   siblings: readonly T[],
   currentId: string,

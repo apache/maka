@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { effect, keymap, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
+import {
+  computed,
+  effect,
+  keymap,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  View,
+  windowSize,
+  type JSX,
+} from 'nsh';
 import { ContextMenu, Menu, Popover } from 'nsh/base';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
@@ -77,7 +88,12 @@ function FamilyPopover(props: {
   effect(() => {
     if (props.visible && !props.visible() && props.open()) props.onOpenChange(false);
   });
-  const ordered = () => sortFamilySessions(props.items());
+  const ordered = computed(() => sortFamilySessions(props.items()));
+  const firstIdleId = computed(() => {
+    const list = ordered();
+    const idleIndex = list.findIndex((item) => item.activity === 'idle');
+    return idleIndex > 0 ? list[idleIndex]!.id : null;
+  });
   const openTarget = (id: string) => {
     props.onOpenChange(false);
     props.openSession(id);
@@ -199,211 +215,224 @@ function FamilyPopover(props: {
                   />
                 );
                 return (
-                  <ContextMenu
-                    disabled={actionsDisabled()}
-                    offset={4}
-                    margin={8}
-                    popupStyle={floatingStyle()}
-                    onOpenChange={({ open }) => contextMenuOpen.set(open)}
-                    trigger={
+                  <View>
+                    <If when={firstIdleId() === child().id}>
                       <View
-                        onMouseEnter={() => hovered.set(true)}
-                        onMouseLeave={() => hovered.set(false)}
-                        onFocusIn={() => focusedWithin.set(true)}
-                        onFocusOut={() => focusedWithin.set(false)}
                         style={{
-                          flexDirection: 'row',
-                          alignItems: 'center',
-                          borderRadius: radius(7),
-                          ...(isCurrent()
-                            ? selectedRowStyle()
-                            : {
-                                backgroundColor:
-                                  hovered() || menuOpen() ? stateLayer('hover') : 'transparent',
-                              }),
+                          height: 1,
+                          backgroundColor: C.lineSoft,
+                          marginTop: 4,
+                          marginBottom: 6,
+                          marginHorizontal: 4,
                         }}
-                      >
-                        <Button
-                          accessibilityLabel={rowAccessibilityLabel()}
-                          selected={isCurrent()}
-                          onPress={() => openTarget(child().id)}
+                      />
+                    </If>
+                    <ContextMenu
+                      disabled={actionsDisabled()}
+                      offset={4}
+                      margin={8}
+                      popupStyle={floatingStyle()}
+                      onOpenChange={({ open }) => contextMenuOpen.set(open)}
+                      trigger={
+                        <View
+                          onMouseEnter={() => hovered.set(true)}
+                          onMouseLeave={() => hovered.set(false)}
+                          onFocusIn={() => focusedWithin.set(true)}
+                          onFocusOut={() => focusedWithin.set(false)}
                           style={{
-                            flex: 1,
-                            minWidth: 0,
-                            paddingHorizontal: 8,
-                            paddingVertical: 7,
-                            borderRadius: radius(7),
                             flexDirection: 'row',
-                            alignItems: 'flex-start',
-                            gap: 10,
+                            alignItems: 'center',
+                            borderRadius: radius(7),
+                            ...(isCurrent()
+                              ? selectedRowStyle()
+                              : {
+                                  backgroundColor:
+                                    hovered() || menuOpen() ? stateLayer('hover') : 'transparent',
+                                }),
                           }}
-                          hoverStyle={undefined}
-                          activeStyle={quietActiveStyle()}
-                          focusStyle={quietFocusStyle()}
                         >
-                          <View
+                          <Button
+                            accessibilityLabel={rowAccessibilityLabel()}
+                            selected={isCurrent()}
+                            onPress={() => openTarget(child().id)}
                             style={{
-                              width: 14,
-                              height: 18,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              flexShrink: 0,
+                              flex: 1,
+                              minWidth: 0,
+                              paddingHorizontal: 8,
+                              paddingVertical: 7,
+                              borderRadius: radius(7),
+                              flexDirection: 'row',
+                              alignItems: 'flex-start',
+                              gap: 10,
                             }}
+                            hoverStyle={undefined}
+                            activeStyle={quietActiveStyle()}
+                            focusStyle={quietFocusStyle()}
                           >
-                            <If
-                              when={isWorking()}
-                              else={
-                                <If
-                                  when={isWaiting()}
-                                  else={
-                                    <View
-                                      style={{
-                                        width: 6,
-                                        height: 6,
-                                        borderRadius: 3,
-                                        backgroundColor: C.muted,
-                                      }}
-                                    />
-                                  }
-                                >
-                                  <View
-                                    style={{
-                                      width: 7,
-                                      height: 7,
-                                      borderRadius: 4,
-                                      backgroundColor: C.accent,
-                                    }}
-                                  />
-                                </If>
-                              }
-                            >
-                              <LoadingIndicator size={12} label={tr('Working')} />
-                            </If>
-                          </View>
-                          <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
-                            <Text
-                              style={[
-                                {
-                                  fontSize: fontSizes.secondary,
-                                  lineHeight: 18,
-                                  color: C.text,
-                                  fontWeight: isCurrent() ? fontWeights.medium : undefined,
-                                },
-                                { numberOfLines: 1 },
-                              ]}
-                            >
-                              {title()}
-                            </Text>
                             <View
                               style={{
-                                flexDirection: 'row',
+                                width: 14,
+                                height: 18,
                                 alignItems: 'center',
-                                gap: 4,
-                                minWidth: 0,
+                                justifyContent: 'center',
+                                flexShrink: 0,
                               }}
                             >
-                              <If when={Boolean(roleName())}>
-                                <Text
-                                  style={[
-                                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 1 },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {`${roleName()} ·`}
-                                </Text>
-                              </If>
-                              <Text
-                                style={{
-                                  ...menuDetailTextStyle,
-                                  color: isWaiting() ? C.accentText : C.muted,
-                                  fontWeight: isWaiting() ? fontWeights.medium : undefined,
-                                  flexShrink: 0,
-                                }}
+                              <If
+                                when={isWorking()}
+                                else={
+                                  <If
+                                    when={isWaiting()}
+                                    else={
+                                      <View
+                                        style={{
+                                          width: 6,
+                                          height: 6,
+                                          borderRadius: 3,
+                                          backgroundColor: C.muted,
+                                        }}
+                                      />
+                                    }
+                                  >
+                                    <View
+                                      style={{
+                                        width: 7,
+                                        height: 7,
+                                        borderRadius: 4,
+                                        backgroundColor: C.accent,
+                                      }}
+                                    />
+                                  </If>
+                                }
                               >
-                                {statusWord(child().activity)}
-                              </Text>
-                              <If when={Boolean(diffWorkspace())}>
-                                <Text
-                                  style={[
-                                    { ...menuDetailTextStyle, color: C.muted, flexShrink: 2 },
-                                    { numberOfLines: 1 },
-                                  ]}
-                                >
-                                  {`· ${diffWorkspace()}`}
-                                </Text>
+                                <LoadingIndicator size={12} label={tr('Working')} />
                               </If>
                             </View>
-                          </View>
-                          <If when={isCurrent() && !hasActions()}>
-                            <View style={{ alignSelf: 'center', flexShrink: 0 }}>
-                              <Icon name="check" size={13} color={C.muted} />
-                            </View>
-                          </If>
-                        </Button>
-                        <If when={hasActions()}>
-                          <View
-                            style={{
-                              width: 28,
-                              height: 28,
-                              marginRight: 4,
-                              alignItems: 'center',
-                              justifyContent: 'center',
-                              flexShrink: 0,
-                            }}
-                          >
-                            <If when={isCurrent() && !actionsShown()}>
-                              <View
+                            <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                              <Text
                                 style={[
                                   {
-                                    position: 'absolute',
-                                    top: 0,
-                                    right: 0,
-                                    bottom: 0,
-                                    left: 0,
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
+                                    fontSize: fontSizes.secondary,
+                                    lineHeight: 18,
+                                    color: C.text,
+                                    fontWeight: isCurrent() ? fontWeights.medium : undefined,
                                   },
-                                  { pointerEvents: 'none' },
+                                  { numberOfLines: 1 },
                                 ]}
                               >
+                                {title()}
+                              </Text>
+                              <View
+                                style={{
+                                  flexDirection: 'row',
+                                  alignItems: 'center',
+                                  gap: 4,
+                                  minWidth: 0,
+                                }}
+                              >
+                                <If when={Boolean(roleName())}>
+                                  <Text
+                                    style={[
+                                      { ...menuDetailTextStyle, color: C.muted, flexShrink: 1 },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {`${roleName()} ·`}
+                                  </Text>
+                                </If>
+                                <Text
+                                  style={{
+                                    ...menuDetailTextStyle,
+                                    color: isWaiting() ? C.accentText : C.muted,
+                                    fontWeight: isWaiting() ? fontWeights.medium : undefined,
+                                    flexShrink: 0,
+                                  }}
+                                >
+                                  {statusWord(child().activity)}
+                                </Text>
+                                <If when={Boolean(diffWorkspace())}>
+                                  <Text
+                                    style={[
+                                      { ...menuDetailTextStyle, color: C.muted, flexShrink: 2 },
+                                      { numberOfLines: 1 },
+                                    ]}
+                                  >
+                                    {`· ${diffWorkspace()}`}
+                                  </Text>
+                                </If>
+                              </View>
+                            </View>
+                            <If when={isCurrent() && !hasActions()}>
+                              <View style={{ alignSelf: 'center', flexShrink: 0 }}>
                                 <Icon name="check" size={13} color={C.muted} />
                               </View>
                             </If>
-                            <Menu
-                              offset={4}
-                              margin={8}
-                              align="end"
-                              popupStyle={floatingStyle()}
-                              onOpenChange={({ open }) => actionsMenuOpen.set(open)}
-                              trigger={
-                                <Button
-                                  accessibilityLabel={tr('Actions for {title}', {
-                                    title: title(),
-                                  })}
-                                  disabled={actionsDisabled()}
-                                  style={{
-                                    width: 28,
-                                    height: 28,
-                                    alignItems: 'center',
-                                    justifyContent: 'center',
-                                    borderRadius: radius(6),
-                                    opacity: actionsShown() ? 1 : 0,
-                                  }}
-                                  focusStyle={{ opacity: 1 }}
-                                >
-                                  <Icon name="more" color={C.muted} />
-                                </Button>
-                              }
+                          </Button>
+                          <If when={hasActions()}>
+                            <View
+                              style={{
+                                width: 28,
+                                height: 28,
+                                marginRight: 4,
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
+                              }}
                             >
-                              {menuItems()}
-                            </Menu>
-                          </View>
-                        </If>
-                      </View>
-                    }
-                  >
-                    {menuItems()}
-                  </ContextMenu>
+                              <If when={isCurrent() && !actionsShown()}>
+                                <View
+                                  style={[
+                                    {
+                                      position: 'absolute',
+                                      top: 0,
+                                      right: 0,
+                                      bottom: 0,
+                                      left: 0,
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                    },
+                                    { pointerEvents: 'none' },
+                                  ]}
+                                >
+                                  <Icon name="check" size={13} color={C.muted} />
+                                </View>
+                              </If>
+                              <Menu
+                                offset={4}
+                                margin={8}
+                                align="end"
+                                popupStyle={floatingStyle()}
+                                onOpenChange={({ open }) => actionsMenuOpen.set(open)}
+                                trigger={
+                                  <Button
+                                    accessibilityLabel={tr('Actions for {title}', {
+                                      title: title(),
+                                    })}
+                                    disabled={actionsDisabled()}
+                                    style={{
+                                      width: 28,
+                                      height: 28,
+                                      alignItems: 'center',
+                                      justifyContent: 'center',
+                                      borderRadius: radius(6),
+                                      opacity: actionsShown() ? 1 : 0,
+                                    }}
+                                    focusStyle={{ opacity: 1 }}
+                                  >
+                                    <Icon name="more" color={C.muted} />
+                                  </Button>
+                                }
+                              >
+                                {menuItems()}
+                              </Menu>
+                            </View>
+                          </If>
+                        </View>
+                      }
+                    >
+                      {menuItems()}
+                    </ContextMenu>
+                  </View>
                 );
               }}
             </Each>
