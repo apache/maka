@@ -156,7 +156,7 @@ impl Handler for Agent {
             "selectBackend" => handler_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 owner
-                    .select_backend(decode(input)?, operation)
+                    .select_backend(decode(input)?, context.scope(), operation)
                     .await?
                     .complete(&context)
             }),

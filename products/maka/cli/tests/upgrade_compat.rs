@@ -853,6 +853,30 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     assert_eq!(manifest.publication.to_string(), id);
                 }
             }
+            if has_runs > 0 && versions.contains(&78) {
+                let stale_external: i64 = conn
+                    .query_row(
+                        "SELECT count(*) FROM session_control
+                         WHERE json_extract(configuration, '$.backend.kind') = 'executor'
+                           AND json_extract(configuration, '$.backend.selection.executor') = 'external'
+                           AND COALESCE(json_extract(configuration, '$.backend.selection.settings.runtime'), '') != ''
+                           AND json_extract(configuration, '$.parentSessionId') IS NULL
+                           AND COALESCE(json_extract(configuration, '$.appliedRole.permissions'), 'inherit') = 'inherit'
+                           AND json_extract(configuration, '$.permissions.access') = 'workspace_write'
+                           AND id NOT IN (
+                               SELECT json_extract(receipt_json, '$.session.id')
+                               FROM agent_cross_root_inbox
+                               WHERE json_extract(receipt_json, '$.session.id') IS NOT NULL
+                           )",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(
+                    stale_external, 0,
+                    "v78 must promote eligible workspace_write external sessions in {rel}"
+                );
+            }
             if has_runs > 0 && versions.contains(&76) {
                 let remaining: u32 = conn.query_row(
                     "SELECT count(*) FROM sqlite_schema WHERE type='trigger' AND name GLOB 'agent_memory_automatic_*'",
