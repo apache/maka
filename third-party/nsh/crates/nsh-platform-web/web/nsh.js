@@ -10762,6 +10762,11 @@ class Player {
       // alert covers it.
       this.wheelLock = lock = el ? { el, total: 0, snapped: false, native } : null;
       if (!lock) {
+        const edge = chain.find((v) => !!v._horizontal === horizontal && v._events?.has("onScrollIntent"));
+        const d = horizontal ? dx : dy;
+        if (edge && d !== 0) {
+          this.event(edge._id, "onScrollIntent", { intent: "scroll", delta: d });
+        }
         if (this.viewportDialogs && e.target.closest?.(".nsh-viewport")) e.preventDefault();
         return;
       }

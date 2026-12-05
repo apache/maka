@@ -715,7 +715,7 @@ test('nsh scrolls the wheels the browser would not scroll the same way', (t) => 
   assert.equal(sideways.el.scrollLeft, 40);
 });
 
-test('native wheel reports directional onScrollIntent on the receiving scroll view', (t) => {
+test('native wheel reports directional onScrollIntent on the receiving scroll view, including at edges', (t) => {
   t.mock.method(performance, 'now', () => clock);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { p, el } = scroller();
@@ -723,10 +723,28 @@ test('native wheel reports directional onScrollIntent on the receiving scroll vi
   el.scrollTop = 200;
   const sent = [];
   p.event = (id, name, payload) => sent.push([id, name, payload]);
-  const e = tracked(el, -12);
-  p.wheel(e);
-  assert.ok(!e.prevented, 'native wheel stays browser-driven');
-  assert.deepEqual(sent, [[el._id, 'onScrollIntent', { intent: 'scroll', delta: -12 }]]);
+  const mid = tracked(el, -12);
+  p.wheel(mid);
+  assert.ok(!mid.prevented, 'native wheel stays browser-driven');
+  // Single-screen list at top edge: upward wheel still reports scroll intent without taking over browser scroll.
+  clock += 500;
+  el.scrollHeight = el.clientHeight;
+  el.scrollTop = 0;
+  const topEdge = tracked(el, -12);
+  p.wheel(topEdge);
+  assert.ok(!topEdge.prevented);
+  // Already at bottom edge: new downward wheel gesture still reports scroll intent.
+  clock += 500;
+  el.scrollHeight = 5000;
+  el.scrollTop = 4800;
+  const bottomEdge = tracked(el, 16);
+  p.wheel(bottomEdge);
+  assert.ok(!bottomEdge.prevented);
+  assert.deepEqual(sent, [
+    [el._id, 'onScrollIntent', { intent: 'scroll', delta: -12 }],
+    [el._id, 'onScrollIntent', { intent: 'scroll', delta: -12 }],
+    [el._id, 'onScrollIntent', { intent: 'scroll', delta: 16 }],
+  ]);
 });
 
 test('onPinch hears a Safari touchpad pinch from its start to its end', (t) => {

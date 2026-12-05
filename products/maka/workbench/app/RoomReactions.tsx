@@ -540,7 +540,7 @@ export function RoomQuickReactBar(props: {
   onReply(): void;
   align?: 'left' | 'right';
 }) {
-  if (platform.idiom === 'terminal') return null;
+  if (platform.idiom === 'terminal' || isTouchIdiom()) return null;
   const choices = () => quickReactionChoices();
   return (
     <View

@@ -675,10 +675,14 @@ export function RoomComposer(props: {
         const item = visibleChoices()[choice()];
         if (item) void selectChoice(item);
       }),
-      node.bindKey('enter', () => {
-        const item = visibleChoices()[choice()];
-        if (item) void selectChoice(item);
-      }),
+      ...(visibleChoices().length > 0
+        ? [
+            node.bindKey('enter', () => {
+              const item = visibleChoices()[choice()];
+              if (item) void selectChoice(item);
+            }),
+          ]
+        : []),
     ];
     return () => {
       for (const stop of cleanups) stop();
