@@ -87,7 +87,8 @@ struct PersistedDbstatCache {
     dbstat_freelist_count: u64,
 }
 
-type DbstatWatchRx = tokio::sync::watch::Receiver<Option<(bool, BTreeMap<String, u64>)>>;
+type DbstatWatchRx =
+    tokio::sync::watch::Receiver<Option<Result<(bool, BTreeMap<String, u64>), &'static str>>>;
 
 #[derive(Default)]
 struct RootCacheState {
@@ -421,14 +422,20 @@ fn start_or_join_dbstat_refresh(
     };
 
     tokio::spawn(async move {
-        let _clear_guard = ClearDbstatInflight {
+        let clear_guard = ClearDbstatInflight {
             cache: cache.clone(),
         };
-        let Ok((available, table_bytes)) = log
+        let (available, table_bytes) = match log
             .storage_database_table_bytes(should_measure_dbstat_table)
             .await
-        else {
-            return;
+        {
+            Ok(result) => result,
+            Err(_) => {
+                // Clear inflight before waking waiters so an immediate retry starts fresh.
+                drop(clear_guard);
+                let _ = tx.send(Some(Err("settings_storage_unavailable")));
+                return;
+            }
         };
         let mut should_publish = false;
         if let Ok(mut state) = cache.state.lock()
@@ -443,23 +450,25 @@ fn start_or_join_dbstat_refresh(
         if should_publish {
             publish_dbstat_disk_cache(&cache, &root_path, &root_id, epoch).await;
         }
-        let _ = tx.send(Some((available, table_bytes)));
+        drop(clear_guard);
+        let _ = tx.send(Some(Ok((available, table_bytes))));
     });
 
     rx
 }
 
-/// Returns `(dbstat_available, dbstat_pending, table_bytes)`.
+/// Returns `Ok((dbstat_available, dbstat_pending, table_bytes))`.
+/// Propagates SQLite query failures instead of caching/persisting an empty breakdown.
 async fn cached_dbstat_table_bytes(
     log: &RootStore,
     bg_log: Option<&Arc<RootStore>>,
     root_path: &Path,
     quick: &QuickDatabaseStorageStats,
     wait_for_dbstat: bool,
-) -> (bool, bool, BTreeMap<String, u64>) {
-    let Ok(owner) = log.owned_root() else {
-        return (false, false, BTreeMap::new());
-    };
+) -> Result<(bool, bool, BTreeMap<String, u64>), String> {
+    let owner = log
+        .owned_root()
+        .map_err(|_| "settings_storage_unavailable".to_owned())?;
     let root_id = owner.root_id().to_owned();
     let cache = cache_for_root(&root_id);
     ensure_dbstat_disk_loaded(&cache, root_path, &root_id).await;
@@ -471,19 +480,17 @@ async fn cached_dbstat_table_bytes(
             && state.dbstat_freelist_count == quick.freelist_count
             && let Some(ref map) = state.dbstat_table_bytes
         {
-            return (state.dbstat_available, false, map.clone());
+            return Ok((state.dbstat_available, false, map.clone()));
         }
         let epoch = cache
             .state
             .lock()
             .map(|s| s.invalidation_epoch)
             .unwrap_or(0);
-        let Ok((available, table_bytes)) = log
+        let (available, table_bytes) = log
             .storage_database_table_bytes(should_measure_dbstat_table)
             .await
-        else {
-            return (false, false, BTreeMap::new());
-        };
+            .map_err(|_| "settings_storage_unavailable".to_owned())?;
         let mut should_publish = false;
         if let Ok(mut state) = cache.state.lock()
             && state.invalidation_epoch == epoch
@@ -497,7 +504,7 @@ async fn cached_dbstat_table_bytes(
         if should_publish {
             publish_dbstat_disk_cache(&cache, root_path, &root_id, epoch).await;
         }
-        return (available, false, table_bytes);
+        return Ok((available, false, table_bytes));
     }
 
     // Multi-GB databases: serve cached table_bytes immediately and refresh via true singleflight
@@ -525,23 +532,21 @@ async fn cached_dbstat_table_bytes(
                 quick.freelist_count,
             );
         }
-        return (available, false, map);
+        return Ok((available, false, map));
     }
 
     let Some(arc_log) = bg_log else {
-        let Ok((available, table_bytes)) = log
+        let (available, table_bytes) = log
             .storage_database_table_bytes(should_measure_dbstat_table)
             .await
-        else {
-            return (false, false, BTreeMap::new());
-        };
-        return (available, false, table_bytes);
+            .map_err(|_| "settings_storage_unavailable".to_owned())?;
+        return Ok((available, false, table_bytes));
     };
 
     // Cold uncached multi-GB database: start/join the single in-flight dbstat scan.
     // On initial open (`wait_for_dbstat == false`), bound wait to 150 ms and return
     // `dbstat_pending = true`; the single follow-up request (`wait_for_dbstat == true`)
-    // awaits the same watch channel until completion without polling.
+    // awaits the same watch channel and propagates query failures without caching empty state.
     let mut rx = start_or_join_dbstat_refresh(
         Arc::clone(arc_log),
         root_path.to_owned(),
@@ -550,8 +555,10 @@ async fn cached_dbstat_table_bytes(
         quick.page_count,
         quick.freelist_count,
     );
-    if let Some((available, map)) = rx.borrow().clone() {
-        return (available, false, map);
+    if let Some(res) = rx.borrow().clone() {
+        return res
+            .map(|(available, map)| (available, false, map))
+            .map_err(str::to_owned);
     }
     let await_result = async {
         while rx.changed().await.is_ok() {
@@ -563,8 +570,9 @@ async fn cached_dbstat_table_bytes(
     };
     if wait_for_dbstat {
         match await_result.await {
-            Some((available, map)) => (available, false, map),
-            None => (false, false, BTreeMap::new()),
+            Some(Ok((available, map))) => Ok((available, false, map)),
+            Some(Err(code)) => Err(code.to_owned()),
+            None => Err("settings_storage_unavailable".to_owned()),
         }
     } else {
         match tokio::time::timeout(
@@ -573,8 +581,10 @@ async fn cached_dbstat_table_bytes(
         )
         .await
         {
-            Ok(Some((available, map))) => (available, false, map),
-            _ => (true, true, BTreeMap::new()),
+            Ok(Some(Ok((available, map)))) => Ok((available, false, map)),
+            Ok(Some(Err(code))) => Err(code.to_owned()),
+            Ok(None) => Err("settings_storage_unavailable".to_owned()),
+            Err(_) => Ok((true, true, BTreeMap::new())),
         }
     }
 }
@@ -994,7 +1004,7 @@ async fn overview_inner(
         &quick_stats,
         req.wait_for_dbstat,
     )
-    .await;
+    .await?;
 
     let pinned_worktrees: HashSet<String> = raw_fs
         .worktree_dirs

@@ -188,7 +188,7 @@ impl RootStore {
     {
         self.log
             .connection
-            .read(move |connection| Ok(read_filtered_dbstat_table_bytes(connection, &include)))
+            .read(move |connection| read_filtered_dbstat_table_bytes(connection, &include))
             .await
     }
 
@@ -551,36 +551,41 @@ fn read_dbstat_table_bytes(connection: &Connection) -> (bool, BTreeMap<String, u
     (true, map)
 }
 
+fn is_missing_dbstat_vtab(error: &rusqlite::Error) -> bool {
+    let msg = error.to_string().to_ascii_lowercase();
+    msg.contains("no such table") && msg.contains("dbstat")
+}
+
 fn read_filtered_dbstat_table_bytes(
     connection: &Connection,
     include: &dyn Fn(&str) -> bool,
-) -> (bool, BTreeMap<String, u64>) {
-    let Ok(mut master) = connection.prepare(
+) -> Result<(bool, BTreeMap<String, u64>), StoreError> {
+    let mut master = connection.prepare(
         "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND rootpage > 0",
-    ) else {
-        return (false, BTreeMap::new());
-    };
-    let Ok(names_iter) = master.query_map([], |row| row.get::<_, String>(0)) else {
-        return (false, BTreeMap::new());
-    };
-    let target_names: Vec<String> = names_iter.flatten().filter(|name| include(name)).collect();
+    )?;
+    let mut target_names = Vec::new();
+    for row in master.query_map([], |row| row.get::<_, String>(0))? {
+        let name = row?;
+        if include(&name) {
+            target_names.push(name);
+        }
+    }
 
-    let Ok(mut stmt) = connection
+    let mut stmt = match connection
         .prepare("SELECT COALESCE(CAST(SUM(pgsize) AS INTEGER), 0) FROM dbstat WHERE name = ?1")
-    else {
-        return (false, BTreeMap::new());
+    {
+        Ok(stmt) => stmt,
+        Err(err) if is_missing_dbstat_vtab(&err) => return Ok((false, BTreeMap::new())),
+        Err(err) => return Err(err.into()),
     };
     let mut map = BTreeMap::new();
     for name in target_names {
-        match stmt.query_row([name.as_str()], |row| row.get::<_, i64>(0)) {
-            Ok(size) if size > 0 => {
-                map.insert(name, size as u64);
-            }
-            Ok(_) => {}
-            Err(_) => return (false, BTreeMap::new()),
+        let size: i64 = stmt.query_row([name.as_str()], |row| row.get(0))?;
+        if size > 0 {
+            map.insert(name, size as u64);
         }
     }
-    (true, map)
+    Ok((true, map))
 }
 
 fn read_installed_packages(
@@ -1693,6 +1698,27 @@ mod tests {
             "expected compacted db < 1 MiB, got {}",
             stats_after.db_bytes
         );
+
+        // An interrupted dbstat query must propagate an error rather than masquerading as
+        // `(false, {})` (missing dbstat vtab), and a subsequent clean read must succeed.
+        store
+            .log
+            .connection
+            .read(|conn| {
+                conn.progress_handler(1, Some(|| true))?;
+                let interrupted = read_filtered_dbstat_table_bytes(conn, &|_| true);
+                conn.progress_handler(0, None::<fn() -> bool>)?;
+                assert!(
+                    interrupted.is_err(),
+                    "interrupted dbstat query must return Err instead of Ok((false, {{}}))"
+                );
+                let (avail, map) = read_filtered_dbstat_table_bytes(conn, &|_| true)?;
+                assert!(avail);
+                assert!(!map.is_empty());
+                Ok(())
+            })
+            .await
+            .unwrap();
 
         store.close().await.unwrap();
     }
