@@ -2603,6 +2603,25 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
             );
         }
 
+        if let Some(message_id) = &manifest.keyed_message_id {
+            let opening_history = call(
+                &client,
+                "agent",
+                "history",
+                json!({"sessionId":manifest.primary_session_id,"position":{"kind":"start"}}),
+                Attachments::new(),
+            )
+            .await;
+            let opening = opening_history["chunks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|chunk| chunk["messageId"] == message_id.as_str() && chunk["offset"] == 0)
+                .expect("missing pre-upgrade opening message");
+            assert_eq!(opening["role"], "user");
+            assert!(opening["origin"].is_null(), "{opening}");
+        }
+
         // A side question stays one: listed under its conversation, not among the others.
         if let Some(side_session_id) = &manifest.side_session_id {
             let ids = |page: &Value| {

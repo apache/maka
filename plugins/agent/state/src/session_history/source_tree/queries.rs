@@ -16,7 +16,10 @@
  * specific language governing permissions and limitations
  * under the License.
  */
+use std::borrow::Cow;
+
 use super::*;
+
 pub(super) struct Latest(pub(super) HistoryNamespace, pub(super) HistoryCut);
 impl Query for Latest {
     type Output = Option<RunSource>;
@@ -41,6 +44,10 @@ pub(crate) const TRANSCRIPT_CELL_SQL: &str = " AND (h.kind <> 'cell' OR (h.tool_
             (h.tool_start OR (SELECT json_extract(maka_content_text(b.payload,b.encoding),'$.fact.event.kind') FROM agent_facts f
             JOIN contents b ON b.id=f.body_content_id WHERE f.sequence=h.sequence)
             IN ('child_rejected','child_result_recorded','local_child_returned','child_observed'))))";
+
+// Activity openings hidden by the folded scan must also count in the summary.
+const ACTIVITY_ORIGIN_SQL: &str = "coalesce(json_extract(d.origin_json,'$.kind'),'') IN
+    ('session','session_completion','automation','bot_worker','discovery_report','discovery')";
 
 pub(super) struct LivePositions(
     pub(super) HistoryNamespace,
@@ -79,15 +86,18 @@ impl Query for LivePositions {
             ""
         };
         let (constraint, run, attempt) = match self.7.run() {
-            None => ("?7 IS NULL AND ?8 IS NULL", None, None),
-            Some(RunRows::Only { run, .. }) => ("d.run=?7 AND ?8 IS NULL", Some(run), None),
+            None => (Cow::Borrowed("?7 IS NULL AND ?8 IS NULL"), None, None),
+            Some(RunRows::Only { run, .. }) => {
+                (Cow::Borrowed("d.run=?7 AND ?8 IS NULL"), Some(run), None)
+            }
             Some(RunRows::Folded { run, attempt }) => (
-                r#"(d.run<>?7 OR (
-                    d.role='"compaction"'
-                    OR (d.role='"user"' AND coalesce(json_extract(d.origin_json,'$.kind'),'')
-                        NOT IN ('session','session_completion','automation','bot_worker','discovery_report'))
-                    OR (d.role='"assistant"' AND d.internal=0 AND h.attempt=?8)
-                ))"#,
+                Cow::Owned(format!(
+                    r#"(d.run<>?7 OR (
+                        d.role='"compaction"'
+                        OR (d.role='"user"' AND NOT ({ACTIVITY_ORIGIN_SQL}))
+                        OR (d.role='"assistant"' AND d.internal=0 AND h.attempt=?8)
+                    ))"#
+                )),
                 Some(run),
                 Some(attempt),
             ),
@@ -402,10 +412,9 @@ impl Query for CompletedWorkAt {
         };
         let (thoughts, messages, tools, earlier_output): (u64, u64, u64, u64) =
             c.query_row(
-                r#"WITH visible AS (
+                &format!(r#"WITH visible AS (
                      SELECT d.sequence, d.role, d.internal, d.body,
-                            coalesce(json_extract(d.origin_json,'$.kind'),'') IN
-                              ('session','session_completion','automation','bot_worker','discovery_report') AS activity,
+                            {ACTIVITY_ORIGIN_SQL} AS activity,
                             h.tool_use_id, h.tool_start, h.attempt
                      FROM agent_recall_messages d INDEXED BY agent_recall_turn
                      JOIN agent_session_history h
@@ -417,7 +426,7 @@ impl Query for CompletedWorkAt {
                           count(DISTINCT CASE WHEN tool_start THEN tool_use_id END),
                           count(CASE WHEN role='"assistant"' AND NOT internal AND attempt<>?5 THEN 1 END)
                    FROM visible
-                   HAVING count(CASE WHEN role='"assistant"' AND NOT internal AND attempt=?5 THEN 1 END)>0"#,
+                   HAVING count(CASE WHEN role='"assistant"' AND NOT internal AND attempt=?5 THEN 1 END)>0"#),
                 params![namespace_id,self.turn,through,run,attempt.to_string()],
                 |row| Ok((sql::read_u64(row, 0)?, sql::read_u64(row, 1)?, sql::read_u64(row, 2)?, sql::read_u64(row, 3)?)),
             ).optional()?.unwrap_or_default();

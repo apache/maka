@@ -4682,6 +4682,11 @@ export type MessageOrigin =
   | {
       kind: 'discovery_report';
       sessionId: string;
+    }
+  | {
+      kind: 'discovery';
+      taskId: string;
+      title: string;
     };
 export type AgentRoomAuthor =
   | {

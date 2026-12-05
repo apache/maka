@@ -997,6 +997,7 @@
   "Discovery web tools": "Веб-инструменты",
   "Discovery workspace": "Рабочая область Bot",
   "Discovery workspace scope": "Доступ к рабочей области: {access}.",
+  "Discovery: {title}": "Проактивное обнаружение: {title}",
   "Dismiss": "Закрыть",
   "Dismiss Goal": "Скрыть цель",
   "Dismiss action feedback": "Скрыть отклик на действие",
