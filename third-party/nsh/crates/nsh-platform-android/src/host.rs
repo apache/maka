@@ -2028,6 +2028,7 @@ fn intern_event_key(key: &str) -> Option<&'static str> {
         "edge" => "edge",
         // `Mounter.java`'s clipboard image and files answers
         // (`ClipboardAnswer::from_payload`).
+        "request" => "request",
         "uri" => "uri",
         "files" => "files",
         "tooLarge" => "tooLarge",

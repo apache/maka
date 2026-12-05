@@ -255,6 +255,21 @@ fn unpremultiply(pixels: &mut [u8]) {
     }
 }
 
+/// Straight BGRA `pixels` encoded as PNG with WIC (initializes COM on the
+/// calling thread when needed).
+pub(crate) fn encode_bgra_png(pixels: &[u8], width: u32, height: u32) -> Result<Vec<u8>, String> {
+    // SAFETY: initializes COM on this thread for WIC; balanced by
+    // `CoUninitialize` below when it succeeded (S_OK or S_FALSE).
+    let com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    let png = encode_png(pixels, width, height)
+        .map_err(|e| format!("the image could not be encoded: {}", e.message()));
+    if com {
+        // SAFETY: every COM object `encode_png` made is released.
+        unsafe { CoUninitialize() };
+    }
+    png
+}
+
 /// Straight BGRA `pixels` encoded as PNG with WIC (COM initialized on the
 /// calling thread).
 fn encode_png(pixels: &[u8], width: u32, height: u32) -> windows::core::Result<Vec<u8>> {

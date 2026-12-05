@@ -94,9 +94,7 @@ import {
   sideCardWidth,
   sidePaneRoom,
 } from './Workbench';
-import { createWorkbenchPlugins, type PanelRoute } from './plugins/context';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
-import { PluginPanel } from './plugins/PluginPanel';
 import { Toaster } from './Feedback';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
 import { currentLocale, tr, type MessageKey } from './locale';
@@ -161,7 +159,6 @@ type SavedRoot = {
   sideSessionIds?: string[];
   sidebarExpanded: boolean;
   settings: { model?: ModelSelection; page?: string } | null;
-  panel: PanelRoute | null;
 };
 
 type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
@@ -530,21 +527,7 @@ function App(
       wasFocused = focused;
     });
   }
-  const plugins = createWorkbenchPlugins(viewRuntime, {
-    sessionId: selected,
-    showPanel() {
-      navigationGeneration++;
-      settingsOpened.set(false);
-      preview()?.close();
-    },
-    restorePanel: saved?.panel,
-  });
   const blocked = () => runtime.reloading();
-  effect(() => {
-    if (!preview()?.shown()) return;
-    const panel = plugins.panel();
-    if (panel) plugins.closePanel(panel.instance);
-  });
   // A side question's card beside the selected conversation: first where it is
   // asked, then its conversation. One at a time; it stays with that conversation.
   type SideCard = {
@@ -556,25 +539,22 @@ function App(
   const sideCard = signal<SideCard | null>(null);
   const sideCardBudget = () =>
     workspaceMode() === 'conversations' && sideCard() !== null ? sideCardWidth() : 0;
-  const previewShown = () => plugins.panel() !== null || (preview()?.shown() ?? false);
+  const previewShown = () => preview()?.shown() ?? false;
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
-    plugins.panel() === null &&
     canDockPreview(sideCardBudget()) &&
     (preview()?.shown() ?? false) &&
     (preview()?.fullscreen?.() ?? false);
   const closePreview = () => {
-    const panel = plugins.panel();
-    if (panel) plugins.closePanel(panel.instance);
-    else preview()?.close();
+    preview()?.close();
   };
   const previewDialog = createPreviewDialog({
     shown: previewShown,
     suppressed: () =>
       settingsOpened() ||
       workspaceMode() !== 'conversations' ||
-      (plugins.panel() === null && (preview()?.modalSuppressed() ?? false)),
-    focused: () => plugins.panel() !== null || (preview()?.focused() ?? false),
+      (preview()?.modalSuppressed() ?? false),
+    focused: () => preview()?.focused() ?? false,
     cardWidth: sideCardBudget,
     close: closePreview,
   });
@@ -1126,10 +1106,7 @@ function App(
   const shell: ConversationShell = {
     roomDirectory,
     sessionId: selected,
-    visible: () =>
-      workspaceMode() === 'conversations' &&
-      !settingsOpened() &&
-      !(plugins.panel() && !canDockPreview(sideCardBudget())),
+    visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
     paneVisible: conversationPaneVisible,
     blocked,
     connectionLost: () =>
@@ -1514,7 +1491,6 @@ function App(
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
         settings: settingsOpened() ? { model: settingsModel(), page: settingsPage() } : null,
-        panel: plugins.panelRoute(),
       };
     }),
   );
@@ -1615,22 +1591,18 @@ function App(
               {fleetSidebar()}
             </If>
           )}
-          preview={(docked) =>
-            plugins.panel() !== null ? (
-              <PluginPanel docked={docked} controller={plugins} />
-            ) : (
-              <If when={viewRuntime()?.ready()}>
-                {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
-                  shell,
-                  surface: 'pane' as const,
-                  docked,
-                  attach(handle) {
-                    if (preview() !== handle) preview.set(handle);
-                  },
-                })}
-              </If>
-            )
-          }
+          preview={(docked) => (
+            <If when={viewRuntime()?.ready()}>
+              {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
+                shell,
+                surface: 'pane' as const,
+                docked,
+                attach(handle) {
+                  if (preview() !== handle) preview.set(handle);
+                },
+              })}
+            </If>
+          )}
         >
           <If when={currentReconnectingLive()}>
             <View

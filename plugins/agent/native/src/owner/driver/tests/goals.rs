@@ -569,6 +569,7 @@ async fn background_wakeups_and_continuation_preserve_inherited_skill_catalog() 
                 inline_references: None,
                 directory_references: None,
                 quotes: None,
+                stage_context: None,
                 attachments: None,
                 preparation,
             },

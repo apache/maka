@@ -417,6 +417,9 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
                 target.push(reference);
             }
         }
+        if content.stage_context.is_some() {
+            result.stage_context = content.stage_context.clone();
+        }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
     }
     if display != result.text {

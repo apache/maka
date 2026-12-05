@@ -235,7 +235,7 @@ mod tests {
             "ui": {
                 "module":"desktop.mjs",
                 "configuration": {"type":"object"},
-                "contributions": {"main":{"kind":"panel","title":{"fallback":"Example"}}}
+                "contributions": {"main":{"kind":"stage","title":{"fallback":"Example"}}}
             }
         });
         let files = BTreeMap::from([

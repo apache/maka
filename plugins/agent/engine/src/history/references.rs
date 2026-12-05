@@ -73,6 +73,13 @@ pub(super) fn text(
         text.push_str("\n\n");
         text.push_str(&session_refs);
     }
+    if let Some(stage_ctx) = &content.stage_context {
+        text.push_str("\n\n");
+        text.push_str(
+            &maka_agent_facts::input::render_stage_context(stage_ctx)
+                .map_err(RunError::Internal)?,
+        );
+    }
     Ok(text)
 }
 

@@ -3143,6 +3143,12 @@ final class Mounter {
                 if (v instanceof VideoBox) ((VideoBox) v).seek(seconds);
                 break;
             }
+            case 70: {
+                String request = (String) objects[b.getInt()];
+                float seconds = b.getFloat();
+                if (v instanceof VideoBox) ((VideoBox) v).captureFrame(request, seconds);
+                break;
+            }
             case 11: {
                 int style = b.getInt();
                 boolean hidden = b.getInt() != 0;

@@ -2324,6 +2324,9 @@ impl Mounter {
             ) => web.command(&c),
             (Command::WebViewRequest(request), Native::Web(web)) => web.web_request(&request),
             (Command::Seek(seconds), Native::Video(video)) => video.seek(seconds),
+            (Command::CaptureFrame { request, time }, Native::Video(video)) => {
+                video.capture_frame(&request, time);
+            }
             (Command::Focus, Native::Input(input)) => {
                 input.editor_view().becomeFirstResponder();
                 crate::keyboard::request_focus(input.editor_view());

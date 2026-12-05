@@ -1,0 +1,318 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Notes Host service contract and wire types.
+
+use maka_plugin_core::{
+    Schema,
+    contract::{Contract, Interface, Method, MethodMode, Transport},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+pub const IMPLEMENTATION: &str = "maka.notes.service";
+pub const EXPORT: &str = "notes";
+
+#[derive(Clone, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(rename = "NotesConfiguration")]
+pub struct Configuration {}
+
+pub fn configuration_schema() -> Value {
+    schemars::schema_for!(Configuration).into()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteSummary")]
+pub struct NoteSummary {
+    pub id: String,
+    pub title: String,
+    pub uri: String,
+    pub status: String,
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+    pub links: Vec<String>,
+    pub revision: String,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteDocument")]
+pub struct NoteDocument {
+    pub id: String,
+    pub title: String,
+    pub uri: String,
+    pub content: String,
+    pub revision: String,
+    pub updated_at: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NoteAsset")]
+pub struct NoteAsset {
+    pub id: String,
+    pub uri: String,
+    pub mime_type: String,
+    pub data_base64: String,
+    pub byte_length: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesListInput")]
+pub struct ListInput {
+    #[serde(default)]
+    pub query: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesListOutput")]
+pub struct ListOutput {
+    pub notes: Vec<NoteSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesReadInput")]
+pub struct ReadInput {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesReadOutput")]
+pub struct ReadOutput {
+    pub note: Option<NoteDocument>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesCreateInput")]
+pub struct CreateInput {
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub content: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesCreateOutput")]
+pub struct CreateOutput {
+    pub note: NoteDocument,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesEditInput")]
+pub struct EditInput {
+    pub id: String,
+    pub content: String,
+    #[serde(default)]
+    pub expected_revision: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "NotesEditOutput")]
+pub enum EditOutput {
+    Updated { note: NoteDocument },
+    Conflict { current: NoteDocument },
+    NotFound,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesDeleteInput")]
+pub struct DeleteInput {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesDeleteOutput")]
+pub struct DeleteOutput {
+    pub deleted: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesStoreAssetInput")]
+pub struct StoreAssetInput {
+    pub mime_type: String,
+    pub data_base64: String,
+    #[serde(default)]
+    pub filename: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesImportAssetInput")]
+pub struct ImportAssetInput {
+    /// Local file path or file:// URI dropped by the user into a note.
+    pub path: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesStoreAssetOutput")]
+pub struct StoreAssetOutput {
+    pub id: String,
+    pub uri: String,
+    pub mime_type: String,
+    pub byte_length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesResolveAssetInput")]
+pub struct ResolveAssetInput {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesResolvedAsset")]
+pub struct ResolvedAsset {
+    pub id: String,
+    pub uri: String,
+    pub mime_type: String,
+    pub byte_length: u64,
+    pub playback_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesResolveAssetOutput")]
+pub struct ResolveAssetOutput {
+    pub asset: Option<ResolvedAsset>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesReadAssetInput")]
+pub struct ReadAssetInput {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesReadAssetOutput")]
+pub struct ReadAssetOutput {
+    pub asset: Option<NoteAsset>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesWatchInput")]
+pub struct WatchInput {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(rename = "NotesWatchEvent")]
+pub enum WatchEvent {
+    Changed { id: String, revision: String },
+    Deleted { id: String },
+}
+
+fn schema<T: JsonSchema>() -> Schema {
+    Value::from(schemars::schema_for!(T)).into()
+}
+
+fn method<I: JsonSchema, O: JsonSchema>(mode: MethodMode) -> Method {
+    Method {
+        mode,
+        input: schema::<I>(),
+        output: schema::<O>(),
+        progress: None,
+        resources: BTreeMap::new(),
+    }
+}
+
+pub fn contract() -> Contract {
+    let methods = BTreeMap::from([
+        (
+            "list".into(),
+            method::<ListInput, ListOutput>(MethodMode::Query),
+        ),
+        (
+            "read".into(),
+            method::<ReadInput, ReadOutput>(MethodMode::Query),
+        ),
+        (
+            "readAsset".into(),
+            method::<ReadAssetInput, ReadAssetOutput>(MethodMode::Query),
+        ),
+        (
+            "resolveAsset".into(),
+            method::<ResolveAssetInput, ResolveAssetOutput>(MethodMode::Query),
+        ),
+        (
+            "create".into(),
+            method::<CreateInput, CreateOutput>(MethodMode::Mutation),
+        ),
+        (
+            "edit".into(),
+            method::<EditInput, EditOutput>(MethodMode::Mutation),
+        ),
+        (
+            "delete".into(),
+            method::<DeleteInput, DeleteOutput>(MethodMode::Mutation),
+        ),
+        (
+            "storeAsset".into(),
+            method::<StoreAssetInput, StoreAssetOutput>(MethodMode::Mutation),
+        ),
+        (
+            "importAsset".into(),
+            method::<ImportAssetInput, StoreAssetOutput>(MethodMode::Mutation),
+        ),
+        (
+            "watch".into(),
+            method::<WatchInput, WatchEvent>(MethodMode::Subscription),
+        ),
+    ]);
+    Contract {
+        name: "maka.notes.Notes".into(),
+        version: 1,
+        transport: Transport::Remote,
+        interface: Interface::Service { methods },
+    }
+}
+
+pub fn native() -> maka_plugin_core::package::NativeDefinition {
+    maka_plugin_core::package::NativeDefinition::new(
+        IMPLEMENTATION,
+        configuration_schema(),
+        [(EXPORT, contract())],
+    )
+}

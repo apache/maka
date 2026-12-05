@@ -1538,6 +1538,7 @@ impl Owner {
                 mentions: input.mentions,
                 reply_to: input.reply_to,
                 quotes: vec![],
+                stage_context: None,
             },
             operation,
             scope,

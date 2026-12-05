@@ -1,0 +1,866 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import type { WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+import {
+  computeIncomingDiffHighlights,
+  joinFrontmatter,
+  splitFrontmatter,
+  type DiffSummary,
+  type RichDocNode,
+} from './markdownCodec.ts';
+
+export interface WorkspaceMarkdownFileTarget {
+  readonly sessionId: string;
+  readonly path: WorkspacePath;
+  readonly parent: WorkspacePath | null;
+  readonly title: string;
+}
+
+export type DocTarget =
+  | { readonly kind: 'personal'; readonly id: string }
+  | { readonly kind: 'workspace'; readonly target: WorkspaceMarkdownFileTarget };
+
+export function docKeyOf(target: DocTarget): string {
+  if (target.kind === 'personal') return `personal:${target.id}`;
+  const p = target.target.path;
+  const pathKey = 'bytesBase64' in p ? p.bytesBase64 : JSON.stringify(p);
+  return `workspace:${target.target.sessionId}:${pathKey}`;
+}
+
+export interface SavedNoteDraft {
+  readonly editVersion: number;
+  readonly markdown: string;
+  readonly baseVersion: string;
+  readonly hasConflict: boolean;
+  readonly error: string | null;
+}
+
+export interface RememberedTabEntry {
+  readonly params: unknown;
+  readonly target: DocTarget;
+}
+
+export interface DraftVault {
+  nextVersion(): number;
+  get(docKey: string): SavedNoteDraft | undefined;
+  save(docKey: string, draft: SavedNoteDraft): void;
+  clear(docKey: string, upToVersion?: number): void;
+  getTab(tabKey: string): RememberedTabEntry | undefined;
+  setTab(tabKey: string, entry: RememberedTabEntry): void;
+  deleteTab(tabKey: string): void;
+  mergeInto(other: DraftVault): void;
+}
+
+export function createDraftVault(): DraftVault {
+  let versionCounter = 0;
+  const drafts = new Map<string, SavedNoteDraft>();
+  const discardedThrough = new Map<string, number>();
+  const rememberedTabs = new Map<string, RememberedTabEntry>();
+
+  const nextVersion = (): number => {
+    versionCounter += 1;
+    return versionCounter;
+  };
+
+  const get = (docKey: string): SavedNoteDraft | undefined => drafts.get(docKey);
+
+  const save = (docKey: string, draft: SavedNoteDraft): void => {
+    if (draft.editVersion > versionCounter) versionCounter = draft.editVersion;
+    const floor = discardedThrough.get(docKey) ?? 0;
+    if (draft.editVersion <= floor) return;
+    const existing = drafts.get(docKey);
+    if (!existing || existing.editVersion <= draft.editVersion) {
+      drafts.set(docKey, draft);
+    }
+  };
+
+  const clear = (docKey: string, upToVersion?: number): void => {
+    const floor = upToVersion ?? nextVersion();
+    const prevFloor = discardedThrough.get(docKey) ?? 0;
+    if (floor > prevFloor) discardedThrough.set(docKey, floor);
+    const existing = drafts.get(docKey);
+    if (existing && (upToVersion === undefined || existing.editVersion <= upToVersion)) {
+      drafts.delete(docKey);
+    }
+  };
+
+  const getTab = (tabKey: string): RememberedTabEntry | undefined => rememberedTabs.get(tabKey);
+  const setTab = (tabKey: string, entry: RememberedTabEntry): void => {
+    rememberedTabs.set(tabKey, entry);
+  };
+  const deleteTab = (tabKey: string): void => {
+    rememberedTabs.delete(tabKey);
+  };
+
+  const mergeInto = (other: DraftVault): void => {
+    for (const [key, floor] of discardedThrough) {
+      other.clear(key, floor);
+    }
+    for (const [key, draft] of drafts) {
+      other.save(key, draft);
+    }
+    for (const [tabKey, entry] of rememberedTabs) {
+      other.setTab(tabKey, entry);
+    }
+  };
+
+  return {
+    nextVersion,
+    get,
+    save,
+    clear,
+    getTab,
+    setTab,
+    deleteTab,
+    mergeInto,
+  };
+}
+
+export type SaveState =
+  | { readonly kind: 'clean' }
+  | { readonly kind: 'dirty'; readonly editVersion: number }
+  | {
+      readonly kind: 'conflict';
+      readonly editVersion: number;
+      readonly externalText: string;
+      readonly externalVersion: string;
+      readonly diff: DiffSummary;
+    };
+
+export interface LoadedDoc {
+  readonly token: symbol;
+  readonly target: DocTarget;
+  readonly docKey: string;
+  version: string;
+  diskText: string;
+  frontmatter: string;
+  lastSavedDocJson: string;
+  save: SaveState;
+  error: string | null;
+  inflightSave: { readonly editVersion: number; readonly markdown: string } | null;
+  pendingExternalLoad: symbol | null;
+  stopWatch: () => void;
+}
+
+export type ReadWorkspaceResult =
+  | { readonly kind: 'text'; readonly text: string; readonly version: string }
+  | { readonly kind: 'absent' }
+  | { readonly kind: 'unsupported'; readonly label: string };
+
+export type SaveResult =
+  | { readonly kind: 'saved'; readonly version: string; readonly diskText: string }
+  | { readonly kind: 'conflict'; readonly externalText: string; readonly externalVersion: string }
+  | { readonly kind: 'not_found' };
+
+export interface NotesSessionBackend {
+  vault(): DraftVault;
+  readPersonal(id: string): Promise<{ id: string; content: string; revision: string } | null>;
+  createPersonal(
+    title: string,
+    content: string,
+  ): Promise<{ id: string; content: string; revision: string }>;
+  savePersonal(id: string, content: string, expectedRevision: string): Promise<SaveResult>;
+  deletePersonal(id: string): Promise<void>;
+  firstPersonalId(): string | undefined;
+  readWorkspace(target: WorkspaceMarkdownFileTarget): Promise<ReadWorkspaceResult>;
+  saveWorkspace(
+    target: WorkspaceMarkdownFileTarget,
+    content: string,
+    expectedVersion: string,
+  ): Promise<SaveResult>;
+  watchWorkspace(
+    target: WorkspaceMarkdownFileTarget,
+    isActive: () => boolean,
+    onExternal: (text: string, version: string) => void,
+  ): () => void;
+}
+
+export interface NotesEditorBridge {
+  loadMarkdown(
+    fullMarkdown: string,
+    isValid: () => boolean,
+    isRestoredDraft: boolean,
+  ): Promise<{ applied: boolean; frontmatter: string; docJson: string }>;
+  clear(): void;
+  getDocNode(): RichDocNode;
+  getDocJson(): string;
+  serializeBody(): string;
+  paintHighlights(diff: DiffSummary | null): void;
+}
+
+export interface NotesSessionSnapshot {
+  readonly doc: LoadedDoc | null;
+  readonly loading: boolean;
+  readonly openError: string | null;
+}
+
+export function createNotesDocSession(options: {
+  backend: NotesSessionBackend;
+  editor: NotesEditorBridge;
+  onChange: (snapshot: NotesSessionSnapshot) => void;
+  autosaveDelayMs?: number;
+}) {
+  const { backend, editor, onChange } = options;
+  const autosaveDelayMs = options.autosaveDelayMs ?? 500;
+
+  let alive = true;
+  let current: LoadedDoc | null = null;
+  let opening: { readonly token: symbol; target: DocTarget | null } | null = null;
+  let openError: string | null = null;
+  let composing = false;
+  let pendingExternal: {
+    readonly docToken: symbol;
+    readonly text: string;
+    readonly version: string;
+  } | null = null;
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const emit = () => {
+    if (!alive) return;
+    onChange({ doc: current, loading: opening !== null, openError });
+  };
+
+  const clearSaveTimer = () => {
+    if (saveTimer) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
+    }
+  };
+
+  const serializeCurrentMarkdown = (doc: LoadedDoc): string =>
+    joinFrontmatter(doc.frontmatter, editor.serializeBody());
+
+  const scheduleSave = () => {
+    clearSaveTimer();
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      void flushSave();
+    }, autosaveDelayMs);
+  };
+
+  const applyExternalUpdate = (doc: LoadedDoc, nextText: string, nextVersion: string) => {
+    if (!alive || current !== doc) return;
+    if (composing) {
+      pendingExternal = { docToken: doc.token, text: nextText, version: nextVersion };
+      return;
+    }
+    const localMd = serializeCurrentMarkdown(doc);
+    // Own in-flight save echoed via watch after user already typed/undid newer edits:
+    // advance base version without clobbering or raising a spurious conflict on newer local edits.
+    if (
+      doc.inflightSave &&
+      nextText.trimEnd() === doc.inflightSave.markdown.trimEnd() &&
+      nextText.trimEnd() !== localMd.trimEnd()
+    ) {
+      doc.pendingExternalLoad = null;
+      doc.version = nextVersion;
+      doc.diskText = nextText;
+      emit();
+      return;
+    }
+    if (nextText.trimEnd() === localMd.trimEnd()) {
+      doc.pendingExternalLoad = null;
+      doc.version = nextVersion;
+      doc.diskText = nextText;
+      doc.lastSavedDocJson = editor.getDocJson();
+      if (doc.save.kind !== 'clean') {
+        backend.vault().clear(doc.docKey, doc.save.editVersion);
+      }
+      doc.save = { kind: 'clean' };
+      doc.error = null;
+      editor.paintHighlights(null);
+      emit();
+      return;
+    }
+    if (doc.save.kind === 'clean') {
+      const loadToken = Symbol('external-load');
+      doc.pendingExternalLoad = loadToken;
+      void editor
+        .loadMarkdown(
+          nextText,
+          () =>
+            alive &&
+            current === doc &&
+            doc.save.kind === 'clean' &&
+            doc.pendingExternalLoad === loadToken,
+          false,
+        )
+        .then((res) => {
+          if (!alive || current !== doc || doc.pendingExternalLoad !== loadToken) return;
+          doc.pendingExternalLoad = null;
+          if (!res.applied) {
+            // User started editing the previous revision while nextText was hydrating: enter conflict.
+            if (doc.save.kind !== 'clean') applyExternalUpdate(doc, nextText, nextVersion);
+            return;
+          }
+          doc.version = nextVersion;
+          doc.diskText = nextText;
+          doc.frontmatter = res.frontmatter;
+          doc.lastSavedDocJson = res.docJson;
+          doc.error = null;
+          editor.paintHighlights(null);
+          emit();
+        });
+      return;
+    }
+    doc.pendingExternalLoad = null;
+    const diff = computeIncomingDiffHighlights(editor.getDocNode(), localMd, nextText);
+    doc.save = {
+      kind: 'conflict',
+      editVersion: doc.save.editVersion,
+      externalText: nextText,
+      externalVersion: nextVersion,
+      diff,
+    };
+    editor.paintHighlights(diff);
+    emit();
+  };
+
+  const flushSave = async (): Promise<boolean> => {
+    clearSaveTimer();
+    const doc = current;
+    if (!doc) return true;
+    if (doc.save.kind === 'conflict') return false;
+    if (doc.save.kind === 'clean') return true;
+    if (opening !== null) return false;
+
+    const savingVersion = doc.save.editVersion;
+    const savingDocJson = editor.getDocJson();
+    const text = serializeCurrentMarkdown(doc);
+    const expectedVersion = doc.version;
+    const vault = backend.vault();
+    const inflight = { editVersion: savingVersion, markdown: text };
+    doc.inflightSave = inflight;
+
+    const recordFailedDraft = (hasConflict: boolean, errorMsg: string | null) => {
+      vault.save(doc.docKey, {
+        editVersion: savingVersion,
+        markdown: text,
+        baseVersion: expectedVersion,
+        hasConflict,
+        error: errorMsg,
+      });
+    };
+
+    try {
+      const result =
+        doc.target.kind === 'personal'
+          ? await backend.savePersonal(doc.target.id, text, expectedVersion)
+          : await backend.saveWorkspace(doc.target.target, text, expectedVersion);
+
+      if (doc.inflightSave === inflight) doc.inflightSave = null;
+
+      if (result.kind === 'saved') {
+        vault.clear(doc.docKey, savingVersion);
+        if (!alive || current !== doc) return true;
+        doc.version = result.version;
+        doc.diskText = result.diskText;
+        doc.lastSavedDocJson = savingDocJson;
+        doc.error = null;
+        const currentSave: SaveState = current.save;
+        const matchesSaved =
+          editor.getDocJson() === savingDocJson && serializeCurrentMarkdown(doc) === text;
+        if (
+          matchesSaved &&
+          (currentSave.kind === 'clean' ||
+            (currentSave.kind === 'dirty' && currentSave.editVersion === savingVersion))
+        ) {
+          doc.save = { kind: 'clean' };
+          emit();
+          return true;
+        }
+        if (currentSave.kind === 'clean') {
+          doc.save = { kind: 'dirty', editVersion: vault.nextVersion() };
+        }
+        if (doc.save.kind === 'dirty') {
+          scheduleSave();
+        }
+        emit();
+        return false;
+      }
+
+      if (result.kind === 'conflict') {
+        recordFailedDraft(true, null);
+        if (alive && current === doc) {
+          applyExternalUpdate(doc, result.externalText, result.externalVersion);
+        }
+        return false;
+      }
+
+      const msg = 'Note no longer exists on Host.';
+      recordFailedDraft(false, msg);
+      if (alive && current === doc) {
+        doc.error = msg;
+        emit();
+      }
+      return false;
+    } catch (reason) {
+      if (doc.inflightSave === inflight) doc.inflightSave = null;
+      const msg =
+        reason instanceof Error
+          ? reason.message
+          : doc.target.kind === 'personal'
+            ? 'Unable to save note.'
+            : 'Unable to save Markdown file.';
+      recordFailedDraft(false, msg);
+      if (alive && current === doc) {
+        doc.error = msg;
+        emit();
+      }
+      return false;
+    }
+  };
+
+  const commitLoaded = async (
+    attempt: { readonly token: symbol; target: DocTarget | null },
+    target: DocTarget,
+    diskText: string,
+    diskVersion: string,
+  ): Promise<LoadedDoc | null> => {
+    const docKey = docKeyOf(target);
+    const vault = backend.vault();
+    const draft = vault.get(docKey);
+    const restoreDraft = Boolean(draft && draft.markdown.trimEnd() !== diskText.trimEnd());
+    const markdownToLoad = restoreDraft ? draft!.markdown : diskText;
+
+    const loaded = await editor.loadMarkdown(
+      markdownToLoad,
+      () => alive && opening === attempt,
+      restoreDraft,
+    );
+    if (!loaded.applied || !alive || opening !== attempt) return null;
+
+    current?.stopWatch();
+    opening = null;
+    openError = null;
+    pendingExternal = null;
+
+    let save: SaveState = { kind: 'clean' };
+    let baseVersion = diskVersion;
+    let docError: string | null = null;
+    let highlights: DiffSummary | null = null;
+
+    if (restoreDraft && draft) {
+      baseVersion = draft.baseVersion || diskVersion;
+      docError = draft.error;
+      if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== diskVersion)) {
+        const diff = computeIncomingDiffHighlights(editor.getDocNode(), draft.markdown, diskText);
+        save = {
+          kind: 'conflict',
+          editVersion: draft.editVersion,
+          externalText: diskText,
+          externalVersion: diskVersion,
+          diff,
+        };
+        highlights = diff;
+      } else {
+        save = { kind: 'dirty', editVersion: draft.editVersion };
+      }
+    } else if (draft) {
+      vault.clear(docKey, draft.editVersion);
+    }
+
+    const nextDoc: LoadedDoc = {
+      token: Symbol('note-doc'),
+      target,
+      docKey,
+      version: baseVersion,
+      diskText,
+      frontmatter: loaded.frontmatter,
+      lastSavedDocJson: restoreDraft ? '' : loaded.docJson,
+      save,
+      error: docError,
+      inflightSave: null,
+      pendingExternalLoad: null,
+      stopWatch: () => undefined,
+    };
+
+    current = nextDoc;
+    editor.paintHighlights(highlights);
+
+    if (target.kind === 'workspace') {
+      nextDoc.stopWatch = backend.watchWorkspace(
+        target.target,
+        () => alive && current === nextDoc,
+        (extText, extVersion) => {
+          if (!alive || current !== nextDoc) return;
+          if (extVersion === nextDoc.version) {
+            nextDoc.pendingExternalLoad = null;
+            return;
+          }
+          applyExternalUpdate(nextDoc, extText, extVersion);
+        },
+      );
+    }
+
+    emit();
+    return nextDoc;
+  };
+
+  const openWorkspace = async (target: WorkspaceMarkdownFileTarget): Promise<boolean> => {
+    if (!(await flushSave())) return false;
+    if (!alive) return false;
+    const attempt: { readonly token: symbol; target: DocTarget | null } = {
+      token: Symbol('open'),
+      target: { kind: 'workspace', target },
+    };
+    opening = attempt;
+    openError = null;
+    emit();
+    try {
+      const view = await backend.readWorkspace(target);
+      if (!alive || opening !== attempt) return false;
+      if (view.kind === 'text') {
+        const committed = await commitLoaded(
+          attempt,
+          { kind: 'workspace', target },
+          view.text,
+          view.version,
+        );
+        return committed !== null;
+      }
+      opening = null;
+      openError =
+        view.kind === 'absent'
+          ? `File not found: ${target.title}`
+          : `Cannot edit ${target.title} (${view.label}).`;
+      emit();
+      return false;
+    } catch (reason) {
+      if (alive && opening === attempt) {
+        opening = null;
+        openError = reason instanceof Error ? reason.message : 'Unable to read Markdown file.';
+        emit();
+      }
+      return false;
+    }
+  };
+
+  const openPersonal = async (id?: string): Promise<boolean> => {
+    if (!(await flushSave())) return false;
+    if (!alive) return false;
+    const explicitId = id?.trim() || undefined;
+    const initialTargetId = explicitId ?? backend.firstPersonalId();
+    const attempt: { readonly token: symbol; target: DocTarget | null } = {
+      token: Symbol('open'),
+      target: initialTargetId ? { kind: 'personal', id: initialTargetId } : null,
+    };
+    opening = attempt;
+    openError = null;
+    emit();
+    try {
+      let resolvedId: string;
+      let content: string;
+      let revision: string;
+      if (explicitId) {
+        const doc = await backend.readPersonal(explicitId);
+        if (!alive || opening !== attempt) return false;
+        if (!doc) {
+          backend.vault().clear(docKeyOf({ kind: 'personal', id: explicitId }));
+          opening = null;
+          openError = 'This note no longer exists.';
+          emit();
+          return false;
+        }
+        resolvedId = doc.id;
+        content = doc.content;
+        revision = doc.revision;
+      } else if (initialTargetId) {
+        const doc = await backend.readPersonal(initialTargetId);
+        if (!alive || opening !== attempt) return false;
+        if (doc) {
+          resolvedId = doc.id;
+          content = doc.content;
+          revision = doc.revision;
+        } else {
+          const created = await backend.createPersonal('Untitled', '# Untitled\n\n');
+          if (!alive || opening !== attempt) return false;
+          resolvedId = created.id;
+          content = created.content;
+          revision = created.revision;
+        }
+      } else {
+        const created = await backend.createPersonal('Untitled', '# Untitled\n\n');
+        if (!alive || opening !== attempt) return false;
+        resolvedId = created.id;
+        content = created.content;
+        revision = created.revision;
+      }
+      attempt.target = { kind: 'personal', id: resolvedId };
+      const committed = await commitLoaded(
+        attempt,
+        { kind: 'personal', id: resolvedId },
+        content,
+        revision,
+      );
+      return committed !== null;
+    } catch (reason) {
+      if (alive && opening === attempt) {
+        opening = null;
+        openError = reason instanceof Error ? reason.message : 'Unable to open note.';
+        emit();
+      }
+      return false;
+    }
+  };
+
+  const createPersonal = async (title = 'Untitled'): Promise<boolean> => {
+    if (!(await flushSave())) return false;
+    if (!alive) return false;
+    try {
+      const created = await backend.createPersonal(title, `# ${title}\n\n`);
+      if (!alive) return false;
+      return await openPersonal(created.id);
+    } catch (reason) {
+      if (alive) {
+        openError = reason instanceof Error ? reason.message : 'Unable to create note.';
+        emit();
+      }
+      return false;
+    }
+  };
+
+  const deleteCurrentPersonal = async (): Promise<boolean> => {
+    const doc = current;
+    if (!doc || doc.target.kind !== 'personal') return false;
+    const deletingId = doc.target.id;
+    try {
+      await backend.deletePersonal(deletingId);
+      backend.vault().clear(doc.docKey);
+      if (!alive || current !== doc) return true;
+      clearSaveTimer();
+      doc.stopWatch();
+      current = null;
+      openError = null;
+      pendingExternal = null;
+      editor.paintHighlights(null);
+      editor.clear();
+      emit();
+      // If user already started opening another doc while delete was in flight, let it finish.
+      if (opening !== null) return true;
+      const nextId = backend.firstPersonalId();
+      if (nextId) return await openPersonal(nextId);
+      return true;
+    } catch (reason) {
+      if (alive && current === doc) {
+        doc.error = reason instanceof Error ? reason.message : 'Unable to delete note.';
+        emit();
+      }
+      return false;
+    }
+  };
+
+  const handlePersonalWatchChanged = (id: string, revision: string) => {
+    const doc = current;
+    if (!alive || !doc || doc.target.kind !== 'personal' || doc.target.id !== id) return;
+    if (revision === doc.version) {
+      doc.pendingExternalLoad = null;
+      return;
+    }
+    void backend.readPersonal(id).then((fresh) => {
+      if (!alive || current !== doc || !fresh) return;
+      if (fresh.revision === doc.version) {
+        doc.pendingExternalLoad = null;
+        return;
+      }
+      applyExternalUpdate(doc, fresh.content, fresh.revision);
+    });
+  };
+
+  const handlePersonalWatchDeleted = (id: string) => {
+    backend.vault().clear(docKeyOf({ kind: 'personal', id }));
+    if (!alive) return;
+    let changed = false;
+    if (opening?.target?.kind === 'personal' && opening.target.id === id) {
+      opening = null;
+      openError = 'This note was deleted.';
+      changed = true;
+    }
+    const doc = current;
+    if (doc && doc.target.kind === 'personal' && doc.target.id === id) {
+      clearSaveTimer();
+      doc.stopWatch();
+      current = null;
+      pendingExternal = null;
+      openError = 'This note was deleted.';
+      editor.paintHighlights(null);
+      editor.clear();
+      changed = true;
+    }
+    if (changed) emit();
+  };
+
+  const resolveConflict = (acceptExternal: boolean) => {
+    const doc = current;
+    if (!alive || !doc || doc.save.kind !== 'conflict') return;
+    const { editVersion, externalText, externalVersion } = doc.save;
+    editor.paintHighlights(null);
+    if (acceptExternal) {
+      const loadToken = Symbol('accept-external');
+      doc.pendingExternalLoad = loadToken;
+      backend.vault().clear(doc.docKey);
+      doc.save = { kind: 'clean' };
+      doc.error = null;
+      emit();
+      void editor
+        .loadMarkdown(
+          externalText,
+          () =>
+            alive &&
+            current === doc &&
+            doc.save.kind === 'clean' &&
+            doc.pendingExternalLoad === loadToken,
+          false,
+        )
+        .then((res) => {
+          if (!alive || current !== doc || doc.pendingExternalLoad !== loadToken) return;
+          doc.pendingExternalLoad = null;
+          if (!res.applied) {
+            if (doc.save.kind !== 'clean') applyExternalUpdate(doc, externalText, externalVersion);
+            return;
+          }
+          doc.version = externalVersion;
+          doc.diskText = externalText;
+          doc.frontmatter = res.frontmatter;
+          doc.lastSavedDocJson = res.docJson;
+          emit();
+        });
+    } else {
+      doc.version = externalVersion;
+      doc.save = { kind: 'dirty', editVersion };
+      emit();
+      void flushSave();
+    }
+  };
+
+  const markEditorUpdated = (currentDocJson: string) => {
+    const doc = current;
+    if (!alive || !doc || opening !== null) return;
+    if (currentDocJson === doc.lastSavedDocJson && !doc.inflightSave) {
+      if (doc.save.kind === 'dirty') {
+        const v = backend.vault().nextVersion();
+        doc.save = { kind: 'clean' };
+        backend.vault().clear(doc.docKey, v);
+        clearSaveTimer();
+        emit();
+      }
+      return;
+    }
+    const v = backend.vault().nextVersion();
+    if (doc.save.kind === 'conflict') {
+      doc.save = { ...doc.save, editVersion: v };
+    } else {
+      doc.save = { kind: 'dirty', editVersion: v };
+      scheduleSave();
+    }
+    emit();
+  };
+
+  const applyFrontmatterMarkdown = (nextMarkdown: string) => {
+    const doc = current;
+    if (!alive || !doc || opening !== null) return;
+    doc.frontmatter = splitFrontmatter(nextMarkdown).frontmatter;
+    const v = backend.vault().nextVersion();
+    if (doc.save.kind === 'conflict') {
+      doc.save = { ...doc.save, editVersion: v };
+      emit();
+      return;
+    }
+    doc.save = { kind: 'dirty', editVersion: v };
+    emit();
+    void flushSave();
+  };
+
+  const setComposing = (active: boolean) => {
+    composing = active;
+    if (!active && pendingExternal && current && pendingExternal.docToken === current.token) {
+      const pending = pendingExternal;
+      pendingExternal = null;
+      applyExternalUpdate(current, pending.text, pending.version);
+    }
+  };
+
+  const setError = (message: string | null) => {
+    if (!alive) return;
+    if (message === null) {
+      openError = null;
+      if (current) current.error = null;
+    } else if (current) {
+      current.error = message;
+    } else {
+      openError = message;
+    }
+    emit();
+  };
+
+  const dispose = (tabKey?: string, params?: unknown) => {
+    const vault = backend.vault();
+    const doc = current;
+    if (tabKey) {
+      const rememberedTarget = opening?.target ?? doc?.target ?? null;
+      if (rememberedTarget) {
+        vault.setTab(tabKey, { params, target: rememberedTarget });
+      }
+    }
+    if (doc && opening === null && doc.save.kind !== 'clean') {
+      vault.save(doc.docKey, {
+        editVersion: doc.save.editVersion,
+        markdown: serializeCurrentMarkdown(doc),
+        baseVersion: doc.version,
+        hasConflict: doc.save.kind === 'conflict',
+        error: doc.error,
+      });
+    }
+    const flushing = flushSave();
+    alive = false;
+    void flushing;
+    clearSaveTimer();
+    doc?.stopWatch();
+  };
+
+  return {
+    get current() {
+      return current;
+    },
+    get loading() {
+      return opening !== null;
+    },
+    get openError() {
+      return openError;
+    },
+    isCurrent: (doc: LoadedDoc | null): boolean => Boolean(alive && doc && current === doc),
+    serializeCurrentMarkdown: (): string => (current ? serializeCurrentMarkdown(current) : ''),
+    openWorkspace,
+    openPersonal,
+    createPersonal,
+    deleteCurrentPersonal,
+    handlePersonalWatchChanged,
+    handlePersonalWatchDeleted,
+    resolveConflict,
+    markEditorUpdated,
+    applyFrontmatterMarkdown,
+    setComposing,
+    setError,
+    flushSave,
+    dispose,
+  };
+}
+
+export type NotesDocSession = ReturnType<typeof createNotesDocSession>;

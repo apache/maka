@@ -1263,6 +1263,12 @@ export const configurations = {
       },
     },
   },
+  notes: {
+    type: 'object',
+    additionalProperties: false,
+    title: 'NotesConfiguration',
+    $schema: 'https://json-schema.org/draft/2020-12/schema',
+  },
   workspaceWeb: {
     type: 'object',
     additionalProperties: false,

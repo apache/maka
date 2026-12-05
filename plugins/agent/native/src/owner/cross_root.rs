@@ -1132,6 +1132,7 @@ impl Owner {
             mentions: input.mentions.clone(),
             reply_to: input.reply_to.clone(),
             quotes: input.quotes.clone(),
+            stage_context: input.stage_context.clone(),
         });
         let target_session_id = input.session_id.clone();
         let mut prepared = self
@@ -1613,6 +1614,7 @@ fn new_send(session_id: String, message: String) -> Send {
         mentions: Vec::new(),
         reply_to: None,
         quotes: Vec::new(),
+        stage_context: None,
     }
 }
 
@@ -1628,6 +1630,7 @@ fn to_send(input: SessionSendInput) -> Send {
         mentions: input.mentions,
         reply_to: input.reply_to,
         quotes: Vec::new(),
+        stage_context: None,
     }
 }
 

@@ -28,36 +28,22 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
-import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
-import {
-  inlineTitleBar,
-  PANEL_HEADER_HEIGHT,
-  windowDrag,
-} from '../../../../products/maka/workbench/app/chrome';
-import { CurrentDiff } from '../../../../products/maka/workbench/app/CurrentDiff';
-import { CurrentFile } from '../../../../products/maka/workbench/app/CurrentFile';
-import { RegionEmptyError } from '../../../../products/maka/workbench/app/Feedback';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
-import {
-  PreviewImageCanvas,
-  ImageViewerButton,
-  type OpenImageViewer,
-} from '../../../../products/maka/workbench/app/ImageViewer';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { PullRequestTab } from '../../../../products/maka/workbench/app/PullRequestTab';
-import {
-  ReviewBatchBar,
-  SymbolLocationsDrawer,
-} from '../../../../products/maka/workbench/app/ReviewComposer';
-import { basenameLabel } from '../../../../products/maka/workbench/app/reviewState';
-import { StageLaunchpad } from '../../../../products/maka/workbench/app/StageLaunchpad';
-import { Terminal } from '../../../../products/maka/workbench/app/Terminal';
-import {
-  AgentTerminals,
-  PersonalTerminals,
-} from '../../../../products/maka/workbench/app/Terminals';
+import { ChangesStudio } from '../ChangesStudio';
+import { hasOpenModalSurface } from '../ModalDialog';
+import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
+import { CurrentDiff } from '../CurrentDiff';
+import { CurrentFile } from '../CurrentFile';
+import { RegionEmptyError } from '../Feedback';
+import { Icon } from '../Icon';
+import type { ImagePreview } from '../ImageThumbnail';
+import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
+import { tr } from '../locale';
+import { PullRequestTab } from '../PullRequestTab';
+import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
+import { basenameLabel } from '../reviewState';
+import { StageLaunchpad } from '../StageLaunchpad';
+import { Terminal } from '../Terminal';
+import { AgentTerminals, PersonalTerminals } from '../Terminals';
 import {
   Button,
   bodyTextStyle,
@@ -76,9 +62,41 @@ import {
   stateLayer,
   textTooltip,
   fontWeights,
-} from '../../../../products/maka/workbench/app/ui';
-import { WorkspaceFiles } from '../../../../products/maka/workbench/app/WorkspaceFiles';
+} from '../ui';
+import { WorkspaceFiles } from '../WorkspaceFiles';
+import type { WorkspaceFileTarget } from '../workspaceFileState';
 import type { Resources, StageSectionTab } from './resources';
+
+/** Bind Stage plugin shortcuts once for any host surface (Conversations or Rooms). */
+export function bindStageShortcuts(
+  runtime:
+    | {
+        stages(): readonly import('../../../../../packages/plugin-sdk/src/index.js').UiContributionRef[];
+      }
+    | undefined,
+  resources: Pick<Resources, 'openPluginStage'>,
+  options?: { active?: () => boolean; sessionId?: () => string | null },
+) {
+  effect(() => {
+    if (!runtime) return;
+    const bindings: (() => void)[] = [];
+    for (const item of runtime.stages()) {
+      if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
+        bindings.push(
+          keymap.bind(item.declaration.shortcut, () => {
+            if (options?.active && !options.active()) return;
+            const sid = options?.sessionId ? options.sessionId() : undefined;
+            if (options?.sessionId && !sid) return;
+            resources.openPluginStage(item, sid ? { sessionId: sid } : undefined);
+          }),
+        );
+      }
+    }
+    cleanup(() => {
+      for (const unbind of bindings) unbind();
+    });
+  });
+}
 
 export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const resources = props.resources;
@@ -162,7 +180,33 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
     return resources.active() === section;
   };
 
+  const resolveStageIcon = (name?: string | null): Parameters<typeof Icon>[0]['name'] => {
+    switch (name) {
+      case 'note':
+      case 'book':
+      case 'file':
+      case 'folder':
+      case 'diff':
+      case 'terminal':
+      case 'code':
+      case 'markdown':
+      case 'image':
+      case 'globe':
+      case 'app':
+      case 'pullRequest':
+      case 'search':
+      case 'edit':
+        return name;
+      default:
+        return 'app';
+    }
+  };
+
   const tabDisplayTitle = (tab: ReturnType<typeof nonTerminalTabs>[number]): string => {
+    if (tab.kind === 'stage') {
+      const meta = tab.meta();
+      return meta.title + (meta.dirty ? ' •' : '');
+    }
     if (tab.kind === 'pr' || tab.kind === 'image') return tab.title;
     if (tab.kind === 'diff') return basenameLabel(tab.model.target.title);
     return basenameLabel(tab.title) + (tab.kind === 'file' && tab.model.dirty() ? ' •' : '');
@@ -171,6 +215,12 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const tabIcon = (
     tab: ReturnType<typeof nonTerminalTabs>[number],
   ): Parameters<typeof Icon>[0]['name'] => {
+    if (tab.kind === 'stage') {
+      const icon =
+        tab.meta().icon ??
+        (tab.contribution.declaration.kind === 'stage' ? tab.contribution.declaration.icon : null);
+      return resolveStageIcon(icon);
+    }
     if (tab.kind === 'pr') return 'pullRequest';
     if (tab.kind === 'image') return 'image';
     if (tab.kind === 'diff') return 'diff';
@@ -564,6 +614,19 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           openFiles={() => resources.openFiles({ sessionId })}
           openFile={(target) => resources.openFile(target)}
           openPullRequest={(target) => resources.openPullRequest({ sessionId, ...target })}
+          runtime={resources.runtime}
+          directory={resources.directory}
+          openPluginStage={(contribution, stageOpts) =>
+            resources.openPluginStage(contribution, {
+              sessionId,
+              ...(stageOpts?.freshTab
+                ? {
+                    tabKey: `${contribution.id}:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  }
+                : {}),
+            })
+          }
+          openStageRoute={(route) => resources.openStageRoute(route, sessionId)}
         />
       </If>
 
@@ -701,6 +764,61 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
               },
               restoreFocus,
             );
+          if (current.kind === 'stage') {
+            const rt = resources.runtime;
+            if (!rt) return null;
+            const tabSessionId = current.sessionId;
+            return (
+              <View style={{ flex: 1, minHeight: 0 }}>
+                {rt.renderStage(current.contribution, {
+                  sessionId: tabSessionId,
+                  workspaceDirectory: resources.directory,
+                  tabKey: current.tabKey,
+                  params: current.params,
+                  active: () => resources.shown() && resources.active() === current.instance,
+                  docked: () => props.docked,
+                  fullscreen: resources.fullscreen,
+                  stage: {
+                    setTabMeta(meta) {
+                      current.meta.set(meta);
+                    },
+                    open(target) {
+                      if (typeof target === 'string') {
+                        if (resources.openStageUri(target, tabSessionId)) return true;
+                        void resources.openLink(tabSessionId, target, () => false);
+                        return true;
+                      }
+                      return resources.openStageRoute(target, tabSessionId);
+                    },
+                    openRawFile(fileTarget) {
+                      if (!fileTarget || typeof fileTarget !== 'object') return false;
+                      resources.openFileRaw(
+                        fileTarget as WorkspaceFileTarget,
+                        undefined,
+                        tabSessionId,
+                      );
+                      return true;
+                    },
+                    close() {
+                      void resources.closeTab({
+                        sessionId: tabSessionId,
+                        instance: current.instance,
+                      });
+                    },
+                    prompt(payload) {
+                      return resources.deliverPrompt(tabSessionId, payload, payload.mode);
+                    },
+                    openOverlay(render) {
+                      return resources.openOverlay(render);
+                    },
+                    publishActiveContext(ctx) {
+                      current.activeContext.set(ctx);
+                    },
+                  },
+                })}
+              </View>
+            );
+          }
           if (current.kind === 'pr')
             return (
               <PullRequestTab

@@ -691,7 +691,7 @@ pub(crate) const VIDEO_EXPORTS: &[Item] = &[(
     "Video",
     Export::Value(|cx| dom::host_component(cx, "video", false)),
     Ts::value(
-        "A video player (AVPlayer / MediaPlayer); its `ref` has `seek(seconds)`.",
+        "A video player (AVPlayer / MediaPlayer); its `ref` has `seek(seconds)` and `captureFrame(options?)`.",
         "(props: VideoProps) => JSX.Element",
     ),
 )];
