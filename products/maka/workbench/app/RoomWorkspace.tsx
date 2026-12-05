@@ -49,7 +49,6 @@ import { createBrowsing } from './browsing';
 import { HostProvider, searchSessions, type Host, type Output } from './host';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
-import { SettingsButton } from './SettingsPage';
 import { SidebarUpdateButton } from './SidebarUpdateButton';
 import { tr, currentLocale } from './locale';
 import {

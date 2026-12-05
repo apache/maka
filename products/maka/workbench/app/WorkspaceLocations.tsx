@@ -19,7 +19,6 @@
 
 import { DialogFooter, DialogHeader, dialogCardStyle } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
-import { SettingsButton } from './SettingsPage';
 import { cleanup, inputAction, keymap, List, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import { windowSize } from 'nsh';
@@ -33,6 +32,7 @@ import { createSettingsOperations } from './settingsOperations';
 import { UiError } from './text';
 import { createPendingRecovery } from './pendingRecovery';
 import {
+  ActionButton,
   Button,
   C,
   controlStyle,
@@ -254,21 +254,21 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         </Text>
       </If>
       <DialogFooter>
-        <SettingsButton
+        <ActionButton
           label={tr('Reload')}
           accessibilityLabel={tr('Reload')}
           tone="quiet"
           disabled={locked()}
           onPress={inputAction(() => void load(), null)}
         />
-        <SettingsButton
+        <ActionButton
           label={tr('Back')}
           accessibilityLabel={tr('Back')}
           tone="quiet"
           disabled={operations.busy()}
           onPress={inputAction(props.close, null)}
         />
-        <SettingsButton
+        <ActionButton
           label={operations.busy() ? tr('Saving…') : tr('Save locations')}
           accessibilityLabel={tr('Save workspace locations')}
           tone="primary"
