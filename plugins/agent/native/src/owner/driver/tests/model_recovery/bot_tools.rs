@@ -18,7 +18,60 @@
  */
 
 use super::*;
+use maka_event_log::{
+    StoreError,
+    writeback::{Notification, Prepared, Statement},
+};
 use maka_plugin_core::contract::ServiceTarget;
+
+/// Raw SQL that reports how many rows it changed, so a test cannot silently miss.
+struct Sql(String);
+impl Statement for Sql {
+    type Value = usize;
+    type Output = usize;
+    fn execute(&self, c: &rusqlite::Connection) -> Result<Prepared<usize>, StoreError> {
+        let changed = c.execute(&self.0, [])?;
+        Ok(Prepared {
+            value: changed,
+            changed: changed > 0,
+            notification: Notification::NONE,
+        })
+    }
+    fn committed(changed: usize) -> usize {
+        changed
+    }
+    fn isolated_rejection(_: &StoreError) -> bool {
+        false
+    }
+}
+
+fn message_text(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .map(|messages| {
+            messages
+                .iter()
+                .filter_map(|message| message["content"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+/// The newest wake carried by the request, not the earlier ones kept in history.
+fn wake_text(request: &Value) -> String {
+    request["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .filter_map(|message| message["content"].as_str())
+                .find(|content| content.contains("finished its latest run"))
+        })
+        .unwrap_or_default()
+        .to_owned()
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bot_controls_remain_visible_with_tool_discovery() -> TestResult<()> {
@@ -264,6 +317,243 @@ async fn bot_delegation_preserves_role_models_and_ordinary_inheritance() -> Test
         drop(respond);
         Ok(())
     }).await;
+    provider.shutdown().await;
+    let errors = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    result??;
+    assert!(errors.is_empty(), "cleanup: {errors:?}");
+    Ok(())
+}
+
+/// A watch the Bot can no longer route must still report its worker: an unreadable
+/// record and one naming the Bot's previous workspace are both refreshed in place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_wakes_for_unreadable_and_stale_worker_watches() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let base = rig.directory.path().to_path_buf();
+    let mut provider = MockAiBuilder::new().interactive(4).start().await?;
+    let boot = bootstrap_with(&base, provider.base_url(), |config| {
+        config["bot"] = json!(true);
+        config["scheduledTasks"] = json!(true);
+        config["toolDiscovery"] = json!(true);
+    })
+    .await?;
+    let mut observed = provider.take_interactive_rx().unwrap();
+    let result: Result<TestResult<()>, _> = tokio::time::timeout(Duration::from_secs(90), async {
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+        let connection = call(client, "settings", "create", json!({
+            "expectedCatalogRevision":catalog["revision"],
+            "connection":{"slug":"bot-watch","name":"Bot watch fixture",
+                "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
+                "configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],
+                "modelOverrides":{"llama3.2":{"codeMode":false,"apiProtocol":"openai-chat-completions"}}}
+        })).await?;
+        assert_eq!(connection["kind"], "committed", "{connection}");
+        let backend = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"llama3.2"});
+        let bot = call(client, "agent", "openBot", json!({})).await?;
+        let bot_id = bot["sessionId"].as_str().ok_or("Bot Session missing")?.to_owned();
+        let kickoff = call(client, "agent", "send", json!({
+            "sessionId":&bot_id,"message":"Wait for your workers.","backend":backend
+        })).await?;
+        let bot_turn = observed.recv().await.ok_or("Bot request missing")?;
+        assert!(has_tool(bot_turn.body(), "sleep"), "{}", bot_turn.body());
+
+        // Delegate from the Bot's own execution while its Turn is still open.
+        let owner = rig.captured.lock().unwrap().clone().ok_or("Native owner missing")?;
+        let workspace = base.join("workspace");
+        let corrupt = agent_call(&owner, &bot_id, "create", json!({
+            "title":"Corrupted watch worker","automaticTitle":false,"labels":[],
+            "workspace":{"kind":"directory","path":workspace}
+        })).await?;
+        let corrupt = corrupt["session"]["id"].as_str().ok_or("corrupted worker missing")?.to_owned();
+        let stale = agent_call(&owner, &bot_id, "create", json!({
+            "title":"Stale route worker","automaticTitle":false,"labels":[],
+            "workspace":{"kind":"directory","path":workspace}
+        })).await?;
+        let stale = stale["session"]["id"].as_str().ok_or("stale worker missing")?.to_owned();
+        let corrupt_sent = agent_call(&owner, &bot_id, "send", json!({
+            "sessionId":&corrupt,"message":"First task"
+        })).await?;
+        let stale_sent = agent_call(&owner, &bot_id, "send", json!({
+            "sessionId":&stale,"message":"Second task"
+        })).await?;
+        assert_eq!(corrupt_sent["kind"], "queued", "{corrupt_sent}");
+        assert_eq!(stale_sent["kind"], "queued", "{stale_sent}");
+
+        // End the Bot's Turn so a wake can start a new one.
+        bot_turn.send_plan(tool_response("sleep", json!({})));
+        quiescent_message(client, &bot_id, &kickoff["messageId"]).await?;
+
+        // An older build's record no longer decodes.
+        let key = format!("{}watch/{corrupt}", owner.prefix);
+        let corrupted = rig
+            .store
+            .as_ref()
+            .unwrap()
+            .data_writer()?
+            .write(Sql(format!(
+                "UPDATE plugin_data SET value_json='{{}}' WHERE package_id='maka.bot' AND scope_id='profile' AND key='{key}'"
+            )))
+            .await?;
+        assert_eq!(corrupted, 1, "the unreadable watch update must hit one row");
+
+        // Moving the Bot makes the other watch name a route the Bot no longer has.
+        let current = call(client, "agent", "observe", json!({"sessionId":&bot_id})).await?;
+        let revision = current["session"]["revision"]
+            .as_u64()
+            .ok_or("session revision missing")?;
+        let moved = base.join("workspace").join("moved");
+        std::fs::create_dir_all(&moved)?;
+        let changed = call(client, "agent", "changeSessionWorkspace", json!({
+            "sessionId":&bot_id,"expectedRevision":revision,"path":moved
+        })).await?;
+        assert_eq!(changed["kind"], "changed", "{changed}");
+
+        let mut woken = std::collections::BTreeSet::new();
+        while woken.len() < 2 {
+            let turn = observed.recv().await.ok_or("turn missing")?;
+            let request = turn.body();
+            if has_tool(request, "sleep") {
+                let text = wake_text(request);
+                assert!(text.contains("finished its latest run"), "{text}");
+                let mut named = false;
+                for title in ["Corrupted watch worker", "Stale route worker"] {
+                    if text.contains(title) {
+                        assert!(woken.insert(title), "reported twice: {text}");
+                        named = true;
+                    }
+                }
+                assert!(named, "wake named no worker: {text}");
+                turn.send_plan(tool_response("sleep", json!({})));
+            } else if message_text(request).contains("First task") {
+                turn.reply_text("First done.");
+                quiescent_message(client, &corrupt, &corrupt_sent["messageId"]).await?;
+            } else {
+                turn.reply_text("Second done.");
+                quiescent_message(client, &stale, &stale_sent["messageId"]).await?;
+            }
+        }
+        let extra = tokio::time::timeout(Duration::from_secs(6), observed.recv()).await;
+        assert!(
+            extra.is_err(),
+            "worker reported more than once: {:?}",
+            extra.ok().flatten().map(|turn| turn.body().to_string())
+        );
+        Ok(())
+    })
+    .await;
+    provider.shutdown().await;
+    let errors = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    result??;
+    assert!(errors.is_empty(), "cleanup: {errors:?}");
+    Ok(())
+}
+
+/// A completion registered before its worker's watch went unreadable is settled only
+/// after the wake pass repairs that watch, and the finished worker is reported once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_settles_a_completion_after_repairing_an_unreadable_watch() -> TestResult<()> {
+    fn reports_task(request: &Value) -> bool {
+        request["messages"].as_array().is_some_and(|messages| {
+            messages.iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("Your delegated task"))
+            })
+        })
+    }
+
+    let mut rig = Rig::new()?;
+    let base = rig.directory.path().to_path_buf();
+    let mut provider = MockAiBuilder::new().interactive(4).start().await?;
+    let boot = bootstrap_with(&base, provider.base_url(), |config| {
+        config["bot"] = json!(true);
+        config["scheduledTasks"] = json!(true);
+        config["toolDiscovery"] = json!(true);
+    })
+    .await?;
+    let mut observed = provider.take_interactive_rx().unwrap();
+    let result: Result<TestResult<()>, _> = tokio::time::timeout(Duration::from_secs(60), async {
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+        let connection = call(client, "settings", "create", json!({
+            "expectedCatalogRevision":catalog["revision"],
+            "connection":{"slug":"bot-completion","name":"Bot completion fixture",
+                "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
+                "configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],
+                "modelOverrides":{"llama3.2":{"codeMode":false,"apiProtocol":"openai-chat-completions"}}}
+        })).await?;
+        let backend = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"llama3.2"});
+        let bot = call(client, "agent", "openBot", json!({})).await?;
+        let bot_id = bot["sessionId"].as_str().ok_or("Bot Session missing")?.to_owned();
+        let kickoff = call(client, "agent", "send", json!({
+            "sessionId":&bot_id,"message":"Wait for your worker.","backend":backend
+        })).await?;
+        let bot_turn = observed.recv().await.ok_or("Bot request missing")?;
+        let owner = rig.captured.lock().unwrap().clone().ok_or("Native owner missing")?;
+        let created = agent_call(&owner, &bot_id, "create", json!({
+            "title":"Completion watch worker","automaticTitle":false,"labels":[],
+            "workspace":{"kind":"directory","path":base.join("workspace")}
+        })).await?;
+        let worker = created["session"]["id"].as_str().ok_or("worker missing")?.to_owned();
+        let sent = agent_call(&owner, &bot_id, "send", json!({
+            "sessionId":&worker,"message":"Finish this","onComplete":"notify_caller"
+        })).await?;
+        assert_eq!(sent["kind"], "queued", "{sent}");
+        let store = rig.store.as_ref().unwrap().clone();
+        assert!(
+            store.has_message_completions(&owner.prefix, &worker, &bot_id).await?,
+            "the send must register a completion for its caller"
+        );
+        let key = format!("{}watch/{worker}", owner.prefix);
+        let corrupted = rig.store.as_ref().unwrap().data_writer()?.write(Sql(format!(
+            "UPDATE plugin_data SET value_json='{{}}' WHERE package_id='maka.bot' AND scope_id='profile' AND key='{key}'"
+        ))).await?;
+        assert_eq!(corrupted, 1, "the unreadable watch update must hit one row");
+
+        bot_turn.send_plan(tool_response("sleep", json!({})));
+        quiescent_message(client, &bot_id, &kickoff["messageId"]).await?;
+        let worker_turn = observed.recv().await.ok_or("worker request missing")?;
+        assert!(
+            message_text(worker_turn.body()).contains("Finish this"),
+            "{}",
+            worker_turn.body()
+        );
+        worker_turn.reply_text("Finished.");
+        quiescent_message(client, &worker, &sent["messageId"]).await?;
+
+        let mut reports = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            if !store
+                .has_message_completions(&owner.prefix, &worker, &bot_id)
+                .await?
+            {
+                break;
+            }
+            if tokio::time::Instant::now() > deadline {
+                return Err("completion row was not settled after the watch repair".into());
+            }
+            while let Ok(turn) = observed.try_recv() {
+                if reports_task(turn.body()) {
+                    reports += 1;
+                }
+                turn.send_plan(tool_response("sleep", json!({})));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        while let Ok(turn) = observed.try_recv() {
+            if reports_task(turn.body()) {
+                reports += 1;
+            }
+            turn.send_plan(tool_response("sleep", json!({})));
+        }
+        assert_eq!(reports, 1, "the finished worker must be reported once");
+        Ok(())
+    })
+    .await;
     provider.shutdown().await;
     let errors = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
     result??;
