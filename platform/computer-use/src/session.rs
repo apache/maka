@@ -1993,7 +1993,8 @@ impl Session {
             let index = i64::try_from(*index).map_err(|_| failed("element index out of range"))?;
             let button = options.mouse_button.unwrap_or(MouseButton::Left);
             let always_simulate =
-                crate::macos::page_scroll::element_click::configured_simulation()?;
+                crate::macos::page_scroll::element_click::configured_simulation()?
+                    || options.delivery_mode == DeliveryMode::Foreground;
             let authority = invocation
                 .native_monitor_authority()
                 .ok_or_else(|| failed("native input requires its current Host monitor lease"))?;
@@ -2137,7 +2138,7 @@ impl Session {
                 if !(1..=3).contains(&count) {
                     return Err(failed("clickCount must be between 1 and 3"));
                 }
-                let mut args = json!({"target":bound,"button":options.mouse_button.unwrap_or(MouseButton::Left).name(),"count":count,"delivery_mode":"background"});
+                let mut args = json!({"target":bound,"button":options.mouse_button.unwrap_or(MouseButton::Left).name(),"count":count,"delivery_mode":options.delivery_mode.as_str()});
                 match position {
                     Position::Element(index) => {
                         args["element_token"] =

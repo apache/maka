@@ -86,20 +86,16 @@ impl Request {
                     .into_iter()
                     .filter(|window| matches.iter().any(|app| app.pid == window.pid))
                     .collect();
-                match windows.len() {
-                    0 => apps::resolve_app_info(&name).map_err(failed)?,
-                    1 => {
-                        return Self::Window {
-                            window_id: u64::from(windows[0].window_id),
-                            expected_process: None,
-                        }
-                        .resolve(language);
+                if windows.is_empty() {
+                    apps::resolve_app_info(&name).map_err(failed)?
+                } else if let Some(selected) = select_unique_window(&windows) {
+                    return Self::Window {
+                        window_id: u64::from(selected.window_id),
+                        expected_process: None,
                     }
-                    _ => {
-                        return Err(failed(
-                            "application has multiple open windows; choose an exact window",
-                        ));
-                    }
+                    .resolve(language);
+                } else {
+                    return Err(failed(multiple_windows_error(&windows)));
                 }
             }
             Self::Window {
@@ -107,8 +103,12 @@ impl Request {
                 expected_process,
             } => {
                 let window_id = u32::try_from(window_id).map_err(failed)?;
-                let window = platform_macos::windows::window_info_by_id(window_id)
-                    .ok_or_else(|| failed("stale_target: window is no longer available"))?;
+                let window =
+                    platform_macos::windows::window_info_by_id(window_id).ok_or_else(|| {
+                        failed(format!(
+                            "stale_target: window {window_id} is no longer available"
+                        ))
+                    })?;
                 let pid = u32::try_from(window.pid).map_err(failed)?;
                 let process = crate::identity::process(pid)?;
                 if expected_process
@@ -136,6 +136,52 @@ impl Request {
         };
         subject(app, language)
     }
+}
+
+/// Pick the sole bindable window for an app-name lookup.
+///
+/// If an app owns exactly one on-screen window alongside off-screen helper
+/// windows (untitled or with no Space membership, such as hidden AppKit/GPUI
+/// auxiliary windows), select that visible window instead of blocking on a
+/// ghost window. Any second on-screen window, or any second titled window with
+/// Space membership (e.g. minimized or on another Space), remains ambiguous.
+fn select_unique_window(
+    windows: &[platform_macos::windows::WindowInfo],
+) -> Option<&platform_macos::windows::WindowInfo> {
+    match windows {
+        [] => None,
+        [only] => Some(only),
+        _ => {
+            let mut visible = windows.iter().filter(|w| w.is_on_screen);
+            let only_visible = visible.next()?;
+            if visible.next().is_some() {
+                return None;
+            }
+            let has_other_real_window = windows.iter().any(|w| {
+                w.window_id != only_visible.window_id
+                    && !w.title.trim().is_empty()
+                    && w.on_current_space.is_some()
+            });
+            (!has_other_real_window).then_some(only_visible)
+        }
+    }
+}
+
+fn multiple_windows_error(windows: &[platform_macos::windows::WindowInfo]) -> String {
+    let summary: Vec<_> = windows
+        .iter()
+        .map(|w| {
+            serde_json::json!({
+                "windowId": w.window_id,
+                "title": w.title,
+                "isOnScreen": w.is_on_screen,
+            })
+        })
+        .collect();
+    format!(
+        "application has multiple open windows; choose an exact window via cua.getApp({{ windowId }}): {}",
+        serde_json::Value::Array(summary)
+    )
 }
 
 pub(crate) fn window_owner(pid: i32, language: Language) -> Result<ComputerAppTarget, ToolError> {
@@ -436,5 +482,65 @@ mod tests {
                 std::fs::canonicalize(&first).unwrap()
             ))
         );
+    }
+
+    #[test]
+    fn unique_window_selection_ignores_hidden_helpers_but_refuses_real_multi_window_apps() {
+        let win =
+            |id, title: &str, is_on_screen, on_current_space| platform_macos::windows::WindowInfo {
+                window_id: id,
+                pid: 42,
+                app_name: "Maka".into(),
+                title: title.into(),
+                bounds: platform_macos::windows::WindowBounds {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 800.0,
+                    height: 600.0,
+                },
+                layer: 0,
+                z_index: 0,
+                is_on_screen,
+                current_space_id: None,
+                on_current_space,
+                space_ids: None,
+            };
+
+        // Visible main window + off-screen unmapped auxiliary window (e.g. Maka / GPUI)
+        let maka_pair = [
+            win(60059, "Maka", true, Some(true)),
+            win(60058, "Maka", false, None),
+        ];
+        assert_eq!(
+            select_unique_window(&maka_pair).map(|w| w.window_id),
+            Some(60059)
+        );
+
+        // Visible window + off-screen untitled helper window (e.g. Chrome / AlDente)
+        let chrome_pair = [
+            win(56283, "Pull requests", true, Some(true)),
+            win(56527, "", false, Some(true)),
+        ];
+        assert_eq!(
+            select_unique_window(&chrome_pair).map(|w| w.window_id),
+            Some(56283)
+        );
+
+        // Two on-screen windows remain ambiguous and error lists their window IDs.
+        let two_visible = [
+            win(101, "Main", true, Some(true)),
+            win(102, "Settings", true, Some(true)),
+        ];
+        assert!(select_unique_window(&two_visible).is_none());
+        let err = multiple_windows_error(&two_visible);
+        assert!(err.contains("application has multiple open windows"));
+        assert!(err.contains("101") && err.contains("102"));
+
+        // Visible window + real off-Space titled window also remains ambiguous.
+        let off_space = [
+            win(201, "Main", true, Some(true)),
+            win(202, "Docs", false, Some(false)),
+        ];
+        assert!(select_unique_window(&off_space).is_none());
     }
 }

@@ -861,18 +861,40 @@ impl ToolExecutor for Bridge {
         })
     }
 }
-fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
+    const TOTAL_CAP: usize = 16 * 1024;
+    const ITEM_CAP: usize = 3 * 1024;
     let mut observations = String::new();
-    for output in context.take_output() {
-        if let CellOutput::Text { text } = output {
-            for c in text.chars().chain(std::iter::once('\n')) {
-                if observations.len() + c.len_utf8() > 16 * 1024 {
-                    break;
-                }
-                observations.push(c);
+    for output in outputs {
+        let CellOutput::Text { text } = output else {
+            continue;
+        };
+        if observations.len() >= TOTAL_CAP {
+            break;
+        }
+        let mut written = 0;
+        let mut truncated = false;
+        for c in text.chars() {
+            let len = c.len_utf8();
+            if written + len > ITEM_CAP || observations.len() + len > TOTAL_CAP {
+                truncated = true;
+                break;
             }
+            observations.push(c);
+            written += len;
+        }
+        if truncated && observations.len() + "…".len() <= TOTAL_CAP {
+            observations.push('…');
+        }
+        if observations.len() < TOTAL_CAP {
+            observations.push('\n');
         }
     }
+    observations
+}
+
+fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+    let observations = format_partial_observations(context.take_output());
     let mut suffix = String::new();
     if !observations.is_empty() {
         suffix += maka_computer_use::language::partial_observations(language);
@@ -890,5 +912,26 @@ fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolE
             message: message + suffix.as_str(),
         },
         error => error,
+    }
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::format_partial_observations;
+    use maka_code_runtime::CellOutput;
+
+    #[test]
+    fn oversized_first_output_does_not_starve_subsequent_docs_or_writes() {
+        let huge_inventory = "x".repeat(30 * 1024);
+        let doc = "API docs: cua.getApp({ windowId })";
+        let formatted = format_partial_observations(vec![
+            CellOutput::Text {
+                text: huge_inventory,
+            },
+            CellOutput::Text { text: doc.into() },
+        ]);
+        assert!(formatted.contains('…'));
+        assert!(formatted.contains(doc));
+        assert!(formatted.len() <= 16 * 1024);
     }
 }

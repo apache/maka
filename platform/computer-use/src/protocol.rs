@@ -534,6 +534,8 @@ pub struct DragOptions {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ClickOptions {
+    #[serde(default)]
+    pub delivery_mode: DeliveryMode,
     pub mouse_button: Option<MouseButton>,
     pub click_count: Option<u32>,
 }

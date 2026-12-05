@@ -1523,11 +1523,35 @@ fn native_element_result(
     native_input_result(result, language)
 }
 
+fn adapt_repl_refusal(code: &str, reason: &str) -> String {
+    let mut message: String = reason.chars().take(8192).collect();
+    if message.contains(r#"delivery_mode:"foreground""#) {
+        message = message.replace(
+            r#"delivery_mode:"foreground""#,
+            r#"{ deliveryMode: "foreground" }"#,
+        );
+    }
+    match code {
+        "target_occluded" => {
+            message.push_str(
+                r#" (In cua_repl: use app.click(index) from getAXState(), dismiss the popup, or call app.click([x, y], { deliveryMode: "foreground" }).)"#,
+            );
+        }
+        "no_focused_text_input" => {
+            message.push_str(
+                " (In cua_repl: focus the input first with app.click(index) or app.click([x, y]), or use app.setValue(index, value), then call app.typeText(text).)",
+            );
+        }
+        _ => {}
+    }
+    message
+}
+
 fn refusal(code: &str, reason: &str, language: Language) -> String {
     if code.starts_with("background_unavailable") {
         return format!(
             "{}\n{}",
-            reason.chars().take(8192).collect::<String>(),
+            adapt_repl_refusal(code, reason),
             crate::language::background_unavailable(language)
         );
     }
@@ -1536,7 +1560,7 @@ fn refusal(code: &str, reason: &str, language: Language) -> String {
         // structured subcode. Keep this adaptation at its native boundary;
         // ordinary permission refusals must not imply that reset grants access.
         || (code == "permission_denied" && reason.contains("authorization context expired"));
-    let mut message: String = reason.chars().take(8192).collect();
+    let mut message = adapt_repl_refusal(code, reason);
     if terminal {
         message.push_str(crate::language::terminal(language));
     }
@@ -1556,5 +1580,31 @@ pub(crate) fn native_error(error: &DriverError, language: Language) -> ToolError
         | DriverError::Worker { .. }
         | DriverError::Remote { .. } => ToolError::OutcomeUnknown(error.to_string()),
         error => ToolError::Failed(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod refusal_tests {
+    use super::refusal;
+    use maka_agent_facts::language::Language;
+
+    #[test]
+    fn refusal_adapts_raw_driver_hints_to_cua_repl_api() {
+        let occluded = refusal(
+            "target_occluded",
+            r#"Background pointer press refused: use delivery_mode:"foreground"."#,
+            Language::EN,
+        );
+        assert!(occluded.contains(r#"{ deliveryMode: "foreground" }"#));
+        assert!(occluded.contains(r#"app.click([x, y], { deliveryMode: "foreground" })"#));
+        assert!(!occluded.contains(r#"delivery_mode:"foreground""#));
+
+        let unfocused = refusal(
+            "no_focused_text_input",
+            "Pass the field's element_token, or x,y to focus it first.",
+            Language::EN,
+        );
+        assert!(unfocused.contains("app.click(index)"));
+        assert!(unfocused.contains("app.setValue(index, value)"));
     }
 }

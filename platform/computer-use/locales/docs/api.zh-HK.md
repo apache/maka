@@ -57,7 +57,7 @@ Windows 要求座標點和正的有限 `{pixels:500}` 距離，拒絕省略距�
 瀏覽器座標操作使用 CSS 檢視區座標，無需先截取畫面；截圖不會縮放座標。
 Linux 視窗局部座標不需先截取畫面即可使用。原生截圖映射（macOS、Linux、Windows）在輸入操作後繼續有效，直到下一次觀察取代或視窗幾何／縮放變化；僅 AX 觀察會清除影像映射，而僅截圖觀察會保留 macOS 已快取的無障礙元素並印出像素尺寸（`Screenshot: WxH px`）。
 原生語義操作使用保留的輔助使用元素。應用程式選單僅限所屬處理程序和確切綁定視窗，關閉選單的內容在開啟前不會顯示。選單互動可能啟用綁定視窗，並在選單開啟時保持啟用。
-原生座標和鍵盤輸入預設向綁定的確切視窗背景投遞。不支援背景投遞時會回報原因，不會自動改為前景重送；未驗證的操作可能已經投遞。網頁優先使用瀏覽器 Tab 操作，避免桌面焦點和指標輸入。原生文字優先使用 `typeText` 或 `setValue`；macOS `paste` 會優先背景投遞，僅在必要時回退至前景剪貼簿貼上；原生選單也可能啟用視窗。部分座標路徑可能移動系統指標，投遞元資料會回報實際路徑。需要時可明確呼叫原生 `app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 請求前景投遞（例如拖動標題列、調整視窗大小或跨視窗拖曳），預設為 `"background"`。不要自動重試未驗證的輸入或靜默切換模式。
+原生座標和鍵盤輸入預設向綁定的確切視窗背景投遞。不支援背景投遞時會回報原因，不會自動改為前景重送；未驗證的操作可能已經投遞。網頁優先使用瀏覽器 Tab 操作，避免桌面焦點和指標輸入。原生文字優先使用 `typeText` 或 `setValue`；macOS `paste` 會優先背景投遞，僅在必要時回退至前景剪貼簿貼上；原生選單也可能啟用視窗。部分座標路徑可能移動系統指標，投遞元資料會回報實際路徑。需要時可明確呼叫原生 `app.click(position, {deliveryMode:"foreground", mouseButton?, clickCount?})`、`app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 請求前景投遞（例如拖動標題列、調整視窗大小或跨視窗拖曳），預設為 `"background"`。不要自動重試未驗證的輸入或靜默切換模式。
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->
