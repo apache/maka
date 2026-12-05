@@ -124,22 +124,6 @@ mount(() => {
       },
     },
     runtime,
-    statusItems: {
-      capabilities: async () => ({
-        supported: false,
-        platform: 'test',
-        maxItemsPerOwner: 0,
-        maxSvgBytes: 0,
-        maxMenuItems: 0,
-        maxMenuDepth: 0,
-      }),
-      upsert: async (item) => ({ supported: false, id: item.id }),
-      remove: async () => ({ supported: false, removed: false }),
-      clear: async () => ({ supported: false, removed: 0 }),
-      onClick: () => () => {},
-      onMenuSelect: () => () => {},
-      onScroll: () => () => {},
-    },
     restored: {
       selection: host.params.remoteRooms
         ? { rootId: 'remote', sessionId: 'room-a', kind: 'room' }

@@ -22,13 +22,14 @@
 //!
 //! macOS materializes each registered item as an independent `NSStatusItem`
 //! isolated from Maka's primary tray (`nsh-platform-macos/src/tray.rs`).
-//! Non-macOS targets validate requests and degrade gracefully with
-//! `{ supported: false }`.
+//! Non-macOS targets degrade gracefully with `{ supported: false }`.
 
 #[cfg(any(target_os = "macos", test))]
 use base64::Engine as _;
 use nsh_engine::{HostCall, HostChannel, JsonValue};
-use serde::{Deserialize, Serialize};
+#[cfg(any(target_os = "macos", test))]
+use serde::Deserialize;
+use serde::Serialize;
 #[cfg(any(target_os = "macos", test))]
 use std::collections::HashMap;
 #[cfg(target_os = "macos")]
@@ -39,17 +40,34 @@ use std::sync::{
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_ITEMS_PER_OWNER: usize = 16;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_SVG_BYTES: usize = 64 * 1024;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_PNG_BYTES: usize = 512 * 1024;
+#[cfg(any(target_os = "macos", test))]
 const MAX_PNG_BASE64_BYTES: usize = MAX_PNG_BYTES.div_ceil(3) * 4;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_MENU_ITEMS: usize = 64;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_MENU_DEPTH: usize = 4;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_KEY_BYTES: usize = 256;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MIN_FIXED_POINTS: f64 = 1.0;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_FIXED_POINTS: f64 = 512.0;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MIN_ICON_SIZE: f64 = 8.0;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const MAX_ICON_SIZE: f64 = 24.0;
+#[cfg(any(target_os = "macos", test))]
 pub(crate) const DEFAULT_ICON_SIZE: f64 = 18.0;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAX_ICON_WIDTH: f64 = 256.0;
+#[cfg(any(target_os = "macos", test))]
+pub(crate) const MAX_ICON_RASTER_PIXELS: u64 = 1024 * 1024;
+#[cfg(any(target_os = "macos", test))]
+const MAX_SEQ_ENTRIES: usize = 1024;
 #[cfg(any(target_os = "macos", test))]
 const SVG_RASTER_SCALE: f64 = 2.0;
 #[cfg(any(target_os = "macos", test))]
@@ -103,6 +121,7 @@ impl Capabilities {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum StatusItemLength {
@@ -114,7 +133,7 @@ pub(crate) enum StatusItemLength {
     },
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum StatusIconSpec {
@@ -141,7 +160,7 @@ pub(crate) enum StatusIconSpec {
     },
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub(crate) enum StatusMenuItemSpec {
@@ -158,7 +177,7 @@ pub(crate) enum StatusMenuItemSpec {
     Separator,
 }
 
-#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct UpsertRequest {
@@ -184,6 +203,7 @@ pub(crate) struct UpsertRequest {
     pub(crate) observe_scroll: Option<bool>,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RemoveRequest {
@@ -191,6 +211,7 @@ pub(crate) struct RemoveRequest {
     pub(crate) id: String,
 }
 
+#[cfg(any(target_os = "macos", test))]
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClearRequest {
@@ -211,7 +232,8 @@ pub(crate) enum PreparedIcon {
     },
     Png {
         bytes: Vec<u8>,
-        point_size: f64,
+        point_width: f64,
+        point_height: f64,
         template: bool,
     },
     Symbol {
@@ -250,23 +272,6 @@ pub(crate) struct PreparedUpsert {
     pub(crate) observe_scroll: bool,
 }
 
-/// Validates upsert request parameters without rasterizing SVG or decoding PNG
-/// payloads. Used on non-macOS targets so unsupported calls validate arguments
-/// cheaply without doing throwaway icon work.
-#[cfg(any(not(target_os = "macos"), test))]
-pub(crate) fn validate_upsert(request: &UpsertRequest) -> Result<(), String> {
-    validate_key("owner", &request.owner)?;
-    validate_key("id", &request.id)?;
-    let _ = validate_length(request.length.unwrap_or_default())?;
-    if let Some(items) = request.menu.as_deref() {
-        validate_menu_spec(items)?;
-    }
-    if let Some(spec) = request.icon.as_ref() {
-        validate_icon_metadata(spec)?;
-    }
-    Ok(())
-}
-
 /// Validates and rasterizes an upsert request off the UI main thread.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) fn prepare_upsert(request: UpsertRequest) -> Result<PreparedUpsert, String> {
@@ -297,17 +302,20 @@ pub(crate) fn prepare_upsert(request: UpsertRequest) -> Result<PreparedUpsert, S
     })
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_remove(request: &RemoveRequest) -> Result<(), String> {
     validate_key("owner", &request.owner)?;
     validate_key("id", &request.id)?;
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn validate_clear(request: &ClearRequest) -> Result<(), String> {
     validate_key("owner", &request.owner)?;
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn validate_key(field: &str, value: &str) -> Result<(), String> {
     if value.trim().is_empty() {
         return Err(format!("statusItems.{field} must not be empty"));
@@ -325,6 +333,7 @@ fn validate_key(field: &str, value: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn validate_length(length: StatusItemLength) -> Result<StatusItemLength, String> {
     if let StatusItemLength::Fixed { points } = length
         && (!points.is_finite() || !(MIN_FIXED_POINTS..=MAX_FIXED_POINTS).contains(&points))
@@ -336,6 +345,7 @@ fn validate_length(length: StatusItemLength) -> Result<StatusItemLength, String>
     Ok(length)
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn validate_icon_size(size: Option<f64>) -> Result<f64, String> {
     let size = size.unwrap_or(DEFAULT_ICON_SIZE);
     if !size.is_finite() || !(MIN_ICON_SIZE..=MAX_ICON_SIZE).contains(&size) {
@@ -346,86 +356,54 @@ fn validate_icon_size(size: Option<f64>) -> Result<f64, String> {
     Ok(size)
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
-fn validate_menu_spec(items: &[StatusMenuItemSpec]) -> Result<(), String> {
-    let mut total = 0usize;
-    validate_menu_spec_level(items, 1, &mut total)
+/// Scales an icon's intrinsic dimensions to fit `target_height` points while
+/// preserving aspect ratio and clamping width to `MAX_ICON_WIDTH` points.
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn scale_icon_to_height(
+    src_width: f64,
+    src_height: f64,
+    target_height: f64,
+) -> Result<(f64, f64), String> {
+    if !src_width.is_finite() || !src_height.is_finite() || src_width <= 0.0 || src_height <= 0.0 {
+        return Err("statusItems.icon has invalid zero or non-finite dimensions".into());
+    }
+    let mut point_height = target_height;
+    let mut point_width = target_height * (src_width / src_height);
+    if point_width > MAX_ICON_WIDTH {
+        let shrink = MAX_ICON_WIDTH / point_width;
+        point_width = MAX_ICON_WIDTH;
+        point_height *= shrink;
+    }
+    Ok((point_width.max(1.0), point_height.max(1.0)))
 }
 
-#[cfg(any(not(target_os = "macos"), test))]
-fn validate_menu_spec_level(
-    items: &[StatusMenuItemSpec],
-    depth: usize,
-    total: &mut usize,
-) -> Result<(), String> {
-    if depth > MAX_MENU_DEPTH {
+#[cfg(any(target_os = "macos", test))]
+fn parse_png_dimensions(bytes: &[u8]) -> Result<(u32, u32), String> {
+    if bytes.len() < 24
+        || !bytes.starts_with(PNG_SIGNATURE)
+        || &bytes[8..16] != b"\x00\x00\x00\x0dIHDR"
+    {
+        return Err("statusItems.icon.pngBase64 does not contain a valid PNG IHDR header".into());
+    }
+    let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+    let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+    if width == 0 || height == 0 {
+        return Err("statusItems.icon.pngBase64 has zero width or height".into());
+    }
+    if u64::from(width).saturating_mul(u64::from(height)) > MAX_ICON_RASTER_PIXELS {
         return Err(format!(
-            "statusItems.menu exceeds maximum nesting depth of {MAX_MENU_DEPTH}"
+            "statusItems.icon.pngBase64 exceeds maximum of {MAX_ICON_RASTER_PIXELS} pixels"
         ));
     }
-    for item in items {
-        *total += 1;
-        if *total > MAX_MENU_ITEMS {
-            return Err(format!(
-                "statusItems.menu exceeds maximum of {MAX_MENU_ITEMS} items"
-            ));
-        }
-        if let StatusMenuItemSpec::Item {
-            id, label, submenu, ..
-        } = item
-        {
-            validate_key("menu.id", id)?;
-            if label.is_empty() {
-                return Err("statusItems.menu.label must not be empty".into());
-            }
-            if let Some(children) = submenu
-                && !children.is_empty()
-            {
-                validate_menu_spec_level(children, depth + 1, total)?;
-            }
-        }
-    }
-    Ok(())
+    Ok((width, height))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn strip_png_data_url_prefix(data: &str) -> &str {
     let trimmed = data.trim();
     trimmed
         .strip_prefix("data:image/png;base64,")
         .unwrap_or(trimmed)
-}
-
-#[cfg(any(not(target_os = "macos"), test))]
-fn validate_icon_metadata(spec: &StatusIconSpec) -> Result<(), String> {
-    match spec {
-        StatusIconSpec::Svg { svg, size, .. } => {
-            if svg.trim().is_empty() {
-                return Err("statusItems.icon.svg must not be empty".into());
-            }
-            if svg.len() > MAX_SVG_BYTES {
-                return Err(format!(
-                    "statusItems.icon.svg exceeds maximum of {MAX_SVG_BYTES} bytes"
-                ));
-            }
-            let _ = validate_icon_size(*size)?;
-            Ok(())
-        }
-        StatusIconSpec::PngBase64 { data, size, .. } => {
-            let _ = validate_icon_size(*size)?;
-            let encoded = strip_png_data_url_prefix(data);
-            let encoded_len = encoded.bytes().filter(|b| !b.is_ascii_whitespace()).count();
-            if encoded_len == 0 {
-                return Err("statusItems.icon.pngBase64 must not be empty".into());
-            }
-            if encoded_len > MAX_PNG_BASE64_BYTES {
-                return Err(format!(
-                    "statusItems.icon.pngBase64 exceeds maximum of {MAX_PNG_BYTES} decoded bytes"
-                ));
-            }
-            Ok(())
-        }
-        StatusIconSpec::Symbol { name, .. } => validate_key("icon.name", name),
-    }
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -501,19 +479,35 @@ pub(crate) fn prepare_icon(spec: StatusIconSpec) -> Result<PreparedIcon, String>
                     "statusItems.icon.svg exceeds maximum of {MAX_SVG_BYTES} bytes"
                 ));
             }
-            let point_size = validate_icon_size(size)?;
-            let max_px = (point_size * SVG_RASTER_SCALE).round().max(1.0) as u32;
+            let target_height = validate_icon_size(size)?;
+            let intrinsic = nsh_core::svg::size(svg.as_bytes())
+                .map_err(|error| format!("statusItems.icon.svg could not be parsed: {error}"))?;
+            let (target_pt_w, target_pt_h) = scale_icon_to_height(
+                f64::from(intrinsic.width.0),
+                f64::from(intrinsic.height.0),
+                target_height,
+            )?;
+            let max_px = (target_pt_w.max(target_pt_h) * SVG_RASTER_SCALE)
+                .round()
+                .max(1.0) as u32;
             let raster = nsh_core::svg::rasterize(svg.as_bytes(), max_px).map_err(|error| {
                 format!("statusItems.icon.svg could not be rasterized: {error}")
             })?;
             if raster.width == 0 || raster.height == 0 {
                 return Err("statusItems.icon.svg produced an empty raster".into());
             }
-            let w = f64::from(raster.width);
-            let h = f64::from(raster.height);
-            let max_dim = w.max(h).max(1.0);
-            let point_width = point_size * (w / max_dim);
-            let point_height = point_size * (h / max_dim);
+            if u64::from(raster.width).saturating_mul(u64::from(raster.height))
+                > MAX_ICON_RASTER_PIXELS
+            {
+                return Err(format!(
+                    "statusItems.icon.svg exceeds maximum of {MAX_ICON_RASTER_PIXELS} pixels"
+                ));
+            }
+            let (point_width, point_height) = scale_icon_to_height(
+                f64::from(raster.width),
+                f64::from(raster.height),
+                target_height,
+            )?;
             Ok(PreparedIcon::Rgba {
                 width: raster.width,
                 height: raster.height,
@@ -528,16 +522,15 @@ pub(crate) fn prepare_icon(spec: StatusIconSpec) -> Result<PreparedIcon, String>
             size,
             template,
         } => {
-            let point_size = validate_icon_size(size)?;
+            let target_height = validate_icon_size(size)?;
             let bytes = decode_png_base64(&data)?;
-            if bytes.len() < PNG_SIGNATURE.len() || !bytes.starts_with(PNG_SIGNATURE) {
-                return Err(
-                    "statusItems.icon.pngBase64 does not contain a valid PNG header".into(),
-                );
-            }
+            let (px_w, px_h) = parse_png_dimensions(&bytes)?;
+            let (point_width, point_height) =
+                scale_icon_to_height(f64::from(px_w), f64::from(px_h), target_height)?;
             Ok(PreparedIcon::Png {
                 bytes,
-                point_size,
+                point_width,
+                point_height,
                 template: template.unwrap_or(false),
             })
         }
@@ -615,16 +608,18 @@ pub(crate) enum UpsertError<E> {
 #[cfg(any(target_os = "macos", test))]
 struct RegistryEntry<T> {
     generation: u64,
+    op_seq: u64,
     value: T,
 }
 
 /// Owner-scoped, generation- and sequence-tracked registry of live status items.
 ///
 /// Updates to an existing `(owner, id)` happen in place without rebuilding the
-/// underlying item. Monotonic `op_seq` watermarks discard stale `upsert` writes
-/// that finish background icon preparation after a newer `upsert`, `remove`,
-/// `clear_owner`, or `clear_all`. Removal methods return removed values so
-/// callers can drop native handles outside any mutable borrow.
+/// underlying item. Live items store their latest `op_seq` inline, while
+/// bounded tombstone maps (`item_op_seq` for removed items and
+/// `owner_clear_seq` for retired owners) discard stale `upsert` writes without
+/// unbounded memory growth across long-running sessions. Removal methods return
+/// removed values so callers can drop native handles outside any mutable borrow.
 #[cfg(any(target_os = "macos", test))]
 pub(crate) struct Registry<T> {
     items: HashMap<ItemKey, RegistryEntry<T>>,
@@ -632,18 +627,66 @@ pub(crate) struct Registry<T> {
     item_op_seq: HashMap<ItemKey, u64>,
     global_clear_seq: u64,
     max_per_owner: usize,
+    max_seq_entries: usize,
 }
 
 #[cfg(any(target_os = "macos", test))]
 #[allow(dead_code)]
 impl<T> Registry<T> {
     pub(crate) fn new(max_per_owner: usize) -> Self {
+        Self::with_seq_limit(max_per_owner, MAX_SEQ_ENTRIES)
+    }
+
+    pub(crate) fn with_seq_limit(max_per_owner: usize, max_seq_entries: usize) -> Self {
         Self {
             items: HashMap::new(),
             owner_clear_seq: HashMap::new(),
             item_op_seq: HashMap::new(),
             global_clear_seq: 0,
             max_per_owner,
+            max_seq_entries: max_seq_entries.max(1),
+        }
+    }
+
+    fn prune_item_op_seq(&mut self) {
+        let floor = self.global_clear_seq;
+        let owner_clears = &self.owner_clear_seq;
+        let live_items = &self.items;
+        self.item_op_seq.retain(|key, seq| {
+            !live_items.contains_key(key)
+                && *seq > floor
+                && owner_clears.get(&key.owner).is_none_or(|&c| *seq > c)
+        });
+        if self.item_op_seq.len() <= self.max_seq_entries {
+            return;
+        }
+        let excess = self.item_op_seq.len() - self.max_seq_entries;
+        let mut entries: Vec<(u64, ItemKey)> = self
+            .item_op_seq
+            .iter()
+            .map(|(key, &seq)| (seq, key.clone()))
+            .collect();
+        entries.sort_unstable_by_key(|(seq, _)| *seq);
+        for (_, key) in entries.into_iter().take(excess) {
+            self.item_op_seq.remove(&key);
+        }
+    }
+
+    fn prune_owner_clear_seq(&mut self) {
+        let floor = self.global_clear_seq;
+        self.owner_clear_seq.retain(|_, seq| *seq > floor);
+        if self.owner_clear_seq.len() <= self.max_seq_entries {
+            return;
+        }
+        let excess = self.owner_clear_seq.len() - self.max_seq_entries;
+        let mut entries: Vec<(u64, String)> = self
+            .owner_clear_seq
+            .iter()
+            .map(|(owner, &seq)| (seq, owner.clone()))
+            .collect();
+        entries.sort_unstable_by_key(|(seq, _)| *seq);
+        for (_, owner) in entries.into_iter().take(excess) {
+            self.owner_clear_seq.remove(&owner);
         }
     }
 
@@ -689,6 +732,13 @@ impl<T> Registry<T> {
             return true;
         }
         let key = ItemKey::new(owner, id);
+        if self
+            .items
+            .get(&key)
+            .is_some_and(|entry| op_seq <= entry.op_seq)
+        {
+            return true;
+        }
         self.item_op_seq
             .get(&key)
             .is_some_and(|&item_seq| op_seq <= item_seq)
@@ -720,8 +770,9 @@ impl<T> Registry<T> {
         };
         if let Some(entry) = self.items.get_mut(&key) {
             entry.generation = generation;
+            entry.op_seq = op_seq;
             update(&mut entry.value).map_err(UpsertError::Create)?;
-            self.item_op_seq.insert(key, op_seq);
+            self.item_op_seq.remove(&key);
             return Ok(UpsertOutcome::Updated);
         }
         if self.count_for_owner(&owner) >= self.max_per_owner {
@@ -731,28 +782,52 @@ impl<T> Registry<T> {
             });
         }
         let value = create().map_err(UpsertError::Create)?;
-        self.items
-            .insert(key.clone(), RegistryEntry { generation, value });
-        self.item_op_seq.insert(key, op_seq);
+        self.items.insert(
+            key.clone(),
+            RegistryEntry {
+                generation,
+                op_seq,
+                value,
+            },
+        );
+        self.item_op_seq.remove(&key);
         Ok(UpsertOutcome::Created)
     }
 
     pub(crate) fn remove(&mut self, owner: &str, id: &str, op_seq: u64) -> Option<T> {
         let key = ItemKey::new(owner, id);
-        let entry_seq = self.item_op_seq.entry(key.clone()).or_insert(0);
-        if op_seq > *entry_seq {
-            *entry_seq = op_seq;
+        let removed = self.items.remove(&key);
+        let tombstone_seq = removed
+            .as_ref()
+            .map_or(op_seq, |entry| op_seq.max(entry.op_seq));
+        if tombstone_seq > self.global_clear_seq
+            && self
+                .owner_clear_seq
+                .get(owner)
+                .is_none_or(|&clear_seq| tombstone_seq > clear_seq)
+        {
+            let entry_seq = self.item_op_seq.entry(key).or_insert(0);
+            if tombstone_seq > *entry_seq {
+                *entry_seq = tombstone_seq;
+            }
+            self.prune_item_op_seq();
         }
-        self.items.remove(&key).map(|entry| entry.value)
+        removed.map(|entry| entry.value)
     }
 
     pub(crate) fn clear_owner(&mut self, owner: &str, op_seq: u64) -> Vec<(ItemKey, T)> {
-        let entry_seq = self.owner_clear_seq.entry(owner.to_owned()).or_insert(0);
-        if op_seq > *entry_seq {
-            *entry_seq = op_seq;
-        }
+        let effective_clear_seq = if op_seq > self.global_clear_seq {
+            let entry_seq = self.owner_clear_seq.entry(owner.to_owned()).or_insert(0);
+            if op_seq > *entry_seq {
+                *entry_seq = op_seq;
+            }
+            *entry_seq
+        } else {
+            self.global_clear_seq
+        };
         self.item_op_seq
-            .retain(|key, seq| key.owner != owner || *seq > op_seq);
+            .retain(|key, seq| key.owner != owner || *seq > effective_clear_seq);
+        self.prune_owner_clear_seq();
         let keys: Vec<ItemKey> = self
             .items
             .keys()
@@ -931,35 +1006,19 @@ fn handle_clear_macos(call: HostCall) {
 
 #[cfg(not(target_os = "macos"))]
 fn handle_upsert_unsupported(call: HostCall) {
-    let request: UpsertRequest = match serde_json::from_value(call.data().clone()) {
-        Ok(request) => request,
-        Err(error) => {
-            call.reject(format!("invalid statusItems.upsert payload: {error}"));
-            return;
-        }
-    };
-    match validate_upsert(&request) {
-        Ok(()) => call.resolve(serde_json::json!({
-            "supported": false,
-            "id": request.id,
-        })),
-        Err(error) => call.reject(error),
-    }
+    let id = call
+        .data()
+        .get("id")
+        .and_then(JsonValue::as_str)
+        .unwrap_or_default();
+    call.resolve(serde_json::json!({
+        "supported": false,
+        "id": id,
+    }));
 }
 
 #[cfg(not(target_os = "macos"))]
 fn handle_remove_unsupported(call: HostCall) {
-    let request: RemoveRequest = match serde_json::from_value(call.data().clone()) {
-        Ok(request) => request,
-        Err(error) => {
-            call.reject(format!("invalid statusItems.remove payload: {error}"));
-            return;
-        }
-    };
-    if let Err(error) = validate_remove(&request) {
-        call.reject(error);
-        return;
-    }
     call.resolve(serde_json::json!({
         "supported": false,
         "removed": false,
@@ -968,17 +1027,6 @@ fn handle_remove_unsupported(call: HostCall) {
 
 #[cfg(not(target_os = "macos"))]
 fn handle_clear_unsupported(call: HostCall) {
-    let request: ClearRequest = match serde_json::from_value(call.data().clone()) {
-        Ok(request) => request,
-        Err(error) => {
-            call.reject(format!("invalid statusItems.clear payload: {error}"));
-            return;
-        }
-    };
-    if let Err(error) = validate_clear(&request) {
-        call.reject(error);
-        return;
-    }
     call.resolve(serde_json::json!({
         "supported": false,
         "removed": 0,
@@ -1147,11 +1195,13 @@ mod tests {
         match prepared.icon {
             Some(PreparedIcon::Png {
                 bytes,
-                point_size,
+                point_width,
+                point_height,
                 template,
             }) => {
                 assert!(bytes.starts_with(PNG_SIGNATURE));
-                assert!((point_size - 16.0).abs() < 1e-6);
+                assert!((point_width - 16.0).abs() < 1e-6);
+                assert!((point_height - 16.0).abs() < 1e-6);
                 assert!(!template, "PNG defaults to template=false");
             }
             other => panic!("expected Png icon, got {other:?}"),
@@ -1226,40 +1276,6 @@ mod tests {
         let mut deep_req = base_upsert();
         deep_req.menu = Some(nested(MAX_MENU_DEPTH + 1));
         assert!(prepare_upsert(deep_req).is_err());
-    }
-
-    #[test]
-    fn validate_upsert_validates_parameters_without_rasterizing_or_decoding() {
-        let mut req = base_upsert();
-        req.icon = Some(StatusIconSpec::Svg {
-            svg: "<not-svg/>".into(),
-            size: Some(18.0),
-            template: None,
-        });
-        assert!(
-            validate_upsert(&req).is_ok(),
-            "non-macOS validation must not invoke SVG rasterization"
-        );
-
-        let mut oversized_svg = base_upsert();
-        oversized_svg.icon = Some(StatusIconSpec::Svg {
-            svg: "x".repeat(MAX_SVG_BYTES + 1),
-            size: Some(18.0),
-            template: None,
-        });
-        assert!(validate_upsert(&oversized_svg).is_err());
-
-        let mut oversized_png = base_upsert();
-        oversized_png.icon = Some(StatusIconSpec::PngBase64 {
-            data: "A".repeat(MAX_PNG_BASE64_BYTES + 4),
-            size: Some(18.0),
-            template: None,
-        });
-        assert!(validate_upsert(&oversized_png).is_err());
-
-        let mut bad_owner = base_upsert();
-        bad_owner.owner = " ".into();
-        assert!(validate_upsert(&bad_owner).is_err());
     }
 
     #[test]
@@ -1526,5 +1542,179 @@ mod tests {
             .unwrap();
         assert_eq!(outcome, UpsertOutcome::Stale);
         assert!(registry.is_empty());
+    }
+
+    #[test]
+    fn scales_wide_and_tall_svg_and_png_icons_by_target_height() {
+        // 72x18 wide dashboard/sparkline SVG at default 18pt height must keep 72x18pt (not 24x6pt).
+        let wide_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 72 18"><rect x="1" y="1" width="70" height="16" fill="black"/></svg>"#;
+        let mut req = base_upsert();
+        req.icon = Some(StatusIconSpec::Svg {
+            svg: wide_svg.into(),
+            size: None,
+            template: Some(false),
+        });
+        let prepared = prepare_upsert(req).expect("wide SVG should rasterize");
+        match prepared.icon {
+            Some(PreparedIcon::Rgba {
+                width,
+                height,
+                point_width,
+                point_height,
+                template,
+                ..
+            }) => {
+                assert_eq!(width, 144);
+                assert_eq!(height, 36);
+                assert!((point_width - 72.0).abs() < 1e-6);
+                assert!((point_height - 18.0).abs() < 1e-6);
+                assert!(!template);
+            }
+            other => panic!("expected Rgba icon, got {other:?}"),
+        }
+
+        // Ultra-wide 400x18 SVG is clamped to MAX_ICON_WIDTH (256pt) and shrunk proportionally.
+        let ultra_wide_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 400 18"><rect x="0" y="0" width="400" height="18" fill="black"/></svg>"#;
+        let mut req = base_upsert();
+        req.icon = Some(StatusIconSpec::Svg {
+            svg: ultra_wide_svg.into(),
+            size: Some(18.0),
+            template: None,
+        });
+        let prepared = prepare_upsert(req).expect("ultra-wide SVG should clamp to MAX_ICON_WIDTH");
+        match prepared.icon {
+            Some(PreparedIcon::Rgba {
+                point_width,
+                point_height,
+                ..
+            }) => {
+                assert!((point_width - MAX_ICON_WIDTH).abs() < 1e-6);
+                assert!(point_height > 10.0 && point_height < 13.0);
+            }
+            other => panic!("expected Rgba icon, got {other:?}"),
+        }
+
+        // Tall 18x72 SVG scales by target height -> 4.5x18pt.
+        let tall_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 72"><rect x="0" y="0" width="18" height="72" fill="black"/></svg>"#;
+        let mut req = base_upsert();
+        req.icon = Some(StatusIconSpec::Svg {
+            svg: tall_svg.into(),
+            size: Some(18.0),
+            template: None,
+        });
+        let prepared = prepare_upsert(req).expect("tall SVG should scale by height");
+        match prepared.icon {
+            Some(PreparedIcon::Rgba {
+                point_width,
+                point_height,
+                ..
+            }) => {
+                assert!((point_width - 4.5).abs() < 1e-6);
+                assert!((point_height - 18.0).abs() < 1e-6);
+            }
+            other => panic!("expected Rgba icon, got {other:?}"),
+        }
+
+        // Wide PNG (144x36 IHDR) at 18pt height must keep 72x18pt.
+        let mut wide_png = Vec::with_capacity(24);
+        wide_png.extend_from_slice(PNG_SIGNATURE);
+        wide_png.extend_from_slice(b"\x00\x00\x00\x0dIHDR");
+        wide_png.extend_from_slice(&144u32.to_be_bytes());
+        wide_png.extend_from_slice(&36u32.to_be_bytes());
+        let wide_png_b64 = base64::engine::general_purpose::STANDARD.encode(&wide_png);
+        let mut req = base_upsert();
+        req.icon = Some(StatusIconSpec::PngBase64 {
+            data: wide_png_b64,
+            size: Some(18.0),
+            template: None,
+        });
+        let prepared = prepare_upsert(req).expect("wide PNG should scale by height");
+        match prepared.icon {
+            Some(PreparedIcon::Png {
+                point_width,
+                point_height,
+                ..
+            }) => {
+                assert!((point_width - 72.0).abs() < 1e-6);
+                assert!((point_height - 18.0).abs() < 1e-6);
+            }
+            other => panic!("expected Png icon, got {other:?}"),
+        }
+
+        // Oversized PNG dimensions exceeding MAX_ICON_RASTER_PIXELS are rejected.
+        let mut huge_png = Vec::with_capacity(24);
+        huge_png.extend_from_slice(PNG_SIGNATURE);
+        huge_png.extend_from_slice(b"\x00\x00\x00\x0dIHDR");
+        huge_png.extend_from_slice(&1025u32.to_be_bytes());
+        huge_png.extend_from_slice(&1025u32.to_be_bytes());
+        let huge_png_b64 = base64::engine::general_purpose::STANDARD.encode(&huge_png);
+        let mut req = base_upsert();
+        req.icon = Some(StatusIconSpec::PngBase64 {
+            data: huge_png_b64,
+            size: Some(18.0),
+            template: None,
+        });
+        assert!(prepare_upsert(req).is_err());
+    }
+
+    #[test]
+    fn registry_bounds_seq_tables_without_disrupting_live_or_unrelated_owners() {
+        let mut registry: Registry<String> = Registry::with_seq_limit(MAX_ITEMS_PER_OWNER, 4);
+
+        // Steady-state updates on a live item keep tombstone tables completely empty.
+        for seq in 1..=20 {
+            registry
+                .upsert_with(
+                    "live-owner".into(),
+                    "cpu".into(),
+                    1,
+                    seq,
+                    || Ok::<_, ()>(format!("v{seq}")),
+                    |v| {
+                        *v = format!("v{seq}");
+                        Ok::<_, ()>(())
+                    },
+                )
+                .unwrap();
+        }
+        assert_eq!(registry.item_op_seq.len(), 0);
+        assert_eq!(registry.owner_clear_seq.len(), 0);
+
+        // Removing many distinct IDs bounds item_op_seq to max_seq_entries (4), keeps
+        // the newest tombstones effective, and does not advance global_clear_seq against
+        // an unrelated owner's in-flight upsert (seq=25).
+        for idx in 0..12u64 {
+            let seq = 30 + idx;
+            assert!(
+                registry
+                    .remove("churn-owner", &format!("tmp-{idx}"), seq)
+                    .is_none()
+            );
+            assert!(registry.item_op_seq.len() <= 4);
+        }
+        assert_eq!(registry.item_op_seq.len(), 4);
+        assert!(registry.is_stale_upsert("churn-owner", "tmp-11", 40));
+        assert!(registry.is_stale_upsert("churn-owner", "tmp-8", 38));
+        assert!(
+            !registry.is_stale_upsert("other-owner", "mem", 25),
+            "evicting old tombstones must not reject an unrelated owner's in-flight upsert"
+        );
+
+        // Repeated owner reloads (clear_owner on retired ui-N owners) bound owner_clear_seq
+        // to max_seq_entries (4) while preserving the newest clears and live-owner's state.
+        for idx in 0..10u64 {
+            let seq = 100 + idx;
+            registry.clear_owner(&format!("ui-{idx}"), seq);
+            assert!(registry.owner_clear_seq.len() <= 4);
+        }
+        assert_eq!(registry.owner_clear_seq.len(), 4);
+        assert!(registry.is_stale_upsert("ui-9", "x", 109));
+        assert!(registry.is_stale_upsert("ui-6", "x", 106));
+        assert_eq!(
+            registry.get("live-owner", "cpu").map(String::as_str),
+            Some("v20")
+        );
+        assert!(registry.is_stale_upsert("live-owner", "cpu", 19));
+        assert!(!registry.is_stale_upsert("live-owner", "cpu", 21));
     }
 }

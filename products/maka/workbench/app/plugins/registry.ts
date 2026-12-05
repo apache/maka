@@ -567,14 +567,16 @@ export function createPlugins(application = nativeHost) {
         abandon: (id) => bindings.abandon(id),
       } as UiOperations,
       runtime,
-      statusItems: (() => {
-        let handle = statusHandles.get(entry.key);
-        if (!handle) {
-          handle = createStatusHandle(entry.key);
-          statusHandles.set(entry.key, handle);
-        }
-        return handle.api;
-      })(),
+      desktop: {
+        statusItems: (() => {
+          let handle = statusHandles.get(entry.key);
+          if (!handle) {
+            handle = createStatusHandle(entry.key);
+            statusHandles.set(entry.key, handle);
+          }
+          return handle.api;
+        })(),
+      },
       restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
       asset: (path) => {
         const directory = instance.module.slice(0, instance.module.lastIndexOf('/') + 1);

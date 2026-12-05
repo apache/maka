@@ -95,12 +95,14 @@ export type UiStatusItemIcon =
   | {
       readonly kind: 'svg';
       readonly svg: string;
+      /** Target height in points (8..=24, default 18); scaled proportionally up to 256pt width. */
       readonly size?: number;
       readonly template?: boolean;
     }
   | {
       readonly kind: 'pngBase64';
       readonly data: string;
+      /** Target height in points (8..=24, default 18); scaled proportionally up to 256pt width. */
       readonly size?: number;
       readonly template?: boolean;
     }
@@ -136,6 +138,15 @@ export interface UiStatusItemSpec {
   readonly length?: UiStatusItemLength;
   readonly visible?: boolean;
   readonly menu?: readonly UiStatusMenuItem[];
+  /**
+   * Whether clicks on the status item emit `onClick` events.
+   *
+   * Defaults to `!menu || menu.length === 0`. When both `observeClick: true`
+   * and a non-empty `menu` are provided, primary clicks emit
+   * `onClick({ button: 'left', ... })` while secondary clicks (right-click or
+   * Control+click) open `menu` natively without emitting
+   * `onClick({ button: 'right', ... })`.
+   */
   readonly observeClick?: boolean;
   readonly observeScroll?: boolean;
 }
@@ -156,6 +167,11 @@ export interface UiStatusItemModifiers {
 
 export interface UiStatusItemClickEvent {
   readonly id: string;
+  /**
+   * Mouse button that triggered the click. `'right'` is only emitted when
+   * `observeClick` is enabled and no non-empty `menu` is attached (when a menu
+   * is present, secondary click opens the menu instead of emitting `onClick`).
+   */
   readonly button: 'left' | 'right';
   readonly modifiers: UiStatusItemModifiers;
   readonly bounds: UiStatusItemBounds | null;
@@ -208,6 +224,19 @@ export interface UiStatusItems {
   onScroll(listener: (event: UiStatusItemScrollEvent) => void): () => void;
 }
 
+/**
+ * Optional desktop-shell capabilities exposed to UI plugins when running
+ * inside a desktop host environment.
+ */
+export interface UiDesktop {
+  /**
+   * Owner-scoped desktop menu bar status items bound to this plugin instance.
+   * Cooperative API-level isolation only (plugins share the workbench isolate
+   * and `capabilities.host = ["*"]`).
+   */
+  readonly statusItems?: UiStatusItems;
+}
+
 export interface UiContext<Host = UiHost, Element = unknown> {
   readonly source: DeploymentRef;
   readonly instance: InstanceId;
@@ -219,12 +248,8 @@ export interface UiContext<Host = UiHost, Element = unknown> {
   readonly services: Readonly<Record<string, readonly UiService[]>>;
   readonly operations: UiOperations;
   readonly runtime: UiRuntime<Element>;
-  /**
-   * Owner-scoped desktop menu bar status items bound to this plugin instance.
-   * Cooperative API-level isolation only (plugins share the workbench isolate
-   * and `capabilities.host = ["*"]`).
-   */
-  readonly statusItems: UiStatusItems;
+  /** Desktop-shell capabilities, when provided by the host workbench. */
+  readonly desktop?: UiDesktop;
   /** JSON returned by this instance's prepareReload, or null on first activation. */
   readonly restored: unknown;
   locale(): string;

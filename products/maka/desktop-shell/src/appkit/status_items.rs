@@ -568,16 +568,14 @@ fn build_image(icon: &PreparedIcon) -> Result<Retained<NSImage>, String> {
         }
         PreparedIcon::Png {
             bytes,
-            point_size,
+            point_width,
+            point_height,
             template,
         } => {
             let data = NSData::with_bytes(bytes);
             let rep = NSBitmapImageRep::imageRepWithData(&data)
                 .ok_or("failed to decode PNG icon bytes")?;
-            let px_w = rep.pixelsWide().max(1) as f64;
-            let px_h = rep.pixelsHigh().max(1) as f64;
-            let max_dim = px_w.max(px_h).max(1.0);
-            let size = NSSize::new(point_size * (px_w / max_dim), point_size * (px_h / max_dim));
+            let size = NSSize::new(*point_width, *point_height);
             let image = NSImage::initWithSize(NSImage::alloc(), size);
             image.addRepresentation(&rep);
             image.setTemplate(*template);
@@ -718,11 +716,13 @@ fn remove_monitor(monitor: Option<Retained<AnyObject>>) {
 
 fn dispatch_scroll_event(mtm: MainThreadMarker, event: &NSEvent) {
     let event_window = event.window(mtm);
-    let mouse_location = NSEvent::mouseLocation();
     let hit = STORE.with(|store| {
         let store = store.borrow();
-        // Prefer exact status-item window match; fall back to screen-frame hit test.
         if let Some(ev_win) = event_window.as_deref() {
+            // Short-circuit when AppKit targets a concrete window (e.g. Maka's
+            // main window during 120Hz scrolling) that is not one of our
+            // registered scroll-observing status items, avoiding mouseLocation
+            // queries and full button-frame scans on every scroll frame.
             for (key, item) in store.registry.iter() {
                 if !item.observe_scroll || !item.visible {
                     continue;
@@ -738,7 +738,11 @@ fn dispatch_scroll_event(mtm: MainThreadMarker, event: &NSEvent) {
                     ));
                 }
             }
+            return None;
         }
+
+        // Only fall back to screen-frame hit-testing when the event carries no window.
+        let mouse_location = NSEvent::mouseLocation();
         for (key, item) in store.registry.iter() {
             if !item.observe_scroll || !item.visible {
                 continue;

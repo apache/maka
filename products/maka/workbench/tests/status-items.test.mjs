@@ -71,9 +71,12 @@ test('statusItems enforces per-plugin owner isolation and prevents owner spoofin
 
   const ctxA = fixture.contexts.get('demo.a');
   const ctxB = fixture.contexts.get('demo.b');
+  assert.equal('statusItems' in ctxA, false);
+  assert.ok(ctxA.desktop?.statusItems);
+  assert.ok(ctxB.desktop?.statusItems);
 
   // Plugin B tries to spoof owner = entryA.key; registry must overwrite with entryB.key.
-  await ctxB.statusItems.upsert({
+  await ctxB.desktop.statusItems.upsert({
     id: 'metric',
     title: 'Spoof attempt',
     owner: entryA.key,
@@ -84,9 +87,9 @@ test('statusItems enforces per-plugin owner isolation and prevents owner spoofin
   assert.equal(fixture.calls[0].data.id, 'metric');
 
   // Plugin A upsert/remove/clear always bind to entryA.key
-  await ctxA.statusItems.upsert({ id: 'cpu', title: '12%' });
-  await ctxA.statusItems.remove('cpu');
-  await ctxA.statusItems.clear();
+  await ctxA.desktop.statusItems.upsert({ id: 'cpu', title: '12%' });
+  await ctxA.desktop.statusItems.remove('cpu');
+  await ctxA.desktop.statusItems.clear();
   assert.equal(fixture.calls[1].data.owner, entryA.key);
   assert.deepEqual(fixture.calls[2], {
     name: 'statusItems.remove',
@@ -102,10 +105,10 @@ test('statusItems enforces per-plugin owner isolation and prevents owner spoofin
   const clicksB = [];
   const menusA = [];
   const scrollsB = [];
-  ctxA.statusItems.onClick((e) => clicksA.push(e));
-  ctxB.statusItems.onClick((e) => clicksB.push(e));
-  ctxA.statusItems.onMenuSelect((e) => menusA.push(e));
-  ctxB.statusItems.onScroll((e) => scrollsB.push(e));
+  ctxA.desktop.statusItems.onClick((e) => clicksA.push(e));
+  ctxB.desktop.statusItems.onClick((e) => clicksB.push(e));
+  ctxA.desktop.statusItems.onMenuSelect((e) => menusA.push(e));
+  ctxB.desktop.statusItems.onScroll((e) => scrollsB.push(e));
 
   fixture.shell.emit('statusItems.click', {
     owner: entryA.key,
@@ -150,7 +153,7 @@ test('statusItems enforces per-plugin owner isolation and prevents owner spoofin
     bounds: null,
   });
   assert.equal(clicksA.length, 1, 'disposed listener must not fire');
-  await assert.rejects(() => ctxA.statusItems.upsert({ id: 'late', title: 'no' }));
+  await assert.rejects(() => ctxA.desktop.statusItems.upsert({ id: 'late', title: 'no' }));
 
   // Retiring plugin B via registry disposal sends statusItems.clear and unbinds listeners
   fixture.calls.length = 0;
@@ -168,8 +171,8 @@ test('statusItems cleans up items and listeners when activate() throws or fails 
   const throwingModule = {
     activate(ctx) {
       leakedCtx = ctx;
-      void ctx.statusItems.upsert({ id: 'partial', title: 'Partial' });
-      ctx.statusItems.onClick((e) => clicks.push(e));
+      void ctx.desktop.statusItems.upsert({ id: 'partial', title: 'Partial' });
+      ctx.desktop.statusItems.onClick((e) => clicks.push(e));
       throw new Error('boom during activate');
     },
   };
@@ -178,8 +181,8 @@ test('statusItems cleans up items and listeners when activate() throws or fails 
   const invalidExportsModule = {
     activate(ctx) {
       invalidCtx = ctx;
-      void ctx.statusItems.upsert({ id: 'bad-export', title: 'Bad' });
-      ctx.statusItems.onClick((e) => invalidClicks.push(e));
+      void ctx.desktop.statusItems.upsert({ id: 'bad-export', title: 'Bad' });
+      ctx.desktop.statusItems.onClick((e) => invalidClicks.push(e));
       return { exports: {} };
     },
   };
@@ -216,7 +219,9 @@ test('statusItems cleans up items and listeners when activate() throws or fails 
     bounds: null,
   });
   assert.equal(clicks.length, 0, 'listeners registered before throw must be unbound');
-  await assert.rejects(() => leakedCtx.statusItems.upsert({ id: 'after-fail', title: 'no' }));
+  await assert.rejects(() =>
+    leakedCtx.desktop.statusItems.upsert({ id: 'after-fail', title: 'no' }),
+  );
 
   // Case 2: activate() returns invalid/missing declared exports
   const loadB = plugins.load(entryB);
@@ -242,7 +247,7 @@ test('statusItems cleans up items and listeners when activate() throws or fails 
     0,
     'listeners registered before validation failure must be unbound',
   );
-  await assert.rejects(() => invalidCtx.statusItems.remove('bad-export'));
+  await assert.rejects(() => invalidCtx.desktop.statusItems.remove('bad-export'));
   assert.equal(fixture.listeners.get('statusItems.click')?.size ?? 0, 0);
 });
 
@@ -257,21 +262,21 @@ test('statusItems degrades gracefully when desktop host channel is unavailable',
   await activateEntry(entryA);
 
   const ctxA = fixture.contexts.get('demo.a');
-  const caps = await ctxA.statusItems.capabilities();
+  const caps = await ctxA.desktop.statusItems.capabilities();
   assert.equal(caps.supported, false);
-  assert.deepEqual(await ctxA.statusItems.upsert({ id: 'x', title: 'hi' }), {
+  assert.deepEqual(await ctxA.desktop.statusItems.upsert({ id: 'x', title: 'hi' }), {
     supported: false,
     id: 'x',
   });
-  assert.deepEqual(await ctxA.statusItems.remove('x'), {
+  assert.deepEqual(await ctxA.desktop.statusItems.remove('x'), {
     supported: false,
     removed: false,
   });
-  assert.deepEqual(await ctxA.statusItems.clear(), {
+  assert.deepEqual(await ctxA.desktop.statusItems.clear(), {
     supported: false,
     removed: 0,
   });
-  const off = ctxA.statusItems.onClick(() => {});
+  const off = ctxA.desktop.statusItems.onClick(() => {});
   off();
   assert.equal(fixture.calls.length, 0);
 });
