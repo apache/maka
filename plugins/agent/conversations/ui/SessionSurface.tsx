@@ -2284,6 +2284,8 @@ export function createConversationUi(
         bot: watchBotHead(host),
         viewing: (id) => viewing(id) || window.sideViewing(id),
         open: (id) => pressed.set(id),
+        readSession: (sessionId) =>
+          host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
       });
     }
   }

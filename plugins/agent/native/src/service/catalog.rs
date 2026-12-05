@@ -223,6 +223,15 @@ pub(crate) fn summary_for(data_source: &DataSource, record: Record) -> Result<Se
         has_unread: record.read_state.has_unread,
         has_active_children: record.has_active_children,
         tail_message_id: record.last_message.map(|message| message.tail_message_id),
+        last_run_terminal: (activity == SessionActivity::Idle)
+            .then(|| {
+                record
+                    .status
+                    .latest
+                    .as_ref()
+                    .and_then(|run| run.terminal.clone())
+            })
+            .flatten(),
     })
 }
 
