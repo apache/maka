@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { filterSettings } from '../app/settingsSearch.ts';
 import { historyAtSelection } from '../app/quick-input-history.ts';
+import { openQuickToolSettings } from '../app/quick-tool-host.ts';
 import {
   remember,
   DEFAULT_LIMIT,
@@ -348,4 +349,221 @@ test('launcher selection stays on a tool also shown in recommendations', () => {
     'symbols',
   ].map((key) => ({ key }));
   assert.equal(selectedRowIndex(rows, { key: 'clipboard', index: 5 }), 5);
+});
+
+test('openQuickToolSettings guards enabled/conversing state, clears surfaces, and opens settings', async () => {
+  const makeHost = ({
+    initiallyOpen = false,
+    enabled = true,
+    conversing = false,
+    closeResult = true,
+    onClose = null,
+    pages = new Set(['menu-bar']),
+    surface = { editor: 'draft', reading: true, failure: 'err' },
+  } = {}) => {
+    let isEnabled = enabled;
+    let opened = initiallyOpen;
+    let isConversing = conversing;
+    let shown = 0;
+    let cleared = 0;
+    let closedCalls = 0;
+    let batched = 0;
+    let currentPage = null;
+    let editor = surface.editor;
+    let reading = surface.reading;
+    let failure = surface.failure;
+    return {
+      setEnabled: (next) => {
+        isEnabled = next;
+      },
+      pages,
+      host: {
+        enabled: () => isEnabled,
+        hasPage: (tool) => pages.has(tool),
+        opened: () => opened,
+        conversing: () => isConversing,
+        close: async () => {
+          closedCalls++;
+          onClose?.();
+          if (closeResult) {
+            isConversing = false;
+            opened = false;
+          }
+          return closeResult;
+        },
+        show: () => {
+          shown++;
+          opened = true;
+          editor = null;
+          reading = false;
+          failure = null;
+          currentPage = null;
+        },
+        clearSurface: () => {
+          cleared++;
+          editor = null;
+          reading = false;
+          failure = null;
+          currentPage = null;
+        },
+        batch: (run) => {
+          batched++;
+          run();
+        },
+        setPage: (tool) => {
+          currentPage = tool;
+        },
+      },
+      state: () => ({
+        opened,
+        conversing: isConversing,
+        shown,
+        cleared,
+        closedCalls,
+        batched,
+        currentPage,
+        editor,
+        reading,
+        failure,
+      }),
+    };
+  };
+
+  const closed = makeHost({ initiallyOpen: false });
+  assert.equal(openQuickToolSettings('menu-bar', closed.host), true);
+  assert.deepEqual(closed.state(), {
+    opened: true,
+    conversing: false,
+    shown: 1,
+    cleared: 0,
+    closedCalls: 0,
+    batched: 1,
+    currentPage: 'menu-bar',
+    editor: null,
+    reading: false,
+    failure: null,
+  });
+
+  const open = makeHost({ initiallyOpen: true });
+  assert.equal(openQuickToolSettings('menu-bar', open.host), true);
+  assert.deepEqual(open.state(), {
+    opened: true,
+    conversing: false,
+    shown: 0,
+    cleared: 1,
+    closedCalls: 0,
+    batched: 1,
+    currentPage: 'menu-bar',
+    editor: null,
+    reading: false,
+    failure: null,
+  });
+
+  const missing = makeHost({ initiallyOpen: false });
+  assert.equal(openQuickToolSettings('calculator', missing.host), false);
+  assert.deepEqual(missing.state(), {
+    opened: false,
+    conversing: false,
+    shown: 0,
+    cleared: 0,
+    closedCalls: 0,
+    batched: 0,
+    currentPage: null,
+    editor: 'draft',
+    reading: true,
+    failure: 'err',
+  });
+
+  const disabled = makeHost({ initiallyOpen: true, enabled: false, conversing: true });
+  assert.equal(openQuickToolSettings('menu-bar', disabled.host), false);
+  assert.deepEqual(disabled.state(), {
+    opened: true,
+    conversing: true,
+    shown: 0,
+    cleared: 0,
+    closedCalls: 0,
+    batched: 0,
+    currentPage: null,
+    editor: 'draft',
+    reading: true,
+    failure: 'err',
+  });
+
+  const conversingAccepted = makeHost({
+    initiallyOpen: true,
+    conversing: true,
+    closeResult: true,
+  });
+  assert.equal(await openQuickToolSettings('menu-bar', conversingAccepted.host), true);
+  assert.deepEqual(conversingAccepted.state(), {
+    opened: true,
+    conversing: false,
+    shown: 1,
+    cleared: 0,
+    closedCalls: 1,
+    batched: 1,
+    currentPage: 'menu-bar',
+    editor: null,
+    reading: false,
+    failure: null,
+  });
+
+  const conversingCancelled = makeHost({
+    initiallyOpen: true,
+    conversing: true,
+    closeResult: false,
+  });
+  assert.equal(await openQuickToolSettings('menu-bar', conversingCancelled.host), false);
+  assert.deepEqual(conversingCancelled.state(), {
+    opened: true,
+    conversing: true,
+    shown: 0,
+    cleared: 0,
+    closedCalls: 1,
+    batched: 0,
+    currentPage: null,
+    editor: 'draft',
+    reading: true,
+    failure: 'err',
+  });
+
+  const disabledMidClose = makeHost({
+    initiallyOpen: true,
+    conversing: true,
+    closeResult: true,
+    onClose: () => disabledMidClose.setEnabled(false),
+  });
+  assert.equal(await openQuickToolSettings('menu-bar', disabledMidClose.host), false);
+  assert.deepEqual(disabledMidClose.state(), {
+    opened: false,
+    conversing: false,
+    shown: 0,
+    cleared: 0,
+    closedCalls: 1,
+    batched: 0,
+    currentPage: null,
+    editor: 'draft',
+    reading: true,
+    failure: 'err',
+  });
+
+  const pageRemovedMidClose = makeHost({
+    initiallyOpen: true,
+    conversing: true,
+    closeResult: true,
+    onClose: () => pageRemovedMidClose.pages.delete('menu-bar'),
+  });
+  assert.equal(await openQuickToolSettings('menu-bar', pageRemovedMidClose.host), false);
+  assert.deepEqual(pageRemovedMidClose.state(), {
+    opened: false,
+    conversing: false,
+    shown: 0,
+    cleared: 0,
+    closedCalls: 1,
+    batched: 0,
+    currentPage: null,
+    editor: 'draft',
+    reading: true,
+    failure: 'err',
+  });
 });
