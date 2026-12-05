@@ -274,17 +274,21 @@ export function createNotesDocSession(options: {
       return;
     }
     if (doc.save.kind === 'clean') {
-      doc.version = nextVersion;
-      doc.diskText = nextText;
-      doc.error = null;
-      editor.paintHighlights(null);
-      emit();
       void editor
-        .loadMarkdown(nextText, () => alive && current === doc, false)
+        .loadMarkdown(nextText, () => alive && current === doc && doc.save.kind === 'clean', false)
         .then((res) => {
-          if (!res.applied || !alive || current !== doc) return;
+          if (!alive || current !== doc) return;
+          if (!res.applied) {
+            // User started editing the previous revision while nextText was hydrating: enter conflict.
+            if (doc.save.kind !== 'clean') applyExternalUpdate(doc, nextText, nextVersion);
+            return;
+          }
+          doc.version = nextVersion;
+          doc.diskText = nextText;
           doc.frontmatter = res.frontmatter;
           doc.lastSavedDocJson = res.docJson;
+          doc.error = null;
+          editor.paintHighlights(null);
           emit();
         });
       return;
@@ -338,7 +342,10 @@ export function createNotesDocSession(options: {
         doc.diskText = result.diskText;
         doc.lastSavedDocJson = savingDocJson;
         doc.error = null;
-        if (doc.save.kind === 'dirty' && doc.save.editVersion === savingVersion) {
+        if (
+          doc.save.kind === 'clean' ||
+          (doc.save.kind === 'dirty' && doc.save.editVersion === savingVersion)
+        ) {
           doc.save = { kind: 'clean' };
           emit();
           return true;
@@ -628,16 +635,25 @@ export function createNotesDocSession(options: {
 
   const handlePersonalWatchDeleted = (id: string) => {
     backend.vault().clear(docKeyOf({ kind: 'personal', id }));
+    if (!alive) return;
+    let changed = false;
+    if (opening?.target?.kind === 'personal' && opening.target.id === id) {
+      opening = null;
+      openError = 'This note was deleted.';
+      changed = true;
+    }
     const doc = current;
-    if (!alive || !doc || doc.target.kind !== 'personal' || doc.target.id !== id) return;
-    clearSaveTimer();
-    doc.stopWatch();
-    current = null;
-    pendingExternal = null;
-    openError = 'This note was deleted.';
-    editor.paintHighlights(null);
-    editor.clear();
-    emit();
+    if (doc && doc.target.kind === 'personal' && doc.target.id === id) {
+      clearSaveTimer();
+      doc.stopWatch();
+      current = null;
+      pendingExternal = null;
+      openError = 'This note was deleted.';
+      editor.paintHighlights(null);
+      editor.clear();
+      changed = true;
+    }
+    if (changed) emit();
   };
 
   const resolveConflict = (acceptExternal: boolean) => {
@@ -647,15 +663,23 @@ export function createNotesDocSession(options: {
     editor.paintHighlights(null);
     if (acceptExternal) {
       backend.vault().clear(doc.docKey);
-      doc.version = externalVersion;
-      doc.diskText = externalText;
       doc.save = { kind: 'clean' };
       doc.error = null;
       emit();
       void editor
-        .loadMarkdown(externalText, () => alive && current === doc, false)
+        .loadMarkdown(
+          externalText,
+          () => alive && current === doc && doc.save.kind === 'clean',
+          false,
+        )
         .then((res) => {
-          if (!res.applied || !alive || current !== doc) return;
+          if (!alive || current !== doc) return;
+          if (!res.applied) {
+            if (doc.save.kind !== 'clean') applyExternalUpdate(doc, externalText, externalVersion);
+            return;
+          }
+          doc.version = externalVersion;
+          doc.diskText = externalText;
           doc.frontmatter = res.frontmatter;
           doc.lastSavedDocJson = res.docJson;
           emit();

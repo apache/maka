@@ -459,3 +459,73 @@ test('watch Deleted event detaches the open note cleanly, clears its draft, and 
   assert.equal(h.session.openError, 'This note was deleted.');
   assert.equal(vault.get('personal:a'), undefined);
 });
+
+test('external update keeps old revision until hydrated so concurrent typing conflicts instead of overwriting', async () => {
+  const hydrateGate = deferred();
+  const editor = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# External r2') await hydrateGate.promise;
+    },
+  });
+  const h = makeHarness({ editor });
+  await h.session.openPersonal('a');
+
+  // External r2 arrives and starts hydrating slowly.
+  h.personal.set('a', { id: 'a', content: '# External r2', revision: 'rA2' });
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Before r2 renders, user types on r1 and triggers save — must send rA1 (conflict), NOT rA2!
+  h.editor.setBody('# Local on r1');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const saved = await h.session.flushSave();
+  assert.equal(saved, false);
+  assert.equal(h.savedCalls.at(-1)?.expectedRevision, 'rA1');
+  assert.equal(h.personal.get('a')?.content, '# External r2');
+  assert.equal(h.session.current?.save.kind, 'conflict');
+
+  hydrateGate.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# Local on r1');
+  assert.equal(h.session.current?.save.kind, 'conflict');
+});
+
+test('watch Deleted cancels an in-flight open of that note; watch echo before save RPC still allows switching', async () => {
+  // Part 1: B deleted while B is hydrating -> opening B is cancelled, A stays active.
+  const hydrateB = deferred();
+  const editor1 = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# Note B') await hydrateB.promise;
+    },
+  });
+  const h1 = makeHarness({ editor: editor1 });
+  await h1.session.openPersonal('a');
+  const openB = h1.session.openPersonal('b');
+  await new Promise((r) => setTimeout(r, 0));
+  h1.personal.delete('b');
+  h1.session.handlePersonalWatchDeleted('b');
+  hydrateB.resolve();
+  assert.equal(await openB, false);
+  assert.equal(h1.session.current?.target.id, 'a');
+  assert.equal(h1.session.openError, 'This note was deleted.');
+
+  // Part 2: Watch Changed echoes before editNote RPC resolves -> openPersonal('b') still succeeds!
+  const rpcGate = deferred();
+  const h2 = makeHarness({
+    savePersonal: async (id, content) => {
+      h2.personal.set(id, { id, content, revision: 'rA2' });
+      // Host broadcasts watch event BEFORE returning RPC reply.
+      h2.session.handlePersonalWatchChanged(id, 'rA2');
+      await rpcGate.promise;
+      return { kind: 'saved', version: 'rA2', diskText: content };
+    },
+  });
+  await h2.session.openPersonal('a');
+  h2.editor.setBody('# Edited A');
+  h2.session.markEditorUpdated(h2.editor.getDocJson());
+  const switchToB = h2.session.openPersonal('b');
+  await new Promise((r) => setTimeout(r, 0));
+  rpcGate.resolve();
+  assert.equal(await switchToB, true);
+  assert.equal(h2.session.current?.target.id, 'b');
+});

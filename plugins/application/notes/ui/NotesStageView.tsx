@@ -681,18 +681,27 @@ export function NotesStageView(props: {
     },
     onChange: (snapshot) => {
       sessionState.set({ ...snapshot });
-      if (snapshot.doc) viewMode.set('doc');
       publishMetaAndContext();
     },
   });
 
-  const loadWorkspaceFile = (target: WorkspaceMarkdownFileTarget) =>
-    docSession.openWorkspace(target);
-  const openPersonalNote = (id?: string) => docSession.openPersonal(id);
+  const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) => {
+    const ok = await docSession.openWorkspace(target);
+    if (ok && alive) viewMode.set('doc');
+    return ok;
+  };
+  const openPersonalNote = async (id?: string) => {
+    const ok = await docSession.openPersonal(id);
+    if (ok && alive) viewMode.set('doc');
+    return ok;
+  };
   const createNewPersonalNote = async (title = 'Untitled') => {
     switcherOpen.set(false);
     const ok = await docSession.createPersonal(title);
-    if (ok && alive) editor.focus();
+    if (ok && alive) {
+      viewMode.set('doc');
+      editor.focus();
+    }
   };
 
   const openCollectionItem = (item: CollectionDocSummary) => {
