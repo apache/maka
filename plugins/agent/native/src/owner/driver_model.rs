@@ -4316,6 +4316,8 @@ impl DriverModel {
         let can_replay_without_output = recovery.contract.is_some();
         let prefix_request = request.request.clone();
         let prefix_adapter = frozen.adapter.clone();
+        let interrupted_item_acceptance = frozen.item_acceptance;
+        let interrupted_contract = request.recovery_contract.clone();
         let executor = self.executor.clone();
         let conversation = self.conversation.clone();
         let confirm_candidate = if request.accounting.purpose == ModelPurpose::Main {
@@ -4884,6 +4886,8 @@ impl DriverModel {
                                 prefix_adapter,
                                 &parts,
                                 withheld_before(&view, attempt),
+                                interrupted_item_acceptance,
+                                interrupted_contract.clone(),
                             )?
                             }
                         };
@@ -5165,6 +5169,9 @@ impl DriverModel {
         {
             return Ok(evidence);
         }
+        // A normal Host stop cancels the stream and surfaces `Cancelled`. The
+        // completed parts already recorded are the same cold-contract prefix a
+        // crash leaves behind, so recover them instead of blocking the Run.
         recovery_for_failure(
             &RunError::Model(failure),
             view.run,
@@ -5173,6 +5180,8 @@ impl DriverModel {
             frozen.adapter,
             &parts,
             withheld_before(view, attempt),
+            frozen.item_acceptance,
+            request.recovery_contract,
         )
     }
 
@@ -6018,6 +6027,46 @@ fn missing_provider_result(parts: &[maka_agent_facts::model::ModelPart]) -> Opti
     None
 }
 
+/// A cancelled stream is recoverable when completed parts were already recorded
+/// under an item-acceptance contract. This is the same prefix a crash leaves.
+fn interrupted_prefix_recoverable(
+    failure: &maka_model::ModelError,
+    parts: usize,
+    item_acceptance: bool,
+) -> bool {
+    matches!(failure, maka_model::ModelError::Cancelled) && parts > 0 && item_acceptance
+}
+
+#[cfg(test)]
+mod interrupted_prefix_tests {
+    use super::interrupted_prefix_recoverable;
+    use maka_model::ModelError;
+
+    #[test]
+    fn only_a_cancelled_stream_with_recorded_parts_is_recoverable() {
+        assert!(interrupted_prefix_recoverable(
+            &ModelError::Cancelled,
+            1,
+            true
+        ));
+        assert!(!interrupted_prefix_recoverable(
+            &ModelError::Cancelled,
+            0,
+            true
+        ));
+        assert!(!interrupted_prefix_recoverable(
+            &ModelError::Cancelled,
+            1,
+            false
+        ));
+        assert!(!interrupted_prefix_recoverable(
+            &ModelError::Adapter("other".into()),
+            1,
+            true
+        ));
+    }
+}
+
 fn recovery_for_failure(
     error: &RunError,
     run: RunId,
@@ -6026,6 +6075,8 @@ fn recovery_for_failure(
     adapter: SourceRevision,
     parts: &[maka_agent_facts::model::ModelPart],
     withheld_before: bool,
+    item_acceptance: bool,
+    recovery_contract: ContentRef,
 ) -> Result<RecoveryEvidence, RunError> {
     if let RunError::Model(maka_model::ModelError::ContextOverflow { observed_output }) = error {
         if !observed_output && !parts.is_empty() {
@@ -6038,6 +6089,31 @@ fn recovery_for_failure(
                 observed_output: *observed_output,
             },
             contents: vec![],
+        });
+    }
+    // A normal Host stop cancels the stream. Completed parts already recorded
+    // under an item-acceptance contract are the same prefix a crash leaves, so
+    // project them instead of blocking the Run.
+    if let RunError::Model(failure) = error
+        && interrupted_prefix_recoverable(failure, parts.len(), item_acceptance)
+    {
+        let proof = ContentBlob::json(&PrefixProof {
+            run,
+            attempt,
+            request,
+            adapter,
+            items: parts.len() as u64,
+            digest: maka_agent_engine::digest(&parts)?,
+            basis: PrefixBasis::ClosedItems {
+                contract: recovery_contract,
+            },
+        })?;
+        return Ok(RecoveryEvidence {
+            recovery: AttemptRecovery::ProjectPrefixSafe {
+                prefix: proof.reference().clone(),
+                not_before: None,
+            },
+            contents: vec![proof],
         });
     }
     let blocked = || RecoveryEvidence {
@@ -6233,6 +6309,8 @@ mod retry_wait_cap_tests {
             },
             &[],
             false,
+            true,
+            ContentBlob::json(&"contract").unwrap().reference().clone(),
         )
     }
 
