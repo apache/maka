@@ -1455,6 +1455,8 @@ impl Rig {
             },
             summary_repair_of: None,
             compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: descriptor.clone(),
             source_digest: descriptor.digest.clone(),
             effective_source_digest: descriptor.digest.clone(),

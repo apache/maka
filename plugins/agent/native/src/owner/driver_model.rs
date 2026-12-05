@@ -993,6 +993,41 @@ impl DriverModel {
                 ))
             })
             .await?;
+        let is_registered_bot = !summary
+            && definitions
+                .iter()
+                .any(|d| d.name == crate::owner::bot::SEND_USER)
+            && definitions
+                .iter()
+                .any(|d| d.name == crate::owner::bot::SLEEP);
+        let mut required_tool_fallback_of = None;
+        let mut required_tool_fallback = false;
+        if is_registered_bot && let Some(step) = view.current_step {
+            let prior = reader.request(view.run, step).await?;
+            required_tool_fallback_of = prior.required_tool_fallback_of;
+            if let Preparation::ToolContinuation { attempt } = mode
+                && prior.required_tool_choice
+                && prior.required_tool_fallback_of.is_none()
+                && view.attempts.get(&attempt).is_some_and(|state| {
+                    !state.has_tools
+                        && state.closed.as_ref().is_some_and(|closed| {
+                            closed.outcome == maka_agent_facts::accounting::Outcome::Success
+                                && serde_json::from_value::<
+                                    maka_agent_facts::context::ModelClosureProtocol,
+                                >(closed.protocol.clone())
+                                .is_ok_and(|protocol| {
+                                    protocol.summary.is_none()
+                                        && protocol.compaction.is_none()
+                                        && protocol.finish_reason
+                                            == maka_agent_facts::model::ModelFinishReason::Stop
+                                })
+                        })
+                })
+            {
+                required_tool_fallback = true;
+                required_tool_fallback_of = Some(attempt);
+            }
+        }
         if matches!(mode, Preparation::ResumeFromHistory) {
             if let Some(reason) = view
                 .retry_pending
@@ -1030,6 +1065,12 @@ impl DriverModel {
                         length_limit_no_output_cue(view.spec.language),
                     ))
                     .await?;
+            } else if required_tool_fallback {
+                messages
+                    .append(maka_model::prompt::Message::user(
+                        required_tool_fallback_cue(view.spec.language),
+                    ))
+                    .await?;
             } else if messages.needs_continuation_cue() {
                 append_continuation_cue(view.spec.language, &mut messages).await?;
             }
@@ -1054,7 +1095,11 @@ impl DriverModel {
             provider: &model.provider,
             options: &model.options,
             context_window: context.and_then(|value| value.model_context_window),
-            tool_choice: ToolChoiceMode::Auto,
+            tool_choice: if is_registered_bot {
+                ToolChoiceMode::Required
+            } else {
+                ToolChoiceMode::Auto
+            },
         };
         let accounting = maka_agent_facts::accounting::ModelEvidence {
             binding: source.accepted.binding.clone(),
@@ -1385,6 +1430,8 @@ impl DriverModel {
                 composition,
                 accounting,
                 summary_repair_of: None,
+                required_tool_choice: request.request.tool_choice == ToolChoiceMode::Required,
+                required_tool_fallback_of,
                 compaction_recovery: match (&mode, view.current_step) {
                     (_, _) if summary || matches!(mode, Preparation::AfterCompaction { .. }) => {
                         None
@@ -5971,6 +6018,10 @@ pub(crate) async fn append_continuation_cue(
 
 fn length_limit_no_output_cue(language: maka_agent_facts::language::Language) -> &'static str {
     maka_agent_facts::i18n::driver::length_limit_no_output_cue(language)
+}
+
+fn required_tool_fallback_cue(language: maka_agent_facts::language::Language) -> &'static str {
+    maka_agent_facts::i18n::driver::required_tool_fallback_cue(language)
 }
 
 /// The longest provider-requested wait a Run sleeps through before ending instead.

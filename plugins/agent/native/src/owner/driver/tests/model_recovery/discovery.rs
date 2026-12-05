@@ -400,7 +400,7 @@ async fn memory(server: &mut MockAiServer, turn: TurnHandle, input: Value) -> (T
     (s, output(&b))
 }
 async fn quiet(f: &Fixture, server: &mut MockAiServer, turn: TurnHandle) {
-    turn.reply_text("Investigation received.");
+    tool(turn, "sleep", json!({}));
     tokio::time::timeout(Duration::from_secs(45), f.quiescent(&f.bot))
         .await
         .expect("Bot Run did not settle before Host teardown");

@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "你派发的任务（messageId: {message_id}）需要介入，尚未结束。用 {instruction} 查看待处理的提问或审批并在权限内处理，需要人工决策时转告用户；不要重复派发。任务结束后仍会通知你。",
     "delegated_task_ended": "你派发的任务（messageId: {message_id}）已结束，状态：{status}。如需完整记录可调用 {read_uri} 或 {session_read}。{inline_result}",
     "operation_result_unknown": "操作结果尚未确认，请检查当前状态后继续。",
-    "computer_repl_state_label": "REPL 状态"
+    "computer_repl_state_label": "REPL 状态",
+    "required_tool_fallback_cue": "你上面的回复是以纯文本写出的，用户看不到。请调用 SendUser 发送给用户，或者如果无需用户关注请调用 sleep。"
   },
   "bot": {
     "list_separator": "、",

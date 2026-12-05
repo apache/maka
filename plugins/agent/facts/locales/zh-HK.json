@@ -36,7 +36,8 @@
   "driver": {
     "withheld_response_note": "[Host] 模型供應商沒有返回你上一次的回覆：{reason}。不要重複它。換一種做法，或者告訴用戶為什麼無法繼續。",
     "checkpoint_snapshot_guidance": "以下是工作階段歷史檢查點快照（非新的用戶請求）。若此快照之後附有後續訊息，請先結合後續訊息中的工具結果、狀態變化和用戶最新指示更新認知，避免重複執行已啟動或已完成的操作；若快照中早期細節被壓縮，可透過 Recall（若可用）或 Read（含已保留的 resource_ref 與工作區檔案）核實原文，然後繼續推進剩餘工作：\n\n",
-    "delegated_task_needs_attention": "你派發的任務（messageId: {message_id}）需要介入，尚未結束。用 {instruction} 查看待處理的提問或審批並在權限內處理，需要人工決策時轉告用戶；不要重複派發。任務結束後仍會通知你。"
+    "delegated_task_needs_attention": "你派發的任務（messageId: {message_id}）需要介入，尚未結束。用 {instruction} 查看待處理的提問或審批並在權限內處理，需要人工決策時轉告用戶；不要重複派發。任務結束後仍會通知你。",
+    "required_tool_fallback_cue": "Your answer above was written as plain text and is not visible to the user. Call SendUser to deliver it, or sleep if nothing needs their attention."
   },
   "bot": {
     "ability_send_user": "SendUser（對用戶說話）",

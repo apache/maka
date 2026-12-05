@@ -334,3 +334,102 @@ pub(super) fn tool_response(name: &str, input: Value) -> TurnPlan {
         .push_tool_call(format!("call-{name}"), name, input)
         .finish(FinishReason::ToolCalls)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bot_requires_tool_choice_and_recovers_once_from_plaintext_stop_on_downgraded_endpoint()
+-> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let base = rig.directory.path().to_path_buf();
+    let mut provider = MockAiBuilder::new().interactive(1).start().await?;
+    let boot = bootstrap_with(&base, provider.base_url(), |config| {
+        config["bot"] = json!(true);
+    })
+    .await?;
+    let mut observed = provider.take_interactive_rx().unwrap();
+    let result: Result<TestResult<()>, _> = tokio::time::timeout(Duration::from_secs(60), async {
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let catalog = call(client, "settings", "connections", json!({"kind":"start"})).await?;
+        let connection = call(client, "settings", "create", json!({
+            "expectedCatalogRevision":catalog["revision"],
+            "connection":{"slug":"bot-required","name":"Bot required fixture",
+                "provider":{"packageId":"maka.providers","entryId":"maka.providers","scope":"profile","name":"ollama"},
+                "configuration":{"baseUrl":boot.base_url},"enabled":true,"enabledModelIds":["llama3.2"],
+                "modelOverrides":{"llama3.2":{"codeMode":false,"apiProtocol":"openai-chat-completions"}}}
+        })).await?;
+        assert_eq!(connection["kind"], "committed", "{connection}");
+        let backend = json!({"kind":"model","connectionId":connection["connection"]["connectionId"],"modelId":"llama3.2"});
+
+        // Ordinary session stays on tool_choice: "auto".
+        let ordinary = call(client, "agent", "create", json!({
+            "title":"Ordinary session","automaticTitle":false,"labels":[],
+            "workspace":{"kind":"directory","path":base.join("workspace")}
+        })).await?;
+        let ordinary_id = ordinary["session"]["id"].as_str().ok_or("ordinary Session missing")?;
+        let sent_ordinary = call(client, "agent", "send", json!({
+            "sessionId":ordinary_id,"message":"Hi.","backend":backend
+        })).await?;
+        let respond = observed.recv().await.ok_or("ordinary request missing")?;
+        assert_eq!(respond.body()["tool_choice"], json!("auto"));
+        respond.reply_text("Hello.");
+        quiescent_message(client, ordinary_id, &sent_ordinary["messageId"]).await?;
+
+        // Registered Bot main turn sends tool_choice: "required".
+        let bot = call(client, "agent", "openBot", json!({})).await?;
+        let bot_id = bot["sessionId"].as_str().ok_or("Bot Session missing")?;
+        let sent = call(client, "agent", "send", json!({
+            "sessionId":bot_id,"message":"First question.","backend":backend
+        })).await?;
+        let respond = observed.recv().await.ok_or("Bot request missing")?;
+        assert_eq!(respond.body()["tool_choice"], json!("required"));
+        respond.send_plan(TurnPlan::http_error(maka_mock_ai::HttpErrorSpec::new(
+            400,
+            "invalid_request_error",
+            "tool_choice required is not supported",
+        )));
+
+        // HttpAdapter downgrades and retries without tool_choice; model replies in plain text.
+        let respond = observed.recv().await.ok_or("downgraded retry missing")?;
+        assert!(respond.body().get("tool_choice").is_none(), "{}", respond.body());
+        respond.reply_text("Internal plain-text answer.");
+
+        // Driver injects the one-shot fallback reminder; Bot delivers via SendUser.
+        let respond = observed.recv().await.ok_or("fallback step missing")?;
+        let cue = maka_agent_facts::i18n::driver::required_tool_fallback_cue(
+            maka_agent_facts::language::Language::EN,
+        );
+        let body_text = serde_json::to_string(respond.body())?;
+        assert!(body_text.contains(cue), "fallback cue missing: {body_text}");
+        respond.send_plan(tool_response("SendUser", json!({
+            "messageId":"delivered-1","messages":[{"text":"Delivered answer."}]
+        })));
+
+        let respond = observed.recv().await.ok_or("Bot sleep step missing")?;
+        respond.send_plan(tool_response("sleep", json!({})));
+        quiescent_message(client, bot_id, &sent["messageId"]).await?;
+
+        let outbox = call(client, "agent", "botOutbox", json!({"sessionId":bot_id})).await?;
+        assert_eq!(outbox["through"], 1, "{outbox}");
+        assert_eq!(outbox["messages"][0]["text"], "Delivered answer.", "{outbox}");
+
+        // Second Turn on cached endpoint omits forced tool_choice; ignoring the fallback once must not loop.
+        let sent2 = call(client, "agent", "send", json!({
+            "sessionId":bot_id,"message":"Second question.","backend":backend
+        })).await?;
+        let respond = observed.recv().await.ok_or("second Turn missing")?;
+        assert!(respond.body().get("tool_choice").is_none(), "{}", respond.body());
+        respond.reply_text("Plain text again.");
+
+        let respond = observed.recv().await.ok_or("second Turn fallback missing")?;
+        respond.reply_text("Still ignoring SendUser.");
+        quiescent_message(client, bot_id, &sent2["messageId"]).await?;
+        assert!(observed.try_recv().is_err(), "fallback must run at most once per Turn");
+        Ok(())
+    }).await;
+    result.map_err(|_| "Bot required tool choice test timed out")??;
+    drop(observed);
+    provider.shutdown().await;
+    let errors = tokio::time::timeout(Duration::from_secs(30), rig.finish()).await?;
+    assert!(errors.is_empty(), "cleanup: {errors:?}");
+    Ok(())
+}
