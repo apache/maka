@@ -225,7 +225,7 @@ export interface QuickToolInput {
   /** Open this tool's contributed settings inside the launcher. */
   openSettings(): void;
   /** Open a panel contributed by the same instance. */
-  openPanel?(viewId: string): void;
+  openPanel(viewId: string): void;
   openSystemPermissions(): void;
   editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;

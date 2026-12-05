@@ -127,3 +127,40 @@ export function openQuickToolPanel<T>(
 export function quickPanelTarget(path: readonly string[], viewId: string) {
   return { path: [...path], id: viewId };
 }
+
+export interface QuickToolSurfaceCleanupHost<
+  T,
+  P extends { readonly tool: T; readonly viewId: string },
+> {
+  enabled(): boolean;
+  hasActiveTool(tool: T): boolean;
+  hasPanel(tool: T, viewId: string): boolean;
+  hasSettings(tool: T): boolean;
+  panel(): P | null;
+  clearPanel(): void;
+  page(): T | null;
+  clearPage(): void;
+}
+
+/** Clears open tool panels or settings pages whose tool or contribution disappeared. */
+export function clearUnavailableQuickToolSurfaces<
+  T,
+  P extends { readonly tool: T; readonly viewId: string },
+>(host: QuickToolSurfaceCleanupHost<T, P>): void {
+  const activePanel = host.panel();
+  if (
+    activePanel !== null &&
+    (!host.enabled() ||
+      !host.hasActiveTool(activePanel.tool) ||
+      !host.hasPanel(activePanel.tool, activePanel.viewId))
+  ) {
+    host.clearPanel();
+  }
+  const activePage = host.page();
+  if (
+    activePage !== null &&
+    (!host.enabled() || !host.hasActiveTool(activePage) || !host.hasSettings(activePage))
+  ) {
+    host.clearPage();
+  }
+}

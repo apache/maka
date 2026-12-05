@@ -56,6 +56,7 @@ import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
 import { rememberInput, historyAtSelection, shouldRememberQuery } from './quick-input-history';
 import {
+  clearUnavailableQuickToolSurfaces,
   hasQuickPanelContribution,
   openQuickToolPanel,
   openQuickToolSettings,
@@ -1539,10 +1540,14 @@ function QuickToolPanel(props: {
 }) {
   // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
   cleanup(keymap.bind('escape', props.back, { when: 'always' }));
-  return props.runtime.renderView(
-    quickPanelTarget(props.tool.instance.path, props.viewId),
-    quickPanelView,
-    { back: props.back },
+  return (
+    <View style={[frameStyle(), { maxHeight: MAX_HEIGHT }]}>
+      {props.runtime.renderView(
+        quickPanelTarget(props.tool.instance.path, props.viewId),
+        quickPanelView,
+        { back: props.back },
+      )}
+    </View>
   );
 }
 
@@ -1750,6 +1755,15 @@ export function QuickLauncher(
 
   // Tools live as long as the app, not the popup, so their commands run from shortcuts too.
   const tools = computed(() => quick.tools().filter(quick.toolEnabled));
+  const hasActiveTool = (target: UiContributionRef) =>
+    tools().some((item) => item.key === target.key);
+  const hasPanelContribution = (target: UiContributionRef, id: string) =>
+    hasQuickPanelContribution(
+      quick.runtime.contributions(),
+      target.instance.path,
+      id,
+      quickPanelView.id,
+    );
   const tool = signal<ToolScope | null>(null);
   const scope = () => tool()?.entry ?? null;
   const inQuickHistory = () => isQuickHistory(scope());
@@ -1760,6 +1774,22 @@ export function QuickLauncher(
   type Panel = { editor: QuickTextEditor } | { tool: UiContributionRef; viewId: string };
   const panel = signal<Panel | null>(null);
   const back = () => panel.set(null);
+  // Drop open tool panels or settings pages if their tool is disabled or reloaded away.
+  effect(() => {
+    clearUnavailableQuickToolSurfaces({
+      enabled: quick.enabled,
+      hasActiveTool,
+      hasPanel: hasPanelContribution,
+      hasSettings: (target) => quick.configurable(target),
+      panel: () => {
+        const current = panel();
+        return current !== null && 'tool' in current ? current : null;
+      },
+      clearPanel: back,
+      page,
+      clearPage: () => page.set(null),
+    });
+  });
   function renderPanel(current: Panel) {
     if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
     return (
@@ -1887,12 +1917,12 @@ export function QuickLauncher(
         ? {
             startDictation: async () => {
               await dictationPreferences.initialize();
-              if (!quick.toolEnabled(tool)) return;
+              if (!hasActiveTool(tool)) return;
               if (dictationPreferences.enabled()) show(null, 'manual');
               else
                 await openQuickToolSurface(
                   surfaceHost,
-                  () => quick.toolEnabled(tool) && quick.page(tool) !== undefined,
+                  () => hasActiveTool(tool) && quick.page(tool) !== undefined,
                   () => page.set(tool),
                 );
             },
@@ -1949,7 +1979,7 @@ export function QuickLauncher(
         void openQuickToolSettings(tool, {
           ...surfaceHost,
           hasPage: (target) =>
-            quick.enabled() && quick.toolEnabled(target) && quick.page(target) !== undefined,
+            quick.enabled() && hasActiveTool(target) && quick.page(target) !== undefined,
           setPage: (target) => page.set(target),
         });
       },
@@ -1957,14 +1987,7 @@ export function QuickLauncher(
         void openQuickToolPanel(tool, viewId, {
           ...surfaceHost,
           canOpen: (target, id) =>
-            quick.enabled() &&
-            quick.toolEnabled(target) &&
-            hasQuickPanelContribution(
-              quick.runtime.contributions(),
-              target.instance.path,
-              id,
-              quickPanelView.id,
-            ),
+            quick.enabled() && hasActiveTool(target) && hasPanelContribution(target, id),
           setPanel: (next) => panel.set(next),
         });
       },
@@ -2072,6 +2095,7 @@ export function QuickLauncher(
           scope() === null &&
           panel() === null
         }
+        // Like Raycast and QuickEditor, quickPanelView dismisses on blur; QuickSettings stays open.
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
           panelBlurred.set(!focused);
