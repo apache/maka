@@ -1878,6 +1878,10 @@ export function QuickLauncher(
             } satisfies ConversationLauncher,
           }
         : {}),
+      openSettings: () => {
+        show(null);
+        page.set(tool);
+      },
       openSystemPermissions: props.openSystemPermissions,
       editText: (next) => editor.set(next),
       enter: (id, text) => {

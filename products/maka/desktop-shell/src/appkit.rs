@@ -20,6 +20,7 @@
 //! The AppKit workbench follows the Root's admitted Host. Utility windows
 //! belong to that connection and close before a replacement client is loaded.
 
+pub(crate) mod menu_bar;
 mod permissions;
 pub(crate) mod relaunch;
 
@@ -161,6 +162,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
     if let Some(monitor) = monitor {
         unsafe { objc2_app_kit::NSEvent::removeMonitor(&monitor) };
     }
+    menu_bar::clear();
     permissions::close_all();
     quit.send_replace(true);
     runtime
@@ -283,6 +285,7 @@ async fn follow(
         // next connection. Quitting can end the standalone runner first.
         let (closed, closing) = tokio::sync::oneshot::channel();
         with_running_view(move |view| {
+            menu_bar::clear();
             permissions::close_all();
             let host_window = view.view().window();
             let visible_frame = visible_main_frame(host_window.as_deref());
