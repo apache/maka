@@ -128,6 +128,7 @@ pub enum UiContribution {
     View {
         contract: String,
     },
+    #[serde(alias = "panel")]
     Stage {
         title: UiText,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -431,5 +432,52 @@ impl NativeDefinition {
                 .map(|(name, contract)| (name.into(), contract))
                 .collect(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_panel_ui_contribution_deserializes_as_stage() {
+        let entry: UiEntry = serde_json::from_value(serde_json::json!({
+            "module": "dist/index.js",
+            "configuration": { "type": "object", "properties": {} },
+            "contributions": {
+                "inspector": {
+                    "kind": "panel",
+                    "title": { "fallback": "Inspector" }
+                }
+            }
+        }))
+        .expect("legacy panel contribution should deserialize");
+        entry
+            .validate()
+            .expect("legacy panel entry should validate");
+        match entry.contributions.get("inspector") {
+            Some(UiContribution::Stage {
+                title,
+                icon,
+                shortcut,
+                order,
+                singleton,
+                launchpad,
+                schemes,
+                extensions,
+            }) => {
+                assert_eq!(title.fallback, "Inspector");
+                assert!(icon.is_none());
+                assert!(shortcut.is_none());
+                assert!(order.is_none());
+                assert!(!singleton);
+                assert!(!launchpad);
+                assert!(schemes.is_empty());
+                assert!(extensions.is_empty());
+            }
+            other => panic!("expected Stage contribution, got {other:?}"),
+        }
+        let serialized = serde_json::to_value(&entry).expect("entry should serialize");
+        assert_eq!(serialized["contributions"]["inspector"]["kind"], "stage");
     }
 }
