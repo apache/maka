@@ -52,8 +52,8 @@ use nsh_platform_macos::{
         NSFontAttributeName, NSForegroundColorAttributeName, NSGraphicsContext, NSImage,
         NSImageInterpolation, NSImageScaling, NSImageView, NSModalResponse, NSModalResponseOK,
         NSOpenPanel, NSPasteboard, NSPasteboardTypeString, NSPopUpMenuWindowLevel, NSResponder,
-        NSScreen, NSStringDrawing, NSTextField, NSTrackingArea, NSTrackingAreaOptions, NSView,
-        NSWindingRule,
+        NSRunningApplication, NSScreen, NSStringDrawing, NSTextField, NSTrackingArea,
+        NSTrackingAreaOptions, NSView, NSWindingRule,
     },
     objc2_foundation::{
         NSArray, NSDictionary, NSError, NSNumber, NSObject, NSObjectProtocol, NSPoint, NSRect,
@@ -363,9 +363,20 @@ impl Stage {
 
     fn fail(&self, message: String, permission: bool, restart: bool) {
         *self.ivars().phase.borrow_mut() = Phase::Failed;
+        let application = restart.then(|| {
+            NSRunningApplication::currentApplication()
+                .localizedName()
+                .map(|name| name.to_string())
+                .unwrap_or_else(|| "Maka".into())
+        });
         self.ivars().context.emit(
             "failed",
-            serde_json::json!({ "message": message, "permission": permission, "restart": restart }),
+            serde_json::json!({
+                "message": message,
+                "permission": permission,
+                "restart": restart,
+                "application": application,
+            }),
         );
     }
 

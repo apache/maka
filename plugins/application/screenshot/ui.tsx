@@ -70,7 +70,12 @@ const terms = () =>
     'launcher.keywords.screenshot',
   );
 
-type Failure = { message: string; permission: boolean; restart?: boolean };
+type Failure = {
+  message: string;
+  permission: boolean;
+  restart?: boolean;
+  application?: string | null;
+};
 type Rect = { x: number; y: number; width: number; height: number };
 type Size = { width: number; height: number };
 
@@ -564,7 +569,9 @@ function Overlay(props: {
           >
             <Text style={{ fontSize: fontSizes.body, lineHeight: 20, color: C.text }}>
               {failure()!.restart
-                ? tr('permissionGuide.restartHint', { application: 'Maka' })
+                ? tr('permissionGuide.restartHint', {
+                    application: failure()!.application || 'Maka',
+                  })
                 : failure()!.permission
                   ? tr('permissionSetup.enable', {
                       permission: tr('Screen & System Audio Recording'),
