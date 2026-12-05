@@ -47,7 +47,6 @@ import {
   getServerOrigin,
   onBrowserEvent,
   replaceBrowserHash,
-  setBrowserHash,
 } from './src/webBridge';
 import { webHostRuntime } from './src/webHost';
 import { ConfigView } from './src/views/ConfigView';
@@ -128,15 +127,11 @@ export default function App() {
   const isAdmin = () => webHostRuntime.whoami()?.role === 'admin';
   const signedIn = () => webHostRuntime.whoami() !== null;
 
-  const navigate = (next: AppSurface, options?: { fromHash?: boolean }) => {
+  const navigate = (next: AppSurface) => {
     const resolved: AppSurface =
       (next === 'config' || next === 'storage') && !isAdmin() ? 'fleet' : next;
-    const enteringConsole = !options?.fromHash && surface() === 'chat' && resolved !== 'chat';
     surface.set(resolved);
-    const targetHash = cleanHashForSurface(resolved);
-    // Push a history entry when opening Server Console from Chat so mobile swipe-back returns to Chat.
-    if (enteringConsole) void setBrowserHash(targetHash);
-    else void replaceBrowserHash(targetHash);
+    void replaceBrowserHash(cleanHashForSurface(resolved));
   };
 
   webHostRuntime.setServerConsoleOpener((section) => {
@@ -170,7 +165,7 @@ export default function App() {
     }
     if (!alive) return;
     if (signedIn()) {
-      navigate(parsed.surface, { fromHash: true });
+      navigate(parsed.surface);
     }
   };
 

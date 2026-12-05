@@ -1674,7 +1674,7 @@ export function ChangesStudio(props: {
                 style={{ minWidth: 0, flexShrink: 1 }}
                 popupStyle={{
                   ...floatingStyle(),
-                  width: Math.min(340, Math.max(220, windowSize().width - 16)),
+                  width: 340,
                   maxHeight: Math.min(380, Math.max(180, windowSize().height - 32)),
                 }}
                 trigger={

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, signal, Text, View, windowSize, type JSX } from 'nsh';
+import { cleanup, effect, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
 import { Input, Menu, Popover } from 'nsh/base';
 import type {
   AgentCreated,
@@ -155,7 +155,6 @@ export function RoomHeaderControls(props: {
   const shownMembers = () => activeMembers().slice(0, 5);
   const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
   const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
-  const popoverWidth = () => Math.min(340, Math.max(220, windowSize().width - 16));
   const headerBtnSize = () => (touch || narrow() ? 34 : 26);
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
@@ -312,13 +311,7 @@ export function RoomHeaderControls(props: {
               : undefined
           }
           {...popupMotionProps('down')}
-          popupStyle={{
-            ...floatingStyle(),
-            width: popoverWidth(),
-            maxHeight: 360,
-            padding: 12,
-            gap: 8,
-          }}
+          popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 360, padding: 12, gap: 8 }}
           trigger={
             <Button
               accessibilityLabel={tr('Pinned messages')}
@@ -422,13 +415,7 @@ export function RoomHeaderControls(props: {
             : undefined
         }
         {...popupMotionProps('down')}
-        popupStyle={{
-          ...floatingStyle(),
-          width: popoverWidth(),
-          maxHeight: 380,
-          padding: 10,
-          gap: 8,
-        }}
+        popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 380, padding: 10, gap: 8 }}
         trigger={
           <Button
             accessibilityLabel={tr('Search messages')}
@@ -1021,7 +1008,7 @@ export function RoomMembersModal(props: {
   return (
     <ModalDialog size="form" onCancel={props.onClose}>
       <DialogHeader title={tr('Room members')} />
-      <View style={{ gap: 12 }}>
+      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
         <If when={activeMembers().length === 0}>
           <Text style={{ ...captionTextStyle, color: C.muted }}>{tr('No members yet')}</Text>
         </If>
@@ -1268,7 +1255,7 @@ export function RoomMembersModal(props: {
         <If when={Boolean(error())}>
           <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
         </If>
-      </View>
+      </Scroll>
       <DialogFooter>
         <InteractionAction label={tr('Close')} disabled={busy()} onPress={props.onClose} />
       </DialogFooter>

@@ -551,13 +551,7 @@ function SessionPicker(props: {
         align="start"
         offset={4}
         margin={8}
-        popupStyle={{
-          ...floatingStyle(),
-          width: Math.min(380, Math.max(220, windowSize().width - 16)),
-          maxHeight: 340,
-          padding: 8,
-          gap: 8,
-        }}
+        popupStyle={{ ...floatingStyle(), width: 380, maxHeight: 340, padding: 8, gap: 8 }}
         trigger={
           <Button
             accessibilityLabel={tr('Target conversation')}
@@ -737,13 +731,7 @@ function TimeZonePicker(props: {
           align="start"
           offset={4}
           margin={8}
-          popupStyle={{
-            ...floatingStyle(),
-            width: Math.min(300, Math.max(220, windowSize().width - 16)),
-            maxHeight: 300,
-            padding: 8,
-            gap: 6,
-          }}
+          popupStyle={{ ...floatingStyle(), width: 300, maxHeight: 300, padding: 8, gap: 6 }}
           trigger={
             <Button
               accessibilityLabel={tr('Automation time zone')}

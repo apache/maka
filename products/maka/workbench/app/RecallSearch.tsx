@@ -408,140 +408,135 @@ export function RecallSearch(props: {
       <If
         when={state().kind === 'failed' && rows().length === 0}
         else={
-          <View style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
-            <List
-              each={rows()}
-              estimatedItemSize={128}
-              ref={(node) => {
-                list = node;
-              }}
-              style={{ flex: 1, minHeight: 0, opacity: state().kind === 'ready' ? 1 : 0.5 }}
-              empty={
-                <If when={state().kind === 'ready'}>
-                  <Text style={{ ...bodyTextStyle, color: C.muted }}>
-                    {within()
-                      ? tr('No matching messages.')
-                      : tr('No matching conversations or messages.')}
-                  </Text>
-                </If>
-              }
-            >
-              {(item) => (
-                <Each of={[item()]} key={(row: Row) => row.id}>
-                  {(value) => {
-                    const row = value();
-                    if (row.kind === 'gap')
-                      return (
-                        <View style={{ padding: 12 }}>
-                          <Text style={{ ...captionTextStyle, color: C.warning }}>
-                            {row.reason}
-                          </Text>
-                        </View>
-                      );
-                    const result = row.result;
-                    const session =
-                      result.kind === 'title' ? result.session : result.passage.session;
-                    const preview = result.kind === 'passage' ? excerptRuns(result.passage) : [];
-                    const title = () => session.title || tr('Untitled conversation');
+          <List
+            each={rows()}
+            estimatedItemSize={128}
+            ref={(node) => {
+              list = node;
+            }}
+            style={{ flex: 1, minHeight: 0, opacity: state().kind === 'ready' ? 1 : 0.5 }}
+            empty={
+              <If when={state().kind === 'ready'}>
+                <Text style={{ ...bodyTextStyle, color: C.muted }}>
+                  {within()
+                    ? tr('No matching messages.')
+                    : tr('No matching conversations or messages.')}
+                </Text>
+              </If>
+            }
+          >
+            {(item) => (
+              <Each of={[item()]} key={(row: Row) => row.id}>
+                {(value) => {
+                  const row = value();
+                  if (row.kind === 'gap')
                     return (
-                      <Button
-                        accessibilityLabel={
-                          result.kind === 'title'
-                            ? tr('Open conversation {title}', { title: title() })
-                            : tr('Open matching passage in {title}', { title: title() })
-                        }
-                        onPress={inputAction(choose, {
-                          request: row.request,
-                          index: row.index,
-                        })}
-                        disabled={opening() || state().kind !== 'ready'}
-                        selected={index() === row.index}
-                        style={{
-                          height: result.kind === 'title' || row.within ? 72 : 128,
-                          minWidth: 0,
-                          flexDirection: 'column',
-                          alignItems: 'stretch',
-                          justifyContent: 'center',
-                          padding: 12,
-                          gap: 4,
-                          borderRadius: radius(8),
-                          borderWidth: lineWidth(),
-                          borderColor: 'transparent',
-                          backgroundColor:
-                            index() === row.index ? layered(C.surface, 'selected') : C.surface,
-                        }}
-                        surface="filled"
-                        fill={C.surface}
-                        focusStyle={quietFocusStyle()}
-                      >
-                        <If when={!row.within}>
-                          <View
-                            style={[
-                              { flexDirection: 'row', gap: 8, alignItems: 'center' },
-                              { pointerEvents: 'none' },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                {
-                                  ...bodyTextStyle,
-                                  flex: 1,
-                                  color: C.text,
-                                  fontWeight: fontWeights.medium,
-                                },
-                                { numberOfLines: 1, textOverflow: 'ellipsis' },
-                              ]}
-                            >
-                              {title()}
-                            </Text>
-                            <If when={session.archived}>
-                              <Text style={{ ...captionTextStyle, color: C.muted }}>
-                                {tr('Archived')}
-                              </Text>
-                            </If>
-                          </View>
-                          <Text
-                            style={[
-                              { ...captionTextStyle, color: C.muted },
-                              { pointerEvents: 'none', numberOfLines: 1, textOverflow: 'ellipsis' },
-                            ]}
-                          >
-                            {session.workspace.path}
-                          </Text>
-                        </If>
-                        <If when={result.kind === 'passage'}>
-                          <Text
-                            style={[
-                              { ...captionTextStyle, color: C.secondary },
-                              { pointerEvents: 'none', numberOfLines: 3, textOverflow: 'ellipsis' },
-                            ]}
-                          >
-                            <Each of={preview}>
-                              {(run) => (
-                                <Text
-                                  style={
-                                    run().matched
-                                      ? {
-                                          backgroundColor: `${C.accent}33`,
-                                          color: C.text,
-                                          fontWeight: fontWeights.medium,
-                                        }
-                                      : {}
-                                  }
-                                >
-                                  {run().text}
-                                </Text>
-                              )}
-                            </Each>
-                          </Text>
-                        </If>
-                      </Button>
+                      <View style={{ padding: 12 }}>
+                        <Text style={{ ...captionTextStyle, color: C.warning }}>{row.reason}</Text>
+                      </View>
                     );
-                  }}
-                </Each>
-              )}
-            </List>
-          </View>
+                  const result = row.result;
+                  const session = result.kind === 'title' ? result.session : result.passage.session;
+                  const preview = result.kind === 'passage' ? excerptRuns(result.passage) : [];
+                  const title = () => session.title || tr('Untitled conversation');
+                  return (
+                    <Button
+                      accessibilityLabel={
+                        result.kind === 'title'
+                          ? tr('Open conversation {title}', { title: title() })
+                          : tr('Open matching passage in {title}', { title: title() })
+                      }
+                      onPress={inputAction(choose, {
+                        request: row.request,
+                        index: row.index,
+                      })}
+                      disabled={opening() || state().kind !== 'ready'}
+                      selected={index() === row.index}
+                      style={{
+                        height: result.kind === 'title' || row.within ? 72 : 128,
+                        minWidth: 0,
+                        flexDirection: 'column',
+                        alignItems: 'stretch',
+                        justifyContent: 'center',
+                        padding: 12,
+                        gap: 4,
+                        borderRadius: radius(8),
+                        borderWidth: lineWidth(),
+                        borderColor: 'transparent',
+                        backgroundColor:
+                          index() === row.index ? layered(C.surface, 'selected') : C.surface,
+                      }}
+                      surface="filled"
+                      fill={C.surface}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <If when={!row.within}>
+                        <View
+                          style={[
+                            { flexDirection: 'row', gap: 8, alignItems: 'center' },
+                            { pointerEvents: 'none' },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              {
+                                ...bodyTextStyle,
+                                flex: 1,
+                                color: C.text,
+                                fontWeight: fontWeights.medium,
+                              },
+                              { numberOfLines: 1, textOverflow: 'ellipsis' },
+                            ]}
+                          >
+                            {title()}
+                          </Text>
+                          <If when={session.archived}>
+                            <Text style={{ ...captionTextStyle, color: C.muted }}>
+                              {tr('Archived')}
+                            </Text>
+                          </If>
+                        </View>
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.muted },
+                            { pointerEvents: 'none', numberOfLines: 1, textOverflow: 'ellipsis' },
+                          ]}
+                        >
+                          {session.workspace.path}
+                        </Text>
+                      </If>
+                      <If when={result.kind === 'passage'}>
+                        <Text
+                          style={[
+                            { ...captionTextStyle, color: C.secondary },
+                            { pointerEvents: 'none', numberOfLines: 3, textOverflow: 'ellipsis' },
+                          ]}
+                        >
+                          <Each of={preview}>
+                            {(run) => (
+                              <Text
+                                style={
+                                  run().matched
+                                    ? {
+                                        backgroundColor: `${C.accent}33`,
+                                        color: C.text,
+                                        fontWeight: fontWeights.medium,
+                                      }
+                                    : {}
+                                }
+                              >
+                                {run().text}
+                              </Text>
+                            )}
+                          </Each>
+                        </Text>
+                      </If>
+                    </Button>
+                  );
+                }}
+              </Each>
+            )}
+          </List>
         }
       >
         <RegionEmptyError

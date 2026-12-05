@@ -68,7 +68,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           margin={8}
           popupStyle={{
             ...floatingStyle(),
-            width: Math.min(420, Math.max(220, windowSize().width - 16)),
+            width: 420,
             maxHeight: Math.min(360, Math.max(0, windowSize().height - 16)),
             gap: 8,
           }}

@@ -1014,7 +1014,7 @@ export function SettingsInput(props: {
                 : {
                     flexDirection: 'row',
                     alignItems: 'center',
-                    height: 28,
+                    height: touch ? 36 : 28,
                     paddingRight: 2,
                     backgroundColor: C.panel,
                     borderWidth: lineWidth(),
@@ -1031,7 +1031,7 @@ export function SettingsInput(props: {
                 input = node;
               }}
               accessibilityLabel={props.label}
-              autoFocus={props.autoFocus}
+              autoFocus={!touch && props.autoFocus}
               value={props.value}
               placeholder={props.placeholder}
               onChange={({ value }) => props.change(value)}
@@ -1054,6 +1054,7 @@ export function SettingsInput(props: {
                     }
                   : {
                       ...inputTextStyle,
+                      ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
                       color: props.disabled ? C.muted : C.text,
                       placeholderColor: C.muted,
                       flex: 1,

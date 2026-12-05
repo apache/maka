@@ -100,11 +100,7 @@ function FamilyPopover(props: {
       offset={6}
       margin={8}
       style={props.shrink ? { minWidth: 0, flexShrink: 1 } : undefined}
-      popupStyle={{
-        ...floatingStyle(),
-        width: Math.min(336, Math.max(220, windowSize().width - 16)),
-        padding: 6,
-      }}
+      popupStyle={{ ...floatingStyle(), width: 336, padding: 6 }}
       trigger={props.trigger}
     >
       <View style={{ gap: 2 }}>

@@ -18,18 +18,7 @@
  */
 
 import { formatCount } from './numberFormat';
-import {
-  Clipboard,
-  cleanup,
-  computed,
-  effect,
-  Scroll,
-  signal,
-  Text,
-  untracked,
-  View,
-  windowSize,
-} from 'nsh';
+import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
 import { Input, Popover, TextView } from 'nsh/base';
 import { ChangesStudio } from './ChangesStudio';
 import { useHost } from './host';
@@ -523,12 +512,7 @@ export function PullRequestTab(props: {
               align="end"
               offset={4}
               margin={8}
-              popupStyle={{
-                ...floatingStyle(),
-                width: Math.min(320, Math.max(220, windowSize().width - 16)),
-                padding: 12,
-                gap: 12,
-              }}
+              popupStyle={{ ...floatingStyle(), width: 320, padding: 12, gap: 12 }}
               trigger={
                 <Button
                   accessibilityLabel={

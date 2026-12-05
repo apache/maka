@@ -116,7 +116,6 @@ export function ModalDialog(props: {
           maxWidth: WIDTHS[props.size],
           maxHeight: props.height ?? '100%',
           minHeight: 0,
-          overflow: 'hidden',
           ...(props.height === undefined ? {} : { flex: 1 }),
           padding: 16,
           gap: 16,

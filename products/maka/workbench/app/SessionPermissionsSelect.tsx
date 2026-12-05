@@ -197,7 +197,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
       style={{ minWidth: 0, flexShrink: iconOnly() ? 0 : 1, maxWidth: '100%' }}
       popupStyle={{
         ...floatingStyle(),
-        width: Math.min(340, Math.max(220, windowSize().width - 16)),
+        width: 340,
         maxHeight: Math.max(0, windowSize().height - 16),
       }}
       trigger={

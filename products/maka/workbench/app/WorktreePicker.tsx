@@ -129,7 +129,7 @@ export function WorktreePicker(props: {
       }
       popupStyle={{
         ...floatingStyle(),
-        width: Math.min(340, Math.max(220, windowSize().width - 16)),
+        width: 340,
         maxHeight: Math.min(396, Math.max(180, windowSize().height - 32)),
       }}
       trigger={
