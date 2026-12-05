@@ -33,11 +33,6 @@ const MOST_PER_WINDOW: usize = 4000;
 const DEEPEST: usize = 40;
 const BUDGET: Duration = Duration::from_millis(1500);
 
-pub(super) fn trusted() -> bool {
-    // SAFETY: no arguments.
-    unsafe { AXIsProcessTrusted() }
-}
-
 /// The controls of each of `windows`, in global points; none for a window Accessibility cannot
 /// read. Blocks on the apps' answers, so it runs off the main thread.
 pub(super) fn scan(windows: &[crate::window_list::Window]) -> Vec<Vec<CGRect>> {
@@ -192,7 +187,6 @@ const AX_VALUE_CG_SIZE: u32 = 2;
 
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
-    fn AXIsProcessTrusted() -> bool;
     fn AXUIElementCreateSystemWide() -> CfRef;
     fn AXUIElementCreateApplication(pid: i32) -> CfRef;
     fn AXUIElementSetMessagingTimeout(element: CfRef, seconds: f32) -> i32;
