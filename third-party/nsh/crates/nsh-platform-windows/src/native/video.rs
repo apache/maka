@@ -378,7 +378,7 @@ impl VideoItem {
         let id = self.id;
         let req = request.to_owned();
         let encode_and_send = move || {
-            let payload = match crate::canvas::offscreen::encode_bgra_png(&pixels, w, h) {
+            let payload = match crate::canvas::encode_bgra_png(&pixels, w, h) {
                 Ok(png) => EventPayload::Map(vec![
                     ("request", PayloadValue::Str(req)),
                     (

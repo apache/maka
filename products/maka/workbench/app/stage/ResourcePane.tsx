@@ -616,7 +616,16 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
           openPullRequest={(target) => resources.openPullRequest({ sessionId, ...target })}
           runtime={resources.runtime}
           directory={resources.directory}
-          openPluginStage={(contribution) => resources.openPluginStage(contribution, { sessionId })}
+          openPluginStage={(contribution, stageOpts) =>
+            resources.openPluginStage(contribution, {
+              sessionId,
+              ...(stageOpts?.freshTab
+                ? {
+                    tabKey: `${contribution.id}:${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                  }
+                : {}),
+            })
+          }
           openStageRoute={(route) => resources.openStageRoute(route, sessionId)}
         />
       </If>

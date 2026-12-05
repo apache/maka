@@ -32,6 +32,7 @@ import {
 import {
   command,
   createRichEditor,
+  Input,
   insertContent,
   replaceSuggestion,
   RichEditor,
@@ -71,7 +72,9 @@ import {
   parseFrontmatterMeta,
   serializeDocToMarkdown,
   splitFrontmatter,
+  updateFrontmatterPriority,
   updateFrontmatterStatus,
+  updateFrontmatterTags,
   type DiffSummary,
   type NoteStatus,
   type OutlineHeading,
@@ -155,13 +158,18 @@ export function NotesStageView(props: {
     diff: DiffSummary;
   } | null>(null);
 
-  // Maps runtime data: URIs back to managed note-asset://<sha256>.<ext> URIs so
-  // saved Markdown and Host storage NEVER bloat with inline base64 payloads.
-  const runtimeDataToAssetUri = new Map<string, string>();
+  const confirmDelete = signal(false);
+  const addingTag = signal(false);
+  const tagDraft = signal('');
+
+  // Maps runtime display/playback URLs (data:image/... or local file://...)
+  // back to canonical note-asset://<sha256>.<ext> URIs on save and quote.
+  const runtimeUrlToAssetUri = new Map<string, string>();
 
   let alive = true;
   let suppressChange = false;
-  let loadedBaselineJson = '';
+  let lastSavedDocJson = '';
+  let editSeq = 0;
   let composing = false;
   let pendingExternalText: { text: string; version: string } | null = null;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -275,6 +283,8 @@ export function NotesStageView(props: {
   const editorConfig = buildNotesEditorConfig({
     video: {
       quoteVideo: ({ src, time, duration, markers, frame }) => {
+        const canonicalSrc =
+          runtimeUrlToAssetUri.get(src) ?? (src.startsWith('data:') ? 'embedded-video' : src);
         const ts = formatTimestamp(time);
         const safeTs = ts.replace(/:/g, '-');
         const markerSummary = markers.length
@@ -286,7 +296,7 @@ export function NotesStageView(props: {
         quoteToSession(
           {
             label: `Video @${ts}`,
-            text: `Video: ${src}\nTimestamp: @${ts}${duration ? ` / ${formatTimestamp(duration)}` : ''}${frameInfo}${markerSummary}`,
+            text: `Video: ${canonicalSrc}\nTimestamp: @${ts}${duration ? ` / ${formatTimestamp(duration)}` : ''}${frameInfo}${markerSummary}`,
           },
           'insert',
           frame
@@ -307,7 +317,7 @@ export function NotesStageView(props: {
         try {
           const stored = await store.storeAsset('image/png', dataBase64, filename);
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
-          runtimeDataToAssetUri.set(displayUri, stored.uri);
+          runtimeUrlToAssetUri.set(displayUri, stored.uri);
           const imageBlock = {
             type: 'paragraph',
             content: [{ type: 'image', attrs: { src: displayUri, alt: `Frame @${ts}` } }],
@@ -370,18 +380,22 @@ export function NotesStageView(props: {
     }
   };
 
-  /** Map any runtime data: URIs back to note-asset://<id> before saving Markdown. */
+  /** Map runtime display/playback URLs back to canonical note-asset://<id> before saving. */
   const dehydrateNoteAssets = (markdown: string): string => {
     let out = markdown;
-    for (const [dataUri, assetUri] of runtimeDataToAssetUri.entries()) {
-      if (out.includes(dataUri)) {
-        out = out.split(dataUri).join(assetUri);
+    for (const [runtimeUrl, assetUri] of runtimeUrlToAssetUri.entries()) {
+      if (out.includes(runtimeUrl)) {
+        out = out.split(runtimeUrl).join(assetUri);
       }
     }
     return out;
   };
 
-  /** Resolve note-asset://<id> links into runtime display data URIs in memory (never written back). */
+  /**
+   * Resolve note-asset://<id> links for runtime display without mutating persisted Markdown:
+   * - Videos resolve to local streaming playback URLs (NEVER base64-encoded into JS RAM).
+   * - Images resolve to data: URIs for cross-platform <Image> rendering.
+   */
   const hydrateNoteAssets = async (markdown: string): Promise<string> => {
     const matches = [...markdown.matchAll(NOTE_ASSET_URI_RE)];
     if (matches.length === 0) return markdown;
@@ -389,10 +403,12 @@ export function NotesStageView(props: {
     const uniqueUris = new Set(matches.map((m) => m[0]));
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
-        const dataUri = await store.resolveAssetDataUri(assetUri);
-        if (dataUri) {
-          runtimeDataToAssetUri.set(dataUri, assetUri);
-          out = out.split(assetUri).join(dataUri);
+        const resolved = VIDEO_EXT_RE.test(assetUri)
+          ? await store.resolveAssetPlaybackUrl(assetUri)
+          : await store.resolveAssetDataUri(assetUri);
+        if (resolved) {
+          runtimeUrlToAssetUri.set(resolved, assetUri);
+          out = out.split(assetUri).join(resolved);
         }
       }),
     );
@@ -420,7 +436,8 @@ export function NotesStageView(props: {
         editor.setContent(hydrated, 'json');
       }
       const settledDoc = editor.getJSON() as RichDocNode;
-      loadedBaselineJson = JSON.stringify(settledDoc);
+      lastSavedDocJson = JSON.stringify(settledDoc);
+      confirmDelete.set(false);
       outline.set(extractOutline(settledDoc));
       editorTick.set(editorTick() + 1);
     } finally {
@@ -518,8 +535,23 @@ export function NotesStageView(props: {
     }
     if (!dirty() || loading()) return;
     const seqAtStart = switchSeq;
+    const savingSeq = editSeq;
+    const savingDocJson = JSON.stringify(editor.getJSON());
     const modeAtStart = docMode();
     const text = serializeCurrentMarkdown();
+
+    const settleSaved = () => {
+      lastSavedDocJson = savingDocJson;
+      saveError.set(null);
+      if (editSeq === savingSeq) {
+        dirty.set(false);
+      } else {
+        // User kept typing while save was in flight: keep dirty and flush newer edits.
+        dirty.set(true);
+        scheduleSave();
+      }
+      publishMetaAndContext();
+    };
 
     if (modeAtStart === 'personal') {
       const id = activePersonalId();
@@ -530,9 +562,7 @@ export function NotesStageView(props: {
         if (res.kind === 'updated') {
           personalRevision.set(res.note.revision);
           diskText.set(res.note.content);
-          dirty.set(false);
-          saveError.set(null);
-          publishMetaAndContext();
+          settleSaved();
         } else if (res.kind === 'conflict') {
           handleExternalUpdate(res.current.content, res.current.revision);
         }
@@ -563,10 +593,8 @@ export function NotesStageView(props: {
       if (reply?.kind === 'returned' && reply.value?.kind === 'saved') {
         if (typeof reply.value.version === 'string') workspaceVersion.set(reply.value.version);
         diskText.set(text);
-        dirty.set(false);
-        saveError.set(null);
         invalidateWorkspaceMarkdownCache(target.sessionId);
-        publishMetaAndContext();
+        settleSaved();
       } else if (reply?.kind === 'returned' && reply.value?.kind === 'conflict') {
         const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
         try {
@@ -860,7 +888,9 @@ export function NotesStageView(props: {
           if (isLocal) {
             try {
               const imported = await store.importAsset(uri);
-              src = imported.uri;
+              const playable = imported.playbackUrl ?? uri;
+              runtimeUrlToAssetUri.set(playable, imported.uri);
+              src = playable;
             } catch (reason) {
               saveError.set(
                 reason instanceof Error ? reason.message : 'Unable to import dropped video asset.',
@@ -885,7 +915,7 @@ export function NotesStageView(props: {
               const imported = await store.importAsset(uri);
               const displayUri = await store.resolveAssetDataUri(imported.uri);
               if (displayUri) {
-                runtimeDataToAssetUri.set(displayUri, imported.uri);
+                runtimeUrlToAssetUri.set(displayUri, imported.uri);
                 editor.run(
                   command('setImage', {
                     src: displayUri,
@@ -926,11 +956,33 @@ export function NotesStageView(props: {
           // Persist content-addressed binary to Host managed assets — never dump base64 into .md!
           const stored = await store.storeAsset(file.mime, dataBase64, file.name);
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
-          runtimeDataToAssetUri.set(displayUri, stored.uri);
+          runtimeUrlToAssetUri.set(displayUri, stored.uri);
           editor.run(command('setImage', { src: displayUri, alt: file.name ?? 'image' }));
         } catch (reason) {
           saveError.set(
             reason instanceof Error ? reason.message : 'Unable to store pasted image asset.',
+          );
+        }
+      } else if (file.mime.startsWith('video/')) {
+        try {
+          const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
+          const stored = await store.storeAsset(file.mime, dataBase64, file.name);
+          const playable = stored.playbackUrl ?? stored.uri;
+          if (stored.playbackUrl) runtimeUrlToAssetUri.set(stored.playbackUrl, stored.uri);
+          editor.run(
+            insertContent({
+              type: 'makaVideo',
+              attrs: {
+                src: playable,
+                title: file.name ?? 'Video',
+                poster: '',
+                markersJson: '[]',
+              },
+            }),
+          );
+        } catch (reason) {
+          saveError.set(
+            reason instanceof Error ? reason.message : 'Unable to store dropped video asset.',
           );
         }
       }
@@ -1010,7 +1062,16 @@ export function NotesStageView(props: {
   const stopUpdate = editor.on('update', () => {
     if (suppressChange || loading()) return;
     const currentDoc = editor.getJSON() as RichDocNode;
-    if (JSON.stringify(currentDoc) === loadedBaselineJson) return;
+    const currentJson = JSON.stringify(currentDoc);
+    if (currentJson === lastSavedDocJson) {
+      if (dirty()) {
+        editSeq += 1;
+        dirty.set(false);
+        publishMetaAndContext();
+      }
+      return;
+    }
+    editSeq += 1;
     dirty.set(true);
     outline.set(extractOutline(currentDoc));
     editorTick.set(editorTick() + 1);
@@ -1431,6 +1492,59 @@ export function NotesStageView(props: {
           <Icon name="ask" size={14} color={C.accentText} />
         </Button>
 
+        <If when={docMode() === 'personal' && activePersonalId() !== null}>
+          <Button
+            accessibilityLabel={confirmDelete() ? 'Confirm delete note' : 'Delete note'}
+            tooltip={textTooltip(() =>
+              confirmDelete() ? 'Click again to delete note' : 'Delete note',
+            )}
+            onPress={() => {
+              if (!confirmDelete()) {
+                confirmDelete.set(true);
+                return;
+              }
+              const deletingId = activePersonalId();
+              confirmDelete.set(false);
+              if (!deletingId) return;
+              void (async () => {
+                try {
+                  await store.deleteNote(deletingId);
+                  if (!alive) return;
+                  const remaining = store.notes();
+                  if (remaining.length > 0) {
+                    await openPersonalNote(remaining[0]!.id);
+                  } else {
+                    await createNewPersonalNote();
+                  }
+                } catch (reason) {
+                  if (alive) {
+                    saveError.set(
+                      reason instanceof Error ? reason.message : 'Unable to delete note.',
+                    );
+                  }
+                }
+              })();
+            }}
+            style={{
+              height: 26,
+              paddingHorizontal: confirmDelete() ? 8 : 0,
+              width: confirmDelete() ? undefined : 26,
+              borderRadius: radius(6),
+              backgroundColor: confirmDelete() ? C.danger : 'transparent',
+              alignItems: 'center',
+              justifyContent: 'center',
+            }}
+          >
+            <If when={confirmDelete()} else={<Icon name="trash" size={14} color={C.muted} />}>
+              <Text
+                style={{ ...captionTextStyle, color: C.onAccent, fontWeight: fontWeights.medium }}
+              >
+                Delete?
+              </Text>
+            </If>
+          </Button>
+        </If>
+
         <If when={docMode() === 'workspace' && workspaceTarget() !== null}>
           <Button
             accessibilityLabel="Open raw Markdown source"
@@ -1590,6 +1704,161 @@ export function NotesStageView(props: {
         {/* Document RichEditor Canvas */}
         <If when={viewMode() === 'doc'}>
           <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
+            {(() => {
+              const meta = parseFrontmatterMeta(diskText());
+              const statusOrder: readonly NoteStatus[] = ['todo', 'in-progress', 'done'];
+              const priorityOrder = [null, 'low', 'medium', 'high'] as const;
+              const applyFrontmatterChange = (nextMd: string) => {
+                const { frontmatter: nextFm } = splitFrontmatter(nextMd);
+                frontmatter.set(nextFm);
+                diskText.set(nextMd);
+                editSeq += 1;
+                dirty.set(true);
+                publishMetaAndContext();
+                void flushSave();
+              };
+              const cycleStatus = () => {
+                const idx = statusOrder.indexOf(meta.status);
+                const next = statusOrder[(idx + 1) % statusOrder.length]!;
+                applyFrontmatterChange(updateFrontmatterStatus(serializeCurrentMarkdown(), next));
+              };
+              const cyclePriority = () => {
+                const cur = meta.priority?.toLowerCase() ?? null;
+                const idx = priorityOrder.indexOf(cur as (typeof priorityOrder)[number]);
+                const next = priorityOrder[(idx + 1) % priorityOrder.length];
+                applyFrontmatterChange(updateFrontmatterPriority(serializeCurrentMarkdown(), next));
+              };
+              const removeTag = (tag: string) => {
+                applyFrontmatterChange(
+                  updateFrontmatterTags(
+                    serializeCurrentMarkdown(),
+                    meta.tags.filter((t) => t !== tag),
+                  ),
+                );
+              };
+              const commitTag = () => {
+                const clean = tagDraft().trim().replace(/,/g, '');
+                tagDraft.set('');
+                addingTag.set(false);
+                if (!clean) return;
+                applyFrontmatterChange(
+                  updateFrontmatterTags(serializeCurrentMarkdown(), [...meta.tags, clean]),
+                );
+              };
+              const statusLabel =
+                meta.status === 'done'
+                  ? 'Done'
+                  : meta.status === 'in-progress'
+                    ? 'In Progress'
+                    : 'To Do';
+              return (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    flexWrap: 'wrap',
+                    alignItems: 'center',
+                    gap: 6,
+                    paddingHorizontal: 14,
+                    paddingVertical: 6,
+                    borderBottomWidth: lineWidth(),
+                    borderBottomColor: C.lineSoft,
+                  }}
+                >
+                  <Button
+                    accessibilityLabel="Cycle note status"
+                    onPress={cycleStatus}
+                    style={{
+                      height: 22,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(999),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: C.secondary }}>{statusLabel}</Text>
+                  </Button>
+                  <Button
+                    accessibilityLabel="Cycle note priority"
+                    onPress={cyclePriority}
+                    style={{
+                      height: 22,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(999),
+                      backgroundColor: C.card,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                      justifyContent: 'center',
+                    }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: meta.priority ? C.text : C.muted }}>
+                      {meta.priority ? `Priority: ${meta.priority}` : 'Priority'}
+                    </Text>
+                  </Button>
+                  {meta.tags.map((tag) => (
+                    <View
+                      style={{
+                        height: 22,
+                        paddingLeft: 8,
+                        paddingRight: 4,
+                        borderRadius: radius(999),
+                        backgroundColor: C.raised,
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        gap: 3,
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>#{tag}</Text>
+                      <Button
+                        accessibilityLabel={`Remove tag ${tag}`}
+                        onPress={() => removeTag(tag)}
+                        style={{
+                          width: 14,
+                          height: 14,
+                          alignItems: 'center',
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Icon name="close" size={9} color={C.muted} />
+                      </Button>
+                    </View>
+                  ))}
+                  <If
+                    when={addingTag()}
+                    else={
+                      <Button
+                        accessibilityLabel="Add tag"
+                        onPress={() => addingTag.set(true)}
+                        style={{
+                          height: 22,
+                          paddingHorizontal: 7,
+                          borderRadius: radius(999),
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Text style={{ ...captionTextStyle, color: C.muted }}>+ Tag</Text>
+                      </Button>
+                    }
+                  >
+                    <Input
+                      value={tagDraft()}
+                      onChange={({ value }) => tagDraft.set(value)}
+                      onSubmit={commitTag}
+                      onBlur={commitTag}
+                      placeholder="tag…"
+                      autoFocus
+                      style={{
+                        ...captionTextStyle,
+                        width: 88,
+                        height: 22,
+                        color: C.text,
+                      }}
+                    />
+                  </If>
+                </View>
+              );
+            })()}
             <RichEditor
               editor={editor}
               placeholder="Write something, type / for live blocks, or [[ to link a page…"
@@ -1603,7 +1872,15 @@ export function NotesStageView(props: {
                   handleExternalUpdate(pending.text, pending.version);
                 }
               }}
-              onFileDrop={({ uris }) => handleFileUris(uris)}
+              onFileDrop={(event) => {
+                if (event.uris.length > 0) handleFileUris(event.uris);
+                const droppedFiles = (
+                  event as {
+                    files?: readonly { name?: string; mime?: string; data?: Uint8Array | string }[];
+                  }
+                ).files;
+                if (droppedFiles && droppedFiles.length > 0) void handlePastedFiles(droppedFiles);
+              }}
               onPasteFiles={({ paste }) => {
                 if (paste.uris.length > 0) handleFileUris(paste.uris);
                 if (paste.files.length > 0) void handlePastedFiles(paste.files);

@@ -95060,6 +95060,9 @@ export const contracts: {
                 format: 'uint64',
                 minimum: 0,
               },
+              playbackUrl: {
+                type: ['string', 'null'],
+              },
             },
             required: ['id', 'uri', 'mimeType', 'byteLength'],
             title: 'NotesStoreAssetOutput',
@@ -95274,6 +95277,66 @@ export const contracts: {
           },
           resources: {},
         },
+        resolveAsset: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            required: ['id'],
+            title: 'NotesResolveAssetInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              asset: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/NotesResolvedAsset',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            title: 'NotesResolveAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesResolvedAsset: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  byteLength: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  playbackUrl: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'uri', 'mimeType', 'byteLength', 'playbackUrl'],
+              },
+            },
+          },
+          resources: {},
+        },
         storeAsset: {
           mode: 'mutation',
           input: {
@@ -95312,6 +95375,9 @@ export const contracts: {
                 type: 'integer',
                 format: 'uint64',
                 minimum: 0,
+              },
+              playbackUrl: {
+                type: ['string', 'null'],
               },
             },
             required: ['id', 'uri', 'mimeType', 'byteLength'],

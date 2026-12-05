@@ -17,7 +17,17 @@
  * under the License.
  */
 
-import { cleanup, Image, platform, signal, Text, Video, View, type VideoRef } from 'nsh';
+import {
+  cleanup,
+  Image,
+  PanResponder,
+  platform,
+  signal,
+  Text,
+  Video,
+  View,
+  type VideoRef,
+} from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import {
@@ -179,6 +189,29 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
       rateIdx.set((rateIdx() + 1) % RATES.length);
     };
 
+    const scrubToLocalX = (localX: number) => {
+      const dur = duration();
+      const width = barWidth();
+      if (!dur || dur <= 0 || width <= 0) return;
+      const ratio = Math.max(0, Math.min(1, localX / width));
+      seekTo(ratio * dur, !paused());
+    };
+
+    let dragStartPageX = 0;
+    let dragStartLocalX = 0;
+    const scrubberPan = PanResponder.create({
+      onStartShouldSetPanResponder: () => true,
+      onMoveShouldSetPanResponder: () => true,
+      onPanResponderGrant: (event) => {
+        dragStartPageX = event.pageX;
+        dragStartLocalX = event.locationX;
+        scrubToLocalX(event.locationX);
+      },
+      onPanResponderMove: (event) => {
+        scrubToLocalX(dragStartLocalX + (event.pageX - dragStartPageX));
+      },
+    });
+
     const finishCapture = (
       mode: 'preview' | 'quote',
       time: number,
@@ -228,7 +261,9 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
         finishCapture(mode, time, undefined, 'Timed out waiting for video frame.');
       }, CAPTURE_TIMEOUT_MS);
       pendingCapture = { request, time, mode, timer };
-      videoRef.captureFrame({ request, time });
+      // Omit `time` so every platform captures the exact currently displayed frame
+      // without triggering an unnecessary async seek race.
+      videoRef.captureFrame({ request });
     };
 
     const handleFrameCapture = (e: {
@@ -360,32 +395,37 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               />
             </If>
 
-            {/* Interactive Timeline Scrubber */}
+            {/* Interactive Draggable Timeline Scrubber (20px hit area, 4px visual track) */}
             <View
               onLayout={({ bounds }) => {
                 if (bounds.size.width > 0) barWidth.set(bounds.size.width);
               }}
-              onPress={(event) => {
-                const dur = duration();
-                const locX = (event as { location?: { x?: number } })?.location?.x;
-                if (dur && dur > 0 && typeof locX === 'number') {
-                  seekTo((locX / barWidth()) * dur, !paused());
-                }
-              }}
+              {...(platform.idiom !== 'terminal' ? scrubberPan.panHandlers : {})}
               style={{
-                height: 6,
-                backgroundColor: C.raised,
+                height: 20,
                 width: '100%',
-                position: 'relative',
+                justifyContent: 'center',
+                paddingHorizontal: 10,
+                backgroundColor: C.card,
               }}
             >
               <View
                 style={{
-                  height: 6,
-                  width: `${Math.round(progressRatio() * 1000) / 10}%`,
-                  backgroundColor: C.accent,
+                  height: 4,
+                  borderRadius: radius(2),
+                  backgroundColor: C.raised,
+                  width: '100%',
+                  overflow: 'hidden',
                 }}
-              />
+              >
+                <View
+                  style={{
+                    height: 4,
+                    width: `${Math.round(progressRatio() * 1000) / 10}%`,
+                    backgroundColor: C.accent,
+                  }}
+                />
+              </View>
             </View>
 
             {/* Compact Transport & Actions Bar */}
@@ -433,6 +473,21 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 <Text style={{ ...captionTextStyle, color: C.muted }}>{RATES[rateIdx()]}x</Text>
               </Button>
 
+              <Button
+                accessibilityLabel={muted() ? 'Unmute video' : 'Mute video'}
+                onPress={() => muted.set(!muted())}
+                style={{
+                  height: 24,
+                  paddingHorizontal: 6,
+                  borderRadius: radius(6),
+                  justifyContent: 'center',
+                }}
+              >
+                <Text style={{ ...captionTextStyle, color: muted() ? C.accentText : C.muted }}>
+                  {muted() ? 'Muted' : 'Sound'}
+                </Text>
+              </Button>
+
               <View style={{ flex: 1 }} />
 
               <Button
@@ -441,7 +496,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 onPress={() => addingMarker.set(!addingMarker())}
                 style={{
                   height: 24,
-                  paddingHorizontal: 8,
+                  paddingHorizontal: 7,
                   borderRadius: radius(6),
                   flexDirection: 'row',
                   alignItems: 'center',
@@ -459,37 +514,23 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 tooltip={textTooltip(() =>
                   capturing()
                     ? 'Capturing frame…'
-                    : `Capture frame @${formatTimestamp(currentTime())}`,
+                    : `Capture frame @${formatTimestamp(currentTime())} (Insert or Quote)`,
                 )}
                 disabled={capturing()}
                 onPress={() => requestCapture('preview')}
                 style={{
-                  width: 26,
-                  height: 26,
+                  height: 24,
+                  paddingHorizontal: 8,
                   borderRadius: radius(6),
+                  flexDirection: 'row',
                   alignItems: 'center',
-                  justifyContent: 'center',
+                  gap: 4,
+                  backgroundColor: C.raised,
                   opacity: capturing() ? 0.5 : 1,
                 }}
               >
-                <Icon name="camera" size={14} color={C.secondary} />
-              </Button>
-
-              <Button
-                accessibilityLabel="Diagnose frame with Agent"
-                tooltip={textTooltip(() => 'Capture frame & quote timestamp to Session')}
-                disabled={capturing()}
-                onPress={() => requestCapture('quote')}
-                style={{
-                  width: 26,
-                  height: 26,
-                  borderRadius: radius(6),
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  opacity: capturing() ? 0.5 : 1,
-                }}
-              >
-                <Icon name="ask" size={14} color={C.accentText} />
+                <Icon name="camera" size={13} color={C.accentText} />
+                <Text style={{ ...captionTextStyle, color: C.text }}>Frame</Text>
               </Button>
 
               <Button

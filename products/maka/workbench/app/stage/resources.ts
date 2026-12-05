@@ -1319,6 +1319,22 @@ export function createResources(
  * quote bubble), so both Conversations and Rooms stay aware of the active Stage document with
  * zero KV prefix invalidation and zero chat-stream noise.
  */
+function truncateUtf8Bytes(raw: string | undefined, maxBytes: number): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of trimmed) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const len = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    end += ch.length;
+  }
+  const cut = trimmed.slice(0, end).trimEnd();
+  return cut || undefined;
+}
+
 export function buildStageContextPayload(ctx: StageActiveContext | null | undefined):
   | {
       kind: string;
@@ -1330,14 +1346,14 @@ export function buildStageContextPayload(ctx: StageActiveContext | null | undefi
     }
   | undefined {
   if (!ctx) return undefined;
-  const kind = ctx.kind.trim().slice(0, 64);
-  const title = ctx.title.trim().slice(0, 256);
+  const kind = truncateUtf8Bytes(ctx.kind, 64);
+  const title = truncateUtf8Bytes(ctx.title, 256);
   if (!kind || !title) return undefined;
-  const uri = ctx.uri?.trim().slice(0, 512) || undefined;
-  const scope = ctx.scope?.trim().slice(0, 64) || undefined;
+  const uri = truncateUtf8Bytes(ctx.uri, 512);
+  const scope = truncateUtf8Bytes(ctx.scope, 64);
   const revision =
-    ctx.revision !== undefined ? String(ctx.revision).trim().slice(0, 128) || undefined : undefined;
-  const selection = ctx.selection?.trim().slice(0, 2000) || undefined;
+    ctx.revision !== undefined ? truncateUtf8Bytes(String(ctx.revision), 128) : undefined;
+  const selection = truncateUtf8Bytes(ctx.selection, 2000);
   return {
     kind,
     title,

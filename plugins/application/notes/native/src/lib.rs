@@ -33,8 +33,9 @@ use maka_host_runtime::application::{
 use maka_notes_api::{
     Configuration, CreateInput, CreateOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
     EditOutput, IMPLEMENTATION, ImportAssetInput, ListInput, ListOutput, NoteAsset, NoteDocument,
-    NoteSummary, ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, StoreAssetInput,
-    StoreAssetOutput, WatchEvent, WatchInput, contract,
+    NoteSummary, ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput,
+    ResolveAssetOutput, ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput,
+    contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -210,6 +211,16 @@ impl Handler for Service {
                         .map_err(HandlerError::from)?;
                     encode(output)
                 }
+                "resolveAsset" => {
+                    let input: ResolveAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_resolve_asset_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .resolve_asset(&input.id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
                 "watch" => {
                     let _input: WatchInput = serde_json::from_value(input)
                         .map_err(|e| HandlerError::from(format!("notes_watch_invalid: {e}")))?;
@@ -374,11 +385,15 @@ impl NotesStore {
         tokio::task::spawn_blocking(move || store_asset_sync(&dir, &id_clone, &mime_clone, &bytes))
             .await
             .map_err(|_| "notes_store_asset_join_failed".to_owned())??;
+        let playback_url = Some(file_url_for_path(
+            &self.notes_dir.join("assets").join(&asset_id),
+        ));
         Ok(StoreAssetOutput {
             uri: format!("note-asset://{asset_id}"),
             id: asset_id,
             mime_type: mime,
             byte_length,
+            playback_url,
         })
     }
 
@@ -397,6 +412,16 @@ impl NotesStore {
         tokio::task::spawn_blocking(move || read_asset_sync(&dir, &id_owned))
             .await
             .map_err(|_| "notes_read_asset_join_failed".to_owned())?
+    }
+
+    async fn resolve_asset(&self, id: &str) -> Result<ResolveAssetOutput, String> {
+        let clean = id.trim().strip_prefix("note-asset://").unwrap_or(id.trim());
+        validate_asset_id(clean)?;
+        let dir = self.notes_dir.clone();
+        let id_owned = clean.to_owned();
+        tokio::task::spawn_blocking(move || resolve_asset_sync(&dir, &id_owned))
+            .await
+            .map_err(|_| "notes_resolve_asset_join_failed".to_owned())?
     }
 
     async fn watch(&self, context: &Context) -> Result<(), String> {
@@ -781,7 +806,32 @@ fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutpu
         id: asset_id,
         mime_type: mime.to_owned(),
         byte_length,
+        playback_url: Some(file_url_for_path(&final_path)),
     })
+}
+
+fn file_url_for_path(path: &Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut encoded = String::with_capacity(raw.len() + 16);
+    if raw.starts_with('/') {
+        encoded.push_str("file://");
+    } else {
+        encoded.push_str("file:///");
+    }
+    for byte in raw.as_bytes() {
+        match *byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b'/' | b':' => {
+                encoded.push(*byte as char);
+            }
+            b => {
+                encoded.push('%');
+                let hex_chars = b"0123456789ABCDEF";
+                encoded.push(hex_chars[(b >> 4) as usize] as char);
+                encoded.push(hex_chars[(b & 0x0f) as usize] as char);
+            }
+        }
+    }
+    encoded
 }
 
 fn store_asset_sync(
@@ -789,7 +839,7 @@ fn store_asset_sync(
     asset_id: &str,
     mime: &str,
     bytes: &[u8],
-) -> Result<(), String> {
+) -> Result<PathBuf, String> {
     let assets_dir = notes_dir.join("assets");
     fs::create_dir_all(&assets_dir).map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
     let asset_path = assets_dir.join(asset_id);
@@ -800,7 +850,36 @@ fn store_asset_sync(
     if !mime_path.exists() {
         let _ = write_atomic(&mime_path, mime.as_bytes());
     }
-    Ok(())
+    Ok(asset_path)
+}
+
+fn resolve_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ResolveAssetOutput, String> {
+    let asset_path = notes_dir.join("assets").join(asset_id);
+    let meta = match fs::metadata(&asset_path) {
+        Ok(m) if m.is_file() => m,
+        Ok(_) => return Ok(ResolveAssetOutput { asset: None }),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ResolveAssetOutput { asset: None });
+        }
+        Err(err) => return Err(format!("notes_resolve_asset_stat_failed: {err}")),
+    };
+    let mime_path = notes_dir.join("assets").join(format!("{asset_id}.mime"));
+    let mime_type = fs::read_to_string(&mime_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            mime_for_extension(asset_id.rsplit_once('.').map_or("", |(_, e)| e)).to_owned()
+        });
+    Ok(ResolveAssetOutput {
+        asset: Some(ResolvedAsset {
+            id: asset_id.to_owned(),
+            uri: format!("note-asset://{asset_id}"),
+            mime_type,
+            byte_length: meta.len(),
+            playback_url: file_url_for_path(&asset_path),
+        }),
+    })
 }
 
 fn read_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ReadAssetOutput, String> {

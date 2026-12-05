@@ -121,6 +121,8 @@ export function createPersonalNotesStore(host: Host) {
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
   const assetDataUriCache = new Map<string, string>();
+  const assetPlaybackUrlCache = new Map<string, string>();
+  const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|ogv)$/i;
   const watchers = new Set<(event: NotesWatchEvent) => void>();
   let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
   let watchStarted = false;
@@ -263,7 +265,12 @@ export function createPersonalNotesStore(host: Host) {
     });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out) throw new Error('Unable to store note asset on Host.');
-    assetDataUriCache.set(out.uri, `data:${out.mimeType};base64,${dataBase64}`);
+    if (!VIDEO_ASSET_EXT_RE.test(out.uri)) {
+      assetDataUriCache.set(out.uri, `data:${out.mimeType};base64,${dataBase64}`);
+    }
+    if (out.playbackUrl) {
+      assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
+    }
     return out;
   };
 
@@ -271,11 +278,31 @@ export function createPersonalNotesStore(host: Host) {
     const attempt = await host.settingsMutation('notes', 'importAsset', { path });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
+    if (out.playbackUrl) {
+      assetPlaybackUrlCache.set(out.uri, out.playbackUrl);
+    }
     return out;
+  };
+
+  const resolveAssetPlaybackUrl = async (uri: string): Promise<string | null> => {
+    if (!uri.startsWith('note-asset://')) return uri;
+    const cached = assetPlaybackUrlCache.get(uri);
+    if (cached) return cached;
+    const id = uri.slice('note-asset://'.length);
+    try {
+      const res = await host.query('notes', 'resolveAsset', { id });
+      const url = res?.asset?.playbackUrl;
+      if (!url) return null;
+      assetPlaybackUrlCache.set(uri, url);
+      return url;
+    } catch {
+      return null;
+    }
   };
 
   const resolveAssetDataUri = async (uri: string): Promise<string | null> => {
     if (!uri.startsWith('note-asset://')) return uri;
+    if (VIDEO_ASSET_EXT_RE.test(uri)) return null;
     const cached = assetDataUriCache.get(uri);
     if (cached) return cached;
     const id = uri.slice('note-asset://'.length);
@@ -315,6 +342,7 @@ export function createPersonalNotesStore(host: Host) {
     deleteNote,
     storeAsset,
     importAsset,
+    resolveAssetPlaybackUrl,
     resolveAssetDataUri,
     searchPersonal,
   };

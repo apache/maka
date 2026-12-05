@@ -217,6 +217,51 @@ export function updateFrontmatterStatus(markdown: string, nextStatus: NoteStatus
   return `${updated}${body}`;
 }
 
+/** Update, insert, or clear `priority:` inside YAML frontmatter. */
+export function updateFrontmatterPriority(markdown: string, nextPriority: string | null): string {
+  const { frontmatter, body } = splitFrontmatter(markdown);
+  const clean = nextPriority?.trim() || null;
+  if (!frontmatter) {
+    if (!clean) return markdown;
+    return `---\npriority: ${clean}\n---\n\n${body}`;
+  }
+  if (/^priority:\s*.*$/im.test(frontmatter)) {
+    const updated = clean
+      ? frontmatter.replace(/^priority:\s*.*$/im, `priority: ${clean}`)
+      : frontmatter.replace(/^priority:\s*.*\r?\n?/im, '');
+    return `${updated}${body}`;
+  }
+  if (!clean) return markdown;
+  const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
+    ? `---\npriority: ${clean}\n---\n`
+    : frontmatter.replace(/\r?\n---(\r?\n|$)/, `\npriority: ${clean}\n---$1`);
+  return `${updated}${body}`;
+}
+
+/** Update or insert inline YAML `tags: [...]` inside frontmatter. */
+export function updateFrontmatterTags(markdown: string, nextTags: readonly string[]): string {
+  const { frontmatter, body } = splitFrontmatter(markdown);
+  const unique = [...new Set(nextTags.map((t) => t.trim()).filter(Boolean))];
+  const rendered = `tags: [${unique.join(', ')}]`;
+  if (!frontmatter) {
+    if (unique.length === 0) return markdown;
+    return `---\n${rendered}\n---\n\n${body}`;
+  }
+  const blockRe = /^tags:\s*(?:\[[^\]]*\]|[^\r\n]*)(?:\r?\n[ \t]*-[ \t]+[^\r\n]+)*/im;
+  if (blockRe.test(frontmatter)) {
+    const updated =
+      unique.length > 0
+        ? frontmatter.replace(blockRe, rendered)
+        : frontmatter.replace(new RegExp(`${blockRe.source}\r?\n?`, 'im'), '');
+    return `${updated}${body}`;
+  }
+  if (unique.length === 0) return markdown;
+  const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
+    ? `---\n${rendered}\n---\n`
+    : frontmatter.replace(/\r?\n---(\r?\n|$)/, `\n${rendered}\n---$1`);
+  return `${updated}${body}`;
+}
+
 /** Extract all unique [[WikiLink]] target names from a Markdown document (skipping fenced blocks). */
 export function extractWikiLinks(markdown: string): string[] {
   const { body } = splitFrontmatter(markdown);
@@ -523,6 +568,77 @@ function normalizeSpanMarks(
   return { isCode, spans };
 }
 
+const WIKILINK_TOKEN_RE = /\[\[[^\[\]\r\n]+\]\]/g;
+
+/**
+ * Escapes literal Markdown syntax characters matching nsh-base's markdown writer
+ * while preserving explicit [[WikiLink]] tokens verbatim.
+ */
+function escapeMarkdownChunk(text: string, lineStart: boolean): string {
+  let out = '';
+  let atLineStart = lineStart;
+  for (let i = 0; i < text.length; i += 1) {
+    const c = text[i]!;
+    if (atLineStart) {
+      if (c === '#' || c === '>' || c === '-' || c === '+' || c === '=') {
+        out += '\\';
+      } else if (c >= '0' && c <= '9') {
+        let end = i;
+        while (end < text.length && text[end]! >= '0' && text[end]! <= '9') end += 1;
+        if (end < text.length && (text[end] === '.' || text[end] === ')')) {
+          out += `${text.slice(i, end)}\\${text[end]}`;
+          i = end;
+          atLineStart = false;
+          continue;
+        }
+      }
+    }
+    if (
+      c === '\\' ||
+      c === '*' ||
+      c === '_' ||
+      c === '`' ||
+      c === '[' ||
+      c === ']' ||
+      c === '<' ||
+      c === '~' ||
+      c === '|'
+    ) {
+      out += '\\';
+    } else if (c === '&' && i + 1 < text.length && /[A-Za-z0-9#]/.test(text[i + 1]!)) {
+      out += '\\';
+    } else if (c === '!' && text[i + 1] === '[') {
+      out += '\\';
+    }
+    out += c;
+    atLineStart = c === '\n';
+  }
+  return out;
+}
+
+function escapeMarkdownInline(text: string, lineStart: boolean): string {
+  WIKILINK_TOKEN_RE.lastIndex = 0;
+  let out = '';
+  let lastIndex = 0;
+  let atLineStart = lineStart;
+  let match: RegExpExecArray | null = WIKILINK_TOKEN_RE.exec(text);
+  while (match !== null) {
+    if (match.index > lastIndex) {
+      const chunk = text.slice(lastIndex, match.index);
+      out += escapeMarkdownChunk(chunk, atLineStart);
+      atLineStart = chunk.endsWith('\n');
+    }
+    out += match[0];
+    atLineStart = false;
+    lastIndex = match.index + match[0].length;
+    match = WIKILINK_TOKEN_RE.exec(text);
+  }
+  if (lastIndex < text.length) {
+    out += escapeMarkdownChunk(text.slice(lastIndex), atLineStart);
+  }
+  return out;
+}
+
 function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
   if (!Array.isArray(nodes)) return '';
   let out = '';
@@ -571,7 +687,7 @@ function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
       const fence = raw.includes('`') ? '``' : '`';
       out += `${fence}${raw}${fence}`;
     } else {
-      out += raw;
+      out += escapeMarkdownInline(raw, out.length === 0 || out.endsWith('\n'));
     }
   }
   syncSpans([]);

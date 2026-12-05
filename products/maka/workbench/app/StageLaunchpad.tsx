@@ -72,7 +72,7 @@ export function StageLaunchpad(props: {
   openPullRequest(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
   runtime?: UiRuntime<JSX.Element> | null;
   directory?: () => string | undefined;
-  openPluginStage?(contribution: UiContributionRef): void;
+  openPluginStage?(contribution: UiContributionRef, options?: { freshTab?: boolean }): void;
   openStageRoute?(route: StageRoute): void;
 }) {
   const host = useHost();
@@ -309,7 +309,10 @@ export function StageLaunchpad(props: {
             item.declaration.kind === 'stage' ? item.declaration.icon : null,
           ),
           label,
-          action: () => props.openPluginStage?.(item),
+          action: () =>
+            props.openPluginStage?.(item, {
+              freshTab: item.declaration.kind === 'stage' && !item.declaration.singleton,
+            }),
         };
       });
     }

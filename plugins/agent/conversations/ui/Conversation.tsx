@@ -4144,9 +4144,7 @@ export function Conversation(props: ConversationProps) {
         targetBackend = capturedBackend;
       }
       const baseSelection = sendSelection(delivery, targetBackend);
-      const stageContext = first
-        ? undefined
-        : buildStageContextPayload(props.activeStageContext?.() ?? null);
+      const stageContext = buildStageContextPayload(props.activeStageContext?.() ?? null);
       const selected = stageContext ? { ...baseSelection, stageContext } : baseSelection;
       const edit = { text, quotes: capturedQuotes, ...attachments.snapshot() };
       const frozen: FrozenSend = {
@@ -4236,7 +4234,11 @@ export function Conversation(props: ConversationProps) {
       return;
     try {
       const snapshot = original.correlation;
-      const selected = sendSelection(snapshot.selection.delivery);
+      const baseSelected = sendSelection(snapshot.selection.delivery);
+      const prevStageContext = (snapshot.selection as { stageContext?: unknown }).stageContext;
+      const selected = prevStageContext
+        ? { ...baseSelected, stageContext: prevStageContext }
+        : baseSelected;
       const retry: FrozenSend = {
         id,
         text: snapshot.draft.text,

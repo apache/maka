@@ -7240,6 +7240,7 @@ export interface ServiceMethods {
         uri: string;
         mimeType: string;
         byteLength: number;
+        playbackUrl?: string | null;
       };
     };
     list: {
@@ -7269,6 +7270,15 @@ export interface ServiceMethods {
         asset?: NotesReadAssetOutput_NoteAsset | null;
       };
     };
+    resolveAsset: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        asset?: NotesResolveAssetOutput_NotesResolvedAsset | null;
+      };
+    };
     storeAsset: {
       mode: 'mutation';
       input: {
@@ -7281,6 +7291,7 @@ export interface ServiceMethods {
         uri: string;
         mimeType: string;
         byteLength: number;
+        playbackUrl?: string | null;
       };
     };
     watch: {
@@ -10145,4 +10156,11 @@ export interface NotesReadAssetOutput_NoteAsset {
   mimeType: string;
   dataBase64: string;
   byteLength: number;
+}
+export interface NotesResolveAssetOutput_NotesResolvedAsset {
+  id: string;
+  uri: string;
+  mimeType: string;
+  byteLength: number;
+  playbackUrl: string;
 }

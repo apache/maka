@@ -31,7 +31,9 @@ import {
   parseFrontmatterMeta,
   serializeDocToMarkdown,
   splitFrontmatter,
+  updateFrontmatterPriority,
   updateFrontmatterStatus,
+  updateFrontmatterTags,
 } from './ui/markdownCodec.ts';
 
 test('splitFrontmatter, title extraction, and status updates skip fenced live blocks', () => {
@@ -311,4 +313,44 @@ test('computeIncomingDiffHighlights reports changed line counts and inline range
   for (const h of diff.highlights) {
     assert.ok(h.from < h.to, JSON.stringify(h));
   }
+});
+
+test('serializeDocToMarkdown escapes literal Markdown syntax while preserving [[WikiLinks]]', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'paragraph',
+        content: [
+          { type: 'text', text: '*literal* _under_ `raw` [not a link] and [[Architecture]]' },
+        ],
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: '# not heading' }],
+      },
+      {
+        type: 'paragraph',
+        content: [{ type: 'text', text: '1. not ordered list' }],
+      },
+    ],
+  };
+  const md = serializeDocToMarkdown(doc);
+  assert.ok(
+    md.includes('\\*literal\\* \\_under\\_ \\`raw\\` \\[not a link\\] and [[Architecture]]'),
+    md,
+  );
+  assert.ok(md.includes('\\# not heading'), md);
+  assert.ok(md.includes('1\\. not ordered list'), md);
+});
+
+test('updateFrontmatterPriority and updateFrontmatterTags round-trip cleanly', () => {
+  const base = '# Untitled\n\nBody';
+  const withPriority = updateFrontmatterPriority(base, 'high');
+  assert.equal(parseFrontmatterMeta(withPriority).priority, 'high');
+  const withTags = updateFrontmatterTags(withPriority, ['notes', 'stage', 'notes']);
+  assert.deepEqual(parseFrontmatterMeta(withTags).tags, ['notes', 'stage']);
+  const cleared = updateFrontmatterPriority(withTags, null);
+  assert.equal(parseFrontmatterMeta(cleared).priority, undefined);
+  assert.deepEqual(parseFrontmatterMeta(cleared).tags, ['notes', 'stage']);
 });

@@ -186,6 +186,33 @@ pub struct StoreAssetOutput {
     pub uri: String,
     pub mime_type: String,
     pub byte_length: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub playback_url: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesResolveAssetInput")]
+pub struct ResolveAssetInput {
+    pub id: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesResolvedAsset")]
+pub struct ResolvedAsset {
+    pub id: String,
+    pub uri: String,
+    pub mime_type: String,
+    pub byte_length: u64,
+    pub playback_url: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesResolveAssetOutput")]
+pub struct ResolveAssetOutput {
+    pub asset: Option<ResolvedAsset>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -242,6 +269,10 @@ pub fn contract() -> Contract {
         (
             "readAsset".into(),
             method::<ReadAssetInput, ReadAssetOutput>(MethodMode::Query),
+        ),
+        (
+            "resolveAsset".into(),
+            method::<ResolveAssetInput, ResolveAssetOutput>(MethodMode::Query),
         ),
         (
             "create".into(),

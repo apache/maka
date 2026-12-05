@@ -365,7 +365,54 @@ pub struct StageContextRef {
     pub selection: Option<String>,
 }
 
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = trimmed[..end].trim_end();
+    if cut.is_empty() {
+        None
+    } else {
+        Some(cut.to_owned())
+    }
+}
+
 impl StageContextRef {
+    /// Sanitizes and bounds an optional Stage pointer on UTF-8 char boundaries
+    /// so an oversized title or excerpt never blocks sending a normal message.
+    pub fn normalize(self) -> Option<Self> {
+        let kind = truncate_utf8_bytes(&self.kind, 64)?;
+        let title = truncate_utf8_bytes(&self.title, 256)?;
+        Some(Self {
+            kind,
+            title,
+            uri: self
+                .uri
+                .as_deref()
+                .and_then(|u| truncate_utf8_bytes(u, 512)),
+            scope: self
+                .scope
+                .as_deref()
+                .and_then(|s| truncate_utf8_bytes(s, 64)),
+            revision: self
+                .revision
+                .as_deref()
+                .and_then(|r| truncate_utf8_bytes(r, 128)),
+            selection: self
+                .selection
+                .as_deref()
+                .and_then(|s| truncate_utf8_bytes(s, 2048)),
+        })
+    }
+
     pub fn validate(&self) -> Result<(), &'static str> {
         if self.kind.trim().is_empty() || self.kind.len() > 64 {
             return Err("invalid stage context kind");

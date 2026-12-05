@@ -581,6 +581,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         'list',
         'read',
         'readAsset',
+        'resolveAsset',
         'create',
         'edit',
         'delete',

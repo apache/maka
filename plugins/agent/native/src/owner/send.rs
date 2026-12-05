@@ -499,13 +499,10 @@ impl Owner {
         if input.quotes.len() > 16 || input.quotes.iter().any(|q| q.text.trim().is_empty()) {
             return Err("agent_message_invalid".into());
         }
-        if input
+        let mut input = input;
+        input.stage_context = input
             .stage_context
-            .as_ref()
-            .is_some_and(|ctx| ctx.validate().is_err())
-        {
-            return Err("agent_message_invalid".into());
-        }
+            .and_then(maka_agent_facts::input::StageContextRef::normalize);
         if self
             .rooms()?
             .exists(&input.session_id)
