@@ -73,7 +73,6 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
-  quietFocusStyle,
   shortcut,
   stateLayer,
   textTooltip,
@@ -185,7 +184,6 @@ export function ModelSelect(props: {
             gap: platform.idiom === 'terminal' ? 8 : 4,
           }}
           hoverStyle={{ backgroundColor: stateLayer('hover') }}
-          focusStyle={quietFocusStyle()}
           activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <Text
@@ -581,7 +579,7 @@ function ModelMenu(props: {
                           ? stateLayer('hover')
                           : undefined,
                     }}
-                    focusStyle={menuRowHoverStyle()}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
                     <ModelSourceIcon choice={choice()} />
@@ -663,7 +661,7 @@ function ModelMenu(props: {
               backgroundColor:
                 effortOpen() && hasEffortControls() ? stateLayer('hover') : undefined,
             }}
-            focusStyle={menuRowHoverStyle()}
+            focusVisibleStyle={menuRowHoverStyle()}
             disabledStyle={!hasEffortControls() || saving() ? controlDisabledStyle : undefined}
           >
             <Icon name="thinking" color={C.secondary} />
@@ -707,7 +705,7 @@ function ModelMenu(props: {
                           level: level(),
                         })}
                         style={menuRowStyle()}
-                        focusStyle={menuRowHoverStyle()}
+                        focusVisibleStyle={menuRowHoverStyle()}
                         disabledStyle={saving() ? controlDisabledStyle : undefined}
                       >
                         <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
@@ -742,7 +740,7 @@ function ModelMenu(props: {
                       ),
                     )}
                     style={menuRowStyle()}
-                    focusStyle={menuRowHoverStyle()}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={saving() ? controlDisabledStyle : undefined}
                   >
                     <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
@@ -779,7 +777,7 @@ function ModelMenu(props: {
         accessibilityLabel={tr('Manage models')}
         onPress={inputAction(props.manage, null)}
         style={menuRowStyle()}
-        focusStyle={menuRowHoverStyle()}
+        focusVisibleStyle={menuRowHoverStyle()}
         disabledStyle={saving() ? controlDisabledStyle : undefined}
       >
         <Icon name="settings" color={C.secondary} />
@@ -794,7 +792,7 @@ function ModelMenu(props: {
           onPress={retryPolicy}
           accessibilityLabel={tr('Retry model policy')}
           style={menuRowStyle()}
-          focusStyle={menuRowHoverStyle()}
+          focusVisibleStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >
           <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
@@ -814,7 +812,7 @@ function ModelMenu(props: {
           onPress={retryCatalog}
           accessibilityLabel={tr('Retry model catalog')}
           style={menuRowStyle()}
-          focusStyle={menuRowHoverStyle()}
+          focusVisibleStyle={menuRowHoverStyle()}
           disabledStyle={saving() ? controlDisabledStyle : undefined}
         >
           <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
