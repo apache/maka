@@ -980,9 +980,15 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
     }
     let mut images = Vec::new();
     let mut tool_count = 0;
+    let mut last_tool_presentation: Option<Box<str>> = None;
     for (_, seat) in &shown {
         let Seat::Tool(index) = seat else { continue };
         tool_count += 1;
+        last_tool_presentation = tools[*index]
+            .0
+            .call
+            .as_ref()
+            .and_then(|call| call.presentation.clone());
         let Some(result) = &tools[*index].0.result else {
             continue;
         };
@@ -1046,6 +1052,7 @@ fn summarize(members: Vec<Selected>) -> Option<Selected> {
             .tool
             .as_ref()
             .map(|tool| tool.tool_use_id.clone()),
+        last_tool_presentation,
         last_call: match last {
             Seat::Tool(index) => tools[*index].0.call.clone().map(Box::new),
             _ => None,
