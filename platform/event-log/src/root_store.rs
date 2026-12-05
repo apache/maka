@@ -72,7 +72,8 @@ mod routes;
 mod storage;
 pub use storage::{
     CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats,
-    InstalledPackageStorage, PluginDataStorage, SessionCheckpointStorage, StorageCompactionReport,
+    InstalledPackageStorage, PluginDataStorage, QuickDatabaseStorageStats,
+    SessionCheckpointStorage, StorageCompactionReport,
 };
 
 /// Session and operation handles never extend the lifetime of an idle SQL owner.

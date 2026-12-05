@@ -20,12 +20,12 @@
 //! Host storage overview, drill-down inventories, and safe cleanup orchestration.
 
 use maka_agent_state::storage::{
-    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageSummary, SessionStorageEntry,
-    WorktreeAllocationRecord, WorktreeUsageReport,
+    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageBaseline, AgentStorageSummary,
+    SessionStorageEntry, WorktreeAllocationRecord, WorktreeUsageReport,
 };
 use maka_event_log::{
     StoreError,
-    root_store::{DataWriter, DatabaseStorageStats, RootStore},
+    root_store::{DataWriter, QuickDatabaseStorageStats, RootStore},
 };
 use maka_fs_tools::worktree::{Binding, Worktrees, is_valid_id as is_valid_worktree_id};
 use maka_plugin_core::{
@@ -46,6 +46,16 @@ use std::{
 const WORKTREE_WARNING_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
 const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
+const WORKTREE_SCAN_MAX_THREADS: usize = 8;
+const DISK_CACHE_FILE: &str = ".storage-stats-cache-v1.json";
+const DISK_CACHE_VERSION: u32 = 1;
+/// Databases <= 128 MiB (32,768 * 4 KiB pages) run filtered `dbstat` synchronously (< 20 ms).
+/// Multi-GB databases serve cached `table_bytes` immediately and refresh asynchronously.
+const SYNC_DBSTAT_MAX_PAGES: u64 = 32_768;
+/// Trigger background `dbstat` refresh once database page_count drifts by >= 2% or >= 64 MiB.
+const DBSTAT_REFRESH_MIN_PAGE_DELTA: u64 = 16_384;
+/// Bound initial uncached cold-open wait for `dbstat` on multi-GB databases so UI never stalls.
+const COLD_DBSTAT_WAIT_MS: u64 = 150;
 
 /// Canonical 64-character lowercase hex managed worktree identity, matching
 /// `maka_fs_tools::worktree::is_valid_id`. Enforcing this type at the deletion
@@ -64,28 +74,149 @@ impl WorktreeId {
     }
 }
 
-struct CachedAgentSummary {
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedStorageCache {
+    version: u32,
     root_id: String,
-    write_generation: u64,
-    summary: Arc<AgentStorageSummary>,
+    agent_baseline: Option<AgentStorageBaseline>,
+    dbstat_available: bool,
+    dbstat_table_bytes: Option<BTreeMap<String, u64>>,
+    dbstat_page_count: u64,
+    dbstat_freelist_count: u64,
 }
 
-static AGENT_SUMMARY_CACHE: OnceLock<Mutex<Option<CachedAgentSummary>>> = OnceLock::new();
-
-fn summary_cache() -> &'static Mutex<Option<CachedAgentSummary>> {
-    AGENT_SUMMARY_CACHE.get_or_init(|| Mutex::new(None))
+#[derive(Default)]
+struct RootCacheState {
+    disk_loaded: bool,
+    write_generation: Option<u64>,
+    summary: Option<Arc<AgentStorageSummary>>,
+    baseline: Option<AgentStorageBaseline>,
+    dbstat_available: bool,
+    dbstat_table_bytes: Option<BTreeMap<String, u64>>,
+    dbstat_page_count: u64,
+    dbstat_freelist_count: u64,
+    dbstat_refreshing: bool,
 }
 
-fn invalidate_agent_summary_cache() {
-    if let Ok(mut guard) = summary_cache().lock() {
-        *guard = None;
+struct RootStorageCache {
+    state: Mutex<RootCacheState>,
+    agent_refresh_lock: tokio::sync::Mutex<()>,
+    dbstat_refresh_lock: tokio::sync::Mutex<()>,
+}
+
+impl RootStorageCache {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(RootCacheState::default()),
+            agent_refresh_lock: tokio::sync::Mutex::new(()),
+            dbstat_refresh_lock: tokio::sync::Mutex::new(()),
+        }
     }
 }
 
-/// Cache the sorted AgentStorageSummary keyed by RootStore's true O(1) monotonic
-/// write_generation counter (incremented on every committed SQLite write, zero table scans).
+static ROOT_STORAGE_CACHES: OnceLock<Mutex<HashMap<String, Arc<RootStorageCache>>>> =
+    OnceLock::new();
+
+fn cache_for_root(root_id: &str) -> Arc<RootStorageCache> {
+    let map = ROOT_STORAGE_CACHES.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().expect("storage cache registry lock");
+    guard
+        .entry(root_id.to_owned())
+        .or_insert_with(|| Arc::new(RootStorageCache::new()))
+        .clone()
+}
+
+fn invalidate_root_cache(root_id: &str, invalidate_dbstat: bool) {
+    let cache = cache_for_root(root_id);
+    if let Ok(mut state) = cache.state.lock() {
+        state.write_generation = None;
+        state.summary = None;
+        state.baseline = None;
+        if invalidate_dbstat {
+            state.dbstat_page_count = 0;
+            state.dbstat_freelist_count = u64::MAX;
+        }
+    }
+}
+
+fn load_disk_cache(root_path: &Path, root_id: &str) -> Option<PersistedStorageCache> {
+    let bytes = fs::read(root_path.join(DISK_CACHE_FILE)).ok()?;
+    let parsed: PersistedStorageCache = serde_json::from_slice(&bytes).ok()?;
+    if parsed.version != DISK_CACHE_VERSION || parsed.root_id != root_id {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn persist_disk_cache(root_path: &Path, payload: &PersistedStorageCache) {
+    let Ok(bytes) = serde_json::to_vec(payload) else {
+        return;
+    };
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp = root_path.join(format!(
+        ".storage-stats-cache-v1.tmp.{}.{seq}",
+        std::process::id()
+    ));
+    let dst = root_path.join(DISK_CACHE_FILE);
+    if fs::write(&tmp, bytes).is_ok() {
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
+fn snapshot_persisted_cache(root_id: &str, state: &RootCacheState) -> PersistedStorageCache {
+    PersistedStorageCache {
+        version: DISK_CACHE_VERSION,
+        root_id: root_id.to_owned(),
+        agent_baseline: state.baseline.clone(),
+        dbstat_available: state.dbstat_available,
+        dbstat_table_bytes: state.dbstat_table_bytes.clone(),
+        dbstat_page_count: state.dbstat_page_count,
+        dbstat_freelist_count: state.dbstat_freelist_count,
+    }
+}
+
+async fn ensure_disk_cache_loaded(cache: &Arc<RootStorageCache>, root_path: &Path, root_id: &str) {
+    let already_loaded = cache.state.lock().map(|s| s.disk_loaded).unwrap_or(true);
+    if already_loaded {
+        return;
+    }
+    let path_owned = root_path.to_owned();
+    let id_owned = root_id.to_owned();
+    let loaded = tokio::task::spawn_blocking(move || load_disk_cache(&path_owned, &id_owned))
+        .await
+        .ok()
+        .flatten();
+    if let Ok(mut state) = cache.state.lock()
+        && !state.disk_loaded
+    {
+        state.disk_loaded = true;
+        if let Some(disk) = loaded {
+            if state.baseline.is_none() {
+                state.baseline = disk.agent_baseline;
+            }
+            if state.dbstat_table_bytes.is_none() && disk.dbstat_table_bytes.is_some() {
+                state.dbstat_available = disk.dbstat_available;
+                state.dbstat_table_bytes = disk.dbstat_table_bytes;
+                state.dbstat_page_count = disk.dbstat_page_count;
+                state.dbstat_freelist_count = disk.dbstat_freelist_count;
+            }
+        }
+    }
+}
+
+/// Return an up-to-date `AgentStorageSummary` via three fast tiers:
+/// - L0 (0.01 ms): exact `RootStore::write_generation()` memory hit
+/// - L1 (~2-5 ms): singleflight O(delta) incremental advance over persisted baseline
+/// - L2 (~2 s on 17 GB): dense flat-array full scan (persisted for future startups)
 async fn cached_agent_summary(
     log: &RootStore,
+    root_path: &Path,
     writer: &DataWriter,
 ) -> Result<Arc<AgentStorageSummary>, String> {
     let root_id = log
@@ -93,30 +224,300 @@ async fn cached_agent_summary(
         .map_err(|_| "settings_storage_unavailable")?
         .root_id()
         .to_owned();
+    let cache = cache_for_root(&root_id);
+
+    // L0: lock-free generation fast path.
     let gen_before = log.write_generation();
-    if let Ok(guard) = summary_cache().lock()
-        && let Some(entry) = guard.as_ref()
-        && entry.root_id == root_id
-        && entry.write_generation == gen_before
+    if let Ok(state) = cache.state.lock()
+        && state.write_generation == Some(gen_before)
+        && let Some(summary) = state.summary.as_ref()
     {
-        return Ok(entry.summary.clone());
+        return Ok(summary.clone());
     }
-    let summary = Arc::new(
-        maka_agent_state::storage::inspect(writer)
+
+    // Singleflight: coalesce concurrent overview/sessions requests for the same root.
+    let _guard = cache.agent_refresh_lock.lock().await;
+    let gen_locked = log.write_generation();
+    if let Ok(state) = cache.state.lock()
+        && state.write_generation == Some(gen_locked)
+        && let Some(summary) = state.summary.as_ref()
+    {
+        return Ok(summary.clone());
+    }
+
+    ensure_disk_cache_loaded(&cache, root_path, &root_id).await;
+
+    let existing_baseline = cache.state.lock().ok().and_then(|s| s.baseline.clone());
+    let prev_max_cid = existing_baseline.as_ref().map(|b| b.max_content_id);
+
+    // L1: try O(delta) incremental refresh against existing baseline.
+    let (summary, next_baseline, did_full_scan) = if let Some(baseline) = existing_baseline {
+        match maka_agent_state::storage::refresh_from_baseline(writer, baseline)
             .await
-            .map_err(|_| "settings_storage_unavailable")?,
-    );
-    // Only cache if no write committed while inspect() was running.
-    if log.write_generation() == gen_before
-        && let Ok(mut guard) = summary_cache().lock()
-    {
-        *guard = Some(CachedAgentSummary {
-            root_id,
-            write_generation: gen_before,
-            summary: summary.clone(),
-        });
+            .map_err(|_| "settings_storage_unavailable")?
+        {
+            Some((summary, updated)) => (Arc::new(summary), updated, false),
+            None => {
+                // Deletions / retirements / recompression detected -> fresh dense full scan.
+                let (summary, rebuilt) = maka_agent_state::storage::inspect_with_baseline(writer)
+                    .await
+                    .map_err(|_| "settings_storage_unavailable")?;
+                (Arc::new(summary), rebuilt, true)
+            }
+        }
+    } else {
+        // L2: first-ever scan on this root -> dense flat-array full scan.
+        let (summary, rebuilt) = maka_agent_state::storage::inspect_with_baseline(writer)
+            .await
+            .map_err(|_| "settings_storage_unavailable")?;
+        (Arc::new(summary), rebuilt, true)
+    };
+
+    let should_persist = did_full_scan || prev_max_cid != Some(next_baseline.max_content_id);
+    let gen_after = log.write_generation();
+    let persisted_snapshot = if let Ok(mut state) = cache.state.lock() {
+        state.baseline = Some(next_baseline);
+        if gen_after == gen_locked {
+            state.write_generation = Some(gen_locked);
+            state.summary = Some(summary.clone());
+        } else {
+            state.write_generation = None;
+            state.summary = None;
+        }
+        should_persist.then(|| snapshot_persisted_cache(&root_id, &state))
+    } else {
+        None
+    };
+
+    if let Some(payload) = persisted_snapshot {
+        let path_owned = root_path.to_owned();
+        tokio::task::spawn_blocking(move || persist_disk_cache(&path_owned, &payload));
     }
+
     Ok(summary)
+}
+
+fn should_measure_dbstat_table(name: &str) -> bool {
+    if name == "contents" || name.starts_with("sqlite_autoindex_contents") {
+        return false;
+    }
+    is_search_index_table(name)
+        || is_memory_table(name)
+        || is_plugin_table(name)
+        || is_checkpoint_table(name)
+        || is_conversation_table(name)
+}
+
+async fn refresh_dbstat_now(
+    log: &RootStore,
+    root_path: &Path,
+    root_id: &str,
+    cache: &Arc<RootStorageCache>,
+    page_count: u64,
+    freelist_count: u64,
+) -> Option<(bool, BTreeMap<String, u64>)> {
+    let _guard = cache.dbstat_refresh_lock.lock().await;
+    let res = log
+        .storage_database_table_bytes(should_measure_dbstat_table)
+        .await
+        .ok()?;
+    let (available, table_bytes) = res;
+    let payload = if let Ok(mut state) = cache.state.lock() {
+        state.dbstat_available = available;
+        state.dbstat_table_bytes = Some(table_bytes.clone());
+        state.dbstat_page_count = page_count;
+        state.dbstat_freelist_count = freelist_count;
+        state.dbstat_refreshing = false;
+        Some(snapshot_persisted_cache(root_id, &state))
+    } else {
+        None
+    };
+    if let Some(payload) = payload {
+        let path_owned = root_path.to_owned();
+        let _ =
+            tokio::task::spawn_blocking(move || persist_disk_cache(&path_owned, &payload)).await;
+    }
+    Some((available, table_bytes))
+}
+
+async fn cached_dbstat_table_bytes(
+    log: &RootStore,
+    bg_log: Option<&Arc<RootStore>>,
+    root_path: &Path,
+    quick: &QuickDatabaseStorageStats,
+) -> (bool, BTreeMap<String, u64>) {
+    let Ok(owner) = log.owned_root() else {
+        return (false, BTreeMap::new());
+    };
+    let root_id = owner.root_id().to_owned();
+    let cache = cache_for_root(&root_id);
+    ensure_disk_cache_loaded(&cache, root_path, &root_id).await;
+
+    // Small databases (<= 128 MiB): synchronous filtered dbstat is < 20 ms and exact.
+    if quick.page_count <= SYNC_DBSTAT_MAX_PAGES {
+        if let Ok(state) = cache.state.lock()
+            && state.dbstat_page_count == quick.page_count
+            && state.dbstat_freelist_count == quick.freelist_count
+            && let Some(ref map) = state.dbstat_table_bytes
+        {
+            return (state.dbstat_available, map.clone());
+        }
+        return refresh_dbstat_now(
+            log,
+            root_path,
+            &root_id,
+            &cache,
+            quick.page_count,
+            quick.freelist_count,
+        )
+        .await
+        .unwrap_or((false, BTreeMap::new()));
+    }
+
+    // Multi-GB databases: serve cached table_bytes immediately and refresh asynchronously
+    // when page_count drifts significantly, so Storage Management never stalls for seconds.
+    let (cached, needs_refresh) = if let Ok(mut state) = cache.state.lock() {
+        if let Some(map) = state.dbstat_table_bytes.clone() {
+            let page_delta = quick.page_count.abs_diff(state.dbstat_page_count);
+            let threshold = (state.dbstat_page_count / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
+            let drifted = page_delta >= threshold
+                || (state.dbstat_freelist_count != quick.freelist_count
+                    && quick.freelist_count == 0);
+            let trigger = drifted && !state.dbstat_refreshing;
+            if trigger {
+                state.dbstat_refreshing = true;
+            }
+            (Some((state.dbstat_available, map)), trigger)
+        } else {
+            let trigger = !state.dbstat_refreshing;
+            if trigger {
+                state.dbstat_refreshing = true;
+            }
+            (None, trigger)
+        }
+    } else {
+        (None, false)
+    };
+
+    if let Some(hit) = cached {
+        if needs_refresh {
+            if let Some(arc_log) = bg_log {
+                let log_bg = Arc::clone(arc_log);
+                let path_bg = root_path.to_owned();
+                let id_bg = root_id.clone();
+                let cache_bg = cache.clone();
+                let pc = quick.page_count;
+                let fc = quick.freelist_count;
+                tokio::spawn(async move {
+                    if refresh_dbstat_now(&log_bg, &path_bg, &id_bg, &cache_bg, pc, fc)
+                        .await
+                        .is_none()
+                        && let Ok(mut s) = cache_bg.state.lock()
+                    {
+                        s.dbstat_refreshing = false;
+                    }
+                });
+            } else if let Ok(mut s) = cache.state.lock() {
+                s.dbstat_refreshing = false;
+            }
+        }
+        return hit;
+    }
+
+    let Some(arc_log) = bg_log else {
+        return refresh_dbstat_now(
+            log,
+            root_path,
+            &root_id,
+            &cache,
+            quick.page_count,
+            quick.freelist_count,
+        )
+        .await
+        .unwrap_or((false, BTreeMap::new()));
+    };
+
+    // No cached dbstat yet (first run before background warmup finishes): spawn refresh
+    // and bound wait so UI opens immediately instead of stalling 8+ seconds.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let log_bg = Arc::clone(arc_log);
+    let path_bg = root_path.to_owned();
+    let id_bg = root_id.clone();
+    let cache_bg = cache.clone();
+    let pc = quick.page_count;
+    let fc = quick.freelist_count;
+    tokio::spawn(async move {
+        let res = refresh_dbstat_now(&log_bg, &path_bg, &id_bg, &cache_bg, pc, fc).await;
+        if res.is_none()
+            && let Ok(mut s) = cache_bg.state.lock()
+        {
+            s.dbstat_refreshing = false;
+        }
+        let _ = tx.send(res);
+    });
+
+    match tokio::time::timeout(std::time::Duration::from_millis(COLD_DBSTAT_WAIT_MS), rx).await {
+        Ok(Ok(Some(result))) => result,
+        _ => (false, BTreeMap::new()),
+    }
+}
+
+/// Low-priority background warmup invoked once when the Settings plugin activates.
+/// Loads or advances the persisted cache so opening Storage Management is instant (< 50 ms).
+pub fn spawn_background_warmup(log: Arc<RootStore>) {
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let Ok(owner) = log.owned_root() else {
+            return;
+        };
+        let root_path = owner.canonical_path().to_owned();
+        let root_id = owner.root_id().to_owned();
+        let Ok(writer) = log.data_writer() else {
+            return;
+        };
+        let _ = cached_agent_summary(&log, &root_path, &writer).await;
+        if let Ok(quick) = log.storage_database_quick_stats().await {
+            let cache = cache_for_root(&root_id);
+            ensure_disk_cache_loaded(&cache, &root_path, &root_id).await;
+            let needs_dbstat = cache
+                .state
+                .lock()
+                .map(|mut s| {
+                    if s.dbstat_refreshing {
+                        return false;
+                    }
+                    let stale = match s.dbstat_table_bytes.as_ref() {
+                        None => true,
+                        Some(_) => {
+                            let delta = quick.page_count.abs_diff(s.dbstat_page_count);
+                            let threshold =
+                                (s.dbstat_page_count / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
+                            delta >= threshold
+                        }
+                    };
+                    if stale {
+                        s.dbstat_refreshing = true;
+                    }
+                    stale
+                })
+                .unwrap_or(false);
+            if needs_dbstat
+                && refresh_dbstat_now(
+                    &log,
+                    &root_path,
+                    &root_id,
+                    &cache,
+                    quick.page_count,
+                    quick.freelist_count,
+                )
+                .await
+                .is_none()
+                && let Ok(mut s) = cache.state.lock()
+            {
+                s.dbstat_refreshing = false;
+            }
+        }
+    });
 }
 
 #[derive(Deserialize, JsonSchema)]
@@ -433,6 +834,18 @@ struct StoredWorktreeAllocation {
 }
 
 pub async fn overview(log: &RootStore, input: Value) -> Result<Value, String> {
+    overview_inner(log, None, input).await
+}
+
+pub async fn overview_arc(log: &Arc<RootStore>, input: Value) -> Result<Value, String> {
+    overview_inner(log.as_ref(), Some(Arc::clone(log)), input).await
+}
+
+async fn overview_inner(
+    log: &RootStore,
+    bg_log: Option<Arc<RootStore>>,
+    input: Value,
+) -> Result<Value, String> {
     let _: OverviewRead =
         serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
     let owner = log
@@ -443,9 +856,12 @@ pub async fn overview(log: &RootStore, input: Value) -> Result<Value, String> {
         .data_writer()
         .map_err(|_| "settings_storage_unavailable")?;
 
-    let (db_stats, ckpt_overview, agent_summary) = tokio::try_join!(
+    let root_for_fs = root_path.clone();
+    // Run all 4 independent probes truly in parallel (quick stats ~2 ms, checkpoints ~1 ms,
+    // incremental agent summary ~2-5 ms, parallel filesystem/worktree scan ~35 ms).
+    let (quick_stats, ckpt_overview, agent_summary, raw_fs) = tokio::try_join!(
         async {
-            log.storage_database_stats()
+            log.storage_database_quick_stats()
                 .await
                 .map_err(|_| "settings_storage_unavailable".to_owned())
         },
@@ -454,21 +870,41 @@ pub async fn overview(log: &RootStore, input: Value) -> Result<Value, String> {
                 .await
                 .map_err(|_| "settings_storage_unavailable".to_owned())
         },
-        async { cached_agent_summary(log, &writer).await }
+        async { cached_agent_summary(log, &root_path, &writer).await },
+        async {
+            tokio::task::spawn_blocking(move || scan_filesystem_raw(&root_for_fs))
+                .await
+                .map_err(|_| "settings_storage_unavailable".to_owned())
+        }
     )?;
 
-    let pinned_worktrees = collect_pinned_worktrees(log, &root_path).await;
-    let root_for_fs = root_path.clone();
-    let usage_for_fs = agent_summary.worktree_usage.clone();
+    let (dbstat_available, table_bytes) =
+        cached_dbstat_table_bytes(log, bg_log.as_ref(), &root_path, &quick_stats).await;
+
+    let pinned_worktrees: HashSet<String> = raw_fs
+        .worktree_dirs
+        .iter()
+        .filter(|entry| WorktreeId::parse(&entry.id).is_some() && log.is_worktree_pinned(&entry.id))
+        .map(|entry| entry.id.clone())
+        .collect();
+    let root_for_orphan_git = root_path.clone();
+    let usage_for_finalize = agent_summary.worktree_usage.clone();
     let fs_scan = tokio::task::spawn_blocking(move || {
-        scan_filesystem(&root_for_fs, &usage_for_fs, &pinned_worktrees)
+        finalize_filesystem_scan(
+            &root_for_orphan_git,
+            raw_fs,
+            &usage_for_finalize,
+            &pinned_worktrees,
+        )
     })
     .await
     .map_err(|_| "settings_storage_unavailable")?;
 
     let overview = assemble_overview(
         &root_path,
-        &db_stats,
+        &quick_stats,
+        dbstat_available,
+        &table_bytes,
         &ckpt_overview,
         &agent_summary,
         &fs_scan,
@@ -479,10 +915,14 @@ pub async fn overview(log: &RootStore, input: Value) -> Result<Value, String> {
 pub async fn sessions(log: &RootStore, input: Value) -> Result<Value, String> {
     let req: SessionsRead =
         serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
+    let owner = log
+        .owned_root()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let root_path = owner.canonical_path().to_owned();
     let writer = log
         .data_writer()
         .map_err(|_| "settings_storage_unavailable")?;
-    let summary = cached_agent_summary(log, &writer).await?;
+    let summary = cached_agent_summary(log, &root_path, &writer).await?;
 
     let total_count = summary.sessions.len() as u64;
     let archived_count = summary.sessions.iter().filter(|s| s.archived).count() as u64;
@@ -734,7 +1174,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
 
             if set.contains(&SafeReclaimTarget::OrphanPluginData) {
                 let db_stats = log
-                    .storage_database_stats()
+                    .storage_database_quick_stats()
                     .await
                     .map_err(|_| "settings_storage_cleanup_failed")?;
                 let orphan_dirs = find_orphan_plugin_dirs(&root_path, &db_stats).await?;
@@ -797,7 +1237,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                 return Err("settings_storage_input_invalid".into());
             }
             let db_stats = log
-                .storage_database_stats()
+                .storage_database_quick_stats()
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
             let orphans = find_orphan_plugin_dirs(&root_path, &db_stats).await?;
@@ -818,7 +1258,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
         }
     };
 
-    invalidate_agent_summary_cache();
+    invalidate_root_cache(owner.root_id(), true);
     serde_json::to_value(result).map_err(|_| "settings_storage_encode_failed".into())
 }
 
@@ -859,11 +1299,101 @@ async fn collect_pinned_worktrees(log: &RootStore, root_path: &Path) -> HashSet<
         .collect()
 }
 
-fn scan_filesystem(
-    root_path: &Path,
-    usage: &WorktreeUsageReport,
-    pinned_worktrees: &HashSet<String>,
-) -> FilesystemScan {
+struct RawWorktreeDirScan {
+    id: String,
+    bytes: u64,
+    retired: bool,
+    branch: Option<String>,
+    git_state: WorktreeGitState,
+    locked: bool,
+}
+
+struct RawFilesystemScan {
+    config_bytes: u64,
+    client_state_bytes: u64,
+    updates_cache_bytes: u64,
+    updates_cache_files: u64,
+    worktree_dirs: Vec<RawWorktreeDirScan>,
+    plugin_data_dirs: BTreeMap<String, u64>,
+}
+
+fn scan_worktree_dirs_parallel(
+    wt_root: &Path,
+    include_branch_and_lock: bool,
+    run_git_for_all: bool,
+) -> Vec<RawWorktreeDirScan> {
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    if let Ok(entries) = fs::read_dir(wt_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.file_type().is_dir()
+            {
+                let id = entry.file_name().to_string_lossy().into_owned();
+                dirs.push((id, path));
+            }
+        }
+    }
+    if dirs.is_empty() {
+        return Vec::new();
+    }
+
+    let scan_one = |(id, path): (String, PathBuf)| -> RawWorktreeDirScan {
+        let bytes = directory_bytes(&path);
+        let retired = path.join("retired").is_file();
+        let checkout_dir = path.join("worktree");
+        let (branch, git_state, locked) = if include_branch_and_lock {
+            inspect_git_worktree_state(&checkout_dir)
+        } else if run_git_for_all {
+            (None, inspect_worktree_dirtiness(&checkout_dir), false)
+        } else {
+            // Defer git invocation for overview until we know which directories are Orphan/Retired.
+            (None, WorktreeGitState::Unknown, false)
+        };
+        RawWorktreeDirScan {
+            id,
+            bytes,
+            retired,
+            branch,
+            git_state,
+            locked,
+        }
+    };
+
+    if dirs.len() <= 2 {
+        return dirs.into_iter().map(scan_one).collect();
+    }
+
+    let worker_count = dirs.len().min(WORKTREE_SCAN_MAX_THREADS);
+    let queue = Mutex::new(dirs.into_iter());
+    let results = Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let queue = &queue;
+            let results = &results;
+            scope.spawn(move || {
+                loop {
+                    let next = {
+                        let Ok(mut guard) = queue.lock() else {
+                            break;
+                        };
+                        guard.next()
+                    };
+                    let Some(item) = next else {
+                        break;
+                    };
+                    let scanned = scan_one(item);
+                    if let Ok(mut out) = results.lock() {
+                        out.push(scanned);
+                    }
+                }
+            });
+        }
+    });
+    results.into_inner().unwrap_or_default()
+}
+
+fn scan_filesystem_raw(root_path: &Path) -> RawFilesystemScan {
     let config_bytes = [
         "configuration-rust.sqlite",
         "configuration-rust.sqlite-wal",
@@ -880,41 +1410,7 @@ fn scan_filesystem(
     let (updates_cache_bytes, updates_cache_files) = scan_updates_cache(&updates_dir);
 
     let wt_root = root_path.join("subagent-worktrees");
-    let alloc_by_id = map_allocations_by_dir_id(&usage.allocations);
-    let mut worktrees_total_bytes = 0u64;
-    let mut worktrees_reclaimable_bytes = 0u64;
-    let mut worktree_count = 0u64;
-    let mut worktree_orphan_count = 0u64;
-    if let Ok(entries) = fs::read_dir(&wt_root) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if !meta.file_type().is_dir() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().into_owned();
-            let bytes = directory_bytes(&path);
-            let retired = path.join("retired").is_file();
-            let status = classify_worktree(
-                &alloc_by_id,
-                usage,
-                &id,
-                retired,
-                pinned_worktrees.contains(&id),
-            );
-            let canonical_id = WorktreeId::parse(&id).is_some();
-            worktrees_total_bytes = worktrees_total_bytes.saturating_add(bytes);
-            worktree_count = worktree_count.saturating_add(1);
-            if canonical_id && matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
-                worktree_orphan_count = worktree_orphan_count.saturating_add(1);
-                if inspect_worktree_dirtiness(&path.join("worktree")) == WorktreeGitState::Clean {
-                    worktrees_reclaimable_bytes = worktrees_reclaimable_bytes.saturating_add(bytes);
-                }
-            }
-        }
-    }
+    let worktree_dirs = scan_worktree_dirs_parallel(&wt_root, false, false);
 
     let mut plugin_data_dirs = BTreeMap::new();
     let plugin_data_root = root_path.join("plugin-data");
@@ -930,22 +1426,103 @@ fn scan_filesystem(
         }
     }
 
-    FilesystemScan {
+    RawFilesystemScan {
         config_bytes,
         client_state_bytes,
         updates_cache_bytes,
         updates_cache_files,
+        worktree_dirs,
+        plugin_data_dirs,
+    }
+}
+
+fn finalize_filesystem_scan(
+    root_path: &Path,
+    raw: RawFilesystemScan,
+    usage: &WorktreeUsageReport,
+    pinned_worktrees: &HashSet<String>,
+) -> FilesystemScan {
+    let alloc_by_id = map_allocations_by_dir_id(&usage.allocations);
+    let wt_root = root_path.join("subagent-worktrees");
+    let mut worktrees_total_bytes = 0u64;
+    let mut worktrees_reclaimable_bytes = 0u64;
+    let mut worktree_count = 0u64;
+    let mut worktree_orphan_count = 0u64;
+    let mut orphan_candidates: Vec<(PathBuf, u64)> = Vec::new();
+
+    for entry in raw.worktree_dirs {
+        let status = classify_worktree(
+            &alloc_by_id,
+            usage,
+            &entry.id,
+            entry.retired,
+            pinned_worktrees.contains(&entry.id),
+        );
+        let canonical_id = WorktreeId::parse(&entry.id).is_some();
+        worktrees_total_bytes = worktrees_total_bytes.saturating_add(entry.bytes);
+        worktree_count = worktree_count.saturating_add(1);
+        if canonical_id && matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
+            worktree_orphan_count = worktree_orphan_count.saturating_add(1);
+            orphan_candidates.push((wt_root.join(&entry.id).join("worktree"), entry.bytes));
+        }
+    }
+
+    // Only run git dirtiness probes on actual Orphan/Retired candidates, skipping active Working/Idle checkouts.
+    if !orphan_candidates.is_empty() {
+        let worker_count = orphan_candidates.len().min(WORKTREE_SCAN_MAX_THREADS);
+        if worker_count <= 1 {
+            for (checkout, bytes) in orphan_candidates {
+                if inspect_worktree_dirtiness(&checkout) == WorktreeGitState::Clean {
+                    worktrees_reclaimable_bytes = worktrees_reclaimable_bytes.saturating_add(bytes);
+                }
+            }
+        } else {
+            let queue = Mutex::new(orphan_candidates.into_iter());
+            let clean_sum = std::sync::atomic::AtomicU64::new(0);
+            std::thread::scope(|scope| {
+                for _ in 0..worker_count {
+                    let queue = &queue;
+                    let clean_sum = &clean_sum;
+                    scope.spawn(move || {
+                        loop {
+                            let next = {
+                                let Ok(mut guard) = queue.lock() else {
+                                    break;
+                                };
+                                guard.next()
+                            };
+                            let Some((checkout, bytes)) = next else {
+                                break;
+                            };
+                            if inspect_worktree_dirtiness(&checkout) == WorktreeGitState::Clean {
+                                clean_sum.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
+                            }
+                        }
+                    });
+                }
+            });
+            worktrees_reclaimable_bytes = clean_sum.load(std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    FilesystemScan {
+        config_bytes: raw.config_bytes,
+        client_state_bytes: raw.client_state_bytes,
+        updates_cache_bytes: raw.updates_cache_bytes,
+        updates_cache_files: raw.updates_cache_files,
         worktrees_total_bytes,
         worktrees_reclaimable_bytes,
         worktree_count,
         worktree_orphan_count,
-        plugin_data_dirs,
+        plugin_data_dirs: raw.plugin_data_dirs,
     }
 }
 
 fn assemble_overview(
     root_path: &Path,
-    db: &DatabaseStorageStats,
+    db: &QuickDatabaseStorageStats,
+    dbstat_available: bool,
+    table_bytes: &BTreeMap<String, u64>,
     ckpt: &maka_event_log::root_store::CheckpointStorageOverview,
     agent: &AgentStorageSummary,
     fs_scan: &FilesystemScan,
@@ -962,7 +1539,7 @@ fn assemble_overview(
     let mut conversation_table_bytes = 0u64;
     let mut system_table_bytes = 0u64;
 
-    for (name, bytes) in &db.table_bytes {
+    for (name, bytes) in table_bytes {
         if name == "contents" || name.starts_with("sqlite_autoindex_contents") {
             continue;
         }
@@ -994,7 +1571,7 @@ fn assemble_overview(
     let checkpoints_bytes = ckpt.total_bytes.saturating_add(checkpoint_table_bytes);
     let search_memory_bytes = search_index_bytes.saturating_add(memory_bytes);
     let plugins_bytes = packages_content_bytes
-        .saturating_add(if db.dbstat_available {
+        .saturating_add(if dbstat_available {
             plugin_table_bytes
         } else {
             plugin_kv_bytes
@@ -1104,7 +1681,7 @@ fn assemble_overview(
             database_wal_bytes: db.wal_bytes,
             database_freelist_bytes: db.freelist_bytes,
             pending_content_releases: db.pending_content_releases,
-            dbstat_available: db.dbstat_available,
+            dbstat_available,
             config_bytes: fs_scan.config_bytes,
             client_state_bytes: fs_scan.client_state_bytes,
             updates_cache_bytes: fs_scan.updates_cache_bytes,
@@ -1120,7 +1697,7 @@ fn assemble_overview(
 }
 
 fn build_plugin_items(
-    db: &DatabaseStorageStats,
+    db: &QuickDatabaseStorageStats,
     plugin_data_dirs: &BTreeMap<String, u64>,
 ) -> (Vec<PluginStorageItem>, u64) {
     let mut by_package: BTreeMap<String, PluginStorageItem> = BTreeMap::new();
@@ -1220,7 +1797,7 @@ fn build_plugin_items(
 
 async fn find_orphan_plugin_dirs(
     root_path: &Path,
-    db: &DatabaseStorageStats,
+    db: &QuickDatabaseStorageStats,
 ) -> Result<HashSet<String>, String> {
     let root_clone = root_path.to_owned();
     let dirs = tokio::task::spawn_blocking(move || {
@@ -1325,79 +1902,72 @@ fn inspect_worktrees(
     let mut total_bytes = 0u64;
     let mut clean_reclaimable_bytes = 0u64;
 
-    if let Ok(entries) = fs::read_dir(&wt_root) {
-        for entry in entries.flatten() {
-            let alloc_dir = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&alloc_dir) else {
-                continue;
-            };
-            if !meta.file_type().is_dir() {
-                continue;
-            }
-            let id = entry.file_name().to_string_lossy().into_owned();
-            let bytes = directory_bytes(&alloc_dir);
-            let retired = alloc_dir.join("retired").is_file();
-            let status = classify_worktree(
-                &alloc_by_id,
-                usage,
-                &id,
-                retired,
-                pinned_worktrees.contains(&id),
-            );
-            let checkout_dir = alloc_dir.join("worktree");
-            let (branch, git_state, locked) = inspect_git_worktree_state(&checkout_dir);
-            let dirty = git_state == WorktreeGitState::Dirty;
+    for scanned in scan_worktree_dirs_parallel(&wt_root, true, true) {
+        let RawWorktreeDirScan {
+            id,
+            bytes,
+            retired,
+            branch,
+            git_state,
+            locked,
+        } = scanned;
+        let status = classify_worktree(
+            &alloc_by_id,
+            usage,
+            &id,
+            retired,
+            pinned_worktrees.contains(&id),
+        );
+        let dirty = git_state == WorktreeGitState::Dirty;
 
-            let active_user = usage
-                .dir_live_sessions
-                .get(&id)
-                .and_then(|users| users.iter().find(|u| u.working).or_else(|| users.first()));
-            let (session_id, session_title, source_path) = match (alloc_by_id.get(&id), active_user)
-            {
-                (Some((rec, parsed)), Some(user)) => (
-                    Some(user.session_id.clone()),
-                    if user.title.is_empty() {
-                        rec.session_title.clone()
-                    } else {
-                        Some(user.title.clone())
-                    },
-                    Some(parsed.path.clone()),
-                ),
-                (Some((rec, parsed)), None) => (
-                    Some(parsed.session.clone()),
-                    rec.session_title.clone(),
-                    Some(parsed.path.clone()),
-                ),
-                (None, Some(user)) => (
-                    Some(user.session_id.clone()),
-                    Some(user.title.clone()),
-                    None,
-                ),
-                (None, None) => (None, None, None),
-            };
-            // Only canonical-ID Orphan/Retired worktrees with ZERO live bound sessions are removable.
-            // Non-canonical directories are still displayed for visibility but never auto-deleted.
-            let removable = WorktreeId::parse(&id).is_some()
-                && matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired);
-            total_bytes = total_bytes.saturating_add(bytes);
-            // Safe reclaim only counts removable Orphan/Retired checkouts proven Clean.
-            if removable && git_state == WorktreeGitState::Clean {
-                clean_reclaimable_bytes = clean_reclaimable_bytes.saturating_add(bytes);
-            }
-            items.push(WorktreeItem {
-                id,
-                session_id,
-                session_title,
-                source_path,
-                branch,
-                bytes,
-                status,
-                git_state,
-                dirty,
-                locked,
-                removable,
-            });
+        let active_user = usage
+            .dir_live_sessions
+            .get(&id)
+            .and_then(|users| users.iter().find(|u| u.working).or_else(|| users.first()));
+        let (session_id, session_title, source_path) = match (alloc_by_id.get(&id), active_user) {
+            (Some((rec, parsed)), Some(user)) => (
+                Some(user.session_id.clone()),
+                if user.title.is_empty() {
+                    rec.session_title.clone()
+                } else {
+                    Some(user.title.clone())
+                },
+                Some(parsed.path.clone()),
+            ),
+            (Some((rec, parsed)), None) => (
+                Some(parsed.session.clone()),
+                rec.session_title.clone(),
+                Some(parsed.path.clone()),
+            ),
+            (None, Some(user)) => (
+                Some(user.session_id.clone()),
+                Some(user.title.clone()),
+                None,
+            ),
+            (None, None) => (None, None, None),
+        };
+        // Only canonical-ID Orphan/Retired worktrees with ZERO live bound sessions are removable.
+        // Non-canonical directories are still displayed for visibility but never auto-deleted.
+        let removable = WorktreeId::parse(&id).is_some()
+            && matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired);
+        total_bytes = total_bytes.saturating_add(bytes);
+        // Safe reclaim only counts removable Orphan/Retired checkouts proven Clean.
+        if removable && git_state == WorktreeGitState::Clean {
+            clean_reclaimable_bytes = clean_reclaimable_bytes.saturating_add(bytes);
         }
+        items.push(WorktreeItem {
+            id,
+            session_id,
+            session_title,
+            source_path,
+            branch,
+            bytes,
+            status,
+            git_state,
+            dirty,
+            locked,
+            removable,
+        });
     }
 
     items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
@@ -3175,6 +3745,158 @@ mod tests {
         assert_eq!(manual_res.removed_items, 2);
         assert!(!wt_root.join(&sub_wt_id).exists());
         assert!(!wt_root.join(&file_wt_id).exists());
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn persisted_baseline_advances_incrementally_and_rebuilds_on_deletions() {
+        let (_dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let root_id = store.owned_root().unwrap().root_id().to_owned();
+        let writer = store.data_writer().unwrap();
+
+        struct SeedInitial;
+        impl Statement for SeedInitial {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                let payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(4086));
+                assert_eq!(payload.len(), 4096);
+                tx.execute(
+                    "INSERT INTO contents(id, content_sha256, payload, encoding)
+                     VALUES(1, 'sha-inc-1', CAST(?1 AS BLOB), 0)",
+                    rusqlite::params![payload],
+                )?;
+                tx.execute(
+                    r#"INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                       VALUES('s-1', 'fp-1', 1, 1000, 2000, 0, '{"title":"One"}')"#,
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
+                     VALUES('r-1', 1, 'maka.agent', 's-1', 1)",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(SeedInitial).await.unwrap();
+
+        // 1. First overview builds baseline and persists .storage-stats-cache-v1.json on disk.
+        let ov1: StorageOverview =
+            serde_json::from_value(overview(&store, json!({})).await.unwrap()).unwrap();
+        let s1_page: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(s1_page.items.len(), 1);
+        assert_eq!(s1_page.items[0].reclaimable_bytes, 4096);
+        assert!(ov1.details.dbstat_available);
+
+        // Give the background disk persistence task a brief moment to write the cache file.
+        for _ in 0..40 {
+            if root_path.join(DISK_CACHE_FILE).is_file() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(
+            root_path.join(DISK_CACHE_FILE).is_file(),
+            "persisted cache file should be written to root"
+        );
+
+        // 2. Append new content + new session, then clear in-memory cache to force disk reload + O(delta) path.
+        struct AppendDelta;
+        impl Statement for AppendDelta {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                let payload = format!(r#"{{"pad":"{}"}}"#, "y".repeat(8182));
+                assert_eq!(payload.len(), 8192);
+                tx.execute(
+                    "INSERT INTO contents(id, content_sha256, payload, encoding)
+                     VALUES(2, 'sha-inc-2', CAST(?1 AS BLOB), 0)",
+                    rusqlite::params![payload],
+                )?;
+                tx.execute(
+                    r#"INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                       VALUES('s-2', 'fp-2', 1, 1000, 3000, 1, '{"title":"Two"}')"#,
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
+                     VALUES('r-2', 1, 'maka.agent', 's-2', 2)",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(AppendDelta).await.unwrap();
+
+        // Simulate process restart by resetting in-memory RootCacheState while keeping disk cache intact.
+        {
+            let cache = cache_for_root(&root_id);
+            let mut st = cache.state.lock().unwrap();
+            *st = RootCacheState::default();
+        }
+        let s2_page: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(s2_page.items.len(), 2);
+        let s2 = s2_page
+            .items
+            .iter()
+            .find(|i| i.session_id == "s-2")
+            .unwrap();
+        let s1 = s2_page
+            .items
+            .iter()
+            .find(|i| i.session_id == "s-1")
+            .unwrap();
+        assert_eq!(s2.reclaimable_bytes, 8192);
+        assert_eq!(s1.reclaimable_bytes, 4096);
+
+        // 3. Deleting a session MUST trigger sentinel invalidation and exact full rebuild.
+        struct RetireS2;
+        impl Statement for RetireS2 {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    "INSERT INTO session_retirements(session_id, remove_session, completed)
+                     VALUES('s-2', 1, 1)",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(RetireS2).await.unwrap();
+        let s3_page: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(s3_page.items.len(), 1);
+        assert_eq!(s3_page.items[0].session_id, "s-1");
 
         store.close().await.unwrap();
     }

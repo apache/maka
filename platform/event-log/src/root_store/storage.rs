@@ -65,6 +65,25 @@ pub struct PluginDataStorage {
     pub bytes: u64,
 }
 
+/// Fast O(1)/small-table database stats (sub-millisecond on multi-GB databases).
+/// Deliberately omits full-table `contents` scans and full-database `dbstat` walks.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickDatabaseStorageStats {
+    pub db_bytes: u64,
+    pub wal_bytes: u64,
+    pub shm_bytes: u64,
+    pub page_size: u64,
+    pub page_count: u64,
+    pub freelist_count: u64,
+    pub freelist_bytes: u64,
+    pub pending_content_releases: u64,
+    /// Global deduplicated payload bytes across all installed package files.
+    pub installed_packages_unique_content_bytes: u64,
+    pub installed_packages: Vec<InstalledPackageStorage>,
+    pub plugin_data_by_package: Vec<PluginDataStorage>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct DatabaseStorageStats {
@@ -135,6 +154,44 @@ pub struct CheckpointCleanupReport {
 }
 
 impl RootStore {
+    /// Fast sub-millisecond database stats without `dbstat` or full `contents` scans.
+    pub async fn storage_database_quick_stats(
+        &self,
+    ) -> Result<QuickDatabaseStorageStats, StoreError> {
+        let owner = self.owned_root()?;
+        let root_path = owner.canonical_path().to_owned();
+        let (db_bytes, wal_bytes, shm_bytes) = tokio::task::spawn_blocking(move || {
+            let db = file_bytes(&root_path.join(root::ROOT_DATABASE));
+            let wal = file_bytes(&root_path.join(format!("{}-wal", root::ROOT_DATABASE)));
+            let shm = file_bytes(&root_path.join(format!("{}-shm", root::ROOT_DATABASE)));
+            (db, wal, shm)
+        })
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))?;
+
+        self.log
+            .connection
+            .read(move |connection| {
+                read_quick_database_stats(connection, db_bytes, wal_bytes, shm_bytes)
+            })
+            .await
+    }
+
+    /// Measure page-level SQLite storage via `dbstat` ONLY for tables/indexes matching `include`,
+    /// avoiding multi-gigabyte B-tree walks over excluded tables such as `contents`.
+    pub async fn storage_database_table_bytes<F>(
+        &self,
+        include: F,
+    ) -> Result<(bool, BTreeMap<String, u64>), StoreError>
+    where
+        F: Fn(&str) -> bool + Send + 'static,
+    {
+        self.log
+            .connection
+            .read(move |connection| Ok(read_filtered_dbstat_table_bytes(connection, &include)))
+            .await
+    }
+
     /// Inspect runtime SQLite physical files, page-level table sizes (via dbstat),
     /// package content usage, plugin KV sizes, and reclaimable space.
     pub async fn storage_database_stats(&self) -> Result<DatabaseStorageStats, StoreError> {
@@ -152,17 +209,7 @@ impl RootStore {
         self.log
             .connection
             .read(move |connection| {
-                let page_size: i64 =
-                    connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
-                let page_count: i64 =
-                    connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-                let freelist_count: i64 =
-                    connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
-                let pending_content_releases: i64 = connection.query_row(
-                    "SELECT COUNT(*) FROM pending_content_releases",
-                    [],
-                    |row| row.get(0),
-                )?;
+                let quick = read_quick_database_stats(connection, db_bytes, wal_bytes, shm_bytes)?;
                 let contents_total_bytes: i64 = connection.query_row(
                     "SELECT COALESCE(SUM(length(payload)), 0) FROM contents",
                     [],
@@ -179,41 +226,26 @@ impl RootStore {
                     [],
                     |row| row.get(0),
                 )?;
-                let installed_packages_unique_content_bytes: i64 = connection.query_row(
-                    "SELECT COALESCE(SUM(length(c.payload)), 0)
-                     FROM contents c
-                     WHERE c.id IN (
-                         SELECT DISTINCT content_id
-                         FROM application_package_files
-                     )",
-                    [],
-                    |row| row.get(0),
-                )?;
 
                 let (dbstat_available, table_bytes) = read_dbstat_table_bytes(connection);
-                let installed_packages = read_installed_packages(connection)?;
-                let plugin_data_by_package = read_plugin_data_storage(connection)?;
-
-                let page_size_u = page_size.max(0) as u64;
-                let freelist_u = freelist_count.max(0) as u64;
 
                 Ok(DatabaseStorageStats {
-                    db_bytes,
-                    wal_bytes,
-                    shm_bytes,
-                    page_size: page_size_u,
-                    page_count: page_count.max(0) as u64,
-                    freelist_count: freelist_u,
-                    freelist_bytes: freelist_u.saturating_mul(page_size_u),
-                    pending_content_releases: pending_content_releases.max(0) as u64,
+                    db_bytes: quick.db_bytes,
+                    wal_bytes: quick.wal_bytes,
+                    shm_bytes: quick.shm_bytes,
+                    page_size: quick.page_size,
+                    page_count: quick.page_count,
+                    freelist_count: quick.freelist_count,
+                    freelist_bytes: quick.freelist_bytes,
+                    pending_content_releases: quick.pending_content_releases,
                     contents_total_bytes: contents_total_bytes.max(0) as u64,
                     operation_content_bytes: operation_content_bytes.max(0) as u64,
-                    installed_packages_unique_content_bytes: installed_packages_unique_content_bytes
-                        .max(0) as u64,
+                    installed_packages_unique_content_bytes: quick
+                        .installed_packages_unique_content_bytes,
                     dbstat_available,
                     table_bytes,
-                    installed_packages,
-                    plugin_data_by_package,
+                    installed_packages: quick.installed_packages,
+                    plugin_data_by_package: quick.plugin_data_by_package,
                 })
             })
             .await
@@ -450,6 +482,51 @@ fn file_bytes(path: &Path) -> u64 {
         .unwrap_or(0)
 }
 
+fn read_quick_database_stats(
+    connection: &Connection,
+    db_bytes: u64,
+    wal_bytes: u64,
+    shm_bytes: u64,
+) -> Result<QuickDatabaseStorageStats, StoreError> {
+    let page_size: i64 = connection.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+    let page_count: i64 = connection.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+    let freelist_count: i64 =
+        connection.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+    let pending_content_releases: i64 =
+        connection.query_row("SELECT COUNT(*) FROM pending_content_releases", [], |row| {
+            row.get(0)
+        })?;
+    let installed_packages_unique_content_bytes: i64 = connection.query_row(
+        "SELECT COALESCE(SUM(length(c.payload)), 0)
+         FROM contents c
+         WHERE c.id IN (
+             SELECT DISTINCT content_id
+             FROM application_package_files
+         )",
+        [],
+        |row| row.get(0),
+    )?;
+    let installed_packages = read_installed_packages(connection)?;
+    let plugin_data_by_package = read_plugin_data_storage(connection)?;
+
+    let page_size_u = page_size.max(0) as u64;
+    let freelist_u = freelist_count.max(0) as u64;
+    Ok(QuickDatabaseStorageStats {
+        db_bytes,
+        wal_bytes,
+        shm_bytes,
+        page_size: page_size_u,
+        page_count: page_count.max(0) as u64,
+        freelist_count: freelist_u,
+        freelist_bytes: freelist_u.saturating_mul(page_size_u),
+        pending_content_releases: pending_content_releases.max(0) as u64,
+        installed_packages_unique_content_bytes: installed_packages_unique_content_bytes.max(0)
+            as u64,
+        installed_packages,
+        plugin_data_by_package,
+    })
+}
+
 fn read_dbstat_table_bytes(connection: &Connection) -> (bool, BTreeMap<String, u64>) {
     let Ok(mut stmt) =
         connection.prepare("SELECT name, CAST(SUM(pgsize) AS INTEGER) FROM dbstat GROUP BY name")
@@ -465,6 +542,38 @@ fn read_dbstat_table_bytes(connection: &Connection) -> (bool, BTreeMap<String, u
     for row in rows {
         match row {
             Ok((name, size)) if size > 0 => {
+                map.insert(name, size as u64);
+            }
+            Ok(_) => {}
+            Err(_) => return (false, BTreeMap::new()),
+        }
+    }
+    (true, map)
+}
+
+fn read_filtered_dbstat_table_bytes(
+    connection: &Connection,
+    include: &dyn Fn(&str) -> bool,
+) -> (bool, BTreeMap<String, u64>) {
+    let Ok(mut master) = connection.prepare(
+        "SELECT name FROM sqlite_master WHERE type IN ('table', 'index') AND rootpage > 0",
+    ) else {
+        return (false, BTreeMap::new());
+    };
+    let Ok(names_iter) = master.query_map([], |row| row.get::<_, String>(0)) else {
+        return (false, BTreeMap::new());
+    };
+    let target_names: Vec<String> = names_iter.flatten().filter(|name| include(name)).collect();
+
+    let Ok(mut stmt) = connection
+        .prepare("SELECT COALESCE(CAST(SUM(pgsize) AS INTEGER), 0) FROM dbstat WHERE name = ?1")
+    else {
+        return (false, BTreeMap::new());
+    };
+    let mut map = BTreeMap::new();
+    for name in target_names {
+        match stmt.query_row([name.as_str()], |row| row.get::<_, i64>(0)) {
+            Ok(size) if size > 0 => {
                 map.insert(name, size as u64);
             }
             Ok(_) => {}
