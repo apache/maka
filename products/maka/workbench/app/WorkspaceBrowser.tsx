@@ -302,7 +302,6 @@ function branchCaption(session: AgentSession): string {
 
 export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
   const titleBarRow = () => inlineTitleBar && props.docked();
-  const navIcon = () => (platform.idiom === 'terminal' ? C.secondary : C.muted);
   const navText = () => (platform.idiom === 'terminal' ? C.text : C.secondary);
   const selectedNavText = (selected: boolean) => ({
     fontSize: fontSizes.body,
@@ -836,7 +835,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           }
           disabledStyle={controlDisabledStyle}
         >
-          <Icon name="squarePen" color={navIcon()} />
+          <Icon name="squarePen" color={C.secondary} />
           <Text style={{ color: navText(), fontSize: fontSizes.body }}>
             {tr('New conversation')}
           </Text>
@@ -883,7 +882,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
           surface="subtle"
           focusStyle={platform.idiom === 'terminal' ? controlFocusStyle() : quietFocusStyle()}
         >
-          <Icon name="search" color={navIcon()} />
+          <Icon name="search" color={C.secondary} />
           <If
             when={platform.idiom === 'terminal'}
             else={
@@ -935,7 +934,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="bot" color={navIcon()} />
+            <Icon name="bot" color={C.secondary} />
             <Text style={selectedNavText(botSelected())}>{tr('Maka Bot')}</Text>
           </Button>
           <Each of={shownBotWorkers()} key={(worker) => worker.id}>
@@ -1041,7 +1040,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="activity" color={navIcon()} />
+            <Icon name="activity" color={C.secondary} />
             <Text style={{ ...selectedNavText(automationsSelected()), flex: 1 }}>
               {tr('Automations')}
             </Text>
@@ -1065,7 +1064,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="rooms" color={navIcon()} />
+            <Icon name="rooms" color={C.secondary} />
             <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
               {tr('Rooms')}
             </Text>
@@ -1089,7 +1088,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="globe" color={navIcon()} />
+            <Icon name="globe" color={C.secondary} />
             <Text style={{ color: navText(), flex: 1, fontSize: fontSizes.body }}>
               {tr('All computers')}
             </Text>
@@ -1115,7 +1114,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             selectedStyle={{ backgroundColor: C.raised }}
             focusStyle={controlFocusStyle()}
           >
-            <Icon name="inbox" color={navIcon()} />
+            <Icon name="inbox" color={C.secondary} />
             <Text style={{ ...selectedNavText(browser.filter() === 'needs_you'), flex: 1 }}>
               {tr('Waiting for you')}
             </Text>
@@ -1188,7 +1187,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                     focusStyle={{ backgroundColor: stateLayer('hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
-                    <Icon name={item().icon} color={C.muted} />
+                    <Icon name={item().icon} color={C.secondary} />
                     <Text
                       style={[
                         { color: C.text, flex: 1, fontSize: fontSizes.body },
@@ -1670,7 +1669,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
                       focusStyle={quietFocusStyle()}
                     >
                       <If when={projectRow()}>
-                        <Icon name="folderOpen" size={16} color={C.muted} />
+                        <Icon name="folderOpen" size={16} color={C.secondary} />
                       </If>
                       <Text
                         role={pinned ? 'header' : undefined}
@@ -2217,7 +2216,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             platform.idiom === 'terminal' ? { backgroundColor: C.pressed } : quietFocusStyle()
           }
         >
-          <Icon name="settings" color={navIcon()} />
+          <Icon name="settings" color={C.secondary} />
           <Text style={{ color: C.secondary }}>{tr('Settings')}</Text>
         </Button>
         <If when={platform.idiom !== 'terminal'}>
@@ -2244,7 +2243,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             surface="subtle"
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="archive" color={navIcon()} />
+            <Icon name="archive" color={C.secondary} />
           </Button>
         </If>
         <SidebarUpdateButton />
