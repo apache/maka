@@ -20,8 +20,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { filterSettings } from '../app/settingsSearch.ts';
-import { historyAtSelection } from '../app/quick-input-history.ts';
-import { openQuickToolSettings } from '../app/quick-tool-host.ts';
+import { historyAtSelection, shouldRememberQuery } from '../app/quick-input-history.ts';
+import {
+  clearUnavailableQuickToolSurfaces,
+  hasQuickPanelContribution,
+  openQuickToolPanel,
+  openQuickToolSettings,
+  quickPanelTarget,
+} from '../app/quick-tool-host.ts';
 import {
   remember,
   DEFAULT_LIMIT,
@@ -531,4 +537,194 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
     reading: true,
     failure: 'err',
   });
+});
+
+test('openQuickToolPanel trims viewId, rejects unavailable/revoked targets, and replaces active surfaces', async () => {
+  const makeHost = ({
+    initiallyOpen = false,
+    canOpen = true,
+    conversing = false,
+    onClose = null,
+  } = {}) => {
+    let available = canOpen;
+    let opened = initiallyOpen;
+    let isConversing = conversing;
+    let query = 'saved';
+    let page = 'settings-page';
+    let currentPanel = null;
+    return {
+      setAvailable: (next) => {
+        available = next;
+      },
+      host: {
+        enabled: () => true,
+        canOpen: () => available,
+        opened: () => opened,
+        conversing: () => isConversing,
+        close: async () => {
+          onClose?.();
+          isConversing = false;
+          opened = false;
+          return true;
+        },
+        show: () => {
+          opened = true;
+          query = '';
+          page = null;
+          currentPanel = null;
+        },
+        clearSurface: () => {
+          page = null;
+          currentPanel = null;
+        },
+        setPanel: (next) => {
+          currentPanel = next;
+        },
+      },
+      state: () => ({ opened, query, page, currentPanel }),
+    };
+  };
+
+  const open = makeHost({ initiallyOpen: true });
+  assert.equal(openQuickToolPanel('notes', ' detailPanel ', open.host), true);
+  assert.deepEqual(open.state(), {
+    opened: true,
+    query: 'saved',
+    page: null,
+    currentPanel: { tool: 'notes', viewId: 'detailPanel' },
+  });
+
+  const blank = makeHost();
+  assert.equal(openQuickToolPanel('notes', '   ', blank.host), false);
+  assert.equal(blank.state().currentPanel, null);
+
+  const unavailable = makeHost({ initiallyOpen: true, canOpen: false });
+  assert.equal(openQuickToolPanel('notes', 'detailPanel', unavailable.host), false);
+  assert.equal(unavailable.state().page, 'settings-page');
+  assert.equal(unavailable.state().currentPanel, null);
+
+  const revokedMidClose = makeHost({
+    initiallyOpen: true,
+    conversing: true,
+    onClose: () => revokedMidClose.setAvailable(false),
+  });
+  assert.equal(await openQuickToolPanel('notes', 'detailPanel', revokedMidClose.host), false);
+  assert.equal(revokedMidClose.state().currentPanel, null);
+
+  const path = ['root', 'notes'];
+  const target = quickPanelTarget(path, 'detailPanel');
+  assert.deepEqual(target, { path: ['root', 'notes'], id: 'detailPanel' });
+  target.path.push('mutated');
+  assert.deepEqual(path, ['root', 'notes']);
+});
+
+test('clearUnavailableQuickToolSurfaces clears panel and page when tool or contribution disappears', () => {
+  const run = (overrides = {}) => {
+    const state = {
+      enabled: true,
+      activeTools: new Set(['notes']),
+      panels: new Set(['notes:detailPanel']),
+      settings: new Set(['notes']),
+      panel: { tool: 'notes', viewId: 'detailPanel' },
+      page: 'notes',
+      ...overrides,
+    };
+    clearUnavailableQuickToolSurfaces({
+      enabled: () => state.enabled,
+      hasActiveTool: (tool) => state.activeTools.has(tool),
+      hasPanel: (tool, viewId) => state.panels.has(`${tool}:${viewId}`),
+      hasSettings: (tool) => state.settings.has(tool),
+      panel: () => state.panel,
+      clearPanel: () => {
+        state.panel = null;
+      },
+      page: () => state.page,
+      clearPage: () => {
+        state.page = null;
+      },
+    });
+    return { panel: state.panel, page: state.page };
+  };
+
+  assert.deepEqual(run(), {
+    panel: { tool: 'notes', viewId: 'detailPanel' },
+    page: 'notes',
+  });
+  assert.deepEqual(run({ enabled: false }), { panel: null, page: null });
+  assert.deepEqual(run({ activeTools: new Set() }), { panel: null, page: null });
+  assert.deepEqual(run({ panels: new Set() }), { panel: null, page: 'notes' });
+  assert.deepEqual(run({ settings: new Set() }), {
+    panel: { tool: 'notes', viewId: 'detailPanel' },
+    page: null,
+  });
+});
+
+test('hasQuickPanelContribution only accepts same-instance quickPanelView contributions', () => {
+  const contract = 'maka.quick-launcher.panel';
+  const contributions = [
+    {
+      id: 'detailPanel',
+      instance: { path: ['root', 'notes'] },
+      declaration: { kind: 'view', contract },
+    },
+    {
+      id: 'otherToolPanel',
+      instance: { path: ['root', 'other'] },
+      declaration: { kind: 'view', contract },
+    },
+    {
+      id: 'nestedPanel',
+      instance: { path: ['root', 'notes', 'child'] },
+      declaration: { kind: 'view', contract },
+    },
+    {
+      id: 'wrongContractView',
+      instance: { path: ['root', 'notes'] },
+      declaration: { kind: 'view', contract: 'maka.quick-launcher.tool' },
+    },
+    {
+      id: 'wrongKindPanel',
+      instance: { path: ['root', 'notes'] },
+      declaration: { kind: 'panel' },
+    },
+  ];
+
+  assert.equal(
+    hasQuickPanelContribution(contributions, ['root', 'notes'], 'detailPanel', contract),
+    true,
+  );
+  assert.equal(
+    hasQuickPanelContribution(contributions, ['root', 'notes'], ' detailPanel ', contract),
+    true,
+  );
+  assert.equal(
+    hasQuickPanelContribution(contributions, ['root', 'notes'], 'missingPanel', contract),
+    false,
+  );
+  assert.equal(hasQuickPanelContribution(contributions, ['root', 'notes'], '   ', contract), false);
+  assert.equal(
+    hasQuickPanelContribution(contributions, ['root', 'notes'], 'otherToolPanel', contract),
+    false,
+  );
+  assert.equal(
+    hasQuickPanelContribution(contributions, ['root', 'notes'], 'nestedPanel', contract),
+    false,
+  );
+  assert.equal(
+    hasQuickPanelContribution(contributions, ['root', 'notes'], 'wrongContractView', contract),
+    false,
+  );
+  assert.equal(
+    hasQuickPanelContribution(contributions, ['root', 'notes'], 'wrongKindPanel', contract),
+    false,
+  );
+});
+
+test('shouldRememberQuery skips scoped tool queries and private quick items', () => {
+  assert.equal(shouldRememberQuery(false), true);
+  assert.equal(shouldRememberQuery(false, false), true);
+  assert.equal(shouldRememberQuery(false, undefined), true);
+  assert.equal(shouldRememberQuery(false, true), false);
+  assert.equal(shouldRememberQuery(true, false), false);
+  assert.equal(shouldRememberQuery(true, true), false);
 });

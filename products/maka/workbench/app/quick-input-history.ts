@@ -17,6 +17,10 @@
  * under the License.
  */
 
+export function shouldRememberQuery(scoped: boolean, privateQuery?: boolean): boolean {
+  return !scoped && privateQuery !== true;
+}
+
 export function rememberInput(entries: string[], text: string): string[] {
   const value = text.trim();
   return !value || value.length > 32000
