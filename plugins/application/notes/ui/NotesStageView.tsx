@@ -161,6 +161,14 @@ export function NotesStageView(props: {
   const confirmDelete = signal(false);
   const addingTag = signal(false);
   const tagDraft = signal('');
+  const propertiesExpanded = signal(false);
+  const docMeta = computed(() => {
+    const fm = frontmatter();
+    const parsed = parseFrontmatterMeta(fm ?? '');
+    const hasExplicitStatus = Boolean(fm && /^status:\s*\S/im.test(fm));
+    const hasAnyProp = hasExplicitStatus || Boolean(parsed.priority) || parsed.tags.length > 0;
+    return { ...parsed, hasExplicitStatus, hasAnyProp };
+  });
 
   // Maps runtime display/playback URLs (data:image/... or local file://...)
   // back to canonical note-asset://<sha256>.<ext> URIs on save and quote.
@@ -438,6 +446,7 @@ export function NotesStageView(props: {
       const settledDoc = editor.getJSON() as RichDocNode;
       lastSavedDocJson = JSON.stringify(settledDoc);
       confirmDelete.set(false);
+      propertiesExpanded.set(false);
       outline.set(extractOutline(settledDoc));
       editorTick.set(editorTick() + 1);
     } finally {
@@ -1704,99 +1713,113 @@ export function NotesStageView(props: {
         {/* Document RichEditor Canvas */}
         <If when={viewMode() === 'doc'}>
           <View style={{ flex: 1, minHeight: 0, minWidth: 0 }}>
-            {(() => {
-              const meta = parseFrontmatterMeta(diskText());
-              const statusOrder: readonly NoteStatus[] = ['todo', 'in-progress', 'done'];
-              const priorityOrder = [null, 'low', 'medium', 'high'] as const;
-              const applyFrontmatterChange = (nextMd: string) => {
-                const { frontmatter: nextFm } = splitFrontmatter(nextMd);
-                frontmatter.set(nextFm);
-                diskText.set(nextMd);
-                editSeq += 1;
-                dirty.set(true);
-                publishMetaAndContext();
-                void flushSave();
-              };
-              const cycleStatus = () => {
-                const idx = statusOrder.indexOf(meta.status);
-                const next = statusOrder[(idx + 1) % statusOrder.length]!;
-                applyFrontmatterChange(updateFrontmatterStatus(serializeCurrentMarkdown(), next));
-              };
-              const cyclePriority = () => {
-                const cur = meta.priority?.toLowerCase() ?? null;
-                const idx = priorityOrder.indexOf(cur as (typeof priorityOrder)[number]);
-                const next = priorityOrder[(idx + 1) % priorityOrder.length];
-                applyFrontmatterChange(updateFrontmatterPriority(serializeCurrentMarkdown(), next));
-              };
-              const removeTag = (tag: string) => {
-                applyFrontmatterChange(
-                  updateFrontmatterTags(
-                    serializeCurrentMarkdown(),
-                    meta.tags.filter((t) => t !== tag),
-                  ),
-                );
-              };
-              const commitTag = () => {
-                const clean = tagDraft().trim().replace(/,/g, '');
-                tagDraft.set('');
-                addingTag.set(false);
-                if (!clean) return;
-                applyFrontmatterChange(
-                  updateFrontmatterTags(serializeCurrentMarkdown(), [...meta.tags, clean]),
-                );
-              };
-              const statusLabel =
-                meta.status === 'done'
-                  ? 'Done'
-                  : meta.status === 'in-progress'
-                    ? 'In Progress'
-                    : 'To Do';
-              return (
+            <If
+              when={docMode() === 'personal' || docMeta().hasAnyProp || propertiesExpanded()}
+              else={
                 <View
                   style={{
                     flexDirection: 'row',
-                    flexWrap: 'wrap',
                     alignItems: 'center',
-                    gap: 6,
                     paddingHorizontal: 14,
-                    paddingVertical: 6,
+                    paddingVertical: 4,
                     borderBottomWidth: lineWidth(),
                     borderBottomColor: C.lineSoft,
                   }}
                 >
                   <Button
-                    accessibilityLabel="Cycle note status"
-                    onPress={cycleStatus}
+                    accessibilityLabel="Add document properties"
+                    onPress={() => propertiesExpanded.set(true)}
+                    style={{ height: 20, paddingHorizontal: 6, justifyContent: 'center' }}
+                  >
+                    <Text style={{ ...captionTextStyle, color: C.muted }}>+ Properties</Text>
+                  </Button>
+                </View>
+              }
+            >
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  gap: 6,
+                  paddingHorizontal: 14,
+                  paddingVertical: 6,
+                  borderBottomWidth: lineWidth(),
+                  borderBottomColor: C.lineSoft,
+                }}
+              >
+                <Button
+                  accessibilityLabel="Cycle note status"
+                  onPress={() => {
+                    const meta = docMeta();
+                    const order: readonly NoteStatus[] = ['todo', 'in-progress', 'done'];
+                    const next = meta.hasExplicitStatus
+                      ? order[(order.indexOf(meta.status) + 1) % order.length]!
+                      : 'todo';
+                    const nextMd = updateFrontmatterStatus(serializeCurrentMarkdown(), next);
+                    frontmatter.set(splitFrontmatter(nextMd).frontmatter);
+                    editSeq += 1;
+                    dirty.set(true);
+                    publishMetaAndContext();
+                    void flushSave();
+                  }}
+                  style={{
+                    height: 22,
+                    paddingHorizontal: 8,
+                    borderRadius: radius(999),
+                    backgroundColor: C.card,
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text
                     style={{
-                      height: 22,
-                      paddingHorizontal: 8,
-                      borderRadius: radius(999),
-                      backgroundColor: C.card,
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
-                      justifyContent: 'center',
+                      ...captionTextStyle,
+                      color: docMeta().hasExplicitStatus ? C.secondary : C.muted,
                     }}
                   >
-                    <Text style={{ ...captionTextStyle, color: C.secondary }}>{statusLabel}</Text>
-                  </Button>
-                  <Button
-                    accessibilityLabel="Cycle note priority"
-                    onPress={cyclePriority}
-                    style={{
-                      height: 22,
-                      paddingHorizontal: 8,
-                      borderRadius: radius(999),
-                      backgroundColor: C.card,
-                      borderWidth: lineWidth(),
-                      borderColor: C.lineSoft,
-                      justifyContent: 'center',
-                    }}
+                    {!docMeta().hasExplicitStatus
+                      ? 'Status'
+                      : docMeta().status === 'done'
+                        ? 'Done'
+                        : docMeta().status === 'in-progress'
+                          ? 'In Progress'
+                          : 'To Do'}
+                  </Text>
+                </Button>
+                <Button
+                  accessibilityLabel="Cycle note priority"
+                  onPress={() => {
+                    const order = [null, 'low', 'medium', 'high'] as const;
+                    const cur = docMeta().priority?.toLowerCase() ?? null;
+                    const next =
+                      order[(order.indexOf(cur as (typeof order)[number]) + 1) % order.length];
+                    const nextMd = updateFrontmatterPriority(serializeCurrentMarkdown(), next);
+                    frontmatter.set(splitFrontmatter(nextMd).frontmatter);
+                    editSeq += 1;
+                    dirty.set(true);
+                    publishMetaAndContext();
+                    void flushSave();
+                  }}
+                  style={{
+                    height: 22,
+                    paddingHorizontal: 8,
+                    borderRadius: radius(999),
+                    backgroundColor: C.card,
+                    borderWidth: lineWidth(),
+                    borderColor: C.lineSoft,
+                    justifyContent: 'center',
+                  }}
+                >
+                  <Text
+                    style={{ ...captionTextStyle, color: docMeta().priority ? C.text : C.muted }}
                   >
-                    <Text style={{ ...captionTextStyle, color: meta.priority ? C.text : C.muted }}>
-                      {meta.priority ? `Priority: ${meta.priority}` : 'Priority'}
-                    </Text>
-                  </Button>
-                  {meta.tags.map((tag) => (
+                    {docMeta().priority ? `Priority: ${docMeta().priority}` : 'Priority'}
+                  </Text>
+                </Button>
+                <Each of={docMeta().tags} key={(tag) => tag}>
+                  {(tag) => (
                     <View
                       style={{
                         height: 22,
@@ -1809,10 +1832,21 @@ export function NotesStageView(props: {
                         gap: 3,
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.secondary }}>#{tag}</Text>
+                      <Text style={{ ...captionTextStyle, color: C.secondary }}>#{tag()}</Text>
                       <Button
-                        accessibilityLabel={`Remove tag ${tag}`}
-                        onPress={() => removeTag(tag)}
+                        accessibilityLabel={`Remove tag ${tag()}`}
+                        onPress={() => {
+                          const target = tag();
+                          const nextMd = updateFrontmatterTags(
+                            serializeCurrentMarkdown(),
+                            docMeta().tags.filter((t) => t !== target),
+                          );
+                          frontmatter.set(splitFrontmatter(nextMd).frontmatter);
+                          editSeq += 1;
+                          dirty.set(true);
+                          publishMetaAndContext();
+                          void flushSave();
+                        }}
                         style={{
                           width: 14,
                           height: 14,
@@ -1823,42 +1857,70 @@ export function NotesStageView(props: {
                         <Icon name="close" size={9} color={C.muted} />
                       </Button>
                     </View>
-                  ))}
-                  <If
-                    when={addingTag()}
-                    else={
-                      <Button
-                        accessibilityLabel="Add tag"
-                        onPress={() => addingTag.set(true)}
-                        style={{
-                          height: 22,
-                          paddingHorizontal: 7,
-                          borderRadius: radius(999),
-                          justifyContent: 'center',
-                        }}
-                      >
-                        <Text style={{ ...captionTextStyle, color: C.muted }}>+ Tag</Text>
-                      </Button>
-                    }
-                  >
-                    <Input
-                      value={tagDraft()}
-                      onChange={({ value }) => tagDraft.set(value)}
-                      onSubmit={commitTag}
-                      onBlur={commitTag}
-                      placeholder="tag…"
-                      autoFocus
+                  )}
+                </Each>
+                <If
+                  when={addingTag()}
+                  else={
+                    <Button
+                      accessibilityLabel="Add tag"
+                      onPress={() => addingTag.set(true)}
                       style={{
-                        ...captionTextStyle,
-                        width: 88,
                         height: 22,
-                        color: C.text,
+                        paddingHorizontal: 7,
+                        borderRadius: radius(999),
+                        justifyContent: 'center',
                       }}
-                    />
-                  </If>
-                </View>
-              );
-            })()}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>+ Tag</Text>
+                    </Button>
+                  }
+                >
+                  <Input
+                    value={tagDraft()}
+                    onChange={({ value }) => tagDraft.set(value)}
+                    onSubmit={() => {
+                      const clean = tagDraft().trim().replace(/,/g, '');
+                      tagDraft.set('');
+                      addingTag.set(false);
+                      if (!clean) return;
+                      const nextMd = updateFrontmatterTags(serializeCurrentMarkdown(), [
+                        ...docMeta().tags,
+                        clean,
+                      ]);
+                      frontmatter.set(splitFrontmatter(nextMd).frontmatter);
+                      editSeq += 1;
+                      dirty.set(true);
+                      publishMetaAndContext();
+                      void flushSave();
+                    }}
+                    onBlur={() => {
+                      const clean = tagDraft().trim().replace(/,/g, '');
+                      tagDraft.set('');
+                      addingTag.set(false);
+                      if (!clean) return;
+                      const nextMd = updateFrontmatterTags(serializeCurrentMarkdown(), [
+                        ...docMeta().tags,
+                        clean,
+                      ]);
+                      frontmatter.set(splitFrontmatter(nextMd).frontmatter);
+                      editSeq += 1;
+                      dirty.set(true);
+                      publishMetaAndContext();
+                      void flushSave();
+                    }}
+                    placeholder="tag…"
+                    autoFocus
+                    style={{
+                      ...captionTextStyle,
+                      width: 88,
+                      height: 22,
+                      color: C.text,
+                    }}
+                  />
+                </If>
+              </View>
+            </If>
             <RichEditor
               editor={editor}
               placeholder="Write something, type / for live blocks, or [[ to link a page…"

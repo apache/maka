@@ -72,7 +72,13 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
             .store()
             .owned_root()
             .map_err(|_| "notes_root_unavailable".to_owned())?;
-        let notes_dir = root.canonical_path().join("notes");
+        let identity = serde_json::to_vec(&(
+            context.package().id.as_str(),
+            maka_plugin_core::scope::Scope::Profile,
+        ))
+        .map_err(|_| "notes_namespace_serialize_failed".to_owned())?;
+        let dir_hash = hex::encode(Sha256::digest(identity));
+        let notes_dir = root.canonical_path().join("plugin-data").join(dir_hash);
         let dir_for_init = notes_dir.clone();
         tokio::task::spawn_blocking(move || ensure_dirs(&dir_for_init))
             .await
@@ -349,8 +355,14 @@ impl NotesStore {
         let id_owned = id.to_owned();
         let deleted = tokio::task::spawn_blocking(move || {
             let path = note_path(&dir, &id_owned);
+            let deleted_content = fs::read_to_string(&path).ok();
             match fs::remove_file(&path) {
-                Ok(()) => Ok(true),
+                Ok(()) => {
+                    if let Some(content) = deleted_content {
+                        gc_orphaned_assets_sync(&dir, &content);
+                    }
+                    Ok(true)
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
                 Err(err) => Err(format!("notes_delete_failed: {err}")),
             }
@@ -1081,6 +1093,52 @@ fn extract_wikilinks(raw: &str) -> Vec<String> {
     out
 }
 
+fn extract_note_asset_ids(content: &str) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut rest = content;
+    while let Some(pos) = rest.find("note-asset://") {
+        let after = &rest[pos + "note-asset://".len()..];
+        let end = after
+            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_'))
+            .unwrap_or(after.len());
+        let candidate = &after[..end];
+        if validate_asset_id(candidate).is_ok() {
+            out.insert(candidate.to_owned());
+        }
+        rest = &after[end..];
+    }
+    out
+}
+
+/// Deletes managed assets referenced by a deleted note once verified unreferenced
+/// by every remaining note in this plugin directory.
+fn gc_orphaned_assets_sync(notes_dir: &Path, deleted_content: &str) {
+    let mut candidates = extract_note_asset_ids(deleted_content);
+    if candidates.is_empty() {
+        return;
+    }
+    if let Ok(entries) = fs::read_dir(notes_dir) {
+        for entry in entries.flatten() {
+            if candidates.is_empty() {
+                return;
+            }
+            let path = entry.path();
+            if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("md") {
+                continue;
+            }
+            if let Ok(other) = fs::read_to_string(&path) {
+                let referenced = extract_note_asset_ids(&other);
+                candidates.retain(|id| !referenced.contains(id));
+            }
+        }
+    }
+    let assets_dir = notes_dir.join("assets");
+    for asset_id in candidates {
+        let _ = fs::remove_file(assets_dir.join(&asset_id));
+        let _ = fs::remove_file(assets_dir.join(format!("{asset_id}.mime")));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1217,5 +1275,69 @@ mod tests {
             .unwrap();
         assert_eq!(imported.id, a1.id);
         assert_eq!(imported.uri, a1.uri);
+    }
+
+    #[tokio::test]
+    async fn delete_note_gcs_only_unreferenced_assets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let notes_dir = tmp.path().join("notes");
+        let store = test_store(&notes_dir);
+
+        let only_a = store
+            .store_asset(StoreAssetInput {
+                mime_type: "image/png".into(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"only-in-a"),
+                filename: Some("a.png".into()),
+            })
+            .await
+            .unwrap();
+        let shared = store
+            .store_asset(StoreAssetInput {
+                mime_type: "image/png".into(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"shared-ab"),
+                filename: Some("shared.png".into()),
+            })
+            .await
+            .unwrap();
+        let unrelated = store
+            .store_asset(StoreAssetInput {
+                mime_type: "image/png".into(),
+                data_base64: base64::engine::general_purpose::STANDARD.encode(b"in-flight"),
+                filename: Some("inflight.png".into()),
+            })
+            .await
+            .unwrap();
+
+        store
+            .create(CreateInput {
+                id: Some("note-a".into()),
+                title: Some("Note A".into()),
+                content: Some(format!("![a]({})\n![s]({})", only_a.uri, shared.uri)),
+            })
+            .await
+            .unwrap();
+        store
+            .create(CreateInput {
+                id: Some("note-b".into()),
+                title: Some("Note B".into()),
+                content: Some(format!("![s]({})", shared.uri)),
+            })
+            .await
+            .unwrap();
+
+        assert!(store.delete("note-a").await.unwrap().deleted);
+
+        // Unreferenced asset from note-a + its .mime sidecar are reclaimed.
+        assert!(!notes_dir.join("assets").join(&only_a.id).exists());
+        assert!(
+            !notes_dir
+                .join("assets")
+                .join(format!("{}.mime", only_a.id))
+                .exists()
+        );
+        // Shared asset referenced by note-b survives intact.
+        assert!(notes_dir.join("assets").join(&shared.id).exists());
+        // Unrelated in-flight asset not referenced by note-a is untouched.
+        assert!(notes_dir.join("assets").join(&unrelated.id).exists());
     }
 }
