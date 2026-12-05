@@ -33,6 +33,7 @@ import {
   publishNightlyNpm,
   releaseBuildEnv,
   renderInnoSetupScript,
+  renderInstallScript,
   tarballIntegrity,
   windowsTarExecutable,
 } from './package-nightly.mjs';
@@ -404,4 +405,73 @@ test('publishNightlyNpm verifies tarball integrity and dist-tag before skipping 
       }),
     /registry unavailable/,
   );
+});
+
+test('renderInstallScript emits valid shell for nightly and release channels and delegates CLI PATH setup', {
+  skip: process.platform === 'win32',
+}, async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'maka-install-script-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const nightly = renderInstallScript({ channel: 'nightly' });
+  const release = renderInstallScript({
+    channel: 'release',
+    version: '0.3.0',
+    tag: 'v0.3.0-incubating',
+  });
+
+  assert.throws(
+    () => renderInstallScript({ channel: 'release', version: '0.3.0' }),
+    /requires a release tag/,
+  );
+  assert.doesNotMatch(release, /nightly/i);
+  assert.ok(release.includes('TAG="${MAKA_TAG:-v0.3.0-incubating}"'));
+  assert.ok(release.includes('Maka-0.3.0-macos-arm64.tar.gz'));
+  assert.ok(release.includes('Maka-0.3.0-linux-x64.tar.gz'));
+  assert.ok(release.includes('install-cli-path'));
+  assert.ok(nightly.includes('TAG="${MAKA_TAG:-nightly}"'));
+  assert.ok(nightly.includes('Maka-nightly-macos-arm64.tar.gz'));
+  assert.ok(nightly.includes('install-cli-path'));
+
+  const nightlyPath = join(dir, 'nightly.sh');
+  const releasePath = join(dir, 'release.sh');
+  await writeFile(nightlyPath, nightly, 'utf8');
+  await writeFile(releasePath, release, 'utf8');
+  execFileSync('sh', ['-n', nightlyPath]);
+  execFileSync('sh', ['-n', releasePath]);
+
+  // Execute the local Linux install.sh from a packaged tarball end-to-end in an isolated HOME.
+  const binDir = join(dir, 'bin');
+  const outDir = join(dir, 'out');
+  const extractDir = join(dir, 'extract');
+  const fakeHome = join(dir, 'home');
+  await mkdir(binDir, { recursive: true });
+  await mkdir(extractDir, { recursive: true });
+  await mkdir(fakeHome, { recursive: true });
+  await writeFile(
+    join(binDir, 'maka'),
+    '#!/bin/sh\nprintf "%s\n" "$*" > "$HOME/maka-invoked.txt"\n',
+  );
+  await chmod(join(binDir, 'maka'), 0o755);
+  for (const name of ['maka-desktop-shell', 'maka-python-worker']) {
+    await writeFile(join(binDir, name), '#!/bin/sh\nexit 0\n');
+    await chmod(join(binDir, name), 0o755);
+  }
+  const notices = join(dir, 'THIRD_PARTY_NOTICES.txt');
+  await writeFile(notices, 'notices');
+
+  const [tarball] = await packageNightly({
+    target: 'linux-x64-gnu',
+    version: '0.3.0',
+    channel: 'release',
+    binary: join(binDir, 'maka'),
+    notices,
+    output: outDir,
+  });
+  execFileSync('tar', ['-xzf', tarball, '-C', extractDir]);
+  execFileSync('sh', [join(extractDir, 'maka/install.sh')], {
+    env: { ...process.env, HOME: fakeHome },
+  });
+  const invoked = execFileSync('cat', [join(fakeHome, 'maka-invoked.txt')], { encoding: 'utf8' });
+  assert.equal(invoked.trim(), 'install-cli-path');
 });
