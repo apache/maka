@@ -248,7 +248,9 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const deleteNote = async (id: string): Promise<void> => {
-    await host.settingsMutation('notes', 'delete', { id });
+    const attempt = await host.settingsMutation('notes', 'delete', { id });
+    const out = unwrapMutationReply<{ deleted?: boolean }>(attempt);
+    if (!out) throw new Error('Unable to delete note on Host.');
     contentCache.delete(id);
     notes.set(notes().filter((n) => n.id !== id));
   };

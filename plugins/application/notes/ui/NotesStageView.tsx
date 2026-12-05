@@ -22,6 +22,7 @@ import {
   computed,
   effect,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -45,7 +46,8 @@ import type {
   StageViewProps,
   WorkspacePath,
 } from '../../../../packages/plugin-sdk/src/index.js';
-import type { Host } from '../../../../products/maka/workbench/app/host';
+import type { Host, Output } from '../../../../products/maka/workbench/app/host';
+import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import {
   bodyTextStyle,
@@ -170,9 +172,10 @@ export function NotesStageView(props: {
     return { ...parsed, hasExplicitStatus, hasAnyProp };
   });
 
-  // Maps runtime display/playback URLs (data:image/... or local file://...)
+  // Maps runtime display/playback URLs (data:image/..., blob:..., or local file://...)
   // back to canonical note-asset://<sha256>.<ext> URIs on save and quote.
   const runtimeUrlToAssetUri = new Map<string, string>();
+  const ownedBlobUrls = new Set<string>();
 
   let alive = true;
   let suppressChange = false;
@@ -399,9 +402,44 @@ export function NotesStageView(props: {
     return out;
   };
 
+  const resolveWebVideoBlobUrl = async (assetUri: string): Promise<string | null> => {
+    if (
+      platform.os !== 'web' ||
+      typeof URL === 'undefined' ||
+      typeof URL.createObjectURL !== 'function' ||
+      typeof Blob === 'undefined' ||
+      typeof atob !== 'function'
+    ) {
+      return null;
+    }
+    const id = assetUri.slice('note-asset://'.length);
+    try {
+      const meta = await host.query('notes', 'resolveAsset', { id });
+      const info = meta?.asset;
+      if (!info || info.byteLength > 20 * 1024 * 1024) return null;
+      const res = await host.query('notes', 'readAsset', { id });
+      const asset = res?.asset;
+      if (!asset?.dataBase64) return null;
+      const binary = atob(asset.dataBase64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: asset.mimeType }));
+      if (!alive) {
+        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(blobUrl);
+        return null;
+      }
+      ownedBlobUrls.add(blobUrl);
+      return blobUrl;
+    } catch {
+      return null;
+    }
+  };
+
   /**
    * Resolve note-asset://<id> links for runtime display without mutating persisted Markdown:
-   * - Videos resolve to local streaming playback URLs (NEVER base64-encoded into JS RAM).
+   * - On local desktop, videos resolve to local streaming file:// URLs (zero base64 in JS RAM).
+   * - On Web, videos <= 20 MiB resolve to owned Blob URLs (revoked on cleanup).
+   * - On remote desktop, Host-local file:// paths are not reachable so video stays unresolved.
    * - Images resolve to data: URIs for cross-platform <Image> rendering.
    */
   const hydrateNoteAssets = async (markdown: string): Promise<string> => {
@@ -412,7 +450,9 @@ export function NotesStageView(props: {
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
         const resolved = VIDEO_EXT_RE.test(assetUri)
-          ? await store.resolveAssetPlaybackUrl(assetUri)
+          ? host.localFolderPicker
+            ? await store.resolveAssetPlaybackUrl(assetUri)
+            : await resolveWebVideoBlobUrl(assetUri)
           : await store.resolveAssetDataUri(assetUri);
         if (resolved) {
           runtimeUrlToAssetUri.set(resolved, assetUri);
@@ -502,6 +542,7 @@ export function NotesStageView(props: {
       // Our own in-flight save echoed via watch before RPC resolved, or identical content.
       if (docMode() === 'workspace') workspaceVersion.set(nextVersion);
       else personalRevision.set(nextVersion);
+      lastSavedDocJson = JSON.stringify(editor.getJSON());
       diskText.set(nextText);
       dirty.set(false);
       incomingReview.set(null);
@@ -523,15 +564,6 @@ export function NotesStageView(props: {
         localMd,
         nextText,
       );
-      if (diff.addedLines === 0 && diff.removedLines === 0) {
-        if (docMode() === 'workspace') workspaceVersion.set(nextVersion);
-        else personalRevision.set(nextVersion);
-        diskText.set(nextText);
-        dirty.set(false);
-        incomingReview.set(null);
-        paintReviewDecorations(null);
-        return;
-      }
       incomingReview.set({ text: nextText, version: nextVersion, diff });
       paintReviewDecorations(diff);
     }
@@ -587,7 +619,7 @@ export function NotesStageView(props: {
     const version = workspaceVersion();
     if (!target || !version) return;
     try {
-      const attempt = await host.saveFile(
+      const { reply } = await host.saveFile(
         {
           sessionId: target.sessionId,
           path: target.path,
@@ -596,15 +628,13 @@ export function NotesStageView(props: {
         text,
       );
       if (!alive || seqAtStart !== switchSeq) return;
-      const reply = attempt.reply as
-        | { kind?: string; value?: { kind?: string; version?: string } }
-        | undefined;
-      if (reply?.kind === 'returned' && reply.value?.kind === 'saved') {
-        if (typeof reply.value.version === 'string') workspaceVersion.set(reply.value.version);
+      const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
+      if (result.kind === 'saved') {
+        workspaceVersion.set(result.version);
         diskText.set(text);
         invalidateWorkspaceMarkdownCache(target.sessionId);
         settleSaved();
-      } else if (reply?.kind === 'returned' && reply.value?.kind === 'conflict') {
+      } else if (result.kind === 'conflict') {
         const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
         try {
           const latest = await sub.readFile();
@@ -895,6 +925,10 @@ export function NotesStageView(props: {
         if (VIDEO_EXT_RE.test(uri)) {
           let src = uri;
           if (isLocal) {
+            if (!host.localFolderPicker) {
+              saveError.set('Local file drops are only supported when connected to a local Host.');
+              continue;
+            }
             try {
               const imported = await store.importAsset(uri);
               const playable = imported.playbackUrl ?? uri;
@@ -920,6 +954,10 @@ export function NotesStageView(props: {
           );
         } else if (IMAGE_EXT_RE.test(uri)) {
           if (isLocal) {
+            if (!host.localFolderPicker) {
+              saveError.set('Local file drops are only supported when connected to a local Host.');
+              continue;
+            }
             try {
               const imported = await store.importAsset(uri);
               const displayUri = await store.resolveAssetDataUri(imported.uri);
@@ -976,8 +1014,21 @@ export function NotesStageView(props: {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           const stored = await store.storeAsset(file.mime, dataBase64, file.name);
-          const playable = stored.playbackUrl ?? stored.uri;
-          if (stored.playbackUrl) runtimeUrlToAssetUri.set(stored.playbackUrl, stored.uri);
+          let playable = host.localFolderPicker ? (stored.playbackUrl ?? stored.uri) : stored.uri;
+          if (
+            platform.os === 'web' &&
+            typeof URL !== 'undefined' &&
+            typeof URL.createObjectURL === 'function' &&
+            typeof Blob !== 'undefined' &&
+            file.data instanceof Uint8Array
+          ) {
+            const blobBytes = new Uint8Array(file.data.byteLength);
+            blobBytes.set(file.data);
+            const blobUrl = URL.createObjectURL(new Blob([blobBytes], { type: file.mime }));
+            ownedBlobUrls.add(blobUrl);
+            playable = blobUrl;
+          }
+          if (playable !== stored.uri) runtimeUrlToAssetUri.set(playable, stored.uri);
           editor.run(
             insertContent({
               type: 'makaVideo',
@@ -1149,6 +1200,10 @@ export function NotesStageView(props: {
     stopTx();
     stopUpdate();
     stageProps.stage.publishActiveContext(null);
+    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
+      for (const blobUrl of ownedBlobUrls) URL.revokeObjectURL(blobUrl);
+    }
+    ownedBlobUrls.clear();
     editor.dispose();
   });
 
@@ -1592,6 +1647,9 @@ export function NotesStageView(props: {
               const rev = incomingReview();
               if (!rev) return '';
               const d = rev.diff;
+              if (d.addedLines === 0 && d.removedLines === 0) {
+                return 'Updated externally (frontmatter / formatting)';
+              }
               const stats = `+${d.addedLines} / -${d.removedLines} lines`;
               return `Updated externally (${stats}) · changed sections highlighted`;
             })()}
@@ -1938,10 +1996,58 @@ export function NotesStageView(props: {
                 if (event.uris.length > 0) handleFileUris(event.uris);
                 const droppedFiles = (
                   event as {
-                    files?: readonly { name?: string; mime?: string; data?: Uint8Array | string }[];
+                    files?: readonly {
+                      file?: File | null;
+                      name?: string;
+                      type?: string;
+                      status?: string;
+                      mime?: string;
+                      data?: Uint8Array | string;
+                    }[];
                   }
                 ).files;
-                if (droppedFiles && droppedFiles.length > 0) void handlePastedFiles(droppedFiles);
+                if (droppedFiles && droppedFiles.length > 0) {
+                  void (async () => {
+                    const normalized: {
+                      mime?: string;
+                      data?: Uint8Array | string;
+                      name?: string;
+                    }[] = [];
+                    for (const entry of droppedFiles) {
+                      if (entry.status === 'tooLarge') {
+                        saveError.set(
+                          entry.name
+                            ? `${entry.name} is too large to drop directly.`
+                            : 'Dropped file is too large.',
+                        );
+                        continue;
+                      }
+                      if (entry.file && typeof entry.file.arrayBuffer === 'function') {
+                        try {
+                          const buf = await entry.file.arrayBuffer();
+                          normalized.push({
+                            mime: entry.type || entry.file.type,
+                            data: new Uint8Array(buf),
+                            name: entry.name || entry.file.name,
+                          });
+                        } catch (reason) {
+                          saveError.set(
+                            reason instanceof Error
+                              ? reason.message
+                              : 'Unable to read dropped file.',
+                          );
+                        }
+                      } else if (entry.mime && entry.data) {
+                        normalized.push({
+                          mime: entry.mime,
+                          data: entry.data,
+                          name: entry.name,
+                        });
+                      }
+                    }
+                    if (normalized.length > 0) await handlePastedFiles(normalized);
+                  })();
+                }
               }}
               onPasteFiles={({ paste }) => {
                 if (paste.uris.length > 0) handleFileUris(paste.uris);

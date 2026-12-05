@@ -637,7 +637,7 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         1,
         decl!("(options?: { request?: string; time?: number }): void"),
         decl!(
-            "`Video`: captures a PNG frame (at `time` seconds when given, else the current position) and reports it to `onFrameCapture`."
+            "`Video`: captures a PNG frame (at `time` seconds on macOS/iOS/Web, or the currently decoded frame on Windows/Linux/Android) and reports it to `onFrameCapture`."
         ),
     ),
 ];

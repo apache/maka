@@ -353,4 +353,50 @@ test('updateFrontmatterPriority and updateFrontmatterTags round-trip cleanly', (
   const cleared = updateFrontmatterPriority(withTags, null);
   assert.equal(parseFrontmatterMeta(cleared).priority, undefined);
   assert.deepEqual(parseFrontmatterMeta(cleared).tags, ['notes', 'stage']);
+
+  // Empty YAML keys must NEVER consume the following key or closing --- delimiter.
+  const emptyPriority = '---\npriority:\ntitle: Doc\n---\n# Doc';
+  const updatedEmptyPriority = updateFrontmatterPriority(emptyPriority, 'medium');
+  assert.equal(parseFrontmatterMeta(updatedEmptyPriority).title, 'Doc');
+  assert.equal(parseFrontmatterMeta(updatedEmptyPriority).priority, 'medium');
+
+  const emptyTagsAtEnd = '---\ntitle: Keep\ntags:\n---\n# Keep';
+  const updatedEmptyTags = updateFrontmatterTags(emptyTagsAtEnd, ['alpha']);
+  assert.equal(parseFrontmatterMeta(updatedEmptyTags).title, 'Keep');
+  assert.deepEqual(parseFrontmatterMeta(updatedEmptyTags).tags, ['alpha']);
+  assert.equal(splitFrontmatter(updatedEmptyTags).body, '# Keep');
+});
+
+test('serializeDocToMarkdown escapes pipes in table cells exactly once', () => {
+  const doc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'table',
+        content: [
+          {
+            type: 'tableRow',
+            content: [
+              {
+                type: 'tableHeader',
+                content: [{ type: 'paragraph', content: [{ type: 'text', text: 'A|B' }] }],
+              },
+              {
+                type: 'tableHeader',
+                content: [
+                  {
+                    type: 'paragraph',
+                    content: [{ type: 'text', text: 'x|y', marks: [{ type: 'code' }] }],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  const md = serializeDocToMarkdown(doc);
+  assert.ok(md.includes('| A\\|B | `x\\|y` |'), md);
+  assert.ok(!md.includes('\\\\|'), md);
 });

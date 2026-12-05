@@ -207,8 +207,8 @@ export function updateFrontmatterStatus(markdown: string, nextStatus: NoteStatus
   if (!frontmatter) {
     return `---\nstatus: ${nextStatus}\n---\n\n${body}`;
   }
-  if (/^status:\s*.*$/im.test(frontmatter)) {
-    const updated = frontmatter.replace(/^status:\s*.*$/im, `status: ${nextStatus}`);
+  if (/^status:[ \t]*[^\r\n]*$/im.test(frontmatter)) {
+    const updated = frontmatter.replace(/^status:[ \t]*[^\r\n]*$/im, `status: ${nextStatus}`);
     return `${updated}${body}`;
   }
   const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
@@ -225,10 +225,10 @@ export function updateFrontmatterPriority(markdown: string, nextPriority: string
     if (!clean) return markdown;
     return `---\npriority: ${clean}\n---\n\n${body}`;
   }
-  if (/^priority:\s*.*$/im.test(frontmatter)) {
+  if (/^priority:[ \t]*[^\r\n]*$/im.test(frontmatter)) {
     const updated = clean
-      ? frontmatter.replace(/^priority:\s*.*$/im, `priority: ${clean}`)
-      : frontmatter.replace(/^priority:\s*.*\r?\n?/im, '');
+      ? frontmatter.replace(/^priority:[ \t]*[^\r\n]*$/im, `priority: ${clean}`)
+      : frontmatter.replace(/^priority:[ \t]*[^\r\n]*(?:\r?\n|$)/im, '');
     return `${updated}${body}`;
   }
   if (!clean) return markdown;
@@ -247,12 +247,12 @@ export function updateFrontmatterTags(markdown: string, nextTags: readonly strin
     if (unique.length === 0) return markdown;
     return `---\n${rendered}\n---\n\n${body}`;
   }
-  const blockRe = /^tags:\s*(?:\[[^\]]*\]|[^\r\n]*)(?:\r?\n[ \t]*-[ \t]+[^\r\n]+)*/im;
+  const blockRe = /^tags:[ \t]*(?:\[[^\]\r\n]*\]|[^\r\n]*)(?:\r?\n[ \t]*-[ \t]+[^\r\n]+)*/im;
   if (blockRe.test(frontmatter)) {
     const updated =
       unique.length > 0
         ? frontmatter.replace(blockRe, rendered)
-        : frontmatter.replace(new RegExp(`${blockRe.source}\r?\n?`, 'im'), '');
+        : frontmatter.replace(new RegExp(`${blockRe.source}(?:\r?\n|$)`, 'im'), '');
     return `${updated}${body}`;
   }
   if (unique.length === 0) return markdown;
@@ -702,7 +702,7 @@ function serializeTable(node: RichDocNode): string {
       (cell.content ?? [])
         .map((p) => serializeInline(p.content))
         .join(' ')
-        .replace(/\|/g, '\\|')
+        .replace(/\\?\|/g, '\\|')
         .trim(),
     ),
   );
