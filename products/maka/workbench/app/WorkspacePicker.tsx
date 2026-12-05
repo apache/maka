@@ -20,6 +20,7 @@
 import {
   Button,
   actionFocusStyle,
+  quietActiveStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -28,7 +29,18 @@ import {
 } from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
-import { batch, cleanup, computed, effect, inputAction, signal, Text, View, List } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  platform,
+  signal,
+  Text,
+  View,
+  List,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, Signal } from 'nsh';
 import { keymap } from 'nsh';
@@ -503,7 +515,7 @@ export function WorkspacePicker(props: {
                 <Input
                   onFocus={() => searchFocused.set(true)}
                   onBlur={() => searchFocused.set(false)}
-                  autoFocus
+                  autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                   accessibilityLabel={tr('Search workspace folders')}
                   value={query()}
                   onChange={({ value: text }) => {
@@ -627,6 +639,7 @@ export function WorkspacePicker(props: {
                   onPress={inputAction(props.close, props.instance)}
                   style={controlStyle()}
                   hoverStyle={controlHoverStyle()}
+                  activeStyle={quietActiveStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text style={{ color: C.secondary, ...captionTextStyle }}>{tr('Cancel')}</Text>

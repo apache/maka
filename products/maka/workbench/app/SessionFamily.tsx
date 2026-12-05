@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { effect, keymap, Scroll, signal, Text, View, type JSX } from 'nsh';
+import { effect, keymap, platform, Scroll, signal, Text, View, windowSize, type JSX } from 'nsh';
 import { ContextMenu, Menu, Popover } from 'nsh/base';
 import type { AgentSession } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
@@ -526,7 +526,9 @@ export function SessionFamilyTrigger(props: {
             </If>
             <If when={stats().waiting === 0 && stats().working === 0}>
               <Text style={{ ...captionTextStyle, color: C.muted }}>
-                {tr('{count} subagents', { count: stats().total })}
+                {platform.idiom !== 'terminal' && windowSize().width < 520
+                  ? String(stats().total)
+                  : tr('{count} subagents', { count: stats().total })}
               </Text>
             </If>
             <Icon name="down" size={12} color={C.muted} />

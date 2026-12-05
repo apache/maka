@@ -515,7 +515,7 @@ function ModelMenu(props: {
         <Input
           onFocus={() => searchFocused.set(true)}
           onBlur={() => searchFocused.set(false)}
-          autoFocus
+          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           accessibilityLabel={tr('Search models and sources')}
           value={query()}
           readonly={saving()}
@@ -530,6 +530,9 @@ function ModelMenu(props: {
           placeholder={tr('Search models and sources…')}
           style={{
             ...captionTextStyle,
+            ...(platform.idiom === 'phone' || platform.idiom === 'pad'
+              ? { fontSize: 16, lineHeight: 22 }
+              : {}),
             flex: 1,
             minWidth: 0,
             color: C.text,

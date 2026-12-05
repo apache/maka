@@ -605,7 +605,7 @@ function SessionPicker(props: {
       >
         <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
           <Input
-            autoFocus
+            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
             accessibilityLabel={tr('Search conversations…')}
             value={query()}
             placeholder={tr('Search conversations…')}
@@ -763,7 +763,7 @@ function TimeZonePicker(props: {
           }
         >
           <Input
-            autoFocus
+            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
             value={query()}
             placeholder={tr('Search time zone…')}
             onChange={({ value }) => query.set(value)}
