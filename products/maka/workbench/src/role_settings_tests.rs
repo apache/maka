@@ -152,3 +152,37 @@ fn applied_role_details_render_human_labels_boundaries_and_keep_snapshot_after_d
     app.wait_for("text:/保留完整的角色指令/").unwrap();
     assert!(app.screen().shows("Reviewer (@reviewer)"));
 }
+
+#[test]
+fn role_settings_selects_installed_and_custom_skills_and_removes_chips() {
+    let mut app = start(Idiom::Desktop);
+    app.wait_for("text:No roles yet.").unwrap();
+    app.press("id:new").unwrap();
+    app.wait_for("role:button[Choose skills]").unwrap();
+    app.type_text("label:Role name", "Skill Reviewer").unwrap();
+
+    app.press("role:button[Choose skills]").unwrap();
+    app.wait_for("label:Search skills").unwrap();
+    app.wait_for("text:deep-code-review").unwrap();
+    assert!(!app.screen().shows("Shadowed duplicate"));
+
+    app.press("role:button[deep-code-review]").unwrap();
+    app.press("role:button[simplify-audit]").unwrap();
+    app.type_text("label:Search skills", "team-playbook")
+        .unwrap();
+    app.wait_for(r#"text:Add "team-playbook""#).unwrap();
+    app.press(r#"role:button[Add "team-playbook"]"#).unwrap();
+    // Dismiss the popover before removing a chip and saving.
+    app.press("role:button[Choose skills]").unwrap();
+
+    app.wait_for("label:Remove skill deep-code-review").unwrap();
+    app.wait_for("text:· Disabled").unwrap();
+    app.wait_for("text:· Unavailable").unwrap();
+    app.press("label:Remove skill simplify-audit").unwrap();
+    assert!(!app.screen().shows("· Disabled"));
+
+    app.press("role:button[Save role]").unwrap();
+    app.wait_for("text:Skill Reviewer").unwrap();
+    app.wait_for("text:/deep-code-review, team-playbook/")
+        .unwrap();
+}

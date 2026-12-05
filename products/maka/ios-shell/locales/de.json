@@ -749,5 +749,15 @@
   "Slug": "Slug",
   "This role changed on disk. Reload and try again.": "Diese Rolle wurde auf der Festplatte geändert. Laden Sie sie neu und versuchen Sie es erneut.",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "Keine Berechtigung für diesen Rollenspeicherort."
+  "Permission denied for this role location.": "Keine Berechtigung für diesen Rollenspeicherort.",
+  "Built-in": "Integriert",
+  "Invalid skill": "Ungültige Fähigkeit",
+  "Personal": "Persönlich",
+  "Project": "Projekt",
+  "Search skills": "Fähigkeiten suchen",
+  "{count} selected": "{count} ausgewählt",
+  "Add \"{name}\"": "„{name}“ hinzufügen",
+  "Could not load skills.": "Fähigkeiten konnten nicht geladen werden.",
+  "No skills match this search.": "Keine Fähigkeiten entsprechen dieser Suche.",
+  "Selected": "Ausgewählt"
 }

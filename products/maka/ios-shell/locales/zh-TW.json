@@ -749,5 +749,15 @@
   "Slug": "識別碼",
   "This role changed on disk. Reload and try again.": "該角色檔案已在磁碟上變更，請重新載入後再試。",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "沒有權限修改此位置的角色檔案。"
+  "Permission denied for this role location.": "沒有權限修改此位置的角色檔案。",
+  "Built-in": "內建",
+  "Invalid skill": "無效技能",
+  "Personal": "個人",
+  "Project": "專案",
+  "Search skills": "搜尋技能",
+  "{count} selected": "已選 {count} 項",
+  "Add \"{name}\"": "新增「{name}」",
+  "Could not load skills.": "無法載入技能。",
+  "No skills match this search.": "沒有符合搜尋條件的技能。",
+  "Selected": "已選"
 }
