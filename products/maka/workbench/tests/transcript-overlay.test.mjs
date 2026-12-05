@@ -1130,7 +1130,7 @@ test('older follow fence defers newer settlements, and returning from a non-tail
   assert.equal(rows2.byId.get(stableRowId(t2Call))?.tool?.result?.isError, true);
 });
 
-test('groupLatestToolPresentation resolves a tool icon for folded multi-tool groups ending in a thought', () => {
+test('groupLatestToolPresentation resolves the exact latest tool icon from work.lastToolPresentation without jumping on expand', () => {
   const req = row('req', 'Inspect the repo', 1, { role: 'user', field: 'body' });
   const lookup = (list) => {
     const map = new Map(list.map((item) => [stableRowId(item), item]));
@@ -1145,7 +1145,7 @@ test('groupLatestToolPresentation resolves a tool icon for folded multi-tool gro
         lastCall: null,
         lastThought: null,
         thoughts: 1,
-        tools: 2,
+        tools: 3,
         messages: 0,
         imageCount: 0,
         images: [],
@@ -1153,13 +1153,16 @@ test('groupLatestToolPresentation resolves a tool icon for folded multi-tool gro
       },
     });
 
-  // Folded multi-tool group ending in a thought (steps not paged yet): must not return undefined.
+  // Read file -> Run command -> Read file -> Thought:
+  // work.kinds is deduplicated by first appearance ([read_file, run_command, thought]), while
+  // work.lastToolPresentation records the actual latest tool (read_file) so expanding never jumps.
   const multiToolFolded = workSummary('w-multi', 2, {
     last: { kind: 'thought' },
+    lastToolPresentation: 'read_file',
     kinds: [
       { kind: 'tool', presentation: 'read_file' },
-      { kind: 'thought' },
       { kind: 'tool', presentation: 'run_command' },
+      { kind: 'thought' },
     ],
   });
   const multiProjected = projectProcessGroups({
@@ -1170,12 +1173,13 @@ test('groupLatestToolPresentation resolves a tool icon for folded multi-tool gro
   const multiGroup = multiProjected.entries.find((entry) => entry.kind === 'process');
   assert.equal(
     groupLatestToolPresentation(multiGroup, lookup([req, multiToolFolded])),
-    'run_command',
+    'read_file',
   );
 
-  // Generic tool without presentation key returns null (maps to fallback activity icon), not undefined.
+  // Generic latest tool (no presentation key) has tools > 0 and omitted lastToolPresentation -> null.
   const genericToolFolded = workSummary('w-generic', 10, {
     last: { kind: 'thought' },
+    tools: 2,
     kinds: [
       { kind: 'tool', presentation: 'read_file' },
       { kind: 'tool', presentation: null },
@@ -1189,7 +1193,7 @@ test('groupLatestToolPresentation resolves a tool icon for folded multi-tool gro
   const genericGroup = genericProjected.entries.find((entry) => entry.kind === 'process');
   assert.equal(groupLatestToolPresentation(genericGroup, lookup([req, genericToolFolded])), null);
 
-  // Thinking-only group wears no icon (returns undefined).
+  // Thinking-only group (tools: 0) wears no icon -> undefined.
   const thoughtOnly = workSummary('w-thought', 20, {
     last: { kind: 'thought' },
     kinds: [{ kind: 'thought' }],
@@ -1203,18 +1207,18 @@ test('groupLatestToolPresentation resolves a tool icon for folded multi-tool gro
   const thoughtGroup = thoughtProjected.entries.find((entry) => entry.kind === 'process');
   assert.equal(groupLatestToolPresentation(thoughtGroup, lookup([req, thoughtOnly])), undefined);
 
-  // Once step rows are loaded, the latest loaded tool row takes precedence over work.kinds order.
-  const loadedTool = row('t-edit', '', 4, {
+  // Once step rows are loaded, scanning loaded rowIds resolves the exact same latest tool.
+  const loadedTool = row('t-read', '', 4, {
     role: 'assistant',
     field: 'body',
     tool: {
-      toolUseId: 'tu-edit',
+      toolUseId: 'tu-read',
       call: {
         position: row('', '', 4).position,
-        name: 'edit_file',
+        name: 'read_file',
         origin: 'executor',
         ancestorToolUseIds: [],
-        presentation: 'edit_file',
+        presentation: 'read_file',
       },
       result: null,
     },
@@ -1227,6 +1231,6 @@ test('groupLatestToolPresentation resolves a tool icon for folded multi-tool gro
   const expandedGroup = expandedProjected.entries.find((entry) => entry.kind === 'process');
   assert.equal(
     groupLatestToolPresentation(expandedGroup, lookup([req, multiToolFolded, loadedTool])),
-    'edit_file',
+    'read_file',
   );
 });

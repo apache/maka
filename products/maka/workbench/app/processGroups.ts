@@ -187,12 +187,8 @@ export function groupLatestToolPresentation(
   const work = group.workRowId ? row(group.workRowId)?.work : undefined;
   if (!work) return undefined;
   if (work.last.kind === 'tool') return work.last.presentation ?? null;
-  if (work.lastCall) return work.lastCall.presentation ?? null;
-  // Folded multi-tool groups that end with a thought have not paged their step rows yet;
-  // fall back to the last tool presentation recorded in `work.kinds` so the group renders
-  // a tool icon before being expanded instead of leaving an empty leading slot.
-  const lastTool = work.kinds.findLast((kind) => kind.kind === 'tool');
-  return lastTool ? (lastTool.presentation ?? null) : undefined;
+  if (work.tools > 0) return work.lastToolPresentation ?? null;
+  return undefined;
 }
 
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {
