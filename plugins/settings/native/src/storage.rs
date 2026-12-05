@@ -2110,6 +2110,17 @@ fn inspect_worktrees(
     }
 }
 
+fn git_command(worktree_dir: &Path) -> std::process::Command {
+    let mut command = std::process::Command::new("git");
+    command.arg("-C").arg(worktree_dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    command
+}
+
 /// Explicitly inspect worktree dirtiness including untracked, gitignored, and submodule files,
 /// overriding user configs that suppress status reporting, and verifying the Git index carries no
 /// `skip-worktree` or `assume-unchanged` flags that could hide uncommitted edits.
@@ -2120,9 +2131,7 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
         Ok(meta) if meta.file_type().is_dir() => {}
         _ => return WorktreeGitState::Unknown,
     }
-    let Ok(output) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree_dir)
+    let Ok(output) = git_command(worktree_dir)
         .args([
             "-c",
             "status.showUntrackedFiles=all",
@@ -2153,9 +2162,7 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
     // local files exist if `skip-worktree` ('S') / `assume-unchanged` (lowercase tag) is set
     // or if a gitlink submodule (mode `160000`) holds gitignored local files.
     // Fail closed as Unknown without modifying the user's index.
-    let Ok(index_output) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree_dir)
+    let Ok(index_output) = git_command(worktree_dir)
         .args(["ls-files", "-v", "-s", "-z"])
         .output()
     else {
@@ -2189,9 +2196,7 @@ fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, WorktreeG
     if !fs::symlink_metadata(worktree_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
         return (None, git_state, false);
     }
-    let branch = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree_dir)
+    let branch = git_command(worktree_dir)
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .output()
         .ok()
@@ -2199,9 +2204,7 @@ fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, WorktreeG
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let git_dir_path = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree_dir)
+    let git_dir_path = git_command(worktree_dir)
         .args(["rev-parse", "--git-dir"])
         .output()
         .ok()
