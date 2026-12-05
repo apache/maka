@@ -354,6 +354,15 @@ export const durations = { fast: 150, base: 200, slow: 300 } as const;
 /** The one curve the interface moves on: a quick start that settles long (ease-out-expo). Color
  * and opacity change at `fast`; what moves or resizes takes `base` or `slow`. */
 export const easeOut = [0.16, 1, 0.3, 1] as const;
+/** Subtle state transition for desktop interactive surfaces; disabled on terminal or Reduce Motion. */
+export const interactiveTransition = () =>
+  platform.idiom === 'terminal' || reduceMotion()
+    ? {}
+    : {
+        transitionProperty: 'background-color, border-color, opacity',
+        transitionDuration: durations.fast,
+        transitionTimingFunction: 'ease-out',
+      };
 
 // Cells have a fixed 16-point row; native pixels retain the prose leading.
 export const bodyTextStyle = {
@@ -795,6 +804,7 @@ export function ActionButton(props: {
       onPress={props.onPress}
       style={{
         ...controlStyle(),
+        ...interactiveTransition(),
         minHeight: terminal ? controlStyle().minHeight : 28,
         paddingVertical: terminal ? controlStyle().paddingVertical : 4,
         paddingHorizontal: props.iconOnly ? 6 : quiet() ? 8 : 12,
@@ -872,6 +882,7 @@ export function IconButton(props: {
       onPress={props.onPress}
       style={{
         ...controlStyle(),
+        ...interactiveTransition(),
         width: props.compact ? 24 : 32,
         minHeight: props.compact ? 24 : 32,
         paddingVertical: props.compact ? 4 : 8,
@@ -912,9 +923,13 @@ export function DisclosureChevron(props: { open: boolean; size?: number; color?:
       <View
         style={{
           rotate: props.open ? '90deg' : '0deg',
-          transitionProperty: 'transform',
-          transitionDuration: 150,
-          transitionTimingFunction: 'ease-out',
+          ...(reduceMotion()
+            ? {}
+            : {
+                transitionProperty: 'transform',
+                transitionDuration: durations.fast,
+                transitionTimingFunction: 'ease-out',
+              }),
         }}
       >
         <Icon name="right" size={props.size} color={color()} />
@@ -969,6 +984,7 @@ export function Disclosure(props: {
         onPress={props.onPress}
         style={{
           ...controlStyle(),
+          ...interactiveTransition(),
           paddingHorizontal: disclosureInset(props.terminalInset ?? 0),
           flex: 1,
           minWidth: 0,
