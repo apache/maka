@@ -28,6 +28,7 @@ import {
   svgToDataUri,
 } from '../src/lib/contentDigest.ts';
 import { collectCapturedFile } from '../src/lib/fileCapture.ts';
+import { parseMarkdownLink } from '../src/lib/markdownLink.ts';
 import { SessionOperationStore, stageWebIntake } from '../src/lib/sessionOperations.ts';
 import {
   encodeFrame,
@@ -1728,4 +1729,52 @@ test('preserveLineEndings keeps CRLF intact when textarea normalizes edits to LF
   assert.equal(preserveLineEndings('a\r\nb\r\nc', 'A\nb\nc'), 'A\r\nb\r\nc');
   assert.equal(preserveLineEndings('a\r\nb\r\nc', 'a\nb\nx\nc'), 'a\r\nb\r\nx\r\nc');
   assert.equal(preserveLineEndings('a\nb\nc', 'A\nb\nc'), 'A\nb\nc');
+});
+
+test('parseMarkdownLink matches desktop link classification, anchors, and rejection rules', () => {
+  const decode = (b64) => new TextDecoder().decode(base64ToBytes(b64));
+  for (const [link, expectedPath, line, endLine, column] of [
+    ['docs/报告%20你好.txt#L20-L35', 'docs/报告 你好.txt', 19, 34, null],
+    ['file:///tmp/a%23b.png', '/tmp/a#b.png', null, null, null],
+    ['file://localhost/tmp/a.png', '/tmp/a.png', null, null, null],
+    ['file:///C:/Users/a%20b.png#L12', '/C:/Users/a b.png', 11, null, null],
+    ['C:/Users/a.png', 'C:/Users/a.png', null, null, null],
+    ['src/main.rs:12:5', 'src/main.rs', 11, null, 4],
+    ['Cargo.toml:8', 'Cargo.toml', 7, null, null],
+    ['Makefile:9', 'Makefile', 8, null, null],
+    ['a%23b.txt#L4', 'a#b.txt', 3, null, null],
+    ['a.txt?download=1#L4', 'a.txt', 3, null, null],
+  ]) {
+    const parsed = parseMarkdownLink(link);
+    assert.equal(parsed.kind, 'disk', link);
+    assert.equal(decode(parsed.pathBytes), expectedPath, link);
+    assert.equal(parsed.line, line, link);
+    assert.equal(parsed.endLine, endLine, link);
+    assert.equal(parsed.column, column, link);
+  }
+  assert.deepEqual(parseMarkdownLink('maka://runtime/attachments/tool-1'), {
+    kind: 'attachment',
+    id: 'tool-1',
+  });
+  const remote = parseMarkdownLink('HTTPS://example.test/path?q=1#part');
+  assert.equal(remote.kind, 'remote');
+  assert.equal(remote.uri, 'https://example.test/path?q=1#part');
+
+  for (const invalid of [
+    '',
+    'javascript:alert(1)',
+    'javascript:1',
+    'tel:12345',
+    'vscode.git:clone',
+    'data:text/plain,body',
+    'file://example.test/a',
+    'file://other-host/docs/a.txt',
+    '//example.test/a',
+    'a%00b',
+    '#heading',
+    'https://example.test/\n',
+    'maka://runtime/attachments/../another',
+  ]) {
+    assert.throws(() => parseMarkdownLink(invalid), `expected rejection for ${invalid}`);
+  }
 });

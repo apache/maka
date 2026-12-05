@@ -18,7 +18,11 @@
  */
 
 import { cleanup, computed, effect, signal, untracked, type ViewRef } from 'nsh';
-import type { QuoteRef, ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  QuoteRef,
+  ResourceUpdate,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import type {
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
@@ -61,6 +65,9 @@ import {
 import { errorText, UiError } from '../../../../products/maka/workbench/app/text';
 import {
   createWorkspaceFiles,
+  externalBasename,
+  filePathKey,
+  isWorkspacePath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
 } from '../../../../products/maka/workbench/app/workspaceFileState';
@@ -161,7 +168,7 @@ export function createResources(
         (last.kind === 'file' &&
           step.kind === 'file' &&
           last.target.sessionId === step.target.sessionId &&
-          last.target.path.bytesBase64 === step.target.path.bytesBase64 &&
+          filePathKey(last.target.path) === filePathKey(step.target.path) &&
           last.target.anchor?.line === step.target.anchor?.line) ||
         (last.kind === 'diff' &&
           step.kind === 'diff' &&
@@ -313,7 +320,7 @@ export function createResources(
     const enriched: WorkspaceFileTarget = stampedAnchor
       ? { ...target, anchor: stampedAnchor }
       : target;
-    const identity = JSON.stringify(['file', target.sessionId, target.path.bytesBase64]);
+    const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
     const tab = open(displaySession, identity, (instance) => ({
       kind: 'file',
       instance,
@@ -417,8 +424,10 @@ export function createResources(
           {
             sessionId: sourceSessionId,
             path: link.path,
-            parent: parentPathOf(link.path),
-            title: host.pathLabel(link.path),
+            parent: isWorkspacePath(link.path) ? parentPathOf(link.path) : null,
+            title: isWorkspacePath(link.path)
+              ? host.pathLabel(link.path)
+              : externalBasename(link.path.absolute),
             ...(anchor ? { anchor } : {}),
           },
           restoreFocus,
@@ -680,7 +689,7 @@ export function createResources(
 
   const runDefinitionLookup = async (
     sessionId: string,
-    path: WorkspaceFileTarget['path'],
+    path: WorkspacePath,
     position: { line: number; column: number },
     symbol?: string,
   ) => {
@@ -728,7 +737,7 @@ export function createResources(
 
   const runReferencesLookup = async (
     sessionId: string,
-    path: WorkspaceFileTarget['path'],
+    path: WorkspacePath,
     position: { line: number; column: number },
     symbol?: string,
   ) => {
@@ -770,38 +779,42 @@ export function createResources(
     }
   };
 
-  const fileNavigation = (target: WorkspaceFileTarget): FileCodeNavigation => ({
-    store: reviewStore,
-    get canPrompt() {
-      return canPrompt();
-    },
-    deliverPrompt: (text, mode) => deliverPrompt(target.sessionId, text, mode),
-    async checkDefinition(position) {
-      try {
-        return await host.query('agent', 'codeDefinition', {
-          sessionId: target.sessionId,
-          path: target.path,
-          position,
-          hoverOnly: true,
-        });
-      } catch {
-        return null;
-      }
-    },
-    goToDefinition: (position) => runDefinitionLookup(target.sessionId, target.path, position),
-    findReferences: (position) => runReferencesLookup(target.sessionId, target.path, position),
-    async hover(position): Promise<AgentCodeHoverResult | null> {
-      try {
-        return await host.query('agent', 'codeHover', {
-          sessionId: target.sessionId,
-          path: target.path,
-          position,
-        });
-      } catch {
-        return null;
-      }
-    },
-  });
+  const fileNavigation = (target: WorkspaceFileTarget): FileCodeNavigation | undefined => {
+    if (!isWorkspacePath(target.path)) return undefined;
+    const workspacePath = target.path;
+    return {
+      store: reviewStore,
+      get canPrompt() {
+        return canPrompt();
+      },
+      deliverPrompt: (text, mode) => deliverPrompt(target.sessionId, text, mode),
+      async checkDefinition(position) {
+        try {
+          return await host.query('agent', 'codeDefinition', {
+            sessionId: target.sessionId,
+            path: workspacePath,
+            position,
+            hoverOnly: true,
+          });
+        } catch {
+          return null;
+        }
+      },
+      goToDefinition: (position) => runDefinitionLookup(target.sessionId, workspacePath, position),
+      findReferences: (position) => runReferencesLookup(target.sessionId, workspacePath, position),
+      async hover(position): Promise<AgentCodeHoverResult | null> {
+        try {
+          return await host.query('agent', 'codeHover', {
+            sessionId: target.sessionId,
+            path: workspacePath,
+            position,
+          });
+        } catch {
+          return null;
+        }
+      },
+    };
+  };
 
   const diffReview = (target: CurrentDiffTarget): DiffReviewBridge => ({
     store: reviewStore,

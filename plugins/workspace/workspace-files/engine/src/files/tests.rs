@@ -58,11 +58,11 @@ impl Fixture {
     }
 }
 #[test]
-fn markdown_paths_refer_to_the_bound_workspace_and_follow_its_read_policy() {
+fn markdown_paths_resolve_workspace_and_read_only_external_files() {
     use crate::path::FileReadPath;
-    use maka_sandbox::filesystem::{Access, Policy, Rule};
     let f = Fixture::new();
     let dir = f.open(None).unwrap();
+    let cancel = AtomicBool::new(false);
     let file = f.root.join("screen shot.png");
     let path = WorkspacePath::from_bytes(b"screen shot.png").unwrap();
     for spelling in [
@@ -74,42 +74,139 @@ fn markdown_paths_refer_to_the_bound_workspace_and_follow_its_read_policy() {
             FileReadPath::Workspace(path.clone())
         );
     }
-    let external = dunce::canonicalize(f.temp.path())
-        .unwrap()
-        .join("outside.png");
-    let denied = Policy {
-        default: Access::Deny,
-        rules: vec![Rule::subtree(dir.root_path(), Access::Read)],
-        deny_globs: vec![],
-    }
-    .compile()
+
+    // Paths outside the workspace (including ~ expansion and .git metadata) resolve
+    // to read-only External targets rather than failing.
+    let outside_dir = dunce::canonicalize(f.temp.path()).unwrap();
+    let outside_note = outside_dir.join("notes.md");
+    fs::write(
+        &outside_note,
+        "# Outside Note
+line two
+",
+    )
     .unwrap();
-    assert!(
-        dir.resolve_link(
-            external.as_os_str().as_encoded_bytes().into(),
-            Some(&denied)
-        )
-        .is_err()
+    assert_eq!(
+        dir.resolve_link(outside_note.as_os_str().as_encoded_bytes().into(), None)
+            .unwrap(),
+        FileReadPath::External {
+            absolute: outside_note.to_str().unwrap().to_owned(),
+        }
     );
-    assert!(
-        dir.read_external_image(&external, Some(&denied), None, &AtomicBool::new(false))
-            .is_err()
+    assert_eq!(
+        dir.resolve_link(b"~/notes.md".to_vec(), Some(&outside_dir))
+            .unwrap(),
+        FileReadPath::External {
+            absolute: outside_note.to_str().unwrap().to_owned(),
+        }
     );
     assert!(matches!(
-        dir.resolve_link(external.as_os_str().as_encoded_bytes().into(), None),
+        dir.resolve_link(b".git/config".to_vec(), None),
         Ok(FileReadPath::External { .. })
     ));
-    assert!(
+    assert!(matches!(
         dir.resolve_link(
             f.private
                 .join("state")
                 .as_os_str()
                 .as_encoded_bytes()
                 .into(),
-            None
-        )
-        .is_err()
+            None,
+        ),
+        Ok(FileReadPath::External { .. })
+    ));
+
+    // Read-only external preview supports UTF-8 text, binary short-circuit, directories, and missing files.
+    let capture = Directory::read_external_file(&outside_note, None, false, &cancel).unwrap();
+    let FileCapture::Ready(snapshot) = capture else {
+        panic!("expected ready text snapshot for external markdown file");
+    };
+    assert_eq!(snapshot.content, FileContent::Text);
+    assert_eq!(
+        snapshot.data,
+        b"# Outside Note
+line two
+"
     );
+    assert!(matches!(
+        Directory::read_external_file(&outside_note, Some(&snapshot.version), false, &cancel)
+            .unwrap(),
+        FileCapture::Ready(_)
+    ));
+    // Inline Markdown image reads short-circuit non-image text on header sniff.
+    assert!(matches!(
+        Directory::read_external_file(&outside_note, None, true, &cancel).unwrap(),
+        FileCapture::Binary { bytes } if bytes == snapshot.data.len() as u64
+    ));
+
+    let outside_bin = outside_dir.join("archive.bin");
+    fs::write(&outside_bin, [0_u8, 1, 2, 3, 4]).unwrap();
+    assert!(matches!(
+        Directory::read_external_file(&outside_bin, None, false, &cancel).unwrap(),
+        FileCapture::Binary { bytes: 5 }
+    ));
+
+    assert!(matches!(
+        Directory::read_external_file(&outside_dir, None, false, &cancel).unwrap(),
+        FileCapture::Unsupported {
+            file_kind: FileKind::Directory
+        }
+    ));
+
+    let missing = outside_dir.join("nonexistent/missing.txt");
+    assert!(matches!(
+        dir.resolve_link(missing.as_os_str().as_encoded_bytes().into(), None),
+        Ok(FileReadPath::External { .. })
+    ));
+    assert!(matches!(
+        Directory::read_external_file(&missing, None, false, &cancel).unwrap(),
+        FileCapture::Absent
+    ));
+
+    // Native reveal supports existing external files and directories and reports NotFound when missing.
+    assert_eq!(
+        Directory::reveal_external_target(&outside_note).unwrap(),
+        outside_note
+    );
+    assert_eq!(
+        Directory::reveal_external_target(&outside_dir).unwrap(),
+        outside_dir
+    );
+    assert_eq!(
+        Directory::reveal_external_target(&missing)
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::NotFound
+    );
+
+    #[cfg(unix)]
+    {
+        let valid_link = outside_dir.join("notes-link.md");
+        std::os::unix::fs::symlink(&outside_note, &valid_link).unwrap();
+        let FileCapture::Ready(linked_snapshot) =
+            Directory::read_external_file(&valid_link, None, false, &cancel).unwrap()
+        else {
+            panic!("expected valid external symlink to resolve and read");
+        };
+        assert_eq!(linked_snapshot.content, FileContent::Text);
+        assert_eq!(
+            Directory::reveal_external_target(&valid_link).unwrap(),
+            outside_note
+        );
+
+        let dangling = outside_dir.join("dangling-link.md");
+        std::os::unix::fs::symlink(outside_dir.join("gone.md"), &dangling).unwrap();
+        assert!(matches!(
+            Directory::read_external_file(&dangling, None, false, &cancel).unwrap(),
+            FileCapture::Unsupported {
+                file_kind: FileKind::Symlink
+            }
+        ));
+        assert_eq!(
+            Directory::reveal_external_target(&dangling).unwrap(),
+            dangling
+        );
+    }
 }
 
 #[test]

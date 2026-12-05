@@ -80,7 +80,7 @@ pub struct FileLinkRead {
 #[schemars(rename = "AgentWorkspaceFileReveal")]
 pub struct WorkspaceFileReveal {
     pub session_id: String,
-    pub path: WorkspacePath,
+    pub path: FileReadPath,
 }
 
 /// One bounded current-file capture. A version is a precondition, never read authority.
@@ -93,6 +93,10 @@ pub struct FileRead {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(length(min = 71, max = 71), regex(pattern = "^sha256:[a-f0-9]{64}$"))]
     pub expected_version: Option<String>,
+    /// When true (e.g. inline Markdown image rendering), stop after sniffing the
+    /// header if the file is not a supported image instead of buffering and streaming text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub image_only: bool,
 }
 
 /// All parts are subscription items; only End admits a complete preview.

@@ -73,6 +73,41 @@ fn absolute_local_path(path: String) -> Result<String, String> {
     }
 }
 
+async fn resolve_local_file_target(
+    owner: Arc<Owner>,
+    source: ApplicationClient,
+    session_id: String,
+    path: JsonValue,
+) -> Result<String, String> {
+    if owner.filesystem != HostFilesystem::Native {
+        return Err("Requires local Host".into());
+    }
+    execute(owner.clone(), async move {
+        let client = source.resolve(&owner).await?;
+        if !client.is_local_owner().await || client.source().state_domain != owner.local_root_id {
+            return Err("Requires local Host".into());
+        }
+        // A UI import with a matching schema is not authority over the local filesystem.
+        let bound = client.describe(AGENT).await?;
+        let original = owner.client().describe(AGENT).await?;
+        if bound.provider != original.provider || bound.export != original.export {
+            return Err("Reveal requires the local workspace service".into());
+        }
+        require_contract(AGENT, "resolveRevealTarget", &bound.contract)?;
+        let target = client
+            .query(
+                AGENT,
+                "resolveRevealTarget",
+                serde_json::json!({
+                    "sessionId": session_id, "path": path
+                }),
+            )
+            .await?;
+        serde_json::from_value::<String>(target).map_err(|_| "Invalid reveal target".into())
+    })
+    .await
+}
+
 #[test]
 fn local_actions_require_absolute_paths() {
     for path in ["relative.txt", "https://example.org", ""] {
@@ -1328,35 +1363,19 @@ impl ApplicationHost {
     ) -> Result<(), String> {
         let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
         drop(this);
-        if owner.filesystem != HostFilesystem::Native {
-            return Err("Requires local Host".into());
-        }
-        let path = execute(owner.clone(), async move {
-            let client = source.resolve(&owner).await?;
-            if !client.is_local_owner().await || client.source().state_domain != owner.local_root_id
-            {
-                return Err("Requires local Host".into());
-            }
-            // A UI import with a matching schema is not authority over the local filesystem.
-            let bound = client.describe(AGENT).await?;
-            let original = owner.client().describe(AGENT).await?;
-            if bound.provider != original.provider || bound.export != original.export {
-                return Err("Reveal requires the local workspace service".into());
-            }
-            require_contract(AGENT, "resolveRevealTarget", &bound.contract)?;
-            let target = client
-                .query(
-                    AGENT,
-                    "resolveRevealTarget",
-                    serde_json::json!({
-                        "sessionId": session_id, "path": path
-                    }),
-                )
-                .await?;
-            serde_json::from_value::<String>(target).map_err(|_| "Invalid reveal target".into())
-        })
-        .await?;
+        let path = resolve_local_file_target(owner, source, session_id, path).await?;
         nsh_core::element::reveal_path(path).await
+    }
+
+    pub async fn open_workspace_file(
+        this: Instance<Self>,
+        session_id: String,
+        path: JsonValue,
+    ) -> Result<(), String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        let path = resolve_local_file_target(owner, source, session_id, path).await?;
+        nsh_core::element::open_path(path).await
     }
 
     pub async fn open_browser(this: Instance<Self>, target: String) -> Result<(), String> {

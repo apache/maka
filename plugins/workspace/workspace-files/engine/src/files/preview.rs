@@ -64,7 +64,7 @@ impl Directory {
         expected_version: Option<&str>,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
-        expose(self.capture_file(path, expected_version, cancel))
+        expose(self.capture_file(path, expected_version, false, cancel))
     }
 
     pub fn read_permitted_file(
@@ -72,10 +72,11 @@ impl Directory {
         path: &WorkspacePath,
         version: Option<&str>,
         policy: Option<&maka_sandbox::filesystem::Compiled>,
+        image_only: bool,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
         self.check_read_policy(path, policy)?;
-        self.read_file(path, version, cancel)
+        expose(self.capture_file(path, version, image_only, cancel))
     }
 
     fn check_read_policy(
@@ -97,6 +98,7 @@ impl Directory {
         &self,
         path: &WorkspacePath,
         expected_version: Option<&str>,
+        image_only: bool,
         cancel: &AtomicBool,
     ) -> io::Result<FileCapture> {
         let (directory, name) = match self.file_parent(path, cancel) {
@@ -137,16 +139,32 @@ impl Directory {
         if !same_file(&before, &visible) {
             return Ok(FileCapture::Changed);
         }
+        if image_only && before.len() == 0 {
+            return Ok(FileCapture::Binary { bytes: 0 });
+        }
         let mut bytes = Vec::new();
         let mut buffer = [0_u8; 8192];
         let mut reader = (&mut file).take(before.len());
+        let mut checked_prefix = false;
         while reader.limit() != 0 {
             interrupted(cancel)?;
             let count = reader.read(&mut buffer)?;
             if count == 0 {
                 return Ok(FileCapture::Changed);
             }
-            bytes.extend_from_slice(&buffer[..count]);
+            let chunk = &buffer[..count];
+            if image_only && !checked_prefix {
+                checked_prefix = true;
+                if !matches!(
+                    maka_agent_facts::attachment::sniff_binary_mime(chunk),
+                    Some("image/png" | "image/jpeg" | "image/gif" | "image/webp")
+                ) {
+                    return Ok(FileCapture::Binary {
+                        bytes: before.len(),
+                    });
+                }
+            }
+            bytes.extend_from_slice(chunk);
         }
         interrupted(cancel)?;
         let after = file.metadata()?;
