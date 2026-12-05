@@ -128,7 +128,7 @@ test('independent UI bundles retain user choices and restore untouched startup p
   reads.get('appearance-theme').resolve('light');
   reads.get('appearance-chat-line-spacing').resolve(null);
   reads.get('appearance-text-size').resolve('1.15');
-  reads.get('appearance-font-weight').resolve('bold');
+  reads.get('appearance-font-weight').resolve('500');
   reads.get('appearance-tray-icon').resolve('tile');
   reads.get('appearance-look').resolve(JSON.stringify(look.presetLooks.mono));
   await setImmediate();
@@ -139,9 +139,8 @@ test('independent UI bundles retain user choices and restore untouched startup p
   assert.equal(root.appearance.look().base, 'paper');
   assert.equal(fixture.fonts.at(-1), look.fontFamilies.serif);
   assert.equal(fixture.themes.at(-1), 'dark');
-  assert.equal(settings.appearance.fontWeightMode(), 'bold');
+  assert.equal(settings.appearance.fontWeight(), 500);
   assert.equal(root.appearance.fontWeight(), 500);
-  assert.equal(root.appearance.fontWeightOffset(), 100);
   assert.equal(fixture.sizes.at(-1), 1.15);
   assert.equal(fixture.weights.at(-1), 100);
   assert.equal(saved.get('appearance-theme'), 'dark');
@@ -451,7 +450,7 @@ test('chat spacing defaults to standard and restores the choice alongside text s
   assert.equal(saved.get('appearance-chat-line-spacing'), 'standard');
 });
 
-test('font weight presets and custom values persist, clamp, restore, and stay independent of theme changes', async (t) => {
+test('font weight steps by 100 between 200 and 600, persists, restores, and stays independent of theme changes', async (t) => {
   const saved = new Map();
   const storage = {
     getItem: async (key) => saved.get(key) ?? null,
@@ -459,71 +458,57 @@ test('font weight presets and custom values persist, clamp, restore, and stay in
   };
   const first = await setup(t, storage);
   await first.root.initializeAppearance();
-  assert.equal(first.root.appearance.fontWeightMode(), 'standard');
   assert.equal(first.root.appearance.fontWeight(), 400);
-  assert.equal(first.root.appearance.fontWeightOffset(), 0);
+  assert.deepEqual(first.fixture.weights, []);
 
-  // Switching presets updates both bundles and forwards signed offsets to the host.
-  first.settings.appearance.chooseFontWeightMode('light');
-  assert.equal(first.root.appearance.fontWeightMode(), 'light');
-  assert.equal(first.root.appearance.fontWeight(), 300);
-  assert.equal(first.root.appearance.fontWeightOffset(), -100);
-  assert.equal(first.fixture.weights.at(-1), -100);
-
-  // Switching to custom keeps the current weight and steps by 100 within 200..600.
-  first.settings.appearance.chooseFontWeightMode('custom');
-  assert.equal(first.root.appearance.fontWeightMode(), 'custom');
-  assert.equal(first.root.appearance.fontWeight(), 300);
+  // Stepping lighter updates both bundles, forwards signed offsets, and stops at 200 without extra host calls.
   first.settings.appearance.stepFontWeight(-1);
+  assert.equal(first.root.appearance.fontWeight(), 300);
+  assert.equal(first.fixture.weights.at(-1), -100);
   first.settings.appearance.stepFontWeight(-1);
   assert.equal(first.root.appearance.fontWeight(), 200);
-  assert.equal(first.root.appearance.fontWeightOffset(), -200);
   assert.equal(first.fixture.weights.at(-1), -200);
+  const countAtMin = first.fixture.weights.length;
+  first.settings.appearance.stepFontWeight(-1);
+  assert.equal(first.root.appearance.fontWeight(), 200);
+  assert.equal(first.fixture.weights.length, countAtMin);
 
-  // Normalization rounds and clamps arbitrary custom inputs to 200..600 multiples of 100.
-  first.settings.appearance.chooseCustomFontWeight(950);
+  // Stepping bolder stops at 600 without extra host calls.
+  for (let i = 0; i < 5; i++) first.settings.appearance.stepFontWeight(1);
   assert.equal(first.root.appearance.fontWeight(), 600);
-  assert.equal(first.root.appearance.fontWeightOffset(), 200);
-  first.settings.appearance.chooseCustomFontWeight(460);
-  assert.equal(first.root.appearance.fontWeight(), 500);
-  first.settings.appearance.chooseCustomFontWeight(Number.NaN);
-  assert.equal(first.root.appearance.fontWeight(), 400);
-  first.settings.appearance.chooseCustomFontWeight(600);
+  assert.equal(first.fixture.weights.at(-1), 200);
+  const countAtMax = first.fixture.weights.length;
+  first.settings.appearance.stepFontWeight(1);
+  assert.equal(first.fixture.weights.length, countAtMax);
 
   // Changing theme or look never resets text weight.
   first.settings.appearance.chooseTheme('dark');
   first.settings.appearance.choosePreset('paper');
   first.settings.appearance.resetLook();
-  assert.equal(first.root.appearance.fontWeightMode(), 'custom');
   assert.equal(first.root.appearance.fontWeight(), 600);
   await first.settings.appearance.whenIdle();
-  assert.equal(saved.get('appearance-font-weight'), 'custom:600');
+  assert.equal(saved.get('appearance-font-weight'), '600');
 
-  // Reopening restores custom mode and applies +200 offset to the host.
+  // Reopening restores the saved baseline weight and applies +200 offset to the host.
   const reopened = await setup(t, storage);
   await reopened.root.initializeAppearance();
-  assert.equal(reopened.root.appearance.fontWeightMode(), 'custom');
   assert.equal(reopened.root.appearance.fontWeight(), 600);
-  assert.equal(reopened.root.appearance.fontWeightOffset(), 200);
   assert.equal(reopened.fixture.weights.at(-1), 200);
-
-  // Stepping with 0 resets custom weight to default (400) while staying custom; no-op avoids extra host calls.
-  reopened.settings.appearance.stepFontWeight(0);
-  assert.equal(reopened.root.appearance.fontWeight(), 400);
-  const countAfterReset = reopened.fixture.weights.length;
-  reopened.settings.appearance.stepFontWeight(0);
-  assert.equal(reopened.fixture.weights.length, countAfterReset);
 });
 
-test('invalid saved font weight values safely fall back to standard', async (t) => {
+test('invalid saved font weight values safely fall back to 400', async (t) => {
   for (const invalid of [
     '',
-    'heavy',
-    'custom:',
-    'custom:abc',
-    'custom:100',
-    'custom:700',
-    'custom:350',
+    'bold',
+    'light',
+    'standard',
+    'custom:500',
+    '100',
+    '700',
+    '350',
+    '400.0',
+    '4e2',
+    '-100',
   ]) {
     const saved = new Map([['appearance-font-weight', invalid]]);
     const { root, fixture } = await setup(t, {
@@ -531,13 +516,7 @@ test('invalid saved font weight values safely fall back to standard', async (t) 
       setItem: async () => {},
     });
     await root.initializeAppearance();
-    assert.equal(
-      root.appearance.fontWeightMode(),
-      'standard',
-      `mode for ${JSON.stringify(invalid)}`,
-    );
     assert.equal(root.appearance.fontWeight(), 400, `weight for ${JSON.stringify(invalid)}`);
-    assert.equal(root.appearance.fontWeightOffset(), 0, `offset for ${JSON.stringify(invalid)}`);
     assert.deepEqual(fixture.weights, [], `no host call for ${JSON.stringify(invalid)}`);
   }
 });

@@ -44,50 +44,17 @@ const textScale = (size: number) => size / defaultTextSize;
 const validTextScale = (scale: number) =>
   Number.isFinite(scale) && scale >= textScale(minTextSize) - 1e-6 && scale <= 1.3 + 1e-6;
 
-export type FontWeightPreset = 'light' | 'standard' | 'bold';
-export type FontWeightMode = FontWeightPreset | 'custom';
-export const fontWeightModes: FontWeightMode[] = ['light', 'standard', 'bold', 'custom'];
+// The text weight is chosen as a baseline weight (200..600 in steps of 100;
+// 400 is the default) and sent as a signed offset (-200..+200) to the window.
 export const defaultFontWeight = 400;
 export const minFontWeight = 200;
 export const maxFontWeight = 600;
 export const fontWeightStep = 100;
-
-const presetFontWeights: Record<FontWeightPreset, number> = {
-  light: 300,
-  standard: 400,
-  bold: 500,
-};
-
-type FontWeightSetting = { mode: FontWeightMode; weight: number };
-
-const normalizeCustomFontWeight = (weight: number): number => {
-  if (!Number.isFinite(weight)) return defaultFontWeight;
-  const snapped = Math.round(weight / fontWeightStep) * fontWeightStep;
-  return Math.min(maxFontWeight, Math.max(minFontWeight, snapped));
-};
-
-const parseFontWeightSetting = (value: string | null): FontWeightSetting | null => {
-  if (value === 'light' || value === 'standard' || value === 'bold') {
-    return { mode: value, weight: presetFontWeights[value] };
-  }
-  if (value?.startsWith('custom:')) {
-    const raw = value.slice('custom:'.length);
-    if (!/^\d+$/.test(raw)) return null;
-    const weight = Number(raw);
-    if (
-      Number.isFinite(weight) &&
-      weight >= minFontWeight &&
-      weight <= maxFontWeight &&
-      weight % fontWeightStep === 0
-    ) {
-      return { mode: 'custom', weight };
-    }
-  }
-  return null;
-};
-
-const formatFontWeightSetting = (setting: FontWeightSetting): string =>
-  setting.mode === 'custom' ? `custom:${setting.weight}` : setting.mode;
+const validFontWeight = (weight: number) =>
+  Number.isInteger(weight) &&
+  weight >= minFontWeight &&
+  weight <= maxFontWeight &&
+  weight % fontWeightStep === 0;
 
 export type TrayIcon = 'line' | 'bold' | 'tile' | 'none';
 // Without its icon the window that was closed comes back from the Dock, which only macOS has.
@@ -134,7 +101,6 @@ const validRecipe = (value: unknown): value is PaletteRecipe => {
 function createAppearanceOwner() {
   const theme = signal<ColorTheme>('system');
   const textSize = signal(1);
-  const fontWeightMode = signal<FontWeightMode>('standard');
   const fontWeight = signal(defaultFontWeight);
   const chatLineSpacing = signal<ChatLineSpacing>('standard');
   // Null: the default look unchanged, which the window's own colors draw.
@@ -187,29 +153,11 @@ function createAppearanceOwner() {
   };
   const applyFontWeight = (offset: number) =>
     shell.call('appearance.fontWeight', { offset }).catch(() => undefined);
-  const setFontWeightSetting = (next: FontWeightSetting) => {
+  const chooseFontWeight = (weight: number) => {
     selected(FONT_WEIGHT);
-    fontWeightMode.set(next.mode);
-    fontWeight.set(next.weight);
-    void applyFontWeight(next.weight - defaultFontWeight);
-    persist(FONT_WEIGHT, formatFontWeightSetting(next));
-  };
-  const chooseFontWeightMode = (mode: FontWeightMode) => {
-    const weight =
-      mode === 'custom' ? normalizeCustomFontWeight(fontWeight()) : presetFontWeights[mode];
-    setFontWeightSetting({ mode, weight });
-  };
-  const chooseCustomFontWeight = (weight: number) => {
-    setFontWeightSetting({ mode: 'custom', weight: normalizeCustomFontWeight(weight) });
-  };
-  const stepFontWeight = (step: number) => {
-    const next =
-      step === 0
-        ? defaultFontWeight
-        : normalizeCustomFontWeight(fontWeight() + step * fontWeightStep);
-    if (fontWeightMode() !== 'custom' || next !== fontWeight()) {
-      chooseCustomFontWeight(next);
-    }
+    fontWeight.set(weight);
+    void applyFontWeight(weight - defaultFontWeight);
+    persist(FONT_WEIGHT, String(weight));
   };
   const applyFont = (value: Look | null) => {
     const font = value?.cssVars.theme['font-sans'];
@@ -286,11 +234,8 @@ function createAppearanceOwner() {
     textSize: () => textSize(),
     /** The size of the conversation's text at this ratio, in points. */
     fontSize: () => Math.round(textSize() * defaultTextSize),
-    fontWeightMode: () => fontWeightMode(),
     /** The baseline text weight (200..600 in steps of 100; 400 is the default). */
     fontWeight: () => fontWeight(),
-    /** The signed weight offset applied to every text style (-200..+200). */
-    fontWeightOffset: () => fontWeight() - defaultFontWeight,
     /** The look in effect, or null for the default one unchanged. */
     look: () => look(),
     trayIcon: () => trayIcon(),
@@ -303,9 +248,6 @@ function createAppearanceOwner() {
       persist(THEME, value);
     },
     chooseTextSize,
-    chooseFontWeightMode,
-    chooseCustomFontWeight,
-    stepFontWeight,
     chatLineSpacing: () => chatLineSpacing(),
     chooseChatLineSpacing(value: ChatLineSpacing) {
       selected(CHAT_LINE_SPACING);
@@ -346,6 +288,14 @@ function createAppearanceOwner() {
       const scale = textScale(next);
       if (scale !== textSize()) chooseTextSize(scale);
     },
+    /** Steps the baseline text weight lighter (-1) or bolder (1) within its limits. */
+    stepFontWeight(step: -1 | 1) {
+      const next = Math.min(
+        maxFontWeight,
+        Math.max(minFontWeight, fontWeight() + step * fontWeightStep),
+      );
+      if (next !== fontWeight()) chooseFontWeight(next);
+    },
     saving: () => persistence.kind === 'saving',
     whenIdle: () => (persistence.kind === 'saving' ? persistence.completion : Promise.resolve()),
     /** Reads the saved choices; settles once they are applied. */
@@ -374,11 +324,12 @@ function createAppearanceOwner() {
           }
         }),
         restore(FONT_WEIGHT, (value) => {
-          const parsed = parseFontWeightSetting(value);
-          if (parsed !== null) {
-            fontWeightMode.set(parsed.mode);
-            fontWeight.set(parsed.weight);
-            void applyFontWeight(parsed.weight - defaultFontWeight);
+          if (value !== null && /^\d+$/.test(value)) {
+            const weight = Number(value);
+            if (validFontWeight(weight)) {
+              fontWeight.set(weight);
+              void applyFontWeight(weight - defaultFontWeight);
+            }
           }
         }),
       ]).then(() => {
