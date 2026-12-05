@@ -69,6 +69,11 @@ mod session_store;
 pub use creation::{CreationRejection, SessionCreationRequest};
 
 mod routes;
+mod storage;
+pub use storage::{
+    CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats,
+    InstalledPackageStorage, PluginDataStorage, SessionCheckpointStorage, StorageCompactionReport,
+};
 
 /// Session and operation handles never extend the lifetime of an idle SQL owner.
 /// An accepted call holds the original owner through its completion instead.

@@ -1,0 +1,715 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import { batch, cleanup, signal } from 'nsh';
+import type { Host, Input, Output } from './host';
+import { tr } from './locale';
+import { createText, errorText } from './text';
+import type { SettingsOperations } from './settingsOperations';
+import { roomResult } from './roomMessage';
+import { toast } from './toastStore';
+
+export type StorageOverview = Output<'settings', 'storageOverview'>;
+export type StorageCategory = StorageOverview['categories'][number];
+export type StorageCategoryId = StorageCategory['id'];
+export type StorageSessionsPage = Output<'settings', 'storageSessions'>;
+export type StorageSessionItem = StorageSessionsPage['items'][number];
+export type StorageSessionFilter = NonNullable<Input<'settings', 'storageSessions'>['filter']>;
+export type StorageWorktreesPage = Output<'settings', 'storageWorktrees'>;
+export type StorageWorktreeItem = StorageWorktreesPage['items'][number];
+export type StorageWorktreeStatus = StorageWorktreeItem['status'];
+export type StorageCheckpointsPage = Output<'settings', 'storageCheckpoints'>;
+export type StorageCheckpointSessionItem = StorageCheckpointsPage['sessions'][number];
+export type StorageCleanupAction = Input<'settings', 'storageCleanup'>['action'];
+export type StorageCleanupResult = Output<'settings', 'storageCleanup'>;
+export type StorageSafeTarget = Extract<
+  StorageCleanupAction,
+  { kind: 'reclaim_safe' }
+>['targets'][number];
+
+export type StorageConfirmRequest =
+  | {
+      kind: 'delete_sessions';
+      items: Pick<StorageSessionItem, 'sessionId' | 'revision' | 'title' | 'reclaimableBytes'>[];
+    }
+  | {
+      kind: 'delete_archived';
+      count: number;
+      estimatedBytes: number;
+    }
+  | {
+      kind: 'remove_worktrees';
+      items: Pick<StorageWorktreeItem, 'id' | 'branch' | 'bytes' | 'dirty'>[];
+    }
+  | {
+      kind: 'purge_checkpoints';
+      items: Pick<
+        StorageCheckpointSessionItem,
+        'sessionId' | 'sessionTitle' | 'reclaimableBytes'
+      >[];
+    }
+  | {
+      kind: 'remove_orphan_plugin';
+      dirName: string;
+      bytes: number;
+    };
+
+export function formatStorageBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let value = bytes;
+  let idx = 0;
+  while (value >= 1024 && idx < units.length - 1) {
+    value /= 1024;
+    idx += 1;
+  }
+  if (idx === 0) return `${Math.round(value)} B`;
+  return `${value >= 100 ? value.toFixed(0) : value >= 10 ? value.toFixed(1) : value.toFixed(2)} ${units[idx]}`;
+}
+
+export function formatRelativeTime(ms: number | null | undefined): string {
+  if (!ms || ms <= 0) return '';
+  const diff = Math.max(0, Date.now() - ms);
+  const minute = 60_000;
+  const hour = 60 * minute;
+  const day = 24 * hour;
+  if (diff < minute) return tr('Just now');
+  if (diff < hour) return tr('{count}m ago', { count: Math.floor(diff / minute) });
+  if (diff < day) return tr('{count}h ago', { count: Math.floor(diff / hour) });
+  if (diff < 30 * day) return tr('{count}d ago', { count: Math.floor(diff / day) });
+  const date = new Date(ms);
+  const y = date.getFullYear();
+  const m = String(date.getMonth() + 1).padStart(2, '0');
+  const d = String(date.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
+export function categoryTitle(id: StorageCategoryId): string {
+  switch (id) {
+    case 'conversations':
+      return tr('Conversations & media');
+    case 'worktrees':
+      return tr('Isolated workspaces');
+    case 'checkpoints':
+      return tr('History checkpoints');
+    case 'search_memory':
+      return tr('Search & memory');
+    case 'plugins':
+      return tr('Plugins & data');
+    case 'system':
+      return tr('System & cache');
+  }
+}
+
+export function createStorageSettings(
+  host: Host,
+  operations: SettingsOperations,
+  active: () => boolean,
+) {
+  const overview = signal<StorageOverview | null>(null);
+  const loading = signal(false);
+  const error = createText();
+  const category = signal<StorageCategoryId | null>(null);
+  const hoveredCategory = signal<StorageCategoryId | null>(null);
+  const cleaning = signal(false);
+  const confirm = signal<StorageConfirmRequest | null>(null);
+  const confirmError = createText();
+
+  // Conversations drill-down
+  const sessionsPage = signal<StorageSessionsPage | null>(null);
+  const sessionsLoading = signal(false);
+  const sessionsError = createText();
+  const sessionFilter = signal<StorageSessionFilter>('all');
+  const sessionQuery = signal('');
+  const sessionLimit = signal(50);
+  const selectedSessions = signal<ReadonlySet<string>>(new Set());
+
+  // Worktrees drill-down
+  const worktreesPage = signal<StorageWorktreesPage | null>(null);
+  const worktreesLoading = signal(false);
+  const worktreesError = createText();
+  const selectedWorktrees = signal<ReadonlySet<string>>(new Set());
+
+  // Checkpoints drill-down
+  const checkpointsPage = signal<StorageCheckpointsPage | null>(null);
+  const checkpointsLoading = signal(false);
+  const checkpointsError = createText();
+  const selectedCheckpoints = signal<ReadonlySet<string>>(new Set());
+
+  let alive = true;
+  let overviewSeq = 0;
+  let sessionsSeq = 0;
+  let worktreesSeq = 0;
+  let checkpointsSeq = 0;
+  let searchTimer: ReturnType<typeof setTimeout> | null = null;
+
+  cleanup(() => {
+    alive = false;
+    if (searchTimer) clearTimeout(searchTimer);
+  });
+
+  const loadOverview = async (silent = false) => {
+    const seq = ++overviewSeq;
+    if (!silent || !overview()) loading.set(true);
+    if (!silent) error.set('');
+    try {
+      const result = await host.query('settings', 'storageOverview', {});
+      if (!alive || seq !== overviewSeq) return;
+      batch(() => {
+        overview.set(result);
+        error.set('');
+        loading.set(false);
+      });
+    } catch (reason) {
+      if (!alive || seq !== overviewSeq) return;
+      batch(() => {
+        error.set(errorText(reason, 'Could not read or update settings.'));
+        loading.set(false);
+      });
+    }
+  };
+
+  const loadSessions = async (silent = false) => {
+    const seq = ++sessionsSeq;
+    if (!silent || !sessionsPage()) sessionsLoading.set(true);
+    if (!silent) sessionsError.set('');
+    try {
+      const result = await host.query('settings', 'storageSessions', {
+        filter: sessionFilter(),
+        query: sessionQuery(),
+        offset: 0,
+        limit: sessionLimit(),
+      });
+      if (!alive || seq !== sessionsSeq) return;
+      batch(() => {
+        sessionsPage.set(result);
+        sessionsError.set('');
+        sessionsLoading.set(false);
+        const visible = new Set(result.items.filter((i) => !i.working).map((i) => i.sessionId));
+        const pruned = new Set([...selectedSessions()].filter((id) => visible.has(id)));
+        selectedSessions.set(pruned);
+      });
+    } catch (reason) {
+      if (!alive || seq !== sessionsSeq) return;
+      batch(() => {
+        sessionsError.set(errorText(reason, 'Could not read or update settings.'));
+        sessionsLoading.set(false);
+      });
+    }
+  };
+
+  const loadWorktrees = async (silent = false) => {
+    const seq = ++worktreesSeq;
+    if (!silent || !worktreesPage()) worktreesLoading.set(true);
+    if (!silent) worktreesError.set('');
+    try {
+      const result = await host.query('settings', 'storageWorktrees', {});
+      if (!alive || seq !== worktreesSeq) return;
+      batch(() => {
+        worktreesPage.set(result);
+        worktreesError.set('');
+        worktreesLoading.set(false);
+        const valid = new Set(result.items.filter((i) => i.removable).map((i) => i.id));
+        const pruned = new Set([...selectedWorktrees()].filter((id) => valid.has(id)));
+        selectedWorktrees.set(pruned);
+      });
+    } catch (reason) {
+      if (!alive || seq !== worktreesSeq) return;
+      batch(() => {
+        worktreesError.set(errorText(reason, 'Could not read or update settings.'));
+        worktreesLoading.set(false);
+      });
+    }
+  };
+
+  const loadCheckpoints = async (silent = false) => {
+    const seq = ++checkpointsSeq;
+    if (!silent || !checkpointsPage()) checkpointsLoading.set(true);
+    if (!silent) checkpointsError.set('');
+    try {
+      const result = await host.query('settings', 'storageCheckpoints', {});
+      if (!alive || seq !== checkpointsSeq) return;
+      batch(() => {
+        checkpointsPage.set(result);
+        checkpointsError.set('');
+        checkpointsLoading.set(false);
+        const valid = new Set(result.sessions.filter((i) => !i.active).map((i) => i.sessionId));
+        const pruned = new Set([...selectedCheckpoints()].filter((id) => valid.has(id)));
+        selectedCheckpoints.set(pruned);
+      });
+    } catch (reason) {
+      if (!alive || seq !== checkpointsSeq) return;
+      batch(() => {
+        checkpointsError.set(errorText(reason, 'Could not read or update settings.'));
+        checkpointsLoading.set(false);
+      });
+    }
+  };
+
+  const refreshActiveView = async (silent = false) => {
+    const current = category();
+    const tasks: Promise<void>[] = [loadOverview(silent)];
+    if (current === 'conversations') tasks.push(loadSessions(silent));
+    else if (current === 'worktrees') tasks.push(loadWorktrees(silent));
+    else if (current === 'checkpoints') tasks.push(loadCheckpoints(silent));
+    await Promise.all(tasks);
+  };
+
+  const openCategory = (id: StorageCategoryId) => {
+    batch(() => {
+      category.set(id);
+      hoveredCategory.set(null);
+      confirm.set(null);
+      confirmError.set('');
+    });
+    if (id === 'conversations') void loadSessions(Boolean(sessionsPage()));
+    else if (id === 'worktrees') void loadWorktrees(Boolean(worktreesPage()));
+    else if (id === 'checkpoints') void loadCheckpoints(Boolean(checkpointsPage()));
+  };
+
+  const returnToRoot = () => {
+    batch(() => {
+      category.set(null);
+      confirm.set(null);
+      confirmError.set('');
+    });
+    void loadOverview(true);
+  };
+
+  const setSessionFilter = (next: StorageSessionFilter) => {
+    if (sessionFilter() === next) return;
+    batch(() => {
+      sessionFilter.set(next);
+      sessionLimit.set(50);
+      selectedSessions.set(new Set());
+    });
+    void loadSessions();
+  };
+
+  const setSessionQuery = (next: string) => {
+    sessionQuery.set(next);
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      if (alive && category() === 'conversations') {
+        sessionLimit.set(50);
+        void loadSessions();
+      }
+    }, 180);
+  };
+
+  const loadMoreSessions = () => {
+    sessionLimit.set(Math.min(100, sessionLimit() + 50));
+    void loadSessions(true);
+  };
+
+  const toggleSessionSelection = (sessionId: string) => {
+    const next = new Set(selectedSessions());
+    if (next.has(sessionId)) next.delete(sessionId);
+    else next.add(sessionId);
+    selectedSessions.set(next);
+  };
+
+  const clearSessionSelection = () => selectedSessions.set(new Set());
+
+  const toggleWorktreeSelection = (id: string) => {
+    const next = new Set(selectedWorktrees());
+    if (next.has(id)) next.delete(id);
+    else next.add(id);
+    selectedWorktrees.set(next);
+  };
+
+  const clearWorktreeSelection = () => selectedWorktrees.set(new Set());
+
+  const toggleCheckpointSelection = (sessionId: string) => {
+    const next = new Set(selectedCheckpoints());
+    if (next.has(sessionId)) next.delete(sessionId);
+    else next.add(sessionId);
+    selectedCheckpoints.set(next);
+  };
+
+  const clearCheckpointSelection = () => selectedCheckpoints.set(new Set());
+
+  const announceReclaimed = (bytes: number, skipped = 0) => {
+    if (bytes > 0 && skipped > 0) {
+      toast.show({
+        tone: 'info',
+        message: tr('Freed {size} ({skipped} skipped)', {
+          size: formatStorageBytes(bytes),
+          skipped,
+        }),
+      });
+    } else if (bytes > 0) {
+      toast.show({
+        tone: 'info',
+        message: tr('Freed {size}', { size: formatStorageBytes(bytes) }),
+      });
+    } else if (skipped > 0) {
+      toast.show({
+        tone: 'warning',
+        message: tr('{skipped} active or modified items were skipped.', { skipped }),
+      });
+    } else {
+      toast.show({ tone: 'info', message: tr('Storage is already clean.') });
+    }
+  };
+
+  const runCleanupAction = async (
+    action: StorageCleanupAction,
+    options?: { silentToast?: boolean },
+  ): Promise<StorageCleanupResult | null> => {
+    let result: StorageCleanupResult | null = null;
+    cleaning.set(true);
+    try {
+      await operations.run(async () => {
+        result = (await operations.mutate('settings', 'storageCleanup', {
+          action,
+        })) as StorageCleanupResult;
+      });
+      if (alive && result) {
+        await refreshActiveView(true);
+        if (!options?.silentToast) {
+          announceReclaimed(
+            (result as StorageCleanupResult).reclaimedBytes,
+            (result as StorageCleanupResult).skippedItems,
+          );
+        }
+      }
+      return result;
+    } finally {
+      if (alive) cleaning.set(false);
+    }
+  };
+
+  const reclaimAllSafe = () => {
+    const targets: StorageSafeTarget[] = [
+      'updates_cache',
+      'orphan_checkpoints',
+      'clean_worktrees',
+      'orphan_plugin_data',
+      'database',
+    ];
+    void runCleanupAction({ kind: 'reclaim_safe', targets });
+  };
+
+  const compactDatabase = () => {
+    void runCleanupAction({ kind: 'compact_database' });
+  };
+
+  const clearUpdatesCache = () => {
+    void runCleanupAction({ kind: 'reclaim_safe', targets: ['updates_cache'] });
+  };
+
+  const cleanOrphanCheckpoints = () => {
+    void runCleanupAction({ kind: 'reclaim_safe', targets: ['orphan_checkpoints'] });
+  };
+
+  const cleanIdleWorktrees = () => {
+    void runCleanupAction({ kind: 'reclaim_safe', targets: ['clean_worktrees'] });
+  };
+
+  const askConfirm = (request: StorageConfirmRequest) => {
+    batch(() => {
+      confirmError.set('');
+      confirm.set(request);
+    });
+  };
+
+  const cancelConfirm = () => {
+    if (cleaning()) return;
+    batch(() => {
+      confirm.set(null);
+      confirmError.set('');
+    });
+  };
+
+  const executeConfirm = () => {
+    const req = confirm();
+    if (!req || cleaning()) return;
+    void (async () => {
+      cleaning.set(true);
+      confirmError.set('');
+      try {
+        if (req.kind === 'delete_sessions') {
+          let removed = 0;
+          let skipped = 0;
+          await operations.run(async () => {
+            for (const item of req.items) {
+              const reply = roomResult<Output<'agent', 'changeSession'>>(
+                (
+                  await host.control('changeSession', {
+                    sessionId: item.sessionId,
+                    expectedRevision: item.revision,
+                    action: 'remove',
+                  })
+                ).reply,
+              );
+              if (reply.kind === 'removed') removed += 1;
+              else skipped += 1;
+            }
+            if (removed > 0) {
+              await operations.mutate('settings', 'storageCleanup', {
+                action: {
+                  kind: 'reclaim_safe',
+                  targets: ['orphan_checkpoints', 'database'],
+                },
+              });
+            }
+          });
+          if (!alive) return;
+          const bytesBefore = overview()?.totalBytes ?? 0;
+          batch(() => {
+            confirm.set(null);
+            selectedSessions.set(new Set());
+          });
+          await refreshActiveView(true);
+          const bytesAfter = overview()?.totalBytes ?? bytesBefore;
+          const freed = Math.max(0, bytesBefore - bytesAfter);
+          if (removed > 0) {
+            toast.show({
+              tone: 'info',
+              message:
+                freed > 0
+                  ? tr('Deleted {count} conversations · freed {size}', {
+                      count: removed,
+                      size: formatStorageBytes(freed),
+                    })
+                  : tr('Deleted {count} conversations', { count: removed }),
+            });
+          } else if (skipped > 0) {
+            toast.show({
+              tone: 'warning',
+              message: tr('{skipped} active or modified items were skipped.', { skipped }),
+            });
+          }
+        } else if (req.kind === 'delete_archived') {
+          let removed = 0;
+          let skipped = 0;
+          const bytesBefore = overview()?.totalBytes ?? 0;
+          await operations.run(async () => {
+            let offset = 0;
+            const targets: StorageSessionItem[] = [];
+            while (true) {
+              const page = await host.query('settings', 'storageSessions', {
+                filter: 'archived',
+                query: '',
+                offset,
+                limit: 100,
+              });
+              for (const item of page.items) {
+                if (!item.working) targets.push(item);
+              }
+              if (!page.hasMore || page.items.length === 0) break;
+              offset += page.items.length;
+            }
+            for (const item of targets) {
+              const reply = roomResult<Output<'agent', 'changeSession'>>(
+                (
+                  await host.control('changeSession', {
+                    sessionId: item.sessionId,
+                    expectedRevision: item.revision,
+                    action: 'remove',
+                  })
+                ).reply,
+              );
+              if (reply.kind === 'removed') removed += 1;
+              else skipped += 1;
+            }
+            if (removed > 0) {
+              await operations.mutate('settings', 'storageCleanup', {
+                action: {
+                  kind: 'reclaim_safe',
+                  targets: ['orphan_checkpoints', 'database'],
+                },
+              });
+            }
+          });
+          if (!alive) return;
+          batch(() => {
+            confirm.set(null);
+            selectedSessions.set(new Set());
+          });
+          await refreshActiveView(true);
+          const bytesAfter = overview()?.totalBytes ?? bytesBefore;
+          const freed = Math.max(0, bytesBefore - bytesAfter);
+          if (removed > 0) {
+            toast.show({
+              tone: 'info',
+              message:
+                freed > 0
+                  ? tr('Deleted {count} archived conversations · freed {size}', {
+                      count: removed,
+                      size: formatStorageBytes(freed),
+                    })
+                  : tr('Deleted {count} archived conversations', { count: removed }),
+            });
+          } else if (skipped > 0) {
+            toast.show({
+              tone: 'warning',
+              message: tr('{skipped} active or modified items were skipped.', { skipped }),
+            });
+          }
+        } else if (req.kind === 'remove_worktrees') {
+          const allowDirty = req.items.some((i) => i.dirty);
+          let res: StorageCleanupResult | null = null;
+          await operations.run(async () => {
+            res = (await operations.mutate('settings', 'storageCleanup', {
+              action: {
+                kind: 'remove_worktrees',
+                ids: req.items.map((i) => i.id),
+                allowDirty,
+              },
+            })) as StorageCleanupResult;
+          });
+          if (!alive) return;
+          batch(() => {
+            confirm.set(null);
+            selectedWorktrees.set(new Set());
+          });
+          await refreshActiveView(true);
+          if (res) {
+            announceReclaimed(
+              (res as StorageCleanupResult).reclaimedBytes,
+              (res as StorageCleanupResult).skippedItems,
+            );
+          }
+        } else if (req.kind === 'purge_checkpoints') {
+          let res: StorageCleanupResult | null = null;
+          await operations.run(async () => {
+            res = (await operations.mutate('settings', 'storageCleanup', {
+              action: {
+                kind: 'purge_checkpoints',
+                sessionIds: req.items.map((i) => i.sessionId),
+              },
+            })) as StorageCleanupResult;
+          });
+          if (!alive) return;
+          batch(() => {
+            confirm.set(null);
+            selectedCheckpoints.set(new Set());
+          });
+          await refreshActiveView(true);
+          if (res) {
+            announceReclaimed(
+              (res as StorageCleanupResult).reclaimedBytes,
+              (res as StorageCleanupResult).skippedItems,
+            );
+          }
+        } else if (req.kind === 'remove_orphan_plugin') {
+          let res: StorageCleanupResult | null = null;
+          await operations.run(async () => {
+            res = (await operations.mutate('settings', 'storageCleanup', {
+              action: {
+                kind: 'remove_orphan_plugin_dir',
+                dirName: req.dirName,
+              },
+            })) as StorageCleanupResult;
+          });
+          if (!alive) return;
+          confirm.set(null);
+          await refreshActiveView(true);
+          if (res) {
+            announceReclaimed(
+              (res as StorageCleanupResult).reclaimedBytes,
+              (res as StorageCleanupResult).skippedItems,
+            );
+          }
+        }
+      } catch (reason) {
+        if (alive) confirmError.set(errorText(reason, 'Could not read or update settings.'));
+      } finally {
+        if (alive) cleaning.set(false);
+      }
+    })();
+  };
+
+  return {
+    overview,
+    loading,
+    error,
+    category,
+    hoveredCategory,
+    cleaning,
+    confirm,
+    confirmError,
+    sessionsPage,
+    sessionsLoading,
+    sessionsError,
+    sessionFilter,
+    sessionQuery,
+    selectedSessions,
+    worktreesPage,
+    worktreesLoading,
+    worktreesError,
+    selectedWorktrees,
+    checkpointsPage,
+    checkpointsLoading,
+    checkpointsError,
+    selectedCheckpoints,
+    title: () => {
+      const current = category();
+      return current ? categoryTitle(current) : tr('Storage');
+    },
+    nested: () => category() !== null,
+    navigation: () => category() ?? 'overview',
+    busy: () => cleaning() || operations.navigationBusy(),
+    activate() {
+      void refreshActiveView(Boolean(overview()));
+    },
+    deactivate() {
+      hoveredCategory.set(null);
+    },
+    refresh() {
+      if (active() && !cleaning()) void refreshActiveView(true);
+    },
+    back() {
+      if (confirm()) {
+        cancelConfirm();
+        return false;
+      }
+      if (category() !== null) {
+        returnToRoot();
+        return false;
+      }
+      return true;
+    },
+    returnToRoot,
+    reload: () => void refreshActiveView(false),
+    openCategory,
+    setHoveredCategory: (id: StorageCategoryId | null) => hoveredCategory.set(id),
+    setSessionFilter,
+    setSessionQuery,
+    loadMoreSessions,
+    toggleSessionSelection,
+    clearSessionSelection,
+    toggleWorktreeSelection,
+    clearWorktreeSelection,
+    toggleCheckpointSelection,
+    clearCheckpointSelection,
+    reclaimAllSafe,
+    compactDatabase,
+    clearUpdatesCache,
+    cleanOrphanCheckpoints,
+    cleanIdleWorktrees,
+    askConfirm,
+    cancelConfirm,
+    executeConfirm,
+  };
+}
+
+export type StorageSettingsOwner = ReturnType<typeof createStorageSettings>;

@@ -683,6 +683,36 @@ pub fn contract() -> Contract {
                         MethodMode::Mutation,
                     ),
                 ),
+                (
+                    "storageOverview".into(),
+                    method::<super::storage::OverviewRead, super::storage::StorageOverview>(
+                        MethodMode::Query,
+                    ),
+                ),
+                (
+                    "storageSessions".into(),
+                    method::<super::storage::SessionsRead, super::storage::SessionsPage>(
+                        MethodMode::Query,
+                    ),
+                ),
+                (
+                    "storageWorktrees".into(),
+                    method::<super::storage::WorktreesRead, super::storage::WorktreesPage>(
+                        MethodMode::Query,
+                    ),
+                ),
+                (
+                    "storageCheckpoints".into(),
+                    method::<super::storage::CheckpointsRead, super::storage::CheckpointsPage>(
+                        MethodMode::Query,
+                    ),
+                ),
+                (
+                    "storageCleanup".into(),
+                    method::<super::storage::CleanupInput, super::storage::CleanupResult>(
+                        MethodMode::Mutation,
+                    ),
+                ),
             ]),
         },
     }

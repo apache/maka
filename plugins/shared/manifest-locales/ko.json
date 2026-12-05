@@ -101,6 +101,7 @@
   "title.Reset interface scale to 100%": "인터페이스 배율을 100%로 재설정",
   "title.Resume a conversation": "대화 이어가기",
   "title.Return to the newest messages": "최신 메시지로 돌아가기",
+  "title.Roles": "역할",
   "title.Screenshot": "스크린샷",
   "title.Scroll the whole conversation": "전체 대화 스크롤",
   "title.Search files": "파일 검색",
@@ -111,10 +112,10 @@
   "title.Skills": "스킬",
   "title.Start a conversation in another folder": "다른 폴더에서 대화 시작",
   "title.Stop": "중지",
+  "title.Storage": "저장 공간",
   "title.Summarize context for the next request": "다음 요청을 위해 컨텍스트 요약",
   "title.System permissions": "시스템 권한",
   "title.Text Snippets": "텍스트 스니펫",
   "title.Web search": "웹 검색",
-  "title.Your persistent Bot conversation, created on first use": "처음 사용할 때 생성되는 상시 Bot 대화",
-  "title.Roles": "역할"
+  "title.Your persistent Bot conversation, created on first use": "처음 사용할 때 생성되는 상시 Bot 대화"
 }

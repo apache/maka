@@ -1,0 +1,1739 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Host storage overview, drill-down inventories, and safe cleanup orchestration.
+
+use maka_agent_state::storage::{
+    AgentStorageSummary, SessionStorageEntry, WorktreeAllocationRecord,
+};
+use maka_event_log::root_store::{DatabaseStorageStats, RootStore};
+use maka_fs_tools::worktree::{Binding, Worktrees};
+use maka_plugin_core::{
+    scope::Scope as PluginScope,
+    storage::{Data, Mutation, Namespace},
+};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const UPDATES_SAFETY_WINDOW: Duration = Duration::from_secs(15);
+const WORKTREE_WARNING_BYTES: u64 = 512 * 1024 * 1024;
+const DEFAULT_VACUUM_PAGES: u32 = 65_536;
+const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
+const AGENT_PACKAGE_ID: &str = "maka.agent";
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageOverviewRead")]
+pub struct OverviewRead {}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsStorageCategoryId")]
+pub enum CategoryId {
+    Conversations,
+    Worktrees,
+    Checkpoints,
+    SearchMemory,
+    Plugins,
+    System,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageCategory")]
+pub struct CategorySummary {
+    pub id: CategoryId,
+    pub bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub item_count: u64,
+    pub secondary_count: u64,
+    pub warning: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStoragePluginItem")]
+pub struct PluginStorageItem {
+    pub package_id: String,
+    pub installed: bool,
+    pub active: bool,
+    pub versions: u64,
+    pub package_bytes: u64,
+    pub kv_bytes: u64,
+    pub dir_bytes: u64,
+    pub total_bytes: u64,
+    pub orphaned: bool,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub dir_name: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageOverviewDetails")]
+pub struct OverviewDetails {
+    pub artifact_bytes: u64,
+    pub imported_snapshot_bytes: u64,
+    pub shared_content_bytes: u64,
+    pub search_index_bytes: u64,
+    pub memory_bytes: u64,
+    pub memory_entry_count: u64,
+    pub database_bytes: u64,
+    pub database_wal_bytes: u64,
+    pub database_freelist_bytes: u64,
+    pub pending_content_releases: u64,
+    pub dbstat_available: bool,
+    pub config_bytes: u64,
+    pub client_state_bytes: u64,
+    pub updates_cache_bytes: u64,
+    pub updates_cache_files: u64,
+    pub checkpoint_orphan_bytes: u64,
+    pub checkpoint_orphan_objects: u64,
+    pub checkpoint_orphan_sessions: u64,
+    pub checkpoint_active_operations: u64,
+    pub worktree_orphan_count: u64,
+    pub plugins: Vec<PluginStorageItem>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageOverview")]
+pub struct StorageOverview {
+    pub state_root_path: String,
+    pub total_bytes: u64,
+    pub reclaimable_safe_bytes: u64,
+    pub categories: Vec<CategorySummary>,
+    pub details: OverviewDetails,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsStorageSessionFilter")]
+pub enum SessionFilter {
+    #[default]
+    All,
+    Archived,
+    Media,
+    Imported,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageSessionsRead")]
+pub struct SessionsRead {
+    #[serde(default)]
+    pub filter: SessionFilter,
+    #[serde(default)]
+    pub query: String,
+    #[serde(default)]
+    pub offset: usize,
+    #[serde(default)]
+    pub limit: usize,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageSessionItem")]
+pub struct SessionItem {
+    pub session_id: String,
+    pub revision: u64,
+    pub title: String,
+    pub kind: String,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub workspace_path: Option<String>,
+    pub archived: bool,
+    pub pinned: bool,
+    pub working: bool,
+    pub imported: bool,
+    pub updated_at_ms: u64,
+    pub artifact_count: u64,
+    pub artifact_bytes: u64,
+    pub referenced_bytes: u64,
+    pub reclaimable_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageSessionsPage")]
+pub struct SessionsPage {
+    pub total_count: u64,
+    pub filtered_count: u64,
+    pub archived_count: u64,
+    pub archived_reclaimable_bytes: u64,
+    pub items: Vec<SessionItem>,
+    pub has_more: bool,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageWorktreesRead")]
+pub struct WorktreesRead {}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsStorageWorktreeStatus")]
+pub enum WorktreeStatus {
+    Working,
+    Idle,
+    Orphan,
+    Retired,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageWorktreeItem")]
+pub struct WorktreeItem {
+    pub id: String,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub session_id: Option<String>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub session_title: Option<String>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub source_path: Option<String>,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
+    pub branch: Option<String>,
+    pub bytes: u64,
+    pub status: WorktreeStatus,
+    pub dirty: bool,
+    pub locked: bool,
+    pub removable: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageWorktreesPage")]
+pub struct WorktreesPage {
+    pub total_bytes: u64,
+    pub clean_reclaimable_bytes: u64,
+    pub items: Vec<WorktreeItem>,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageCheckpointsRead")]
+pub struct CheckpointsRead {}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageCheckpointSessionItem")]
+pub struct CheckpointSessionItem {
+    pub session_id: String,
+    pub session_title: String,
+    pub archived: bool,
+    pub checkpoint_count: u64,
+    pub referenced_bytes: u64,
+    pub reclaimable_bytes: u64,
+    #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<u64>")]
+    pub latest_modified_at_ms: Option<u64>,
+    pub active: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageCheckpointsPage")]
+pub struct CheckpointsPage {
+    pub total_bytes: u64,
+    pub orphan_bytes: u64,
+    pub orphan_object_count: u64,
+    pub orphan_session_count: u64,
+    pub active_operation_count: u64,
+    pub sessions: Vec<CheckpointSessionItem>,
+}
+
+#[derive(Clone, Copy, Debug, Hash, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsStorageSafeTarget")]
+pub enum SafeReclaimTarget {
+    Database,
+    UpdatesCache,
+    OrphanCheckpoints,
+    CleanWorktrees,
+    OrphanPluginData,
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[schemars(rename = "SettingsStorageCleanupAction")]
+pub enum CleanupAction {
+    CompactDatabase,
+    ReclaimSafe {
+        targets: Vec<SafeReclaimTarget>,
+    },
+    RemoveWorktrees {
+        ids: Vec<String>,
+        #[serde(default)]
+        allow_dirty: bool,
+    },
+    PurgeCheckpoints {
+        session_ids: Vec<String>,
+    },
+    RemoveOrphanPluginDir {
+        dir_name: String,
+    },
+}
+
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageCleanupInput")]
+pub struct CleanupInput {
+    pub action: CleanupAction,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageCleanupResult")]
+pub struct CleanupResult {
+    pub reclaimed_bytes: u64,
+    pub removed_items: u64,
+    pub skipped_items: u64,
+}
+
+#[derive(Deserialize)]
+struct StoredWorktreeAllocation {
+    session: String,
+    #[allow(dead_code)]
+    fingerprint: String,
+    path: String,
+    #[allow(dead_code)]
+    identity: Value,
+    binding: Binding,
+}
+
+pub async fn overview(log: &RootStore, input: Value) -> Result<Value, String> {
+    let _: OverviewRead =
+        serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
+    let owner = log
+        .owned_root()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let root_path = owner.canonical_path().to_owned();
+    let writer = log
+        .data_writer()
+        .map_err(|_| "settings_storage_unavailable")?;
+
+    let (db_stats, ckpt_overview, agent_summary) = tokio::try_join!(
+        async {
+            log.storage_database_stats()
+                .await
+                .map_err(|_| "settings_storage_unavailable".to_owned())
+        },
+        async {
+            log.inspect_checkpoints_storage()
+                .await
+                .map_err(|_| "settings_storage_unavailable".to_owned())
+        },
+        async {
+            maka_agent_state::storage::inspect(&writer)
+                .await
+                .map_err(|_| "settings_storage_unavailable".to_owned())
+        }
+    )?;
+
+    let root_for_fs = root_path.clone();
+    let allocations_for_fs = agent_summary.worktree_allocations.clone();
+    let fs_scan =
+        tokio::task::spawn_blocking(move || scan_filesystem(&root_for_fs, &allocations_for_fs))
+            .await
+            .map_err(|_| "settings_storage_unavailable")?;
+
+    let overview = assemble_overview(
+        &root_path,
+        &db_stats,
+        &ckpt_overview,
+        &agent_summary,
+        &fs_scan,
+    );
+    serde_json::to_value(overview).map_err(|_| "settings_storage_encode_failed".into())
+}
+
+pub async fn sessions(log: &RootStore, input: Value) -> Result<Value, String> {
+    let req: SessionsRead =
+        serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
+    let writer = log
+        .data_writer()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let summary = maka_agent_state::storage::inspect(&writer)
+        .await
+        .map_err(|_| "settings_storage_unavailable")?;
+
+    let total_count = summary.sessions.len() as u64;
+    let archived_count = summary.sessions.iter().filter(|s| s.archived).count() as u64;
+    let archived_reclaimable_bytes: u64 = summary
+        .sessions
+        .iter()
+        .filter(|s| s.archived && !s.working)
+        .map(|s| s.reclaimable_bytes)
+        .sum();
+
+    let needle = req.query.trim().to_lowercase();
+    let filtered: Vec<&SessionStorageEntry> = summary
+        .sessions
+        .iter()
+        .filter(|s| match req.filter {
+            SessionFilter::All => true,
+            SessionFilter::Archived => s.archived,
+            SessionFilter::Media => s.artifact_count > 0 || s.artifact_bytes > 0,
+            SessionFilter::Imported => s.imported,
+        })
+        .filter(|s| {
+            if needle.is_empty() {
+                return true;
+            }
+            s.title.to_lowercase().contains(&needle)
+                || s.session_id.to_lowercase().contains(&needle)
+                || s.workspace_path
+                    .as_deref()
+                    .is_some_and(|p| p.to_lowercase().contains(&needle))
+        })
+        .collect();
+
+    let filtered_count = filtered.len() as u64;
+    let limit = if req.limit == 0 {
+        50
+    } else {
+        req.limit.min(MAX_SESSIONS_PAGE_LIMIT)
+    };
+    let start = req.offset.min(filtered.len());
+    let end = start.saturating_add(limit).min(filtered.len());
+    let has_more = end < filtered.len();
+
+    let items = filtered[start..end]
+        .iter()
+        .map(|s| SessionItem {
+            session_id: s.session_id.clone(),
+            revision: s.revision,
+            title: s.title.clone(),
+            kind: s.kind.clone(),
+            workspace_path: s.workspace_path.clone(),
+            archived: s.archived,
+            pinned: s.pinned,
+            working: s.working,
+            imported: s.imported,
+            updated_at_ms: s.updated_at_ms,
+            artifact_count: s.artifact_count,
+            artifact_bytes: s.artifact_bytes,
+            referenced_bytes: s.referenced_bytes,
+            reclaimable_bytes: s.reclaimable_bytes,
+        })
+        .collect();
+
+    serde_json::to_value(SessionsPage {
+        total_count,
+        filtered_count,
+        archived_count,
+        archived_reclaimable_bytes,
+        items,
+        has_more,
+    })
+    .map_err(|_| "settings_storage_encode_failed".into())
+}
+
+pub async fn worktrees(log: &RootStore, input: Value) -> Result<Value, String> {
+    let _: WorktreesRead =
+        serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
+    let owner = log
+        .owned_root()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let root_path = owner.canonical_path().to_owned();
+    let writer = log
+        .data_writer()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let summary = maka_agent_state::storage::inspect(&writer)
+        .await
+        .map_err(|_| "settings_storage_unavailable")?;
+
+    let allocations = summary.worktree_allocations;
+    let page = tokio::task::spawn_blocking(move || inspect_worktrees(&root_path, &allocations))
+        .await
+        .map_err(|_| "settings_storage_unavailable")?;
+
+    serde_json::to_value(page).map_err(|_| "settings_storage_encode_failed".into())
+}
+
+pub async fn checkpoints(log: &RootStore, input: Value) -> Result<Value, String> {
+    let _: CheckpointsRead =
+        serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
+    let writer = log
+        .data_writer()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let (ckpt, agent) = tokio::try_join!(
+        async {
+            log.inspect_checkpoints_storage()
+                .await
+                .map_err(|_| "settings_storage_unavailable".to_owned())
+        },
+        async {
+            maka_agent_state::storage::inspect(&writer)
+                .await
+                .map_err(|_| "settings_storage_unavailable".to_owned())
+        }
+    )?;
+
+    let session_lookup: HashMap<&str, (&str, bool)> = agent
+        .sessions
+        .iter()
+        .map(|s| (s.session_id.as_str(), (s.title.as_str(), s.archived)))
+        .collect();
+
+    let sessions = ckpt
+        .sessions
+        .into_iter()
+        .map(|entry| {
+            let (title, archived) = session_lookup
+                .get(entry.session_id.as_str())
+                .copied()
+                .unwrap_or(("", false));
+            CheckpointSessionItem {
+                session_id: entry.session_id,
+                session_title: title.to_owned(),
+                archived,
+                checkpoint_count: entry.checkpoint_count,
+                referenced_bytes: entry.referenced_bytes,
+                reclaimable_bytes: entry.reclaimable_bytes,
+                latest_modified_at_ms: entry.latest_modified_at_ms,
+                active: entry.active,
+            }
+        })
+        .collect();
+
+    serde_json::to_value(CheckpointsPage {
+        total_bytes: ckpt.total_bytes,
+        orphan_bytes: ckpt.orphan_bytes,
+        orphan_object_count: ckpt.orphan_object_count,
+        orphan_session_count: ckpt.orphan_session_count,
+        active_operation_count: ckpt.active_operation_count,
+        sessions,
+    })
+    .map_err(|_| "settings_storage_encode_failed".into())
+}
+
+pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
+    let req: CleanupInput =
+        serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
+    let owner = log
+        .owned_root()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let root_path = owner.canonical_path().to_owned();
+
+    let result = match req.action {
+        CleanupAction::CompactDatabase => {
+            let report = log
+                .compact_storage(DEFAULT_VACUUM_PAGES)
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            CleanupResult {
+                reclaimed_bytes: report.reclaimed_bytes,
+                removed_items: report.released_content_rows,
+                skipped_items: 0,
+            }
+        }
+        CleanupAction::ReclaimSafe { targets } => {
+            let set: HashSet<SafeReclaimTarget> = targets.into_iter().collect();
+            let mut reclaimed_bytes = 0u64;
+            let mut removed_items = 0u64;
+            let mut skipped_items = 0u64;
+
+            if set.contains(&SafeReclaimTarget::UpdatesCache) {
+                let (bytes, files) = tokio::task::spawn_blocking(clean_updates_cache)
+                    .await
+                    .map_err(|_| "settings_storage_cleanup_failed")?;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                removed_items = removed_items.saturating_add(files);
+            }
+
+            if set.contains(&SafeReclaimTarget::OrphanCheckpoints) {
+                let report = log
+                    .gc_orphan_checkpoints()
+                    .await
+                    .map_err(|_| "settings_storage_cleanup_failed")?;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(report.reclaimed_bytes);
+                removed_items = removed_items.saturating_add(report.deleted_objects);
+                skipped_items = skipped_items.saturating_add(report.skipped_active);
+            }
+
+            if set.contains(&SafeReclaimTarget::CleanWorktrees) {
+                let writer = log
+                    .data_writer()
+                    .map_err(|_| "settings_storage_cleanup_failed")?;
+                let summary = maka_agent_state::storage::inspect(&writer)
+                    .await
+                    .map_err(|_| "settings_storage_cleanup_failed")?;
+                let root_clone = root_path.clone();
+                let allocs = summary.worktree_allocations.clone();
+                let page =
+                    tokio::task::spawn_blocking(move || inspect_worktrees(&root_clone, &allocs))
+                        .await
+                        .map_err(|_| "settings_storage_cleanup_failed")?;
+                let clean_ids: Vec<String> = page
+                    .items
+                    .into_iter()
+                    .filter(|w| {
+                        w.removable
+                            && !w.dirty
+                            && matches!(
+                                w.status,
+                                WorktreeStatus::Orphan
+                                    | WorktreeStatus::Retired
+                                    | WorktreeStatus::Idle
+                            )
+                    })
+                    .map(|w| w.id)
+                    .collect();
+                if !clean_ids.is_empty() {
+                    let wt_res = remove_worktrees(
+                        log,
+                        &root_path,
+                        &summary.worktree_allocations,
+                        &clean_ids,
+                        false,
+                    )
+                    .await?;
+                    reclaimed_bytes = reclaimed_bytes.saturating_add(wt_res.reclaimed_bytes);
+                    removed_items = removed_items.saturating_add(wt_res.removed_items);
+                    skipped_items = skipped_items.saturating_add(wt_res.skipped_items);
+                }
+            }
+
+            if set.contains(&SafeReclaimTarget::OrphanPluginData) {
+                let db_stats = log
+                    .storage_database_stats()
+                    .await
+                    .map_err(|_| "settings_storage_cleanup_failed")?;
+                let orphan_dirs = find_orphan_plugin_dirs(&root_path, &db_stats).await?;
+                let root_clone = root_path.clone();
+                let (bytes, count) = tokio::task::spawn_blocking(move || {
+                    let mut total_bytes = 0u64;
+                    let mut total_count = 0u64;
+                    for dir_name in orphan_dirs {
+                        if let Some(removed) = remove_plugin_data_subdir(&root_clone, &dir_name) {
+                            total_bytes = total_bytes.saturating_add(removed);
+                            total_count = total_count.saturating_add(1);
+                        }
+                    }
+                    (total_bytes, total_count)
+                })
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(bytes);
+                removed_items = removed_items.saturating_add(count);
+            }
+
+            if set.contains(&SafeReclaimTarget::Database) {
+                let report = log
+                    .compact_storage(DEFAULT_VACUUM_PAGES)
+                    .await
+                    .map_err(|_| "settings_storage_cleanup_failed")?;
+                reclaimed_bytes = reclaimed_bytes.saturating_add(report.reclaimed_bytes);
+                removed_items = removed_items.saturating_add(report.released_content_rows);
+            }
+
+            CleanupResult {
+                reclaimed_bytes,
+                removed_items,
+                skipped_items,
+            }
+        }
+        CleanupAction::RemoveWorktrees { ids, allow_dirty } => {
+            let writer = log
+                .data_writer()
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            let summary = maka_agent_state::storage::inspect(&writer)
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            remove_worktrees(
+                log,
+                &root_path,
+                &summary.worktree_allocations,
+                &ids,
+                allow_dirty,
+            )
+            .await?
+        }
+        CleanupAction::PurgeCheckpoints { session_ids } => {
+            let report = log
+                .purge_session_checkpoints(&session_ids)
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            CleanupResult {
+                reclaimed_bytes: report.reclaimed_bytes,
+                removed_items: report.deleted_sessions,
+                skipped_items: report.skipped_active,
+            }
+        }
+        CleanupAction::RemoveOrphanPluginDir { dir_name } => {
+            if !is_safe_single_component(&dir_name) {
+                return Err("settings_storage_input_invalid".into());
+            }
+            let db_stats = log
+                .storage_database_stats()
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            let orphans = find_orphan_plugin_dirs(&root_path, &db_stats).await?;
+            if !orphans.contains(&dir_name) {
+                return Err("settings_storage_protected".into());
+            }
+            let root_clone = root_path.clone();
+            let removed = tokio::task::spawn_blocking(move || {
+                remove_plugin_data_subdir(&root_clone, &dir_name)
+            })
+            .await
+            .map_err(|_| "settings_storage_cleanup_failed")?;
+            CleanupResult {
+                reclaimed_bytes: removed.unwrap_or(0),
+                removed_items: u64::from(removed.is_some()),
+                skipped_items: u64::from(removed.is_none()),
+            }
+        }
+    };
+
+    serde_json::to_value(result).map_err(|_| "settings_storage_encode_failed".into())
+}
+
+struct FilesystemScan {
+    config_bytes: u64,
+    client_state_bytes: u64,
+    updates_cache_bytes: u64,
+    updates_cache_files: u64,
+    worktrees_total_bytes: u64,
+    worktrees_reclaimable_bytes: u64,
+    worktree_count: u64,
+    worktree_orphan_count: u64,
+    plugin_data_dirs: BTreeMap<String, u64>,
+}
+
+fn scan_filesystem(root_path: &Path, allocations: &[WorktreeAllocationRecord]) -> FilesystemScan {
+    let config_bytes = [
+        "configuration-rust.sqlite",
+        "configuration-rust.sqlite-wal",
+        "configuration-rust.sqlite-shm",
+        "configuration-rust.sqlite-journal",
+    ]
+    .iter()
+    .map(|name| regular_file_bytes(&root_path.join(name)))
+    .sum();
+
+    let client_state_bytes = directory_bytes(&root_path.join("clients"));
+
+    let updates_dir = std::env::temp_dir().join("maka-updates");
+    let (updates_cache_bytes, updates_cache_files) = scan_updates_cache(&updates_dir);
+
+    let wt_root = root_path.join("subagent-worktrees");
+    let alloc_by_id = map_allocations_by_dir_id(allocations);
+    let mut worktrees_total_bytes = 0u64;
+    let mut worktrees_reclaimable_bytes = 0u64;
+    let mut worktree_count = 0u64;
+    let mut worktree_orphan_count = 0u64;
+    if let Ok(entries) = fs::read_dir(&wt_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let bytes = directory_bytes(&path);
+            let retired = path.join("retired").is_file();
+            let status = classify_worktree(&alloc_by_id, &id, retired);
+            worktrees_total_bytes = worktrees_total_bytes.saturating_add(bytes);
+            worktree_count = worktree_count.saturating_add(1);
+            if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
+                worktree_orphan_count = worktree_orphan_count.saturating_add(1);
+            }
+            if status != WorktreeStatus::Working && !is_worktree_dirty(&path.join("worktree")) {
+                worktrees_reclaimable_bytes = worktrees_reclaimable_bytes.saturating_add(bytes);
+            }
+        }
+    }
+
+    let mut plugin_data_dirs = BTreeMap::new();
+    let plugin_data_root = root_path.join("plugin-data");
+    if let Ok(entries) = fs::read_dir(&plugin_data_root) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if let Ok(meta) = fs::symlink_metadata(&path)
+                && meta.file_type().is_dir()
+            {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                plugin_data_dirs.insert(name, directory_bytes(&path));
+            }
+        }
+    }
+
+    FilesystemScan {
+        config_bytes,
+        client_state_bytes,
+        updates_cache_bytes,
+        updates_cache_files,
+        worktrees_total_bytes,
+        worktrees_reclaimable_bytes,
+        worktree_count,
+        worktree_orphan_count,
+        plugin_data_dirs,
+    }
+}
+
+fn assemble_overview(
+    root_path: &Path,
+    db: &DatabaseStorageStats,
+    ckpt: &maka_event_log::root_store::CheckpointStorageOverview,
+    agent: &AgentStorageSummary,
+    fs_scan: &FilesystemScan,
+) -> StorageOverview {
+    let runtime_total_bytes = db
+        .db_bytes
+        .saturating_add(db.wal_bytes)
+        .saturating_add(db.shm_bytes);
+
+    let mut search_index_bytes = 0u64;
+    let mut memory_bytes = 0u64;
+    let mut plugin_table_bytes = 0u64;
+    let mut checkpoint_table_bytes = 0u64;
+    let mut conversation_table_bytes = 0u64;
+    let mut system_table_bytes = 0u64;
+
+    for (name, bytes) in &db.table_bytes {
+        if name == "contents" || name.starts_with("sqlite_autoindex_contents") {
+            continue;
+        }
+        if is_search_index_table(name) {
+            search_index_bytes = search_index_bytes.saturating_add(*bytes);
+        } else if is_memory_table(name) {
+            memory_bytes = memory_bytes.saturating_add(*bytes);
+        } else if is_plugin_table(name) {
+            plugin_table_bytes = plugin_table_bytes.saturating_add(*bytes);
+        } else if is_checkpoint_table(name) {
+            checkpoint_table_bytes = checkpoint_table_bytes.saturating_add(*bytes);
+        } else if is_conversation_table(name) {
+            conversation_table_bytes = conversation_table_bytes.saturating_add(*bytes);
+        } else {
+            system_table_bytes = system_table_bytes.saturating_add(*bytes);
+        }
+    }
+
+    let packages_content_bytes: u64 = db.installed_packages.iter().map(|p| p.content_bytes).sum();
+    let plugin_kv_bytes: u64 = db.plugin_data_by_package.iter().map(|p| p.bytes).sum();
+
+    let (plugins, orphan_plugin_dir_bytes) = build_plugin_items(db, &fs_scan.plugin_data_dirs);
+    let plugin_dirs_total: u64 = fs_scan.plugin_data_dirs.values().sum();
+
+    let contents_allocated = agent
+        .total_session_unique_bytes
+        .saturating_add(packages_content_bytes)
+        .saturating_add(db.operation_content_bytes);
+    let unattributed_contents = db.contents_total_bytes.saturating_sub(contents_allocated);
+
+    let conversations_bytes = agent
+        .total_session_unique_bytes
+        .saturating_add(conversation_table_bytes);
+    let worktrees_bytes = fs_scan.worktrees_total_bytes;
+    let checkpoints_bytes = ckpt.total_bytes.saturating_add(checkpoint_table_bytes);
+    let search_memory_bytes = search_index_bytes.saturating_add(memory_bytes);
+    let plugins_bytes = packages_content_bytes
+        .saturating_add(if db.dbstat_available {
+            plugin_table_bytes
+        } else {
+            plugin_kv_bytes
+        })
+        .saturating_add(plugin_dirs_total);
+
+    let total_bytes = runtime_total_bytes
+        .saturating_add(fs_scan.config_bytes)
+        .saturating_add(fs_scan.client_state_bytes)
+        .saturating_add(fs_scan.updates_cache_bytes)
+        .saturating_add(worktrees_bytes)
+        .saturating_add(ckpt.total_bytes)
+        .saturating_add(plugin_dirs_total);
+
+    let non_system_sum = conversations_bytes
+        .saturating_add(worktrees_bytes)
+        .saturating_add(checkpoints_bytes)
+        .saturating_add(search_memory_bytes)
+        .saturating_add(plugins_bytes);
+    let system_bytes = total_bytes.saturating_sub(non_system_sum).max(
+        fs_scan
+            .config_bytes
+            .saturating_add(fs_scan.client_state_bytes)
+            .saturating_add(fs_scan.updates_cache_bytes)
+            .saturating_add(db.freelist_bytes)
+            .saturating_add(db.wal_bytes)
+            .saturating_add(system_table_bytes)
+            .saturating_add(unattributed_contents),
+    );
+    let final_total_bytes = non_system_sum.saturating_add(system_bytes);
+
+    let archived_sessions_count = agent.sessions.iter().filter(|s| s.archived).count() as u64;
+    let archived_reclaimable: u64 = agent
+        .sessions
+        .iter()
+        .filter(|s| s.archived && !s.working)
+        .map(|s| s.reclaimable_bytes)
+        .sum();
+
+    let db_reclaimable_bytes = db.freelist_bytes.saturating_add(db.wal_bytes);
+    let system_reclaimable_bytes = db_reclaimable_bytes.saturating_add(fs_scan.updates_cache_bytes);
+
+    let reclaimable_safe_bytes = db_reclaimable_bytes
+        .saturating_add(fs_scan.updates_cache_bytes)
+        .saturating_add(ckpt.orphan_bytes)
+        .saturating_add(fs_scan.worktrees_reclaimable_bytes)
+        .saturating_add(orphan_plugin_dir_bytes);
+
+    let categories = vec![
+        CategorySummary {
+            id: CategoryId::Conversations,
+            bytes: conversations_bytes,
+            reclaimable_bytes: archived_reclaimable,
+            item_count: agent.sessions.len() as u64,
+            secondary_count: archived_sessions_count,
+            warning: false,
+        },
+        CategorySummary {
+            id: CategoryId::Worktrees,
+            bytes: worktrees_bytes,
+            reclaimable_bytes: fs_scan.worktrees_reclaimable_bytes,
+            item_count: fs_scan.worktree_count,
+            secondary_count: fs_scan.worktree_orphan_count,
+            warning: fs_scan.worktree_orphan_count > 0 || worktrees_bytes >= WORKTREE_WARNING_BYTES,
+        },
+        CategorySummary {
+            id: CategoryId::Checkpoints,
+            bytes: checkpoints_bytes,
+            reclaimable_bytes: ckpt.orphan_bytes,
+            item_count: ckpt.sessions.len() as u64,
+            secondary_count: ckpt.orphan_session_count,
+            warning: ckpt.orphan_bytes >= 64 * 1024 * 1024,
+        },
+        CategorySummary {
+            id: CategoryId::SearchMemory,
+            bytes: search_memory_bytes,
+            reclaimable_bytes: 0,
+            item_count: agent.memory_entry_count,
+            secondary_count: 0,
+            warning: false,
+        },
+        CategorySummary {
+            id: CategoryId::Plugins,
+            bytes: plugins_bytes,
+            reclaimable_bytes: orphan_plugin_dir_bytes,
+            item_count: plugins.len() as u64,
+            secondary_count: plugins.iter().filter(|p| p.orphaned).count() as u64,
+            warning: orphan_plugin_dir_bytes > 0,
+        },
+        CategorySummary {
+            id: CategoryId::System,
+            bytes: system_bytes,
+            reclaimable_bytes: system_reclaimable_bytes,
+            item_count: fs_scan.updates_cache_files,
+            secondary_count: db.pending_content_releases,
+            warning: false,
+        },
+    ];
+
+    StorageOverview {
+        state_root_path: root_path.display().to_string(),
+        total_bytes: final_total_bytes,
+        reclaimable_safe_bytes,
+        categories,
+        details: OverviewDetails {
+            artifact_bytes: agent.artifact_unique_bytes,
+            imported_snapshot_bytes: agent.imported_snapshot_unique_bytes,
+            shared_content_bytes: agent.shared_content_bytes,
+            search_index_bytes,
+            memory_bytes,
+            memory_entry_count: agent.memory_entry_count,
+            database_bytes: runtime_total_bytes,
+            database_wal_bytes: db.wal_bytes,
+            database_freelist_bytes: db.freelist_bytes,
+            pending_content_releases: db.pending_content_releases,
+            dbstat_available: db.dbstat_available,
+            config_bytes: fs_scan.config_bytes,
+            client_state_bytes: fs_scan.client_state_bytes,
+            updates_cache_bytes: fs_scan.updates_cache_bytes,
+            updates_cache_files: fs_scan.updates_cache_files,
+            checkpoint_orphan_bytes: ckpt.orphan_bytes,
+            checkpoint_orphan_objects: ckpt.orphan_object_count,
+            checkpoint_orphan_sessions: ckpt.orphan_session_count,
+            checkpoint_active_operations: ckpt.active_operation_count,
+            worktree_orphan_count: fs_scan.worktree_orphan_count,
+            plugins,
+        },
+    }
+}
+
+fn build_plugin_items(
+    db: &DatabaseStorageStats,
+    plugin_data_dirs: &BTreeMap<String, u64>,
+) -> (Vec<PluginStorageItem>, u64) {
+    let mut by_package: BTreeMap<String, PluginStorageItem> = BTreeMap::new();
+    let mut known_dir_hashes: HashMap<String, String> = HashMap::new();
+
+    for pkg in &db.installed_packages {
+        let hash = plugin_dir_hash(&pkg.package_id, &PluginScope::Profile);
+        known_dir_hashes.insert(hash, pkg.package_id.clone());
+        by_package.insert(
+            pkg.package_id.clone(),
+            PluginStorageItem {
+                package_id: pkg.package_id.clone(),
+                installed: true,
+                active: pkg.active,
+                versions: pkg.versions,
+                package_bytes: pkg.content_bytes,
+                kv_bytes: 0,
+                dir_bytes: 0,
+                total_bytes: pkg.content_bytes,
+                orphaned: false,
+                dir_name: None,
+            },
+        );
+    }
+
+    for kv in &db.plugin_data_by_package {
+        let hash = plugin_dir_hash(&kv.package_id, &PluginScope::Profile);
+        known_dir_hashes
+            .entry(hash)
+            .or_insert_with(|| kv.package_id.clone());
+        let entry = by_package
+            .entry(kv.package_id.clone())
+            .or_insert_with(|| PluginStorageItem {
+                package_id: kv.package_id.clone(),
+                installed: false,
+                active: false,
+                versions: 0,
+                package_bytes: 0,
+                kv_bytes: 0,
+                dir_bytes: 0,
+                total_bytes: 0,
+                orphaned: false,
+                dir_name: None,
+            });
+        entry.kv_bytes = entry.kv_bytes.saturating_add(kv.bytes);
+    }
+
+    let mut orphan_dir_bytes = 0u64;
+    for (dir_name, dir_bytes) in plugin_data_dirs {
+        if let Some(pkg_id) = known_dir_hashes.get(dir_name) {
+            if let Some(item) = by_package.get_mut(pkg_id) {
+                item.dir_bytes = item.dir_bytes.saturating_add(*dir_bytes);
+                item.dir_name = Some(dir_name.clone());
+                if !item.installed && item.kv_bytes == 0 {
+                    item.orphaned = true;
+                    orphan_dir_bytes = orphan_dir_bytes.saturating_add(*dir_bytes);
+                }
+            }
+        } else {
+            orphan_dir_bytes = orphan_dir_bytes.saturating_add(*dir_bytes);
+            by_package.insert(
+                format!("orphan:{dir_name}"),
+                PluginStorageItem {
+                    package_id: dir_name.clone(),
+                    installed: false,
+                    active: false,
+                    versions: 0,
+                    package_bytes: 0,
+                    kv_bytes: 0,
+                    dir_bytes: *dir_bytes,
+                    total_bytes: *dir_bytes,
+                    orphaned: true,
+                    dir_name: Some(dir_name.clone()),
+                },
+            );
+        }
+    }
+
+    let mut list: Vec<PluginStorageItem> = by_package
+        .into_values()
+        .map(|mut item| {
+            item.total_bytes = item
+                .package_bytes
+                .saturating_add(item.kv_bytes)
+                .saturating_add(item.dir_bytes);
+            item
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.orphaned
+            .cmp(&a.orphaned)
+            .then_with(|| b.total_bytes.cmp(&a.total_bytes))
+            .then_with(|| a.package_id.cmp(&b.package_id))
+    });
+    (list, orphan_dir_bytes)
+}
+
+async fn find_orphan_plugin_dirs(
+    root_path: &Path,
+    db: &DatabaseStorageStats,
+) -> Result<HashSet<String>, String> {
+    let root_clone = root_path.to_owned();
+    let dirs = tokio::task::spawn_blocking(move || {
+        let mut map = BTreeMap::new();
+        if let Ok(entries) = fs::read_dir(root_clone.join("plugin-data")) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = fs::symlink_metadata(entry.path())
+                    && meta.file_type().is_dir()
+                {
+                    map.insert(
+                        entry.file_name().to_string_lossy().into_owned(),
+                        directory_bytes(&entry.path()),
+                    );
+                }
+            }
+        }
+        map
+    })
+    .await
+    .map_err(|_| "settings_storage_cleanup_failed")?;
+
+    let (items, _) = build_plugin_items(db, &dirs);
+    Ok(items
+        .into_iter()
+        .filter(|item| item.orphaned)
+        .filter_map(|item| item.dir_name)
+        .collect())
+}
+
+fn plugin_dir_hash(package_id: &str, scope: &PluginScope) -> String {
+    let identity =
+        serde_json::to_vec(&(package_id, scope)).expect("plugin namespace serialization");
+    hex::encode(Sha256::digest(identity))
+}
+
+fn map_allocations_by_dir_id(
+    allocations: &[WorktreeAllocationRecord],
+) -> HashMap<String, (&WorktreeAllocationRecord, StoredWorktreeAllocation)> {
+    let mut map = HashMap::new();
+    for rec in allocations {
+        let Ok(parsed) =
+            serde_json::from_value::<StoredWorktreeAllocation>(rec.allocation_json.clone())
+        else {
+            continue;
+        };
+        if let Some(dir_id) = parsed
+            .binding
+            .directory()
+            .parent()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+        {
+            map.insert(dir_id, (rec, parsed));
+        }
+    }
+    map
+}
+
+fn classify_worktree(
+    alloc_by_id: &HashMap<String, (&WorktreeAllocationRecord, StoredWorktreeAllocation)>,
+    id: &str,
+    retired: bool,
+) -> WorktreeStatus {
+    if retired {
+        return WorktreeStatus::Retired;
+    }
+    match alloc_by_id.get(id) {
+        Some((rec, _)) if rec.session_working => WorktreeStatus::Working,
+        Some((rec, _)) if rec.session_exists => WorktreeStatus::Idle,
+        _ => WorktreeStatus::Orphan,
+    }
+}
+
+fn inspect_worktrees(root_path: &Path, allocations: &[WorktreeAllocationRecord]) -> WorktreesPage {
+    let wt_root = root_path.join("subagent-worktrees");
+    let alloc_by_id = map_allocations_by_dir_id(allocations);
+    let mut items = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut clean_reclaimable_bytes = 0u64;
+
+    if let Ok(entries) = fs::read_dir(&wt_root) {
+        for entry in entries.flatten() {
+            let alloc_dir = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&alloc_dir) else {
+                continue;
+            };
+            if !meta.file_type().is_dir() {
+                continue;
+            }
+            let id = entry.file_name().to_string_lossy().into_owned();
+            let bytes = directory_bytes(&alloc_dir);
+            let retired = alloc_dir.join("retired").is_file();
+            let status = classify_worktree(&alloc_by_id, &id, retired);
+            let checkout_dir = alloc_dir.join("worktree");
+            let (branch, dirty, locked) = inspect_git_worktree_state(&checkout_dir);
+
+            let (session_id, session_title, source_path) = match alloc_by_id.get(&id) {
+                Some((rec, parsed)) => (
+                    Some(parsed.session.clone()),
+                    rec.session_title.clone(),
+                    Some(parsed.path.clone()),
+                ),
+                None => (None, None, None),
+            };
+            let removable = status != WorktreeStatus::Working;
+            total_bytes = total_bytes.saturating_add(bytes);
+            if removable && !dirty {
+                clean_reclaimable_bytes = clean_reclaimable_bytes.saturating_add(bytes);
+            }
+            items.push(WorktreeItem {
+                id,
+                session_id,
+                session_title,
+                source_path,
+                branch,
+                bytes,
+                status,
+                dirty,
+                locked,
+                removable,
+            });
+        }
+    }
+
+    items.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.id.cmp(&b.id)));
+
+    WorktreesPage {
+        total_bytes,
+        clean_reclaimable_bytes,
+        items,
+    }
+}
+
+fn is_worktree_dirty(worktree_dir: &Path) -> bool {
+    if !worktree_dir.is_dir() {
+        return false;
+    }
+    std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree_dir)
+        .args(["status", "--porcelain"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| !o.stdout.is_empty())
+}
+
+fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, bool, bool) {
+    if !worktree_dir.is_dir() {
+        return (None, false, false);
+    }
+    let branch = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree_dir)
+        .args(["rev-parse", "--abbrev-ref", "HEAD"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let dirty = is_worktree_dirty(worktree_dir);
+
+    let git_dir_path = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree_dir)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let locked = git_dir_path
+        .as_deref()
+        .is_some_and(|dir| dir.join("locked").exists());
+
+    (branch, dirty, locked)
+}
+
+async fn remove_worktrees(
+    log: &RootStore,
+    root_path: &Path,
+    allocations: &[WorktreeAllocationRecord],
+    ids: &[String],
+    allow_dirty: bool,
+) -> Result<CleanupResult, String> {
+    let requested: HashSet<String> = ids
+        .iter()
+        .filter(|id| is_safe_single_component(id))
+        .cloned()
+        .collect();
+    if requested.is_empty() {
+        return Ok(CleanupResult {
+            reclaimed_bytes: 0,
+            removed_items: 0,
+            skipped_items: 0,
+        });
+    }
+
+    let root_clone = root_path.to_owned();
+    let allocs_clone = allocations.to_vec();
+    let (reclaimed_bytes, removed_items, skipped_items, keys_to_delete) =
+        tokio::task::spawn_blocking(move || {
+            let wt_root = root_clone.join("subagent-worktrees");
+            let alloc_by_id = map_allocations_by_dir_id(&allocs_clone);
+            let mut reclaimed = 0u64;
+            let mut removed = 0u64;
+            let mut skipped = 0u64;
+            let mut deleted_keys = Vec::new();
+
+            for id in requested {
+                let alloc_dir = wt_root.join(&id);
+                let Ok(meta) = fs::symlink_metadata(&alloc_dir) else {
+                    continue;
+                };
+                if !meta.file_type().is_dir() {
+                    continue;
+                }
+                let retired = alloc_dir.join("retired").is_file();
+                let status = classify_worktree(&alloc_by_id, &id, retired);
+                if status == WorktreeStatus::Working {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                let checkout_dir = alloc_dir.join("worktree");
+                let (_, dirty, _) = inspect_git_worktree_state(&checkout_dir);
+                if dirty && !allow_dirty {
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+
+                let before = directory_bytes(&alloc_dir);
+                let ok = if let Some((rec, parsed)) = alloc_by_id.get(&id) {
+                    let removed_via_engine = Worktrees::open(&wt_root)
+                        .and_then(|engine| engine.remove(&parsed.binding))
+                        .is_ok();
+                    if removed_via_engine {
+                        let _ = fs::remove_dir_all(&alloc_dir);
+                        deleted_keys.push(rec.plugin_data_key.clone());
+                        true
+                    } else if !checkout_dir.exists() || retired {
+                        let res = fs::remove_dir_all(&alloc_dir).is_ok();
+                        if res {
+                            deleted_keys.push(rec.plugin_data_key.clone());
+                        }
+                        res
+                    } else {
+                        false
+                    }
+                } else {
+                    prune_untracked_worktree(&checkout_dir);
+                    fs::remove_dir_all(&alloc_dir).is_ok()
+                };
+
+                if ok {
+                    let after = directory_bytes(&alloc_dir);
+                    reclaimed = reclaimed.saturating_add(before.saturating_sub(after));
+                    removed = removed.saturating_add(1);
+                } else {
+                    skipped = skipped.saturating_add(1);
+                }
+            }
+
+            (reclaimed, removed, skipped, deleted_keys)
+        })
+        .await
+        .map_err(|_| "settings_storage_cleanup_failed")?;
+
+    if !keys_to_delete.is_empty()
+        && let Ok(namespace) = Namespace::new(AGENT_PACKAGE_ID, PluginScope::Profile)
+    {
+        let mut mutations = Vec::new();
+        for key in keys_to_delete {
+            if let Ok(Some(record)) = log.plugin_data(&namespace, &key).await {
+                mutations.push(Mutation {
+                    key,
+                    expected_revision: Some(record.revision),
+                    data: Data::Deleted,
+                });
+            }
+        }
+        if !mutations.is_empty() {
+            let _ = log.plugin_data_batch(&namespace, mutations).await;
+        }
+    }
+
+    Ok(CleanupResult {
+        reclaimed_bytes,
+        removed_items,
+        skipped_items,
+    })
+}
+
+fn prune_untracked_worktree(worktree_dir: &Path) {
+    if !worktree_dir.is_dir() {
+        return;
+    }
+    if let Ok(out) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree_dir)
+        .args(["rev-parse", "--git-dir"])
+        .output()
+        && out.status.success()
+    {
+        let admin = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
+        let lock_file = admin.join("locked");
+        if lock_file.is_file() {
+            let _ = fs::remove_file(&lock_file);
+        }
+        if admin
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|n| n == "worktrees")
+        {
+            let _ = fs::remove_dir_all(&admin);
+        }
+    }
+}
+
+fn scan_updates_cache(dir: &Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_file() {
+            bytes = bytes.saturating_add(meta.len());
+            files = files.saturating_add(1);
+        } else if meta.file_type().is_dir() {
+            bytes = bytes.saturating_add(directory_bytes(&path));
+            files = files.saturating_add(1);
+        }
+    }
+    (bytes, files)
+}
+
+fn clean_updates_cache() -> (u64, u64) {
+    let dir = std::env::temp_dir().join("maka-updates");
+    let cutoff = SystemTime::now()
+        .checked_sub(UPDATES_SAFETY_WINDOW)
+        .unwrap_or(UNIX_EPOCH);
+    let mut bytes = 0u64;
+    let mut removed = 0u64;
+    let Ok(entries) = fs::read_dir(&dir) else {
+        return (0, 0);
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let is_old = meta.modified().ok().is_some_and(|mtime| mtime <= cutoff);
+        if !is_old {
+            continue;
+        }
+        if meta.file_type().is_file() {
+            let len = meta.len();
+            if fs::remove_file(&path).is_ok() {
+                bytes = bytes.saturating_add(len);
+                removed = removed.saturating_add(1);
+            }
+        } else if meta.file_type().is_dir() {
+            let len = directory_bytes(&path);
+            if fs::remove_dir_all(&path).is_ok() {
+                bytes = bytes.saturating_add(len);
+                removed = removed.saturating_add(1);
+            }
+        }
+    }
+    (bytes, removed)
+}
+
+fn remove_plugin_data_subdir(root_path: &Path, dir_name: &str) -> Option<u64> {
+    if !is_safe_single_component(dir_name) {
+        return None;
+    }
+    let target = root_path.join("plugin-data").join(dir_name);
+    let meta = fs::symlink_metadata(&target).ok()?;
+    if !meta.file_type().is_dir() {
+        return None;
+    }
+    let bytes = directory_bytes(&target);
+    fs::remove_dir_all(&target).ok()?;
+    Some(bytes)
+}
+
+fn regular_file_bytes(path: &Path) -> u64 {
+    fs::symlink_metadata(path)
+        .ok()
+        .filter(|meta| meta.file_type().is_file())
+        .map(|meta| meta.len())
+        .unwrap_or(0)
+}
+
+fn directory_bytes(root: &Path) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return 0;
+    };
+    if !meta.file_type().is_dir() {
+        return if meta.file_type().is_file() {
+            meta.len()
+        } else {
+            0
+        };
+    }
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(m) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if m.file_type().is_file() {
+                total = total.saturating_add(m.len());
+            } else if m.file_type().is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+    total
+}
+
+fn is_safe_single_component(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+}
+
+fn is_search_index_table(name: &str) -> bool {
+    name.starts_with("agent_recall_")
+        || name.starts_with("agent_memory_search")
+        || name.starts_with("agent_room_search")
+}
+
+fn is_memory_table(name: &str) -> bool {
+    name.starts_with("agent_memor") && !name.starts_with("agent_memory_search")
+}
+
+fn is_plugin_table(name: &str) -> bool {
+    name.starts_with("application_package")
+        || name.starts_with("application_source")
+        || name.starts_with("application_deployment")
+        || name.starts_with("plugin_data")
+        || name.starts_with("plugin_session")
+}
+
+fn is_checkpoint_table(name: &str) -> bool {
+    name.starts_with("history_checkpoint_") || name.starts_with("checkpoint_")
+}
+
+fn is_conversation_table(name: &str) -> bool {
+    name.starts_with("agent_") || name.starts_with("session_") || name.starts_with("shell_runs")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use maka_event_log::{
+        ROOT_MIGRATIONS, StoreError,
+        migration::Migration,
+        root::{RootNamespaces, RootOwner},
+        writeback::{Notification, Prepared, Statement},
+    };
+    use serde_json::json;
+    use std::sync::Arc;
+
+    struct SeedStorage;
+    impl Statement for SeedStorage {
+        type Value = ();
+        type Output = ();
+        fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+            let shared_payload =
+                serde_json::to_vec(&json!({ "blob": "S".repeat(16_384) })).unwrap();
+            let active_payload =
+                serde_json::to_vec(&json!({ "blob": "A".repeat(20_480) })).unwrap();
+            let arch_payload = serde_json::to_vec(&json!({ "blob": "B".repeat(32_768) })).unwrap();
+            tx.execute(
+                "INSERT INTO contents(id, content_sha256, payload) VALUES(1, 'sha_shared', ?1)",
+                [&shared_payload],
+            )?;
+            tx.execute(
+                "INSERT INTO contents(id, content_sha256, payload) VALUES(2, 'sha_active_only', ?1)",
+                [&active_payload],
+            )?;
+            tx.execute(
+                "INSERT INTO contents(id, content_sha256, payload) VALUES(3, 'sha_arch_only', ?1)",
+                [&arch_payload],
+            )?;
+            let cfg_active = serde_json::to_string(
+                &json!({ "title": "Active Chat", "workspace": { "path": "/repo/alpha" } }),
+            )
+            .unwrap();
+            let cfg_arch = serde_json::to_string(
+                &json!({ "title": "Old Archived", "workspace": { "path": "/repo/beta" } }),
+            )
+            .unwrap();
+            tx.execute(
+                "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                 VALUES('s-active', 'fp1', 2, 1000, 2000, 0, ?1)",
+                [&cfg_active],
+            )?;
+            tx.execute(
+                "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                 VALUES('s-arch', 'fp2', 3, 1000, 1500, 1, ?1)",
+                [&cfg_arch],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
+                 VALUES('r1', 1, 'owner', 's-active', 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
+                 VALUES('r2', 1, 'owner', 's-arch', 1)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_artifacts(session, artifact, owner, record_json, content_id)
+                 VALUES('s-active', 'art1', 'owner', '{}', 2)",
+                [],
+            )?;
+            tx.execute(
+                "INSERT INTO agent_artifacts(session, artifact, owner, record_json, content_id)
+                 VALUES('s-arch', 'art2', 'owner', '{}', 3)",
+                [],
+            )?;
+            Ok(Prepared {
+                value: (),
+                changed: true,
+                notification: Notification::default(),
+            })
+        }
+        fn committed(_: ()) {}
+        fn isolated_rejection(_: &StoreError) -> bool {
+            false
+        }
+    }
+
+    async fn open_agent_root() -> (tempfile::TempDir, RootStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let root_path = dir.path().join("root");
+        let namespaces = RootNamespaces {
+            ownership: dir.path().join("owners"),
+            control: dir.path().join("control"),
+        };
+        let owner = Arc::new(RootOwner::create(&root_path, &namespaces).unwrap());
+        let mut migrations: Vec<Migration> = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        migrations.sort_by_key(|m| m.version);
+        let store = RootStore::open(owner, &migrations).await.unwrap();
+        (dir, store)
+    }
+
+    #[tokio::test]
+    async fn storage_overview_drilldown_and_safe_cleanup_enforce_real_boundaries() {
+        let (_dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+
+        let writer = store.data_writer().unwrap();
+        writer.write(SeedStorage).await.unwrap();
+
+        let orphan_plugin_dir = root_path.join("plugin-data").join("deadbeef00112233");
+        fs::create_dir_all(&orphan_plugin_dir).unwrap();
+        fs::write(orphan_plugin_dir.join("cache.bin"), vec![1u8; 24_576]).unwrap();
+
+        let orphan_wt_dir = root_path.join("subagent-worktrees").join("orphan-wt-1");
+        fs::create_dir_all(&orphan_wt_dir).unwrap();
+        fs::write(orphan_wt_dir.join("blob.bin"), vec![2u8; 40_960]).unwrap();
+
+        let ov_val = overview(&store, json!({})).await.unwrap();
+        let ov: StorageOverview = serde_json::from_value(ov_val).unwrap();
+        assert!(ov.details.dbstat_available);
+        let sum: u64 = ov.categories.iter().map(|c| c.bytes).sum();
+        assert_eq!(sum, ov.total_bytes);
+        assert!(ov.reclaimable_safe_bytes >= 24_576 + 40_960);
+        assert!(ov.details.shared_content_bytes >= 16_384);
+        assert_eq!(ov.details.worktree_orphan_count, 1);
+
+        let sess_val = sessions(&store, json!({ "filter": "all", "query": "" }))
+            .await
+            .unwrap();
+        let sess: SessionsPage = serde_json::from_value(sess_val).unwrap();
+        assert_eq!(sess.total_count, 2);
+        assert_eq!(sess.archived_count, 1);
+        let arch = sess
+            .items
+            .iter()
+            .find(|s| s.session_id == "s-arch")
+            .unwrap();
+        assert!(arch.reclaimable_bytes >= 32_768);
+        assert!(arch.referenced_bytes >= arch.reclaimable_bytes + 16_384);
+
+        let arch_only: SessionsPage = serde_json::from_value(
+            sessions(&store, json!({ "filter": "archived", "query": "beta" }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(arch_only.items.len(), 1);
+        assert_eq!(arch_only.items[0].session_id, "s-arch");
+
+        let wt_page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(wt_page.items.len(), 1);
+        assert_eq!(wt_page.items[0].status, WorktreeStatus::Orphan);
+        assert!(wt_page.items[0].removable);
+
+        let protected_err = cleanup(
+            &store,
+            json!({ "action": { "kind": "remove_orphan_plugin_dir", "dirName": "not-existing-protected" } }),
+        )
+        .await;
+        assert!(protected_err.is_err());
+
+        let clean_val = cleanup(
+            &store,
+            json!({
+                "action": {
+                    "kind": "reclaim_safe",
+                    "targets": ["clean_worktrees", "orphan_plugin_data", "database"]
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let clean_res: CleanupResult = serde_json::from_value(clean_val).unwrap();
+        assert!(clean_res.reclaimed_bytes >= 24_576 + 40_960);
+        assert!(!orphan_plugin_dir.exists());
+        assert!(!orphan_wt_dir.exists());
+
+        store.close().await.unwrap();
+    }
+}

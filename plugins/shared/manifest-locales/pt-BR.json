@@ -101,6 +101,7 @@
   "title.Reset interface scale to 100%": "Redefinir escala da interface para 100%",
   "title.Resume a conversation": "Retomar uma conversa",
   "title.Return to the newest messages": "Voltar às mensagens mais recentes",
+  "title.Roles": "Papéis",
   "title.Screenshot": "Captura de tela",
   "title.Scroll the whole conversation": "Rolar toda a conversa",
   "title.Search files": "Buscar arquivos",
@@ -111,10 +112,10 @@
   "title.Skills": "Habilidades",
   "title.Start a conversation in another folder": "Iniciar uma conversa em outra pasta",
   "title.Stop": "Parar",
+  "title.Storage": "Armazenamento",
   "title.Summarize context for the next request": "Resumir o contexto para a próxima solicitação",
   "title.System permissions": "Permissões do sistema",
   "title.Text Snippets": "Trechos de texto",
   "title.Web search": "Pesquisa na web",
-  "title.Your persistent Bot conversation, created on first use": "Sua conversa persistente com o Bot, criada no primeiro uso",
-  "title.Roles": "Papéis"
+  "title.Your persistent Bot conversation, created on first use": "Sua conversa persistente com o Bot, criada no primeiro uso"
 }
