@@ -198,12 +198,13 @@ impl Shell {
                     });
                 });
         }
-        let status_runtime = config.runtime.clone().or_else(|| {
+        let host_runtime = config.runtime.clone().or_else(|| {
             self.updater
                 .as_ref()
                 .map(|updater| updater.runtime().clone())
         });
-        crate::status_items::register(&config.host, status_runtime);
+        crate::status_items::register(&config.host, host_runtime.clone());
+        crate::system_metrics::register(&config.host, host_runtime);
         *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.host.clone());
         config
     }
