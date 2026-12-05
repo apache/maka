@@ -55,6 +55,7 @@ import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
 import { rememberInput, historyAtSelection } from './quick-input-history';
+import { openQuickToolSettings, openQuickToolSurface } from './quick-tool-host';
 import {
   GlobalShortcut,
   Window,
@@ -852,7 +853,7 @@ export function Launcher(props: {
     const ticket = ++menuRequest;
     menuOpen.set(open);
     if (!open) {
-      refocus();
+      if (props.page() === null) refocus();
       return;
     }
     const row = rows()[selected()];
@@ -901,6 +902,13 @@ export function Launcher(props: {
   effect(() => {
     if (!confirm()) return;
     cleanup(keymap.bind('escape', () => confirm.set(null), { when: 'always' }));
+  });
+  effect(() => {
+    if (props.page() === null) return;
+    untracked(() => {
+      setMenu(false);
+      confirm.set(null);
+    });
   });
   effect(() => {
     props.overlay.set(Boolean(confirm()) || menuOpen() || composing());
@@ -1806,6 +1814,22 @@ export function QuickLauncher(
       creating = false;
     }
   };
+  const clearSurface = () => {
+    listenOnOpen.set(null);
+    editor.set(null);
+    reading.set(false);
+    failure.set(null);
+    page.set(null);
+  };
+  const surfaceHost = {
+    enabled: quick.enabled,
+    opened: props.opened,
+    conversing: props.conversing,
+    close: props.close,
+    show: () => show(null),
+    clearSurface,
+    batch,
+  };
   const toolView = (tool: UiContributionRef) => {
     cleanup(() => {
       const remaining = new Map(handles());
@@ -1824,10 +1848,12 @@ export function QuickLauncher(
               await dictationPreferences.initialize();
               if (!quick.toolEnabled(tool)) return;
               if (dictationPreferences.enabled()) show(null, 'manual');
-              else {
-                show(null);
-                page.set(tool);
-              }
+              else
+                await openQuickToolSurface(
+                  surfaceHost,
+                  () => quick.toolEnabled(tool) && quick.page(tool) !== undefined,
+                  () => page.set(tool),
+                );
             },
           }
         : {}),
@@ -1878,6 +1904,14 @@ export function QuickLauncher(
             } satisfies ConversationLauncher,
           }
         : {}),
+      openSettings: () => {
+        void openQuickToolSettings(tool, {
+          ...surfaceHost,
+          hasPage: (target) =>
+            quick.enabled() && quick.toolEnabled(target) && quick.page(target) !== undefined,
+          setPage: (target) => page.set(target),
+        });
+      },
       openSystemPermissions: props.openSystemPermissions,
       editText: (next) => editor.set(next),
       enter: (id, text) => {
