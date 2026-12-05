@@ -29,6 +29,7 @@ export type Grant =
   | 'disk'
   | 'files';
 type Microphone = 'granted' | 'denied' | 'notDetermined' | 'restricted' | 'unknown';
+export type DesktopGrantState = 'missing' | 'effective' | 'pendingRestart';
 export type DesktopStatus =
   | { supported: false }
   | {
@@ -38,14 +39,14 @@ export type DesktopStatus =
       bundlePath?: string | null;
       canRestart: boolean;
       microphone: Microphone;
-      accessibility: boolean;
-      screen_recording: boolean;
+      accessibility: DesktopGrantState;
+      screen_recording: DesktopGrantState;
     };
 export type HostStatus = { local: boolean; status: Output<'agent', 'hostPermissions'> };
 export type Subject = 'desktop' | 'host';
 type Action = 'open' | 'request' | 'restart' | 'end';
 type GuidedGrant = 'accessibility' | 'screen_recording';
-export type Observation = HostStatus['status']['grants'][number]['state'];
+export type Observation = HostStatus['status']['grants'][number]['state'] | DesktopGrantState;
 interface Client {
   cancelMicrophoneRequest(): void;
   observePermissionSetting(subject: Subject, grant: GuidedGrant): Promise<Observation | null>;
@@ -111,7 +112,6 @@ export function createPermissionSettings(client: Client) {
   let active = false;
   let generation = 0;
   let observation = 0;
-  const restartHint = signal<GuidedGrant | null>(null);
   let guide: {
     subject: Subject;
     grant: GuidedGrant;
@@ -145,23 +145,34 @@ export function createPermissionSettings(client: Client) {
         }
         if (target.subject === 'desktop') {
           const d = desktop();
-          if (d?.supported) desktop.set({ ...d, [target.grant]: state === 'effective' });
-          if (state === 'effective') restartHint.set(null);
+          if (
+            d?.supported &&
+            (state === 'missing' || state === 'effective' || state === 'pendingRestart')
+          ) {
+            desktop.set({ ...d, [target.grant]: state });
+          }
         } else {
           const h = host();
           if (!h?.local) {
             stopGuide();
             return;
           }
-          host.set({
-            ...h,
-            status: {
-              ...h.status,
-              grants: h.status.grants.map((g) => (g.grant === target.grant ? { ...g, state } : g)),
-            },
-          });
+          if (state === 'missing' || state === 'effective' || state === 'pendingHost') {
+            host.set({
+              ...h,
+              status: {
+                ...h.status,
+                grants: h.status.grants.map((g) =>
+                  g.grant === target.grant ? { ...g, state } : g,
+                ),
+              },
+            });
+          }
         }
-        if (target.awaitingGrant && state === 'effective') {
+        if (
+          target.awaitingGrant &&
+          (state === 'effective' || (target.subject === 'desktop' && state === 'pendingRestart'))
+        ) {
           stopGuide();
           return;
         }
@@ -210,8 +221,6 @@ export function createPermissionSettings(client: Client) {
     ]);
     if (token !== observation) return;
     const d = desktop();
-    const hint = restartHint();
-    if (hint && d?.supported && d[hint]) restartHint.set(null);
     if (
       guide?.subject === 'host' &&
       (!host()?.local ||
@@ -219,7 +228,12 @@ export function createPermissionSettings(client: Client) {
           host()?.status.grants.some((g) => g.grant === guide?.grant && g.state === 'effective')))
     )
       stopGuide();
-    if (guide?.subject === 'desktop' && guide.awaitingGrant && d?.supported && d[guide.grant])
+    if (
+      guide?.subject === 'desktop' &&
+      guide.awaitingGrant &&
+      d?.supported &&
+      (d[guide.grant] === 'effective' || d[guide.grant] === 'pendingRestart')
+    )
       stopGuide();
   }
   async function act(subject: Subject, action: Action, grant: Grant) {
@@ -229,17 +243,20 @@ export function createPermissionSettings(client: Client) {
     if (subject === 'desktop' && !d?.supported) return;
     if (
       action === 'restart' &&
-      (subject !== 'desktop' || restartHint() !== grant || !d?.supported || !d.canRestart)
+      (subject !== 'desktop' ||
+        !d?.supported ||
+        !d.canRestart ||
+        (grant !== 'accessibility' && grant !== 'screen_recording') ||
+        d[grant] !== 'pendingRestart')
     )
       return;
     if (action === 'open' || action === 'request') {
       nextStep.set(null);
       stopGuide();
-      restartHint.set(null);
       if (grant === 'screen_recording' || grant === 'accessibility') {
         const effective =
           subject === 'desktop'
-            ? d?.supported && d[grant]
+            ? d?.supported && d[grant] === 'effective'
             : host()?.status.grants.find((g) => g.grant === grant)?.state === 'effective';
         guide = {
           subject,
@@ -260,14 +277,6 @@ export function createPermissionSettings(client: Client) {
       await client.performPermissionSetting(subject, action, grant);
       if (token !== generation) return;
       if (subject === 'host' && action === 'request') nextStep.set(grant);
-      if (
-        subject === 'desktop' &&
-        action === 'open' &&
-        grant === 'screen_recording' &&
-        d?.supported &&
-        !d.screen_recording
-      )
-        restartHint.set(grant);
       if (guide && (action === 'open' || action === 'request')) poll(guide);
     } catch (e) {
       if (token === generation && (action === 'open' || action === 'request')) stopGuide();
@@ -293,7 +302,6 @@ export function createPermissionSettings(client: Client) {
   }
   return {
     desktop,
-    restartHint,
     reveal,
     nextStep,
     host,
@@ -313,7 +321,6 @@ export function createPermissionSettings(client: Client) {
       microphonePending = false;
       nextStep.set(null);
       stopGuide();
-      restartHint.set(null);
       generation++;
       observation++;
       desktop.set(null);

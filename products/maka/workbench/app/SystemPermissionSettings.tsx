@@ -124,22 +124,26 @@ export function SystemPermissionSettings({
   const host = () => owner.host()?.status;
   const row = (subject: Subject, grant: Exclude<Grant, 'notifications'>, purpose: MessageKey) => {
     const file = grant === 'files' || grant === 'disk';
+    const desktopState = () =>
+      subject === 'desktop' && (grant === 'accessibility' || grant === 'screen_recording')
+        ? desktop()?.[grant]
+        : undefined;
     const value = () =>
       subject === 'host'
         ? host()?.grants.find((g) => g.grant === grant)?.state === 'effective'
         : grant === 'files' || grant === 'disk'
           ? undefined
-          : desktop()?.[grant];
+          : grant === 'microphone'
+            ? desktop()?.microphone
+            : desktopState() === 'effective';
     const local = () => subject === 'desktop' || !!owner.host()?.local;
     const pendingHost = () =>
       subject === 'host' &&
       host()?.grants.some((g) => g.grant === grant && g.state === 'pendingHost');
+    const pendingDesktop = () => desktopState() === 'pendingRestart';
+    const pending = () => pendingHost() || pendingDesktop();
     const blocked = () => value() === 'denied' || value() === 'restricted';
-    const showRestart = () =>
-      subject === 'desktop' &&
-      owner.restartHint() === grant &&
-      value() === false &&
-      desktop()?.canRestart;
+    const showRestart = () => pendingDesktop() && !!desktop()?.canRestart;
     const requestable = () => value() === false || value() === 'notDetermined';
     return (
       <SettingsRow
@@ -166,9 +170,14 @@ export function SystemPermissionSettings({
                 )}
               </Text>
             </If>
-            <If when={subject === 'desktop' && owner.restartHint() === grant && value() === false}>
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>
-                {tr('permissionGuide.restartHint', { application: desktop()!.application })}
+            <If when={pendingDesktop()}>
+              <Text style={{ ...captionTextStyle, color: C.warning }}>
+                {tr(
+                  desktop()?.canRestart ? 'permissionGuide.restartHint' : 'permissionGuide.pending',
+                  {
+                    application: desktop()!.application,
+                  },
+                )}
               </Text>
             </If>
           </>
@@ -176,7 +185,7 @@ export function SystemPermissionSettings({
         trailing={
           <View class="flex-row items-center gap-1" style={{ flexShrink: 0 }}>
             <View class="items-end justify-center" style={{ minWidth: 56, minHeight: 32 }}>
-              <If when={!pendingHost() && !file && (!local() || !requestable())}>
+              <If when={!pending() && !file && (!local() || !requestable())}>
                 <Text
                   style={{
                     ...captionTextStyle,
@@ -193,34 +202,32 @@ export function SystemPermissionSettings({
                   {tr(statusLabel(value()))}
                 </Text>
               </If>
-              <If when={pendingHost()}>
+              <If when={pendingHost() || (pendingDesktop() && !showRestart())}>
                 <SettingsButton
                   label={tr('permissionGuide.recheck')}
                   disabled={owner.busy()}
                   onPress={() => void owner.refresh()}
                 />
               </If>
-              <If when={local() && !pendingHost()}>
-                <If when={showRestart()}>
-                  <SettingsButton
-                    label={tr('permissionGuide.restart', { application: desktop()!.application })}
-                    disabled={owner.busy()}
-                    onPress={() => void owner.act('desktop', 'restart', grant)}
-                  />
-                </If>
-                <If when={!file && requestable() && !showRestart()}>
-                  <SettingsButton
-                    label={tr('Allow')}
-                    accessibilityLabel={tr('Allow') + ' · ' + tr(names[grant])}
-                    tone="primary"
-                    disabled={owner.busy()}
-                    onPress={() => void owner.act(subject, 'request', grant)}
-                  />
-                </If>
+              <If when={showRestart()}>
+                <SettingsButton
+                  label={tr('permissionGuide.restart', { application: desktop()!.application })}
+                  disabled={owner.busy()}
+                  onPress={() => void owner.act('desktop', 'restart', grant)}
+                />
+              </If>
+              <If when={local() && !pending() && !file && requestable()}>
+                <SettingsButton
+                  label={tr('Allow')}
+                  accessibilityLabel={tr('Allow') + ' · ' + tr(names[grant])}
+                  tone="primary"
+                  disabled={owner.busy()}
+                  onPress={() => void owner.act(subject, 'request', grant)}
+                />
               </If>
             </View>
             <View class="items-end justify-center" style={{ minHeight: 32 }}>
-              <If when={local() && !pendingHost()}>
+              <If when={local() && !pending()}>
                 <SettingsButton
                   label={(file ? tr('permissionSettings.go') : tr('Settings')) + ' ↗'}
                   tone={blocked() ? 'primary' : file ? undefined : 'quiet'}

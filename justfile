@@ -36,6 +36,11 @@ run *args: setup
 build *args: setup
     node scripts/rust/build-cli.mjs "$@"
 
+# Create a local macOS code-signing certificate so rebuilds keep privacy grants.
+[group('Development')]
+setup-dev-signing:
+    node scripts/rust/setup-dev-signing.mjs
+
 # Export the selected plugins using the lightweight NSH compiler.
 [group('Development')]
 product *args: setup
