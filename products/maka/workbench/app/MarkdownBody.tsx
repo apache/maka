@@ -38,7 +38,6 @@ import {
   C,
   isDark,
   lineWidth,
-  monoFontFamily,
   radius,
   readingTextStyle,
   secondaryTextStyle,
@@ -308,23 +307,14 @@ export function MarkdownBody(props: {
                         // A reply's sections step down from the heading size to the body's.
                         heading1: {
                           fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.heading,
-                          ...(props.compact || platform.idiom === 'terminal'
-                            ? {}
-                            : { lineHeight: 28, letterSpacing: -0.35 }),
                         },
                         heading2: {
                           fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.title,
-                          ...(props.compact || platform.idiom === 'terminal'
-                            ? {}
-                            : { lineHeight: 24, letterSpacing: -0.2 }),
                         },
                         heading3: {
                           fontSize: props.compact
                             ? secondaryTextStyle.fontSize
                             : fontSizes.subtitle,
-                          ...(props.compact || platform.idiom === 'terminal'
-                            ? {}
-                            : { lineHeight: 22, letterSpacing: -0.1 }),
                         },
                         heading4: {
                           fontSize: props.compact ? secondaryTextStyle.fontSize : fontSizes.body,
@@ -339,17 +329,7 @@ export function MarkdownBody(props: {
                         link: { color: C.accentText },
                         mark: { textDecorationColor: C.accentText },
                         activeMark: { color: C.accentText, textDecorationColor: C.accentText },
-                        code: {
-                          color: color(),
-                          fontFamily: monoFontFamily,
-                          ...(platform.idiom === 'terminal'
-                            ? {}
-                            : {
-                                fontSize: props.compact ? fontSizes.small : fontSizes.secondary,
-                              }),
-                          backgroundColor: C.card,
-                          borderRadius: radius(5),
-                        },
+                        code: { color: color(), backgroundColor: C.card, borderRadius: radius(4) },
                         ...codeBlockStyles(color(), props.compact ? 8 : 12),
                         // On the desktop a table is framed as a code block is and ruled only
                         // between rows: each body cell draws the line above it and the header
@@ -360,7 +340,7 @@ export function MarkdownBody(props: {
                           : {
                               tableGrid: {
                                 borderWidth: lineWidth(),
-                                borderColor: C.lineSoft,
+                                borderColor: C.line,
                                 borderRadius: props.compact ? radius(8) : radius(12),
                               },
                             }),

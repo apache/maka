@@ -54,15 +54,12 @@ import {
   lineWidth,
   menuDetailTextStyle,
   menuRowStyle,
-  monoFontFamily,
   PILL,
-  popupEnterMotion,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
   raisedShadow,
-  rowFocusStyle,
   sheetStyle,
   stateLayer,
   textTooltip,
@@ -461,7 +458,7 @@ function renderSettingsRow(
         ...(hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }),
         ...interactiveTransition(),
       }}
-      focusVisibleStyle={rowFocusStyle()}
+      focusVisibleStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <If when={props.line !== false}>
@@ -632,7 +629,6 @@ export function SettingsSelect(props: {
         offset={4}
         margin={8}
         align="end"
-        {...popupEnterMotion('down')}
         popupStyle={{
           ...floatingStyle(),
           minWidth: 200,
@@ -904,13 +900,15 @@ export function SettingsSearch(props: {
     );
   }
   const focused = signal(false);
+  let input: InputRef | undefined;
   return (
     <View
+      onPress={() => input?.focus()}
       style={{
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        height: props.contained ? 30 : 34,
+        height: props.contained ? 28 : 32,
         paddingHorizontal: 10,
         backgroundColor: focused() ? C.background : props.contained ? C.panel : C.surface,
         borderWidth: lineWidth(),
@@ -923,7 +921,10 @@ export function SettingsSearch(props: {
     >
       <Icon name="search" size={14} color={focused() ? C.text : C.muted} />
       <Input
-        ref={props.ref}
+        ref={(node) => {
+          input = node;
+          props.ref?.(node);
+        }}
         accessibilityLabel={props.label}
         autoFocus={props.autoFocus}
         placeholder={`${props.label}…`}
@@ -1213,7 +1214,7 @@ export function SettingsTextArea(props: {
   const text = () => ({
     ...inputTextStyle,
     lineHeight,
-    ...(props.monospace ? { fontFamily: monoFontFamily, fontSize: fontSizes.secondary } : {}),
+    ...(props.monospace ? { fontFamily: 'monospace', fontSize: fontSizes.secondary } : {}),
   });
   return (
     <View style={{ gap: 4, padding: inset }}>

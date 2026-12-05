@@ -363,19 +363,6 @@ export const interactiveTransition = () =>
         transitionDuration: durations.fast,
         transitionTimingFunction: 'ease-out',
       };
-/** Crisp entrance props for floating menus and popovers; instant on terminal or Reduce Motion. */
-export const popupEnterMotion = (direction: 'up' | 'down' = 'down') =>
-  platform.idiom === 'terminal' || reduceMotion()
-    ? {}
-    : {
-        enter: {
-          opacity: 0,
-          translateY: direction === 'up' ? 4 : -4,
-          scale: 0.985,
-          duration: durations.fast,
-          easing: 'ease-out' as const,
-        },
-      };
 
 // Cells have a fixed 16-point row; native pixels retain the prose leading.
 export const bodyTextStyle = {
@@ -401,14 +388,8 @@ export const inputTextStyle = {
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
 export const captionTextStyle = { fontSize: fontSizes.secondary, lineHeight: 16 };
-/** Platform monospace stack: prefers Cascadia Mono / JetBrains Mono on Windows desktop over
- * legacy Courier New fallback. */
-export const monoFontFamily =
-  platform.os === 'windows' && platform.idiom !== 'terminal'
-    ? '"Cascadia Mono", "JetBrains Mono", Consolas, monospace'
-    : 'monospace';
 export const codeTextStyle = {
-  fontFamily: monoFontFamily,
+  fontFamily: 'monospace',
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
@@ -534,13 +515,6 @@ export const quietFocusStyle = () =>
         outlineColor: focusRingColor(),
         outlineOffset: -2,
       };
-/** Keyboard focus on a full-bleed row inside a rounded `overflow: 'hidden'` card (such as
- * `SettingsSection`): a subtle accent tint fills flush against the card's clipped corners instead
- * of drawing a square outline sliced at the card's rounded edges. */
-export const rowFocusStyle = () =>
-  platform.idiom === 'terminal'
-    ? { backgroundColor: C.raised }
-    : { backgroundColor: `${C.accent.slice(0, 7)}${isDark() ? '24' : '16'}` };
 export const quietHoverStyle = () => ({ backgroundColor: stateLayer('hover') });
 /** Keyboard focus on an `action` button: a ring outside it in the accent, the fill and its label
  * unchanged, so focus reads apart from hover and never costs the label contrast. */
@@ -615,7 +589,7 @@ export const raisedControlStyle = () =>
     ? { backgroundColor: C.raised }
     : {
         backgroundColor: C.sheet,
-        boxShadow: `inset 0 0 0 1px ${ink(0.07)}, 0 1px 1.5px ${isDark() ? '#00000040' : ink(0.05)}`,
+        boxShadow: `inset 0 1px 0 ${isDark() ? '#ffffff11' : '#ffffff'}, inset 0 0 0 1px ${ink(0.07)}, 0 1px 2px ${isDark() ? '#0000004d' : ink(0.06)}`,
       };
 /** The radius of anything pressed: buttons, chips, pickers and fields are pills. */
 export const PILL = 999;
@@ -1008,13 +982,6 @@ export function Disclosure(props: {
         style={{
           ...controlStyle(),
           ...interactiveTransition(),
-          ...(platform.idiom === 'terminal'
-            ? {}
-            : {
-                minHeight: 30,
-                paddingVertical: 5,
-                borderRadius: radius(8),
-              }),
           paddingHorizontal: disclosureInset(props.terminalInset ?? 0),
           flex: 1,
           minWidth: 0,

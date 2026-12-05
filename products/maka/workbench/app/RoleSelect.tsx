@@ -38,7 +38,6 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
-  popupEnterMotion,
   radius,
   textTooltip,
   stateLayer,
@@ -228,7 +227,6 @@ export function RoleSelect(props: {
         }
       }}
       placement="top"
-      {...popupEnterMotion('up')}
       align="start"
       offset={6}
       margin={8}

@@ -93,12 +93,12 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   connections: 'cpu',
   roles: 'bot',
   skills: 'book',
-  mcp: 'plug',
+  mcp: 'link',
   'web-search': 'search',
   network: 'globe',
-  'remote-access': 'remote',
-  plugins: 'puzzle',
-  marketplace: 'store',
+  'remote-access': 'inspector',
+  plugins: 'app',
+  marketplace: 'archive',
   'system-permissions': 'shield',
   [quickToolsSettings]: 'command',
 };
@@ -690,7 +690,7 @@ export function ModelSettings(props: {
                 style={{
                   ...iconButton(),
                   ...interactiveTransition(),
-                  marginLeft: terminal ? 0 : -12,
+                  marginLeft: terminal ? 0 : -8,
                 }}
               >
                 <Icon name="back" color={C.secondary} />

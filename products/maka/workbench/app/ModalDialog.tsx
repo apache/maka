@@ -19,10 +19,7 @@
 
 import {
   cleanup,
-  createAnimatedValue,
-  Easing,
   platform,
-  reduceMotion,
   signal,
   Text,
   untracked,
@@ -34,16 +31,7 @@ import {
 } from 'nsh';
 import { Dialog } from 'nsh/base';
 import { dialogTop } from './chrome';
-import {
-  C,
-  dialogElevation,
-  durations,
-  easeOut,
-  lineWidth,
-  radius,
-  fontSizes,
-  fontWeights,
-} from './ui';
+import { C, dialogElevation, lineWidth, radius, fontSizes, fontWeights } from './ui';
 
 const OPEN_MODAL_SURFACES_KEY = Symbol.for('maka.workbench.openModalSurfaces');
 type GlobalWithOpenModals = typeof globalThis & { [OPEN_MODAL_SURFACES_KEY]?: Signal<number> };
@@ -70,21 +58,6 @@ export function WindowDialog(props: Parameters<typeof Dialog>[0]) {
 
 const WIDTHS = { alert: 400, form: 520, editor: 720 } as const;
 
-/** Crisp entrance motion for dialog cards; instant under Reduce Motion or terminal idiom. */
-export function useDialogEntrance(fromY = 6): ViewStyle {
-  if (platform.idiom === 'terminal' || reduceMotion()) return {};
-  const p = createAnimatedValue(0);
-  void p.timing(1, { duration: durations.fast, easing: Easing.bezier(...easeOut) });
-  cleanup(() => p.stop());
-  return {
-    opacity: p,
-    transform: [
-      { translateY: p.interpolate({ inputRange: [0, 1], outputRange: [fromY, 0] }) },
-      { scale: p.interpolate({ inputRange: [0, 1], outputRange: [0.975, 1] }) },
-    ],
-  };
-}
-
 /**
  * A modal over the window: the scrim and the card every dialog shares. The
  * card keeps `surface`, the fill its controls' `raised` and `background` are
@@ -107,7 +80,6 @@ export function ModalDialog(props: {
   outside?: JSX.Element;
   children: JSX.Element;
 }) {
-  const entrance = useDialogEntrance(props.launcher ? -4 : 6);
   return (
     <WindowDialog
       animation="none"
@@ -140,7 +112,6 @@ export function ModalDialog(props: {
           padding: 16,
           gap: 16,
           ...dialogCardStyle(),
-          ...entrance,
           ...props.style,
         }}
       >
@@ -165,31 +136,18 @@ export const dialogCardStyle = () => ({
 });
 
 /** The decision and its object as the title; `detail` adds only what changes it. */
-export function DialogHeader(props: {
-  title: string;
-  icon?: JSX.Element;
-  detail?: string;
-  wrapTitle?: boolean;
-}) {
-  const title = (
-    <Text
-      role="header"
-      style={[
-        { ...textStyle, fontWeight: fontWeights.semibold, color: C.text, flexShrink: 1 },
-        props.wrapTitle ? undefined : { numberOfLines: 2 },
-      ]}
-    >
-      {props.title}
-    </Text>
-  );
+export function DialogHeader(props: { title: string; detail?: string; wrapTitle?: boolean }) {
   return (
     <View style={{ gap: 8 }}>
-      <If when={props.icon} else={title}>
-        <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-          {props.icon}
-          {title}
-        </View>
-      </If>
+      <Text
+        role="header"
+        style={[
+          { ...textStyle, fontWeight: fontWeights.semibold, color: C.text },
+          props.wrapTitle ? undefined : { numberOfLines: 2 },
+        ]}
+      >
+        {props.title}
+      </Text>
       <If when={props.detail}>
         <Text style={{ ...textStyle, color: C.secondary }}>{props.detail}</Text>
       </If>
