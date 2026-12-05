@@ -224,6 +224,62 @@ export interface UiStatusItems {
   onScroll(listener: (event: UiStatusItemScrollEvent) => void): () => void;
 }
 
+export interface UiCpuMetrics {
+  readonly user: number;
+  readonly system: number;
+  readonly idle: number;
+  readonly nice: number;
+  readonly tickWrapBits: number;
+}
+
+export interface UiMemoryMetrics {
+  readonly totalBytes: number;
+  /**
+   * Used memory in bytes matching macOS Activity Monitor:
+   * `(internalBytes - purgeableBytes) + wiredBytes + compressedBytes`.
+   */
+  readonly usedBytes: number;
+  readonly activeBytes: number;
+  readonly internalBytes: number;
+  readonly purgeableBytes: number;
+  readonly wiredBytes: number;
+  readonly compressedBytes: number;
+  readonly pageSizeBytes: number;
+}
+
+export interface UiDiskMetrics {
+  readonly mountPath: string;
+  readonly totalBytes: number;
+  readonly availableBytes: number;
+  readonly usedBytes: number;
+}
+
+export interface UiBatteryMetrics {
+  readonly percent: number;
+  readonly currentCapacity: number;
+  readonly maxCapacity: number;
+  readonly isCharging: boolean;
+  readonly isCharged: boolean;
+  readonly powerSource: 'ac' | 'battery' | 'unknown';
+  /** Estimated minutes until empty; only populated while discharging. */
+  readonly timeToEmptyMinutes: number | null;
+  /** Estimated minutes until full charge; only populated while charging. */
+  readonly timeToFullMinutes: number | null;
+}
+
+export interface UiSystemMetricsSnapshot {
+  readonly supported: boolean;
+  readonly platform: string;
+  readonly cpu: UiCpuMetrics | null;
+  readonly memory: UiMemoryMetrics | null;
+  readonly disk: UiDiskMetrics | null;
+  readonly battery: UiBatteryMetrics | null;
+}
+
+export interface UiSystemMetrics {
+  snapshot(): Promise<UiSystemMetricsSnapshot>;
+}
+
 /**
  * Optional desktop-shell capabilities exposed to UI plugins when running
  * inside a desktop host environment.
@@ -235,6 +291,8 @@ export interface UiDesktop {
    * and `capabilities.host = ["*"]`).
    */
   readonly statusItems?: UiStatusItems;
+  /** Stateless pull-only read-only desktop system metrics snapshot. */
+  readonly systemMetrics?: UiSystemMetrics;
 }
 
 export interface UiContext<Host = UiHost, Element = unknown> {

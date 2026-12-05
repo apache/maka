@@ -61,6 +61,8 @@ mod shell;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod status_items;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod system_metrics;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod updater;
 #[cfg(windows)]
 mod wsl_stdio;
