@@ -4869,6 +4869,14 @@ impl DriverModel {
                             }
                         } else {
                             let parts = canonical_parts_for(&state, &view, attempt).await?;
+                            // Cancellation is not provider evidence. Defer nonempty accepted
+                            // prefixes to cold reconciliation, which applies the crash-recovery
+                            // continuation proofs.
+                            if matches!(error, RunError::Model(maka_model::ModelError::Cancelled))
+                                && !parts.is_empty()
+                            {
+                                return Ok(());
+                            }
                             if let RunError::Model(failure) = &error
                                 && let Some(evidence) = codex_switch::fallback_recovery(
                                     &context_evidence, &request, failure, &view.attempts[&attempt],
