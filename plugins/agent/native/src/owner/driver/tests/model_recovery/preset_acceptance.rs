@@ -142,6 +142,101 @@ fn text_messages(request: &Value) -> String {
         .join("\n")
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn responses_completed_part_persists_during_steady_tool_argument_stream() -> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let mut provider = Provider::start().await?;
+    let outcome = AssertUnwindSafe(async {
+        let base = rig.directory.path().to_path_buf();
+        let mut boot = bootstrap(&base, provider.server.base_url(), true).await?;
+        boot.replay = true;
+        attach(&mut rig, &boot).await?;
+        let client = rig.client.as_ref().unwrap();
+        let model = model(client, &provider.server.base_url(), true).await?;
+        let session = create(client, &base, &model, None).await?;
+        let id = session["id"].as_str().unwrap();
+        let sent = call(
+            client,
+            "agent",
+            "send",
+            json!({"sessionId":id,"message":"Stream a completed part, then tool arguments."}),
+        )
+        .await?;
+        assert_eq!(sent["kind"], "queued", "{sent}");
+        let (_, reply) = provider.next().await?;
+        tokio::time::pause();
+        let padding = "x".repeat(240);
+        let code = format!("text('done');//{padding}");
+        reply.send_plan(
+            TurnPlan::new()
+                .with_response_id("steady-tool-arguments")
+                .push_text("Completed before the tool call.")
+                .push_flush()
+                .push(TurnEvent::ToolCall(
+                    maka_mock_ai::ToolCallSpec::new("steady-call", "exec", json!({"code": code}))
+                        .with_chunk_chars(1),
+                ))
+                .with_usage(Usage::new(50, 10))
+                .finish(FinishReason::ToolCalls)
+                .with_chunk_delay_ms(10),
+        );
+
+        let pump = |duration| async move {
+            tokio::time::advance(duration).await;
+            for _ in 0..20 {
+                tokio::task::yield_now().await;
+            }
+        };
+        let owner = rig
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .ok_or("owner missing")?;
+        let run: RunId = {
+            let mut run = None;
+            for _ in 0..100 {
+                let observed = call(client, "agent", "observe", json!({"sessionId":id})).await?;
+                if observed["run"]["runId"].is_string() {
+                    run = Some(serde_json::from_value(observed["run"]["runId"].clone())?);
+                    break;
+                }
+                pump(Duration::from_millis(1)).await;
+            }
+            run.ok_or("model run did not start")?
+        };
+        let mut persisted = false;
+        for _ in 0..12 {
+            pump(Duration::from_millis(5)).await;
+            let view = owner.durable.frontier(run).await?;
+            if view
+                .attempts
+                .values()
+                .any(|attempt| attempt.observed > 0 && attempt.closed.is_none())
+            {
+                persisted = true;
+                break;
+            }
+        }
+        assert!(
+            persisted,
+            "completed Responses part stayed buffered while tool arguments streamed"
+        );
+        tokio::time::resume();
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    })
+    .catch_unwind()
+    .await;
+    drop(provider);
+    let cleanup = rig.finish().await;
+    assert!(cleanup.is_empty(), "{cleanup:?}");
+    match outcome {
+        Ok(result) => result?,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn image_input_uses_the_model_vision_declaration() -> TestResult<()> {
     use base64::Engine as _;
