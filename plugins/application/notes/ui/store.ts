@@ -126,22 +126,67 @@ export interface PendingNoteDraft {
   readonly saveError: string | null;
 }
 
+interface RootDraftBucket {
+  draftVersionCounter: number;
+  readonly pendingDrafts: Map<string, PendingNoteDraft>;
+  readonly discardedThrough: Map<string, number>;
+  readonly rememberedTabDocs: Map<string, { readonly params: unknown; readonly doc: unknown }>;
+}
+
+function createRootDraftBucket(): RootDraftBucket {
+  return {
+    draftVersionCounter: 0,
+    pendingDrafts: new Map(),
+    discardedThrough: new Map(),
+    rememberedTabDocs: new Map(),
+  };
+}
+
+// Keyed by authoritative Host rootId so drafts & remembered tabs survive Root switches
+// on Web while remaining strictly isolated across distinct Roots.
+const draftBucketsByRoot = new Map<string, RootDraftBucket>();
+
 export function createPersonalNotesStore(host: Host) {
   const notes = signal<readonly PersonalNote[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
   const assetDataUriCache = new Map<string, string>();
   const assetPlaybackUrlCache = new Map<string, string>();
-  let draftVersionCounter = 0;
-  const pendingDrafts = new Map<string, PendingNoteDraft>();
-  const rememberedTabDocs = new Map<string, { readonly params: unknown; readonly doc: unknown }>();
+  let bucket: RootDraftBucket = createRootDraftBucket();
+  let boundRootId: string | null = null;
   const watchers = new Set<(event: NotesWatchEvent) => void>();
   let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
   let watchStarted = false;
 
+  const bindRootBucket = (rootId: string | null | undefined) => {
+    if (!rootId || rootId === boundRootId) return;
+    let target = draftBucketsByRoot.get(rootId);
+    if (!target) {
+      target = createRootDraftBucket();
+      draftBucketsByRoot.set(rootId, target);
+    }
+    if (boundRootId === null) {
+      target.draftVersionCounter = Math.max(target.draftVersionCounter, bucket.draftVersionCounter);
+      for (const [k, v] of bucket.pendingDrafts) {
+        const cur = target.pendingDrafts.get(k);
+        if (!cur || cur.version <= v.version) target.pendingDrafts.set(k, v);
+      }
+      for (const [k, v] of bucket.discardedThrough) {
+        const cur = target.discardedThrough.get(k) ?? 0;
+        if (v > cur) target.discardedThrough.set(k, v);
+      }
+      for (const [k, v] of bucket.rememberedTabDocs) {
+        target.rememberedTabDocs.set(k, v);
+      }
+    }
+    bucket = target;
+    boundRootId = rootId;
+  };
+
   const refresh = async (): Promise<readonly PersonalNote[]> => {
     try {
       const res = await host.query('notes', 'list', {});
+      bindRootBucket(res?.rootId);
       const list = (res?.notes ?? []).map((s) => {
         const cached = contentCache.get(s.id);
         return summaryToPersonal(
@@ -344,28 +389,41 @@ export function createPersonalNotesStore(host: Host) {
   };
 
   const nextDraftVersion = (): number => {
-    draftVersionCounter += 1;
-    return draftVersionCounter;
+    bucket.draftVersionCounter += 1;
+    return bucket.draftVersionCounter;
   };
 
-  const getPendingDraft = (key: string): PendingNoteDraft | undefined => pendingDrafts.get(key);
+  const getPendingDraft = (key: string): PendingNoteDraft | undefined =>
+    bucket.pendingDrafts.get(key);
 
   const putPendingDraft = (key: string, draft: PendingNoteDraft) => {
-    const existing = pendingDrafts.get(key);
+    const floor = bucket.discardedThrough.get(key) ?? 0;
+    if (draft.version <= floor) return;
+    const existing = bucket.pendingDrafts.get(key);
     if (!existing || existing.version <= draft.version) {
-      pendingDrafts.set(key, draft);
+      bucket.pendingDrafts.set(key, draft);
     }
   };
 
   const clearPendingDraft = (key: string, upToVersion?: number) => {
-    if (upToVersion === undefined) {
-      pendingDrafts.delete(key);
-      return;
+    const floor = upToVersion ?? nextDraftVersion();
+    const prevFloor = bucket.discardedThrough.get(key) ?? 0;
+    if (floor > prevFloor) bucket.discardedThrough.set(key, floor);
+    const existing = bucket.pendingDrafts.get(key);
+    if (existing && (upToVersion === undefined || existing.version <= upToVersion)) {
+      bucket.pendingDrafts.delete(key);
     }
-    const existing = pendingDrafts.get(key);
-    if (existing && existing.version <= upToVersion) {
-      pendingDrafts.delete(key);
-    }
+  };
+
+  const getRememberedTabDoc = (tabKey: string) => bucket.rememberedTabDocs.get(tabKey);
+  const setRememberedTabDoc = (
+    tabKey: string,
+    entry: { readonly params: unknown; readonly doc: unknown },
+  ) => {
+    bucket.rememberedTabDocs.set(tabKey, entry);
+  };
+  const deleteRememberedTabDoc = (tabKey: string) => {
+    bucket.rememberedTabDocs.delete(tabKey);
   };
 
   return {
@@ -388,7 +446,9 @@ export function createPersonalNotesStore(host: Host) {
     getPendingDraft,
     putPendingDraft,
     clearPendingDraft,
-    rememberedTabDocs,
+    getRememberedTabDoc,
+    setRememberedTabDoc,
+    deleteRememberedTabDoc,
   };
 }
 

@@ -92,6 +92,8 @@ pub struct ListInput {
 #[schemars(rename = "NotesListOutput")]
 pub struct ListOutput {
     pub notes: Vec<NoteSummary>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]

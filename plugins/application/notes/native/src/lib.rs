@@ -262,9 +262,12 @@ impl NotesStore {
         let dir = self.notes_dir.clone();
         let cache = self.summary_cache.clone();
         let query = input.query.map(|q| q.trim().to_lowercase());
-        tokio::task::spawn_blocking(move || list_sync(&dir, &cache, query.as_deref()))
-            .await
-            .map_err(|_| "notes_list_join_failed".to_owned())?
+        let mut out =
+            tokio::task::spawn_blocking(move || list_sync(&dir, &cache, query.as_deref()))
+                .await
+                .map_err(|_| "notes_list_join_failed".to_owned())??;
+        out.root_id = Some(self.root_id.clone());
+        Ok(out)
     }
 
     async fn read(&self, id: &str) -> Result<ReadOutput, String> {
@@ -698,7 +701,10 @@ fn list_sync(
             .cmp(&a.updated_at)
             .then_with(|| a.id.cmp(&b.id))
     });
-    Ok(ListOutput { notes })
+    Ok(ListOutput {
+        notes,
+        root_id: None,
+    })
 }
 
 fn decode_percent_uri_path(raw: &str) -> String {

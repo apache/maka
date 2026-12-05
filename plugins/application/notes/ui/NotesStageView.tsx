@@ -202,6 +202,7 @@ export function NotesStageView(props: {
   let lastSlashKeyCount = -1;
   let lastWikiKeyCount = -1;
   let switchSeq = 0;
+  let pendingOpenDoc: RememberedTabDoc | null = null;
 
   const quoteToSession = (
     quote: QuoteRef,
@@ -785,17 +786,10 @@ export function NotesStageView(props: {
     if (!(await flushSave())) return;
     if (!alive) return;
     const seq = ++switchSeq;
-    stopWatch();
+    pendingOpenDoc = { kind: 'workspace', target };
     loading.set(true);
     saveError.set(null);
-    incomingReview.set(null);
-    paintReviewDecorations(null);
-    pendingExternalText = null;
-    docMode.set('workspace');
-    viewMode.set('doc');
-    activePersonalId.set(null);
-    personalRevision.set(null);
-    workspaceTarget.set(target);
+    let loadedOk = false;
     try {
       const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
       try {
@@ -805,32 +799,42 @@ export function NotesStageView(props: {
           const raw = view.rows.originalText();
           const docKey = workspaceDocKey(target);
           const draft = store.getPendingDraft(docKey);
+          const restoreDraft = Boolean(draft && draft.markdown.trimEnd() !== raw.trimEnd());
+          const markdownToLoad = restoreDraft ? draft!.markdown : raw;
+          await loadMarkdownIntoEditor(markdownToLoad, seq, restoreDraft);
+          if (!alive || seq !== switchSeq) return;
+          stopWatch();
+          pendingOpenDoc = null;
+          pendingExternalText = null;
+          viewMode.set('doc');
+          docMode.set('workspace');
+          activePersonalId.set(null);
+          personalRevision.set(null);
+          workspaceTarget.set(target);
           diskText.set(raw);
-          if (draft && draft.markdown.trimEnd() !== raw.trimEnd()) {
+          incomingReview.set(null);
+          paintReviewDecorations(null);
+          if (restoreDraft && draft) {
             workspaceVersion.set(draft.baseVersion ?? view.version);
-            await loadMarkdownIntoEditor(draft.markdown, seq, true);
-            if (alive && seq === switchSeq) {
-              editSeq = draft.version;
-              dirty.set(true);
-              saveError.set(draft.saveError);
-              if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== view.version)) {
-                const diff = computeIncomingDiffHighlights(
-                  editor.getJSON() as RichDocNode,
-                  draft.markdown,
-                  raw,
-                );
-                incomingReview.set({ text: raw, version: view.version, diff });
-                paintReviewDecorations(diff);
-              }
-              publishMetaAndContext();
+            editSeq = draft.version;
+            dirty.set(true);
+            saveError.set(draft.saveError);
+            if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== view.version)) {
+              const diff = computeIncomingDiffHighlights(
+                editor.getJSON() as RichDocNode,
+                draft.markdown,
+                raw,
+              );
+              incomingReview.set({ text: raw, version: view.version, diff });
+              paintReviewDecorations(diff);
             }
           } else {
             if (draft) store.clearPendingDraft(docKey, draft.version);
             workspaceVersion.set(view.version);
             dirty.set(false);
-            await loadMarkdownIntoEditor(raw, seq);
-            if (alive && seq === switchSeq) publishMetaAndContext();
           }
+          loadedOk = true;
+          publishMetaAndContext();
         } else if (view.kind === 'absent') {
           saveError.set(`File not found: ${target.title}`);
         } else {
@@ -840,7 +844,7 @@ export function NotesStageView(props: {
         await sub.close().catch(() => undefined);
       }
 
-      if (!alive || seq !== switchSeq) return;
+      if (!loadedOk || !alive || seq !== switchSeq) return;
       void (async () => {
         try {
           const watched = await host.subscribe('agent', 'watchFiles', {
@@ -877,7 +881,10 @@ export function NotesStageView(props: {
         saveError.set(reason instanceof Error ? reason.message : 'Unable to read Markdown file.');
       }
     } finally {
-      if (alive && seq === switchSeq) loading.set(false);
+      if (alive && seq === switchSeq) {
+        pendingOpenDoc = null;
+        loading.set(false);
+      }
     }
   };
 
@@ -885,22 +892,15 @@ export function NotesStageView(props: {
     if (!(await flushSave())) return;
     if (!alive) return;
     const seq = ++switchSeq;
-    stopWatch();
+    pendingOpenDoc = id ? { kind: 'personal', id } : null;
     loading.set(true);
-    docMode.set('personal');
-    viewMode.set('doc');
-    if (id) activePersonalId.set(id);
-    workspaceTarget.set(null);
-    workspaceVersion.set(null);
     saveError.set(null);
-    incomingReview.set(null);
-    paintReviewDecorations(null);
-    pendingExternalText = null;
     try {
       let targetId = id ?? store.notes()[0]?.id;
       let content: string;
       let revision: string;
       if (targetId) {
+        pendingOpenDoc = { kind: 'personal', id: targetId };
         const doc = await store.readNote(targetId);
         if (!alive || seq !== switchSeq) return;
         if (doc) {
@@ -921,41 +921,52 @@ export function NotesStageView(props: {
         content = created.content ?? '# Untitled\n\n';
         revision = created.revision;
       }
-      activePersonalId.set(targetId);
       const docKey = personalDocKey(targetId);
       const draft = store.getPendingDraft(docKey);
+      const restoreDraft = Boolean(draft && draft.markdown.trimEnd() !== content.trimEnd());
+      const markdownToLoad = restoreDraft ? draft!.markdown : content;
+      await loadMarkdownIntoEditor(markdownToLoad, seq, restoreDraft);
+      if (!alive || seq !== switchSeq) return;
+      stopWatch();
+      pendingOpenDoc = null;
+      pendingExternalText = null;
+      viewMode.set('doc');
+      docMode.set('personal');
+      workspaceTarget.set(null);
+      workspaceVersion.set(null);
+      activePersonalId.set(targetId);
       diskText.set(content);
-      if (draft && draft.markdown.trimEnd() !== content.trimEnd()) {
+      incomingReview.set(null);
+      paintReviewDecorations(null);
+      if (restoreDraft && draft) {
         personalRevision.set(draft.baseVersion ?? revision);
-        await loadMarkdownIntoEditor(draft.markdown, seq, true);
-        if (alive && seq === switchSeq) {
-          editSeq = draft.version;
-          dirty.set(true);
-          saveError.set(draft.saveError);
-          if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== revision)) {
-            const diff = computeIncomingDiffHighlights(
-              editor.getJSON() as RichDocNode,
-              draft.markdown,
-              content,
-            );
-            incomingReview.set({ text: content, version: revision, diff });
-            paintReviewDecorations(diff);
-          }
-          publishMetaAndContext();
+        editSeq = draft.version;
+        dirty.set(true);
+        saveError.set(draft.saveError);
+        if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== revision)) {
+          const diff = computeIncomingDiffHighlights(
+            editor.getJSON() as RichDocNode,
+            draft.markdown,
+            content,
+          );
+          incomingReview.set({ text: content, version: revision, diff });
+          paintReviewDecorations(diff);
         }
       } else {
         if (draft) store.clearPendingDraft(docKey, draft.version);
         personalRevision.set(revision);
         dirty.set(false);
-        await loadMarkdownIntoEditor(content, seq);
-        if (alive && seq === switchSeq) publishMetaAndContext();
       }
+      publishMetaAndContext();
     } catch (reason) {
       if (alive && seq === switchSeq) {
         saveError.set(reason instanceof Error ? reason.message : 'Unable to open note.');
       }
     } finally {
-      if (alive && seq === switchSeq) loading.set(false);
+      if (alive && seq === switchSeq) {
+        pendingOpenDoc = null;
+        loading.set(false);
+      }
     }
   };
 
@@ -1320,9 +1331,9 @@ export function NotesStageView(props: {
     const tabKey = stageProps.tabKey;
     void store.ready.then(() => {
       if (!alive) return;
-      const remembered = tabKey ? store.rememberedTabDocs.get(tabKey) : undefined;
+      const remembered = tabKey ? store.getRememberedTabDoc(tabKey) : undefined;
       if (remembered && remembered.params === params) {
-        store.rememberedTabDocs.delete(tabKey!);
+        store.deleteRememberedTabDoc(tabKey!);
         const doc = remembered.doc as RememberedTabDoc;
         if (doc.kind === 'workspace') {
           void loadWorkspaceFile(doc.target);
@@ -1369,22 +1380,20 @@ export function NotesStageView(props: {
     const tabKey = stageProps.tabKey;
     const docKey = currentDocKey();
     if (tabKey) {
-      if (untracked(docMode) === 'workspace') {
-        const target = untracked(workspaceTarget);
-        if (target) {
-          store.rememberedTabDocs.set(tabKey, {
-            params: untracked(stageProps.params),
-            doc: { kind: 'workspace', target } satisfies RememberedTabDoc,
-          });
-        }
-      } else {
-        const id = untracked(activePersonalId);
-        if (id) {
-          store.rememberedTabDocs.set(tabKey, {
-            params: untracked(stageProps.params),
-            doc: { kind: 'personal', id } satisfies RememberedTabDoc,
-          });
-        }
+      const rememberedDoc: RememberedTabDoc | null =
+        pendingOpenDoc ??
+        (untracked(docMode) === 'workspace'
+          ? untracked(workspaceTarget)
+            ? { kind: 'workspace', target: untracked(workspaceTarget)! }
+            : null
+          : untracked(activePersonalId)
+            ? { kind: 'personal', id: untracked(activePersonalId)! }
+            : null);
+      if (rememberedDoc) {
+        store.setRememberedTabDoc(tabKey, {
+          params: untracked(stageProps.params),
+          doc: rememberedDoc,
+        });
       }
     }
     if (docKey && !untracked(loading) && (untracked(dirty) || untracked(incomingReview) !== null)) {

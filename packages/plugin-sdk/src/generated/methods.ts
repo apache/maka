@@ -7250,6 +7250,7 @@ export interface ServiceMethods {
       };
       output: {
         notes: NotesListOutput_NoteSummary[];
+        rootId?: string | null;
       };
     };
     read: {

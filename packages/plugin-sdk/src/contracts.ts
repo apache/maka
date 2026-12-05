@@ -95094,6 +95094,9 @@ export const contracts: {
                   $ref: '#/$defs/NoteSummary',
                 },
               },
+              rootId: {
+                type: ['string', 'null'],
+              },
             },
             required: ['notes'],
             title: 'NotesListOutput',
