@@ -36,6 +36,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve, win32 as win32Path } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parseArgs, promisify } from 'node:util';
+import { licenseLines } from '../asf-license-headers.mjs';
 import { npmSpawnOptions } from '../npm-spawn.mjs';
 import { buildCli, rustTarget, stageDesktopBundle } from './build-cli.mjs';
 import { buildV8 } from './build-v8.mjs';
@@ -105,15 +106,13 @@ export function localLinuxInstallScript(channel = 'nightly') {
     'set -eu',
     'SRC_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"',
     'INSTALL_DIR="${MAKA_INSTALL_DIR:-$HOME/.local/share/maka}"',
-    'BIN_DIR="$HOME/.local/bin"',
     'APP_DIR="$HOME/.local/share/applications"',
     'ICON_DIR="$HOME/.local/share/icons/hicolor/256x256/apps"',
-    'mkdir -p "$(dirname "$INSTALL_DIR")" "$BIN_DIR" "$APP_DIR" "$ICON_DIR"',
+    'mkdir -p "$(dirname "$INSTALL_DIR")" "$APP_DIR" "$ICON_DIR"',
     'rm -rf "${INSTALL_DIR}.new"',
     'cp -R "$SRC_DIR" "${INSTALL_DIR}.new"',
     'rm -rf "$INSTALL_DIR"',
     'mv "${INSTALL_DIR}.new" "$INSTALL_DIR"',
-    'ln -sf "$INSTALL_DIR/maka" "$BIN_DIR/maka"',
     'if [ -f "$INSTALL_DIR/maka.png" ]; then cp "$INSTALL_DIR/maka.png" "$ICON_DIR/org.apache.maka.desktop.png"; fi',
     'cat > "$APP_DIR/org.apache.maka.desktop.desktop" <<EOF',
     '[Desktop Entry]',
@@ -131,7 +130,152 @@ export function localLinuxInstallScript(channel = 'nightly') {
     isRelease
       ? 'echo "Installed Apache Maka (incubating) to $INSTALL_DIR"'
       : 'echo "Installed Maka (unofficial nightly build) to $INSTALL_DIR"',
-    'echo "CLI symlink: $BIN_DIR/maka"',
+    '"$INSTALL_DIR/maka" install-cli-path',
+    '',
+  ].join('\n');
+}
+
+export function renderInstallScript({
+  channel = 'nightly',
+  version = null,
+  tag = null,
+  repo = 'apache/maka',
+} = {}) {
+  assertChannel(channel, version);
+  const isRelease = channel === 'release';
+  if (isRelease && !tag?.trim()) {
+    throw new Error('Release install script requires a release tag');
+  }
+  const defaultTag = isRelease ? tag.trim() : 'nightly';
+  const linuxX64 = artifactNames('linux-x64-gnu', channel, version).archiveName;
+  const linuxArm64 = artifactNames('linux-arm64-gnu', channel, version).archiveName;
+  const macArm64 = artifactNames('darwin-arm64', channel, version).archiveName;
+  return [
+    '#!/usr/bin/env sh',
+    ...licenseLines.map((line) => (line ? '# ' + line : '#')),
+    '',
+    ...(isRelease
+      ? [
+          '# Installs Apache Maka (incubating) convenience binaries on Linux (x64 / arm64) or macOS (arm64).',
+        ]
+      : [
+          '# Installs the unofficial Apache Maka (incubating) Nightly developer build',
+          '# on Linux (x64 / arm64) or macOS (arm64).',
+          '# NOT an official Apache Software Foundation release — for developer testing only.',
+        ]),
+    '',
+    'set -eu',
+    '',
+    'REPO="${MAKA_REPO:-' + repo + '}"',
+    'TAG="${MAKA_TAG:-' + defaultTag + '}"',
+    'BASE_URL="https://github.com/${REPO}/releases/download/${TAG}"',
+    '',
+    'OS="$(uname -s)"',
+    'ARCH="$(uname -m)"',
+    '',
+    'case "${OS}:${ARCH}" in',
+    '  Linux:x86_64)',
+    '    ASSET="' + linuxX64 + '"',
+    '    KIND="linux"',
+    '    ;;',
+    '  Linux:aarch64 | Linux:arm64)',
+    '    ASSET="' + linuxArm64 + '"',
+    '    KIND="linux"',
+    '    ;;',
+    '  Darwin:arm64)',
+    '    ASSET="' + macArm64 + '"',
+    '    KIND="macos"',
+    '    ;;',
+    '  *)',
+    '    echo "Unsupported platform: ${OS} ${ARCH}" >&2',
+    '    exit 1',
+    '    ;;',
+    'esac',
+    '',
+    ...(isRelease
+      ? ['echo "Installing Apache Maka (incubating) (${ASSET})..."']
+      : [
+          'echo "Installing Apache Maka (incubating) Nightly (${ASSET})..."',
+          'echo "NOTE: Unofficial developer nightly build — NOT an Apache Software Foundation release."',
+        ]),
+    '',
+    'TMPDIR_WORK="$(mktemp -d)"',
+    'trap \'rm -rf "${TMPDIR_WORK}"\' EXIT INT TERM',
+    '',
+    'curl -fsSL "${BASE_URL}/${ASSET}" -o "${TMPDIR_WORK}/${ASSET}"',
+    'curl -fsSL "${BASE_URL}/SHA256SUMS.txt" -o "${TMPDIR_WORK}/SHA256SUMS.txt"',
+    '',
+    'EXPECTED="$(awk -v name="${ASSET}" \'$2 == name { print $1; exit }\' "${TMPDIR_WORK}/SHA256SUMS.txt")"',
+    'if [ -z "${EXPECTED}" ]; then',
+    '  echo "Failed to find checksum for ${ASSET} in SHA256SUMS.txt" >&2',
+    '  exit 1',
+    'fi',
+    '',
+    'if command -v sha256sum >/dev/null 2>&1; then',
+    '  ACTUAL="$(sha256sum "${TMPDIR_WORK}/${ASSET}" | awk \'{ print $1 }\')"',
+    'elif command -v shasum >/dev/null 2>&1; then',
+    '  ACTUAL="$(shasum -a 256 "${TMPDIR_WORK}/${ASSET}" | awk \'{ print $1 }\')"',
+    'else',
+    '  echo "Neither sha256sum nor shasum found to verify download" >&2',
+    '  exit 1',
+    'fi',
+    '',
+    'if [ "${ACTUAL}" != "${EXPECTED}" ]; then',
+    '  echo "SHA-256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}" >&2',
+    '  exit 1',
+    'fi',
+    '',
+    'tar -xzf "${TMPDIR_WORK}/${ASSET}" -C "${TMPDIR_WORK}"',
+    '',
+    'if [ "${KIND}" = "linux" ]; then',
+    '  INSTALL_DIR="${MAKA_INSTALL_DIR:-${HOME}/.local/share/maka}"',
+    '  APP_DIR="${HOME}/.local/share/applications"',
+    '  ICON_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"',
+    '',
+    '  mkdir -p "$(dirname "${INSTALL_DIR}")" "${APP_DIR}" "${ICON_DIR}"',
+    '  rm -rf "${INSTALL_DIR}.new"',
+    '  mv "${TMPDIR_WORK}/maka" "${INSTALL_DIR}.new"',
+    '  rm -rf "${INSTALL_DIR}"',
+    '  mv "${INSTALL_DIR}.new" "${INSTALL_DIR}"',
+    '',
+    '  if [ -f "${INSTALL_DIR}/maka.png" ]; then',
+    '    cp "${INSTALL_DIR}/maka.png" "${ICON_DIR}/org.apache.maka.desktop.png"',
+    '  fi',
+    '',
+    '  cat > "${APP_DIR}/org.apache.maka.desktop.desktop" <<EOF',
+    '[Desktop Entry]',
+    'Type=Application',
+    'Name=Maka',
+    isRelease
+      ? 'Comment=Apache Maka (incubating)'
+      : 'Comment=Apache Maka (incubating) Nightly developer build',
+    'Exec=${INSTALL_DIR}/maka-desktop-shell',
+    'Icon=org.apache.maka.desktop',
+    'Terminal=false',
+    'Categories=Development;Utility;',
+    'StartupWMClass=org.apache.maka.desktop',
+    'EOF',
+    '',
+    isRelease
+      ? '  echo "Installed Apache Maka (incubating) to ${INSTALL_DIR}"'
+      : '  echo "Installed Maka to ${INSTALL_DIR}"',
+    '  "${INSTALL_DIR}/maka" install-cli-path',
+    'else',
+    '  DEST_APP="${MAKA_APP_PATH:-/Applications/Maka.app}"',
+    '  if [ ! -w "$(dirname "${DEST_APP}")" ]; then',
+    '    DEST_APP="${HOME}/Applications/Maka.app"',
+    '  fi',
+    '  mkdir -p "$(dirname "${DEST_APP}")"',
+    '  rm -rf "${DEST_APP}.new"',
+    '  mv "${TMPDIR_WORK}/Maka.app" "${DEST_APP}.new"',
+    '  rm -rf "${DEST_APP}"',
+    '  mv "${DEST_APP}.new" "${DEST_APP}"',
+    '',
+    isRelease
+      ? '  echo "Installed Apache Maka (incubating) to ${DEST_APP}"'
+      : '  echo "Installed Maka to ${DEST_APP}"',
+    '  "${DEST_APP}/Contents/MacOS/maka" install-cli-path',
+    'fi',
     '',
   ].join('\n');
 }
@@ -1122,7 +1266,35 @@ if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1]
       provenance: Boolean(values.provenance),
     });
     console.log(JSON.stringify(published, null, 2));
+  } else if (command === 'render-install-script') {
+    const { values } = parseArgs({
+      args: rest,
+      options: {
+        channel: { type: 'string' },
+        version: { type: 'string' },
+        tag: { type: 'string' },
+        repo: { type: 'string' },
+        output: { type: 'string' },
+      },
+    });
+    if (!values.output) {
+      throw new Error(
+        'usage: package-nightly.mjs render-install-script --output <file> [--channel <nightly|release> --version <v> --tag <t>]',
+      );
+    }
+    const outPath = resolve(values.output);
+    await mkdir(dirname(outPath), { recursive: true });
+    const script = renderInstallScript({
+      channel: values.channel ?? 'nightly',
+      version: values.version ?? null,
+      tag: values.tag ?? null,
+      repo: values.repo ?? 'apache/maka',
+    });
+    await writeFile(outPath, script, 'utf8');
+    await chmod(outPath, 0o755);
   } else {
-    throw new Error('usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm> ...');
+    throw new Error(
+      'usage: package-nightly.mjs <build|pack-npm-launchers|publish-npm|render-install-script> ...',
+    );
   }
 }

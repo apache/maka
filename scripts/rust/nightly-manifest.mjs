@@ -204,7 +204,7 @@ export function renderReleaseNotes({
         baseUrl +
         '/' +
         dmg +
-        ') | Drag `Maka.app` to Applications (self-contained desktop + CLI) |',
+        ') | Drag `Maka.app` to Applications (self-contained desktop + CLI; adds `maka` to PATH on launch) |',
     );
   }
   if (assetSet.has(setupExe)) {

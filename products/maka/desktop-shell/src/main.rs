@@ -423,6 +423,16 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
             std::env::set_var("PATH", path);
         }
     }
+    #[cfg(unix)]
+    {
+        let exe = shell.clone();
+        let path_env = std::env::var_os("PATH");
+        let _ = std::thread::Builder::new()
+            .name("maka-cli-path".into())
+            .spawn(move || {
+                maka_updater::cli_path::ensure_for_executable(&exe, path_env.as_deref());
+            });
+    }
     #[cfg(target_os = "macos")]
     appkit::relaunch::enable_direct_relaunch();
     backend::start(Target {
