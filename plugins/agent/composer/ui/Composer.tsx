@@ -72,7 +72,6 @@ import {
   composerToolbarChevronSize,
   composerToolbarControlStyle,
   composerToolbarIconSize,
-  quietFocusStyle,
   stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
@@ -403,7 +402,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         activeStyle={{
           backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
         }}
-        focusStyle={quietFocusStyle()}
       >
         <Icon
           name="folder"
@@ -481,7 +479,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         ...raisedShadow(),
       }}
       hoverStyle={{ backgroundColor: C.actionHover }}
-      focusStyle={actionFocusStyle()}
+      focusVisibleStyle={actionFocusStyle()}
       activeStyle={{ backgroundColor: C.action }}
       // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
@@ -683,7 +681,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   alignItems: 'center',
                   gap: 8,
                 }}
-                focusStyle={quietFocusStyle()}
               >
                 <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
                   {tr('Connections & models')}
@@ -717,7 +714,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   backgroundColor: C.action,
                 }}
                 surface="action"
-                focusStyle={actionFocusStyle()}
               >
                 <Text
                   style={{
@@ -1149,7 +1145,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     borderRadius: composerIconSlot.height / 2,
                   }}
                   hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                  focusStyle={quietFocusStyle()}
                   activeStyle={{ backgroundColor: stateLayer('press') }}
                 >
                   <Icon name="plus" size={composerToolbarIconSize} color={C.secondary} />
@@ -1268,7 +1263,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       ...composerIconSlot,
                       borderRadius: composerIconSlot.height / 2,
                     }}
-                    focusStyle={quietFocusStyle()}
                   >
                     <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />
                   </Button>
