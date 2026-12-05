@@ -118,12 +118,23 @@ function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
  */
 export const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)(\?.*)?$/i;
 
+export interface PendingNoteDraft {
+  readonly version: number;
+  readonly markdown: string;
+  readonly baseVersion: string | null;
+  readonly hasConflict: boolean;
+  readonly saveError: string | null;
+}
+
 export function createPersonalNotesStore(host: Host) {
   const notes = signal<readonly PersonalNote[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
   const assetDataUriCache = new Map<string, string>();
   const assetPlaybackUrlCache = new Map<string, string>();
+  let draftVersionCounter = 0;
+  const pendingDrafts = new Map<string, PendingNoteDraft>();
+  const rememberedTabDocs = new Map<string, { readonly params: unknown; readonly doc: unknown }>();
   const watchers = new Set<(event: NotesWatchEvent) => void>();
   let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
   let watchStarted = false;
@@ -332,6 +343,31 @@ export function createPersonalNotesStore(host: Host) {
     );
   };
 
+  const nextDraftVersion = (): number => {
+    draftVersionCounter += 1;
+    return draftVersionCounter;
+  };
+
+  const getPendingDraft = (key: string): PendingNoteDraft | undefined => pendingDrafts.get(key);
+
+  const putPendingDraft = (key: string, draft: PendingNoteDraft) => {
+    const existing = pendingDrafts.get(key);
+    if (!existing || existing.version <= draft.version) {
+      pendingDrafts.set(key, draft);
+    }
+  };
+
+  const clearPendingDraft = (key: string, upToVersion?: number) => {
+    if (upToVersion === undefined) {
+      pendingDrafts.delete(key);
+      return;
+    }
+    const existing = pendingDrafts.get(key);
+    if (existing && existing.version <= upToVersion) {
+      pendingDrafts.delete(key);
+    }
+  };
+
   return {
     notes,
     loaded,
@@ -348,6 +384,11 @@ export function createPersonalNotesStore(host: Host) {
     resolveAssetPlaybackUrl,
     resolveAssetDataUri,
     searchPersonal,
+    nextDraftVersion,
+    getPendingDraft,
+    putPendingDraft,
+    clearPendingDraft,
+    rememberedTabDocs,
   };
 }
 

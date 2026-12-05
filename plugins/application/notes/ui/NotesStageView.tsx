@@ -111,24 +111,9 @@ type ViewMode = 'doc' | 'table' | 'board';
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif)(\?.*)?$/i;
 const NOTE_ASSET_URI_RE = /note-asset:\/\/([a-f0-9]{64}\.[a-z0-9]+)/gi;
 
-interface PendingNoteDraft {
-  readonly markdown: string;
-  readonly baseVersion: string | null;
-  readonly hasConflict: boolean;
-  readonly saveError: string | null;
-}
-
 type RememberedTabDoc =
   | { readonly kind: 'personal'; readonly id: string }
   | { readonly kind: 'workspace'; readonly target: WorkspaceMarkdownFileTarget };
-
-// Preserves unsaved/conflicting drafts and active document across Stage tab unmounts
-// (ResourcePane mounts only the active tab). Cleared as soon as a save/resolution settles.
-const pendingDrafts = new Map<string, PendingNoteDraft>();
-const rememberedTabDocs = new Map<
-  string,
-  { readonly params: NotesRouteParams; readonly doc: RememberedTabDoc }
->();
 
 function workspaceDocKey(target: WorkspaceMarkdownFileTarget): string {
   const pathKey =
@@ -646,14 +631,27 @@ export function NotesStageView(props: {
     const docKey = currentDocKey();
     const text = serializeCurrentMarkdown();
 
-    const clearMatchingDraft = () => {
-      if (docKey && pendingDrafts.get(docKey)?.markdown === text) {
-        pendingDrafts.delete(docKey);
-      }
+    const clearSupersededDraft = () => {
+      if (docKey) store.clearPendingDraft(docKey, savingSeq);
+    };
+
+    const recordFailedDraft = (
+      baseVersion: string | null,
+      hasConflict: boolean,
+      errorMsg: string | null,
+    ) => {
+      if (!docKey) return;
+      store.putPendingDraft(docKey, {
+        version: savingSeq,
+        markdown: text,
+        baseVersion,
+        hasConflict,
+        saveError: errorMsg,
+      });
     };
 
     const settleSaved = (): boolean => {
-      clearMatchingDraft();
+      clearSupersededDraft();
       lastSavedDocJson = savingDocJson;
       saveError.set(null);
       if (editSeq === savingSeq) {
@@ -675,47 +673,26 @@ export function NotesStageView(props: {
       try {
         const res = await store.editNote(id, text, expectedRevision);
         if (res.kind === 'updated') {
-          clearMatchingDraft();
+          clearSupersededDraft();
           if (!alive || seqAtStart !== switchSeq) return true;
           personalRevision.set(res.note.revision);
           diskText.set(res.note.content);
           return settleSaved();
         }
         if (res.kind === 'conflict') {
-          if (docKey) {
-            pendingDrafts.set(docKey, {
-              markdown: text,
-              baseVersion: expectedRevision ?? null,
-              hasConflict: true,
-              saveError: null,
-            });
-          }
+          recordFailedDraft(expectedRevision ?? null, true, null);
           if (alive && seqAtStart === switchSeq) {
             handleExternalUpdate(res.current.content, res.current.revision);
           }
           return false;
         }
         const msg = 'Note no longer exists on Host.';
-        if (docKey) {
-          pendingDrafts.set(docKey, {
-            markdown: text,
-            baseVersion: expectedRevision ?? null,
-            hasConflict: false,
-            saveError: msg,
-          });
-        }
+        recordFailedDraft(expectedRevision ?? null, false, msg);
         if (alive && seqAtStart === switchSeq) saveError.set(msg);
         return false;
       } catch (reason) {
         const msg = reason instanceof Error ? reason.message : 'Unable to save note.';
-        if (docKey) {
-          pendingDrafts.set(docKey, {
-            markdown: text,
-            baseVersion: expectedRevision ?? null,
-            hasConflict: false,
-            saveError: msg,
-          });
-        }
+        recordFailedDraft(expectedRevision ?? null, false, msg);
         if (alive && seqAtStart === switchSeq) saveError.set(msg);
         return false;
       }
@@ -735,7 +712,7 @@ export function NotesStageView(props: {
       );
       const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
       if (result.kind === 'saved') {
-        clearMatchingDraft();
+        clearSupersededDraft();
         invalidateWorkspaceMarkdownCache(target.sessionId);
         if (!alive || seqAtStart !== switchSeq) return true;
         workspaceVersion.set(result.version);
@@ -743,14 +720,7 @@ export function NotesStageView(props: {
         return settleSaved();
       }
       if (result.kind === 'conflict') {
-        if (docKey) {
-          pendingDrafts.set(docKey, {
-            markdown: text,
-            baseVersion: version,
-            hasConflict: true,
-            saveError: null,
-          });
-        }
+        recordFailedDraft(version, true, null);
         if (!alive || seqAtStart !== switchSeq) return false;
         const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
         try {
@@ -766,14 +736,7 @@ export function NotesStageView(props: {
       return false;
     } catch (reason) {
       const msg = reason instanceof Error ? reason.message : 'Unable to save Markdown file.';
-      if (docKey) {
-        pendingDrafts.set(docKey, {
-          markdown: text,
-          baseVersion: version,
-          hasConflict: false,
-          saveError: msg,
-        });
-      }
+      recordFailedDraft(version, false, msg);
       if (alive && seqAtStart === switchSeq) saveError.set(msg);
       return false;
     }
@@ -794,7 +757,7 @@ export function NotesStageView(props: {
     incomingReview.set(null);
     paintReviewDecorations(null);
     if (accept) {
-      if (docKey) pendingDrafts.delete(docKey);
+      if (docKey) store.clearPendingDraft(docKey);
       if (docMode() === 'workspace') workspaceVersion.set(pending.version);
       else personalRevision.set(pending.version);
       diskText.set(pending.text);
@@ -841,14 +804,15 @@ export function NotesStageView(props: {
         if (view.kind === 'text') {
           const raw = view.rows.originalText();
           const docKey = workspaceDocKey(target);
-          const draft = pendingDrafts.get(docKey);
+          const draft = store.getPendingDraft(docKey);
           diskText.set(raw);
           if (draft && draft.markdown.trimEnd() !== raw.trimEnd()) {
             workspaceVersion.set(draft.baseVersion ?? view.version);
-            dirty.set(true);
-            saveError.set(draft.saveError);
             await loadMarkdownIntoEditor(draft.markdown, seq, true);
             if (alive && seq === switchSeq) {
+              editSeq = draft.version;
+              dirty.set(true);
+              saveError.set(draft.saveError);
               if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== view.version)) {
                 const diff = computeIncomingDiffHighlights(
                   editor.getJSON() as RichDocNode,
@@ -861,7 +825,7 @@ export function NotesStageView(props: {
               publishMetaAndContext();
             }
           } else {
-            if (draft) pendingDrafts.delete(docKey);
+            if (draft) store.clearPendingDraft(docKey, draft.version);
             workspaceVersion.set(view.version);
             dirty.set(false);
             await loadMarkdownIntoEditor(raw, seq);
@@ -925,6 +889,7 @@ export function NotesStageView(props: {
     loading.set(true);
     docMode.set('personal');
     viewMode.set('doc');
+    if (id) activePersonalId.set(id);
     workspaceTarget.set(null);
     workspaceVersion.set(null);
     saveError.set(null);
@@ -958,14 +923,15 @@ export function NotesStageView(props: {
       }
       activePersonalId.set(targetId);
       const docKey = personalDocKey(targetId);
-      const draft = pendingDrafts.get(docKey);
+      const draft = store.getPendingDraft(docKey);
       diskText.set(content);
       if (draft && draft.markdown.trimEnd() !== content.trimEnd()) {
         personalRevision.set(draft.baseVersion ?? revision);
-        dirty.set(true);
-        saveError.set(draft.saveError);
         await loadMarkdownIntoEditor(draft.markdown, seq, true);
         if (alive && seq === switchSeq) {
+          editSeq = draft.version;
+          dirty.set(true);
+          saveError.set(draft.saveError);
           if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== revision)) {
             const diff = computeIncomingDiffHighlights(
               editor.getJSON() as RichDocNode,
@@ -978,7 +944,7 @@ export function NotesStageView(props: {
           publishMetaAndContext();
         }
       } else {
-        if (draft) pendingDrafts.delete(docKey);
+        if (draft) store.clearPendingDraft(docKey, draft.version);
         personalRevision.set(revision);
         dirty.set(false);
         await loadMarkdownIntoEditor(content, seq);
@@ -1318,13 +1284,15 @@ export function NotesStageView(props: {
     const currentJson = JSON.stringify(currentDoc);
     if (currentJson === lastSavedDocJson) {
       if (dirty()) {
-        editSeq += 1;
+        editSeq = store.nextDraftVersion();
         dirty.set(false);
+        const docKey = currentDocKey();
+        if (docKey) store.clearPendingDraft(docKey, editSeq);
         publishMetaAndContext();
       }
       return;
     }
-    editSeq += 1;
+    editSeq = store.nextDraftVersion();
     dirty.set(true);
     outline.set(extractOutline(currentDoc));
     editorTick.set(editorTick() + 1);
@@ -1352,13 +1320,14 @@ export function NotesStageView(props: {
     const tabKey = stageProps.tabKey;
     void store.ready.then(() => {
       if (!alive) return;
-      const remembered = tabKey ? rememberedTabDocs.get(tabKey) : undefined;
+      const remembered = tabKey ? store.rememberedTabDocs.get(tabKey) : undefined;
       if (remembered && remembered.params === params) {
-        rememberedTabDocs.delete(tabKey!);
-        if (remembered.doc.kind === 'workspace') {
-          void loadWorkspaceFile(remembered.doc.target);
+        store.rememberedTabDocs.delete(tabKey!);
+        const doc = remembered.doc as RememberedTabDoc;
+        if (doc.kind === 'workspace') {
+          void loadWorkspaceFile(doc.target);
         } else {
-          void openPersonalNote(remembered.doc.id);
+          void openPersonalNote(doc.id);
         }
         return;
       }
@@ -1400,26 +1369,28 @@ export function NotesStageView(props: {
     const tabKey = stageProps.tabKey;
     const docKey = currentDocKey();
     if (tabKey) {
-      if (docMode() === 'workspace') {
-        const target = workspaceTarget();
+      if (untracked(docMode) === 'workspace') {
+        const target = untracked(workspaceTarget);
         if (target) {
-          rememberedTabDocs.set(tabKey, {
+          store.rememberedTabDocs.set(tabKey, {
             params: untracked(stageProps.params),
-            doc: { kind: 'workspace', target },
+            doc: { kind: 'workspace', target } satisfies RememberedTabDoc,
           });
         }
       } else {
-        const id = activePersonalId();
+        const id = untracked(activePersonalId);
         if (id) {
-          rememberedTabDocs.set(tabKey, {
+          store.rememberedTabDocs.set(tabKey, {
             params: untracked(stageProps.params),
-            doc: { kind: 'personal', id },
+            doc: { kind: 'personal', id } satisfies RememberedTabDoc,
           });
         }
       }
     }
-    if (docKey && (untracked(dirty) || untracked(incomingReview) !== null)) {
-      pendingDrafts.set(docKey, {
+    if (docKey && !untracked(loading) && (untracked(dirty) || untracked(incomingReview) !== null)) {
+      if (editSeq === 0) editSeq = store.nextDraftVersion();
+      store.putPendingDraft(docKey, {
+        version: editSeq,
         markdown: serializeCurrentMarkdown(),
         baseVersion:
           untracked(docMode) === 'workspace'
@@ -1810,7 +1781,7 @@ export function NotesStageView(props: {
               void (async () => {
                 try {
                   await store.deleteNote(deletingId);
-                  pendingDrafts.delete(personalDocKey(deletingId));
+                  store.clearPendingDraft(personalDocKey(deletingId));
                   if (!alive || seqAtDelete !== switchSeq || activePersonalId() !== deletingId) {
                     return;
                   }
@@ -2060,7 +2031,7 @@ export function NotesStageView(props: {
                       : 'todo';
                     const nextMd = updateFrontmatterStatus(serializeCurrentMarkdown(), next);
                     frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                    editSeq += 1;
+                    editSeq = store.nextDraftVersion();
                     dirty.set(true);
                     publishMetaAndContext();
                     void flushSave();
@@ -2099,7 +2070,7 @@ export function NotesStageView(props: {
                       order[(order.indexOf(cur as (typeof order)[number]) + 1) % order.length];
                     const nextMd = updateFrontmatterPriority(serializeCurrentMarkdown(), next);
                     frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                    editSeq += 1;
+                    editSeq = store.nextDraftVersion();
                     dirty.set(true);
                     publishMetaAndContext();
                     void flushSave();
@@ -2144,7 +2115,7 @@ export function NotesStageView(props: {
                             docMeta().tags.filter((t) => t !== target),
                           );
                           frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                          editSeq += 1;
+                          editSeq = store.nextDraftVersion();
                           dirty.set(true);
                           publishMetaAndContext();
                           void flushSave();
@@ -2191,7 +2162,7 @@ export function NotesStageView(props: {
                         clean,
                       ]);
                       frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                      editSeq += 1;
+                      editSeq = store.nextDraftVersion();
                       dirty.set(true);
                       publishMetaAndContext();
                       void flushSave();
@@ -2206,7 +2177,7 @@ export function NotesStageView(props: {
                         clean,
                       ]);
                       frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                      editSeq += 1;
+                      editSeq = store.nextDraftVersion();
                       dirty.set(true);
                       publishMetaAndContext();
                       void flushSave();
