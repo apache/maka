@@ -608,8 +608,8 @@ fn read_installed_packages(
                  WHERE f.id = p.id
              ) AS file_count,
              COALESCE((
-                 SELECT SUM(length(c.payload))
-                 FROM contents c
+                 SELECT SUM(c.payload_bytes)
+                 FROM content_payload_sizes c
                  WHERE c.id IN (
                      SELECT DISTINCT f.content_id
                      FROM application_package_files f
