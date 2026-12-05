@@ -19,7 +19,7 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
-import { inputAction } from 'nsh';
+import { computed, inputAction } from 'nsh';
 import type { AgentExternalRuntime } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ExternalAgentSettingsOwner } from './externalAgentSettingsState';
 import { InlineSkeletonLine, SettingsSkeleton } from './Loading';
@@ -102,6 +102,9 @@ export function ExternalAgentSection(props: {
         )
       : enabled;
   };
+  const showRefresh = computed(
+    () => !props.runtimeId && owner.runtimes().some((runtime) => runtime.enabled),
+  );
   return (
     <>
       <If when={filtered().length > 0}>
@@ -111,7 +114,7 @@ export function ExternalAgentSection(props: {
           <SettingsSection
             title={props.runtimeId ? undefined : tr('External agents')}
             trailing={
-              !props.runtimeId && owner.runtimes().some((runtime) => runtime.enabled) ? (
+              showRefresh() ? (
                 <SettingsButton
                   label={tr('Refresh')}
                   tone="quiet"

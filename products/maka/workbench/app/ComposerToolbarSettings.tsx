@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, cleanup, signal, Text, View, type ViewRef } from 'nsh';
+import { Canvas, cleanup, computed, signal, Text, View, type ViewRef } from 'nsh';
 import {
   composerToolbar,
   createToolbarDragController,
@@ -179,12 +179,14 @@ export function ComposerToolbarSettings() {
     });
   };
 
+  const canReset = computed(() => !isDefaultComposerToolbarLayout(composerToolbar.layout()));
+
   return (
     <SettingsAnchor id="composer">
       <SettingsSection
         title={tr('Composer')}
         trailing={
-          !isDefaultComposerToolbarLayout(composerToolbar.layout()) ? (
+          canReset() ? (
             <SettingsButton
               label={tr('Reset')}
               tone="quiet"

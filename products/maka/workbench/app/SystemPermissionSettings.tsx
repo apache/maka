@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, Notifications, Text, untracked, View } from 'nsh';
+import { cleanup, computed, effect, Notifications, Text, untracked, View } from 'nsh';
 import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import {
   SettingsBody,
@@ -245,6 +245,8 @@ export function SystemPermissionSettings({
       onPress={() => void owner.reveal(subject)}
     />
   );
+  const showDesktopFinder = computed(() => Boolean(desktop()?.canReveal));
+  const showHostFinder = computed(() => Boolean(owner.host()?.local && host()?.bundlePath));
   return (
     <SettingsBody>
       <If when={owner.actionError()}>
@@ -259,7 +261,7 @@ export function SystemPermissionSettings({
               <SettingsLede>{desktop()!.bundlePath!}</SettingsLede>
             </If>
           }
-          trailing={desktop()?.canReveal ? finder('desktop') : undefined}
+          trailing={showDesktopFinder() ? finder('desktop') : undefined}
         >
           <If when={desktopAvailable}>
             <NotificationPermissionRow owner={owner} />
@@ -294,7 +296,7 @@ export function SystemPermissionSettings({
             </If>
           </>
         }
-        trailing={owner.host()?.local && host()?.bundlePath ? finder('host') : undefined}
+        trailing={showHostFinder() ? finder('host') : undefined}
       >
         <If when={owner.hostError()}>
           <SettingsProblem message={owner.hostError()} retry={owner.refresh} />

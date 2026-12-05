@@ -659,7 +659,10 @@ export function WorkspacePicker(props: {
                 >
                   <Text
                     style={{
-                      color: C.onAction,
+                      color:
+                        platform.idiom === 'terminal' && (!currentDirectory(read) || !!error())
+                          ? C.muted
+                          : C.onAction,
                       ...captionTextStyle,
                       fontWeight: fontWeights.medium,
                     }}

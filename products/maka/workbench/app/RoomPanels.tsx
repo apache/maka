@@ -444,6 +444,9 @@ export function RoomHeaderControls(props: {
                 height: 26,
                 width: 26,
                 paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
               }}
               focusStyle={quietFocusStyle()}
             >
