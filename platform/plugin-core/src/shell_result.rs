@@ -43,6 +43,15 @@ pub enum ShellStatus {
     Orphaned,
 }
 
+impl ShellStatus {
+    pub const fn is_error(self) -> bool {
+        matches!(
+            self,
+            Self::Failed | Self::TimedOut | Self::Cancelled | Self::Orphaned
+        )
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ShellSnapshot {

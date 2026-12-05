@@ -1592,6 +1592,9 @@ impl DriverPorts for NativeDriver {
             Ok(reply)
         })
     }
+    fn classify_recovered_operation(&self, reply: &OperationReply) -> Option<bool> {
+        crate::tools::workspace_operation_is_error(reply)
+    }
     fn cancel_live(&self, run: RunId) {
         if run == self.access.execution().run_id {
             self.cancellation.cancel();

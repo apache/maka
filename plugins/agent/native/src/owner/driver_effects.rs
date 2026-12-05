@@ -90,26 +90,41 @@ impl OriginalBatch {
         reply: OperationReply,
         at: UnixMillis,
     ) -> Result<Self, RunError> {
+        let classified_error = crate::tools::workspace_operation_is_error(&reply);
         let (stored, content) = maka_agent_state::operation::prepare_reply(reply.clone()).await?;
-        let observed = Change::new(
-            Fact::OperationObserved {
-                tool: key.clone(),
-                reply: stored,
-            },
-            at,
-        );
+        let mut changes = vec![
+            Change::new(
+                Fact::ToolOriginalBound {
+                    tool: key.clone(),
+                    reference: reply.reference.clone(),
+                },
+                at,
+            ),
+            Change::new(
+                Fact::OperationObserved {
+                    tool: key.clone(),
+                    reply: stored.clone(),
+                },
+                at,
+            ),
+        ];
+        let mut contents: Vec<ContentBlob> = content.into_iter().collect();
+        if let Some(is_error) = classified_error {
+            let blob = maka_agent_state::operation::recovered_host_return(&stored, is_error)?;
+            changes.push(Change::new(
+                Fact::HostToolResultRecorded {
+                    tool: key.clone(),
+                    reference: stored.reference,
+                    result: blob.reference().clone(),
+                    is_error,
+                },
+                at,
+            ));
+            contents.push(blob);
+        }
         Ok(Self {
-            changes: vec![
-                Change::new(
-                    Fact::ToolOriginalBound {
-                        tool: key.clone(),
-                        reference: reply.reference.clone(),
-                    },
-                    at,
-                ),
-                observed,
-            ],
-            contents: content.into_iter().collect(),
+            changes,
+            contents,
             artifacts: vec![],
             observation: Some(reply),
             accepted: None,

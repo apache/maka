@@ -72,3 +72,45 @@ pub(crate) fn read_reply_with_encoding(
         .transpose()?;
     resolve_reply(reply.clone(), result).map_err(invalid)
 }
+
+pub fn recovered_host_return(
+    operation: &RecordedOperationReply,
+    is_error: bool,
+) -> Result<ContentBlob, StoreError> {
+    use maka_agent_facts::{
+        artifact::ToolReturn,
+        durable::SCHEMA_VERSION,
+        tool_output::{OperationProjection, StoredOperationReturn, StoredToolResult},
+    };
+    ContentBlob::json(&ToolReturn {
+        schema_version: SCHEMA_VERSION,
+        artifacts: vec![],
+        body: StoredToolResult::Operation(Box::new(StoredOperationReturn {
+            operation: operation.clone(),
+            projection: OperationProjection::Result,
+            is_error,
+            loaded_tools: Default::default(),
+        })),
+    })
+}
+
+pub fn recovered_cell_return(
+    operation: &RecordedOperationReply,
+    is_error: bool,
+) -> Result<ContentBlob, StoreError> {
+    use maka_agent_facts::{
+        artifact::ToolReturn,
+        durable::SCHEMA_VERSION,
+        tool_output::{OperationProjection, StoredOperationReturn},
+    };
+    ContentBlob::json(&ToolReturn {
+        schema_version: SCHEMA_VERSION,
+        artifacts: vec![],
+        body: StoredOperationReturn {
+            operation: operation.clone(),
+            projection: OperationProjection::Result,
+            is_error,
+            loaded_tools: Default::default(),
+        },
+    })
+}

@@ -82,7 +82,7 @@ pub fn patch_paths(patch: &str) -> Result<Vec<String>, ToolError> {
     Ok(paths)
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum OperationKind {
     #[serde(rename = "create_file")]
@@ -92,7 +92,7 @@ enum OperationKind {
     #[serde(rename = "delete_file")]
     Delete,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct AppliedOperation {
     #[serde(rename = "type")]
     kind: OperationKind,
@@ -111,7 +111,7 @@ impl AppliedOperation {
         }
     }
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 enum BatchResult {
     Completed {
@@ -125,11 +125,18 @@ enum BatchResult {
         error: String,
     },
 }
-#[derive(Serialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum FailureBoundary {
     Failed(AppliedOperation),
     StoppedBefore(AppliedOperation),
+}
+
+pub fn patch_result_is_error(value: &Value) -> bool {
+    matches!(
+        BatchResult::deserialize(value),
+        Ok(BatchResult::Failed { .. })
+    )
 }
 
 pub(crate) fn run(

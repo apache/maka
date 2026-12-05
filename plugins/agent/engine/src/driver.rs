@@ -2705,25 +2705,33 @@ impl Engine {
                 live.work.remove(&WorkKey::Dispatch(key.clone()));
                 match result {
                     Ok(DispatchOutcome::Original(reply)) => {
-                        let (reply, content) =
+                        let classified_error = ports.classify_recovered_operation(&reply);
+                        let (recorded, content) =
                             maka_agent_state::operation::prepare_reply(reply).await?;
-                        self.publish(
-                            None,
-                            &view,
-                            vec![
-                                Fact::ToolOriginalBound {
-                                    tool: key.clone(),
-                                    reference: reply.reference.clone(),
-                                },
-                                Fact::OperationObserved {
-                                    tool: key.clone(),
-                                    reply,
-                                },
-                            ],
-                            content.into_iter().collect(),
-                            now,
-                        )
-                        .await?;
+                        let mut facts = vec![
+                            Fact::ToolOriginalBound {
+                                tool: key.clone(),
+                                reference: recorded.reference.clone(),
+                            },
+                            Fact::OperationObserved {
+                                tool: key.clone(),
+                                reply: recorded.clone(),
+                            },
+                        ];
+                        let mut blobs: Vec<ContentBlob> = content.into_iter().collect();
+                        if let Some(is_error) = classified_error {
+                            let blob = maka_agent_state::operation::recovered_host_return(
+                                &recorded, is_error,
+                            )?;
+                            facts.push(Fact::HostToolResultRecorded {
+                                tool: key.clone(),
+                                reference: recorded.reference,
+                                result: blob.reference().clone(),
+                                is_error,
+                            });
+                            blobs.push(blob);
+                        }
+                        self.publish(None, &view, facts, blobs, now).await?;
                         live.observed.insert(key);
                     }
                     Ok(DispatchOutcome::Recorded { original }) => {
@@ -2800,22 +2808,49 @@ impl Engine {
                 };
                 match result {
                     Ok(reply) => {
-                        let (reply, content) =
+                        let classified_error = ports.classify_recovered_operation(&reply);
+                        let (recorded, content) =
                             maka_agent_state::operation::prepare_reply(reply).await?;
-                        if view.tools.get(&tool_key(&key)).is_some_and(|tool| {
-                            tool.original.as_ref() == Some(&reply.reference)
-                                && tool.receipt.as_ref() == Some(&reply.receipt)
-                        }) {
+                        let existing = view.tools.get(&tool_key(&key));
+                        let observed_same = existing.is_some_and(|tool| {
+                            tool.original.as_ref() == Some(&recorded.reference)
+                                && tool.receipt.as_ref() == Some(&recorded.receipt)
+                        });
+                        let host_result = match classified_error {
+                            Some(is_error)
+                                if existing.is_none_or(|tool| tool.host_returned.is_none()) =>
+                            {
+                                Some((
+                                    is_error,
+                                    maka_agent_state::operation::recovered_host_return(
+                                        &recorded, is_error,
+                                    )?,
+                                ))
+                            }
+                            _ => None,
+                        };
+                        if observed_same && host_result.is_none() {
                             return Ok(());
                         }
-                        self.publish(
-                            None,
-                            &view,
-                            vec![Fact::OperationObserved { tool: key, reply }],
-                            content.into_iter().collect(),
-                            now,
-                        )
-                        .await?;
+                        let mut facts = Vec::new();
+                        let mut blobs = Vec::new();
+                        if !observed_same {
+                            facts.push(Fact::OperationObserved {
+                                tool: key.clone(),
+                                reply: recorded.clone(),
+                            });
+                            blobs.extend(content);
+                        }
+                        if let Some((is_error, blob)) = host_result {
+                            facts.push(Fact::HostToolResultRecorded {
+                                tool: key,
+                                reference: recorded.reference,
+                                result: blob.reference().clone(),
+                                is_error,
+                            });
+                            blobs.push(blob);
+                        }
+                        self.publish(None, &view, facts, blobs, now).await?;
                     }
                     Err(RunError::Blocked(reason))
                         if !retiring

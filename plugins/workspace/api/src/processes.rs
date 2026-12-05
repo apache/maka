@@ -28,6 +28,8 @@ use std::path::PathBuf;
 
 pub const IMPLEMENTATION: &str = "maka.workspace.processes";
 pub const EXPORT: &str = "processes";
+pub const CONTRACT_NAME: &str = "maka.workspace.Processes";
+pub const CONTRACT_VERSION: u32 = 1;
 
 /// Immutable installation ceiling selected by trusted native composition.
 #[derive(Clone, Deserialize, Serialize, JsonSchema)]
@@ -54,12 +56,38 @@ pub struct Configuration {
 pub fn configuration_schema() -> Value {
     schemars::schema_for!(Configuration).into()
 }
-#[derive(Serialize, JsonSchema)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[schemars(rename = "WorkspaceProcessResult")]
 pub enum ProcessResult {
     Completed { value: Value },
     Failed { message: String },
+}
+
+impl ProcessResult {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    pub fn method_is_error(method: &str, value: &Value) -> bool {
+        if !matches!(
+            method,
+            "execute" | "read" | "health" | "writeStdin" | "stop"
+        ) {
+            return false;
+        }
+        match value.get("kind").and_then(Value::as_str) {
+            Some("failed") => Self::deserialize(value).is_ok_and(|result| result.is_error()),
+            Some("completed") if method == "execute" => value
+                .get("value")
+                .and_then(|inner| inner.get("status"))
+                .and_then(|status| {
+                    maka_plugin_core::shell_result::ShellStatus::deserialize(status).ok()
+                })
+                .is_some_and(maka_plugin_core::shell_result::ShellStatus::is_error),
+            _ => false,
+        }
+    }
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -120,8 +148,8 @@ pub fn contract() -> Contract {
     })
     .collect();
     Contract {
-        name: "maka.workspace.Processes".into(),
-        version: 1,
+        name: CONTRACT_NAME.into(),
+        version: CONTRACT_VERSION,
         transport: Transport::Remote,
         interface: Interface::Service { methods },
     }
