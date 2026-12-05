@@ -904,6 +904,7 @@ export function SettingsSearch(props: {
   return (
     <View
       onPress={() => input?.focus()}
+      focusable={false}
       style={{
         flexDirection: 'row',
         alignItems: 'center',

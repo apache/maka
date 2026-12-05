@@ -843,7 +843,7 @@ export function ActionButton(props: {
         <Text
           style={{
             ...captionTextStyle,
-            lineHeight: terminal ? 16 : segment() ? 16 : 20,
+            lineHeight: terminal ? 16 : 20,
             fontWeight: primary() ? fontWeights.medium : undefined,
             color: fg(),
           }}

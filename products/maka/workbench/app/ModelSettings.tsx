@@ -282,7 +282,7 @@ export function ModelSettings(props: {
     cleanup(keymap.bind('escape', clearSearch, { when: 'always' }));
   });
   const searchBox = () => (
-    <View style={{ paddingHorizontal: terminal ? 8 : 12, gap: 4 }}>
+    <View style={{ paddingHorizontal: terminal || !rail() ? 8 : 12, gap: 4 }}>
       <SettingsSearch
         label={tr('Search settings')}
         composing={composing.set}
