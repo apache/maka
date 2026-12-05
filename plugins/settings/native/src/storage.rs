@@ -27,7 +27,7 @@ use maka_event_log::{
     StoreError,
     root_store::{DataWriter, DatabaseStorageStats, RootStore},
 };
-use maka_fs_tools::worktree::{Binding, Worktrees};
+use maka_fs_tools::worktree::{Binding, Worktrees, is_valid_id as is_valid_worktree_id};
 use maka_plugin_core::{
     scope::Scope as PluginScope,
     storage::{Data, Mutation, Namespace},
@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
@@ -45,6 +45,24 @@ use std::{
 
 const WORKTREE_WARNING_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
+const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
+
+/// Canonical 64-character lowercase hex managed worktree identity, matching
+/// `maka_fs_tools::worktree::is_valid_id`. Enforcing this type at the deletion
+/// boundary prevents case-insensitive filesystem aliases from bypassing locks
+/// or live-session usage lookups.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct WorktreeId(String);
+
+impl WorktreeId {
+    fn parse(raw: &str) -> Option<Self> {
+        is_valid_worktree_id(raw).then(|| Self(raw.to_owned()))
+    }
+
+    fn as_str(&self) -> &str {
+        &self.0
+    }
+}
 
 struct CachedAgentSummary {
     root_id: String,
@@ -837,7 +855,7 @@ async fn collect_pinned_worktrees(log: &RootStore, root_path: &Path) -> HashSet<
     .unwrap_or_default();
     dir_names
         .into_iter()
-        .filter(|id| log.is_worktree_pinned(id))
+        .filter(|id| WorktreeId::parse(id).is_some() && log.is_worktree_pinned(id))
         .collect()
 }
 
@@ -886,9 +904,10 @@ fn scan_filesystem(
                 retired,
                 pinned_worktrees.contains(&id),
             );
+            let canonical_id = WorktreeId::parse(&id).is_some();
             worktrees_total_bytes = worktrees_total_bytes.saturating_add(bytes);
             worktree_count = worktree_count.saturating_add(1);
-            if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
+            if canonical_id && matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
                 worktree_orphan_count = worktree_orphan_count.saturating_add(1);
                 if inspect_worktree_dirtiness(&path.join("worktree")) == WorktreeGitState::Clean {
                     worktrees_reclaimable_bytes = worktrees_reclaimable_bytes.saturating_add(bytes);
@@ -1356,13 +1375,13 @@ fn inspect_worktrees(
                 ),
                 (None, None) => (None, None, None),
             };
-            // Only Orphan/Retired worktrees with ZERO live bound sessions are removable.
-            let removable = matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired);
+            // Only canonical-ID Orphan/Retired worktrees with ZERO live bound sessions are removable.
+            // Non-canonical directories are still displayed for visibility but never auto-deleted.
+            let removable = WorktreeId::parse(&id).is_some()
+                && matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired);
             total_bytes = total_bytes.saturating_add(bytes);
-            // Safe reclaim only counts Orphan/Retired checkouts that are proven Clean.
-            if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired)
-                && git_state == WorktreeGitState::Clean
-            {
+            // Safe reclaim only counts removable Orphan/Retired checkouts proven Clean.
+            if removable && git_state == WorktreeGitState::Clean {
                 clean_reclaimable_bytes = clean_reclaimable_bytes.saturating_add(bytes);
             }
             items.push(WorktreeItem {
@@ -1461,21 +1480,24 @@ async fn remove_worktrees(
     ids: &[String],
     allow_dirty_ids: &[String],
 ) -> Result<CleanupResult, String> {
-    let requested: HashSet<String> = ids
+    let mut skipped_items = 0u64;
+    let mut requested_set = BTreeSet::new();
+    for raw in ids {
+        if let Some(id) = WorktreeId::parse(raw) {
+            requested_set.insert(id);
+        } else {
+            skipped_items = skipped_items.saturating_add(1);
+        }
+    }
+    let allow_dirty_set: HashSet<WorktreeId> = allow_dirty_ids
         .iter()
-        .filter(|id| is_safe_single_component(id))
-        .cloned()
+        .filter_map(|raw| WorktreeId::parse(raw))
         .collect();
-    let allow_dirty_set: HashSet<String> = allow_dirty_ids
-        .iter()
-        .filter(|id| is_safe_single_component(id))
-        .cloned()
-        .collect();
-    if requested.is_empty() {
+    if requested_set.is_empty() {
         return Ok(CleanupResult {
             reclaimed_bytes: 0,
             removed_items: 0,
-            skipped_items: 0,
+            skipped_items,
         });
     }
 
@@ -1487,92 +1509,102 @@ async fn remove_worktrees(
 
     let mut reclaimed_bytes = 0u64;
     let mut removed_items = 0u64;
-    let mut skipped_items = 0u64;
+    let requested: Vec<WorktreeId> = requested_set.into_iter().collect();
 
-    for id in requested {
-        // 1. Acquire exclusive per-worktree custody BEFORE checking live users or touching disk.
-        //    If any creation or derived-session reuse holds the shared pin, skip cleanly.
-        let Some(_exclusive_pin) = log
-            .try_pin_worktree_exclusive(&id)
-            .map_err(|_| "settings_storage_cleanup_failed")?
-        else {
-            skipped_items = skipped_items.saturating_add(1);
+    for chunk in requested.chunks(WORKTREE_CLEANUP_BATCH_SIZE) {
+        // 1. Acquire non-blocking exclusive custody for all candidates in this batch BEFORE
+        //    reading live users so any concurrent creation or reuse is fenced out.
+        let mut pinned_batch = Vec::with_capacity(chunk.len());
+        for id in chunk {
+            match log
+                .try_pin_worktree_exclusive(id.as_str())
+                .map_err(|_| "settings_storage_cleanup_failed")?
+            {
+                Some(pin) => pinned_batch.push((id.clone(), pin)),
+                None => skipped_items = skipped_items.saturating_add(1),
+            }
+        }
+        if pinned_batch.is_empty() {
             continue;
-        };
+        }
 
-        // 2. Re-read authoritative live users & allocations UNDER the exclusive pin so any
-        //    session B that committed right before we took custody is guaranteed visible.
+        // 2. Perform ONE authoritative live-user & allocation query for the entire pinned batch.
         let fresh_usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
             .await
             .map_err(|_| "settings_storage_cleanup_failed")?;
 
         let root_clone = root_path.to_owned();
-        let id_clone = id.clone();
-        let allow_dirty = allow_dirty_set.contains(&id);
-        let outcome = tokio::task::spawn_blocking(move || {
-            let wt_root = root_clone.join("subagent-worktrees");
-            let alloc_dir = wt_root.join(&id_clone);
-            let Ok(meta) = fs::symlink_metadata(&alloc_dir) else {
-                return (0u64, false, false, None::<String>);
-            };
-            if !meta.file_type().is_dir() {
-                return (0u64, false, false, None);
-            }
-            let alloc_by_id = map_allocations_by_dir_id(&fresh_usage.allocations);
-            let retired = alloc_dir.join("retired").is_file();
-            let status = classify_worktree(&alloc_by_id, &fresh_usage, &id_clone, retired, false);
-            if !matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
-                return (0u64, false, true, None);
-            }
-            let checkout_dir = alloc_dir.join("worktree");
-            let git_state = inspect_worktree_dirtiness(&checkout_dir);
-            if git_state != WorktreeGitState::Clean && !allow_dirty {
-                return (0u64, false, true, None);
-            }
+        let batch_ids: Vec<WorktreeId> = pinned_batch.iter().map(|(id, _)| id.clone()).collect();
+        let batch_allow_dirty = allow_dirty_set.clone();
+        let (batch_freed, batch_removed_untracked, batch_skipped, kv_to_delete) =
+            tokio::task::spawn_blocking(move || {
+                let wt_root = root_clone.join("subagent-worktrees");
+                let alloc_by_id = map_allocations_by_dir_id(&fresh_usage.allocations);
+                let mut freed = 0u64;
+                let mut removed_untracked = 0u64;
+                let mut skipped = 0u64;
+                let mut kv_deletes: Vec<(WorktreeId, String)> = Vec::new();
 
-            let before = directory_bytes(&alloc_dir);
-            if let Some((rec, parsed)) = alloc_by_id.get(&id_clone) {
-                // Retire via Worktrees::remove first so the `retired` tombstone stays on disk
-                // until the persistent KV binding is durably deleted.
-                let engine_ok = Worktrees::open(&wt_root)
-                    .and_then(|engine| engine.remove(&parsed.binding))
-                    .is_ok();
-                if engine_ok || (!checkout_dir.exists() && retired) {
-                    let after = directory_bytes(&alloc_dir);
-                    (
-                        before.saturating_sub(after),
-                        true,
-                        false,
-                        Some(rec.plugin_data_key.clone()),
-                    )
-                } else {
-                    (0u64, false, true, None)
+                for id in batch_ids {
+                    let alloc_dir = wt_root.join(id.as_str());
+                    let Ok(meta) = fs::symlink_metadata(&alloc_dir) else {
+                        continue;
+                    };
+                    if !meta.file_type().is_dir() {
+                        continue;
+                    }
+                    let retired = alloc_dir.join("retired").is_file();
+                    let status =
+                        classify_worktree(&alloc_by_id, &fresh_usage, id.as_str(), retired, false);
+                    if !matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
+                        skipped = skipped.saturating_add(1);
+                        continue;
+                    }
+                    let checkout_dir = alloc_dir.join("worktree");
+                    let git_state = inspect_worktree_dirtiness(&checkout_dir);
+                    if git_state != WorktreeGitState::Clean && !batch_allow_dirty.contains(&id) {
+                        skipped = skipped.saturating_add(1);
+                        continue;
+                    }
+
+                    let before = directory_bytes(&alloc_dir);
+                    if let Some((rec, parsed)) = alloc_by_id.get(id.as_str()) {
+                        // Retire via Worktrees::remove first so the engine verifies owner binding
+                        // and keeps the retired tombstone on disk until the KV record is deleted.
+                        let engine_ok = Worktrees::open(&wt_root)
+                            .and_then(|engine| engine.remove(&parsed.binding))
+                            .is_ok();
+                        if engine_ok || (!checkout_dir.exists() && retired) {
+                            let after = directory_bytes(&alloc_dir);
+                            freed = freed.saturating_add(before.saturating_sub(after));
+                            kv_deletes.push((id, rec.plugin_data_key.clone()));
+                        } else {
+                            skipped = skipped.saturating_add(1);
+                        }
+                    } else {
+                        // Without a verified allocation binding, NEVER touch paths outside the
+                        // selected allocation directory (e.g. external git admin metadata).
+                        if fs::remove_dir_all(&alloc_dir).is_ok() {
+                            freed = freed.saturating_add(before);
+                            removed_untracked = removed_untracked.saturating_add(1);
+                        } else {
+                            skipped = skipped.saturating_add(1);
+                        }
+                    }
                 }
-            } else {
-                prune_untracked_worktree(&checkout_dir);
-                if fs::remove_dir_all(&alloc_dir).is_ok() {
-                    (before, true, false, None)
-                } else {
-                    (0u64, false, true, None)
-                }
-            }
-        })
-        .await
-        .map_err(|_| "settings_storage_cleanup_failed")?;
+                (freed, removed_untracked, skipped, kv_deletes)
+            })
+            .await
+            .map_err(|_| "settings_storage_cleanup_failed")?;
 
-        let (freed, did_remove, did_skip, kv_key_to_delete) = outcome;
-        if did_skip {
-            skipped_items = skipped_items.saturating_add(1);
-            continue;
-        }
-        if !did_remove {
-            continue;
-        }
-        reclaimed_bytes = reclaimed_bytes.saturating_add(freed);
+        reclaimed_bytes = reclaimed_bytes.saturating_add(batch_freed);
+        removed_items = removed_items.saturating_add(batch_removed_untracked);
+        skipped_items = skipped_items.saturating_add(batch_skipped);
 
-        // 3. Durably delete KV binding BEFORE removing the orphan tombstone directory,
-        //    all while still holding _exclusive_pin.
-        if let Some(key) = kv_key_to_delete {
+        // 3. Durably delete KV bindings BEFORE removing orphan tombstone directories,
+        //    all while still holding pinned_batch exclusive custody.
+        let mut tombstones_to_remove = Vec::with_capacity(kv_to_delete.len());
+        for (id, key) in kv_to_delete {
             let record = log
                 .plugin_data(&namespace, &key)
                 .await
@@ -1589,24 +1621,29 @@ async fn remove_worktrees(
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
             }
+            tombstones_to_remove.push(id);
+            removed_items = removed_items.saturating_add(1);
+        }
+
+        if !tombstones_to_remove.is_empty() {
             let root_cleanup = root_path.to_owned();
-            let id_cleanup = id.clone();
             let extra = tokio::task::spawn_blocking(move || {
-                let alloc_dir = root_cleanup.join("subagent-worktrees").join(&id_cleanup);
-                let len = directory_bytes(&alloc_dir);
-                if fs::remove_dir_all(&alloc_dir).is_ok() {
-                    len
-                } else {
-                    0
+                let mut total = 0u64;
+                for id in tombstones_to_remove {
+                    let alloc_dir = root_cleanup.join("subagent-worktrees").join(id.as_str());
+                    let len = directory_bytes(&alloc_dir);
+                    if fs::remove_dir_all(&alloc_dir).is_ok() {
+                        total = total.saturating_add(len);
+                    }
                 }
+                total
             })
             .await
             .map_err(|_| "settings_storage_cleanup_failed")?;
             reclaimed_bytes = reclaimed_bytes.saturating_add(extra);
         }
 
-        removed_items = removed_items.saturating_add(1);
-        drop(_exclusive_pin);
+        drop(pinned_batch);
     }
 
     Ok(CleanupResult {
@@ -1614,32 +1651,6 @@ async fn remove_worktrees(
         removed_items,
         skipped_items,
     })
-}
-
-fn prune_untracked_worktree(worktree_dir: &Path) {
-    if !worktree_dir.is_dir() {
-        return;
-    }
-    if let Ok(out) = std::process::Command::new("git")
-        .arg("-C")
-        .arg(worktree_dir)
-        .args(["rev-parse", "--git-dir"])
-        .output()
-        && out.status.success()
-    {
-        let admin = PathBuf::from(String::from_utf8_lossy(&out.stdout).trim());
-        let lock_file = admin.join("locked");
-        if lock_file.is_file() {
-            let _ = fs::remove_file(&lock_file);
-        }
-        if admin
-            .parent()
-            .and_then(|p| p.file_name())
-            .is_some_and(|n| n == "worktrees")
-        {
-            let _ = fs::remove_dir_all(&admin);
-        }
-    }
 }
 
 /// Only completed update archives are eligible for accounting and cleanup.
@@ -1892,7 +1903,8 @@ mod tests {
         fs::create_dir_all(&orphan_plugin_dir).unwrap();
         fs::write(orphan_plugin_dir.join("cache.bin"), vec![1u8; 24_576]).unwrap();
 
-        let orphan_wt_dir = root_path.join("subagent-worktrees").join("orphan-wt-1");
+        let orphan_wt_id = "1".repeat(64);
+        let orphan_wt_dir = root_path.join("subagent-worktrees").join(&orphan_wt_id);
         fs::create_dir_all(&orphan_wt_dir).unwrap();
         fs::write(orphan_wt_dir.join("blob.bin"), vec![2u8; 40_960]).unwrap();
 
@@ -2647,6 +2659,194 @@ mod tests {
         assert!(!wt_root.join(&ignored_id).exists());
 
         drop(b_reuse_pin);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktrees_enforce_canonical_id_contract_preserve_external_git_admin_and_batch_cleanup()
+    {
+        let (dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let wt_root = root_path.join("subagent-worktrees");
+
+        let live_id = "a".repeat(64);
+        let live_alias_upper = "A".repeat(64);
+        let copied_orphan_id = "b".repeat(64);
+        let batch_1_id = "c".repeat(64);
+        let batch_2_id = "d".repeat(64);
+        let batch_pinned_id = "e".repeat(64);
+        let non_canonical_dir = "not-a-64-char-hex-id";
+
+        // 1. Create a real source git repo and a real git worktree admin directory for live_id.
+        let src_repo = dir.path().join("source-repo");
+        init_git_repo(&src_repo);
+        let live_checkout = wt_root.join(&live_id).join("worktree");
+        fs::create_dir_all(wt_root.join(&live_id)).unwrap();
+        let add_status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&src_repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "maka-live-test",
+                live_checkout.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(add_status.success());
+
+        // Discover the real external git admin dir under source-repo/.git/worktrees/...
+        let git_dir_out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&live_checkout)
+            .args(["rev-parse", "--git-dir"])
+            .output()
+            .unwrap();
+        assert!(git_dir_out.status.success());
+        let live_admin_dir = PathBuf::from(String::from_utf8_lossy(&git_dir_out.stdout).trim());
+        assert!(live_admin_dir.join("HEAD").is_file());
+        fs::write(live_admin_dir.join("locked"), b"active session lock").unwrap();
+
+        // 2. Create an untracked canonical-ID copy whose worktree/.git points at live_id's admin dir!
+        let copied_checkout = wt_root.join(&copied_orphan_id).join("worktree");
+        fs::create_dir_all(&copied_checkout).unwrap();
+        fs::write(
+            copied_checkout.join(".git"),
+            format!(
+                "gitdir: {}
+",
+                live_admin_dir.display()
+            ),
+        )
+        .unwrap();
+        fs::copy(
+            live_checkout.join("README.md"),
+            copied_checkout.join("README.md"),
+        )
+        .unwrap();
+
+        // 3. Create clean batch orphans, a pinned worktree, and a non-canonical directory.
+        init_git_repo(&wt_root.join(&batch_1_id).join("worktree"));
+        init_git_repo(&wt_root.join(&batch_2_id).join("worktree"));
+        init_git_repo(&wt_root.join(&batch_pinned_id).join("worktree"));
+        init_git_repo(&wt_root.join(non_canonical_dir).join("worktree"));
+
+        // Register a live session bound to live_id.
+        struct SeedLiveSession {
+            wt_dir: String,
+        }
+        impl Statement for SeedLiveSession {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                let config = json!({
+                    "title": "Live Session",
+                    "workspace": {
+                        "path": self.wt_dir,
+                        "worktree": {
+                            "directory": self.wt_dir
+                        }
+                    }
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                     VALUES('s-live', 'fp-live', 1, 1000, 2000, 0, ?1)",
+                    rusqlite::params![config],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        let writer = store.data_writer().unwrap();
+        writer
+            .write(SeedLiveSession {
+                wt_dir: live_checkout.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+
+        // 4. Case-alias attack on case-insensitive FS (APFS/NTFS): passing uppercase alias of live_id
+        //    MUST be rejected at the canonical WorktreeId boundary and MUST NOT delete live_id!
+        let alias_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&live_alias_upper, non_canonical_dir],
+                        "allowDirtyIds": [&live_alias_upper, non_canonical_dir]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(alias_res.removed_items, 0);
+        assert_eq!(alias_res.skipped_items, 2);
+        assert!(
+            live_checkout.exists(),
+            "uppercase alias MUST NOT delete live lowercase worktree on case-insensitive FS"
+        );
+        assert!(
+            wt_root.join(non_canonical_dir).exists(),
+            "non-canonical directory MUST NOT be deleted"
+        );
+
+        // Non-canonical directory is still displayed in worktrees(), but marked non-removable.
+        let wt_page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        let non_canon = wt_page
+            .items
+            .iter()
+            .find(|item| item.id == non_canonical_dir)
+            .expect("non-canonical dir should remain visible for user inspection");
+        assert!(!non_canon.removable);
+
+        // 5. Batch cleanup removes copied_orphan_id, batch_1_id, batch_2_id in one batch,
+        //    skips batch_pinned_id (held by shared pin), and NEVER deletes live_id's external git admin!
+        let _pin = store.pin_worktree_shared(&batch_pinned_id).await.unwrap();
+        let batch_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&copied_orphan_id, &batch_1_id, &batch_2_id, &batch_pinned_id, &live_id],
+                        "allowDirtyIds": [&copied_orphan_id]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(batch_res.removed_items, 3);
+        assert_eq!(batch_res.skipped_items, 2);
+        assert!(!wt_root.join(&copied_orphan_id).exists());
+        assert!(!wt_root.join(&batch_1_id).exists());
+        assert!(!wt_root.join(&batch_2_id).exists());
+        assert!(wt_root.join(&batch_pinned_id).exists());
+        assert!(live_checkout.exists());
+        assert!(
+            live_admin_dir.join("HEAD").is_file(),
+            "untracked copy deletion MUST NOT delete external git admin metadata"
+        );
+        assert!(
+            live_admin_dir.join("locked").is_file(),
+            "untracked copy deletion MUST NOT delete external git admin lock file"
+        );
+
+        drop(_pin);
         store.close().await.unwrap();
     }
 }

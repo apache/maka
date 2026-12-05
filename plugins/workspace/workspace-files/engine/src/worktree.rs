@@ -203,12 +203,16 @@ impl Worktrees {
     }
 }
 
-fn valid_id(id: &str) -> io::Result<()> {
-    if id.len() != 64
-        || !id
+/// Returns true iff the given identity matches the canonical 64-character lowercase hex contract.
+pub fn is_valid_id(id: &str) -> bool {
+    id.len() == 64
+        && id
             .bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+}
+
+fn valid_id(id: &str) -> io::Result<()> {
+    if !is_valid_id(id) {
         return Err(invalid(
             "worktree identity must be a 64-character lowercase hex digest",
         ));
