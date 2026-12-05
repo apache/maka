@@ -108,7 +108,6 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
     }
 }
 
-#[derive(Clone)]
 struct CachedSummary {
     modified: Option<SystemTime>,
     len: u64,
@@ -116,11 +115,13 @@ struct CachedSummary {
     search_haystack: String,
 }
 
+type SummaryCache = Arc<std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>>;
+
 struct NotesStore {
     root_id: String,
     notes_dir: PathBuf,
     write_lock: Mutex<()>,
-    summary_cache: Arc<std::sync::Mutex<BTreeMap<String, CachedSummary>>>,
+    summary_cache: SummaryCache,
     events: broadcast::Sender<WatchEvent>,
     stopping: CancellationToken,
 }
@@ -219,6 +220,12 @@ fn encode<T: serde::Serialize>(value: T) -> HandlerResult {
 }
 
 impl NotesStore {
+    fn invalidate_summary(&self, id: &str) {
+        if let Ok(mut guard) = self.summary_cache.lock() {
+            guard.remove(id);
+        }
+    }
+
     async fn list(&self, input: ListInput) -> Result<ListOutput, String> {
         let dir = self.notes_dir.clone();
         let cache = self.summary_cache.clone();
@@ -270,6 +277,7 @@ impl NotesStore {
         })
         .await
         .map_err(|_| "notes_create_join_failed".to_owned())??;
+        self.invalidate_summary(&note.id);
         let _ = self.events.send(WatchEvent::Changed {
             id: note.id.clone(),
             revision: note.revision.clone(),
@@ -303,6 +311,7 @@ impl NotesStore {
         .await
         .map_err(|_| "notes_edit_join_failed".to_owned())??;
         if let EditOutput::Updated { ref note } = outcome {
+            self.invalidate_summary(&note.id);
             let _ = self.events.send(WatchEvent::Changed {
                 id: note.id.clone(),
                 revision: note.revision.clone(),
@@ -327,6 +336,7 @@ impl NotesStore {
         .await
         .map_err(|_| "notes_delete_join_failed".to_owned())??;
         if deleted {
+            self.invalidate_summary(id);
             let _ = self.events.send(WatchEvent::Deleted { id: id.to_owned() });
         }
         Ok(DeleteOutput { deleted })
@@ -549,13 +559,13 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
 
 fn list_sync(
     notes_dir: &Path,
-    cache: &std::sync::Mutex<BTreeMap<String, CachedSummary>>,
+    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
     query: Option<&str>,
 ) -> Result<ListOutput, String> {
     ensure_dirs(notes_dir)?;
     let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_readdir_failed: {e}"))?;
     let snapshot = cache.lock().map(|g| g.clone()).unwrap_or_default();
-    let mut next_cache = BTreeMap::new();
+    let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
     let mut notes = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -580,7 +590,7 @@ fn list_sync(
         let modified = fs_meta.modified().ok();
         let len = fs_meta.len();
         let cached = match snapshot.get(id) {
-            Some(hit) if hit.modified == modified && hit.len == len => hit.clone(),
+            Some(hit) if hit.modified == modified && hit.len == len => Arc::clone(hit),
             _ => {
                 let Ok(content) = fs::read_to_string(&path) else {
                     continue;
@@ -593,7 +603,7 @@ fn list_sync(
                     parsed.tags.join(" ").to_lowercase(),
                     content.to_lowercase()
                 );
-                CachedSummary {
+                Arc::new(CachedSummary {
                     modified,
                     len,
                     summary: NoteSummary {
@@ -608,7 +618,7 @@ fn list_sync(
                         updated_at: mtime_ms(&fs_meta),
                     },
                     search_haystack,
-                }
+                })
             }
         };
         let matches = match query {
