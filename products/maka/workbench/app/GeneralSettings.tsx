@@ -46,10 +46,14 @@ import { uiScale } from './uiScale';
 import {
   appearance,
   colorThemes,
+  fontWeightModes,
+  maxFontWeight,
   maxTextSize,
+  minFontWeight,
   minTextSize,
   trayIcons,
   type ChatLineSpacing,
+  type FontWeightMode,
   type TrayIcon,
 } from './appearance';
 import { trayIconArtwork } from './trayIcon';
@@ -788,6 +792,51 @@ function AppearanceRows(props: { openTheme(): void; openAppIcon(): void }) {
           }
         />
       </SettingsAnchor>
+      <SettingsAnchor id="text-weight">
+        <>
+          <SettingsSelect
+            label={tr('Text weight')}
+            value={appearance.fontWeightMode()}
+            choices={fontWeightModes.map((mode) => ({
+              value: mode,
+              title: fontWeightModeLabel(mode),
+            }))}
+            change={(value) => appearance.chooseFontWeightMode(value as FontWeightMode)}
+          />
+          <If when={appearance.fontWeightMode() === 'custom'}>
+            <SettingsRow
+              label={tr('textWeight.customValue')}
+              trailing={
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                  <IconButton
+                    label={tr('textWeight.lighter')}
+                    icon="minus"
+                    disabled={appearance.fontWeight() <= minFontWeight}
+                    onPress={() => appearance.stepFontWeight(-1)}
+                  />
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      minWidth: 32,
+                      textAlign: 'center',
+                      color: C.text,
+                      fontVariant: ['tabular-nums'],
+                    }}
+                  >
+                    {String(appearance.fontWeight())}
+                  </Text>
+                  <IconButton
+                    label={tr('textWeight.bolder')}
+                    icon="plus"
+                    disabled={appearance.fontWeight() >= maxFontWeight}
+                    onPress={() => appearance.stepFontWeight(1)}
+                  />
+                </View>
+              }
+            />
+          </If>
+        </>
+      </SettingsAnchor>
       <SettingsAnchor id="chat-line-spacing">
         <SettingsSelect
           label={tr('Chat body line spacing')}
@@ -829,6 +878,19 @@ function TrayArtwork(props: { icon: ShownTrayIcon }) {
       style={[{ width: 18, height: 18, tintColor: C.text }, { pointerEvents: 'none' }]}
     />
   );
+}
+
+function fontWeightModeLabel(mode: FontWeightMode): string {
+  switch (mode) {
+    case 'light':
+      return tr('textWeight.light');
+    case 'standard':
+      return tr('textWeight.standard');
+    case 'bold':
+      return tr('textWeight.bold');
+    case 'custom':
+      return tr('textWeight.custom');
+  }
 }
 
 function trayIconRowLabel() {

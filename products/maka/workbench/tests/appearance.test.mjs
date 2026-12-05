@@ -50,7 +50,7 @@ async function importApp(file) {
 }
 async function setup(t, storage, os = 'macos') {
   const id = ++sequence;
-  const fixture = { storage, themes: [], sizes: [], fonts: [] };
+  const fixture = { storage, themes: [], sizes: [], weights: [], fonts: [] };
   globalThis.__appearanceFixture = fixture;
   delete globalThis[Symbol.for('maka.appearance')];
   const native = {
@@ -67,8 +67,15 @@ async function setup(t, storage, os = 'macos') {
       export const setColorScheme = value => fixture.themes.push(value);
       export const setTheme = value => fixture.fonts.push(value?.cssVars.theme['font-sans'] ?? null);
       export const host = {call: async (method, input) => {
-        if (method !== 'appearance.textSize') throw Error(method);
-        fixture.sizes.push(input.scale);
+        if (method === 'appearance.textSize') {
+          fixture.sizes.push(input.scale);
+          return;
+        }
+        if (method === 'appearance.fontWeight') {
+          fixture.weights.push(input.offset);
+          return;
+        }
+        throw Error(method);
       }};`,
     chrome: 'export const ownTitleBar = true;',
   };
@@ -121,6 +128,7 @@ test('independent UI bundles retain user choices and restore untouched startup p
   reads.get('appearance-theme').resolve('light');
   reads.get('appearance-chat-line-spacing').resolve(null);
   reads.get('appearance-text-size').resolve('1.15');
+  reads.get('appearance-font-weight').resolve('bold');
   reads.get('appearance-tray-icon').resolve('tile');
   reads.get('appearance-look').resolve(JSON.stringify(look.presetLooks.mono));
   await setImmediate();
@@ -131,7 +139,11 @@ test('independent UI bundles retain user choices and restore untouched startup p
   assert.equal(root.appearance.look().base, 'paper');
   assert.equal(fixture.fonts.at(-1), look.fontFamilies.serif);
   assert.equal(fixture.themes.at(-1), 'dark');
+  assert.equal(settings.appearance.fontWeightMode(), 'bold');
+  assert.equal(root.appearance.fontWeight(), 500);
+  assert.equal(root.appearance.fontWeightOffset(), 100);
   assert.equal(fixture.sizes.at(-1), 1.15);
+  assert.equal(fixture.weights.at(-1), 100);
   assert.equal(saved.get('appearance-theme'), 'dark');
   assert.equal(JSON.parse(saved.get('appearance-look')).base, 'paper');
 });
@@ -437,4 +449,95 @@ test('chat spacing defaults to standard and restores the choice alongside text s
   reopened.settings.appearance.chooseChatLineSpacing('standard');
   await reopened.settings.appearance.whenIdle();
   assert.equal(saved.get('appearance-chat-line-spacing'), 'standard');
+});
+
+test('font weight presets and custom values persist, clamp, restore, and stay independent of theme changes', async (t) => {
+  const saved = new Map();
+  const storage = {
+    getItem: async (key) => saved.get(key) ?? null,
+    setItem: async (key, value) => saved.set(key, value),
+  };
+  const first = await setup(t, storage);
+  await first.root.initializeAppearance();
+  assert.equal(first.root.appearance.fontWeightMode(), 'standard');
+  assert.equal(first.root.appearance.fontWeight(), 400);
+  assert.equal(first.root.appearance.fontWeightOffset(), 0);
+
+  // Switching presets updates both bundles and forwards signed offsets to the host.
+  first.settings.appearance.chooseFontWeightMode('light');
+  assert.equal(first.root.appearance.fontWeightMode(), 'light');
+  assert.equal(first.root.appearance.fontWeight(), 300);
+  assert.equal(first.root.appearance.fontWeightOffset(), -100);
+  assert.equal(first.fixture.weights.at(-1), -100);
+
+  // Switching to custom keeps the current weight and steps by 100 within 200..600.
+  first.settings.appearance.chooseFontWeightMode('custom');
+  assert.equal(first.root.appearance.fontWeightMode(), 'custom');
+  assert.equal(first.root.appearance.fontWeight(), 300);
+  first.settings.appearance.stepFontWeight(-1);
+  first.settings.appearance.stepFontWeight(-1);
+  assert.equal(first.root.appearance.fontWeight(), 200);
+  assert.equal(first.root.appearance.fontWeightOffset(), -200);
+  assert.equal(first.fixture.weights.at(-1), -200);
+
+  // Normalization rounds and clamps arbitrary custom inputs to 200..600 multiples of 100.
+  first.settings.appearance.chooseCustomFontWeight(950);
+  assert.equal(first.root.appearance.fontWeight(), 600);
+  assert.equal(first.root.appearance.fontWeightOffset(), 200);
+  first.settings.appearance.chooseCustomFontWeight(460);
+  assert.equal(first.root.appearance.fontWeight(), 500);
+  first.settings.appearance.chooseCustomFontWeight(Number.NaN);
+  assert.equal(first.root.appearance.fontWeight(), 400);
+  first.settings.appearance.chooseCustomFontWeight(600);
+
+  // Changing theme or look never resets text weight.
+  first.settings.appearance.chooseTheme('dark');
+  first.settings.appearance.choosePreset('paper');
+  first.settings.appearance.resetLook();
+  assert.equal(first.root.appearance.fontWeightMode(), 'custom');
+  assert.equal(first.root.appearance.fontWeight(), 600);
+  await first.settings.appearance.whenIdle();
+  assert.equal(saved.get('appearance-font-weight'), 'custom:600');
+
+  // Reopening restores custom mode and applies +200 offset to the host.
+  const reopened = await setup(t, storage);
+  await reopened.root.initializeAppearance();
+  assert.equal(reopened.root.appearance.fontWeightMode(), 'custom');
+  assert.equal(reopened.root.appearance.fontWeight(), 600);
+  assert.equal(reopened.root.appearance.fontWeightOffset(), 200);
+  assert.equal(reopened.fixture.weights.at(-1), 200);
+
+  // Stepping with 0 resets custom weight to default (400) while staying custom; no-op avoids extra host calls.
+  reopened.settings.appearance.stepFontWeight(0);
+  assert.equal(reopened.root.appearance.fontWeight(), 400);
+  const countAfterReset = reopened.fixture.weights.length;
+  reopened.settings.appearance.stepFontWeight(0);
+  assert.equal(reopened.fixture.weights.length, countAfterReset);
+});
+
+test('invalid saved font weight values safely fall back to standard', async (t) => {
+  for (const invalid of [
+    '',
+    'heavy',
+    'custom:',
+    'custom:abc',
+    'custom:100',
+    'custom:700',
+    'custom:350',
+  ]) {
+    const saved = new Map([['appearance-font-weight', invalid]]);
+    const { root, fixture } = await setup(t, {
+      getItem: async (key) => saved.get(key) ?? null,
+      setItem: async () => {},
+    });
+    await root.initializeAppearance();
+    assert.equal(
+      root.appearance.fontWeightMode(),
+      'standard',
+      `mode for ${JSON.stringify(invalid)}`,
+    );
+    assert.equal(root.appearance.fontWeight(), 400, `weight for ${JSON.stringify(invalid)}`);
+    assert.equal(root.appearance.fontWeightOffset(), 0, `offset for ${JSON.stringify(invalid)}`);
+    assert.deepEqual(fixture.weights, [], `no host call for ${JSON.stringify(invalid)}`);
+  }
 });
