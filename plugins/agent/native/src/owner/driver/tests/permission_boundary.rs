@@ -649,8 +649,22 @@ async fn external_agent_sessions_default_to_full_access_without_escalating_child
         assert_eq!(access.sandbox_floor(&direct).await?, Sandbox::Disabled);
         assert_eq!(access.sandbox_floor(&nested).await?, Sandbox::Disabled);
 
-        // 2. Switching a WorkspaceWrite native session to an external agent promotes it to
-        // DangerFullAccess and advances boundary_revision once.
+        // 2. Switching a ReadOnly native session to an external agent promotes it to
+        // DangerFullAccess, and switching back to a native model restores ReadOnly without
+        // leaking full access to the native model.
+        let native_model = {
+            let catalog = owner.configuration.catalog().await?;
+            let conn = catalog
+                .connections
+                .iter()
+                .find(|row| row.enabled && !row.enabled_model_ids.is_empty())
+                .ok_or("expected an enabled native model connection in Rig")?;
+            json!({
+                "kind": "model",
+                "connectionId": conn.connection_id,
+                "modelId": conn.enabled_model_ids[0],
+            })
+        };
         let native_created = commit_mutation(
             &rig,
             "create",
@@ -658,6 +672,7 @@ async fn external_agent_sessions_default_to_full_access_without_escalating_child
                 "title": "Native then external",
                 "labels": [],
                 "workspace": { "kind": "directory", "path": workspace },
+                "backend": native_model,
             }),
         )
         .await?;
@@ -671,7 +686,24 @@ async fn external_agent_sessions_default_to_full_access_without_escalating_child
             before.configuration.permissions.access,
             WorkspaceAccess::WorkspaceWrite
         );
-        assert_eq!(before.configuration.boundary_revision, 0);
+        let narrowed = update_permissions(
+            &rig,
+            &native_id,
+            before.revision,
+            WorkspaceAccess::ReadOnly,
+            false,
+            false,
+        )
+        .await?;
+        assert_eq!(narrowed["kind"], "committed", "{narrowed}");
+        assert_eq!(
+            owner
+                .mutable_session(&native_id)
+                .await?
+                .configuration
+                .boundary_revision,
+            1
+        );
 
         let switched = commit_mutation(
             &rig,
@@ -688,7 +720,7 @@ async fn external_agent_sessions_default_to_full_access_without_escalating_child
             after.configuration.permissions.access,
             WorkspaceAccess::DangerFullAccess
         );
-        assert_eq!(after.configuration.boundary_revision, 1);
+        assert_eq!(after.configuration.boundary_revision, 2);
 
         let idempotent = commit_mutation(
             &rig,
@@ -706,7 +738,115 @@ async fn external_agent_sessions_default_to_full_access_without_escalating_child
                 .await?
                 .configuration
                 .boundary_revision,
-            1
+            2
+        );
+
+        // Switching back to the native model restores ReadOnly.
+        let restored = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": native_id,
+                "backend": native_model,
+            }),
+        )
+        .await?;
+        assert_eq!(restored["kind"], "committed", "{restored}");
+        let after_restore = owner.mutable_session(&native_id).await?;
+        assert_eq!(
+            after_restore.configuration.permissions.access,
+            WorkspaceAccess::ReadOnly
+        );
+        assert_eq!(after_restore.configuration.boundary_revision, 3);
+
+        // Re-selecting the same external backend after an explicit metadata narrowing
+        // does not override the explicit metadata decision.
+        let ext_explicit = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "Explicit metadata external",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(ext_explicit["kind"], "created", "{ext_explicit}");
+        let ext_explicit_id = ext_explicit["session"]["id"]
+            .as_str()
+            .ok_or("ext_explicit id missing")?
+            .to_owned();
+        let ext_rev = owner.mutable_session(&ext_explicit_id).await?.revision;
+        let explicit_ro = update_permissions(
+            &rig,
+            &ext_explicit_id,
+            ext_rev,
+            WorkspaceAccess::ReadOnly,
+            false,
+            false,
+        )
+        .await?;
+        assert_eq!(explicit_ro["kind"], "committed", "{explicit_ro}");
+        let reselected = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": ext_explicit_id,
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(reselected["kind"], "committed", "{reselected}");
+        assert_eq!(
+            owner
+                .mutable_session(&ext_explicit_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::ReadOnly
+        );
+
+        // A freshly created external session promoted from WorkspaceWrite restores
+        // WorkspaceWrite if later switched to a native model.
+        let ext_to_native_created = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "External then native",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(
+            ext_to_native_created["kind"], "created",
+            "{ext_to_native_created}"
+        );
+        let ext_to_native_id = ext_to_native_created["session"]["id"]
+            .as_str()
+            .ok_or("ext_to_native id missing")?
+            .to_owned();
+        let back_to_native = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": ext_to_native_id,
+                "backend": native_model,
+            }),
+        )
+        .await?;
+        assert_eq!(back_to_native["kind"], "committed", "{back_to_native}");
+        assert_eq!(
+            owner
+                .mutable_session(&ext_to_native_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::WorkspaceWrite
         );
 
         // 3. Role with external backend: inherit gets DangerFullAccess, explicit read_only clips.

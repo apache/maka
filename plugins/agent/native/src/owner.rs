@@ -1338,16 +1338,24 @@ impl Owner {
                 Rejection::ToolsUnavailable
             }));
         }
-        // External agents run outside the Maka sandbox, so user-created sessions
-        // default to full access rather than the native chat sandbox mode.
+        // External agents run outside the Maka sandbox, so direct user-created sessions
+        // default to full access rather than the native chat sandbox mode. Cross-Root
+        // relays and agent-created child sessions keep their original ceiling.
+        let mut native_access_before_external = None;
         if parent_session_id.is_none()
             && managed.is_none()
+            && !matches!(purpose, creation::Purpose::CrossRoot { .. })
             && backend.as_ref().is_some_and(is_external_backend)
+            && permissions.access != WorkspaceAccess::DangerFullAccess
         {
+            native_access_before_external = Some(permissions.access);
             permissions.access = WorkspaceAccess::DangerFullAccess;
         }
         if let Some(role_permissions) = role_permissions {
             permissions.access = role_permissions.clip(permissions.access);
+            if permissions.access != WorkspaceAccess::DangerFullAccess {
+                native_access_before_external = None;
+            }
         }
         if let Some(names) = &tools
             && names.iter().any(|name| !self.tools.contains(name))
@@ -1389,6 +1397,7 @@ impl Owner {
                 labels: input.labels.clone(),
                 workspace: binding,
                 permissions: permissions.clone(),
+                native_access_before_external,
                 boundary_revision: 0,
             },
         )
@@ -1506,6 +1515,7 @@ impl Owner {
             }
             if let Some(change) = input.permissions {
                 configuration.permissions = change.settings;
+                configuration.native_access_before_external = None;
             }
             Ok(())
         })
@@ -1599,7 +1609,13 @@ impl Owner {
 pub(crate) fn is_external_backend(backend: &BackendPreference) -> bool {
     matches!(
         backend,
-        BackendPreference::Executor { selection } if selection.executor == "external"
+        BackendPreference::Executor { selection }
+            if selection.executor == "external"
+                && selection
+                    .settings
+                    .runtime
+                    .as_deref()
+                    .is_some_and(|runtime| !runtime.is_empty())
     )
 }
 

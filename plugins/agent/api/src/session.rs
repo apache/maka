@@ -17,7 +17,7 @@
  * under the License.
  */
 
-use crate::contract::{Workspace, WorkspacePermissions};
+use crate::contract::{Workspace, WorkspaceAccess, WorkspacePermissions};
 use maka_sandbox::workspace::{BindingRef, BindingStamp};
 use serde::{Deserialize, Serialize};
 
@@ -45,6 +45,10 @@ pub struct StoredSessionConfiguration {
     pub labels: Vec<String>,
     pub workspace: BindingRef,
     pub permissions: WorkspacePermissions,
+    /// Native sandbox access captured before auto-promoting an external-agent session
+    /// to full access, restored if the user switches the session back to a native model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_access_before_external: Option<WorkspaceAccess>,
     /// Local permission base. Resolve with the binding epoch before checking authority.
     #[serde(rename = "boundary_revision")]
     pub boundary_revision: u64,

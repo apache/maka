@@ -334,6 +334,7 @@ impl Owner {
             labels: input.labels,
             workspace,
             permissions,
+            native_access_before_external: None,
             boundary_revision: 0,
         };
 

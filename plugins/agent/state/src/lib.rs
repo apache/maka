@@ -736,6 +736,16 @@ fn migrate_applied_preset_to_role(
 fn migrate_external_agent_full_access(
     c: &rusqlite::Connection,
 ) -> Result<(), maka_event_log::StoreError> {
+    let mut cross_root_stmt = c.prepare(
+        "SELECT DISTINCT json_extract(receipt_json, '$.session.id')
+         FROM agent_cross_root_inbox
+         WHERE json_extract(receipt_json, '$.session.id') IS NOT NULL",
+    )?;
+    let cross_root_sessions: std::collections::HashSet<String> = cross_root_stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    drop(cross_root_stmt);
+
     let mut stmt = c.prepare(
         r#"SELECT id, configuration FROM session_control WHERE instr(configuration, '"external"') > 0"#,
     )?;
@@ -745,6 +755,9 @@ fn migrate_external_agent_full_access(
     drop(stmt);
     let mut update = c.prepare("UPDATE session_control SET configuration = ?1 WHERE id = ?2")?;
     for (id, raw) in rows {
+        if cross_root_sessions.contains(&id) {
+            continue;
+        }
         let mut parsed: serde_json::Value = serde_json::from_str(&raw)?;
         let Some(obj) = parsed.as_object_mut() else {
             continue;
@@ -757,9 +770,16 @@ fn migrate_external_agent_full_access(
                     && backend
                         .get("selection")
                         .and_then(serde_json::Value::as_object)
-                        .and_then(|sel| sel.get("executor"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("external")
+                        .is_some_and(|sel| {
+                            sel.get("executor").and_then(serde_json::Value::as_str)
+                                == Some("external")
+                                && sel
+                                    .get("settings")
+                                    .and_then(serde_json::Value::as_object)
+                                    .and_then(|settings| settings.get("runtime"))
+                                    .and_then(serde_json::Value::as_str)
+                                    .is_some_and(|runtime| !runtime.is_empty())
+                        })
             });
         if !is_external {
             continue;
@@ -781,14 +801,16 @@ fn migrate_external_agent_full_access(
         if role_narrowed {
             continue;
         }
-        let current_access = obj
+        let Some(previous_access) = obj
             .get("permissions")
             .and_then(serde_json::Value::as_object)
             .and_then(|perms| perms.get("access"))
-            .and_then(serde_json::Value::as_str);
-        if !matches!(current_access, Some("read_only" | "workspace_write")) {
+            .and_then(serde_json::Value::as_str)
+            .filter(|access| matches!(*access, "read_only" | "workspace_write"))
+            .map(str::to_owned)
+        else {
             continue;
-        }
+        };
         let next_boundary = obj
             .get("boundary_revision")
             .and_then(serde_json::Value::as_u64)
@@ -809,6 +831,8 @@ fn migrate_external_agent_full_access(
                 serde_json::Value::String("danger_full_access".into()),
             );
         }
+        obj.entry("nativeAccessBeforeExternal".to_owned())
+            .or_insert_with(|| serde_json::Value::String(previous_access));
         obj.insert("boundary_revision".into(), serde_json::json!(next_boundary));
         let updated = serde_json::to_string(&parsed)?;
         update.execute(rusqlite::params![updated, id])?;
@@ -1402,6 +1426,10 @@ mod migration_tests {
             "kind": "executor",
             "selection": { "executor": "external", "settings": { "runtime": "codex" } }
         });
+        let service_named_external = serde_json::json!({
+            "kind": "executor",
+            "selection": { "executor": "external", "settings": {} }
+        });
         let model_backend = serde_json::json!({
             "kind": "model",
             "connectionId": "openai",
@@ -1435,6 +1463,22 @@ mod migration_tests {
                 }),
             ),
             (
+                "ext-cross-root",
+                serde_json::json!({
+                    "backend": ext_backend,
+                    "permissions": { "access": "workspace_write", "requestPermissions": false },
+                    "boundary_revision": 0
+                }),
+            ),
+            (
+                "ext-service-only",
+                serde_json::json!({
+                    "backend": service_named_external,
+                    "permissions": { "access": "workspace_write", "requestPermissions": false },
+                    "boundary_revision": 0
+                }),
+            ),
+            (
                 "ext-narrow-role",
                 serde_json::json!({
                     "backend": ext_backend,
@@ -1459,6 +1503,11 @@ mod migration_tests {
             )
             .unwrap();
         }
+        db.execute(
+            "INSERT INTO agent_cross_root_inbox(source_root, op_id, digest, receipt_json, input_json) VALUES('peer-root', 'op-1', 'digest-1', ?1, NULL)",
+            [serde_json::json!({"kind": "created", "session": {"id": "ext-cross-root"}}).to_string()],
+        )
+        .unwrap();
 
         maka_event_log::migration::run(&db, &catalog).unwrap();
 
@@ -1476,15 +1525,25 @@ mod migration_tests {
         let ext_top = read("ext-top");
         assert_eq!(ext_top["permissions"]["access"], "danger_full_access");
         assert_eq!(ext_top["permissions"]["requestPermissions"], true);
+        assert_eq!(ext_top["nativeAccessBeforeExternal"], "workspace_write");
         assert_eq!(ext_top["boundary_revision"], 3);
 
         let ext_inherit = read("ext-inherit-role");
         assert_eq!(ext_inherit["permissions"]["access"], "danger_full_access");
+        assert_eq!(ext_inherit["nativeAccessBeforeExternal"], "workspace_write");
         assert_eq!(ext_inherit["boundary_revision"], 1);
 
         let ext_child = read("ext-child");
         assert_eq!(ext_child["permissions"]["access"], "workspace_write");
         assert_eq!(ext_child["boundary_revision"], 0);
+
+        let ext_cross_root = read("ext-cross-root");
+        assert_eq!(ext_cross_root["permissions"]["access"], "workspace_write");
+        assert_eq!(ext_cross_root["boundary_revision"], 0);
+
+        let ext_service = read("ext-service-only");
+        assert_eq!(ext_service["permissions"]["access"], "workspace_write");
+        assert_eq!(ext_service["boundary_revision"], 0);
 
         let ext_narrow = read("ext-narrow-role");
         assert_eq!(ext_narrow["permissions"]["access"], "read_only");

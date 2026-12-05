@@ -288,7 +288,11 @@ const accessOfSandboxMode = {
   AgentWorkspaceAccess
 >;
 function isExternalBackend(backend: ModelBackend | null | undefined): boolean {
-  return backend?.kind === 'executor' && backend.selection.executor === 'external';
+  return (
+    backend?.kind === 'executor' &&
+    backend.selection.executor === 'external' &&
+    Boolean(backend.selection.settings.runtime)
+  );
 }
 
 function clipAccessByRole(
@@ -3848,6 +3852,7 @@ export function createConversationUi(
                           updatePending({ role: null });
                         }}
                         createFromCurrent={() => {
+                          const rolePerm = pendingRole()?.permissions;
                           const currentAccess = isExternalBackend(pendingBackend())
                             ? null
                             : draftAccess();
@@ -3856,11 +3861,13 @@ export function createConversationUi(
                             prefill: {
                               backend: pendingBackend(),
                               permissions:
-                                currentAccess === 'read_only'
-                                  ? 'read_only'
-                                  : currentAccess === 'workspace_write'
-                                    ? 'workspace_write'
-                                    : 'inherit',
+                                rolePerm && rolePerm !== 'inherit'
+                                  ? rolePerm
+                                  : currentAccess === 'read_only'
+                                    ? 'read_only'
+                                    : currentAccess === 'workspace_write'
+                                      ? 'workspace_write'
+                                      : 'inherit',
                             },
                           });
                           shell()?.openSettings(undefined, 'roles');
