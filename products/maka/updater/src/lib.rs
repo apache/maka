@@ -20,6 +20,9 @@
 //! Channel-isolated self-update for packaged Maka desktop and CLI installations,
 //! built directly on `nsh-updater` and Maka's durable Host restart flow.
 
+#[cfg(unix)]
+pub mod cli_path;
+
 use futures_util::StreamExt as _;
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;

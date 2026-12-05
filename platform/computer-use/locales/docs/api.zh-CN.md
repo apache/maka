@@ -13,7 +13,7 @@ Computer Use 是独立且持久的 JavaScript REPL，直接调用 cua_repl；无
   macOS 传入已观察的 app PID 时，会包含该 app 的浮动面板。
   窗口条目包含 `pid` 和 `bindable`，选择 `bindable: true` 的窗口。不可绑定的条目包含
   `bindingError`。macOS 可绑定窗口还提供 `applicationId` 和 `appPath`，绑定时会检查当前窗口身份和应用授权。
-- `const app = await cua.getApp("Name / bundle ID / app path")` 或 `getApp({windowId})`。
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` 或 `getApp({windowId}, {emit?})`。
   macOS 会启动缺失的应用。Windows getApp 选择已打开的窗口；先使用来自 cua.listApps() 的 ID 调用 `await cua.computer.launch_app({app: appId})`，再刷新清单并选择确切窗口。名称有歧义时选择确切窗口。Linux 要求应用已打开。
 - `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
 - `const browser = await cua.getBrowser({id? , url?})`：只选择，不打开标签页。目标 URL 无需已打开；存在多个可用提供方时指定 ID。
@@ -54,7 +54,7 @@ macOS 滚动使用正的有限数字页数，默认一页，并拒绝 `{pixels}`
 
 输入派发成功不代表已经确定应用的结果状态。
 浏览器坐标操作使用 CSS 视口坐标，无需先截图；截图不缩放坐标。Linux 窗口局部坐标无需先截图即可使用。原生截图映射（macOS、Linux、Windows）在输入操作后继续有效，直到下一次观察替换或窗口几何/缩放变化；仅 AX 观察会清除图像映射，而仅截图观察会保留 macOS 已缓存的无障碍元素并打印像素尺寸（`Screenshot: WxH px`）。原生语义操作使用保留的无障碍元素。应用菜单仅限所属进程和确切绑定窗口，关闭菜单的内容不会显示。菜单交互可能激活绑定窗口，并在菜单打开时保持激活。
-原生坐标和键盘输入默认向绑定的确切窗口后台投递。不支持后台投递时会报告原因，不会自动改为前台重发；未验证的操作可能已经投递。网页优先使用浏览器 Tab 操作，避免桌面焦点和指针输入。原生文本优先使用 `typeText` 或 `setValue`；macOS `paste` 会优先后台投递，仅在必要时回退到前台剪贴板粘贴；原生菜单也可能激活窗口。部分坐标路径可能移动系统指针，投递元数据会报告实际路径。需要时可明确调用原生 `app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 请求前台投递（例如拖动标题栏、调整窗口大小或跨窗口拖拽），默认是 `"background"`。不要自动重试未验证的输入或静默切换模式。
+原生坐标和键盘输入默认向绑定的确切窗口后台投递。不支持后台投递时会报告原因，不会自动改为前台重发；未验证的操作可能已经投递。网页优先使用浏览器 Tab 操作，避免桌面焦点和指针输入。原生文本优先使用 `typeText` 或 `setValue`；macOS `paste` 会优先后台投递，仅在必要时回退到前台剪贴板粘贴；原生菜单也可能激活窗口。部分坐标路径可能移动系统指针，投递元数据会报告实际路径。需要时可明确调用原生 `app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows)、`app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 请求前台投递（例如拖动标题栏、调整窗口大小或跨窗口拖拽），默认是 `"background"`。不要自动重试未验证的输入或静默切换模式。
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->

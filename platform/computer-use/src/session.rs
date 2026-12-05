@@ -1986,6 +1986,11 @@ impl Session {
         } = &action
             && let Some(macos) = self.targets.get(handle).unwrap().macos.clone()
         {
+            if options.delivery_mode == DeliveryMode::Foreground {
+                return Err(failed(
+                    r#"unsupported: foreground click on macOS requires [x, y] coordinates (call app.bringToFront() before app.click(index), or use app.click([x, y], { deliveryMode: "foreground" }))"#,
+                ));
+            }
             let count = options.click_count.unwrap_or(1);
             if !(1..=3).contains(&count) {
                 return Err(failed("clickCount must be between 1 and 3"));
@@ -2137,7 +2142,7 @@ impl Session {
                 if !(1..=3).contains(&count) {
                     return Err(failed("clickCount must be between 1 and 3"));
                 }
-                let mut args = json!({"target":bound,"button":options.mouse_button.unwrap_or(MouseButton::Left).name(),"count":count,"delivery_mode":"background"});
+                let mut args = json!({"target":bound,"button":options.mouse_button.unwrap_or(MouseButton::Left).name(),"count":count,"delivery_mode":options.delivery_mode.as_str()});
                 match position {
                     Position::Element(index) => {
                         args["element_token"] =

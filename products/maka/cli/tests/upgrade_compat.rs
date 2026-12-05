@@ -1352,6 +1352,43 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "v66 agent_usage_json_blobs JSON validity violated on {rel}"
                 );
             }
+            if versions.contains(&77) {
+                let has_contents: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_contents {
+                    let mismatched: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents c
+                             LEFT JOIN content_payload_sizes s ON s.id = c.id
+                             WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let extra: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM content_payload_sizes s
+                             LEFT JOIN contents c ON c.id = s.id
+                             WHERE c.id IS NULL",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        mismatched, 0,
+                        "v77 content_payload_sizes must match every contents row on {rel}"
+                    );
+                    assert_eq!(
+                        extra, 0,
+                        "v77 content_payload_sizes must not contain orphan rows on {rel}"
+                    );
+                }
+            }
             ledgers.insert(rel, versions);
         }
     }
@@ -2463,6 +2500,81 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
         marks
     };
 
+    let v78_external_before: Vec<(PathBuf, Vec<String>)> = {
+        let mut dbs = Vec::new();
+        collect_sqlite_files(&dirs.root, &mut dbs);
+        let mut candidates = Vec::new();
+        for db in dbs {
+            let conn = Connection::open(&db).unwrap();
+            let has_migrations: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='_sqlx_migrations'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let has_sessions: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='session_control'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if has_migrations == 0 || has_sessions == 0 {
+                continue;
+            }
+            let has_v78: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM _sqlx_migrations WHERE version = 78 AND success = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            if has_v78 > 0 {
+                continue;
+            }
+            let has_inbox: i64 = conn
+                .query_row(
+                    "SELECT count(*) FROM sqlite_master WHERE type='table' AND name='agent_cross_root_inbox'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let sql = if has_inbox > 0 {
+                "SELECT id FROM session_control
+                 WHERE json_extract(configuration, '$.backend.kind') = 'executor'
+                   AND json_extract(configuration, '$.backend.selection.executor') = 'external'
+                   AND COALESCE(json_extract(configuration, '$.backend.selection.settings.runtime'), '') != ''
+                   AND json_extract(configuration, '$.parentSessionId') IS NULL
+                   AND COALESCE(json_extract(configuration, '$.appliedRole.permissions'), 'inherit') = 'inherit'
+                   AND json_extract(configuration, '$.permissions.access') = 'workspace_write'
+                   AND id NOT IN (
+                       SELECT json_extract(receipt_json, '$.session.id')
+                       FROM agent_cross_root_inbox
+                       WHERE json_extract(receipt_json, '$.session.id') IS NOT NULL
+                   )"
+            } else {
+                "SELECT id FROM session_control
+                 WHERE json_extract(configuration, '$.backend.kind') = 'executor'
+                   AND json_extract(configuration, '$.backend.selection.executor') = 'external'
+                   AND COALESCE(json_extract(configuration, '$.backend.selection.settings.runtime'), '') != ''
+                   AND json_extract(configuration, '$.parentSessionId') IS NULL
+                   AND COALESCE(json_extract(configuration, '$.appliedRole.permissions'), 'inherit') = 'inherit'
+                   AND json_extract(configuration, '$.permissions.access') = 'workspace_write'"
+            };
+            let mut stmt = conn.prepare(sql).unwrap();
+            let ids: Vec<String> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .collect::<Result<_, _>>()
+                .unwrap();
+            if !ids.is_empty() {
+                candidates.push((db, ids));
+            }
+        }
+        candidates
+    };
+
     // Stage 1: Cold startup & in-place schema/data migrations.
     let maka_server = if let Some(fixture) = &manifest.maka_server {
         let (server, client, config_revision) =
@@ -2507,6 +2619,27 @@ async fn verify_capsule(bin: &Path, capsule_dir: &Path) {
 
 
         verify_queued_after_upgrade(&queued_before);
+        for (db, ids) in &v78_external_before {
+            let conn = Connection::open(db).unwrap();
+            for id in ids {
+                let raw: String = conn
+                    .query_row(
+                        "SELECT configuration FROM session_control WHERE id = ?1",
+                        [id],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                let cfg: Value = serde_json::from_str(&raw).unwrap();
+                assert_eq!(
+                    cfg["permissions"]["access"], "danger_full_access",
+                    "v78 must promote pre-v78 workspace_write external session {id}"
+                );
+                assert_eq!(
+                    cfg["nativeAccessBeforeExternal"], "workspace_write",
+                    "v78 must preserve restorable native access for session {id}"
+                );
+            }
+        }
         let found = call(
             &client, "agent", "lookupSubmission",
             json!({"sessionId":manifest.primary_session_id, "idempotencyKey":manifest.nonce}),

@@ -6733,7 +6733,9 @@ export interface ServiceMethods {
     };
     storageOverview: {
       mode: 'query';
-      input: {};
+      input: {
+        waitForDbstat?: boolean;
+      };
       output: {
         stateRootPath: string;
         totalBytes: number;
@@ -9233,6 +9235,10 @@ export interface AgentSessionReadOutput_AgentSessionRunOverview {
   state: string;
   stopped: boolean;
   error?: string | null;
+  /**
+   * Single-line preview of the latest completed Run's final assistant reply.
+   */
+  replyPreview?: string | null;
   blockers?: string[];
 }
 export interface AgentSessionReadOutput_InteractionRecord {
@@ -9380,6 +9386,7 @@ export interface AgentSessionReadOutput_AgentTranscriptEntry {
   resultPath?: string | null;
   offset?: number | null;
   totalBytes?: number | null;
+  sourceCitation?: boolean;
   text: string;
 }
 export interface AgentSessionReadOutput_AgentRoomPostEntry {
@@ -9638,6 +9645,7 @@ export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
   databaseFreelistBytes: number;
   pendingContentReleases: number;
   dbstatAvailable: boolean;
+  dbstatPending: boolean;
   configBytes: number;
   clientStateBytes: number;
   updatesCacheBytes: number;

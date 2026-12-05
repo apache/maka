@@ -23,7 +23,7 @@ import { appIcons, supportsAppIcon } from './appIcons';
 import { SettingsAnchor } from './SettingsAnchor';
 import { BrandIcon } from './BrandIcon';
 import { DictationMicrophoneSelect } from './DictationMicrophoneSelect';
-import { dictationPreferences as dictation } from './dictationPreferences';
+import { dictationPreferences as dictation, supportsDictation } from './dictationPreferences';
 import { colorScheme, Image, inputAction, platform, signal, Text, View } from 'nsh';
 import { Menu, MenuItem } from 'nsh/base';
 import type {
@@ -126,7 +126,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
   const owner = props.owner;
   const request = props.request;
   const facts = owner.facts;
-  if (platform.os === 'macos' && platform.idiom !== 'terminal')
+  if (supportsDictation())
     void dictation
       .initialize()
       .then(() => (dictation.enabled() ? dictation.refresh() : undefined))
@@ -195,7 +195,7 @@ function GeneralRoot(props: { owner: GeneralSettingsOwner; request: GeneralActio
       >
         <SettingsAnchor id="conversations">
           <SettingsSection title={tr('Conversations')}>
-            <If when={platform.os === 'macos' && platform.idiom !== 'terminal'}>
+            <If when={supportsDictation()}>
               <SettingsAnchor id="dictation">
                 <SettingsRow
                   label={tr('Dictation')}

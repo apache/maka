@@ -785,6 +785,7 @@ impl Owner {
                         labels: vec![],
                         workspace,
                         permissions: approval.target().permissions.clone(),
+                        native_access_before_external: None,
                         boundary_revision: 0,
                     },
                     fire.scheduled_at as u64,

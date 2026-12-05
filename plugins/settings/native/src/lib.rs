@@ -99,6 +99,9 @@ pub fn provide_with_configuration_root(
                                 .await
                                 .map_err(|_| "settings_store_unavailable")?,
                         );
+                        if implementation == IMPLEMENTATION {
+                            storage::spawn_background_warmup(persistence.store().clone());
+                        }
                         Ok::<_, String>(Arc::new(service::Settings {
                             source: persistence.source().clone(),
                             workspace_locations: configuration.workspace_locations,

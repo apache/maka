@@ -797,6 +797,44 @@ async fn run_session_tools_edge_cases() -> TestResult<()> {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
 
+        let parent_status = call(
+            client,
+            "agent",
+            "sessionRead",
+            json!({"sessionId": parent_id, "view": "status_only"}),
+        )
+        .await?;
+        assert_eq!(parent_status["run"]["state"], "completed", "{parent_status}");
+        assert_eq!(
+            parent_status["run"]["replyPreview"], "Observed worker failure.",
+            "status_only sessionRead must expose structured replyPreview: {parent_status}"
+        );
+        assert!(parent_status.get("transcript").is_none(), "{parent_status}");
+
+        let catalog_page = call(
+            client,
+            "agent",
+            "list",
+            json!({
+                "scope": {"kind": "all"},
+                "filter": "all",
+                "includeArchived": false,
+                "position": {"kind": "start"},
+                "rootsOnly": false
+            }),
+        )
+        .await?;
+        let catalog_sessions = catalog_page["sessions"].as_array().unwrap();
+        let catalog_terminal = |sid: &str| {
+            catalog_sessions
+                .iter()
+                .find(|row| row["id"] == sid)
+                .and_then(|row| row.get("lastRunTerminal"))
+                .and_then(|v| v.as_str())
+        };
+        assert_eq!(catalog_terminal(parent_id), Some("completed"), "{catalog_page}");
+        assert_eq!(catalog_terminal(&fail_id), Some("failed"), "{catalog_page}");
+
         let fail_read = call(
             client,
             "agent",
@@ -805,6 +843,7 @@ async fn run_session_tools_edge_cases() -> TestResult<()> {
         )
         .await?;
         assert_eq!(fail_read["run"]["state"], "failed", "{fail_read}");
+        assert!(fail_read["run"].get("replyPreview").is_none(), "{fail_read}");
         assert!(
             fail_read["run"]["error"]
                 .as_str()

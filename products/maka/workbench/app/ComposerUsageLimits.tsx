@@ -31,7 +31,6 @@ import {
   composerToolbarControlStyle,
   floatingStyle,
   menuDetailTextStyle,
-  quietFocusStyle,
   stateLayer,
   textTooltip,
   fontSizes,
@@ -131,7 +130,6 @@ function ComposerUsagePopover(props: {
             flexShrink: 0,
           }}
           hoverStyle={{ backgroundColor: stateLayer('hover') }}
-          focusStyle={quietFocusStyle()}
           activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <If when={balanceSummary() !== null}>

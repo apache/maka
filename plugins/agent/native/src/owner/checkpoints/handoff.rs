@@ -415,6 +415,7 @@ impl Owner {
                     labels: vec![],
                     workspace: candidate.reference(),
                     permissions: input.permissions,
+                    native_access_before_external: None,
                     boundary_revision: 0,
                 };
                 let resolved = configuration

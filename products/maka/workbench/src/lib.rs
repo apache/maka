@@ -1059,55 +1059,40 @@ mod tests {
             nsh_testing::Headless::start(config).unwrap()
         };
 
-        // macOS desktop: general.search() includes microphone (English + Chinese), and
-        // revealTarget('microphone') routes directly into Settings > General > Dictation.
-        let mut mac_desktop = start(
-            nsh_core::platform::Os::MacOs,
-            nsh_core::platform::Idiom::Desktop,
-        );
-        mac_desktop
-            .wait_for("text:search-has-microphone:true")
-            .unwrap();
-        let keywords = mac_desktop
-            .screen()
-            .texts()
-            .into_iter()
-            .find(|text| text.starts_with("search-mic-keywords:"))
-            .unwrap_or_default()
-            .to_string();
-        assert!(
-            keywords.contains("Microphone"),
-            "missing English keyword: {keywords}"
-        );
-        assert!(
-            keywords.contains("麦克风"),
-            "missing Chinese keyword: {keywords}"
-        );
-        mac_desktop.wait_for("text:Dictation").unwrap();
-        // Search for "麦克风" in the real Settings search bar and confirm it routes via
-        // revealTarget('microphone') directly into Settings > General > Dictation.
-        mac_desktop
-            .type_text("label:Search settings", "麦克风")
-            .unwrap();
-        mac_desktop.press_key("enter").unwrap();
-        mac_desktop.wait_for("text:Enable dictation").unwrap();
-        mac_desktop.wait_for("text:Microphone").unwrap();
-        mac_desktop.wait_for("text:Follow system input").unwrap();
-
-        // Non-desktop macOS (terminal) and non-macOS platforms filter out microphone from general search.
+        use nsh_core::platform::{Idiom, Os};
+        for os in [Os::MacOs, Os::Windows] {
+            let mut desktop = start(os, Idiom::Desktop);
+            desktop.wait_for("text:search-has-microphone:true").unwrap();
+            let keywords = desktop
+                .screen()
+                .texts()
+                .into_iter()
+                .find(|text| text.starts_with("search-mic-keywords:"))
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                keywords.contains("Microphone"),
+                "missing English keyword: {keywords}"
+            );
+            assert!(
+                keywords.contains("麦克风"),
+                "missing Chinese keyword: {keywords}"
+            );
+            desktop.wait_for("text:Dictation").unwrap();
+            // Search for "麦克风" in the real Settings search bar and confirm it routes via
+            // revealTarget('microphone') directly into Settings > General > Dictation.
+            desktop
+                .type_text("label:Search settings", "麦克风")
+                .unwrap();
+            desktop.press_key("enter").unwrap();
+            desktop.wait_for("text:Enable dictation").unwrap();
+            desktop.wait_for("text:Microphone").unwrap();
+            desktop.wait_for("text:Follow system input").unwrap();
+        }
         for (os, idiom) in [
-            (
-                nsh_core::platform::Os::MacOs,
-                nsh_core::platform::Idiom::Terminal,
-            ),
-            (
-                nsh_core::platform::Os::Linux,
-                nsh_core::platform::Idiom::Desktop,
-            ),
-            (
-                nsh_core::platform::Os::Windows,
-                nsh_core::platform::Idiom::Desktop,
-            ),
+            (Os::MacOs, Idiom::Terminal),
+            (Os::Windows, Idiom::Terminal),
+            (Os::Linux, Idiom::Desktop),
         ] {
             let mut app = start(os, idiom);
             app.wait_for("text:search-has-microphone:false").unwrap();
@@ -3498,11 +3483,33 @@ mod tests {
             Size::new(px(800.0), px(560.0)),
         );
 
+        let row_y = |app: &nsh_testing::Headless, selector: &str| -> f32 {
+            let screen = app.screen();
+            let id = screen.id(selector).unwrap();
+            screen
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .bounds
+                .origin
+                .y
+                .into()
+        };
+
         app.wait_for("label:3 subagents").unwrap();
         app.press("label:3 subagents").unwrap();
         app.wait_for("label:Researcher, Idle").unwrap();
         app.wait_for("label:Reviewer, Idle").unwrap();
         app.wait_for("label:Cleaner, Idle").unwrap();
+        // Idle subagents render most-recently-updated first.
+        let y_cleaner = row_y(&app, "label:Cleaner, Idle");
+        let y_reviewer = row_y(&app, "label:Reviewer, Idle");
+        let y_researcher = row_y(&app, "label:Researcher, Idle");
+        assert!(
+            y_cleaner < y_reviewer && y_reviewer < y_researcher,
+            "expected idle subagents newest-first: cleaner={y_cleaner}, reviewer={y_reviewer}, researcher={y_researcher}",
+        );
 
         // 1. Right-click a subagent row and open it to the side; the popover closes.
         app.right_click("label:Researcher, Idle").unwrap();
@@ -3555,6 +3562,39 @@ mod tests {
         app.set_viewport(Size::new(px(480.0), px(560.0))).unwrap();
         app.wait_for("text:hidden").unwrap();
         assert!(!app.screen().matches("label:Researcher, Idle").unwrap());
+
+        // 5. Mixed statuses order waiting -> working -> idle with active/idle visual separation.
+        app.set_viewport(Size::new(px(800.0), px(560.0))).unwrap();
+        app.wait_for("text:visible").unwrap();
+        app.press("label:Load mixed statuses").unwrap();
+        app.wait_for("label:6 subagents, 2 waiting, 2/6 Working")
+            .unwrap();
+        app.press("label:6 subagents, 2 waiting, 2/6 Working")
+            .unwrap();
+        let row_labels = [
+            "label:Wait New, Waiting for you",
+            "label:Wait Old, Waiting for you",
+            "label:Work New, Working",
+            "label:Work Old, Working",
+            "label:Idle New, Idle",
+            "label:Idle Old, Idle",
+        ];
+        for label in row_labels {
+            app.wait_for(label).unwrap();
+        }
+        let ys: Vec<f32> = row_labels.iter().map(|label| row_y(&app, label)).collect();
+        for pair in ys.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "expected subagent rows ordered waiting -> working -> idle, got ys={ys:?}",
+            );
+        }
+        let active_gap = ys[3] - ys[2];
+        let divider_gap = ys[4] - ys[3];
+        assert!(
+            divider_gap > active_gap + 4.0,
+            "expected hairline divider spacing between working and idle rows: active_gap={active_gap}, divider_gap={divider_gap}",
+        );
     }
 
     #[test]

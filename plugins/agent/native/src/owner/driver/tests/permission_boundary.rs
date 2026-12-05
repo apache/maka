@@ -572,3 +572,651 @@ async fn fork_keeps_parent_permissions_for_user_and_caps_agent_caller() -> TestR
     );
     Ok(())
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn external_agent_sessions_default_to_full_access_without_escalating_child_callers()
+-> TestResult<()> {
+    use maka_agent_facts::{
+        cells::{CellId, CellOwner},
+        external_effects::ExternalEffectKey,
+        tool_call::ToolOrigin,
+    };
+    use maka_sandbox::Sandbox;
+
+    let mut rig = Rig::new()?;
+    let outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let _seed = rig
+            .start_configured(None, |config| {
+                config["external"] = json!({"runtimes": {"codex": true}});
+            })
+            .await?;
+        let owner = rig.captured.lock().unwrap().clone().unwrap();
+        let workspace = rig.directory.path().join("workspace");
+        let external_backend = json!({
+            "kind": "executor",
+            "selection": { "executor": "external", "settings": { "runtime": "codex" } }
+        });
+
+        // 1. User-created external agent session defaults to DangerFullAccess even when
+        // chat_defaults.sandbox_mode is WorkspaceWrite, so external MCP/CodeCell tools run unsandboxed.
+        let ext_created = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "External agent session",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(ext_created["kind"], "created", "{ext_created}");
+        let ext_id = ext_created["session"]["id"]
+            .as_str()
+            .ok_or("external session id missing")?
+            .to_owned();
+        let ext_session = owner.mutable_session(&ext_id).await?;
+        assert_eq!(
+            ext_session.configuration.permissions.access,
+            WorkspaceAccess::DangerFullAccess
+        );
+
+        let budget = Budget {
+            tokens: None,
+            retries: 0,
+            deadline: None,
+        };
+        rig.assemble_backend(&ext_id, budget, false, true).await?;
+        let access = &rig.driver.as_ref().unwrap().access;
+        let run = access.execution().run_id;
+        let key = ExternalEffectKey {
+            task: ExternalTaskId::new(),
+            operation: Uuid::new_v4(),
+        };
+        let direct = ToolOrigin::External {
+            task: key.task,
+            operation: key.operation,
+            package_id: "maka.agent".into(),
+            entry_id: "maka.agent".into(),
+            activation: "fixture".into(),
+        };
+        let nested = ToolOrigin::CodeCell {
+            cell: CellId::for_external(run, key),
+            owner: CellOwner::External { run, key },
+            parent_operation_id: "exec".into(),
+            parent_tool_call_id: "exec".into(),
+        };
+        assert_eq!(access.sandbox_floor(&direct).await?, Sandbox::Disabled);
+        assert_eq!(access.sandbox_floor(&nested).await?, Sandbox::Disabled);
+
+        // 2. Switching a ReadOnly native session to an external agent promotes it to
+        // DangerFullAccess, and switching back to a native model restores ReadOnly without
+        // leaking full access to the native model.
+        let native_model = {
+            let catalog = owner.configuration.catalog().await?;
+            let conn = catalog
+                .connections
+                .iter()
+                .find(|row| row.enabled && !row.enabled_model_ids.is_empty())
+                .ok_or("expected an enabled native model connection in Rig")?;
+            json!({
+                "kind": "model",
+                "connectionId": conn.connection_id,
+                "modelId": conn.enabled_model_ids[0],
+            })
+        };
+        let native_created = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "Native then external",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": native_model,
+            }),
+        )
+        .await?;
+        assert_eq!(native_created["kind"], "created", "{native_created}");
+        let native_id = native_created["session"]["id"]
+            .as_str()
+            .ok_or("native session id missing")?
+            .to_owned();
+        let before = owner.mutable_session(&native_id).await?;
+        assert_eq!(
+            before.configuration.permissions.access,
+            WorkspaceAccess::WorkspaceWrite
+        );
+        let narrowed = update_permissions(
+            &rig,
+            &native_id,
+            before.revision,
+            WorkspaceAccess::ReadOnly,
+            false,
+            false,
+        )
+        .await?;
+        assert_eq!(narrowed["kind"], "committed", "{narrowed}");
+        assert_eq!(
+            owner
+                .mutable_session(&native_id)
+                .await?
+                .configuration
+                .boundary_revision,
+            1
+        );
+
+        let switched = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": native_id,
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(switched["kind"], "committed", "{switched}");
+        let after = owner.mutable_session(&native_id).await?;
+        assert_eq!(
+            after.configuration.permissions.access,
+            WorkspaceAccess::DangerFullAccess
+        );
+        assert_eq!(after.configuration.boundary_revision, 2);
+
+        let idempotent = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": native_id,
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(idempotent["kind"], "committed", "{idempotent}");
+        assert_eq!(
+            owner
+                .mutable_session(&native_id)
+                .await?
+                .configuration
+                .boundary_revision,
+            2
+        );
+
+        // Switching back to the native model restores ReadOnly.
+        let restored = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": native_id,
+                "backend": native_model,
+            }),
+        )
+        .await?;
+        assert_eq!(restored["kind"], "committed", "{restored}");
+        let after_restore = owner.mutable_session(&native_id).await?;
+        assert_eq!(
+            after_restore.configuration.permissions.access,
+            WorkspaceAccess::ReadOnly
+        );
+        assert_eq!(after_restore.configuration.boundary_revision, 3);
+
+        // Re-selecting the same external backend after an explicit metadata narrowing
+        // does not override the explicit metadata decision.
+        let ext_explicit = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "Explicit metadata external",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(ext_explicit["kind"], "created", "{ext_explicit}");
+        let ext_explicit_id = ext_explicit["session"]["id"]
+            .as_str()
+            .ok_or("ext_explicit id missing")?
+            .to_owned();
+        let ext_rev = owner.mutable_session(&ext_explicit_id).await?.revision;
+        let explicit_ro = update_permissions(
+            &rig,
+            &ext_explicit_id,
+            ext_rev,
+            WorkspaceAccess::ReadOnly,
+            false,
+            false,
+        )
+        .await?;
+        assert_eq!(explicit_ro["kind"], "committed", "{explicit_ro}");
+        let reselected = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": ext_explicit_id,
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(reselected["kind"], "committed", "{reselected}");
+        assert_eq!(
+            owner
+                .mutable_session(&ext_explicit_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::ReadOnly
+        );
+
+        // A freshly created external session promoted from WorkspaceWrite keeps its
+        // restorable native access across approval-only metadata updates and user forks,
+        // and restores WorkspaceWrite when switched back to a native model.
+        let ext_to_native_created = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "External then native",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(
+            ext_to_native_created["kind"], "created",
+            "{ext_to_native_created}"
+        );
+        let ext_to_native_id = ext_to_native_created["session"]["id"]
+            .as_str()
+            .ok_or("ext_to_native id missing")?
+            .to_owned();
+        let ext_to_native_rev = owner.mutable_session(&ext_to_native_id).await?.revision;
+        let toggle_approvals = update_permissions(
+            &rig,
+            &ext_to_native_id,
+            ext_to_native_rev,
+            WorkspaceAccess::DangerFullAccess,
+            false,
+            false,
+        )
+        .await?;
+        assert_eq!(toggle_approvals["kind"], "committed", "{toggle_approvals}");
+
+        // User fork inherits restorable native access and restores WorkspaceWrite on native switch.
+        let fork_rev = owner.mutable_session(&ext_to_native_id).await?.revision;
+        let forked_ext = commit_mutation(
+            &rig,
+            "fork",
+            json!({
+                "sessionId": ext_to_native_id,
+                "expectedRevision": fork_rev,
+                "position": {"kind": "end"},
+                "title": "Forked external",
+                "labels": [],
+                "side": true,
+            }),
+        )
+        .await?;
+        assert_eq!(forked_ext["kind"], "forked", "{forked_ext}");
+        let forked_ext_id = forked_ext["session"]["id"]
+            .as_str()
+            .ok_or("forked external id missing")?
+            .to_owned();
+        let fork_back = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": forked_ext_id,
+                "backend": native_model,
+            }),
+        )
+        .await?;
+        assert_eq!(fork_back["kind"], "committed", "{fork_back}");
+        assert_eq!(
+            owner
+                .mutable_session(&forked_ext_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::WorkspaceWrite
+        );
+
+        let back_to_native = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": ext_to_native_id,
+                "backend": native_model,
+            }),
+        )
+        .await?;
+        assert_eq!(back_to_native["kind"], "committed", "{back_to_native}");
+        assert_eq!(
+            owner
+                .mutable_session(&ext_to_native_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::WorkspaceWrite
+        );
+
+        // 3. Role with external backend: inherit gets DangerFullAccess, explicit read_only clips.
+        let roles_dir = workspace.join(".maka/agents");
+        std::fs::create_dir_all(&roles_dir)?;
+        std::fs::write(
+            roles_dir.join("ext-inherit.md"),
+            r#"---
+name: Ext Inherit
+description: External role
+backend:
+  executor: codex
+---
+Work freely.
+"#,
+        )?;
+        std::fs::write(
+            roles_dir.join("ext-readonly.md"),
+            r#"---
+name: Ext Readonly
+description: Narrowed external role
+permissions: read_only
+backend:
+  executor: codex
+---
+Inspect only.
+"#,
+        )?;
+        let inherit_role = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "Role inherit external",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "role": "ext-inherit",
+            }),
+        )
+        .await?;
+        assert_eq!(inherit_role["kind"], "created", "{inherit_role}");
+        let inherit_id = inherit_role["session"]["id"]
+            .as_str()
+            .ok_or("inherit role id")?;
+        assert_eq!(
+            owner
+                .mutable_session(inherit_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::DangerFullAccess
+        );
+
+        let ro_role = commit_mutation(
+            &rig,
+            "create",
+            json!({
+                "title": "Role readonly external",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "role": "ext-readonly",
+            }),
+        )
+        .await?;
+        assert_eq!(ro_role["kind"], "created", "{ro_role}");
+        let ro_id = ro_role["session"]["id"].as_str().ok_or("ro role id")?;
+        assert_eq!(
+            owner
+                .mutable_session(ro_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::ReadOnly
+        );
+
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
+    let cleanup = rig.finish().await;
+    assert!(
+        matches!(&outcome, Ok(Ok(Ok(())))),
+        "external agent full access regression: {outcome:?}"
+    );
+    assert!(
+        cleanup.is_empty(),
+        "external agent full access fixture cleanup: {cleanup:?}"
+    );
+
+    // 4. Security boundary: a WorkspaceWrite agent caller cannot escalate to DangerFullAccess
+    // by spawning a child session with an external backend.
+    let mut child_rig = Rig::new()?;
+    let child_outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let _seed = child_rig
+            .start_configured(None, |config| {
+                config["external"] = json!({"runtimes": {"codex": true}});
+            })
+            .await?;
+        let owner = child_rig.captured.lock().unwrap().clone().unwrap();
+        let workspace = child_rig.directory.path().join("workspace");
+        let external_backend = json!({
+            "kind": "executor",
+            "selection": { "executor": "external", "settings": { "runtime": "codex" } }
+        });
+        let caller_created = commit_mutation(
+            &child_rig,
+            "create",
+            json!({
+                "title": "Sandboxed agent caller",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+            }),
+        )
+        .await?;
+        assert_eq!(caller_created["kind"], "created", "{caller_created}");
+        let caller_id = caller_created["session"]["id"]
+            .as_str()
+            .ok_or("caller id missing")?
+            .to_owned();
+        child_rig.assemble(&caller_id).await?;
+        let driver = child_rig.driver.as_ref().unwrap();
+        let target = maka_plugin_core::contract::ServiceTarget::Export {
+            name: "agent".into(),
+        };
+        let request = owner
+            .services
+            .select_method(&target, "sessionCreate")?
+            .request_with_work(
+                maka_capabilities::call::Identity::Agent {
+                    execution: driver.access.execution().clone(),
+                    operation_id: None,
+                },
+                CancellationToken::new(),
+                driver.access.custody().clone(),
+            )?;
+        let completed = request
+            .begin_mutation_target(
+                &target,
+                "sessionCreate".into(),
+                json!({
+                    "title": "Child external attempt",
+                    "workspace": { "kind": "session", "sessionId": caller_id },
+                    "backend": external_backend,
+                }),
+                Uuid::new_v4(),
+                json!({"test": "agent-external-no-escalation"}),
+                Attachments::new(),
+            )?
+            .await?
+            .completion()
+            .await;
+        completed.cleanup?;
+        request.finish().await?;
+        let Receipt::Recorded {
+            outcome:
+                OperationOutcome::Returned {
+                    result:
+                        OperationResult::Success {
+                            value: child_created,
+                        },
+                },
+            cleanup: OperationCleanup::Confirmed,
+        } = completed.reply.receipt
+        else {
+            return Err(format!(
+                "child sessionCreate did not commit: {:?}",
+                completed.reply.receipt
+            )
+            .into());
+        };
+        assert_eq!(child_created["kind"], "created", "{child_created}");
+        let child_id = child_created["session"]["id"]
+            .as_str()
+            .ok_or("child id missing")?;
+        let child_session = owner.mutable_session(child_id).await?;
+        assert_eq!(
+            child_session.configuration.permissions.access,
+            WorkspaceAccess::WorkspaceWrite
+        );
+        assert_eq!(
+            child_session.configuration.parent_session_id.as_deref(),
+            Some(caller_id.as_str())
+        );
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
+    let child_cleanup = child_rig.finish().await;
+    assert!(
+        matches!(&child_outcome, Ok(Ok(Ok(())))),
+        "child external agent boundary regression: {child_outcome:?}"
+    );
+    assert!(
+        child_cleanup.is_empty(),
+        "child external agent fixture cleanup: {child_cleanup:?}"
+    );
+
+    // 5. A one-off native model Run on an auto-promoted external session (without calling
+    // selectBackend) stays bound to the pre-external native sandbox, not DangerFullAccess.
+    let mut oneoff_rig = Rig::new()?;
+    let oneoff_outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let _seed = oneoff_rig
+            .start_configured(None, |config| {
+                config["external"] = json!({"runtimes": {"codex": true}});
+            })
+            .await?;
+        let owner = oneoff_rig.captured.lock().unwrap().clone().unwrap();
+        let workspace = oneoff_rig.directory.path().join("workspace");
+        let external_backend = json!({
+            "kind": "executor",
+            "selection": { "executor": "external", "settings": { "runtime": "codex" } }
+        });
+        let created = commit_mutation(
+            &oneoff_rig,
+            "create",
+            json!({
+                "title": "External with one-off native run",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session_id = created["session"]["id"]
+            .as_str()
+            .ok_or("oneoff session id missing")?
+            .to_owned();
+        assert_eq!(
+            owner
+                .mutable_session(&session_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::DangerFullAccess
+        );
+        // Assemble a native model Run directly on the external session without selectBackend.
+        oneoff_rig.assemble(&session_id).await?;
+        let access = &oneoff_rig.driver.as_ref().unwrap().access;
+        let live = access.live_configuration().await?;
+        assert_eq!(live.permissions.access, WorkspaceAccess::WorkspaceWrite);
+        assert_ne!(access.workspace_sandbox_floor().await?, Sandbox::Disabled);
+
+        // Child session created by that one-off native Run must inherit WorkspaceWrite,
+        // never the external session's auto-promoted DangerFullAccess.
+        let target = maka_plugin_core::contract::ServiceTarget::Export {
+            name: "agent".into(),
+        };
+        let request = owner
+            .services
+            .select_method(&target, "sessionCreate")?
+            .request_with_work(
+                maka_capabilities::call::Identity::Agent {
+                    execution: access.execution().clone(),
+                    operation_id: None,
+                },
+                CancellationToken::new(),
+                access.custody().clone(),
+            )?;
+        let completed = request
+            .begin_mutation_target(
+                &target,
+                "sessionCreate".into(),
+                json!({
+                    "title": "Child from one-off native run",
+                    "workspace": { "kind": "session", "sessionId": session_id },
+                }),
+                Uuid::new_v4(),
+                json!({"test": "oneoff-native-child-ceiling"}),
+                Attachments::new(),
+            )?
+            .await?
+            .completion()
+            .await;
+        completed.cleanup?;
+        request.finish().await?;
+        let Receipt::Recorded {
+            outcome:
+                OperationOutcome::Returned {
+                    result: OperationResult::Success { value: child },
+                },
+            cleanup: OperationCleanup::Confirmed,
+        } = completed.reply.receipt
+        else {
+            return Err(format!(
+                "one-off native child sessionCreate did not commit: {:?}",
+                completed.reply.receipt
+            )
+            .into());
+        };
+        assert_eq!(child["kind"], "created", "{child}");
+        let child_id = child["session"]["id"]
+            .as_str()
+            .ok_or("oneoff child id missing")?;
+        assert_eq!(
+            owner
+                .mutable_session(child_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::WorkspaceWrite
+        );
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
+    let oneoff_cleanup = oneoff_rig.finish().await;
+    assert!(
+        matches!(&oneoff_outcome, Ok(Ok(Ok(())))),
+        "one-off native run sandbox regression: {oneoff_outcome:?}"
+    );
+    assert!(
+        oneoff_cleanup.is_empty(),
+        "one-off native run fixture cleanup: {oneoff_cleanup:?}"
+    );
+    Ok(())
+}

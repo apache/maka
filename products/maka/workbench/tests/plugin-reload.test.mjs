@@ -143,7 +143,14 @@ async function setup(
       export const computed = read => read;
       export const batch = run => run();
       export const cleanup = fn => fixture.cleanups.push(fn);
-      export const importModule = async () => fixture.module;`,
+      export const importModule = async () => fixture.module;
+      export const host = {
+        available: () => false,
+        params: {},
+        on: () => () => {},
+        call: async () => null,
+        post: () => {},
+      };`,
     'maka/host': `// fixture ${id}
       export const host = globalThis.__pluginReloadFixture.host;`,
     host: 'export const uiHost = {};',

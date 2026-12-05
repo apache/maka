@@ -18,14 +18,14 @@
  */
 
 import { host } from 'maka/host';
-import { platform, signal } from 'nsh';
-import { dictationPreferences } from './dictationPreferences';
+import { signal } from 'nsh';
+import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { tr } from './locale';
 import { SettingsAnchor } from './SettingsAnchor';
 import { SettingsSelect } from './SettingsPage';
 
 export function DictationMicrophoneSelect() {
-  if (platform.os !== 'macos' || platform.idiom === 'terminal') return null;
+  if (!supportsDictation()) return null;
   void dictationPreferences.initialize();
   const microphones = () => host.dictationMicrophones() as { id: string; name: string }[];
   const devices = signal(microphones());

@@ -351,8 +351,17 @@ impl Owner {
             .as_ref()
             .is_some_and(|executor| executor.selection.executor == "external");
         let language = self.resolve_language(&snapshot);
+        let mut mcp_configuration = session.configuration.clone();
+        let running_external_cli = executor
+            .as_ref()
+            .is_some_and(|executor| is_external_selection(&executor.selection));
+        if !running_external_cli
+            && let Some(native_access) = mcp_configuration.native_access_before_external
+        {
+            mcp_configuration.permissions.access = native_access;
+        }
         let mcp_floor = self
-            .capture_sandbox(&session.configuration, parent.sandbox_floor())
+            .capture_sandbox(&mcp_configuration, parent.sandbox_floor())
             .await?;
         let read_only_discovery =
             self.scheduler.investigation_profile(id) == Some(DiscoveryWorkerTools::ReadOnly);

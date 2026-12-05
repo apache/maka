@@ -73,6 +73,13 @@ enum Command {
     Sandbox(crate::sandbox::Command),
     /// Check for and install updates on this build's release channel.
     Update(crate::update::Args),
+    /// Register this installation's CLI symlink and shell PATH entry (used by installers).
+    #[cfg(unix)]
+    #[command(hide = true, name = "install-cli-path")]
+    InstallCliPath,
+    /// Manage browser extension connector setup and native host registration.
+    #[command(subcommand)]
+    Browser(BrowserCommand),
 }
 
 #[derive(Subcommand)]
@@ -330,7 +337,139 @@ impl Cli {
                 Ok(())
             }),
             Command::Update(args) => command_exit(args.run()),
+            #[cfg(unix)]
+            Command::InstallCliPath => command_exit(async move {
+                let exe = std::env::current_exe()?;
+                let path_env = std::env::var_os("PATH");
+                let report =
+                    maka_updater::cli_path::register_for_installer(&exe, path_env.as_deref())?;
+                let (stdout, stderr) = maka_updater::cli_path::format_installer_summary(&report);
+                if let Some(message) = stdout {
+                    println!("{message}");
+                }
+                if let Some(message) = stderr {
+                    eprintln!("{message}");
+                }
+                Ok(())
+            }),
+            Command::Browser(args) => Box::pin(args.run()),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BrowserProvider {
+    Maka,
+    Chatgpt,
+}
+
+impl BrowserProvider {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Maka => "maka",
+            Self::Chatgpt => "chatgpt",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum BrowserFamilyArg {
+    Chrome,
+    Chromium,
+}
+
+impl BrowserFamilyArg {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chrome => "chrome",
+            Self::Chromium => "chromium",
+        }
+    }
+}
+
+#[derive(Subcommand, Debug)]
+enum BrowserCommand {
+    /// Register the current-user native messaging host for a browser extension.
+    Install {
+        /// Browser extension provider adapter (defaults to maka).
+        #[arg(long, value_enum)]
+        provider: Option<BrowserProvider>,
+        /// Installed Chrome/Chromium extension ID (32-character a-p string).
+        #[arg(long)]
+        extension_id: String,
+        /// Configure on-demand ChatGPT host handoff instead of static registration.
+        #[arg(long)]
+        on_demand: bool,
+        /// Browser family for on-demand ChatGPT handoff (defaults to chrome).
+        #[arg(long, value_enum, requires = "on_demand")]
+        browser: Option<BrowserFamilyArg>,
+    },
+    /// Remove exact current-user native messaging host registrations created by Maka.
+    Uninstall {
+        /// Browser extension provider adapter (defaults to maka).
+        #[arg(long, value_enum)]
+        provider: Option<BrowserProvider>,
+    },
+    /// Export the bundled Maka browser extension source into an empty directory.
+    Extension {
+        /// Absolute path to an empty target directory.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Restore any original browser native messaging host captured by on-demand handoff.
+    Restore,
+}
+
+impl BrowserCommand {
+    fn canonical_args(self) -> Result<Vec<std::ffi::OsString>, HostError> {
+        let mut args: Vec<std::ffi::OsString> = vec!["browser".into()];
+        match self {
+            Self::Install {
+                provider,
+                extension_id,
+                on_demand,
+                browser,
+            } => {
+                if on_demand && provider != Some(BrowserProvider::Chatgpt) {
+                    return Err("--on-demand requires --provider chatgpt".into());
+                }
+                args.push("install".into());
+                if let Some(provider) = provider {
+                    args.push("--provider".into());
+                    args.push(provider.as_str().into());
+                }
+                args.push("--extension-id".into());
+                args.push(extension_id.into());
+                if on_demand {
+                    args.push("--on-demand".into());
+                    if let Some(browser) = browser {
+                        args.push("--browser".into());
+                        args.push(browser.as_str().into());
+                    }
+                }
+            }
+            Self::Uninstall { provider } => {
+                args.push("uninstall".into());
+                if let Some(provider) = provider {
+                    args.push("--provider".into());
+                    args.push(provider.as_str().into());
+                }
+            }
+            Self::Extension { output } => {
+                args.push("extension".into());
+                args.push("--output".into());
+                args.push(output.into_os_string());
+            }
+            Self::Restore => {
+                args.push("restore".into());
+            }
+        }
+        Ok(args)
+    }
+
+    async fn run(self) -> Result<ExitCode, HostError> {
+        let args = self.canonical_args()?;
+        Ok(maka_computer_use::extension_browser_host::run_setup(args).await)
     }
 }
 
@@ -359,5 +498,99 @@ impl crate::terminal_args::Args {
             &[("--no-pixels", self.no_pixels)],
         )
         .map_err(|error| error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn browser_subcommand_is_discoverable_in_cli_help_and_canonicalizes_flag_order() {
+        let mut root_cmd = Cli::command();
+        let top_help = root_cmd.render_help().to_string();
+        assert!(
+            top_help.contains("browser"),
+            "maka --help must list browser subcommand: {top_help}"
+        );
+
+        for argv in [
+            vec!["maka", "browser", "--help"],
+            vec!["maka", "browser", "install", "--help"],
+            vec!["maka", "browser", "uninstall", "--help"],
+            vec!["maka", "browser", "extension", "--help"],
+            vec!["maka", "browser", "restore", "--help"],
+        ] {
+            let Err(err) = Cli::try_parse_from(&argv) else {
+                panic!("expected help output for {argv:?}");
+            };
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::DisplayHelp,
+                "expected help output for {argv:?}, got: {err}"
+            );
+        }
+
+        // Reversed flag order must produce the exact canonical order expected by cua-driver-core.
+        let Ok(cli) = Cli::try_parse_from([
+            "maka",
+            "browser",
+            "install",
+            "--extension-id",
+            "fnfmlnagfkpoeadlbbojdeidoapkdihk",
+            "--browser",
+            "chromium",
+            "--on-demand",
+            "--provider",
+            "chatgpt",
+        ]) else {
+            panic!("parse reversed browser install flags failed");
+        };
+        let Some(Command::Browser(command)) = cli.command else {
+            panic!("expected Command::Browser");
+        };
+        let canonical: Vec<String> = command
+            .canonical_args()
+            .unwrap()
+            .into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            canonical,
+            vec![
+                "browser",
+                "install",
+                "--provider",
+                "chatgpt",
+                "--extension-id",
+                "fnfmlnagfkpoeadlbbojdeidoapkdihk",
+                "--on-demand",
+                "--browser",
+                "chromium",
+            ]
+        );
+
+        // --on-demand without --provider chatgpt must fail clearly.
+        let Ok(invalid) = Cli::try_parse_from([
+            "maka",
+            "browser",
+            "install",
+            "--extension-id",
+            "fnfmlnagfkpoeadlbbojdeidoapkdihk",
+            "--on-demand",
+        ]) else {
+            panic!("expected clap to parse --on-demand before semantic provider check");
+        };
+        let Some(Command::Browser(invalid_cmd)) = invalid.command else {
+            panic!("expected Command::Browser");
+        };
+        assert!(
+            invalid_cmd
+                .canonical_args()
+                .unwrap_err()
+                .to_string()
+                .contains("--on-demand requires --provider chatgpt")
+        );
     }
 }

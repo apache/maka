@@ -72,7 +72,6 @@ import {
   composerToolbarChevronSize,
   composerToolbarControlStyle,
   composerToolbarIconSize,
-  quietFocusStyle,
   stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { LoadingIndicator } from '../../../../products/maka/workbench/app/Loading';
@@ -87,11 +86,15 @@ import {
 import { FileDropHint } from '../../../../products/maka/workbench/app/FileDropHint';
 import { DraftQuotes } from './DraftQuotes';
 import { ComposerCompletion, createComposerCompletion } from './ComposerCompletion';
-import { dictationPreferences } from '../../../../products/maka/workbench/app/dictationPreferences';
+import {
+  dictationPreferences,
+  supportsDictation,
+} from '../../../../products/maka/workbench/app/dictationPreferences';
 import {
   attachDictation,
   DictationBar,
   dictationRetryStatus,
+  microphonePermissionKey,
 } from '../../../../products/maka/workbench/app/InlineDictation';
 import {
   createText,
@@ -116,7 +119,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
   });
   const dictation = signal<ReturnType<typeof attachDictation> | null>(null);
   const dictationError = createText();
-  if (desktopAvailable && platform.os === 'macos' && platform.idiom !== 'terminal') {
+  if (desktopAvailable && supportsDictation()) {
     void dictationPreferences.initialize();
     cleanup(
       currentWindow().on('focusChange', ({ focused }) => {
@@ -403,7 +406,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         activeStyle={{
           backgroundColor: platform.idiom === 'terminal' ? C.pressed : stateLayer('press'),
         }}
-        focusStyle={quietFocusStyle()}
       >
         <Icon
           name="folder"
@@ -481,7 +483,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
         ...raisedShadow(),
       }}
       hoverStyle={{ backgroundColor: C.actionHover }}
-      focusStyle={actionFocusStyle()}
+      focusVisibleStyle={actionFocusStyle()}
       activeStyle={{ backgroundColor: C.action }}
       // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
@@ -557,11 +559,11 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
     const request = permission === 'request';
     return {
       tone: 'info',
-      message: tr(
-        request ? 'dictation.permission.required' : 'dictation.error.microphone_permission_denied',
-      ),
+      message: tr(request ? 'dictation.permission.required' : microphonePermissionKey()),
       action: {
-        label: tr(request ? 'Allow' : 'Open System Settings'),
+        label: tr(
+          request ? 'Allow' : platform.os === 'windows' ? 'Open settings' : 'Open System Settings',
+        ),
         disabled: state.authorizing(),
         onPress: () => void state.authorize(),
       },
@@ -683,7 +685,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   alignItems: 'center',
                   gap: 8,
                 }}
-                focusStyle={quietFocusStyle()}
               >
                 <Text style={{ color: C.muted, fontSize: fontSizes.secondary }}>
                   {tr('Connections & models')}
@@ -717,7 +718,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                   backgroundColor: C.action,
                 }}
                 surface="action"
-                focusStyle={actionFocusStyle()}
               >
                 <Text
                   style={{
@@ -795,7 +795,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
               const path = signal('');
               const editor = signal<ComposerEditor | null>(null);
               const selection = signal({ start: 0, end: 0 });
-              if (platform.os === 'macos' && platform.idiom !== 'terminal' && (owner || local)) {
+              if (supportsDictation() && (owner || local)) {
                 const target = attachDictation(owner?.sessionId ?? local!.id, {
                   editor,
                   selection,
@@ -1149,7 +1149,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                     borderRadius: composerIconSlot.height / 2,
                   }}
                   hoverStyle={{ backgroundColor: stateLayer('hover') }}
-                  focusStyle={quietFocusStyle()}
                   activeStyle={{ backgroundColor: stateLayer('press') }}
                 >
                   <Icon name="plus" size={composerToolbarIconSize} color={C.secondary} />
@@ -1268,7 +1267,6 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                       ...composerIconSlot,
                       borderRadius: composerIconSlot.height / 2,
                     }}
-                    focusStyle={quietFocusStyle()}
                   >
                     <Icon name="mic" size={composerToolbarIconSize} color={C.secondary} />
                   </Button>
