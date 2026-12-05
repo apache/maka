@@ -20,6 +20,7 @@
 import {
   Button,
   actionFocusStyle,
+  quietActiveStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -638,6 +639,7 @@ export function WorkspacePicker(props: {
                   onPress={inputAction(props.close, props.instance)}
                   style={controlStyle()}
                   hoverStyle={controlHoverStyle()}
+                  activeStyle={quietActiveStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text style={{ color: C.secondary, ...captionTextStyle }}>{tr('Cancel')}</Text>
