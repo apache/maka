@@ -52,6 +52,7 @@ import {
   inputTextStyle,
   ink,
   isDark,
+  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowStyle,
@@ -70,6 +71,7 @@ import {
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
+const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
 /** The page's side margin; groups start here. */
 export const settingsGutter = terminal ? 0 : 24;
 /** Where text starts inside a group; the title, section names and notes align to it. */
@@ -87,7 +89,7 @@ export const settingsColumnStyle = (wide = false) =>
         width: '100%',
         maxWidth: wide ? settingsWideColumnWidth : settingsColumnWidth,
         alignSelf: 'center',
-        paddingHorizontal: settingsGutter,
+        paddingHorizontal: windowSize().width < 640 ? 12 : settingsGutter,
       } as const);
 
 type SettingsWideContext = (wide: boolean) => void;
@@ -709,6 +711,7 @@ export function SettingsSelect(props: {
 
 const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   ...inputTextStyle,
+  ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
   color: disabled ? C.muted : C.text,
   placeholderColor: C.muted,
   backgroundColor: C.panel,
@@ -875,7 +878,7 @@ export function SettingsSearch(props: {
       onBlur={props.onBlur}
       ref={props.ref}
       accessibilityLabel={props.label}
-      autoFocus={props.autoFocus}
+      autoFocus={!touch && props.autoFocus}
       placeholder={`${props.label}…`}
       value={props.value}
       onChange={({ value }) => props.change(value)}
@@ -886,8 +889,9 @@ export function SettingsSearch(props: {
       autoCorrect={false}
       style={{
         ...fieldStyle(),
+        ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
         backgroundColor: props.contained ? C.panel : C.background,
-        height: terminal ? 16 : props.contained ? 28 : 32,
+        height: terminal ? 16 : touch ? 36 : props.contained ? 28 : 32,
         paddingHorizontal: inset,
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
@@ -988,7 +992,7 @@ export function SettingsInput(props: {
                 input = node;
               }}
               accessibilityLabel={props.label}
-              autoFocus={props.autoFocus}
+              autoFocus={!touch && props.autoFocus}
               value={props.value}
               placeholder={props.placeholder}
               onChange={({ value }) => props.change(value)}
@@ -997,7 +1001,11 @@ export function SettingsInput(props: {
               readonly={props.readonly || props.disabled}
               autoCapitalize="none"
               autoCorrect={false}
-              style={{ ...fieldStyle(props.disabled, !!props.error), height: terminal ? 16 : 28 }}
+              style={{
+                ...fieldStyle(props.disabled, !!props.error),
+                ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
+                height: terminal ? 16 : touch ? 36 : 28,
+              }}
               focusStyle={{ borderColor: C.accent }}
             />
           }
@@ -1009,7 +1017,7 @@ export function SettingsInput(props: {
                 : {
                     flexDirection: 'row',
                     alignItems: 'center',
-                    height: 28,
+                    height: touch ? 36 : 28,
                     paddingRight: 2,
                     backgroundColor: C.panel,
                     borderWidth: lineWidth(),
@@ -1026,7 +1034,7 @@ export function SettingsInput(props: {
                 input = node;
               }}
               accessibilityLabel={props.label}
-              autoFocus={props.autoFocus}
+              autoFocus={!touch && props.autoFocus}
               value={props.value}
               placeholder={props.placeholder}
               onChange={({ value }) => props.change(value)}
@@ -1049,6 +1057,7 @@ export function SettingsInput(props: {
                     }
                   : {
                       ...inputTextStyle,
+                      ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
                       color: props.disabled ? C.muted : C.text,
                       placeholderColor: C.muted,
                       flex: 1,
@@ -1138,7 +1147,7 @@ export function SettingsTextArea(props: {
   monospace?: boolean;
   error?: string;
 }) {
-  const lineHeight = terminal ? 16 : 20;
+  const lineHeight = terminal ? 16 : touch ? 22 : 20;
   const padding = terminal ? 0 : 8;
   const visible = () => (props.lines ?? 8) * lineHeight;
   const focused = signal(false);
@@ -1149,8 +1158,11 @@ export function SettingsTextArea(props: {
   const measured = signal(0);
   const text = () => ({
     ...inputTextStyle,
+    ...(touch ? { fontSize: 16 } : {}),
     lineHeight,
-    ...(props.monospace ? { fontFamily: 'monospace', fontSize: fontSizes.secondary } : {}),
+    ...(props.monospace
+      ? { fontFamily: 'monospace', fontSize: touch ? 16 : fontSizes.secondary }
+      : {}),
   });
   return (
     <View style={{ gap: 4, padding: inset }}>

@@ -19,7 +19,9 @@
 
 import {
   cleanup,
+  keyboardFrame,
   platform,
+  safeArea,
   signal,
   Text,
   untracked,
@@ -80,6 +82,8 @@ export function ModalDialog(props: {
   outside?: JSX.Element;
   children: JSX.Element;
 }) {
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
     <WindowDialog
       animation="none"
@@ -96,9 +100,13 @@ export function ModalDialog(props: {
         flex: 1,
         justifyContent: props.launcher ? 'flex-start' : 'center',
         alignItems: 'center',
-        padding: 16,
+        paddingLeft: 16 + insets().left,
+        paddingRight: 16 + insets().right,
+        paddingBottom: 16 + bottomInset(),
         paddingTop:
-          props.launcher && windowSize().height >= 480 ? windowSize().height / 8 : dialogTop(16),
+          (props.launcher && windowSize().height >= 480
+            ? Math.round(windowSize().height / 8)
+            : dialogTop(16)) + insets().top,
         ...(props.launcher ? { pointerEvents: 'box-none' } : { backgroundColor: C.scrim }),
       }}
     >

@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, effect, inputAction, List, signal, Text, View } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  List,
+  platform,
+  signal,
+  Text,
+  View,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
@@ -365,7 +376,7 @@ export function RecallSearch(props: {
         onBlur={() => searchFocused.set(false)}
         testID="recall-search"
         accessibilityLabel={tr('Search conversation history')}
-        autoFocus
+        autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
         value={query()}
         onChange={({ value: text }) => search(text)}
         onSubmit={submit}
@@ -381,7 +392,7 @@ export function RecallSearch(props: {
           borderColor: C.line,
           borderRadius: inputBorderRadius(),
           paddingHorizontal: 12,
-          fontSize: fontSizes.body,
+          fontSize: platform.idiom === 'phone' || platform.idiom === 'pad' ? 16 : fontSizes.body,
         }}
         focusStyle={{ borderColor: C.accent }}
       />

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Scroll, signal, Text, View } from 'nsh';
+import { keyboardFrame, safeArea, Scroll, signal, Text, View, windowSize } from 'nsh';
 import { parseServerInviteLink } from '../../../../../plugins/shared/makaServer.ts';
 import { Icon } from '../../../workbench/app/Icon';
 import { tr } from '../../../workbench/app/locale';
@@ -158,7 +158,10 @@ export function SignInView(props: {
         flexGrow: 1,
         alignItems: 'center',
         justifyContent: 'center',
-        padding: 20,
+        paddingTop: 20 + safeArea().top,
+        paddingLeft: (windowSize().width < 520 ? 12 : 20) + safeArea().left,
+        paddingRight: (windowSize().width < 520 ? 12 : 20) + safeArea().right,
+        paddingBottom: 20 + Math.max(safeArea().bottom, keyboardFrame().height),
       }}
     >
       <View
@@ -169,7 +172,7 @@ export function SignInView(props: {
           borderRadius: radius(12),
           borderWidth: lineWidth(),
           borderColor: C.lineSoft,
-          padding: 24,
+          padding: windowSize().width < 520 ? 16 : 24,
           gap: 20,
         }}
       >
