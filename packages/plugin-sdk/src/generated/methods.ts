@@ -6733,7 +6733,9 @@ export interface ServiceMethods {
     };
     storageOverview: {
       mode: 'query';
-      input: {};
+      input: {
+        waitForDbstat?: boolean;
+      };
       output: {
         stateRootPath: string;
         totalBytes: number;

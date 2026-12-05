@@ -836,18 +836,57 @@ impl PendingStorageChanges {
         let Some(ref_table) = StorageRefTable::from_table_name(table) else {
             return;
         };
-        if action == rusqlite::hooks::Action::SQLITE_INSERT {
-            if self.dirty_cids.len() + self.inserted_refs.len() >= MAX_PENDING_STORAGE_CHANGES {
+        match action {
+            rusqlite::hooks::Action::SQLITE_INSERT => {
+                if self.dirty_cids.len() + self.inserted_refs.len() >= MAX_PENDING_STORAGE_CHANGES {
+                    self.requires_full_rescan = true;
+                    self.dirty_cids.clear();
+                    self.inserted_refs.clear();
+                } else {
+                    self.inserted_refs.push((ref_table, rowid));
+                }
+            }
+            rusqlite::hooks::Action::SQLITE_UPDATE => {
+                match ref_table {
+                    // Metadata-only updates whose content-reference columns are immutable:
+                    // e.g. agent_run_specs.original_user_run (AFTER INSERT trigger),
+                    // agent_cell_notifications.consumed_step/fact, agent_external_steering.admitted_fact,
+                    // agent_queue_events.memory_admission, agent_usage_aux_specs.automatic_pending,
+                    // agent_history_snapshots.request_json.
+                    StorageRefTable::AgentRunSpecs
+                    | StorageRefTable::AgentCellNotifications
+                    | StorageRefTable::AgentExternalSteering
+                    | StorageRefTable::AgentQueueEvents
+                    | StorageRefTable::AgentUsageAuxSpecs
+                    | StorageRefTable::AgentHistorySnapshots => {}
+                    // application_operations updates either mutate cleanup_json only (leaving
+                    // outcome_content_id NULL/unchanged) or settle outcome_content_id from NULL
+                    // to its immutable content ID. Re-read the row by rowid to check if a CID exists.
+                    StorageRefTable::ApplicationOperations => {
+                        if self.dirty_cids.len() + self.inserted_refs.len()
+                            >= MAX_PENDING_STORAGE_CHANGES
+                        {
+                            self.requires_full_rescan = true;
+                            self.dirty_cids.clear();
+                            self.inserted_refs.clear();
+                        } else {
+                            self.inserted_refs.push((ref_table, rowid));
+                        }
+                    }
+                    // Any other reference-table UPDATE may replace an existing CID -> full rescan.
+                    _ => {
+                        self.requires_full_rescan = true;
+                        self.dirty_cids.clear();
+                        self.inserted_refs.clear();
+                    }
+                }
+            }
+            _ => {
+                // Any DELETE on a tracked reference table triggers a full rescan.
                 self.requires_full_rescan = true;
                 self.dirty_cids.clear();
                 self.inserted_refs.clear();
-            } else {
-                self.inserted_refs.push((ref_table, rowid));
             }
-        } else {
-            self.requires_full_rescan = true;
-            self.dirty_cids.clear();
-            self.inserted_refs.clear();
         }
     }
 }

@@ -85190,6 +85190,12 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'SettingsStorageOverviewRead',
             type: 'object',
+            properties: {
+              waitForDbstat: {
+                type: 'boolean',
+                default: false,
+              },
+            },
             additionalProperties: false,
           },
           output: {

@@ -158,25 +158,15 @@ export function createStorageSettings(
   let worktreesSeq = 0;
   let checkpointsSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
-  let dbstatPollTimer: ReturnType<typeof setTimeout> | null = null;
-  let dbstatPollAttempts = 0;
-
-  const clearDbstatPoll = () => {
-    if (dbstatPollTimer) {
-      clearTimeout(dbstatPollTimer);
-      dbstatPollTimer = null;
-    }
-  };
 
   cleanup(() => {
     alive = false;
+    ++overviewSeq;
     if (searchTimer) clearTimeout(searchTimer);
-    clearDbstatPoll();
   });
 
   const loadOverview = async (silent = false) => {
     const seq = ++overviewSeq;
-    clearDbstatPoll();
     if (!silent || !overview()) loading.set(true);
     if (!silent) error.set('');
     try {
@@ -187,17 +177,21 @@ export function createStorageSettings(
         error.set('');
         loading.set(false);
       });
-      if (result.details.dbstatPending) {
-        if (dbstatPollAttempts < 12) {
-          const delayMs = dbstatPollAttempts < 2 ? 750 : 1500;
-          dbstatPollAttempts += 1;
-          dbstatPollTimer = setTimeout(() => {
-            dbstatPollTimer = null;
-            if (alive) void loadOverview(true);
-          }, delayMs);
+      if (result.details.dbstatPending && active()) {
+        // Await the single in-flight backend dbstat completion signal once (zero polling).
+        try {
+          const settled = await host.query('settings', 'storageOverview', {
+            waitForDbstat: true,
+          });
+          if (!alive || seq !== overviewSeq || !active()) return;
+          batch(() => {
+            overview.set(settled);
+            error.set('');
+            loading.set(false);
+          });
+        } catch {
+          // Keep the already-rendered overview if the follow-up is aborted or fails.
         }
-      } else {
-        dbstatPollAttempts = 0;
       }
     } catch (reason) {
       if (!alive || seq !== overviewSeq) return;
@@ -695,6 +689,7 @@ export function createStorageSettings(
       void refreshActiveView(Boolean(overview()));
     },
     deactivate() {
+      ++overviewSeq;
       hoveredCategory.set(null);
     },
     refresh() {

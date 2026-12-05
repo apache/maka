@@ -251,7 +251,10 @@ export function StorageSettings(props: { owner: StorageSettingsOwner }) {
 function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
   const owner = props.owner;
   const data = () => owner.overview()!;
-  const nonEmptyCategories = () => data().categories.filter((c) => c.bytes > 0);
+  const isPendingCategory = (id: StorageCategoryId) =>
+    data().details.dbstatPending && (id === 'search_memory' || id === 'system');
+  const nonEmptyCategories = () =>
+    data().categories.filter((c) => c.bytes > 0 && !isPendingCategory(c.id));
   const totalForBar = () => Math.max(1, data().totalBytes);
   const canSafeReclaim = () => data().reclaimableSafeBytes >= 1024;
   const hovered = () => {
@@ -295,7 +298,9 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
             </Text>
             <Text style={{ ...captionTextStyle, color: C.muted }}>
               {hovered()
-                ? `${categoryTitle(hovered()!.id)} · ${formatStorageBytes(hovered()!.bytes)}`
+                ? `${categoryTitle(hovered()!.id)} · ${
+                    isPendingCategory(hovered()!.id) ? '…' : formatStorageBytes(hovered()!.bytes)
+                  }`
                 : canSafeReclaim()
                   ? tr('{size} can be freed safely', {
                       size: formatStorageBytes(data().reclaimableSafeBytes),
@@ -441,11 +446,7 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                         color: cat().warning ? C.warning : C.text,
                       }}
                     >
-                      {data().details.dbstatPending &&
-                      cat().id === 'search_memory' &&
-                      cat().bytes === 0
-                        ? '…'
-                        : formatStorageBytes(cat().bytes)}
+                      {isPendingCategory(cat().id) ? '…' : formatStorageBytes(cat().bytes)}
                     </Text>
                     <Icon name="right" size={14} color={C.muted} />
                   </View>

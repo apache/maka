@@ -21,7 +21,7 @@
 
 use maka_agent_state::storage::{
     AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageSummary, AgentStorageTracker,
-    PersistedAgentSnapshot, SessionStorageEntry, WorktreeAllocationRecord, WorktreeUsageReport,
+    SessionStorageEntry, WorktreeAllocationRecord, WorktreeUsageReport,
 };
 use maka_event_log::{
     StoreError,
@@ -39,7 +39,6 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
-    io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -48,8 +47,8 @@ const WORKTREE_WARNING_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
 const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
 const WORKTREE_SCAN_MAX_THREADS: usize = 8;
-const DISK_CACHE_FILE: &str = ".storage-stats-cache-v1.json";
-const DISK_CACHE_VERSION: u32 = 2;
+const DISK_CACHE_FILE: &str = ".storage-dbstat-cache-v1.json";
+const DISK_CACHE_VERSION: u32 = 1;
 /// Databases <= 128 MiB (32,768 * 4 KiB pages) run filtered `dbstat` synchronously (< 20 ms).
 /// Multi-GB databases serve cached `table_bytes` immediately and refresh asynchronously.
 const SYNC_DBSTAT_MAX_PAGES: u64 = 32_768;
@@ -75,66 +74,15 @@ impl WorktreeId {
     }
 }
 
-/// Physical file fingerprint of `runtime-rust.sqlite` + `-wal` header/tail (~0.05 ms).
-/// Persisted agent snapshots are trusted across restarts ONLY when this fingerprint
-/// matches bit-for-bit, proving no external process mutated the database while stopped.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-struct DatabaseFileFingerprint {
-    change_counter: u32,
-    db_len: u64,
-    wal_len: u64,
-    wal_tail_sha256: String,
-}
-
-fn read_database_file_fingerprint(root_path: &Path) -> Option<DatabaseFileFingerprint> {
-    let db_path = root_path.join("runtime-rust.sqlite");
-    let mut db_file = fs::File::open(&db_path).ok()?;
-    let db_len = db_file.metadata().ok()?.len();
-    let mut header = [0u8; 28];
-    if db_len >= 28 {
-        db_file.read_exact(&mut header).ok()?;
-    }
-    let change_counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
-
-    let wal_path = root_path.join("runtime-rust.sqlite-wal");
-    let (wal_len, wal_tail_sha256) = match fs::File::open(&wal_path) {
-        Ok(mut wal_file) => {
-            let len = wal_file.metadata().map(|m| m.len()).unwrap_or(0);
-            let mut hasher = Sha256::new();
-            let mut head = [0u8; 32];
-            if len >= 32 && wal_file.read_exact(&mut head).is_ok() {
-                hasher.update(head);
-            }
-            let tail_len = len.min(4096);
-            if tail_len > 0 && wal_file.seek(SeekFrom::End(-(tail_len as i64))).is_ok() {
-                let mut tail = vec![0u8; tail_len as usize];
-                if wal_file.read_exact(&mut tail).is_ok() {
-                    hasher.update(&tail);
-                }
-            }
-            (len, hex::encode(hasher.finalize()))
-        }
-        Err(_) => (0, String::new()),
-    };
-
-    Some(DatabaseFileFingerprint {
-        change_counter,
-        db_len,
-        wal_len,
-        wal_tail_sha256,
-    })
-}
-
+/// On-disk cache strictly for approximate `dbstat` page breakdowns (never agent totals,
+/// which are always built from authoritative SQLite reads and tracked in memory via `update_hook`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PersistedStorageCache {
+struct PersistedDbstatCache {
     version: u32,
     root_id: String,
-    db_fingerprint: Option<DatabaseFileFingerprint>,
-    agent_snapshot: Option<PersistedAgentSnapshot>,
     dbstat_available: bool,
-    dbstat_table_bytes: Option<BTreeMap<String, u64>>,
+    dbstat_table_bytes: BTreeMap<String, u64>,
     dbstat_page_count: u64,
     dbstat_freelist_count: u64,
 }
@@ -149,9 +97,6 @@ struct RootCacheState {
     summary: Option<Arc<AgentStorageSummary>>,
     tracker_generation: Option<u64>,
     tracker: Option<AgentStorageTracker>,
-    /// Verified read-only snapshot loaded from disk at startup (valid only while unchanged).
-    persisted_snapshot_generation: Option<u64>,
-    persisted_snapshot: Option<PersistedAgentSnapshot>,
     dbstat_available: bool,
     dbstat_table_bytes: Option<BTreeMap<String, u64>>,
     dbstat_page_count: u64,
@@ -162,7 +107,7 @@ struct RootCacheState {
 struct RootStorageCache {
     state: Mutex<RootCacheState>,
     agent_refresh_lock: tokio::sync::Mutex<()>,
-    /// Single serialized publisher for disk writes and cleanup invalidations.
+    /// Single serialized publisher for on-disk dbstat cache writes and cleanup invalidations.
     disk_publish_lock: tokio::sync::Mutex<()>,
 }
 
@@ -189,7 +134,7 @@ fn cache_for_root(root_id: &str) -> Arc<RootStorageCache> {
 }
 
 /// Ordered invalidation: bumps `invalidation_epoch`, clears in-memory state, and removes
-/// the on-disk cache under `disk_publish_lock` so in-flight refreshes cannot overwrite it.
+/// the on-disk dbstat cache under `disk_publish_lock` so in-flight refreshes cannot clobber it.
 async fn invalidate_root_cache(root_id: &str, root_path: &Path) {
     let cache = cache_for_root(root_id);
     let _pub_guard = cache.disk_publish_lock.lock().await;
@@ -199,8 +144,6 @@ async fn invalidate_root_cache(root_id: &str, root_path: &Path) {
         state.summary = None;
         state.tracker_generation = None;
         state.tracker = None;
-        state.persisted_snapshot_generation = None;
-        state.persisted_snapshot = None;
         state.dbstat_table_bytes = None;
         state.dbstat_page_count = 0;
         state.dbstat_freelist_count = 0;
@@ -212,46 +155,39 @@ async fn invalidate_root_cache(root_id: &str, root_path: &Path) {
     .await;
 }
 
-fn load_disk_cache(root_path: &Path, root_id: &str) -> Option<(PersistedStorageCache, bool)> {
+fn load_dbstat_disk_cache(root_path: &Path, root_id: &str) -> Option<PersistedDbstatCache> {
     let bytes = fs::read(root_path.join(DISK_CACHE_FILE)).ok()?;
-    let parsed: PersistedStorageCache = serde_json::from_slice(&bytes).ok()?;
+    let parsed: PersistedDbstatCache = serde_json::from_slice(&bytes).ok()?;
     if parsed.version != DISK_CACHE_VERSION || parsed.root_id != root_id {
         return None;
     }
-    let current_fp = read_database_file_fingerprint(root_path);
-    let fingerprint_exact = current_fp.is_some() && parsed.db_fingerprint == current_fp;
-    Some((parsed, fingerprint_exact))
+    Some(parsed)
 }
 
-/// Single ordered disk publisher per root: always snapshots the LATEST merged state
-/// (agent + dbstat) under `disk_publish_lock` and verifies `expected_epoch` so older
-/// tasks can never clobber newer dbstat measurements or bypass cleanup invalidations.
-async fn publish_disk_cache(
+/// Single ordered disk publisher per root: persists the latest `dbstat` cache under
+/// `disk_publish_lock` only if `invalidation_epoch` has not advanced.
+async fn publish_dbstat_disk_cache(
     cache: &Arc<RootStorageCache>,
     root_path: &Path,
     root_id: &str,
     expected_epoch: u64,
 ) {
     let _pub_guard = cache.disk_publish_lock.lock().await;
-    let payload_without_fp = {
+    let payload = {
         let Ok(state) = cache.state.lock() else {
             return;
         };
         if state.invalidation_epoch != expected_epoch {
             return;
         }
-        let agent_snapshot = state
-            .tracker
-            .as_ref()
-            .map(AgentStorageTracker::to_persisted_snapshot)
-            .or_else(|| state.persisted_snapshot.clone());
-        PersistedStorageCache {
+        let Some(table_bytes) = state.dbstat_table_bytes.clone() else {
+            return;
+        };
+        PersistedDbstatCache {
             version: DISK_CACHE_VERSION,
             root_id: root_id.to_owned(),
-            db_fingerprint: None,
-            agent_snapshot,
             dbstat_available: state.dbstat_available,
-            dbstat_table_bytes: state.dbstat_table_bytes.clone(),
+            dbstat_table_bytes: table_bytes,
             dbstat_page_count: state.dbstat_page_count,
             dbstat_freelist_count: state.dbstat_freelist_count,
         }
@@ -259,15 +195,13 @@ async fn publish_disk_cache(
 
     let path_owned = root_path.to_owned();
     let _ = tokio::task::spawn_blocking(move || {
-        let mut payload = payload_without_fp;
-        payload.db_fingerprint = read_database_file_fingerprint(&path_owned);
         let Ok(bytes) = serde_json::to_vec(&payload) else {
             return;
         };
         static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = path_owned.join(format!(
-            ".storage-stats-cache-v1.tmp.{}.{seq}",
+            ".storage-dbstat-cache-v1.tmp.{}.{seq}",
             std::process::id()
         ));
         let dst = path_owned.join(DISK_CACHE_FILE);
@@ -282,58 +216,43 @@ async fn publish_disk_cache(
     .await;
 }
 
-async fn ensure_disk_cache_loaded(
-    log: &RootStore,
-    cache: &Arc<RootStorageCache>,
-    root_path: &Path,
-    root_id: &str,
-) {
+async fn ensure_dbstat_disk_loaded(cache: &Arc<RootStorageCache>, root_path: &Path, root_id: &str) {
     let already_loaded = cache.state.lock().map(|s| s.disk_loaded).unwrap_or(true);
     if already_loaded {
         return;
     }
-    let gen_before = log.write_generation();
     let path_owned = root_path.to_owned();
     let id_owned = root_id.to_owned();
-    let loaded = tokio::task::spawn_blocking(move || load_disk_cache(&path_owned, &id_owned))
-        .await
-        .ok()
-        .flatten();
-    let gen_after = log.write_generation();
+    let loaded =
+        tokio::task::spawn_blocking(move || load_dbstat_disk_cache(&path_owned, &id_owned))
+            .await
+            .ok()
+            .flatten();
     if let Ok(mut state) = cache.state.lock()
         && !state.disk_loaded
     {
         state.disk_loaded = true;
-        if let Some((disk, fingerprint_exact)) = loaded {
-            // Only trust persisted agent totals when the physical DB file fingerprint matched
-            // bit-for-bit and no write committed on this Host during load.
-            if fingerprint_exact
-                && gen_before == gen_after
-                && state.tracker.is_none()
-                && state.persisted_snapshot.is_none()
-                && let Some(snap) = disk.agent_snapshot
-            {
-                state.persisted_snapshot = Some(snap);
-                state.persisted_snapshot_generation = Some(gen_before);
-            }
-            if state.dbstat_table_bytes.is_none() && disk.dbstat_table_bytes.is_some() {
-                state.dbstat_available = disk.dbstat_available;
-                state.dbstat_table_bytes = disk.dbstat_table_bytes;
-                state.dbstat_page_count = disk.dbstat_page_count;
-                state.dbstat_freelist_count = disk.dbstat_freelist_count;
-            }
+        if let Some(disk) = loaded
+            && state.dbstat_table_bytes.is_none()
+        {
+            state.dbstat_available = disk.dbstat_available;
+            state.dbstat_table_bytes = Some(disk.dbstat_table_bytes);
+            state.dbstat_page_count = disk.dbstat_page_count;
+            state.dbstat_freelist_count = disk.dbstat_freelist_count;
         }
     }
 }
 
 /// Return an exact, up-to-date `AgentStorageSummary` via three tiers:
 /// - L0 (0.01 ms): exact `RootStore::write_generation()` memory hit
-/// - L1 (~2-5 ms): exact per-CID differential update driven by SQLite writer `update_hook`,
-///   or verified bit-exact persisted snapshot right after restart
+/// - L1 (~2-5 ms): exact per-CID differential update driven by SQLite writer `update_hook`
 /// - L2: sparse chunked full scan (memory proportional to occupied ID chunks)
+///
+/// Concurrent writes during a scan NEVER discard the in-memory tracker: the tracker is retained
+/// at its proven read-snapshot lower bound `snapshot_lower_bound_gen` so subsequent calls replay
+/// only `[lower_bound + 1 ..= latest]` idempotently instead of falling back to repeated full scans.
 async fn cached_agent_summary(
     log: &RootStore,
-    root_path: &Path,
     writer: &DataWriter,
 ) -> Result<Arc<AgentStorageSummary>, String> {
     let root_id = log
@@ -367,41 +286,6 @@ async fn cached_agent_summary(
         return Ok(summary.clone());
     }
 
-    ensure_disk_cache_loaded(log, &cache, root_path, &root_id).await;
-
-    // L1a: right after restart, if the physical DB fingerprint matched and zero content/ref
-    // mutations happened since startup, serve directly from the persisted snapshot (~2 ms).
-    let persisted_pair = cache.state.lock().ok().and_then(|s| {
-        if s.tracker.is_none() {
-            s.persisted_snapshot
-                .clone()
-                .zip(s.persisted_snapshot_generation)
-        } else {
-            None
-        }
-    });
-    if let Some((snapshot, snap_gen)) = persisted_pair
-        && matches!(
-            log.storage_changes_since(snap_gen),
-            StorageChangesSince::Unchanged { .. }
-        )
-    {
-        let summary = Arc::new(
-            maka_agent_state::storage::summary_from_persisted_snapshot(writer, snapshot)
-                .await
-                .map_err(|_| "settings_storage_unavailable")?,
-        );
-        let gen_after = log.write_generation();
-        if gen_after == gen_locked
-            && let Ok(mut state) = cache.state.lock()
-            && state.invalidation_epoch == start_epoch
-        {
-            state.write_generation = Some(gen_locked);
-            state.summary = Some(summary.clone());
-        }
-        return Ok(summary);
-    }
-
     // Take existing in-memory tracker out so we can advance it without holding the mutex across SQL.
     let taken_tracker = cache.state.lock().ok().and_then(|mut s| {
         let tracker = s.tracker.take()?;
@@ -409,68 +293,51 @@ async fn cached_agent_summary(
         Some((tracker, t_gen))
     });
 
-    let (summary, updated_tracker, target_gen, applied_delta) =
-        if let Some((tracker, tracker_gen)) = taken_tracker {
-            let changes = log.storage_changes_since(tracker_gen);
-            let current_gen = match &changes {
-                StorageChangesSince::Unchanged { current_generation }
-                | StorageChangesSince::Delta {
-                    current_generation, ..
-                }
-                | StorageChangesSince::RequiresFullRescan { current_generation } => {
-                    *current_generation
-                }
-            };
-            let is_delta = matches!(changes, StorageChangesSince::Delta { .. });
-            match maka_agent_state::storage::refresh_tracker(writer, tracker, changes)
-                .await
-                .map_err(|_| "settings_storage_unavailable")?
-            {
-                Some((summary, next_tracker)) => {
-                    (Arc::new(summary), next_tracker, current_gen, is_delta)
-                }
-                None => {
-                    let gen_scan = log.write_generation();
-                    let (summary, rebuilt) =
-                        maka_agent_state::storage::inspect_with_tracker(writer)
-                            .await
-                            .map_err(|_| "settings_storage_unavailable")?;
-                    (Arc::new(summary), rebuilt, gen_scan, true)
-                }
+    let (summary, updated_tracker, snapshot_lower_bound_gen) = if let Some((tracker, tracker_gen)) =
+        taken_tracker
+    {
+        let changes = log.storage_changes_since(tracker_gen);
+        let current_gen = match &changes {
+            StorageChangesSince::Unchanged { current_generation }
+            | StorageChangesSince::Delta {
+                current_generation, ..
             }
-        } else {
-            let gen_scan = log.write_generation();
-            let (summary, rebuilt) = maka_agent_state::storage::inspect_with_tracker(writer)
-                .await
-                .map_err(|_| "settings_storage_unavailable")?;
-            (Arc::new(summary), rebuilt, gen_scan, true)
+            | StorageChangesSince::RequiresFullRescan { current_generation } => *current_generation,
         };
+        match maka_agent_state::storage::refresh_tracker(writer, tracker, changes)
+            .await
+            .map_err(|_| "settings_storage_unavailable")?
+        {
+            Some((summary, next_tracker)) => (Arc::new(summary), next_tracker, current_gen),
+            None => {
+                let gen_scan = log.write_generation();
+                let (summary, rebuilt) = maka_agent_state::storage::inspect_with_tracker(writer)
+                    .await
+                    .map_err(|_| "settings_storage_unavailable")?;
+                (Arc::new(summary), rebuilt, gen_scan)
+            }
+        }
+    } else {
+        let gen_scan = log.write_generation();
+        let (summary, rebuilt) = maka_agent_state::storage::inspect_with_tracker(writer)
+            .await
+            .map_err(|_| "settings_storage_unavailable")?;
+        (Arc::new(summary), rebuilt, gen_scan)
+    };
 
     let gen_after = log.write_generation();
-    let mut should_publish = false;
     if let Ok(mut state) = cache.state.lock()
         && state.invalidation_epoch == start_epoch
     {
-        // Only publish tracker/summary if no concurrent write happened during our SQL read;
-        // otherwise return the read summary without caching a mismatched generation.
-        if gen_after == target_gen {
-            state.tracker = Some(updated_tracker);
-            state.tracker_generation = Some(target_gen);
-            state.write_generation = Some(target_gen);
+        state.tracker = Some(updated_tracker);
+        state.tracker_generation = Some(snapshot_lower_bound_gen);
+        if gen_after == snapshot_lower_bound_gen {
+            state.write_generation = Some(snapshot_lower_bound_gen);
             state.summary = Some(summary.clone());
-            state.persisted_snapshot = None;
-            state.persisted_snapshot_generation = None;
-            should_publish = applied_delta;
+        } else {
+            state.write_generation = None;
+            state.summary = None;
         }
-    }
-
-    if should_publish {
-        let cache_pub = cache.clone();
-        let path_pub = root_path.to_owned();
-        let id_pub = root_id.clone();
-        tokio::spawn(async move {
-            publish_disk_cache(&cache_pub, &path_pub, &id_pub, start_epoch).await;
-        });
     }
 
     Ok(summary)
@@ -561,7 +428,7 @@ fn start_or_join_dbstat_refresh(
             should_publish = true;
         }
         if should_publish {
-            publish_disk_cache(&cache, &root_path, &root_id, epoch).await;
+            publish_dbstat_disk_cache(&cache, &root_path, &root_id, epoch).await;
         }
         let _ = tx.send(Some((available, table_bytes)));
     });
@@ -575,13 +442,14 @@ async fn cached_dbstat_table_bytes(
     bg_log: Option<&Arc<RootStore>>,
     root_path: &Path,
     quick: &QuickDatabaseStorageStats,
+    wait_for_dbstat: bool,
 ) -> (bool, bool, BTreeMap<String, u64>) {
     let Ok(owner) = log.owned_root() else {
         return (false, false, BTreeMap::new());
     };
     let root_id = owner.root_id().to_owned();
     let cache = cache_for_root(&root_id);
-    ensure_disk_cache_loaded(log, &cache, root_path, &root_id).await;
+    ensure_dbstat_disk_loaded(&cache, root_path, &root_id).await;
 
     // Small databases (<= 128 MiB): synchronous filtered dbstat is < 20 ms and exact.
     if quick.page_count <= SYNC_DBSTAT_MAX_PAGES {
@@ -614,7 +482,7 @@ async fn cached_dbstat_table_bytes(
             should_publish = true;
         }
         if should_publish {
-            publish_disk_cache(&cache, root_path, &root_id, epoch).await;
+            publish_dbstat_disk_cache(&cache, root_path, &root_id, epoch).await;
         }
         return (available, false, table_bytes);
     }
@@ -657,8 +525,10 @@ async fn cached_dbstat_table_bytes(
         return (available, false, table_bytes);
     };
 
-    // Cold uncached multi-GB database: start/join the single in-flight dbstat scan and bound wait
-    // so UI opens immediately with `dbstat_pending = true` and auto-refreshes on completion.
+    // Cold uncached multi-GB database: start/join the single in-flight dbstat scan.
+    // On initial open (`wait_for_dbstat == false`), bound wait to 150 ms and return
+    // `dbstat_pending = true`; the single follow-up request (`wait_for_dbstat == true`)
+    // awaits the same watch channel until completion without polling.
     let mut rx = start_or_join_dbstat_refresh(
         Arc::clone(arc_log),
         root_path.to_owned(),
@@ -670,26 +540,35 @@ async fn cached_dbstat_table_bytes(
     if let Some((available, map)) = rx.borrow().clone() {
         return (available, false, map);
     }
-    let waited = tokio::time::timeout(
-        std::time::Duration::from_millis(COLD_DBSTAT_WAIT_MS),
-        async {
-            while rx.changed().await.is_ok() {
-                if let Some(res) = rx.borrow().clone() {
-                    return Some(res);
-                }
+    let await_result = async {
+        while rx.changed().await.is_ok() {
+            if let Some(res) = rx.borrow().clone() {
+                return Some(res);
             }
-            None
-        },
-    )
-    .await;
-    match waited {
-        Ok(Some((available, map))) => (available, false, map),
-        _ => (true, true, BTreeMap::new()),
+        }
+        None
+    };
+    if wait_for_dbstat {
+        match await_result.await {
+            Some((available, map)) => (available, false, map),
+            None => (false, false, BTreeMap::new()),
+        }
+    } else {
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(COLD_DBSTAT_WAIT_MS),
+            await_result,
+        )
+        .await
+        {
+            Ok(Some((available, map))) => (available, false, map),
+            _ => (true, true, BTreeMap::new()),
+        }
     }
 }
 
 /// Low-priority background warmup invoked once when the Settings plugin activates.
-/// Shares the exact same singleflight and drift rules as foreground `overview()`.
+/// Hydrates the in-memory `AgentStorageTracker` and refreshes stale `dbstat` cache via
+/// the exact same singleflight and drift rules as foreground `overview()`.
 pub fn spawn_background_warmup(log: Arc<RootStore>) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -701,10 +580,10 @@ pub fn spawn_background_warmup(log: Arc<RootStore>) {
         let Ok(writer) = log.data_writer() else {
             return;
         };
-        let _ = cached_agent_summary(&log, &root_path, &writer).await;
+        let _ = cached_agent_summary(&log, &writer).await;
         if let Ok(quick) = log.storage_database_quick_stats().await {
             let cache = cache_for_root(&root_id);
-            ensure_disk_cache_loaded(&log, &cache, &root_path, &root_id).await;
+            ensure_dbstat_disk_loaded(&cache, &root_path, &root_id).await;
             let needs_dbstat = cache
                 .state
                 .lock()
@@ -736,7 +615,10 @@ pub fn spawn_background_warmup(log: Arc<RootStore>) {
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsStorageOverviewRead")]
-pub struct OverviewRead {}
+pub struct OverviewRead {
+    #[serde(default)]
+    pub wait_for_dbstat: bool,
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1060,7 +942,7 @@ async fn overview_inner(
     bg_log: Option<Arc<RootStore>>,
     input: Value,
 ) -> Result<Value, String> {
-    let _: OverviewRead =
+    let req: OverviewRead =
         serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
     let owner = log
         .owned_root()
@@ -1084,7 +966,7 @@ async fn overview_inner(
                 .await
                 .map_err(|_| "settings_storage_unavailable".to_owned())
         },
-        async { cached_agent_summary(log, &root_path, &writer).await },
+        async { cached_agent_summary(log, &writer).await },
         async {
             tokio::task::spawn_blocking(move || scan_filesystem_raw(&root_for_fs))
                 .await
@@ -1092,8 +974,14 @@ async fn overview_inner(
         }
     )?;
 
-    let (dbstat_available, dbstat_pending, table_bytes) =
-        cached_dbstat_table_bytes(log, bg_log.as_ref(), &root_path, &quick_stats).await;
+    let (dbstat_available, dbstat_pending, table_bytes) = cached_dbstat_table_bytes(
+        log,
+        bg_log.as_ref(),
+        &root_path,
+        &quick_stats,
+        req.wait_for_dbstat,
+    )
+    .await;
 
     let pinned_worktrees: HashSet<String> = raw_fs
         .worktree_dirs
@@ -1130,14 +1018,10 @@ async fn overview_inner(
 pub async fn sessions(log: &RootStore, input: Value) -> Result<Value, String> {
     let req: SessionsRead =
         serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
-    let owner = log
-        .owned_root()
-        .map_err(|_| "settings_storage_unavailable")?;
-    let root_path = owner.canonical_path().to_owned();
     let writer = log
         .data_writer()
         .map_err(|_| "settings_storage_unavailable")?;
-    let summary = cached_agent_summary(log, &root_path, &writer).await?;
+    let summary = cached_agent_summary(log, &writer).await?;
 
     let total_count = summary.sessions.len() as u64;
     let archived_count = summary.sessions.iter().filter(|s| s.archived).count() as u64;
@@ -4320,7 +4204,88 @@ mod tests {
             "cleanup() must synchronously delete on-disk storage cache"
         );
 
-        // 6. I4 regression: dbstat_needs_refresh MUST trigger on bidirectional freelist growth
+        // 6. B2/round-2 regression: ordinary operation completion, cleanup_json update,
+        //    and cell notification consumption MUST stay on incremental path (never RequiresFullRescan)
+        //    and keep accounting byte-identical to full inspect().
+        let _ = sessions(&store, json!({})).await.unwrap();
+        let gen_before_op = store.write_generation();
+
+        struct OperationLifecycleAndNotification;
+        impl Statement for OperationLifecycleAndNotification {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    "INSERT INTO application_operation_contracts(digest, contract_json)
+                     VALUES('op-contract-d', '{}')",
+                    [],
+                )?;
+                tx.execute(
+                    r#"INSERT INTO application_operations(deployment, namespace, operation, source_revision, request_json, outcome_json, cleanup_json, contract_digest)
+                       VALUES('dep-1', 'ns-1', 'op-1', 1, '{}', '{"kind":"unresolved"}', '{}', 'op-contract-d')"#,
+                    [],
+                )?;
+                tx.execute(
+                    r#"UPDATE application_operations SET cleanup_json = '{"kind":"confirmed"}'
+                       WHERE deployment = 'dep-1' AND namespace = 'ns-1' AND operation = 'op-1'"#,
+                    [],
+                )?;
+                tx.execute(
+                    r#"UPDATE application_operations SET outcome_json = '{"kind":"ok"}', outcome_content_id = 4
+                       WHERE deployment = 'dep-1' AND namespace = 'ns-1' AND operation = 'op-1'"#,
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO agent_cell_notifications(notification, cell, session, run, content_id, queued_fact, queued_sequence)
+                     VALUES('notif-1', 'cell-1', 's-1', 'r-1', 1, 'fact-1', 1)",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE agent_cell_notifications SET consumed_step = 'step-1', consumed_fact = 'fact-2'
+                     WHERE notification = 'notif-1'",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer
+            .write(OperationLifecycleAndNotification)
+            .await
+            .unwrap();
+        assert!(
+            !matches!(
+                store.storage_changes_since(gen_before_op),
+                StorageChangesSince::RequiresFullRescan { .. }
+            ),
+            "operation settle, cleanup_json update, and notification consume MUST NOT trigger full rescan"
+        );
+        let after_op: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        let full_after_op = maka_agent_state::storage::inspect(&writer).await.unwrap();
+        let s1_after_op = after_op
+            .items
+            .iter()
+            .find(|i| i.session_id == "s-1")
+            .unwrap();
+        let s1_full_op = full_after_op
+            .sessions
+            .iter()
+            .find(|i| i.session_id == "s-1")
+            .unwrap();
+        // cid=4 (1024 B) is now pinned by application_operations.outcome_content_id -> not reclaimable!
+        assert_eq!(s1_after_op.reclaimable_bytes, 4096);
+        assert_eq!(s1_after_op.reclaimable_bytes, s1_full_op.reclaimable_bytes);
+        assert_eq!(s1_after_op.referenced_bytes, s1_full_op.referenced_bytes);
+
+        // 7. I4 regression: dbstat_needs_refresh MUST trigger on bidirectional freelist growth
         //    even when total page_count stays completely unchanged!
         assert!(
             dbstat_needs_refresh(100_000, 0, 100_000, 20_000),
@@ -4328,7 +4293,62 @@ mod tests {
         );
         assert!(!dbstat_needs_refresh(100_000, 100, 100_200, 150));
 
+        // 8. Real close + reopen regression: persisting dbstat cache then closing, mutating,
+        //    and reopening RootStore MUST NEVER serve stale agent totals across restart.
+        let _ = overview(&store, json!({})).await.unwrap();
         store.close().await.unwrap();
+
+        let namespaces = RootNamespaces {
+            ownership: _dir.path().join("owners"),
+            control: _dir.path().join("control"),
+        };
+        let reopened_owner = Arc::new(RootOwner::open(&root_path, &namespaces).unwrap());
+        let mut migrations: Vec<Migration> = ROOT_MIGRATIONS.to_vec();
+        migrations.extend_from_slice(maka_agent_state::MIGRATIONS);
+        migrations.sort_by_key(|m| m.version);
+        let reopened = RootStore::open(reopened_owner, &migrations).await.unwrap();
+        let reopened_writer = reopened.data_writer().unwrap();
+
+        struct ShareCid1AfterReopen;
+        impl Statement for ShareCid1AfterReopen {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    r#"INSERT INTO agent_artifacts(session, artifact, owner, record_json, content_id)
+                       VALUES('s-3', 'art-reopen', 'maka.agent', '{}', 1)"#,
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        reopened_writer.write(ShareCid1AfterReopen).await.unwrap();
+        // Reset in-memory cache to simulate brand-new process after restart.
+        {
+            let cache = cache_for_root(&root_id);
+            let mut st = cache.state.lock().unwrap();
+            *st = RootCacheState::default();
+        }
+        let reopened_page: SessionsPage =
+            serde_json::from_value(sessions(&reopened, json!({})).await.unwrap()).unwrap();
+        let s1_reopened = reopened_page
+            .items
+            .iter()
+            .find(|i| i.session_id == "s-1")
+            .unwrap();
+        assert_eq!(
+            s1_reopened.reclaimable_bytes, 0,
+            "reopened RootStore must observe newly shared cid=1 rather than stale persisted totals"
+        );
+        reopened.close().await.unwrap();
     }
 
     #[tokio::test]

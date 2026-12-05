@@ -33,6 +33,7 @@ use maka_sandbox::workspace::BindingRef;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -45,7 +46,7 @@ pub const AGENT_WORKTREE_NAMESPACE_PACKAGE: &str = "maka.agent.api";
 const CHUNK_SHIFT: u32 = 12;
 const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
 const CHUNK_MASK: usize = CHUNK_SIZE - 1;
-const MAX_DELTA_CIDS: usize = 2_048;
+const MAX_DELTA_CIDS: usize = 8_192;
 
 const UNOWNED: u32 = u32::MAX;
 const SHARED: u32 = u32::MAX - 1;
@@ -142,28 +143,12 @@ pub struct AccountingTotals {
     pub imported_snapshot_unique_bytes: u64,
 }
 
-/// Fingerprint of the three `WITHOUT ROWID` content-reference tables that SQLite's
-/// `update_hook` does not report. Checked via O(1) covering index queries (< 0.1 ms).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct WithoutRowidFingerprint {
-    pub snapshot_pins_count: u64,
-    pub snapshot_pins_max_cid: i64,
-    pub snapshot_run_refs_count: u64,
-    pub snapshot_run_refs_max_cid: i64,
-    pub executor_profile_count: u64,
-    pub executor_profile_max_cid: i64,
-}
-
-/// Compact serializable snapshot persisted on disk when paired with an exact physical
-/// database file fingerprint. Only trusted across restarts if the DB bytes are unchanged.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
-pub struct PersistedAgentSnapshot {
-    pub session_accounting: HashMap<String, SessionAccountingEntry>,
-    pub totals: AccountingTotals,
-    pub without_rowid: WithoutRowidFingerprint,
-}
+/// Exact SHA-256 digest over the complete ordered primary-key sets of the three
+/// `WITHOUT ROWID` content-reference tables (`agent_history_snapshot_pins`,
+/// `agent_history_snapshot_run_refs`, `agent_executor_profile_contents`) that SQLite's
+/// `update_hook` does not report. Catches any insert, delete, or key replacement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WithoutRowidDigest([u8; 32]);
 
 /// In-memory ownership tracker enabling exact O(changed CIDs) differential updates
 /// driven by `RootStore::storage_changes_since()`.
@@ -172,17 +157,7 @@ pub struct AgentStorageTracker {
     sessions: SessionTable,
     session_accounting: HashMap<String, SessionAccountingEntry>,
     totals: AccountingTotals,
-    without_rowid: WithoutRowidFingerprint,
-}
-
-impl AgentStorageTracker {
-    pub fn to_persisted_snapshot(&self) -> PersistedAgentSnapshot {
-        PersistedAgentSnapshot {
-            session_accounting: self.session_accounting.clone(),
-            totals: self.totals,
-            without_rowid: self.without_rowid,
-        }
-    }
+    without_rowid: WithoutRowidDigest,
 }
 
 pub async fn inspect(data: &DataWriter) -> Result<AgentStorageSummary, StoreError> {
@@ -210,15 +185,6 @@ pub async fn refresh_tracker(
     }
     data.query(RefreshAgentStorageDelta { tracker, changes })
         .await
-}
-
-/// Assemble a fresh live `AgentStorageSummary` from a verified persisted snapshot (used
-/// immediately after restart when the physical DB fingerprint matches bit-for-bit).
-pub async fn summary_from_persisted_snapshot(
-    data: &DataWriter,
-    snapshot: PersistedAgentSnapshot,
-) -> Result<AgentStorageSummary, StoreError> {
-    data.query(AssembleFromPersistedSnapshot { snapshot }).await
 }
 
 /// Lightweight worktree usage & allocation query without scanning `contents` or session history.
@@ -332,37 +298,65 @@ struct RawSession {
     config: Value,
 }
 
-fn read_without_rowid_fingerprint(conn: &Connection) -> WithoutRowidFingerprint {
-    let pair = |count_sql: &str, max_sql: &str| -> (u64, i64) {
-        let count = conn
-            .query_row(count_sql, [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0)
-            .max(0) as u64;
-        let max_cid = conn
-            .query_row(max_sql, [], |r| r.get::<_, i64>(0))
-            .unwrap_or(0);
-        (count, max_cid)
-    };
-    let (snapshot_pins_count, snapshot_pins_max_cid) = pair(
-        "SELECT COUNT(*) FROM agent_history_snapshot_pins",
-        "SELECT COALESCE(MAX(content_id), 0) FROM agent_history_snapshot_pins",
-    );
-    let (snapshot_run_refs_count, snapshot_run_refs_max_cid) = pair(
-        "SELECT COUNT(*) FROM agent_history_snapshot_run_refs",
-        "SELECT COALESCE(MAX(content_id), 0) FROM agent_history_snapshot_run_refs",
-    );
-    let (executor_profile_count, executor_profile_max_cid) = pair(
-        "SELECT COUNT(*) FROM agent_executor_profile_contents",
-        "SELECT COALESCE(MAX(content_id), 0) FROM agent_executor_profile_contents",
-    );
-    WithoutRowidFingerprint {
-        snapshot_pins_count,
-        snapshot_pins_max_cid,
-        snapshot_run_refs_count,
-        snapshot_run_refs_max_cid,
-        executor_profile_count,
-        executor_profile_max_cid,
+fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
+    hasher.update((bytes.len() as u64).to_le_bytes());
+    hasher.update(bytes);
+}
+
+fn read_without_rowid_digest(conn: &Connection) -> WithoutRowidDigest {
+    let mut hasher = Sha256::new();
+
+    hasher.update(b"snapshot_pins\0");
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT snapshot, content_id FROM agent_history_snapshot_pins ORDER BY snapshot, content_id",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(snap) = row.get_ref(0).and_then(|v| Ok(v.as_str()?))
+                && let Ok(cid) = row.get::<_, i64>(1)
+            {
+                hash_len_prefixed(&mut hasher, snap.as_bytes());
+                hasher.update(cid.to_le_bytes());
+            }
+        }
     }
+
+    hasher.update(b"snapshot_run_refs\0");
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT snapshot, run, content_id FROM agent_history_snapshot_run_refs ORDER BY snapshot, run, content_id",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(snap) = row.get_ref(0).and_then(|v| Ok(v.as_str()?))
+                && let Ok(run) = row.get_ref(1).and_then(|v| Ok(v.as_str()?))
+                && let Ok(cid) = row.get::<_, i64>(2)
+            {
+                hash_len_prefixed(&mut hasher, snap.as_bytes());
+                hash_len_prefixed(&mut hasher, run.as_bytes());
+                hasher.update(cid.to_le_bytes());
+            }
+        }
+    }
+
+    hasher.update(b"executor_profile_contents\0");
+    if let Ok(mut stmt) = conn.prepare(
+        "SELECT profile_key, revision, content_id FROM agent_executor_profile_contents ORDER BY profile_key, revision, content_id",
+    ) && let Ok(mut rows) = stmt.query([])
+    {
+        while let Ok(Some(row)) = rows.next() {
+            if let Ok(key) = row.get_ref(0).and_then(|v| Ok(v.as_str()?))
+                && let Ok(rev) = row.get::<_, i64>(1)
+                && let Ok(cid) = row.get::<_, i64>(2)
+            {
+                hash_len_prefixed(&mut hasher, key.as_bytes());
+                hasher.update(rev.to_le_bytes());
+                hasher.update(cid.to_le_bytes());
+            }
+        }
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    WithoutRowidDigest(digest)
 }
 
 fn load_working_sessions(conn: &Connection) -> Result<HashSet<String>, StoreError> {
@@ -915,7 +909,7 @@ impl Query for InspectAgentStorageFull {
     type Output = (AgentStorageSummary, AgentStorageTracker);
 
     fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
-        let without_rowid = read_without_rowid_fingerprint(conn);
+        let without_rowid = read_without_rowid_digest(conn);
         let working_sessions = load_working_sessions(conn)?;
         let raw_sessions = load_visible_sessions(conn)?;
         let mut sessions = SessionTable::new(&raw_sessions);
@@ -1407,27 +1401,18 @@ fn recompute_single_cid(
         }
     }
 
-    // Only touch agent_standalone_cell_events if agent_standalone_cell_pins actually indexes this cid.
-    if let Ok(mut pin_stmt) =
-        conn.prepare("SELECT cell FROM agent_standalone_cell_pins WHERE content_id = ?1")
-        && let Ok(mut pin_rows) = pin_stmt.query([cid])
+    // Resolve standalone cell pin owners via agent_cells(cell PRIMARY KEY, session)
+    // in O(log N) instead of scanning agent_standalone_cell_events.
+    if let Ok(mut pin_stmt) = conn.prepare(
+        "SELECT c.session
+         FROM agent_standalone_cell_pins p
+         JOIN agent_cells c ON c.cell = p.cell
+         WHERE p.content_id = ?1",
+    ) && let Ok(mut pin_rows) = pin_stmt.query([cid])
     {
-        let mut cells = Vec::new();
         while let Ok(Some(row)) = pin_rows.next() {
-            if let Ok(cell) = row.get::<_, String>(0) {
-                cells.push(cell);
-            }
-        }
-        for cell in cells {
-            if let Ok(Some(sid)) = conn
-                .query_row(
-                    "SELECT session FROM agent_standalone_cell_events WHERE cell = ?1 LIMIT 1",
-                    [cell.as_str()],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-            {
-                let s_idx = tracker.sessions.intern_str(&sid);
+            if let Ok(sid_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) {
+                let s_idx = tracker.sessions.intern_str(sid_str);
                 tracker.ledger.record_session_ref(s_idx, cid);
             }
         }
@@ -1514,8 +1499,8 @@ impl Query for RefreshAgentStorageDelta {
     fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
         let mut tracker = self.tracker;
 
-        // Verify the 3 WITHOUT ROWID tables that SQLite update_hook does not cover.
-        let current_without_rowid = read_without_rowid_fingerprint(conn);
+        // Verify exact set identity of the 3 WITHOUT ROWID tables that update_hook skips.
+        let current_without_rowid = read_without_rowid_digest(conn);
         if current_without_rowid != tracker.without_rowid {
             return Ok(None);
         }
@@ -1586,40 +1571,6 @@ impl Query for RefreshAgentStorageDelta {
             worktree_usage,
         };
         Ok(Some((summary, tracker)))
-    }
-}
-
-struct AssembleFromPersistedSnapshot {
-    snapshot: PersistedAgentSnapshot,
-}
-
-impl Query for AssembleFromPersistedSnapshot {
-    type Output = AgentStorageSummary;
-
-    fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
-        let working_sessions = load_working_sessions(conn)?;
-        let raw_sessions = load_visible_sessions(conn)?;
-        let sessions = assemble_session_entries(
-            raw_sessions,
-            &working_sessions,
-            &self.snapshot.session_accounting,
-        );
-        let memory_entry_count: u64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
-            [],
-            |row| row.get::<_, i64>(0),
-        )? as u64;
-        let worktree_usage = load_worktree_usage(conn)?;
-
-        Ok(AgentStorageSummary {
-            sessions,
-            total_session_unique_bytes: self.snapshot.totals.total_session_unique_bytes,
-            shared_content_bytes: self.snapshot.totals.shared_content_bytes,
-            artifact_unique_bytes: self.snapshot.totals.artifact_unique_bytes,
-            imported_snapshot_unique_bytes: self.snapshot.totals.imported_snapshot_unique_bytes,
-            memory_entry_count,
-            worktree_usage,
-        })
     }
 }
 
