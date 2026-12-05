@@ -379,12 +379,11 @@ test('a failed bundle staging keeps the previous Maka.app', async (t) => {
   }
 });
 
-test('bundles are signed with the configured identity or auto-discovered local dev cert', async (t) => {
+test('bundles are signed with the configured identity', async (t) => {
   const signed = [];
-  let securityOutput = '';
   const execute = childProcess.execFileSync;
   t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
-    if (command === '/usr/bin/security') return securityOutput;
+    if (command === '/usr/bin/security') return '';
     if (command !== '/usr/bin/codesign') return execute(command, args, options);
     if (args[0] === '--force') signed.push(args[args.indexOf('--sign') + 1]);
     return Buffer.alloc(0);
@@ -406,18 +405,44 @@ test('bundles are signed with the configured identity or auto-discovered local d
 
   delete process.env.MAKA_CODESIGN_IDENTITY;
   await stageDesktopBundle(root, shell, join(root, 'Maka.app'));
-  securityOutput =
-    '  1) 6B22A1FA78CEC668E01128DE032D6361BB996A06 "Maka Local Dev" (CSSMERR_TP_NOT_TRUSTED)\n';
-  await stageDesktopBundle(root, shell, join(root, 'Maka.app'));
   process.env.MAKA_CODESIGN_IDENTITY = 'Maka Dev';
   await stageDesktopBundle(root, shell, join(root, 'Maka.app'));
+  assert.deepEqual(signed, ['-', '-', 'Maka Dev', 'Maka Dev']);
+});
+
+test('macOS staging auto-discovers the local dev code-signing identity when unconfigured', {
+  skip: process.platform !== 'darwin',
+}, async (t) => {
+  const signed = [];
+  const execute = childProcess.execFileSync;
+  t.mock.method(childProcess, 'execFileSync', (command, args, options) => {
+    if (command === '/usr/bin/security') {
+      return '  1) 6B22A1FA78CEC668E01128DE032D6361BB996A06 "Maka Local Dev" (CSSMERR_TP_NOT_TRUSTED)\n';
+    }
+    if (command !== '/usr/bin/codesign') return execute(command, args, options);
+    if (args[0] === '--force') signed.push(args[args.indexOf('--sign') + 1]);
+    return Buffer.alloc(0);
+  });
+  syncBuiltinESMExports();
+  const previous = process.env.MAKA_CODESIGN_IDENTITY;
+  t.after(() => {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (previous === undefined) delete process.env.MAKA_CODESIGN_IDENTITY;
+    else process.env.MAKA_CODESIGN_IDENTITY = previous;
+  });
+  const root = await mkdtemp(join(tmpdir(), 'maka-sign-autodiscover-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await repository(root);
+  const shell = join(root, 'maka-desktop-shell');
+  await writeFile(shell, 'shell');
+  await writeFile(join(root, 'maka-host-shell'), 'host');
+
+  delete process.env.MAKA_CODESIGN_IDENTITY;
+  await stageDesktopBundle(root, shell, join(root, 'Maka.app'));
   assert.deepEqual(signed, [
-    '-',
-    '-',
     '6B22A1FA78CEC668E01128DE032D6361BB996A06',
     '6B22A1FA78CEC668E01128DE032D6361BB996A06',
-    'Maka Dev',
-    'Maka Dev',
   ]);
 });
 

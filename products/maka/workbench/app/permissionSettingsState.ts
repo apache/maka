@@ -169,7 +169,10 @@ export function createPermissionSettings(client: Client) {
             });
           }
         }
-        if (target.awaitingGrant && state === 'effective') {
+        if (
+          target.awaitingGrant &&
+          (state === 'effective' || (target.subject === 'desktop' && state === 'pendingRestart'))
+        ) {
           stopGuide();
           return;
         }
@@ -229,7 +232,7 @@ export function createPermissionSettings(client: Client) {
       guide?.subject === 'desktop' &&
       guide.awaitingGrant &&
       d?.supported &&
-      d[guide.grant] === 'effective'
+      (d[guide.grant] === 'effective' || d[guide.grant] === 'pendingRestart')
     )
       stopGuide();
   }

@@ -182,7 +182,11 @@ test('desktop restart is allowed only when a grant is observed as pendingRestart
   t.mock.timers.tick(1250);
   await flush();
   assert.equal(owner.desktop().screen_recording, 'pendingRestart');
+  assert.deepEqual(calls.at(-1), ['desktop', 'end', 'screen_recording']);
   calls.length = 0;
+  t.mock.timers.tick(5000);
+  await flush();
+  assert.deepEqual(calls, []);
   await owner.act('desktop', 'restart', 'screen_recording');
   assert.deepEqual(calls[0], ['desktop', 'restart', 'screen_recording']);
   owner.deactivate();

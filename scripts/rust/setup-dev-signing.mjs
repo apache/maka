@@ -152,10 +152,14 @@ export async function setupDevSigning({
   console.log(`Created local code-signing identity "${name}" (${created}).`);
   console.log('Local builds (just build / just run) will now use it automatically.');
   console.log(
-    'If macOS still holds stale ad-hoc Screen Recording grants, reset them once before rebuilding:',
+    'If macOS still holds a stale ad-hoc Screen Recording grant, reset only the matching bundle ID once before rebuilding:',
   );
-  console.log('  tccutil reset ScreenCapture org.apache.maka.desktop');
-  console.log('  tccutil reset ScreenCapture org.apache.maka.desktop.dev');
+  console.log(
+    '  dev build (just run / just build):       tccutil reset ScreenCapture org.apache.maka.desktop.dev',
+  );
+  console.log(
+    '  local release build (just build --release): tccutil reset ScreenCapture org.apache.maka.desktop',
+  );
   return created;
 }
 

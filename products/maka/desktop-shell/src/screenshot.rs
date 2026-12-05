@@ -361,11 +361,11 @@ impl Stage {
         self.ivars().context.emit(name, JsonValue::Null);
     }
 
-    fn fail(&self, message: String, permission: bool) {
+    fn fail(&self, message: String, permission: bool, restart: bool) {
         *self.ivars().phase.borrow_mut() = Phase::Failed;
         self.ivars().context.emit(
             "failed",
-            serde_json::json!({ "message": message, "permission": permission }),
+            serde_json::json!({ "message": message, "permission": permission, "restart": restart }),
         );
     }
 
@@ -382,13 +382,17 @@ impl Stage {
         let Some(window) = self.window() else { return };
         window.makeFirstResponder(Some(self));
         let Some(screen) = window.screen() else {
-            return self.fail("the screenshot window is on no display".into(), false);
+            return self.fail(
+                "the screenshot window is on no display".into(),
+                false,
+                false,
+            );
         };
         if AnyClass::get(c"SCScreenshotManager").is_none() {
-            return self.fail("screenshots need macOS 14 or later".into(), false);
+            return self.fail("screenshots need macOS 14 or later".into(), false, false);
         }
         let Some(display) = display_of(&screen) else {
-            return self.fail("the display has no display ID".into(), false);
+            return self.fail("the display has no display ID".into(), false, false);
         };
         let scale = screen.backingScaleFactor();
         self.in_background(
@@ -408,10 +412,20 @@ impl Stage {
         }
         let grants = match grants {
             Ok(grants) => grants,
-            Err(message) => return self.fail(message, false),
+            Err(message) => return self.fail(message, false, false),
         };
-        if grants.screen_recording != DesktopGrantState::Effective {
-            return self.fail("Screen Recording permission is missing".into(), true);
+        match grants.screen_recording {
+            DesktopGrantState::Effective => {}
+            DesktopGrantState::Missing => {
+                return self.fail("Screen Recording permission is missing".into(), true, false);
+            }
+            DesktopGrantState::PendingRestart => {
+                return self.fail(
+                    "Screen Recording permission requires restarting Maka".into(),
+                    true,
+                    true,
+                );
+            }
         }
         let ax_effective = grants.accessibility == DesktopGrantState::Effective;
         let origin = CGDisplayBounds(display).origin;
@@ -1011,7 +1025,7 @@ impl Stage {
         let picture = paint::render(&shot.image, shot.whole, area, marks.made());
         let Some(picture) = picture else {
             drop(marks);
-            self.fail("cannot draw the screenshot".into(), false);
+            self.fail("cannot draw the screenshot".into(), false, false);
             return None;
         };
         Some((picture, shot.rect(area)))
@@ -1023,7 +1037,7 @@ impl Stage {
         };
         match output::copy(&picture) {
             Ok(()) => self.emit("done"),
-            Err(message) => self.fail(message, false),
+            Err(message) => self.fail(message, false, false),
         }
     }
 
@@ -1033,7 +1047,7 @@ impl Stage {
         };
         match output::save(&picture, self.ivars().folder.borrow().as_deref()) {
             Ok(_) => self.emit("done"),
-            Err(message) => self.fail(message, false),
+            Err(message) => self.fail(message, false, false),
         }
     }
 
@@ -1209,7 +1223,7 @@ fn deliver(
         let stage = stage.get(mtm);
         match shot {
             Ok((shot, sources, trusted)) => stage.freeze(shot, sources, trusted),
-            Err(message) => stage.fail(message, false),
+            Err(message) => stage.fail(message, false, false),
         }
     });
 }
