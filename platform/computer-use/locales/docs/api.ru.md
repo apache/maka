@@ -134,7 +134,7 @@ JavaScript `Math.round`; округлённые значения должны п
 указатель. Для нативного ввода текста предпочитайте `typeText` или `setValue`; `paste` в macOS предпочитает фоновую доставку и прибегает к вставке на переднем плане только при
 необходимости. Нативные меню могут активировать своё окно. Некоторые координатные маршруты могут
 перемещать системный указатель; метаданные доставки сообщают фактический маршрут. Нативные вызовы
-`app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` и
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` и
 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` явно
 запрашивают маршрут переднего плана, когда это необходимо (перетаскивание заголовка, изменение размера
 окна или перетаскивание за его пределы); по умолчанию используется `"background"`. Не повторяйте неподтверждённый ввод
