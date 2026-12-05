@@ -1409,12 +1409,15 @@ fn inspect_worktrees(
     }
 }
 
-/// Explicitly inspect worktree dirtiness including untracked AND gitignored local files
-/// (such as `.env.local`), overriding any user `status.showUntrackedFiles=no` config.
-/// Git launch failures or non-zero exits fail closed as `WorktreeGitState::Unknown`, never `Clean`.
+/// Explicitly inspect worktree dirtiness including untracked, gitignored, and submodule files,
+/// overriding user configs that suppress status reporting, and verifying the Git index carries no
+/// `skip-worktree` or `assume-unchanged` flags that could hide uncommitted edits.
+/// Git failures or index flags that suppress change detection fail closed as `Unknown`, never `Clean`.
 fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
-    if !worktree_dir.is_dir() {
-        return WorktreeGitState::Clean;
+    match fs::symlink_metadata(worktree_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return WorktreeGitState::Clean,
+        Ok(meta) if meta.file_type().is_dir() => {}
+        _ => return WorktreeGitState::Unknown,
     }
     let Ok(output) = std::process::Command::new("git")
         .arg("-C")
@@ -1422,10 +1425,17 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
         .args([
             "-c",
             "status.showUntrackedFiles=all",
+            "-c",
+            "diff.ignoreSubmodules=none",
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
             "--ignored",
+            "--ignore-submodules=none",
         ])
         .output()
     else {
@@ -1434,10 +1444,33 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
     if !output.status.success() {
         return WorktreeGitState::Unknown;
     }
-    if output.stdout.is_empty() {
-        WorktreeGitState::Clean
+    if !output.stdout.is_empty() {
+        return WorktreeGitState::Dirty;
+    }
+
+    // Read-only index check: `git status` can return empty output even when tracked files
+    // carry uncommitted edits if `skip-worktree` ('S') or `assume-unchanged` (lowercase tag)
+    // is set. Fail closed as Unknown without modifying the user's index flags.
+    let Ok(index_output) = std::process::Command::new("git")
+        .arg("-C")
+        .arg(worktree_dir)
+        .args(["ls-files", "-v", "-z"])
+        .output()
+    else {
+        return WorktreeGitState::Unknown;
+    };
+    if !index_output.status.success() {
+        return WorktreeGitState::Unknown;
+    }
+    let has_hidden_index_flag = index_output
+        .stdout
+        .split(|&b| b == 0)
+        .filter(|entry| !entry.is_empty())
+        .any(|entry| entry.first() != Some(&b'H'));
+    if has_hidden_index_flag {
+        WorktreeGitState::Unknown
     } else {
-        WorktreeGitState::Dirty
+        WorktreeGitState::Clean
     }
 }
 
@@ -2847,6 +2880,157 @@ mod tests {
         );
 
         drop(_pin);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reclaim_safe_preserves_worktrees_with_skip_worktree_or_assume_unchanged_edits() {
+        let (dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let wt_root = root_path.join("subagent-worktrees");
+
+        // Build a real source repo with a tracked local.conf file.
+        let src_repo = dir.path().join("flag-source-repo");
+        init_git_repo(&src_repo);
+        fs::write(
+            src_repo.join("local.conf"),
+            "mode=default
+",
+        )
+        .unwrap();
+        for args in [
+            vec!["add", "local.conf"],
+            vec!["commit", "-m", "add local.conf"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&src_repo)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let skip_wt_id = "2".repeat(64);
+        let assume_wt_id = "3".repeat(64);
+        let skip_checkout = wt_root.join(&skip_wt_id).join("worktree");
+        let assume_checkout = wt_root.join(&assume_wt_id).join("worktree");
+        fs::create_dir_all(wt_root.join(&skip_wt_id)).unwrap();
+        fs::create_dir_all(wt_root.join(&assume_wt_id)).unwrap();
+
+        for (branch, checkout, flag, edited_content) in [
+            (
+                "maka-skip-wt",
+                &skip_checkout,
+                "--skip-worktree",
+                "mode=skip-worktree-secret
+",
+            ),
+            (
+                "maka-assume-wt",
+                &assume_checkout,
+                "--assume-unchanged",
+                "mode=assume-unchanged-secret
+",
+            ),
+        ] {
+            let add_status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&src_repo)
+                .args(["worktree", "add", "-b", branch, checkout.to_str().unwrap()])
+                .status()
+                .unwrap();
+            assert!(add_status.success());
+
+            let flag_status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(checkout)
+                .args(["update-index", flag, "local.conf"])
+                .status()
+                .unwrap();
+            assert!(flag_status.success());
+
+            fs::write(checkout.join("local.conf"), edited_content).unwrap();
+        }
+
+        // Both orphan worktrees MUST be reported as Unknown (never Clean) and excluded from safe reclaim.
+        let wt_page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        let by_id: HashMap<&str, &WorktreeItem> =
+            wt_page.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        assert_eq!(
+            by_id[skip_wt_id.as_str()].git_state,
+            WorktreeGitState::Unknown
+        );
+        assert_eq!(
+            by_id[assume_wt_id.as_str()].git_state,
+            WorktreeGitState::Unknown
+        );
+        assert_eq!(wt_page.clean_reclaimable_bytes, 0);
+
+        // ReclaimSafe { CleanWorktrees } MUST NOT delete either worktree or lose the edited local.conf!
+        let safe_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "reclaim_safe",
+                        "targets": ["clean_worktrees"]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(safe_res.removed_items, 0);
+        assert_eq!(
+            fs::read_to_string(skip_checkout.join("local.conf")).unwrap(),
+            "mode=skip-worktree-secret
+"
+        );
+        assert_eq!(
+            fs::read_to_string(assume_checkout.join("local.conf")).unwrap(),
+            "mode=assume-unchanged-secret
+"
+        );
+
+        // Verify the read-only check did not clear the user's index flags.
+        let skip_ls = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&skip_checkout)
+            .args(["ls-files", "-v", "local.conf"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&skip_ls.stdout).starts_with("S "));
+        let assume_ls = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&assume_checkout)
+            .args(["ls-files", "-v", "local.conf"])
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&assume_ls.stdout).starts_with("h "));
+
+        // Explicit per-ID allowDirtyIds confirmation still removes them when the user opts in.
+        let manual_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&skip_wt_id, &assume_wt_id],
+                        "allowDirtyIds": [&skip_wt_id, &assume_wt_id]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manual_res.removed_items, 2);
+        assert!(!wt_root.join(&skip_wt_id).exists());
+        assert!(!wt_root.join(&assume_wt_id).exists());
+
         store.close().await.unwrap();
     }
 }
