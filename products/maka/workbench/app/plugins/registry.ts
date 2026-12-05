@@ -58,6 +58,8 @@ import type {
   UiStatusItemScrollEvent,
   UiStatusItemSpec,
   UiStatusItemUpsertResult,
+  UiSystemMetrics,
+  UiSystemMetricsSnapshot,
   UiViewContract,
 } from '../../../../../packages/plugin-sdk/src/workbench.js';
 import { UiError } from '../text';
@@ -242,6 +244,21 @@ export function createPlugins(application = nativeHost) {
     if (!handle) return;
     statusHandles.delete(owner);
     handle.dispose();
+  };
+  const systemMetrics: UiSystemMetrics = {
+    snapshot() {
+      if (!hasShell()) {
+        return Promise.resolve<UiSystemMetricsSnapshot>({
+          supported: false,
+          platform: 'unsupported',
+          cpu: null,
+          memory: null,
+          disk: null,
+          battery: null,
+        });
+      }
+      return shell.call<UiSystemMetricsSnapshot>('systemMetrics.snapshot');
+    },
   };
   const contributions = computed<Contribution[]>(() =>
     entries().flatMap((entry) =>
@@ -576,6 +593,7 @@ export function createPlugins(application = nativeHost) {
           }
           return handle.api;
         })(),
+        systemMetrics,
       },
       restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
       asset: (path) => {
