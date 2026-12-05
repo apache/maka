@@ -59,6 +59,8 @@ mod placement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod shell;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod status_items;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod updater;
 #[cfg(windows)]
 mod wsl_stdio;

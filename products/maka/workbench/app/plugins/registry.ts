@@ -17,7 +17,16 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, importModule, signal, type JSX, type Signal } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  host as shell,
+  importModule,
+  signal,
+  type JSX,
+  type Signal,
+} from 'nsh';
 import { host as nativeHost } from 'maka/host';
 import type {
   UiCatalog,
@@ -40,6 +49,15 @@ import type {
   UiCommandContext,
   UiActivation,
   UiHost,
+  UiStatusItemClearResult,
+  UiStatusItemClickEvent,
+  UiStatusItemMenuSelectEvent,
+  UiStatusItemRemoveResult,
+  UiStatusItems,
+  UiStatusItemsCapabilities,
+  UiStatusItemScrollEvent,
+  UiStatusItemSpec,
+  UiStatusItemUpsertResult,
   UiViewContract,
 } from '../../../../../packages/plugin-sdk/src/workbench.js';
 import { UiError } from '../text';
@@ -112,6 +130,119 @@ export function createPlugins(application = nativeHost) {
   let subscription: UiSubscription | undefined;
   let desired: Catalog | null = null;
   let panelHandler: ((contribution: UiContributionRef, input?: unknown) => void) | undefined;
+  const statusHandles = new Map<string, { api: UiStatusItems; dispose(): void }>();
+  const hasShell = () =>
+    Boolean(shell && typeof shell.available === 'function' && shell.available());
+  // Owner scoping here is cooperative API-level isolation: UI plugins execute in
+  // the shared workbench JS isolate with `capabilities.host = ["*"]`, so this
+  // binds each plugin's `ctx.statusItems` handle to its own owner key without
+  // acting as a sandbox boundary against direct `nsh.host` calls.
+  const createStatusHandle = (owner: string) => {
+    let disposed = false;
+    const unsubs = new Set<() => void>();
+    const subscribe = <TRaw extends { owner?: unknown }, TOut>(
+      eventName: string,
+      map: (raw: TRaw) => TOut,
+      listener: (event: TOut) => void,
+    ) => {
+      if (disposed || !hasShell()) return () => {};
+      let active = true;
+      const off = shell.on<TRaw>(eventName, (payload) => {
+        if (!active || disposed || !payload || typeof payload !== 'object') return;
+        if (payload.owner !== owner) return;
+        listener(map(payload));
+      });
+      const unsub = () => {
+        if (!active) return;
+        active = false;
+        unsubs.delete(unsub);
+        off();
+      };
+      unsubs.add(unsub);
+      return unsub;
+    };
+    const api: UiStatusItems = {
+      capabilities() {
+        if (!hasShell()) {
+          return Promise.resolve<UiStatusItemsCapabilities>({
+            supported: false,
+            platform: 'unsupported',
+            maxItemsPerOwner: 0,
+            maxSvgBytes: 0,
+            maxMenuItems: 0,
+            maxMenuDepth: 0,
+          });
+        }
+        return shell.call<UiStatusItemsCapabilities>('statusItems.capabilities');
+      },
+      upsert(item: UiStatusItemSpec) {
+        if (disposed) return Promise.reject(new UiError('Plugin was disabled or replaced.'));
+        if (!hasShell()) {
+          return Promise.resolve<UiStatusItemUpsertResult>({ supported: false, id: item.id });
+        }
+        return shell.call<UiStatusItemUpsertResult>('statusItems.upsert', {
+          ...item,
+          owner,
+        });
+      },
+      remove(id: string) {
+        if (disposed) return Promise.reject(new UiError('Plugin was disabled or replaced.'));
+        if (!hasShell()) {
+          return Promise.resolve<UiStatusItemRemoveResult>({ supported: false, removed: false });
+        }
+        return shell.call<UiStatusItemRemoveResult>('statusItems.remove', { owner, id });
+      },
+      clear() {
+        if (disposed || !hasShell()) {
+          return Promise.resolve<UiStatusItemClearResult>({ supported: false, removed: 0 });
+        }
+        return shell.call<UiStatusItemClearResult>('statusItems.clear', { owner });
+      },
+      onClick(listener) {
+        return subscribe<UiStatusItemClickEvent & { owner?: unknown }, UiStatusItemClickEvent>(
+          'statusItems.click',
+          ({ id, button, modifiers, bounds }) => ({ id, button, modifiers, bounds }),
+          listener,
+        );
+      },
+      onMenuSelect(listener) {
+        return subscribe<
+          UiStatusItemMenuSelectEvent & { owner?: unknown },
+          UiStatusItemMenuSelectEvent
+        >('statusItems.menuSelect', ({ id, itemId }) => ({ id, itemId }), listener);
+      },
+      onScroll(listener) {
+        return subscribe<UiStatusItemScrollEvent & { owner?: unknown }, UiStatusItemScrollEvent>(
+          'statusItems.scroll',
+          ({ id, deltaX, deltaY, precise, phase, bounds }) => ({
+            id,
+            deltaX,
+            deltaY,
+            precise,
+            phase,
+            bounds,
+          }),
+          listener,
+        );
+      },
+    };
+    const dispose = () => {
+      if (disposed) return;
+      disposed = true;
+      for (const unsub of [...unsubs]) unsub();
+      unsubs.clear();
+      if (hasShell()) {
+        void shell.call('statusItems.clear', { owner }).catch(() => undefined);
+      }
+    };
+    return { api, dispose };
+  };
+  const disposeStatusItems = (owner: string) => {
+    const handle = statusHandles.get(owner);
+    if (!handle) return;
+    statusHandles.delete(owner);
+    handle.dispose();
+  };
   const contributions = computed<Contribution[]>(() =>
     entries().flatMap((entry) =>
       Object.entries(entry.instance.contributions).map(([id, declaration]) => ({
@@ -161,6 +292,7 @@ export function createPlugins(application = nativeHost) {
   const current = (item: Contribution) => alive && item.entry.live;
   const fail = (entry: PluginEntry, reason: unknown) => {
     if (!entry.live) return;
+    disposeStatusItems(entry.key);
     const previous = entry.state();
     entry.state.set({ kind: 'failed', reason });
     if (previous.kind === 'loading' || previous.kind === 'loaded') previous.reject(reason);
@@ -173,6 +305,7 @@ export function createPlugins(application = nativeHost) {
   };
   const retire = (entry: PluginEntry) => {
     entry.live = false;
+    disposeStatusItems(entry.key);
     const state = entry.state();
     if (state.kind === 'loading' || state.kind === 'loaded')
       state.reject(new UiError('Plugin was disabled or replaced.'));
@@ -434,6 +567,14 @@ export function createPlugins(application = nativeHost) {
         abandon: (id) => bindings.abandon(id),
       } as UiOperations,
       runtime,
+      statusItems: (() => {
+        let handle = statusHandles.get(entry.key);
+        if (!handle) {
+          handle = createStatusHandle(entry.key);
+          statusHandles.set(entry.key, handle);
+        }
+        return handle.api;
+      })(),
       restored: restoredInstances.get(instanceKey(identityFor(entry))) ?? null,
       asset: (path) => {
         const directory = instance.module.slice(0, instance.module.lastIndexOf('/') + 1);
@@ -459,6 +600,7 @@ export function createPlugins(application = nativeHost) {
     if (reloading() || !entry.live || pending.kind !== 'loaded' || pending.module !== module)
       return;
     cleanup(() => {
+      disposeStatusItems(entry.key);
       closeBindings(pending.bindings);
       const state = entry.state();
       if (entry.live && state.kind === 'active' && state.module === module)
