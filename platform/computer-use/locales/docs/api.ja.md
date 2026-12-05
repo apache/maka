@@ -13,7 +13,7 @@ Computer Use は独立した永続的な JavaScript REPL です。cua_repl を�
   macOS で観察済みのアプリ PID を渡すと、そのアプリのフローティングパネルも含まれます。
   ウィンドウ項目には `pid` と `bindable` が含まれます。`bindable: true` のウィンドウを選択してください。
   バインド不可の項目には `bindingError` が含まれます。macOS のバインド可能な項目には `applicationId` と `appPath` も含まれます。バインド時にはアプリの承認と現在のウィンドウ実体が確認されます。
-- `const app = await cua.getApp("Name / bundle ID / app path")` または `getApp({windowId})`。
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` または `getApp({windowId}, {emit?})`。
   macOS では未起動のアプリを起動します。Windows の getApp はすでに開いているウィンドウを選択します。未起動の場合は cua.listApps() の ID を使って `await cua.computer.launch_app({app: appId})` を呼び出し、一覧を更新してから正確なウィンドウを選択してください。名前が曖昧な場合は正確なウィンドウを指定してください。Linux ではアプリがすでに開いている必要があります。
 - `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
 - `const browser = await cua.getBrowser({id? , url?})`: タブを開かずに選択のみ行います。対象 URL はすでに開いている必要はありません。複数のプロバイダーが利用可能な場合は ID を指定してください。

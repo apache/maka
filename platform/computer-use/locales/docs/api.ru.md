@@ -23,7 +23,7 @@ Code Mode не требуется. Переменные и привязанны�
   Записи окон содержат `pid` и `bindable`. Выбирайте окно с `bindable: true`.
   Недоступная привязка содержит `bindingError`. Привязываемые записи macOS также содержат
   `applicationId` и `appPath`. При привязке проверяются согласие для приложения и его актуальная идентичность.
-- `const app = await cua.getApp("Name / bundle ID / app path")` или `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` или `getApp({windowId}, {emit?})`.
   macOS запускает отсутствующее приложение. В Windows getApp выбирает уже открытое окно;
   используйте `await cua.computer.launch_app({app: appId})` с ID из cua.listApps(),
   затем обновите перечень и выберите нужное окно.

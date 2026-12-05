@@ -13,7 +13,7 @@ Puntos de entrada (la selección emite el estado inicial):
   Pasa el PID de una aplicación observada para incluir sus paneles flotantes en macOS.
   Las entradas de ventana incluyen `pid` y `bindable`. Selecciona una ventana con `bindable: true`.
   Una vinculación no disponible incluye `bindingError`. Las entradas vinculables de macOS también incluyen `applicationId` y `appPath`. Al vincular se verifican el consentimiento de la aplicación y su identidad activa.
-- `const app = await cua.getApp("Name / bundle ID / app path")` o `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` o `getApp({windowId}, {emit?})`.
   macOS inicia una aplicación que no esté abierta. En Windows, `getApp` selecciona una ventana ya abierta; usa `await cua.computer.launch_app({app: appId})` con un ID de `cua.listApps()`, luego actualiza el inventario y selecciona su ventana exacta. Selecciona una ventana exacta cuando los nombres sean ambiguos. Linux requiere que la aplicación ya esté abierta.
 - `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
 - `const browser = await cua.getBrowser({id? , url?})`: selecciona sin abrir una pestaña. La URL prevista no necesita estar abierta todavía. Selecciona un ID cuando haya varios proveedores disponibles.
