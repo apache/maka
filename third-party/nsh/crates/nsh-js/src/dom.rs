@@ -632,6 +632,14 @@ pub(crate) const NODE_METHODS: &[(&str, c_int, &str, &str)] = &[
         decl!("(seconds: number): void"),
         decl!("`Video`: jumps to `seconds`."),
     ),
+    (
+        "captureFrame",
+        1,
+        decl!("(options?: { request?: string; time?: number }): void"),
+        decl!(
+            "`Video`: captures a PNG frame (at `time` seconds on macOS/iOS/Web, or the currently decoded frame on Windows/Linux/Android) and reports it to `onFrameCapture`."
+        ),
+    ),
 ];
 
 /// A node method: `this` is the node, data the method's name.

@@ -3528,7 +3528,8 @@
 			"insertText",
 			"sendInput",
 			"load",
-			"seek"
+			"seek",
+			"captureFrame"
 		]) prototype[name] = function(argument) {
 			const id = values.nodeIds.get(this);
 			if (id === void 0) throw new TypeError("nsh: not a node");

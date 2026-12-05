@@ -718,6 +718,10 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
     match (host, command) {
         #[cfg(feature = "media")]
         (Some(HostRef::Video(video)), Command::Seek(seconds)) => video.seek(*seconds),
+        #[cfg(feature = "media")]
+        (Some(HostRef::Video(video)), Command::CaptureFrame { request, time }) => {
+            video.capture_frame(surface, request, *time);
+        }
         #[cfg(feature = "webview")]
         (Some(HostRef::Web(web)), _) => web.command(command),
         (Some(HostRef::Component(item)), Command::Native { name, args }) => {

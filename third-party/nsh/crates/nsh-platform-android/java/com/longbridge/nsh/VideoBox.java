@@ -14,7 +14,9 @@ import android.view.MotionEvent;
 import android.view.Surface;
 import android.view.TextureView;
 import android.widget.ImageView;
+import android.util.Base64;
 import android.widget.MediaController;
+import java.io.ByteArrayOutputStream;
 import java.util.Objects;
 
 /**
@@ -215,6 +217,33 @@ final class VideoBox extends WidgetBox implements TextureView.SurfaceTextureList
 
     void seek(float seconds) {
         if (player != null && prepared) player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
+    }
+
+    void captureFrame(String request, float seconds) {
+        String req = request == null ? "" : request;
+        if (seconds >= 0f && player != null && prepared) {
+            player.seekTo((long) (seconds * 1000), MediaPlayer.SEEK_CLOSEST);
+        }
+        Bitmap frame = texture.getBitmap();
+        if (frame == null) {
+            mounter.eventMap(id, Native.FRAME_CAPTURE, new String[] {"request", "error"},
+                    new Object[] {req, "no decoded video frame available yet"});
+            return;
+        }
+        int width = frame.getWidth();
+        int height = frame.getHeight();
+        ByteArrayOutputStream out = new ByteArrayOutputStream();
+        boolean ok = frame.compress(Bitmap.CompressFormat.PNG, 100, out);
+        frame.recycle();
+        if (!ok) {
+            mounter.eventMap(id, Native.FRAME_CAPTURE, new String[] {"request", "error"},
+                    new Object[] {req, "failed to encode video frame as PNG"});
+            return;
+        }
+        String uri = "data:image/png;base64," + Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP);
+        mounter.eventMap(id, Native.FRAME_CAPTURE,
+                new String[] {"request", "uri", "width", "height"},
+                new Object[] {req, uri, (double) width, (double) height});
     }
 
     /** Scales the picture inside the view by `resizeMode`. */

@@ -533,6 +533,16 @@ impl ElementRef {
         self.send(Command::Seek(seconds));
     }
 
+    /// Captures a PNG frame from a video (decodes at `time` seconds on
+    /// macOS/iOS/Web, or captures the currently decoded frame on
+    /// Windows/Linux/Android). Replies with [`EventKind::FrameCapture`].
+    pub fn capture_frame(&self, request: impl Into<String>, time: Option<f64>) {
+        self.send(Command::CaptureFrame {
+            request: request.into(),
+            time,
+        });
+    }
+
     /// Calls command `name` of a native component with `args`.
     pub fn command(&self, name: &str, args: JsonValue) {
         self.send(Command::Native {

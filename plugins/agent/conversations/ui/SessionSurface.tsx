@@ -337,7 +337,16 @@ export type ConversationWindow = {
   command(id: string): void;
   prompt?(
     sessionId: string,
-    input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },
+    input: {
+      text?: string;
+      quotes?: QuoteRef[];
+      files?: readonly {
+        readonly name: string;
+        readonly mime: string;
+        readonly data: Uint8Array;
+      }[];
+      mode: 'insert' | 'send';
+    },
   ): boolean;
 };
 
@@ -3124,6 +3133,7 @@ export function createConversationUi(
   const deliverPrompt = (input: {
     text?: string;
     quotes?: QuoteRef[];
+    files?: readonly { readonly name: string; readonly mime: string; readonly data: Uint8Array }[];
     mode: 'insert' | 'send';
   }): boolean => {
     const owner = handle();
@@ -3131,8 +3141,18 @@ export function createConversationUi(
     if (!owner || !sid || !owner.editable()) return false;
     const text = input.text ?? '';
     const quoteList = input.quotes ?? [];
+    const fileList = input.files ?? [];
     if (input.mode === 'insert') {
       if (quoteList.length > 0 && !owner.addDraftQuotes(quoteList)) return false;
+      if (fileList.length > 0) {
+        owner.attachments.observeIntake(
+          owner.attachments.client.beginIntake({
+            kind: 'paste',
+            uris: [],
+            files: fileList.map((f) => ({ name: f.name, mime: f.mime, data: f.data })),
+          }),
+        );
+      }
       if (text) {
         const prev = owner.draft();
         const sep =
@@ -3724,6 +3744,9 @@ export function createConversationUi(
                       open({ kind: 'role', sessionId: id(), role, backend })
                     }
                     filesOpener={(node) => resources.attachOpener(id(), node)}
+                    activeStageContext={() =>
+                      previewHandle.shown() ? (workspace()?.activeContext?.() ?? null) : null
+                    }
                     previewImage={previewImage}
                     previewTerminal={(ref, restoreFocus) =>
                       previewTerminal(id(), ref, restoreFocus)

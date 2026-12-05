@@ -85,6 +85,8 @@ members = [
     "plugins/agent/tools",
     "platform/i18n",
     "platform/ui-support",
+    "plugins/application/notes/api",
+    "plugins/application/notes/native",
     "plugins/workspace/workspace-web/native",
     "plugins/workspace/workspace-computer/native",
     "products/eval",
@@ -141,6 +143,8 @@ maka-skills-api = { path = "plugins/skills/api" }
 maka-computer-native = { path = "plugins/workspace/workspace-computer/native" }
 maka-workspace-api = { path = "plugins/workspace/api" }
 maka-agent-authority = { path = "plugins/agent/authority" }
+maka-notes-api = { path = "plugins/application/notes/api" }
+maka-notes-native = { path = "plugins/application/notes/native" }
 maka-web-api = { path = "plugins/workspace/workspace-web/api" }
 maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }

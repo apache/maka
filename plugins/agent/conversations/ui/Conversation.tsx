@@ -237,7 +237,8 @@ import {
   quoteBotMessage,
   reportedImageSession,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
+import { buildStageContextPayload } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
   sideAnchor,
@@ -454,6 +455,7 @@ type ConversationProps = {
   files?(): void;
   changes?(): void;
   stage?(): { open: boolean; toggle(): void } | undefined;
+  activeStageContext?(): StageActiveContext | null;
   activeWorktree?(): string | null;
   selectWorktree?(worktreePath: string | null): void;
   sources?(): readonly WorkspaceSourceItem[];
@@ -4141,7 +4143,9 @@ export function Conversation(props: ConversationProps) {
         }
         targetBackend = capturedBackend;
       }
-      const selected = sendSelection(delivery, targetBackend);
+      const baseSelection = sendSelection(delivery, targetBackend);
+      const stageContext = buildStageContextPayload(props.activeStageContext?.() ?? null);
+      const selected = stageContext ? { ...baseSelection, stageContext } : baseSelection;
       const edit = { text, quotes: capturedQuotes, ...attachments.snapshot() };
       const frozen: FrozenSend = {
         id: `draft-send-${++sendSequence}`,
@@ -4230,7 +4234,11 @@ export function Conversation(props: ConversationProps) {
       return;
     try {
       const snapshot = original.correlation;
-      const selected = sendSelection(snapshot.selection.delivery);
+      const baseSelected = sendSelection(snapshot.selection.delivery);
+      const prevStageContext = (snapshot.selection as { stageContext?: unknown }).stageContext;
+      const selected = prevStageContext
+        ? { ...baseSelected, stageContext: prevStageContext }
+        : baseSelected;
       const retry: FrozenSend = {
         id,
         text: snapshot.draft.text,

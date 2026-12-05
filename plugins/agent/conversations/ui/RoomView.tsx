@@ -17,7 +17,8 @@
  * under the License.
  */
 
-import { effect, keymap, platform, signal, View, type JSX } from 'nsh';
+import { cleanup, effect, keymap, platform, signal, View, type JSX } from 'nsh';
+import type { UiRuntime } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type { RoomWorkspaceInput } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createRoomWorkspace } from '../../../../products/maka/workbench/app/RoomWorkspace';
 import {
@@ -38,8 +39,11 @@ import {
   topChromeBar,
 } from '../../../../products/maka/workbench/app/chrome';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { createResources } from '../../../workspace/workspace-files/ui/resources';
-import { ResourcePane } from '../../../workspace/workspace-files/ui/ResourcePane';
+import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
+import {
+  bindStageShortcuts,
+  ResourcePane,
+} from '../../../../products/maka/workbench/app/stage/ResourcePane';
 
 export type RoomSidePaneHandle = {
   leave(): Promise<boolean>;
@@ -63,6 +67,7 @@ export type RoomSidePaneFactory = (options: {
 
 export function RoomView(props: {
   host: Host;
+  runtime?: UiRuntime<JSX.Element> | null;
   input: RoomWorkspaceInput<JSX.Element>;
   renderAgentSide?: RoomSidePaneFactory;
 }) {
@@ -90,6 +95,7 @@ export function RoomView(props: {
   };
 
   const resources = createResources(props.host, {
+    runtime: props.runtime,
     sessions: () => [
       ...(selected() === null ? [] : [selected()!]),
       ...(sideAgentId() === null ? [] : [sideAgentId()!]),
@@ -150,6 +156,7 @@ export function RoomView(props: {
     agentSession: input.agentSessionId,
     active: input.active,
     visible: input.visible,
+    activeStageContext: () => (resources.shown() ? resources.activeStageContext() : null),
     browser: () => ({
       navigationDocked: navigationDocked(),
       previewDocked: previewDocked(),
@@ -221,9 +228,20 @@ export function RoomView(props: {
     const sessionId = resources.sessionId();
     if (sessionId) resources.close({ sessionId, instance: resources.instance() });
   };
+  bindStageShortcuts(props.runtime ?? undefined, resources, {
+    active: () => input.visible(),
+    sessionId: () => selected() ?? null,
+  });
+
+  const previewFullscreen = () =>
+    platform.idiom !== 'terminal' &&
+    canDockPreview() &&
+    resources.shown() &&
+    resources.fullscreen();
   const previewDialog = createPreviewDialog({
     shown: resources.shown,
-    suppressed: () => !input.visible() || resources.imageViewer() !== null,
+    suppressed: () =>
+      !input.visible() || resources.imageViewer() !== null || resources.overlays().length > 0,
     focused: resources.focused,
     close: closePreview,
   });
@@ -233,6 +251,8 @@ export function RoomView(props: {
         expanded={input.sidebarExpanded}
         closeDrawer={closeNavigation}
         previewShown={resources.shown}
+        previewFullscreen={previewFullscreen}
+        togglePreviewFullscreen={() => resources.setFullscreen(!resources.fullscreen())}
         previewDialog={previewDialog}
         closePreview={closePreview}
         sides={sidePanes}
@@ -280,6 +300,14 @@ export function RoomView(props: {
       </If>
       <Each of={resources.imageViewer() ? [resources.imageViewer()!] : []} key={(viewer) => viewer}>
         {(viewer) => <ImageViewer images={[viewer().image]} close={viewer().close} />}
+      </Each>
+      <Each of={resources.overlays()} key={(entry) => entry.id}>
+        {(entry) => {
+          const current = entry();
+          return current.render(() => {
+            resources.overlays.set(resources.overlays().filter((item) => item.id !== current.id));
+          });
+        }}
       </Each>
     </HostProvider>
   );

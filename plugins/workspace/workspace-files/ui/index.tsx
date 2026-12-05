@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, inputAction, type JSX, keymap, signal, Text, View } from 'nsh';
+import { cleanup, effect, inputAction, keymap, signal, type JSX } from 'nsh';
 import type {
   UiActivation,
   UiCommandContext,
@@ -25,98 +25,26 @@ import type {
   UiEmbeddedViewProps,
   UiHost,
   UiToolProps,
-  UiViewProps,
 } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
+  workspaceViewContract,
   type WorkspaceViewHandle,
   type WorkspaceViewInput,
-  workspaceViewContract,
 } from '../../../../packages/plugin-sdk/src/workspace-view.js';
-import {
-  CurrentDiff,
-  type CurrentDiffTarget,
-  createCurrentDiff,
-} from '../../../../products/maka/workbench/app/CurrentDiff';
-import { currentDiffTargetKey } from '../../../../products/maka/workbench/app/currentDiffState';
-import { createHost, HostProvider, useHost } from '../../../../products/maka/workbench/app/host';
+import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import {
-  Button,
-  bodyTextStyle,
-  C,
-  controlHoverStyle,
-  controlStyle,
-  quietFocusStyle,
-} from '../../../../products/maka/workbench/app/ui';
-import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
-import { createReviewStore } from '../../../../products/maka/workbench/app/reviewState';
-import { ResourcePane } from './ResourcePane';
-import { createResources } from './resources';
 import { SearchCapture } from './SearchCapture';
-
-function ChangesPanel(props: UiViewProps) {
-  const localReviewStore = createReviewStore();
-  return (
-    <If
-      when={props.sessionId !== null}
-      else={
-        <Text style={{ ...bodyTextStyle, color: C.muted }}>
-          {tr('Select a conversation to browse its workspace.')}
-        </Text>
-      }
-    >
-      <Each of={props.sessionId === null ? [] : [props.sessionId]} key={(id) => id}>
-        {(sessionId) => (
-          <ChangesStudio
-            sessionId={sessionId()}
-            reviewStore={localReviewStore}
-            canPrompt={() => false}
-            deliverPrompt={() => false}
-            openFile={() => {}}
-          />
-        )}
-      </Each>
-    </If>
-  );
-}
-
-function DiffPanel(props: UiViewProps) {
-  const host = useHost();
-  const target = () => props.input as CurrentDiffTarget | undefined;
-  effect(() => {
-    if (target()?.sessionId !== props.sessionId) props.context.openPanel('changes');
-  });
-  return (
-    <If when={target()?.sessionId === props.sessionId}>
-      <View style={{ flex: 1, minHeight: 0, gap: 8 }}>
-        <Button
-          accessibilityLabel={tr('Changes')}
-          onPress={() => props.context.openPanel('changes')}
-          style={controlStyle()}
-          focusStyle={quietFocusStyle()}
-        >
-          <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Changes')}</Text>
-        </Button>
-        <Each
-          of={target() === undefined ? [] : [target()!]}
-          key={(value) => currentDiffTargetKey(value)}
-        >
-          {(value) => {
-            const model = createCurrentDiff(host, value());
-            cleanup(() => model.dispose());
-            return <CurrentDiff model={model} />;
-          }}
-        </Each>
-      </View>
-    </If>
-  );
-}
+import {
+  bindStageShortcuts,
+  ResourcePane,
+} from '../../../../products/maka/workbench/app/stage/ResourcePane';
+import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const host = createHost(context.application);
   const input = signal<WorkspaceViewInput | null>(null);
   const resources = createResources(host, {
+    runtime: context.runtime,
     sessions: () => input()?.sessions() ?? [],
     blocked: () => input()?.blocked() ?? true,
     directory: (id) => input()?.directory(id),
@@ -124,6 +52,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     prompt: (sessionId, action) => input()?.prompt?.(sessionId, action) ?? false,
     report: (reason) => input()?.report(reason),
   });
+  bindStageShortcuts(context.runtime, resources);
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,
@@ -134,7 +63,8 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
       if (sessionId) resources.close({ sessionId, instance: resources.instance() });
     },
     focused: resources.focused,
-    modalSuppressed: () => resources.imageViewer() !== null,
+    modalSuppressed: () => resources.imageViewer() !== null || resources.overlays().length > 0,
+    activeContext: resources.activeStageContext,
     openFiles: resources.openFiles,
     openChanges: resources.openChanges,
     toggleStage: resources.toggleStage,
@@ -192,23 +122,49 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
                   );
                 }}
               </Each>
+              <Each of={resources.overlays()} key={(entry) => entry.id}>
+                {(entry) => {
+                  const current = entry();
+                  return current.render(() => {
+                    resources.overlays.set(
+                      resources.overlays().filter((item) => item.id !== current.id),
+                    );
+                  });
+                }}
+              </Each>
             </HostProvider>
           );
         },
       },
-      changes: {
-        kind: 'panel',
-        render: (props) => (
+      terminals: {
+        kind: 'stage',
+        render: () => (
           <HostProvider value={host}>
-            <ChangesPanel {...props} />
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
           </HostProvider>
         ),
       },
-      'change-diff': {
-        kind: 'panel',
-        render: (props) => (
+      'agent-terminals': {
+        kind: 'stage',
+        render: () => (
           <HostProvider value={host}>
-            <DiffPanel {...props} />
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
+          </HostProvider>
+        ),
+      },
+      changes: {
+        kind: 'stage',
+        render: () => (
+          <HostProvider value={host}>
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
+          </HostProvider>
+        ),
+      },
+      files: {
+        kind: 'stage',
+        render: () => (
+          <HostProvider value={host}>
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
           </HostProvider>
         ),
       },
@@ -218,8 +174,6 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
           const sid = cmdCtx.sessionId ?? resources.sessionId();
           if (sid && (input()?.sessions() ?? []).includes(sid)) {
             resources.openChanges({ sessionId: sid });
-          } else {
-            context.openPanel('changes');
           }
         },
       },

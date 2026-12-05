@@ -915,6 +915,7 @@ impl Mounter {
             | Command::Evaluate { .. }
             | Command::CancelEvaluate { .. }
             | Command::Seek(_)
+            | Command::CaptureFrame { .. }
             | Command::Native { .. } => {
                 if let Some(view) = view {
                     crate::native::command(surface, view, command);

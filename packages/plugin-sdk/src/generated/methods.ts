@@ -7188,6 +7188,130 @@ export interface ServiceMethods {
       output: Runtime.SkillLibraryChangeResult;
     };
   };
+  notes: {
+    create: {
+      mode: 'mutation';
+      input: {
+        id?: string | null;
+        title?: string | null;
+        content?: string | null;
+      };
+      output: {
+        note: NotesCreateOutput_NoteDocument;
+      };
+    };
+    delete: {
+      mode: 'mutation';
+      input: {
+        id: string;
+      };
+      output: {
+        deleted: boolean;
+      };
+    };
+    edit: {
+      mode: 'mutation';
+      input: {
+        id: string;
+        content: string;
+        expectedRevision?: string | null;
+      };
+      output:
+        | {
+            kind: 'updated';
+            note: NotesEditOutput_NoteDocument;
+          }
+        | {
+            kind: 'conflict';
+            current: NotesEditOutput_NoteDocument;
+          }
+        | {
+            kind: 'not_found';
+          };
+    };
+    importAsset: {
+      mode: 'mutation';
+      input: {
+        /**
+         * Local file path or file:// URI dropped by the user into a note.
+         */
+        path: string;
+      };
+      output: {
+        id: string;
+        uri: string;
+        mimeType: string;
+        byteLength: number;
+        playbackUrl?: string | null;
+      };
+    };
+    list: {
+      mode: 'query';
+      input: {
+        query?: string | null;
+      };
+      output: {
+        notes: NotesListOutput_NoteSummary[];
+        rootId?: string | null;
+      };
+    };
+    read: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        note?: NotesReadOutput_NoteDocument | null;
+      };
+    };
+    readAsset: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        asset?: NotesReadAssetOutput_NoteAsset | null;
+      };
+    };
+    resolveAsset: {
+      mode: 'query';
+      input: {
+        id: string;
+      };
+      output: {
+        asset?: NotesResolveAssetOutput_NotesResolvedAsset | null;
+      };
+    };
+    storeAsset: {
+      mode: 'mutation';
+      input: {
+        mimeType: string;
+        dataBase64: string;
+        filename?: string | null;
+      };
+      output: {
+        id: string;
+        uri: string;
+        mimeType: string;
+        byteLength: number;
+        playbackUrl?: string | null;
+      };
+    };
+    watch: {
+      mode: 'subscription';
+      input: {};
+      output:
+        | {
+            kind: 'changed';
+            id: string;
+            revision: string;
+          }
+        | {
+            kind: 'deleted';
+            id: string;
+          };
+    };
+  };
   workspaceComputer: {
     evaluate: {
       mode: 'mutation';
@@ -9999,4 +10123,53 @@ export interface TerminalReadDisplayOutput_Style {
  */
 export interface SkillLibraryCandidatesInput_SkillLibraryCandidateDirectory {
   path: string;
+}
+export interface NotesCreateOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesEditOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesListOutput_NoteSummary {
+  id: string;
+  title: string;
+  uri: string;
+  status: string;
+  tags: string[];
+  priority?: string | null;
+  links: string[];
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesReadOutput_NoteDocument {
+  id: string;
+  title: string;
+  uri: string;
+  content: string;
+  revision: string;
+  updatedAt: number;
+}
+export interface NotesReadAssetOutput_NoteAsset {
+  id: string;
+  uri: string;
+  mimeType: string;
+  dataBase64: string;
+  byteLength: number;
+}
+export interface NotesResolveAssetOutput_NotesResolvedAsset {
+  id: string;
+  uri: string;
+  mimeType: string;
+  byteLength: number;
+  playbackUrl: string;
 }

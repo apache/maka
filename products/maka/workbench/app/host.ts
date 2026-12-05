@@ -49,6 +49,7 @@ type Services = {
   setup: ServiceMethods['settingsSetup'];
   management: ServiceMethods['deploymentManager'];
   web: ServiceMethods['workspaceWeb'];
+  notes: ServiceMethods['notes'];
   terminal: ServiceMethods['terminal'];
 };
 type Endpoint = keyof Services;
@@ -238,6 +239,9 @@ export function createHost(application: UiHost) {
     query,
     get systemPermissionWindow() {
       return nativeHost.systemPermissionWindow;
+    },
+    get rootId() {
+      return nativeHost.rootId;
     },
     get localFolderPicker() {
       return nativeHost.localFolderPicker;

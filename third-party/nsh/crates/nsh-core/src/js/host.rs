@@ -1119,6 +1119,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "",
     ),
     (
+        EventKind::FrameCapture,
+        on::VIDEO,
+        "(e: { request: string; uri?: string; width?: number; height?: number; error?: string }) => void",
+        "A `captureFrame` request finished: `uri` holds a PNG `data:` URI when it succeeded, or `error` says why it failed.",
+    ),
+    (
         EventKind::PressOutside,
         on::OVERLAY,
         "(e: { pagePosition: Point }) => void",

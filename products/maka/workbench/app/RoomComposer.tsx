@@ -40,7 +40,9 @@ import type {
   AgentSendDelivery,
   AgentSendResult,
   AgentSession,
+  StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
+import { buildStageContextPayload } from './stage/resources';
 import { rememberUsedRole, type RoleSummary } from './roleSettingsState';
 import {
   useHost,
@@ -124,6 +126,7 @@ function choiceSection(entry: RoomMentionChoice): MentionSection {
 export function RoomComposer(props: {
   sessionId: string;
   workspacePath?(): string | undefined;
+  activeStageContext?(): StageActiveContext | null;
   members(): readonly AgentRoomMember[];
   waitingMembers?(): readonly AgentRoomMember[];
   streamError?(): string;
@@ -467,7 +470,11 @@ export function RoomComposer(props: {
     try {
       await materializeRoleMentions();
       await flush();
-      const id = await reserveSend(client, revision, { delivery: delivery() });
+      const stageContext = buildStageContextPayload(props.activeStageContext?.() ?? null);
+      const id = await reserveSend(client, revision, {
+        delivery: delivery(),
+        ...(stageContext ? { stageContext } : {}),
+      });
       await accept((await confirmSend(client, id)).reply);
     } catch (reason) {
       if (alive) error.set(describe(reason));

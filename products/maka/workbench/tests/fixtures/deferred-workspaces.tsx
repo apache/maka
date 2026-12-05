@@ -88,11 +88,16 @@ mount(() => {
       void Promise.resolve().then(() => updateStatus());
       return <Text>{`view:${id}`}</Text>;
     },
+    stages: () => [],
+    stageForScheme: () => undefined,
+    renderStage: () => <View />,
+    searchStage: async () => [],
     render: () => <View />,
-    openPanel: () => {},
+    openStage: () => {},
+    openStageUri: () => false,
     commandEnabled: () => false,
     invoke: async () => false,
-    handlePanels: () => () => {},
+    handleStages: () => () => {},
     locale: () => 'en',
     setLocale: () => {},
     reloading: () => false,
@@ -134,7 +139,7 @@ mount(() => {
     },
     locale: () => 'en',
     asset: (p) => p,
-    openPanel: () => {},
+    openStage: () => {},
   };
 
   const activation = activate(context);
