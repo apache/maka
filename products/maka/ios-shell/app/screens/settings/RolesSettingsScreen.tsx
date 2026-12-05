@@ -17,13 +17,15 @@
  * under the License.
  */
 
-import { effect, signal, untracked } from 'nsh';
+import { cleanup, effect, Scroll, signal, Text, token, untracked, View } from 'nsh';
+import { Sheet } from 'nsh/base';
 import type {
   AgentModelChoice,
   AgentWorkspace,
   RoleLocation,
   RolePermissions,
   RoleWorkspace,
+  SkillLibraryEntry,
 } from '../../../../../../packages/plugin-sdk/src/generated/runtime';
 import { thinkingLevelLabel, tr } from '../../locale';
 import { activeHostInfo } from '../../state/hostPool';
@@ -48,7 +50,10 @@ import {
   type RoleSummary,
 } from '../../state/settings/roles';
 import { settingsRpc, settingsWork } from '../../state/settings/rpc';
-import { GroupRow, InsetGroup } from '../../ui';
+import { readSkills } from '../../state/settings/skills';
+import { BannerNotice, GroupRow, Icon, InsetGroup, SearchField } from '../../ui';
+import { SheetHeader, sheetInsets } from '../../ui/SheetHeader';
+import { type } from '../../theme/tokens';
 import {
   confirmSettingAction,
   SettingChoice,
@@ -147,10 +152,8 @@ export function RolesSettingsScreen(
     untracked(reload);
   });
 
-  const projectRoles = () =>
-    (snapshot()?.roles ?? []).filter((role) => role.scope === 'project');
-  const personalRoles = () =>
-    (snapshot()?.roles ?? []).filter((role) => role.scope === 'user');
+  const projectRoles = () => (snapshot()?.roles ?? []).filter((role) => role.scope === 'project');
+  const personalRoles = () => (snapshot()?.roles ?? []).filter((role) => role.scope === 'user');
 
   const renderRoleRow = (role: () => RoleSummary, index: () => number, total: () => number) => {
     const badge = () => roleStatusBadge(role());
@@ -234,14 +237,82 @@ export function RolesSettingsScreen(
   );
 }
 
+function normalizeSkillName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function skillScopeRank(entry: SkillLibraryEntry): number {
+  if (entry.bundled) return 2;
+  if (entry.location?.startsWith('project:')) return 0;
+  return 1;
+}
+
+function skillScopeLabel(entry: SkillLibraryEntry): string {
+  if (entry.bundled) return tr('Built-in');
+  if (entry.location?.startsWith('project:')) return tr('Project');
+  return tr('Personal');
+}
+
+function skillRowMeta(entry: SkillLibraryEntry): string {
+  const parts = [skillScopeLabel(entry)];
+  if (!entry.preference.enabled) parts.push(tr('Disabled'));
+  return parts.join(' · ');
+}
+
 export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const work = settingsWork(props.rootId, props.active);
   const rpc = settingsRpc(props.rootId, work.writeGeneration);
   const original = signal<RoleDetail | null>(null);
   const choices = signal<AgentModelChoice[]>([]);
   const draft = signal<RoleDraft | null>(null);
+  const skillCatalog = signal<SkillLibraryEntry[]>([]);
+  const skillsLoading = signal(false);
+  const skillsLoaded = signal(false);
+  const skillsError = signal('');
+  const skillsSheetOpen = signal(false);
+  const skillQuery = signal('');
   let slugTouched = false;
   let baseline = '';
+  let skillRead = 0;
+  let alive = true;
+
+  cleanup(() => {
+    alive = false;
+    ++skillRead;
+  });
+
+  const skillWorkspaceFor = (location: RoleLocation): AgentWorkspace | null =>
+    location.startsWith('project:') ? props.target.workspace : null;
+
+  const loadSkills = async (location: RoleLocation) => {
+    const read = ++skillRead;
+    const current = work.fence();
+    skillCatalog.set([]);
+    skillsLoading.set(true);
+    skillsLoaded.set(false);
+    skillsError.set('');
+    try {
+      const page = await readSkills(
+        rpc,
+        skillWorkspaceFor(location),
+        '',
+        () => current() && read === skillRead,
+      );
+      if (!page || !current() || read !== skillRead) return;
+      skillCatalog.set(page.entries.filter((entry) => !entry.shadowedBy));
+      skillsLoaded.set(true);
+    } catch {
+      if (current() && read === skillRead) {
+        skillCatalog.set([]);
+        skillsLoaded.set(false);
+        skillsError.set(tr('Could not load skills.'));
+      }
+    } finally {
+      if (alive && read === skillRead) skillsLoading.set(false);
+    }
+  };
 
   const load = () =>
     void work.run(async () => {
@@ -271,7 +342,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
             backend: detail.summary.backend ?? null,
             permissions: detail.summary.permissions,
             workspaceMode: detail.summary.workspace,
-            skillsText: (detail.summary.skills ?? []).join(', '),
+            skills: [...(detail.summary.skills ?? [])],
             enabled: detail.summary.enabled,
           }
         : {
@@ -283,7 +354,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
             backend: null,
             permissions: 'inherit',
             workspaceMode: 'same',
-            skillsText: '',
+            skills: [],
             enabled: true,
           };
       slugTouched = detail !== null;
@@ -291,6 +362,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
       original.set(detail);
       choices.set(labeled);
       draft.set(value);
+      void loadSkills(value.location);
     });
   let loaded = false;
   effect(() => {
@@ -300,8 +372,140 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     }
   });
 
-  const edit = (changes: Partial<RoleDraft>) =>
+  const edit = (changes: Partial<RoleDraft>) => {
+    const prev = draft();
+    const prevScope = prev ? (skillWorkspaceFor(prev.location)?.path ?? null) : null;
     draft.update((value) => ({ ...value!, ...changes }));
+    if (changes.location) {
+      const nextScope = skillWorkspaceFor(changes.location)?.path ?? null;
+      if (nextScope !== prevScope || (!skillsLoaded() && !skillsLoading())) {
+        void loadSkills(changes.location);
+      }
+    }
+  };
+
+  const findCatalogSkill = (name: string) => {
+    const key = name.trim().toLowerCase();
+    return skillCatalog().find(
+      (item) => item.name.toLowerCase() === key || item.reference.toLowerCase() === key,
+    );
+  };
+
+  const isSkillSelected = (target: string | SkillLibraryEntry) => {
+    const selected = draft()?.skills ?? [];
+    if (typeof target === 'string') {
+      const key = target.trim().toLowerCase();
+      return selected.some((item) => item.toLowerCase() === key);
+    }
+    const nameKey = target.name.toLowerCase();
+    const refKey = target.reference.toLowerCase();
+    return selected.some((item) => {
+      const key = item.toLowerCase();
+      return key === nameKey || key === refKey;
+    });
+  };
+
+  const toggleSkill = (entry: SkillLibraryEntry) => {
+    const current = draft();
+    if (!current || work.busy()) return;
+    const nameKey = entry.name.toLowerCase();
+    const refKey = entry.reference.toLowerCase();
+    const exists = current.skills.some((item) => {
+      const key = item.toLowerCase();
+      return key === nameKey || key === refKey;
+    });
+    const next = exists
+      ? current.skills.filter((item) => {
+          const key = item.toLowerCase();
+          return key !== nameKey && key !== refKey;
+        })
+      : [...current.skills, entry.name];
+    edit({ skills: next });
+  };
+
+  const removeSkill = (name: string) => {
+    const current = draft();
+    if (!current || work.busy()) return;
+    edit({ skills: current.skills.filter((item) => item !== name) });
+  };
+
+  const availableSkills = () => {
+    const terms = skillQuery().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    return skillCatalog()
+      .filter((entry) => {
+        if (!entry.valid) return false;
+        if (terms.length === 0) return true;
+        const hay = (
+          entry.reference +
+          ' ' +
+          entry.source +
+          ' ' +
+          entry.name +
+          ' ' +
+          entry.description
+        ).toLowerCase();
+        return terms.every((term) => hay.includes(term));
+      })
+      .sort((a, b) => skillScopeRank(a) - skillScopeRank(b));
+  };
+
+  const unavailableSelected = () => {
+    const terms = skillQuery().trim().toLowerCase().split(/\s+/).filter(Boolean);
+    const result: Array<{ name: string; status?: string }> = [];
+    for (const name of draft()?.skills ?? []) {
+      const entry = findCatalogSkill(name);
+      if (entry && entry.valid) continue;
+      if (terms.length > 0 && !terms.every((term) => name.toLowerCase().includes(term))) continue;
+      result.push({
+        name,
+        status: skillsLoaded() ? (entry ? tr('Invalid skill') : tr('Unavailable')) : undefined,
+      });
+    }
+    return result;
+  };
+
+  const canAddCustomSkill = (): string | null => {
+    const trimmed = normalizeSkillName(skillQuery());
+    if (!trimmed) return null;
+    if (findCatalogSkill(trimmed)) return null;
+    if (isSkillSelected(trimmed)) return null;
+    return trimmed;
+  };
+
+  const addCustomSkill = (raw: string) => {
+    const current = draft();
+    if (!current || work.busy()) return;
+    const trimmed = normalizeSkillName(raw);
+    if (!trimmed) return;
+    const existing = findCatalogSkill(trimmed);
+    if (existing && !existing.valid) return;
+    const canonical = existing ? existing.name : trimmed;
+    if (!isSkillSelected(existing ?? canonical)) {
+      edit({ skills: [...current.skills, canonical] });
+    }
+    skillQuery.set('');
+  };
+
+  const skillsSummaryValue = () => {
+    const selected = draft()?.skills ?? [];
+    if (selected.length === 0) return tr('None');
+    if (selected.length === 1) return selected[0];
+    return tr('{count} selected', { count: String(selected.length) });
+  };
+
+  const skillsSummarySubtitle = () => {
+    const selected = draft()?.skills ?? [];
+    if (selected.length === 0) return undefined;
+    if (selected.length === 1) {
+      if (!skillsLoaded()) return undefined;
+      const entry = findCatalogSkill(selected[0]);
+      if (!entry) return tr('Unavailable');
+      if (!entry.valid) return tr('Invalid skill');
+      if (!entry.preference.enabled) return tr('Disabled');
+      return undefined;
+    }
+    return selected.join(', ');
+  };
 
   const currentChoice = () => {
     const backend = draft()?.backend;
@@ -310,7 +514,11 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
     const direct = choices().find((choice) => choiceBackendKey(choice) === key);
     if (direct) return direct;
     const resolved = original()?.summary.backendDisplay?.backend;
-    if (backend.kind === 'model' && resolved?.kind === 'model' && resolved.modelId === backend.modelId) {
+    if (
+      backend.kind === 'model' &&
+      resolved?.kind === 'model' &&
+      resolved.modelId === backend.modelId
+    ) {
       const resolvedKey = `model:${resolved.connectionId}:${resolved.modelId}:${resolved.serviceTier ?? ''}`;
       return choices().find((choice) => choiceBackendKey(choice) === resolvedKey);
     }
@@ -320,10 +528,7 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
   const fallbackBackendLabel = () => {
     const detail = original();
     if (detail?.summary.backendDisplay) {
-      return [
-        detail.summary.backendDisplay.label,
-        detail.summary.backendDisplay.sourceName,
-      ]
+      return [detail.summary.backendDisplay.label, detail.summary.backendDisplay.sourceName]
         .filter(Boolean)
         .join(' · ');
     }
@@ -528,11 +733,19 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           divider
           change={(workspaceMode) => edit({ workspaceMode: workspaceMode as RoleWorkspace })}
         />
-        <SettingField
-          label={tr('Skills')}
-          value={draft()!.skillsText}
-          edit={(skillsText) => edit({ skillsText })}
+        <GroupRow
+          title={tr('Skills')}
+          subtitle={skillsSummarySubtitle()}
+          value={skillsSummaryValue()}
+          chevron
           disabled={work.busy()}
+          onPress={() => {
+            skillQuery.set('');
+            skillsSheetOpen.set(true);
+            if (!skillsLoaded() && !skillsLoading() && draft()) {
+              void loadSkills(draft()!.location);
+            }
+          }}
         />
       </InsetGroup>
 
@@ -546,6 +759,142 @@ export function RoleEditor(props: SettingsPageProps & { target: RoleTarget }) {
           />
         </InsetGroup>
       </If>
+
+      <If when={skillsSheetOpen() && draft()}>
+        <RoleSkillsSheet
+          query={skillQuery}
+          onQueryChange={(value) => skillQuery.set(value)}
+          loading={skillsLoading}
+          loaded={skillsLoaded}
+          error={skillsError}
+          available={availableSkills}
+          unavailableSelected={unavailableSelected}
+          customSkill={canAddCustomSkill}
+          isSelected={isSkillSelected}
+          onToggle={toggleSkill}
+          onRemove={removeSkill}
+          onAddCustom={addCustomSkill}
+          onClose={() => {
+            skillsSheetOpen.set(false);
+            skillQuery.set('');
+          }}
+        />
+      </If>
     </SettingsForm>
+  );
+}
+
+function RoleSkillsSheet(props: {
+  query: () => string;
+  onQueryChange: (value: string) => void;
+  loading: () => boolean;
+  loaded: () => boolean;
+  error: () => string;
+  available: () => SkillLibraryEntry[];
+  unavailableSelected: () => Array<{ name: string; status?: string }>;
+  customSkill: () => string | null;
+  isSelected: (entry: SkillLibraryEntry) => boolean;
+  onToggle: (entry: SkillLibraryEntry) => void;
+  onRemove: (name: string) => void;
+  onAddCustom: (name: string) => void;
+  onClose: () => void;
+}) {
+  const sheet = sheetInsets();
+  return (
+    <Sheet
+      open
+      accessibilityLabel={tr('Skills')}
+      detents={['medium', 'large']}
+      grabber
+      closeOnSwipe
+      onOpenChange={({ open }) => {
+        if (!open) props.onClose();
+      }}
+      backdropStyle={{ backgroundColor: token('scrim') }}
+      popupStyle={{
+        backgroundColor: token('grouped-bg'),
+        paddingTop: 10,
+        ...sheet.extraGutters(),
+        ...sheet.keyboardBounds(),
+      }}
+    >
+      <SheetHeader title={tr('Skills')} action={tr('Done')} onPress={props.onClose} />
+      <SearchField
+        value={props.query()}
+        placeholder={tr('Search skills')}
+        onChange={props.onQueryChange}
+      />
+      <Scroll style={{ flex: 1 }} contentStyle={{ paddingBottom: sheet.bottomPadding() }}>
+        <If when={props.error()}>
+          <BannerNotice title={props.error()} tone="destructive" />
+        </If>
+        <If when={props.loading() && !props.loaded()}>
+          <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
+            <Text style={{ ...type.footnote, color: token('muted-foreground') }}>
+              {tr('Loading…')}
+            </Text>
+          </View>
+        </If>
+        <If when={props.unavailableSelected().length > 0}>
+          <InsetGroup header={tr('Selected')}>
+            <Each of={props.unavailableSelected()} key={(item) => item.name}>
+              {(item, index) => (
+                <GroupRow
+                  title={item().name}
+                  value={item().status}
+                  selected
+                  trailing={<Icon name="check" color={token('accent')} size={18} />}
+                  divider={index() < props.unavailableSelected().length - 1}
+                  onPress={() => props.onRemove(item().name)}
+                />
+              )}
+            </Each>
+          </InsetGroup>
+        </If>
+        <If when={props.available().length > 0 || Boolean(props.customSkill())}>
+          <InsetGroup>
+            <Each of={props.available()} key={(entry) => entry.reference}>
+              {(entry, index) => (
+                <GroupRow
+                  title={entry().name}
+                  subtitle={entry().description || undefined}
+                  value={skillRowMeta(entry())}
+                  selected={props.isSelected(entry())}
+                  trailing={
+                    <If when={props.isSelected(entry())}>
+                      <Icon name="check" color={token('accent')} size={18} />
+                    </If>
+                  }
+                  divider={index() < props.available().length - 1 || Boolean(props.customSkill())}
+                  onPress={() => props.onToggle(entry())}
+                />
+              )}
+            </Each>
+            <If when={props.customSkill()}>
+              <GroupRow
+                leading={<Icon name="plus" color={token('accent')} size={18} />}
+                title={tr('Add "{name}"', { name: props.customSkill()! })}
+                onPress={() => props.onAddCustom(props.customSkill()!)}
+              />
+            </If>
+          </InsetGroup>
+        </If>
+        <If
+          when={
+            !props.loading() &&
+            !props.error() &&
+            props.available().length === 0 &&
+            props.unavailableSelected().length === 0 &&
+            !props.customSkill()
+          }
+        >
+          <InsetGroup>
+            <GroupRow
+              title={props.query().trim() ? tr('No skills match this search.') : tr('No skills')}
+            />
+          </InsetGroup>
+        </If>
+      </Scroll>
+    </Sheet>
   );
 }

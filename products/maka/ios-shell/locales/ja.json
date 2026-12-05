@@ -749,5 +749,15 @@
   "Slug": "スラッグ",
   "This role changed on disk. Reload and try again.": "このロールはディスク上で変更されました。再読み込みしてやり直してください。",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "このロールの保存先に対する権限がありません。"
+  "Permission denied for this role location.": "このロールの保存先に対する権限がありません。",
+  "Built-in": "組み込み",
+  "Invalid skill": "無効なスキルです",
+  "Personal": "個人",
+  "Project": "プロジェクト",
+  "Search skills": "スキルを検索",
+  "{count} selected": "{count} 件選択中",
+  "Add \"{name}\"": "「{name}」を追加",
+  "Could not load skills.": "スキルを読み込めませんでした。",
+  "No skills match this search.": "この検索に一致するスキルはありません。",
+  "Selected": "選択済み"
 }

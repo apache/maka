@@ -749,5 +749,15 @@
   "Slug": "Идентификатор",
   "This role changed on disk. Reload and try again.": "Эта роль была изменена на диске. Обновите её и повторите попытку.",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "Нет прав на изменение этого расположения ролей."
+  "Permission denied for this role location.": "Нет прав на изменение этого расположения ролей.",
+  "Built-in": "Встроенные",
+  "Invalid skill": "Некорректный навык",
+  "Personal": "Личные",
+  "Project": "Проект",
+  "Search skills": "Поиск навыков",
+  "{count} selected": "Выбрано: {count}",
+  "Add \"{name}\"": "Добавить «{name}»",
+  "Could not load skills.": "Не удалось загрузить навыки.",
+  "No skills match this search.": "По этому запросу навыки не найдены.",
+  "Selected": "Выбрано"
 }

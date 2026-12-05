@@ -26,6 +26,8 @@ import type {
   RoleLocation,
   RolePermissions,
   RoleWorkspace,
+  SkillLibraryCursor,
+  SkillLibraryEntry,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ConfigurationWorkspace } from './ConfigurationScope';
 import type { SettingsOperations } from './settingsOperations';
@@ -33,10 +35,12 @@ import { createSettingsDiscard } from './settingsDiscard';
 import { sameValue } from '../../../../plugins/shared/value';
 import { withThinkingLevel } from './modelSelection';
 import { UiError } from './text';
+import { tr } from './locale';
 
 export type RoleSummary = Output<'agent', 'roles'>['roles'][number];
 export type RoleDetail = NonNullable<Output<'agent', 'role'>>;
 export type RoleBackend = NonNullable<Input<'agent', 'saveRole'>['backend']>;
+export type RoleSkillStatus = 'active' | 'disabled' | 'invalid' | 'missing';
 export type RoleDraftValues = {
   slug: string;
   location: RoleLocation;
@@ -46,7 +50,7 @@ export type RoleDraftValues = {
   backend: RoleBackend | null;
   permissions: RolePermissions;
   workspaceMode: RoleWorkspace;
-  skillsText: string;
+  skills: string[];
   enabled: boolean;
 };
 
@@ -60,6 +64,7 @@ export type RoleEditor = {
 export type RoleSettingsSnapshot = {
   editor: RoleEditor | null;
   opened: RoleDraftValues | null;
+  workspace?: AgentWorkspace | null;
 };
 
 export type RolePrefill = {
@@ -84,9 +89,7 @@ type SharedRoleNavigation = {
   pendingIntent: RoleNavigationIntent | null;
   recentOrder: ReturnType<typeof createRecentRoleSignal>;
 };
-const sharedRoleNav = ((
-  globalThis as { [ROLE_NAV_KEY]?: SharedRoleNavigation }
-)[ROLE_NAV_KEY] ??= {
+const sharedRoleNav = ((globalThis as { [ROLE_NAV_KEY]?: SharedRoleNavigation })[ROLE_NAV_KEY] ??= {
   pendingIntent: null,
   recentOrder: createRecentRoleSignal(),
 });
@@ -102,10 +105,7 @@ export function takeRoleNavigation(): RoleNavigationIntent | null {
 }
 
 export function rememberUsedRole(slug: string): void {
-  const next = [
-    slug,
-    ...sharedRoleNav.recentOrder().filter((item) => item !== slug),
-  ].slice(0, 6);
+  const next = [slug, ...sharedRoleNav.recentOrder().filter((item) => item !== slug)].slice(0, 6);
   sharedRoleNav.recentOrder.set(next);
 }
 
@@ -165,7 +165,9 @@ export function roleFailure(result: Output<'agent', 'saveRole'>): void {
     case 'slugConflict':
       throw new UiError('A role with this slug already exists in this location.');
     case 'locationUnavailable':
-      throw new UiError('Choose a workspace or configure a home directory before saving this role.');
+      throw new UiError(
+        'Choose a workspace or configure a home directory before saving this role.',
+      );
     case 'permissionDenied':
       throw new UiError('Permission denied for this role location.');
     case 'backendUnavailable':
@@ -177,17 +179,44 @@ export function roleFailure(result: Output<'agent', 'saveRole'>): void {
   }
 }
 
-export function parseSkillsText(text: string): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const part of text.split(/[,\n]+/)) {
-    const trimmed = part.trim();
-    if (trimmed && !seen.has(trimmed)) {
-      seen.add(trimmed);
-      out.push(trimmed);
+function normalizeSkillName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
+}
+
+function skillScopeRank(entry: SkillLibraryEntry): number {
+  if (entry.bundled) return 2;
+  if (entry.location?.startsWith('project:')) return 0;
+  return 1;
+}
+
+function restoreDraftValues(raw: RoleDraftValues & { skillsText?: unknown }): RoleDraftValues {
+  const { skillsText, ...rest } = raw;
+  let skills: string[];
+  if (Array.isArray(raw.skills)) {
+    skills = [...raw.skills];
+  } else if (typeof skillsText === 'string') {
+    const seen = new Set<string>();
+    skills = [];
+    for (const part of skillsText.split(/[,\n]+/)) {
+      const trimmed = part.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        skills.push(trimmed);
+      }
     }
+  } else {
+    skills = [];
   }
-  return out;
+  return { ...rest, skills };
+}
+
+function workspaceSelectionFor(ws: AgentWorkspace | null) {
+  if (!ws) return null;
+  return ws.projectId
+    ? { kind: 'project' as const, projectId: ws.projectId, path: ws.path }
+    : { kind: 'directory' as const, path: ws.path };
 }
 
 export function createRoleSettings(
@@ -196,9 +225,15 @@ export function createRoleSettings(
   configurationWorkspace?: ConfigurationWorkspace,
   restored?: RoleSettingsSnapshot,
 ) {
+  const initialEditor = restored?.editor
+    ? { ...restored.editor, values: restoreDraftValues(restored.editor.values) }
+    : null;
+  if (restored?.workspace && configurationWorkspace && !configurationWorkspace.workspace()) {
+    configurationWorkspace.workspace.set(restored.workspace);
+  }
   const rows = signal<RoleSummary[] | null>(null);
   const writableLocations = signal<RoleLocation[]>(['user:maka']);
-  const editor = signal<RoleEditor | null>(restored?.editor ?? null);
+  const editor = signal<RoleEditor | null>(initialEditor);
   const deleting = signal<RoleDetail | null>(null);
   const models = signal<AgentModelChoice[]>([]);
   const loading = signal(false);
@@ -206,9 +241,17 @@ export function createRoleSettings(
   const query = signal('');
   const modelPage = signal<Extract<Output<'agent', 'models'>, { kind: 'ready' }> | null>(null);
   const selectedModel = signal<AgentModelChoice | null>(null);
+  const skillCatalog = signal<SkillLibraryEntry[]>([]);
+  const skillsLoading = signal(false);
+  const skillsLoaded = signal(false);
+  const skillsError = signal('');
+  const skillQuery = signal('');
   let modelRead = 0;
   let selectedRead = 0;
-  let opened = restored?.opened ?? null;
+  let skillRead = 0;
+  let opened = restored?.opened ? restoreDraftValues(restored.opened) : null;
+  let editorWorkspace: AgentWorkspace | null =
+    restored?.workspace ?? (initialEditor ? (configurationWorkspace?.workspace() ?? null) : null);
   let alive = true;
   let active = false;
   let generation = 0;
@@ -226,16 +269,22 @@ export function createRoleSettings(
     alive = false;
     active = false;
     ++generation;
+    ++skillRead;
     stopWatch();
   });
 
   const busy = () =>
     operations.busy() || !operations.pendingKnown() || operations.pending().length > 0;
 
-  const workspaceInput = () => {
-    const path = configurationWorkspace?.workspace()?.path;
-    return path ? ({ kind: 'directory' as const, path }) : null;
-  };
+  const workspaceInput = () => workspaceSelectionFor(configurationWorkspace?.workspace() ?? null);
+
+  const editorWorkspaceTarget = () =>
+    editorWorkspace ?? configurationWorkspace?.workspace() ?? null;
+
+  const editorWorkspaceInput = () => workspaceSelectionFor(editorWorkspaceTarget());
+
+  const skillWorkspaceFor = (location: RoleLocation): AgentWorkspace | null =>
+    location.startsWith('project:') ? editorWorkspaceTarget() : null;
 
   const applyView = (view: Output<'agent', 'roles'>) => {
     rows.set(view.roles);
@@ -244,10 +293,17 @@ export function createRoleSettings(
 
   const close = () => {
     editor.set(null);
+    editorWorkspace = null;
     deleting.set(null);
     ++modelRead;
     ++selectedRead;
+    ++skillRead;
     modelLoading.set(false);
+    skillsLoading.set(false);
+    skillsLoaded.set(false);
+    skillsError.set('');
+    skillCatalog.set([]);
+    skillQuery.set('');
     ++generation;
     loading.set(false);
   };
@@ -392,16 +448,66 @@ export function createRoleSettings(
     }
   };
 
+  const loadSkills = async (location: RoleLocation) => {
+    const read = ++skillRead;
+    const workspace = skillWorkspaceFor(location);
+    skillCatalog.set([]);
+    skillsLoading.set(true);
+    skillsLoaded.set(false);
+    skillsError.set('');
+    try {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const entries: SkillLibraryEntry[] = [];
+        let cursor: SkillLibraryCursor | null = null;
+        let changed = false;
+        while (true) {
+          const page: Output<'skills', 'list'> = await host.query('skills', 'list', {
+            workspace,
+            query: '',
+            cursor,
+          });
+          if (!alive || read !== skillRead) return;
+          if (page.kind === 'changed') {
+            changed = true;
+            break;
+          }
+          entries.push(...page.entries);
+          cursor = page.after ?? null;
+          if (!cursor) break;
+        }
+        if (!changed) {
+          skillCatalog.set(entries.filter((entry) => !entry.shadowedBy));
+          skillsLoaded.set(true);
+          return;
+        }
+      }
+      throw new Error('skills_changed');
+    } catch {
+      if (alive && read === skillRead) {
+        skillCatalog.set([]);
+        skillsLoaded.set(false);
+        skillsError.set(tr('Could not load skills.'));
+      }
+    } finally {
+      if (alive && read === skillRead) skillsLoading.set(false);
+    }
+  };
+
   const open = async (
     target: { slug: string; location?: RoleLocation } | null,
     prefill?: RolePrefill,
+    workspaceOverride?: AgentWorkspace | null,
   ) => {
     if (busy() || loading()) return;
     const read = ++generation;
     loading.set(true);
     operations.error.set('');
     try {
-      const ws = workspaceInput();
+      const targetWorkspace =
+        workspaceOverride !== undefined
+          ? workspaceOverride
+          : (configurationWorkspace?.workspace() ?? null);
+      const ws = workspaceSelectionFor(targetWorkspace);
       const detail = target
         ? await host.query('agent', 'role', {
             slug: target.slug,
@@ -423,7 +529,7 @@ export function createRoleSettings(
             backend: detail.summary.backend ?? null,
             permissions: detail.summary.permissions,
             workspaceMode: detail.summary.workspace,
-            skillsText: (detail.summary.skills ?? []).join(', '),
+            skills: [...(detail.summary.skills ?? [])],
             enabled: detail.summary.enabled,
           }
         : {
@@ -435,10 +541,11 @@ export function createRoleSettings(
             backend: backendPreferenceToRoleBackend(prefill?.backend),
             permissions: prefill?.permissions ?? 'inherit',
             workspaceMode: prefill?.workspaceMode ?? 'same',
-            skillsText: '',
+            skills: [],
             enabled: true,
           };
       opened = values;
+      editorWorkspace = targetWorkspace;
       editor.set({
         original: detail,
         values,
@@ -447,6 +554,8 @@ export function createRoleSettings(
       });
       selectedModel.set(null);
       query.set('');
+      skillQuery.set('');
+      void loadSkills(values.location);
       await Promise.all([loadModels(true), readSelectedModel()]);
     } catch (error) {
       if (alive && read === generation) operations.report(error);
@@ -458,6 +567,7 @@ export function createRoleSettings(
   const change = <K extends keyof RoleDraftValues>(key: K, value: RoleDraftValues[K]) => {
     const draft = editor();
     if (!draft || busy()) return;
+    const prevScope = skillWorkspaceFor(draft.values.location)?.path ?? null;
     const nextValues = { ...draft.values, [key]: value };
     let slugTouched = draft.slugTouched;
     if (key === 'slug') slugTouched = true;
@@ -465,6 +575,12 @@ export function createRoleSettings(
       nextValues.slug = typeof value === 'string' && value.trim() ? slugFromRoleName(value) : '';
     }
     editor.set({ ...draft, values: nextValues, slugTouched });
+    if (key === 'location') {
+      const nextScope = skillWorkspaceFor(nextValues.location)?.path ?? null;
+      if (nextScope !== prevScope || (!skillsLoaded() && !skillsLoading())) {
+        void loadSkills(nextValues.location);
+      }
+    }
   };
 
   const toggleEnabled = (row: RoleSummary) => {
@@ -511,7 +627,11 @@ export function createRoleSettings(
   const reloadCurrent = async () => {
     const draft = editor();
     if (!draft?.original) return;
-    await open({ slug: draft.original.summary.slug, location: draft.original.summary.location });
+    await open(
+      { slug: draft.original.summary.slug, location: draft.original.summary.location },
+      undefined,
+      editorWorkspaceTarget(),
+    );
   };
 
   const save = () => {
@@ -520,20 +640,22 @@ export function createRoleSettings(
     return operations.run(async () => {
       const { original, values } = draft;
       const slug = values.slug.trim() || slugFromRoleName(values.name);
-      const ws = workspaceInput();
+      const ws = editorWorkspaceInput();
       const result = await operations.mutate('agent', 'saveRole', {
         slug,
         location: values.location,
         ...(ws ? { workspace: ws } : {}),
         ...(original ? { expectedDigest: original.digest } : {}),
-        ...(original && original.summary.slug !== slug ? { renameFrom: original.summary.slug } : {}),
+        ...(original && original.summary.slug !== slug
+          ? { renameFrom: original.summary.slug }
+          : {}),
         name: values.name.trim(),
         description: values.description.trim(),
         instruction: values.instruction,
         backend: values.backend,
         permissions: values.permissions,
         workspaceMode: values.workspaceMode,
-        skills: parseSkillsText(values.skillsText),
+        skills: values.skills,
         enabled: values.enabled,
       });
       await recovered(result);
@@ -576,6 +698,143 @@ export function createRoleSettings(
     loading,
     modelLoading,
     query,
+    skillCatalog,
+    skillsLoading,
+    skillsLoaded,
+    skillsError,
+    skillQuery,
+    ensureSkillsLoaded: () => {
+      const draft = editor();
+      if (draft && !skillsLoaded() && !skillsLoading()) void loadSkills(draft.values.location);
+    },
+    availableSkills: () => {
+      const terms = skillQuery().trim().toLowerCase().split(/\s+/).filter(Boolean);
+      return skillCatalog()
+        .filter((entry) => {
+          if (!entry.valid) return false;
+          if (terms.length === 0) return true;
+          const hay =
+            `${entry.reference} ${entry.source} ${entry.name} ${entry.description}`.toLowerCase();
+          return terms.every((term) => hay.includes(term));
+        })
+        .sort((a, b) => skillScopeRank(a) - skillScopeRank(b));
+    },
+    isSkillSelected: (target: string | SkillLibraryEntry) => {
+      const selected = editor()?.values.skills ?? [];
+      if (typeof target === 'string') {
+        const key = target.trim().toLowerCase();
+        return selected.some((item) => item.toLowerCase() === key);
+      }
+      const nameKey = target.name.toLowerCase();
+      const refKey = target.reference.toLowerCase();
+      return selected.some((item) => {
+        const key = item.toLowerCase();
+        return key === nameKey || key === refKey;
+      });
+    },
+    skillStatus: (name: string): RoleSkillStatus | null => {
+      if (!skillsLoaded()) return null;
+      const key = name.trim().toLowerCase();
+      const entry = skillCatalog().find(
+        (item) => item.name.toLowerCase() === key || item.reference.toLowerCase() === key,
+      );
+      if (!entry) return 'missing';
+      if (!entry.valid) return 'invalid';
+      if (!entry.preference.enabled) return 'disabled';
+      return 'active';
+    },
+    toggleSkill: (entry: SkillLibraryEntry) => {
+      const draft = editor();
+      if (!draft || busy()) return;
+      const nameKey = entry.name.toLowerCase();
+      const refKey = entry.reference.toLowerCase();
+      const exists = draft.values.skills.some((item) => {
+        const key = item.toLowerCase();
+        return key === nameKey || key === refKey;
+      });
+      const next = exists
+        ? draft.values.skills.filter((item) => {
+            const key = item.toLowerCase();
+            return key !== nameKey && key !== refKey;
+          })
+        : [...draft.values.skills, entry.name];
+      change('skills', next);
+    },
+    removeSkill: (name: string) => {
+      const draft = editor();
+      if (!draft || busy()) return;
+      change(
+        'skills',
+        draft.values.skills.filter((item) => item !== name),
+      );
+    },
+    canAddCustomSkill: (): string | null => {
+      const trimmed = normalizeSkillName(skillQuery());
+      if (!trimmed) return null;
+      const key = trimmed.toLowerCase();
+      if (
+        skillCatalog().some(
+          (item) => item.name.toLowerCase() === key || item.reference.toLowerCase() === key,
+        )
+      ) {
+        return null;
+      }
+      const selected = editor()?.values.skills ?? [];
+      if (selected.some((item) => item.toLowerCase() === key)) return null;
+      return trimmed;
+    },
+    addCustomSkill: (raw: string) => {
+      const draft = editor();
+      if (!draft || busy()) return;
+      const trimmed = normalizeSkillName(raw);
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      const existing = skillCatalog().find(
+        (item) => item.name.toLowerCase() === key || item.reference.toLowerCase() === key,
+      );
+      if (existing && !existing.valid) return;
+      const canonical = existing ? existing.name : trimmed;
+      const already = draft.values.skills.some((item) => {
+        const itemKey = item.toLowerCase();
+        return (
+          itemKey === canonical.toLowerCase() ||
+          (existing ? itemKey === existing.reference.toLowerCase() : false)
+        );
+      });
+      if (!already) change('skills', [...draft.values.skills, canonical]);
+      skillQuery.set('');
+    },
+    submitSkillQuery: () => {
+      const draft = editor();
+      if (!draft || busy()) return;
+      const trimmed = normalizeSkillName(skillQuery());
+      if (!trimmed) return;
+      const key = trimmed.toLowerCase();
+      const existing = skillCatalog().find(
+        (item) => item.name.toLowerCase() === key || item.reference.toLowerCase() === key,
+      );
+      if (existing) {
+        if (!existing.valid) return;
+        const nameKey = existing.name.toLowerCase();
+        const refKey = existing.reference.toLowerCase();
+        const exists = draft.values.skills.some((item) => {
+          const itemKey = item.toLowerCase();
+          return itemKey === nameKey || itemKey === refKey;
+        });
+        const next = exists
+          ? draft.values.skills.filter((item) => {
+              const itemKey = item.toLowerCase();
+              return itemKey !== nameKey && itemKey !== refKey;
+            })
+          : [...draft.values.skills, existing.name];
+        change('skills', next);
+        skillQuery.set('');
+        return;
+      }
+      const already = draft.values.skills.some((item) => item.toLowerCase() === key);
+      if (!already) change('skills', [...draft.values.skills, trimmed]);
+      skillQuery.set('');
+    },
     busy,
     discarding,
     error: operations.error,
@@ -631,7 +890,10 @@ export function createRoleSettings(
           });
         }
       } else {
-        const updated = withThinkingLevel({ kind: 'executor', selection: current.selection }, level || null);
+        const updated = withThinkingLevel(
+          { kind: 'executor', selection: current.selection },
+          level || null,
+        );
         if (updated.kind === 'executor') {
           change('backend', { kind: 'executor', selection: updated.selection });
         }
@@ -651,14 +913,28 @@ export function createRoleSettings(
           configurationWorkspace.workspace.set(intent.workspace);
         }
         if (intent.kind === 'edit') {
-          void open({ slug: intent.slug, location: intent.location });
+          void open({ slug: intent.slug, location: intent.location }, undefined, intent.workspace);
         } else {
-          void open(null, intent.prefill);
+          void open(null, intent.prefill, intent.workspace);
         }
         return;
       }
       if (!editor()) startWatch();
-      else void Promise.all([loadModels(true), readSelectedModel()]);
+      else {
+        const current = editor()!;
+        void loadSkills(current.values.location);
+        if (!current.original) {
+          const read = ++generation;
+          const ws = editorWorkspaceInput();
+          void host
+            .query('agent', 'roles', ws ? { workspace: ws } : {})
+            .then((view) => {
+              if (alive && read === generation) applyView(view);
+            })
+            .catch(() => {});
+        }
+        void Promise.all([loadModels(true), readSelectedModel()]);
+      }
     },
     deactivate: () => {
       active = false;
@@ -666,18 +942,24 @@ export function createRoleSettings(
       ++generation;
       ++modelRead;
       ++selectedRead;
+      ++skillRead;
       loading.set(false);
       modelLoading.set(false);
+      skillsLoading.set(false);
       discarding.clear();
     },
     navigation: () =>
       `${editor()?.original?.summary.location ?? 'new'}:${editor()?.original?.summary.slug ?? 'new'}:${!!editor()}:${!!deleting()}`,
-    snapshot: (): RoleSettingsSnapshot => ({ editor: editor(), opened }),
+    snapshot: (): RoleSettingsSnapshot => ({
+      editor: editor(),
+      opened,
+      workspace: editorWorkspace,
+    }),
     recovered,
     remove: () => {
       const role = deleting();
       if (!role) return Promise.resolve();
-      const ws = workspaceInput();
+      const ws = editor() ? editorWorkspaceInput() : workspaceInput();
       return operations.run(async () =>
         recovered(
           await operations.mutate('agent', 'deleteRole', {

@@ -11622,6 +11622,8 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
         "installation":{"source":{"kind":"directory","path":"/src"},"directory":"check"}});
     let bad_launch = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let bad_launch_q = bad_launch.clone();
+    let skill_list_stage = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let skill_list_stage_q = skill_list_stage.clone();
     let (discovery_tx, mut discoveries) = mpsc::unbounded_channel();
     let source_q = source.clone();
     let package_q = package.clone();
@@ -11692,8 +11694,25 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
                     {"name":"mcp-fixture","configuration":{"type":"stdio","command":"fixture-command","passEnv":["TOKEN"]}}
                 ]}]})
             }
-            ("skills", "list") => json!({"kind":"page","revision":"skill-basis","preferenceRevision":3,
-                "entries":[skill],"targets":[{"location":"user:agents","path":"/skills"}],"writable":true}),
+            ("skills", "list") => {
+                let has_cursor = !data["input"]["cursor"].is_null();
+                let stage = skill_list_stage_q.load(std::sync::atomic::Ordering::SeqCst);
+                if !has_cursor && stage == 0 {
+                    skill_list_stage_q.store(1, std::sync::atomic::Ordering::SeqCst);
+                    let mut stale = skill.clone();
+                    stale["reference"] = json!("stale-ref");
+                    stale["name"] = json!("Stale skill");
+                    json!({"kind":"page","revision":"skill-old","preferenceRevision":2,
+                        "entries":[stale],"after":{"revision":"skill-old","query":"","offset":1},
+                        "targets":[{"location":"user:agents","path":"/skills"}],"writable":true})
+                } else if has_cursor && stage == 1 {
+                    skill_list_stage_q.store(2, std::sync::atomic::Ordering::SeqCst);
+                    json!({"kind":"changed"})
+                } else {
+                    json!({"kind":"page","revision":"skill-basis","preferenceRevision":3,
+                        "entries":[skill],"targets":[{"location":"user:agents","path":"/skills"}],"writable":true})
+                }
+            }
             ("skills", "discoverSource") => {
                 discovery_tx.send(data["input"]["source"].clone()).unwrap();
                 json!({"source":{"kind":"directory","path":"/skills"},"skills":[]})
@@ -11811,12 +11830,18 @@ async fn host_settings_edit_roles_plugins_mcp_and_skills() {
     );
     app.choose_menu_item("Fixture model · Work").unwrap();
     app.type_text("label:Name", "New reviewer").unwrap();
+    app.press("label:Skills").unwrap();
+    app.wait_for("label:Release checklist").unwrap();
+    assert!(!app.shows("label:Stale skill"));
+    app.press("label:Release checklist").unwrap();
+    app.press("label:Done").unwrap();
     app.press("label:Save").unwrap();
     let write = writes.try_recv().unwrap();
     assert_eq!(write["method"], "saveRole");
     assert_eq!(write["input"]["slug"], "new-reviewer");
     assert_eq!(write["input"]["backend"]["modelId"], "test-model");
     assert_eq!(write["input"]["backend"]["connection"], "work");
+    assert_eq!(write["input"]["skills"], json!(["Release checklist"]));
     app.press("label:Build reviewer").unwrap();
     app.wait_for("label:Instructions").unwrap();
     app.press("label:Model").unwrap();

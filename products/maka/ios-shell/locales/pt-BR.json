@@ -749,5 +749,15 @@
   "Slug": "Identificador",
   "This role changed on disk. Reload and try again.": "Este papel foi alterado no disco. Recarregue e tente novamente.",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "Permissão negada para este local de papel."
+  "Permission denied for this role location.": "Permissão negada para este local de papel.",
+  "Built-in": "Integrado",
+  "Invalid skill": "Habilidade inválida",
+  "Personal": "Pessoal",
+  "Project": "Projeto",
+  "Search skills": "Pesquisar habilidades",
+  "{count} selected": "{count} selecionados",
+  "Add \"{name}\"": "Adicionar \"{name}\"",
+  "Could not load skills.": "Não foi possível carregar as habilidades.",
+  "No skills match this search.": "Nenhuma habilidade corresponde a esta busca.",
+  "Selected": "Selecionadas"
 }

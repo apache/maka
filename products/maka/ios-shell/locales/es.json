@@ -749,5 +749,15 @@
   "Slug": "Identificador",
   "This role changed on disk. Reload and try again.": "Este rol cambió en el disco. Recarga e inténtalo de nuevo.",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "Permiso denegado para esta ubicación de rol."
+  "Permission denied for this role location.": "Permiso denegado para esta ubicación de rol.",
+  "Built-in": "Integrado",
+  "Invalid skill": "Habilidad no válida",
+  "Personal": "Personal",
+  "Project": "Proyecto",
+  "Search skills": "Buscar habilidades",
+  "{count} selected": "{count} seleccionados",
+  "Add \"{name}\"": "Añadir «{name}»",
+  "Could not load skills.": "No se pudieron cargar las habilidades.",
+  "No skills match this search.": "Ninguna habilidad coincide con esta búsqueda.",
+  "Selected": "Seleccionadas"
 }

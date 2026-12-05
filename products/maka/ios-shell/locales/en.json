@@ -749,5 +749,15 @@
   "Slug": "Slug",
   "This role changed on disk. Reload and try again.": "This role changed on disk. Reload and try again.",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "Permission denied for this role location."
+  "Permission denied for this role location.": "Permission denied for this role location.",
+  "Built-in": "Built-in",
+  "Invalid skill": "Invalid skill",
+  "Personal": "Personal",
+  "Project": "Project",
+  "Search skills": "Search skills",
+  "{count} selected": "{count} selected",
+  "Add \"{name}\"": "Add \"{name}\"",
+  "Could not load skills.": "Could not load skills.",
+  "No skills match this search.": "No skills match this search.",
+  "Selected": "Selected"
 }
