@@ -159,7 +159,7 @@ export function createPersonalNotesStore(host: Host) {
   let watchStarted = false;
 
   const bindRootBucket = (rootId: string | null | undefined) => {
-    if (!rootId || rootId === boundRootId) return;
+    if (!rootId || rootId === '__web__' || rootId === boundRootId) return;
     let target = draftBucketsByRoot.get(rootId);
     if (!target) {
       target = createRootDraftBucket();
@@ -182,6 +182,8 @@ export function createPersonalNotesStore(host: Host) {
     bucket = target;
     boundRootId = rootId;
   };
+
+  bindRootBucket(host.rootId);
 
   const refresh = async (): Promise<readonly PersonalNote[]> => {
     try {

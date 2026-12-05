@@ -201,7 +201,10 @@ export function NotesStageView(props: {
   let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
   let lastSlashKeyCount = -1;
   let lastWikiKeyCount = -1;
-  let switchSeq = 0;
+  // Monotonic counter for in-flight open attempts (loadWorkspaceFile / openPersonalNote).
+  let openAttemptSeq = 0;
+  // Monotonic counter for the currently committed editor document; only advances on commit.
+  let loadedDocSeq = 0;
   let pendingOpenDoc: RememberedTabDoc | null = null;
 
   const quoteToSession = (
@@ -337,13 +340,13 @@ export function NotesStageView(props: {
         );
       },
       insertFrameImage: async ({ time, dataBase64 }, insertAfterPos) => {
-        const seqAtStart = switchSeq;
+        const docSeq = loadedDocSeq;
         const ts = formatTimestamp(time);
         const safeTs = ts.replace(/:/g, '-');
         const filename = `video-frame-${safeTs}.png`;
         try {
           const stored = await store.storeAsset('image/png', dataBase64, filename);
-          if (!alive || seqAtStart !== switchSeq) return;
+          if (!alive || docSeq !== loadedDocSeq) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           const imageBlock = {
@@ -358,7 +361,7 @@ export function NotesStageView(props: {
             editor.run(command('setImage', { src: displayUri, alt: `Frame @${ts}` }));
           }
         } catch (reason) {
-          if (alive && seqAtStart === switchSeq) {
+          if (alive && docSeq === loadedDocSeq) {
             saveError.set(
               reason instanceof Error ? reason.message : 'Unable to save captured video frame.',
             );
@@ -505,14 +508,14 @@ export function NotesStageView(props: {
 
   const loadMarkdownIntoEditor = async (
     fullMarkdown: string,
-    expectedSeq?: number,
+    isValid: () => boolean,
     isRestoredDraft = false,
-  ) => {
+  ): Promise<boolean> => {
     const { frontmatter: fm, body } = splitFrontmatter(fullMarkdown);
     const hydratedAssets = await hydrateNoteAssets(body);
-    if (!alive || (expectedSeq !== undefined && expectedSeq !== switchSeq)) {
+    if (!alive || !isValid()) {
       revokeBlobUrls(hydratedAssets.blobUrls);
-      return;
+      return false;
     }
     revokeBlobUrls(ownedBlobUrls);
     ownedBlobUrls.clear();
@@ -540,6 +543,7 @@ export function NotesStageView(props: {
     } finally {
       suppressChange = false;
     }
+    return true;
   };
 
   const publishMetaAndContext = () => {
@@ -598,13 +602,14 @@ export function NotesStageView(props: {
       return;
     }
     if (!dirty()) {
+      const docSeq = loadedDocSeq;
       if (docMode() === 'workspace') workspaceVersion.set(nextVersion);
       else personalRevision.set(nextVersion);
       diskText.set(nextText);
       incomingReview.set(null);
       paintReviewDecorations(null);
-      void loadMarkdownIntoEditor(nextText, switchSeq).then(() => {
-        if (alive) publishMetaAndContext();
+      void loadMarkdownIntoEditor(nextText, () => docSeq === loadedDocSeq).then((applied) => {
+        if (applied && alive && docSeq === loadedDocSeq) publishMetaAndContext();
       });
     } else {
       const diff = computeIncomingDiffHighlights(
@@ -625,7 +630,7 @@ export function NotesStageView(props: {
     if (incomingReview() !== null) return false;
     if (!dirty()) return true;
     if (loading()) return false;
-    const seqAtStart = switchSeq;
+    const docSeqAtStart = loadedDocSeq;
     const savingSeq = editSeq;
     const savingDocJson = JSON.stringify(editor.getJSON());
     const modeAtStart = docMode();
@@ -675,26 +680,26 @@ export function NotesStageView(props: {
         const res = await store.editNote(id, text, expectedRevision);
         if (res.kind === 'updated') {
           clearSupersededDraft();
-          if (!alive || seqAtStart !== switchSeq) return true;
+          if (!alive || docSeqAtStart !== loadedDocSeq) return true;
           personalRevision.set(res.note.revision);
           diskText.set(res.note.content);
           return settleSaved();
         }
         if (res.kind === 'conflict') {
           recordFailedDraft(expectedRevision ?? null, true, null);
-          if (alive && seqAtStart === switchSeq) {
+          if (alive && docSeqAtStart === loadedDocSeq) {
             handleExternalUpdate(res.current.content, res.current.revision);
           }
           return false;
         }
         const msg = 'Note no longer exists on Host.';
         recordFailedDraft(expectedRevision ?? null, false, msg);
-        if (alive && seqAtStart === switchSeq) saveError.set(msg);
+        if (alive && docSeqAtStart === loadedDocSeq) saveError.set(msg);
         return false;
       } catch (reason) {
         const msg = reason instanceof Error ? reason.message : 'Unable to save note.';
         recordFailedDraft(expectedRevision ?? null, false, msg);
-        if (alive && seqAtStart === switchSeq) saveError.set(msg);
+        if (alive && docSeqAtStart === loadedDocSeq) saveError.set(msg);
         return false;
       }
     }
@@ -715,18 +720,18 @@ export function NotesStageView(props: {
       if (result.kind === 'saved') {
         clearSupersededDraft();
         invalidateWorkspaceMarkdownCache(target.sessionId);
-        if (!alive || seqAtStart !== switchSeq) return true;
+        if (!alive || docSeqAtStart !== loadedDocSeq) return true;
         workspaceVersion.set(result.version);
         diskText.set(text);
         return settleSaved();
       }
       if (result.kind === 'conflict') {
         recordFailedDraft(version, true, null);
-        if (!alive || seqAtStart !== switchSeq) return false;
+        if (!alive || docSeqAtStart !== loadedDocSeq) return false;
         const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
         try {
           const latest = await sub.readFile();
-          if (alive && seqAtStart === switchSeq && latest.kind === 'text') {
+          if (alive && docSeqAtStart === loadedDocSeq && latest.kind === 'text') {
             handleExternalUpdate(latest.rows.originalText(), latest.version);
           }
         } finally {
@@ -738,7 +743,7 @@ export function NotesStageView(props: {
     } catch (reason) {
       const msg = reason instanceof Error ? reason.message : 'Unable to save Markdown file.';
       recordFailedDraft(version, false, msg);
-      if (alive && seqAtStart === switchSeq) saveError.set(msg);
+      if (alive && docSeqAtStart === loadedDocSeq) saveError.set(msg);
       return false;
     }
   };
@@ -764,8 +769,9 @@ export function NotesStageView(props: {
       diskText.set(pending.text);
       dirty.set(false);
       saveError.set(null);
-      void loadMarkdownIntoEditor(pending.text, switchSeq).then(() => {
-        if (alive) publishMetaAndContext();
+      const docSeq = loadedDocSeq;
+      void loadMarkdownIntoEditor(pending.text, () => docSeq === loadedDocSeq).then((applied) => {
+        if (applied && alive && docSeq === loadedDocSeq) publishMetaAndContext();
       });
     } else {
       // Advance base revision/version to incoming AND immediately flush local edits back!
@@ -785,25 +791,30 @@ export function NotesStageView(props: {
   const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) => {
     if (!(await flushSave())) return;
     if (!alive) return;
-    const seq = ++switchSeq;
+    const attemptSeq = ++openAttemptSeq;
     pendingOpenDoc = { kind: 'workspace', target };
     loading.set(true);
     saveError.set(null);
-    let loadedOk = false;
+    let committedDocSeq: number | null = null;
     try {
       const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
       try {
         const view = await sub.readFile();
-        if (!alive || seq !== switchSeq) return;
+        if (!alive || attemptSeq !== openAttemptSeq) return;
         if (view.kind === 'text') {
           const raw = view.rows.originalText();
           const docKey = workspaceDocKey(target);
           const draft = store.getPendingDraft(docKey);
           const restoreDraft = Boolean(draft && draft.markdown.trimEnd() !== raw.trimEnd());
           const markdownToLoad = restoreDraft ? draft!.markdown : raw;
-          await loadMarkdownIntoEditor(markdownToLoad, seq, restoreDraft);
-          if (!alive || seq !== switchSeq) return;
+          const applied = await loadMarkdownIntoEditor(
+            markdownToLoad,
+            () => attemptSeq === openAttemptSeq,
+            restoreDraft,
+          );
+          if (!applied || !alive || attemptSeq !== openAttemptSeq) return;
           stopWatch();
+          committedDocSeq = ++loadedDocSeq;
           pendingOpenDoc = null;
           pendingExternalText = null;
           viewMode.set('doc');
@@ -833,7 +844,6 @@ export function NotesStageView(props: {
             workspaceVersion.set(view.version);
             dirty.set(false);
           }
-          loadedOk = true;
           publishMetaAndContext();
         } else if (view.kind === 'absent') {
           saveError.set(`File not found: ${target.title}`);
@@ -844,28 +854,29 @@ export function NotesStageView(props: {
         await sub.close().catch(() => undefined);
       }
 
-      if (!loadedOk || !alive || seq !== switchSeq) return;
+      if (committedDocSeq === null || !alive || committedDocSeq !== loadedDocSeq) return;
+      const watchDocSeq = committedDocSeq;
       void (async () => {
         try {
           const watched = await host.subscribe('agent', 'watchFiles', {
             sessionId: target.sessionId,
             path: target.path,
           });
-          if (!alive || seq !== switchSeq) {
+          if (!alive || watchDocSeq !== loadedDocSeq) {
             void watched.close().catch(() => undefined);
             return;
           }
           watchSub = watched;
-          while (alive && watchSub === watched && seq === switchSeq) {
+          while (alive && watchSub === watched && watchDocSeq === loadedDocSeq) {
             const event = await watched.next();
-            if (!event || !alive || watchSub !== watched || seq !== switchSeq) break;
+            if (!event || !alive || watchSub !== watched || watchDocSeq !== loadedDocSeq) break;
             const latestSub = await host.readFile({
               sessionId: target.sessionId,
               path: target.path,
             });
             try {
               const latest = await latestSub.readFile();
-              if (!alive || seq !== switchSeq || latest.kind !== 'text') continue;
+              if (!alive || watchDocSeq !== loadedDocSeq || latest.kind !== 'text') continue;
               if (latest.version === workspaceVersion()) continue;
               handleExternalUpdate(latest.rows.originalText(), latest.version);
             } finally {
@@ -877,11 +888,11 @@ export function NotesStageView(props: {
         }
       })();
     } catch (reason) {
-      if (alive && seq === switchSeq) {
+      if (alive && attemptSeq === openAttemptSeq) {
         saveError.set(reason instanceof Error ? reason.message : 'Unable to read Markdown file.');
       }
     } finally {
-      if (alive && seq === switchSeq) {
+      if (alive && attemptSeq === openAttemptSeq) {
         pendingOpenDoc = null;
         loading.set(false);
       }
@@ -891,7 +902,7 @@ export function NotesStageView(props: {
   const openPersonalNote = async (id?: string) => {
     if (!(await flushSave())) return;
     if (!alive) return;
-    const seq = ++switchSeq;
+    const attemptSeq = ++openAttemptSeq;
     pendingOpenDoc = id ? { kind: 'personal', id } : null;
     loading.set(true);
     saveError.set(null);
@@ -902,21 +913,21 @@ export function NotesStageView(props: {
       if (targetId) {
         pendingOpenDoc = { kind: 'personal', id: targetId };
         const doc = await store.readNote(targetId);
-        if (!alive || seq !== switchSeq) return;
+        if (!alive || attemptSeq !== openAttemptSeq) return;
         if (doc) {
           targetId = doc.id;
           content = doc.content;
           revision = doc.revision;
         } else {
           const created = await store.createNote('Untitled', '# Untitled\n\n');
-          if (!alive || seq !== switchSeq) return;
+          if (!alive || attemptSeq !== openAttemptSeq) return;
           targetId = created.id;
           content = created.content ?? '# Untitled\n\n';
           revision = created.revision;
         }
       } else {
         const created = await store.createNote('Untitled', '# Untitled\n\n');
-        if (!alive || seq !== switchSeq) return;
+        if (!alive || attemptSeq !== openAttemptSeq) return;
         targetId = created.id;
         content = created.content ?? '# Untitled\n\n';
         revision = created.revision;
@@ -925,9 +936,14 @@ export function NotesStageView(props: {
       const draft = store.getPendingDraft(docKey);
       const restoreDraft = Boolean(draft && draft.markdown.trimEnd() !== content.trimEnd());
       const markdownToLoad = restoreDraft ? draft!.markdown : content;
-      await loadMarkdownIntoEditor(markdownToLoad, seq, restoreDraft);
-      if (!alive || seq !== switchSeq) return;
+      const applied = await loadMarkdownIntoEditor(
+        markdownToLoad,
+        () => attemptSeq === openAttemptSeq,
+        restoreDraft,
+      );
+      if (!applied || !alive || attemptSeq !== openAttemptSeq) return;
       stopWatch();
+      loadedDocSeq += 1;
       pendingOpenDoc = null;
       pendingExternalText = null;
       viewMode.set('doc');
@@ -959,11 +975,11 @@ export function NotesStageView(props: {
       }
       publishMetaAndContext();
     } catch (reason) {
-      if (alive && seq === switchSeq) {
+      if (alive && attemptSeq === openAttemptSeq) {
         saveError.set(reason instanceof Error ? reason.message : 'Unable to open note.');
       }
     } finally {
-      if (alive && seq === switchSeq) {
+      if (alive && attemptSeq === openAttemptSeq) {
         pendingOpenDoc = null;
         loading.set(false);
       }
@@ -1066,10 +1082,10 @@ export function NotesStageView(props: {
   };
 
   const handleFileUris = (uris: readonly string[]) => {
-    const seqAtStart = switchSeq;
+    const docSeq = loadedDocSeq;
     void (async () => {
       for (const raw of uris) {
-        if (!alive || seqAtStart !== switchSeq) return;
+        if (!alive || docSeq !== loadedDocSeq) return;
         const uri = raw.trim();
         if (!uri) continue;
         const isLocal =
@@ -1083,12 +1099,12 @@ export function NotesStageView(props: {
             }
             try {
               const imported = await store.importAsset(uri);
-              if (!alive || seqAtStart !== switchSeq) return;
+              if (!alive || docSeq !== loadedDocSeq) return;
               const playable = imported.playbackUrl ?? uri;
               runtimeUrlToAssetUri.set(playable, imported.uri);
               src = playable;
             } catch (reason) {
-              if (alive && seqAtStart === switchSeq) {
+              if (alive && docSeq === loadedDocSeq) {
                 saveError.set(
                   reason instanceof Error
                     ? reason.message
@@ -1118,7 +1134,7 @@ export function NotesStageView(props: {
             try {
               const imported = await store.importAsset(uri);
               const displayUri = await store.resolveAssetDataUri(imported.uri);
-              if (!alive || seqAtStart !== switchSeq) return;
+              if (!alive || docSeq !== loadedDocSeq) return;
               if (displayUri) {
                 runtimeUrlToAssetUri.set(displayUri, imported.uri);
                 editor.run(
@@ -1129,7 +1145,7 @@ export function NotesStageView(props: {
                 );
               }
             } catch (reason) {
-              if (alive && seqAtStart === switchSeq) {
+              if (alive && docSeq === loadedDocSeq) {
                 saveError.set(
                   reason instanceof Error
                     ? reason.message
@@ -1156,22 +1172,22 @@ export function NotesStageView(props: {
 
   const handlePastedFiles = async (
     files: readonly { mime?: string; data?: Uint8Array | string; name?: string }[],
-    expectedSeq = switchSeq,
+    expectedDocSeq = loadedDocSeq,
   ) => {
     for (const file of files) {
-      if (!alive || expectedSeq !== switchSeq) return;
+      if (!alive || expectedDocSeq !== loadedDocSeq) return;
       if (!file.mime || !file.data) continue;
       if (file.mime.startsWith('image/')) {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           // Persist content-addressed binary to Host managed assets — never dump base64 into .md!
           const stored = await store.storeAsset(file.mime, dataBase64, file.name);
-          if (!alive || expectedSeq !== switchSeq) return;
+          if (!alive || expectedDocSeq !== loadedDocSeq) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           editor.run(command('setImage', { src: displayUri, alt: file.name ?? 'image' }));
         } catch (reason) {
-          if (alive && expectedSeq === switchSeq) {
+          if (alive && expectedDocSeq === loadedDocSeq) {
             saveError.set(
               reason instanceof Error ? reason.message : 'Unable to store pasted image asset.',
             );
@@ -1181,7 +1197,7 @@ export function NotesStageView(props: {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           const stored = await store.storeAsset(file.mime, dataBase64, file.name);
-          if (!alive || expectedSeq !== switchSeq) return;
+          if (!alive || expectedDocSeq !== loadedDocSeq) return;
           let playable = host.localFolderPicker ? (stored.playbackUrl ?? stored.uri) : stored.uri;
           if (
             platform.os === 'web' &&
@@ -1209,7 +1225,7 @@ export function NotesStageView(props: {
             }),
           );
         } catch (reason) {
-          if (alive && expectedSeq === switchSeq) {
+          if (alive && expectedDocSeq === loadedDocSeq) {
             saveError.set(
               reason instanceof Error ? reason.message : 'Unable to store dropped video asset.',
             );
@@ -1317,9 +1333,9 @@ export function NotesStageView(props: {
     const currentId = activePersonalId();
     if (!currentId || event.id !== currentId) return;
     if (event.kind === 'changed' && event.revision !== personalRevision()) {
-      const seq = switchSeq;
+      const docSeq = loadedDocSeq;
       void store.readNote(currentId).then((doc) => {
-        if (!alive || seq !== switchSeq || !doc) return;
+        if (!alive || docSeq !== loadedDocSeq || !doc) return;
         if (doc.revision === personalRevision()) return;
         handleExternalUpdate(doc.content, doc.revision);
       });
@@ -1784,16 +1800,21 @@ export function NotesStageView(props: {
                 return;
               }
               const deletingId = activePersonalId();
-              const seqAtDelete = switchSeq;
+              const docSeqAtDelete = loadedDocSeq;
               confirmDelete.set(false);
               if (!deletingId) return;
               void (async () => {
                 try {
                   await store.deleteNote(deletingId);
                   store.clearPendingDraft(personalDocKey(deletingId));
-                  if (!alive || seqAtDelete !== switchSeq || activePersonalId() !== deletingId) {
+                  if (
+                    !alive ||
+                    docSeqAtDelete !== loadedDocSeq ||
+                    activePersonalId() !== deletingId
+                  ) {
                     return;
                   }
+                  loadedDocSeq += 1;
                   dirty.set(false);
                   incomingReview.set(null);
                   saveError.set(null);
@@ -2231,7 +2252,7 @@ export function NotesStageView(props: {
                   }
                 ).files;
                 if (droppedFiles && droppedFiles.length > 0) {
-                  const seqAtDrop = switchSeq;
+                  const docSeqAtDrop = loadedDocSeq;
                   void (async () => {
                     const normalized: {
                       mime?: string;
@@ -2270,8 +2291,8 @@ export function NotesStageView(props: {
                         });
                       }
                     }
-                    if (normalized.length > 0 && alive && seqAtDrop === switchSeq) {
-                      await handlePastedFiles(normalized, seqAtDrop);
+                    if (normalized.length > 0 && alive && docSeqAtDrop === loadedDocSeq) {
+                      await handlePastedFiles(normalized, docSeqAtDrop);
                     }
                   })();
                 }

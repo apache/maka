@@ -240,6 +240,9 @@ export function createHost(application: UiHost) {
     get systemPermissionWindow() {
       return nativeHost.systemPermissionWindow;
     },
+    get rootId() {
+      return nativeHost.rootId;
+    },
     get localFolderPicker() {
       return nativeHost.localFolderPicker;
     },
