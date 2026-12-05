@@ -27,7 +27,6 @@ import {
   C,
   captionTextStyle,
   floatingStyle,
-  quietFocusStyle,
   quietHoverStyle,
   radius,
   textTooltip,
@@ -77,7 +76,6 @@ export function ContextGauge(props: { usage: () => ComposerContextUsage }) {
           <Button
             accessibilityLabel={summary()}
             tooltip={textTooltip(() => (open() ? undefined : summary()))}
-            focusStyle={quietFocusStyle()}
             style={{
               width: 24,
               height: 28,

@@ -84,7 +84,6 @@ const distributionInputs = [
   'scripts/rust/compat-capsule.mjs',
   'scripts/rust/migration-lock.mjs',
   'scripts/rust/migrations.lock.json',
-  'scripts/install-nightly.sh',
 ];
 const bundledSkillInputs = [
   'skills/maka-generative-ui',

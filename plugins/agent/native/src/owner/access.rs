@@ -515,6 +515,13 @@ impl RunAccess {
         {
             return Err(ToolError::Failed("Run workspace binding changed".into()));
         }
+        // Any non-external-CLI Run (native model or service executor) on an auto-promoted
+        // external session stays within the pre-external native access bound.
+        if !is_external_backend_spec(&self.spec.backend)
+            && let Some(native_access) = current.native_access_before_external
+        {
+            current.permissions.access = native_access;
+        }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.
         current.tools = intersect_tools(current.tools, self.spec.allowed_tools.clone());
         // These controls are granted by the registered Bot's identity.

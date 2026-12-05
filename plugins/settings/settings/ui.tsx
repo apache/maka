@@ -29,7 +29,10 @@ import {
 import { settingsItems } from '../../../products/maka/workbench/app/settingsSearchCatalog';
 import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
-import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
+import {
+  dictationPreferences,
+  supportsDictation,
+} from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
 import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
@@ -39,6 +42,8 @@ import { createPermissionSettings } from '../../../products/maka/workbench/app/p
 import { RemoteAccessSettings } from '../../../products/maka/workbench/app/RemoteAccessSettings';
 import { createRemoteAccessSettings } from '../../../products/maka/workbench/app/remoteAccessSettingsState';
 import { NetworkSettings } from '../../../products/maka/workbench/app/NetworkSettings';
+import { StorageSettings } from '../../../products/maka/workbench/app/StorageSettings';
+import { createStorageSettings } from '../../../products/maka/workbench/app/storageSettingsState';
 import { WebSearchSettings } from '../../../products/maka/workbench/app/WebSearchSettings';
 import { createWebSearchSettings } from '../../../products/maka/workbench/app/webSearchSettingsState';
 import { CommunityPlugins } from '../../../products/maka/workbench/app/CommunityPlugins';
@@ -147,9 +152,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     undefined,
     restoredConnections,
     undefined,
-    platform.os === 'macos' && platform.idiom !== 'terminal'
-      ? dictationPreferences.enableForConnection
-      : undefined,
+    supportsDictation() ? dictationPreferences.enableForConnection : undefined,
   );
   const general = createGeneralSettings(
     host,
@@ -162,6 +165,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
   const permissions = createPermissionSettings(host);
   const remoteAccess = createRemoteAccessSettings();
   const network = createNetworkSettings(host, operations, active('network'), restored?.network);
+  const storage = createStorageSettings(host, operations, active('storage'));
   const plugins = createPluginSettings(
     host,
     operations,
@@ -271,6 +275,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         }
       } else if (original.method === 'updateAssistantPreferences') general.reset();
       else if (original.method === 'updateNetwork') network.reset();
+      else if (original.method === 'storageCleanup') storage.reload();
       else {
         connections.reset();
       }
@@ -370,7 +375,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               item.id === 'enable-dictation' ||
               item.id === 'microphone'
             )
-              return platform.os === 'macos' && platform.idiom !== 'terminal';
+              return supportsDictation();
             if (['appearance', 'theme', 'text-size'].includes(item.id)) return appearance.supported;
             if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
               return composerToolbar.supported;
@@ -709,6 +714,26 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               busy: operations.navigationBusy,
             },
             () => <NetworkSettings owner={network} />,
+          ),
+      },
+      storage: {
+        kind: 'settings',
+        search: () => settingsItems('storage'),
+        render: (props) =>
+          mountPage(
+            'storage',
+            storage,
+            props,
+            {
+              title: storage.title,
+              nested: storage.nested,
+              navigation: storage.navigation,
+              back: storage.back,
+              returnToRoot: storage.returnToRoot,
+              backLabel: () => tr('Back to storage overview'),
+              busy: storage.busy,
+            },
+            () => <StorageSettings owner={storage} />,
           ),
       },
       'system-permissions': {

@@ -216,6 +216,8 @@ export interface QuickTextEditor {
 }
 
 export interface QuickToolInput {
+  /** Open this tool's contributed settings inside the launcher. */
+  openSettings(): void;
   openSystemPermissions(): void;
   editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;

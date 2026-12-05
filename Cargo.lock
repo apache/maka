@@ -9365,6 +9365,7 @@ dependencies = [
 name = "maka-desktop-shell"
 version = "0.3.0"
 dependencies = [
+ "base64 0.23.1",
  "block2 0.6.2",
  "clap",
  "clipboard-win",
@@ -9389,6 +9390,7 @@ dependencies = [
  "objc2-core-foundation",
  "objc2-core-graphics",
  "objc2-foundation 0.3.2",
+ "objc2-io-kit",
  "objc2-screen-capture-kit",
  "png 0.18.1",
  "serde",
@@ -10307,6 +10309,7 @@ dependencies = [
  "maka-skills-api",
  "maka-workspace-api",
  "reqwest",
+ "rusqlite",
  "schemars 1.2.3",
  "serde",
  "serde_json",

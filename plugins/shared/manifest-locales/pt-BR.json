@@ -49,7 +49,7 @@
   "pkg.maka.composer.displayName": "Compositor",
   "pkg.maka.conversations.description": "Navegue pelas conversas, leia o histórico e coordene tarefas da sessão.",
   "pkg.maka.conversations.displayName": "Conversas",
-  "pkg.maka.dictation.description": "Fale nas Ferramentas Rápidas para pesquisar ou fazer uma pergunta no macOS.",
+  "pkg.maka.dictation.description": "Fale nas Ferramentas Rápidas para pesquisar ou fazer uma pergunta.",
   "pkg.maka.dictation.displayName": "Ditado por voz",
   "pkg.maka.file-search.description": "Digite \"f\" e um nome no iniciador rápido para encontrar arquivos nas pastas selecionadas no macOS e Windows.",
   "pkg.maka.file-search.displayName": "Busca de arquivos",
@@ -101,6 +101,7 @@
   "title.Reset interface scale to 100%": "Redefinir escala da interface para 100%",
   "title.Resume a conversation": "Retomar uma conversa",
   "title.Return to the newest messages": "Voltar às mensagens mais recentes",
+  "title.Roles": "Papéis",
   "title.Screenshot": "Captura de tela",
   "title.Scroll the whole conversation": "Rolar toda a conversa",
   "title.Search files": "Buscar arquivos",
@@ -111,10 +112,10 @@
   "title.Skills": "Habilidades",
   "title.Start a conversation in another folder": "Iniciar uma conversa em outra pasta",
   "title.Stop": "Parar",
+  "title.Storage": "Armazenamento",
   "title.Summarize context for the next request": "Resumir o contexto para a próxima solicitação",
   "title.System permissions": "Permissões do sistema",
   "title.Text Snippets": "Trechos de texto",
   "title.Web search": "Pesquisa na web",
-  "title.Your persistent Bot conversation, created on first use": "Sua conversa persistente com o Bot, criada no primeiro uso",
-  "title.Roles": "Papéis"
+  "title.Your persistent Bot conversation, created on first use": "Sua conversa persistente com o Bot, criada no primeiro uso"
 }

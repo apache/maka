@@ -84892,6 +84892,858 @@ export const contracts: {
           },
           resources: {},
         },
+        storageArchivedSessions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageArchivedSessionsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageArchivedSessionsOutput',
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageArchivedSessionRef',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['items'],
+            $defs: {
+              SettingsStorageArchivedSessionRef: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'revision'],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageCheckpoints: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCheckpointsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCheckpointsPage',
+            type: 'object',
+            properties: {
+              sharedStorage: {
+                type: 'boolean',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              orphanBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              orphanObjectCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              orphanSessionCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              activeOperationCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              sessions: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageCheckpointSessionItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'sharedStorage',
+              'totalBytes',
+              'orphanBytes',
+              'orphanObjectCount',
+              'orphanSessionCount',
+              'activeOperationCount',
+              'sessions',
+            ],
+            $defs: {
+              SettingsStorageCheckpointSessionItem: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  sessionTitle: {
+                    type: 'string',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  checkpointCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  referencedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reclaimableBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  latestModifiedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  active: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sessionId',
+                  'sessionTitle',
+                  'archived',
+                  'checkpointCount',
+                  'referencedBytes',
+                  'reclaimableBytes',
+                  'latestModifiedAtMs',
+                  'active',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageCleanup: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCleanupInput',
+            type: 'object',
+            properties: {
+              action: {
+                $ref: '#/$defs/SettingsStorageCleanupAction',
+              },
+            },
+            additionalProperties: false,
+            required: ['action'],
+            $defs: {
+              SettingsStorageCleanupAction: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'compact_database',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'reclaim_safe',
+                      },
+                      targets: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/SettingsStorageSafeTarget',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'targets'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remove_worktrees',
+                      },
+                      ids: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      allowDirtyIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'ids'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'purge_checkpoints',
+                      },
+                      sessionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionIds'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remove_orphan_plugin_dir',
+                      },
+                      dirName: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'dirName'],
+                  },
+                ],
+              },
+              SettingsStorageSafeTarget: {
+                type: 'string',
+                enum: [
+                  'database',
+                  'updates_cache',
+                  'orphan_checkpoints',
+                  'clean_worktrees',
+                  'orphan_plugin_data',
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCleanupResult',
+            type: 'object',
+            properties: {
+              reclaimedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              removedItems: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              skippedItems: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['reclaimedBytes', 'removedItems', 'skippedItems'],
+          },
+          resources: {},
+        },
+        storageOverview: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageOverviewRead',
+            type: 'object',
+            properties: {
+              waitForDbstat: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageOverview',
+            type: 'object',
+            properties: {
+              stateRootPath: {
+                type: 'string',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              reclaimableSafeBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              categories: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageCategory',
+                },
+              },
+              details: {
+                $ref: '#/$defs/SettingsStorageOverviewDetails',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'stateRootPath',
+              'totalBytes',
+              'reclaimableSafeBytes',
+              'categories',
+              'details',
+            ],
+            $defs: {
+              SettingsStorageCategory: {
+                type: 'object',
+                properties: {
+                  id: {
+                    $ref: '#/$defs/SettingsStorageCategoryId',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reclaimableBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  itemCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  secondaryCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  warning: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'bytes',
+                  'reclaimableBytes',
+                  'itemCount',
+                  'secondaryCount',
+                  'warning',
+                ],
+              },
+              SettingsStorageCategoryId: {
+                type: 'string',
+                enum: [
+                  'conversations',
+                  'worktrees',
+                  'checkpoints',
+                  'search_memory',
+                  'plugins',
+                  'system',
+                ],
+              },
+              SettingsStorageOverviewDetails: {
+                type: 'object',
+                properties: {
+                  artifactBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  importedSnapshotBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  sharedContentBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  searchIndexBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  memoryBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  memoryEntryCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  databaseBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  databaseWalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  databaseFreelistBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  pendingContentReleases: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  dbstatAvailable: {
+                    type: 'boolean',
+                  },
+                  dbstatPending: {
+                    type: 'boolean',
+                  },
+                  configBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  clientStateBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatesCacheBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatesCacheFiles: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointOrphanBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointOrphanObjects: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointOrphanSessions: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointActiveOperations: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  worktreeOrphanCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  plugins: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SettingsStoragePluginItem',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'artifactBytes',
+                  'importedSnapshotBytes',
+                  'sharedContentBytes',
+                  'searchIndexBytes',
+                  'memoryBytes',
+                  'memoryEntryCount',
+                  'databaseBytes',
+                  'databaseWalBytes',
+                  'databaseFreelistBytes',
+                  'pendingContentReleases',
+                  'dbstatAvailable',
+                  'dbstatPending',
+                  'configBytes',
+                  'clientStateBytes',
+                  'updatesCacheBytes',
+                  'updatesCacheFiles',
+                  'checkpointOrphanBytes',
+                  'checkpointOrphanObjects',
+                  'checkpointOrphanSessions',
+                  'checkpointActiveOperations',
+                  'worktreeOrphanCount',
+                  'plugins',
+                ],
+              },
+              SettingsStoragePluginItem: {
+                type: 'object',
+                properties: {
+                  packageId: {
+                    type: 'string',
+                  },
+                  installed: {
+                    type: 'boolean',
+                  },
+                  active: {
+                    type: 'boolean',
+                  },
+                  versions: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  packageBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  kvBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  dirBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  orphaned: {
+                    type: 'boolean',
+                  },
+                  dirName: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'packageId',
+                  'installed',
+                  'active',
+                  'versions',
+                  'packageBytes',
+                  'kvBytes',
+                  'dirBytes',
+                  'totalBytes',
+                  'orphaned',
+                  'dirName',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageSessions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageSessionsRead',
+            type: 'object',
+            properties: {
+              filter: {
+                $ref: '#/$defs/SettingsStorageSessionFilter',
+              },
+              query: {
+                type: 'string',
+                default: '',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+                default: 0,
+              },
+              limit: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+                default: 0,
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              SettingsStorageSessionFilter: {
+                type: 'string',
+                enum: ['all', 'archived', 'media', 'imported'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageSessionsPage',
+            type: 'object',
+            properties: {
+              totalCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              filteredCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              archivedCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              archivedReclaimableBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageSessionItem',
+                },
+              },
+              hasMore: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'totalCount',
+              'filteredCount',
+              'archivedCount',
+              'archivedReclaimableBytes',
+              'items',
+              'hasMore',
+            ],
+            $defs: {
+              SettingsStorageSessionItem: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  kind: {
+                    type: 'string',
+                  },
+                  workspacePath: {
+                    type: ['string', 'null'],
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  imported: {
+                    type: 'boolean',
+                  },
+                  updatedAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  artifactCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  artifactBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  referencedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reclaimableBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sessionId',
+                  'revision',
+                  'title',
+                  'kind',
+                  'workspacePath',
+                  'archived',
+                  'pinned',
+                  'working',
+                  'imported',
+                  'updatedAtMs',
+                  'artifactCount',
+                  'artifactBytes',
+                  'referencedBytes',
+                  'reclaimableBytes',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageWorktrees: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageWorktreesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageWorktreesPage',
+            type: 'object',
+            properties: {
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              cleanReclaimableBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageWorktreeItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['totalBytes', 'cleanReclaimableBytes', 'items'],
+            $defs: {
+              SettingsStorageWorktreeItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                  },
+                  sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  sourcePath: {
+                    type: ['string', 'null'],
+                  },
+                  branch: {
+                    type: ['string', 'null'],
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  status: {
+                    $ref: '#/$defs/SettingsStorageWorktreeStatus',
+                  },
+                  gitState: {
+                    $ref: '#/$defs/SettingsStorageWorktreeGitState',
+                  },
+                  dirty: {
+                    type: 'boolean',
+                  },
+                  locked: {
+                    type: 'boolean',
+                  },
+                  removable: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'sessionId',
+                  'sessionTitle',
+                  'sourcePath',
+                  'branch',
+                  'bytes',
+                  'status',
+                  'gitState',
+                  'dirty',
+                  'locked',
+                  'removable',
+                ],
+              },
+              SettingsStorageWorktreeStatus: {
+                type: 'string',
+                enum: ['working', 'idle', 'orphan', 'retired'],
+              },
+              SettingsStorageWorktreeGitState: {
+                type: 'string',
+                enum: ['clean', 'dirty', 'unknown'],
+              },
+            },
+          },
+          resources: {},
+        },
         transcribeDictation: {
           mode: 'query',
           input: {

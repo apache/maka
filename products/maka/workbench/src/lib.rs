@@ -1059,55 +1059,40 @@ mod tests {
             nsh_testing::Headless::start(config).unwrap()
         };
 
-        // macOS desktop: general.search() includes microphone (English + Chinese), and
-        // revealTarget('microphone') routes directly into Settings > General > Dictation.
-        let mut mac_desktop = start(
-            nsh_core::platform::Os::MacOs,
-            nsh_core::platform::Idiom::Desktop,
-        );
-        mac_desktop
-            .wait_for("text:search-has-microphone:true")
-            .unwrap();
-        let keywords = mac_desktop
-            .screen()
-            .texts()
-            .into_iter()
-            .find(|text| text.starts_with("search-mic-keywords:"))
-            .unwrap_or_default()
-            .to_string();
-        assert!(
-            keywords.contains("Microphone"),
-            "missing English keyword: {keywords}"
-        );
-        assert!(
-            keywords.contains("麦克风"),
-            "missing Chinese keyword: {keywords}"
-        );
-        mac_desktop.wait_for("text:Dictation").unwrap();
-        // Search for "麦克风" in the real Settings search bar and confirm it routes via
-        // revealTarget('microphone') directly into Settings > General > Dictation.
-        mac_desktop
-            .type_text("label:Search settings", "麦克风")
-            .unwrap();
-        mac_desktop.press_key("enter").unwrap();
-        mac_desktop.wait_for("text:Enable dictation").unwrap();
-        mac_desktop.wait_for("text:Microphone").unwrap();
-        mac_desktop.wait_for("text:Follow system input").unwrap();
-
-        // Non-desktop macOS (terminal) and non-macOS platforms filter out microphone from general search.
+        use nsh_core::platform::{Idiom, Os};
+        for os in [Os::MacOs, Os::Windows] {
+            let mut desktop = start(os, Idiom::Desktop);
+            desktop.wait_for("text:search-has-microphone:true").unwrap();
+            let keywords = desktop
+                .screen()
+                .texts()
+                .into_iter()
+                .find(|text| text.starts_with("search-mic-keywords:"))
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                keywords.contains("Microphone"),
+                "missing English keyword: {keywords}"
+            );
+            assert!(
+                keywords.contains("麦克风"),
+                "missing Chinese keyword: {keywords}"
+            );
+            desktop.wait_for("text:Dictation").unwrap();
+            // Search for "麦克风" in the real Settings search bar and confirm it routes via
+            // revealTarget('microphone') directly into Settings > General > Dictation.
+            desktop
+                .type_text("label:Search settings", "麦克风")
+                .unwrap();
+            desktop.press_key("enter").unwrap();
+            desktop.wait_for("text:Enable dictation").unwrap();
+            desktop.wait_for("text:Microphone").unwrap();
+            desktop.wait_for("text:Follow system input").unwrap();
+        }
         for (os, idiom) in [
-            (
-                nsh_core::platform::Os::MacOs,
-                nsh_core::platform::Idiom::Terminal,
-            ),
-            (
-                nsh_core::platform::Os::Linux,
-                nsh_core::platform::Idiom::Desktop,
-            ),
-            (
-                nsh_core::platform::Os::Windows,
-                nsh_core::platform::Idiom::Desktop,
-            ),
+            (Os::MacOs, Idiom::Terminal),
+            (Os::Windows, Idiom::Terminal),
+            (Os::Linux, Idiom::Desktop),
         ] {
             let mut app = start(os, idiom);
             app.wait_for("text:search-has-microphone:false").unwrap();

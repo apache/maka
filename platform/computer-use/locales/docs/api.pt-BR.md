@@ -134,7 +134,7 @@ Prefira operações em Tab do navegador para sites: elas evitam foco na área de
 do ponteiro. Para entrada nativa de texto, prefira `typeText` ou `setValue`; o `paste` no macOS prefere entrega em segundo plano e só recorre à colagem em primeiro plano quando
 necessário. Menus nativos podem ativar sua janela. Algumas rotas de coordenadas podem mover o ponteiro
 do sistema; os metadados de entrega informam a rota real. Os métodos nativos
-`app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` e
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` e
 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` solicitam
 explicitamente uma rota em primeiro plano quando necessário (como mover barra de título, redimensionar
 ou arrastar para fora da janela); o padrão é `"background"`. Não repita uma entrada não verificada

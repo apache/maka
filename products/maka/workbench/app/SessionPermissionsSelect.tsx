@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { Button, PILL, quietFocusStyle, radius, stateLayer, textTooltip } from './ui';
+import { Button, PILL, radius, stateLayer, textTooltip } from './ui';
 import { inputAction, Scroll, signal, Text, View } from 'nsh';
 import { Popover } from 'nsh/base';
 import { windowSize } from 'nsh';
@@ -226,7 +226,6 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                   gap: 4,
                 }
           }
-          focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
           <If when={access()}>
@@ -273,7 +272,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                       change: { kind: 'access', value: access() },
                     })}
                     style={menuRowStyle()}
-                    focusStyle={menuRowHoverStyle()}
+                    focusVisibleStyle={menuRowHoverStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name={accessIcon[access()]} color={tone() ?? C.secondary} />
@@ -307,7 +306,7 @@ function PermissionsMenu(props: { owner: MenuOwner }) {
                 change: { kind: 'requests', value: !asking() },
               })}
               style={menuRowStyle()}
-              focusStyle={menuRowHoverStyle()}
+              focusVisibleStyle={menuRowHoverStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Icon name="approval" color={C.secondary} />

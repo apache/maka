@@ -3791,6 +3791,54 @@ export type SettingsConnectionUsageLimitsOutput_UsagePeriod =
       kind: 'monthly';
     };
 export type SettingsResolveModelInput_ModelOverride = Runtime.ModelOverride;
+export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
+  | {
+      kind: 'compact_database';
+    }
+  | {
+      kind: 'reclaim_safe';
+      targets: SettingsStorageCleanupInput_SettingsStorageSafeTarget[];
+    }
+  | {
+      kind: 'remove_worktrees';
+      ids: string[];
+      allowDirtyIds?: string[];
+    }
+  | {
+      kind: 'purge_checkpoints';
+      sessionIds: string[];
+    }
+  | {
+      kind: 'remove_orphan_plugin_dir';
+      dirName: string;
+    };
+export type SettingsStorageCleanupInput_SettingsStorageSafeTarget =
+  | 'database'
+  | 'updates_cache'
+  | 'orphan_checkpoints'
+  | 'clean_worktrees'
+  | 'orphan_plugin_data';
+export type SettingsStorageOverviewOutput_SettingsStorageCategoryId =
+  | 'conversations'
+  | 'worktrees'
+  | 'checkpoints'
+  | 'search_memory'
+  | 'plugins'
+  | 'system';
+export type SettingsStorageSessionsInput_SettingsStorageSessionFilter =
+  | 'all'
+  | 'archived'
+  | 'media'
+  | 'imported';
+export type SettingsStorageWorktreesOutput_SettingsStorageWorktreeStatus =
+  | 'working'
+  | 'idle'
+  | 'orphan'
+  | 'retired';
+export type SettingsStorageWorktreesOutput_SettingsStorageWorktreeGitState =
+  | 'clean'
+  | 'dirty'
+  | 'unknown';
 export type SettingsUpdateInput_Nullable_MapOf_ModelOverride = {
   [k: string]: SettingsUpdateInput_ModelOverride | undefined;
 } | null;
@@ -6652,6 +6700,76 @@ export interface ServiceMethods {
       input: Runtime.SetDefaultConnectionTargetInput;
       output: Runtime.CatalogMutationResult;
     };
+    storageArchivedSessions: {
+      mode: 'query';
+      input: {};
+      output: {
+        items: SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef[];
+      };
+    };
+    storageCheckpoints: {
+      mode: 'query';
+      input: {};
+      output: {
+        sharedStorage: boolean;
+        totalBytes: number;
+        orphanBytes: number;
+        orphanObjectCount: number;
+        orphanSessionCount: number;
+        activeOperationCount: number;
+        sessions: SettingsStorageCheckpointsOutput_SettingsStorageCheckpointSessionItem[];
+      };
+    };
+    storageCleanup: {
+      mode: 'mutation';
+      input: {
+        action: SettingsStorageCleanupInput_SettingsStorageCleanupAction;
+      };
+      output: {
+        reclaimedBytes: number;
+        removedItems: number;
+        skippedItems: number;
+      };
+    };
+    storageOverview: {
+      mode: 'query';
+      input: {
+        waitForDbstat?: boolean;
+      };
+      output: {
+        stateRootPath: string;
+        totalBytes: number;
+        reclaimableSafeBytes: number;
+        categories: SettingsStorageOverviewOutput_SettingsStorageCategory[];
+        details: SettingsStorageOverviewOutput_SettingsStorageOverviewDetails;
+      };
+    };
+    storageSessions: {
+      mode: 'query';
+      input: {
+        filter?: SettingsStorageSessionsInput_SettingsStorageSessionFilter;
+        query?: string;
+        offset?: number;
+        limit?: number;
+      };
+      output: {
+        totalCount: number;
+        filteredCount: number;
+        archivedCount: number;
+        archivedReclaimableBytes: number;
+        items: SettingsStorageSessionsOutput_SettingsStorageSessionItem[];
+        hasMore: boolean;
+      };
+    };
+    storageWorktrees: {
+      mode: 'query';
+      input: {};
+      output: {
+        totalBytes: number;
+        cleanReclaimableBytes: number;
+        items: SettingsStorageWorktreesOutput_SettingsStorageWorktreeItem[];
+      };
+    };
     transcribeDictation: {
       mode: 'query';
       input: {
@@ -9363,6 +9481,93 @@ export interface SettingsDictationConnectionsOutput_DictationConnection {
 export interface SettingsDictationConnectionsOutput_ConnectionVersionBasis {
   connectionId: string;
   revision: number;
+}
+export interface SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef {
+  sessionId: string;
+  revision: number;
+}
+export interface SettingsStorageCheckpointsOutput_SettingsStorageCheckpointSessionItem {
+  sessionId: string;
+  sessionTitle: string;
+  archived: boolean;
+  checkpointCount: number;
+  referencedBytes: number;
+  reclaimableBytes: number;
+  latestModifiedAtMs: number | null;
+  active: boolean;
+}
+export interface SettingsStorageOverviewOutput_SettingsStorageCategory {
+  id: SettingsStorageOverviewOutput_SettingsStorageCategoryId;
+  bytes: number;
+  reclaimableBytes: number;
+  itemCount: number;
+  secondaryCount: number;
+  warning: boolean;
+}
+export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
+  artifactBytes: number;
+  importedSnapshotBytes: number;
+  sharedContentBytes: number;
+  searchIndexBytes: number;
+  memoryBytes: number;
+  memoryEntryCount: number;
+  databaseBytes: number;
+  databaseWalBytes: number;
+  databaseFreelistBytes: number;
+  pendingContentReleases: number;
+  dbstatAvailable: boolean;
+  dbstatPending: boolean;
+  configBytes: number;
+  clientStateBytes: number;
+  updatesCacheBytes: number;
+  updatesCacheFiles: number;
+  checkpointOrphanBytes: number;
+  checkpointOrphanObjects: number;
+  checkpointOrphanSessions: number;
+  checkpointActiveOperations: number;
+  worktreeOrphanCount: number;
+  plugins: SettingsStorageOverviewOutput_SettingsStoragePluginItem[];
+}
+export interface SettingsStorageOverviewOutput_SettingsStoragePluginItem {
+  packageId: string;
+  installed: boolean;
+  active: boolean;
+  versions: number;
+  packageBytes: number;
+  kvBytes: number;
+  dirBytes: number;
+  totalBytes: number;
+  orphaned: boolean;
+  dirName: string | null;
+}
+export interface SettingsStorageSessionsOutput_SettingsStorageSessionItem {
+  sessionId: string;
+  revision: number;
+  title: string;
+  kind: string;
+  workspacePath: string | null;
+  archived: boolean;
+  pinned: boolean;
+  working: boolean;
+  imported: boolean;
+  updatedAtMs: number;
+  artifactCount: number;
+  artifactBytes: number;
+  referencedBytes: number;
+  reclaimableBytes: number;
+}
+export interface SettingsStorageWorktreesOutput_SettingsStorageWorktreeItem {
+  id: string;
+  sessionId: string | null;
+  sessionTitle: string | null;
+  sourcePath: string | null;
+  branch: string | null;
+  bytes: number;
+  status: SettingsStorageWorktreesOutput_SettingsStorageWorktreeStatus;
+  gitState: SettingsStorageWorktreesOutput_SettingsStorageWorktreeGitState;
+  dirty: boolean;
+  locked: boolean;
+  removable: boolean;
 }
 export interface SettingsUpdateInput_ConnectionVersionBasis {
   connectionId: string;

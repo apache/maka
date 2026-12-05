@@ -83,6 +83,15 @@ const definitions: Record<string, readonly (readonly [string, MessageKey, string
     ['proxy-host', 'Proxy host', '代理主机'],
     ['proxy-port', 'Proxy port', '代理端口'],
   ],
+  storage: [
+    ['storage', 'Storage', '存储 磁盘 空间 清理 cleanup disk space'],
+    ['conversations-media', 'Conversations & media', '会话 媒体 附件 归档'],
+    ['isolated-workspaces', 'Isolated workspaces', '工作区 worktree subagent'],
+    ['history-checkpoints', 'History checkpoints', '检查点 checkpoint 快照'],
+    ['search-memory', 'Search & memory', '搜索索引 记忆 recall memory'],
+    ['plugins-data', 'Plugins & data', '插件 数据 残留'],
+    ['system-cache', 'System & cache', '系统 缓存 数据库 compact vacuum 更新'],
+  ],
   'remote-access': [
     ['connected-relays', 'Connected relays', '已连接的中继'],
     ['configuration', 'Configuration', '配置'],

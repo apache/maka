@@ -73,6 +73,10 @@ enum Command {
     Sandbox(crate::sandbox::Command),
     /// Check for and install updates on this build's release channel.
     Update(crate::update::Args),
+    /// Register this installation's CLI symlink and shell PATH entry (used by installers).
+    #[cfg(unix)]
+    #[command(hide = true, name = "install-cli-path")]
+    InstallCliPath,
 }
 
 #[derive(Subcommand)]
@@ -330,6 +334,21 @@ impl Cli {
                 Ok(())
             }),
             Command::Update(args) => command_exit(args.run()),
+            #[cfg(unix)]
+            Command::InstallCliPath => command_exit(async move {
+                let exe = std::env::current_exe()?;
+                let path_env = std::env::var_os("PATH");
+                let report =
+                    maka_updater::cli_path::register_for_installer(&exe, path_env.as_deref())?;
+                let (stdout, stderr) = maka_updater::cli_path::format_installer_summary(&report);
+                if let Some(message) = stdout {
+                    println!("{message}");
+                }
+                if let Some(message) = stderr {
+                    eprintln!("{message}");
+                }
+                Ok(())
+            }),
         }
     }
 }
