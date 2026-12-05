@@ -476,6 +476,7 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
                                 singleton: true,
                                 launchpad: false,
                                 schemes: Vec::new(),
+                                extensions: Vec::new(),
                             },
                         ),
                     ]),

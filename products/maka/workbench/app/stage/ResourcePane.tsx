@@ -28,36 +28,22 @@ import {
   View,
   type ViewRef,
 } from 'nsh';
-import { ChangesStudio } from '../../../../products/maka/workbench/app/ChangesStudio';
-import { hasOpenModalSurface } from '../../../../products/maka/workbench/app/ModalDialog';
-import {
-  inlineTitleBar,
-  PANEL_HEADER_HEIGHT,
-  windowDrag,
-} from '../../../../products/maka/workbench/app/chrome';
-import { CurrentDiff } from '../../../../products/maka/workbench/app/CurrentDiff';
-import { CurrentFile } from '../../../../products/maka/workbench/app/CurrentFile';
-import { RegionEmptyError } from '../../../../products/maka/workbench/app/Feedback';
-import { Icon } from '../../../../products/maka/workbench/app/Icon';
-import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
-import {
-  PreviewImageCanvas,
-  ImageViewerButton,
-  type OpenImageViewer,
-} from '../../../../products/maka/workbench/app/ImageViewer';
-import { tr } from '../../../../products/maka/workbench/app/locale';
-import { PullRequestTab } from '../../../../products/maka/workbench/app/PullRequestTab';
-import {
-  ReviewBatchBar,
-  SymbolLocationsDrawer,
-} from '../../../../products/maka/workbench/app/ReviewComposer';
-import { basenameLabel } from '../../../../products/maka/workbench/app/reviewState';
-import { StageLaunchpad } from '../../../../products/maka/workbench/app/StageLaunchpad';
-import { Terminal } from '../../../../products/maka/workbench/app/Terminal';
-import {
-  AgentTerminals,
-  PersonalTerminals,
-} from '../../../../products/maka/workbench/app/Terminals';
+import { ChangesStudio } from '../ChangesStudio';
+import { hasOpenModalSurface } from '../ModalDialog';
+import { inlineTitleBar, PANEL_HEADER_HEIGHT, windowDrag } from '../chrome';
+import { CurrentDiff } from '../CurrentDiff';
+import { CurrentFile } from '../CurrentFile';
+import { RegionEmptyError } from '../Feedback';
+import { Icon } from '../Icon';
+import type { ImagePreview } from '../ImageThumbnail';
+import { PreviewImageCanvas, ImageViewerButton, type OpenImageViewer } from '../ImageViewer';
+import { tr } from '../locale';
+import { PullRequestTab } from '../PullRequestTab';
+import { ReviewBatchBar, SymbolLocationsDrawer } from '../ReviewComposer';
+import { basenameLabel } from '../reviewState';
+import { StageLaunchpad } from '../StageLaunchpad';
+import { Terminal } from '../Terminal';
+import { AgentTerminals, PersonalTerminals } from '../Terminals';
 import {
   Button,
   bodyTextStyle,
@@ -76,10 +62,41 @@ import {
   stateLayer,
   textTooltip,
   fontWeights,
-} from '../../../../products/maka/workbench/app/ui';
-import { WorkspaceFiles } from '../../../../products/maka/workbench/app/WorkspaceFiles';
-import type { WorkspaceFileTarget } from '../../../../products/maka/workbench/app/workspaceFileState';
+} from '../ui';
+import { WorkspaceFiles } from '../WorkspaceFiles';
+import type { WorkspaceFileTarget } from '../workspaceFileState';
 import type { Resources, StageSectionTab } from './resources';
+
+/** Bind Stage plugin shortcuts once for any host surface (Conversations or Rooms). */
+export function bindStageShortcuts(
+  runtime:
+    | {
+        stages(): readonly import('../../../../../packages/plugin-sdk/src/index.js').UiContributionRef[];
+      }
+    | undefined,
+  resources: Pick<Resources, 'openPluginStage'>,
+  options?: { active?: () => boolean; sessionId?: () => string | null },
+) {
+  effect(() => {
+    if (!runtime) return;
+    const bindings: (() => void)[] = [];
+    for (const item of runtime.stages()) {
+      if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
+        bindings.push(
+          keymap.bind(item.declaration.shortcut, () => {
+            if (options?.active && !options.active()) return;
+            const sid = options?.sessionId ? options.sessionId() : undefined;
+            if (options?.sessionId && !sid) return;
+            resources.openPluginStage(item, sid ? { sessionId: sid } : undefined);
+          }),
+        );
+      }
+    }
+    cleanup(() => {
+      for (const unbind of bindings) unbind();
+    });
+  });
+}
 
 export function ResourcePane(props: { resources: Resources; docked: boolean }) {
   const resources = props.resources;
@@ -762,20 +779,16 @@ export function ResourcePane(props: { resources: Resources; docked: boolean }) {
                         void resources.openLink(tabSessionId, target, () => false);
                         return true;
                       }
-                      if (
-                        target.target.id === '__raw-file__' &&
-                        target.params &&
-                        typeof target.params === 'object' &&
-                        'fileTarget' in target.params
-                      ) {
-                        resources.openFileRaw(
-                          (target.params as { fileTarget: WorkspaceFileTarget }).fileTarget,
-                          undefined,
-                          tabSessionId,
-                        );
-                        return true;
-                      }
                       return resources.openStageRoute(target, tabSessionId);
+                    },
+                    openRawFile(fileTarget) {
+                      if (!fileTarget || typeof fileTarget !== 'object') return false;
+                      resources.openFileRaw(
+                        fileTarget as WorkspaceFileTarget,
+                        undefined,
+                        tabSessionId,
+                      );
+                      return true;
                     },
                     close() {
                       void resources.closeTab({

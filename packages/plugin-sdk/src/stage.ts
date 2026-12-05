@@ -32,6 +32,12 @@ export interface StageRoute {
   readonly params?: unknown;
 }
 
+/** Standard params passed when a Stage plugin claims a workspace file extension via `extensions`. */
+export interface StageFileRouteParams {
+  readonly kind: 'file';
+  readonly fileTarget: unknown;
+}
+
 export interface StageTabMeta {
   readonly title: string;
   readonly icon?: string;
@@ -45,7 +51,7 @@ export interface StageActiveContext {
   readonly id: string;
   readonly title: string;
   readonly scope?: string;
-  readonly revision?: number;
+  readonly revision?: string | number;
   readonly uri?: string;
   readonly selection?: string;
 }
@@ -61,6 +67,7 @@ export interface StageSearchItem {
 export interface StageHandle<Element = unknown> {
   setTabMeta(meta: StageTabMeta): void;
   open(target: StageRoute | string): boolean;
+  openRawFile?(fileTarget: unknown): boolean;
   close(): void;
   prompt(input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' }): boolean;
   openOverlay(render: (close: () => void) => Element): () => void;

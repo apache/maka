@@ -161,6 +161,7 @@ const services = Object.fromEntries(
     'deploymentManager',
     'terminal',
     'skillLibrary',
+    'notes',
     'workspaceComputer',
     'workspaceWeb',
   ].map((service) => [

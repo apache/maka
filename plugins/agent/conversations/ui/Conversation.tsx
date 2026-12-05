@@ -237,7 +237,8 @@ import {
   quoteBotMessage,
   reportedImageSession,
 } from '../../../../products/maka/workbench/app/botTranscriptCore';
-import type { QuoteRef } from '../../../../packages/plugin-sdk/src/index.js';
+import type { QuoteRef, StageActiveContext } from '../../../../packages/plugin-sdk/src/index.js';
+import { stageActiveContextQuote } from '../../../../products/maka/workbench/app/stage/resources';
 import type { SideQuestionRequest } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import {
   sideAnchor,
@@ -454,6 +455,7 @@ type ConversationProps = {
   files?(): void;
   changes?(): void;
   stage?(): { open: boolean; toggle(): void } | undefined;
+  activeStageContext?(): StageActiveContext | null;
   activeWorktree?(): string | null;
   selectWorktree?(worktreePath: string | null): void;
   sources?(): readonly WorkspaceSourceItem[];
@@ -4142,7 +4144,14 @@ export function Conversation(props: ConversationProps) {
         targetBackend = capturedBackend;
       }
       const selected = sendSelection(delivery, targetBackend);
-      const edit = { text, quotes: capturedQuotes, ...attachments.snapshot() };
+      const stageQuote = first
+        ? null
+        : stageActiveContextQuote(props.activeStageContext?.() ?? null, text, capturedQuotes);
+      const effectiveQuotes =
+        stageQuote && capturedQuotes.length < DRAFT_QUOTE_LIMIT
+          ? [...capturedQuotes, stageQuote]
+          : capturedQuotes;
+      const edit = { text, quotes: effectiveQuotes, ...attachments.snapshot() };
       const frozen: FrozenSend = {
         id: `draft-send-${++sendSequence}`,
         text,

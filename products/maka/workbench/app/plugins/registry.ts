@@ -165,6 +165,22 @@ export function createPlugins(application = nativeHost) {
         ),
       ),
   );
+  const stageByExtension = computed(
+    () =>
+      new Map(
+        stages().flatMap((item) =>
+          item.declaration.kind === 'stage'
+            ? (item.declaration.extensions ?? []).map((ext) => [ext.toLowerCase(), item] as const)
+            : [],
+        ),
+      ),
+  );
+  const resolveExtension = (pathOrExt: string): string | null => {
+    const clean = pathOrExt.trim().split(/[?#]/)[0] ?? '';
+    const dot = clean.lastIndexOf('.');
+    if (dot < 0 || dot < clean.lastIndexOf('/') || dot < clean.lastIndexOf('\\')) return null;
+    return clean.slice(dot).toLowerCase();
+  };
   const settings = computed(() =>
     contributions().filter((item) => item.declaration.kind === 'settings'),
   );
@@ -574,6 +590,10 @@ export function createPlugins(application = nativeHost) {
     contributions,
     stages,
     stageForScheme: (scheme: string) => stageByScheme().get(scheme.toLowerCase()),
+    stageForExtension: (pathOrExt: string) => {
+      const ext = resolveExtension(pathOrExt);
+      return ext ? stageByExtension().get(ext) : undefined;
+    },
     settings,
     renderer: (presentation) => (presentation == null ? undefined : renderers().get(presentation)),
     view,

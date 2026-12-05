@@ -38,28 +38,24 @@ import type {
   UiRuntime,
   UiText,
   WorkspacePath,
-} from '../../../../packages/plugin-sdk/src/index.js';
+} from '../../../../../packages/plugin-sdk/src/index.js';
 import type {
   WorkspaceFocusTarget,
   WorkspacePullRequestTarget,
   WorkspaceSourceItem,
-} from '../../../../packages/plugin-sdk/src/workspace-view.js';
+} from '../../../../../packages/plugin-sdk/src/workspace-view.js';
 import {
   createCurrentDiff,
   currentDiffTargetKey,
   type CurrentDiffModel,
   type CurrentDiffTarget,
-} from '../../../../products/maka/workbench/app/currentDiffState';
-import {
-  createCurrentFile,
-  type CurrentFileModel,
-  type FileCodeNavigation,
-} from '../../../../products/maka/workbench/app/CurrentFile';
-import type { DiffReviewBridge } from '../../../../products/maka/workbench/app/CurrentDiff';
-import type { Host } from '../../../../products/maka/workbench/app/host';
-import type { ImagePreview } from '../../../../products/maka/workbench/app/ImageThumbnail';
-import type { ViewerImage } from '../../../../products/maka/workbench/app/ImageViewer';
-import { tr } from '../../../../products/maka/workbench/app/locale';
+} from '../currentDiffState';
+import { createCurrentFile, type CurrentFileModel, type FileCodeNavigation } from '../CurrentFile';
+import type { DiffReviewBridge } from '../CurrentDiff';
+import type { Host } from '../host';
+import type { ImagePreview } from '../ImageThumbnail';
+import type { ViewerImage } from '../ImageViewer';
+import { tr } from '../locale';
 import {
   type CodeDefinitionResult as AgentCodeDefinitionResult,
   type CodeHoverResult as AgentCodeHoverResult,
@@ -70,15 +66,10 @@ import {
   type GitHubReplyCommentResult,
   parentPathOf,
   type ReviewNote,
-} from '../../../../products/maka/workbench/app/reviewState';
-import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
-import {
-  completed,
-  createTerminals,
-  type TerminalModel,
-  terminalRunning,
-} from '../../../../products/maka/workbench/app/terminalState';
-import { errorText, UiError } from '../../../../products/maka/workbench/app/text';
+} from '../reviewState';
+import { settingsValue } from '../settingsOperations';
+import { completed, createTerminals, type TerminalModel, terminalRunning } from '../terminalState';
+import { errorText, UiError } from '../text';
 import {
   createWorkspaceFiles,
   externalBasename,
@@ -86,7 +77,7 @@ import {
   isWorkspacePath,
   type WorkspaceFileAnchor,
   type WorkspaceFileTarget,
-} from '../../../../products/maka/workbench/app/workspaceFileState';
+} from '../workspaceFileState';
 
 export type ResourceSection = 'launchpad' | 'files' | 'changes' | 'terminals' | 'agent-terminals';
 
@@ -465,15 +456,17 @@ export function createResources(
     displaySession = target.sessionId,
   ) => {
     if (!admits(displaySession)) return;
-    // Unify workspace .md files into the Notes live-document Stage editor when available
+    // Dispatch workspace files to any registered Stage claiming their file extension
     // (unless an explicit line anchor jump was requested for code review).
-    const notesStage = options.runtime?.stageForScheme('note');
-    if (notesStage && isMarkdownPath(target.title) && !target.anchor) {
-      const tabKey = 'md:' + target.sessionId + ':' + filePathKey(target.path);
+    const stageForExt = !target.anchor
+      ? options.runtime?.stageForExtension?.(target.title)
+      : undefined;
+    if (stageForExt) {
+      const tabKey = 'file-stage:' + target.sessionId + ':' + filePathKey(target.path);
       if (
-        openPluginStage(notesStage, {
+        openPluginStage(stageForExt, {
           tabKey,
-          params: { kind: 'workspace-markdown', fileTarget: target },
+          params: { kind: 'file', fileTarget: target },
           sessionId: displaySession,
         })
       ) {
@@ -1296,4 +1289,37 @@ export function createResources(
     },
   };
 }
+/** Build a lightweight QuoteRef pointer for the active Stage tab when sending an Agent turn. */
+export function stageActiveContextQuote(
+  ctx: StageActiveContext | null | undefined,
+  promptText: string,
+  existingQuotes: readonly QuoteRef[],
+): QuoteRef | null {
+  if (!ctx || !promptText.trim()) return null;
+  const uri = ctx.uri?.trim();
+  const title = ctx.title.trim();
+  if (!uri && !title) return null;
+  if (
+    existingQuotes.some((q) => {
+      const hay = `${q.label ?? ''} ${q.text}`;
+      return (uri && hay.includes(uri)) || (title && q.label?.includes(title));
+    })
+  ) {
+    return null;
+  }
+  const meta = [
+    uri ? `URI: ${uri}` : null,
+    ctx.scope ? `Scope: ${ctx.scope}` : null,
+    ctx.revision !== undefined ? `Revision: ${ctx.revision}` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+  const excerpt = ctx.selection?.trim().slice(0, 320);
+  const text = excerpt ? (meta ? `${meta}\n\n${excerpt}` : excerpt) : meta || title;
+  return {
+    label: `Active Stage · ${title || uri}`,
+    text,
+  };
+}
+
 export type Resources = ReturnType<typeof createResources>;

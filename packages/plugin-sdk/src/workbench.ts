@@ -189,6 +189,7 @@ export interface UiRuntime<Element = unknown> {
   contributions(): readonly UiContributionRef[];
   stages(): readonly UiContributionRef[];
   stageForScheme(scheme: string): UiContributionRef | undefined;
+  stageForExtension?(pathOrExt: string): UiContributionRef | undefined;
   settings(): readonly UiContributionRef[];
   settingsSearch?(page: UiContributionRef): readonly SettingsSearchItem[];
   renderer(presentation: string | null | undefined): UiContributionRef | undefined;

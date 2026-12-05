@@ -17,7 +17,20 @@
  * under the License.
  */
 
-import type { RichNodeJSON } from 'nsh/base';
+/**
+ * Lossless Markdown <-> ProseMirror JSON codec for Maka Notes live blocks,
+ * YAML frontmatter (inline and multi-line lists), [[WikiLinks]], outline
+ * extraction with document positions, and block diff highlights.
+ */
+
+export type NoteStatus = 'todo' | 'in-progress' | 'done';
+
+export interface NoteFrontmatterMeta {
+  title?: string;
+  status: NoteStatus;
+  tags: string[];
+  priority?: string;
+}
 
 export interface VideoMarker {
   time: number;
@@ -27,6 +40,7 @@ export interface VideoMarker {
 export interface VideoBlockData {
   src: string;
   title?: string;
+  poster?: string;
   markers: VideoMarker[];
 }
 
@@ -57,117 +71,153 @@ export interface WebEmbedBlockData {
   title?: string;
 }
 
-export type NoteStatus = 'todo' | 'in-progress' | 'done';
+export interface RichDocNode {
+  type: string;
+  attrs?: Record<string, unknown>;
+  content?: RichDocNode[];
+  marks?: { type: string; attrs?: Record<string, unknown> }[];
+  text?: string;
+}
 
-export interface NoteFrontmatterMeta {
-  title?: string;
-  status: NoteStatus;
-  tags: string[];
-  priority?: string;
+export interface SplitFrontmatterResult {
+  frontmatter: string;
+  body: string;
 }
 
 export interface OutlineHeading {
   level: number;
   text: string;
   index: number;
+  /** ProseMirror document position inside the heading so clicking jumps directly to it. */
+  pos: number;
 }
 
-export interface SplitFrontmatter {
-  frontmatter: string | null;
-  body: string;
+export interface DiffHighlightRange {
+  from: number;
+  to: number;
+  kind: 'modified' | 'removed';
 }
 
-const FRONTMATTER_RE = /^(---\r?\n[\s\S]*?\r?\n---\r?\n?)/;
+export interface DiffSummary {
+  addedLines: number;
+  removedLines: number;
+  changedBlocks: number;
+  highlights: DiffHighlightRange[];
+}
 
-export function splitFrontmatter(raw: string): SplitFrontmatter {
-  const match = FRONTMATTER_RE.exec(raw);
-  if (!match) return { frontmatter: null, body: raw };
+const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const EMPTY_FRONTMATTER_RE = /^---\r?\n---(?:\r?\n|$)/;
+
+/** Separate leading YAML frontmatter so ProseMirror never mangles metadata. */
+export function splitFrontmatter(markdown: string): SplitFrontmatterResult {
+  const normalized = markdown.replace(/^\uFEFF/, '');
+  const emptyMatch = EMPTY_FRONTMATTER_RE.exec(normalized);
+  if (emptyMatch) {
+    return {
+      frontmatter: emptyMatch[0],
+      body: normalized.slice(emptyMatch[0].length),
+    };
+  }
+  const match = FRONTMATTER_RE.exec(normalized);
+  if (!match) return { frontmatter: '', body: normalized };
   return {
-    frontmatter: match[1],
-    body: raw.slice(match[1].length),
+    frontmatter: match[0],
+    body: normalized.slice(match[0].length),
   };
 }
 
-export function joinFrontmatter(frontmatter: string | null, body: string): string {
+export function joinFrontmatter(frontmatter: string, body: string): string {
   if (!frontmatter) return body;
-  const sep = frontmatter.endsWith('\n') ? '' : '\n';
-  return frontmatter + sep + body;
+  const fm = frontmatter.endsWith('\n') ? frontmatter : `${frontmatter}\n`;
+  return `${fm}${body}`;
 }
 
-export function parseFrontmatterMeta(raw: string): NoteFrontmatterMeta {
-  const { frontmatter } = splitFrontmatter(raw);
+/** Parse status, tags (both inline `[a, b]` and multi-line YAML lists), and priority from YAML frontmatter. */
+export function parseFrontmatterMeta(markdown: string): NoteFrontmatterMeta {
+  const { frontmatter } = splitFrontmatter(markdown);
   const meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
   if (!frontmatter) return meta;
+  const inner = frontmatter.replace(/^---\r?\n/, '').replace(/\r?\n?---\r?\n?$/, '');
 
-  const titleMatch = /^title:\s*["']?(.+?)["']?\s*$/m.exec(frontmatter);
-  if (titleMatch?.[1]?.trim()) meta.title = titleMatch[1].trim();
-
-  const statusMatch = /^status:\s*["']?([a-zA-Z_-]+)["']?\s*$/m.exec(frontmatter);
-  const rawStatus = statusMatch?.[1]?.toLowerCase();
-  if (rawStatus === 'done' || rawStatus === 'completed') meta.status = 'done';
-  else if (rawStatus === 'in-progress' || rawStatus === 'in_progress' || rawStatus === 'doing') {
-    meta.status = 'in-progress';
-  }
-
-  const priorityMatch = /^priority:\s*["']?(.+?)["']?\s*$/m.exec(frontmatter);
-  if (priorityMatch?.[1]?.trim()) meta.priority = priorityMatch[1].trim();
-
-  const tagsMatch = /^tags:\s*\[([^\]]*)\]\s*$/m.exec(frontmatter);
-  if (tagsMatch?.[1]) {
-    meta.tags = tagsMatch[1]
-      .split(',')
-      .map((t) => t.trim().replace(/^["']|["']$/g, ''))
-      .filter(Boolean);
+  const lines = inner.split(/\r?\n/);
+  let inTagsList = false;
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (inTagsList) {
+      if (trimmed.startsWith('- ')) {
+        const clean = trimmed
+          .slice(2)
+          .trim()
+          .replace(/^["']|["']$/g, '');
+        if (clean) meta.tags.push(clean);
+        continue;
+      }
+      if (trimmed !== '') inTagsList = false;
+    }
+    const colon = trimmed.indexOf(':');
+    if (colon <= 0) continue;
+    const key = trimmed.slice(0, colon).trim().toLowerCase();
+    const val = trimmed.slice(colon + 1).trim();
+    if (key === 'title') {
+      const clean = val.replace(/^["']|["']$/g, '').trim();
+      if (clean) meta.title = clean;
+    } else if (key === 'status') {
+      const lower = val
+        .replace(/^["']|["']$/g, '')
+        .trim()
+        .toLowerCase();
+      if (lower === 'done' || lower === 'completed' || lower === 'complete') meta.status = 'done';
+      else if (
+        lower === 'in-progress' ||
+        lower === 'in_progress' ||
+        lower === 'in progress' ||
+        lower === 'doing' ||
+        lower === 'active'
+      ) {
+        meta.status = 'in-progress';
+      } else {
+        meta.status = 'todo';
+      }
+    } else if (key === 'priority') {
+      const clean = val.replace(/^["']|["']$/g, '').trim();
+      if (clean) meta.priority = clean;
+    } else if (key === 'tags') {
+      if (!val) {
+        inTagsList = true;
+      } else if (val.startsWith('[') && val.endsWith(']')) {
+        meta.tags.push(
+          ...val
+            .slice(1, -1)
+            .split(',')
+            .map((t) => t.trim().replace(/^["']|["']$/g, ''))
+            .filter(Boolean),
+        );
+      } else {
+        const clean = val.replace(/^["']|["']$/g, '').trim();
+        if (clean) meta.tags.push(clean);
+      }
+    }
   }
   return meta;
 }
 
-export function updateFrontmatterStatus(raw: string, nextStatus: NoteStatus): string {
-  const { frontmatter, body } = splitFrontmatter(raw);
-  if (!frontmatter) {
-    return `---\nstatus: ${nextStatus}\n---\n${body}`;
-  }
-  if (/^status:/m.test(frontmatter)) {
-    return joinFrontmatter(frontmatter.replace(/^status:.*$/m, `status: ${nextStatus}`), body);
-  }
-  const updated = frontmatter.replace(/\r?\n---\r?\n?$/, `\nstatus: ${nextStatus}\n---\n`);
-  return joinFrontmatter(updated, body);
-}
-
-/**
- * Extract a clean document title, skipping YAML frontmatter and fenced code blocks
- * so live blocks (e.g. maka-spec) never leak into tab or list titles.
- */
-export function extractDocumentTitle(markdown: string, fallback: string): string {
+/** Update or insert `status:` inside YAML frontmatter without disturbing body or empty frontmatter. */
+export function updateFrontmatterStatus(markdown: string, nextStatus: NoteStatus): string {
   const { frontmatter, body } = splitFrontmatter(markdown);
-  if (frontmatter) {
-    const fmTitle = /^title:\s*["']?(.+?)["']?\s*$/m.exec(frontmatter);
-    if (fmTitle?.[1]?.trim()) return fmTitle[1].trim();
+  if (!frontmatter) {
+    return `---\nstatus: ${nextStatus}\n---\n\n${body}`;
   }
-
-  let inFence = false;
-  let firstProse: string | null = null;
-  for (const rawLine of body.split(/\r?\n/)) {
-    const trimmed = rawLine.trim();
-    if (trimmed.startsWith('```') || trimmed.startsWith('~~~')) {
-      inFence = !inFence;
-      continue;
-    }
-    if (inFence || !trimmed) continue;
-    const h1 = /^#\s+(.+)$/.exec(trimmed);
-    if (h1?.[1]?.trim()) return h1[1].trim().slice(0, 80);
-    if (!firstProse) {
-      const cleaned = trimmed
-        .replace(/^#+\s*/, '')
-        .replace(/^[-*+]\s+(?:\[[ xX]\]\s+)?/, '')
-        .trim();
-      if (cleaned) firstProse = cleaned.slice(0, 60);
-    }
+  if (/^status:\s*.*$/im.test(frontmatter)) {
+    const updated = frontmatter.replace(/^status:\s*.*$/im, `status: ${nextStatus}`);
+    return `${updated}${body}`;
   }
-  return firstProse || fallback;
+  const updated = EMPTY_FRONTMATTER_RE.test(frontmatter)
+    ? `---\nstatus: ${nextStatus}\n---\n`
+    : frontmatter.replace(/\r?\n---(\r?\n|$)/, `\nstatus: ${nextStatus}\n---$1`);
+  return `${updated}${body}`;
 }
 
-/** Extract unique [[Wiki Link]] target names outside fenced code blocks. */
+/** Extract all unique [[WikiLink]] target names from a Markdown document (skipping fenced blocks). */
 export function extractWikiLinks(markdown: string): string[] {
   const { body } = splitFrontmatter(markdown);
   const found = new Set<string>();
@@ -179,327 +229,525 @@ export function extractWikiLinks(markdown: string): string[] {
       continue;
     }
     if (inFence) continue;
-    const re = /\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g;
+    const re = /\[\[([^\]|\r\n]+?)(?:\|[^\]\r\n]+?)?\]\]/g;
     let match: RegExpExecArray | null;
     while ((match = re.exec(line)) !== null) {
-      const target = match[1]?.trim();
+      const target = match[1].trim();
       if (target) found.add(target);
     }
   }
   return [...found];
 }
 
-export function extractOutline(doc: RichNodeJSON): OutlineHeading[] {
-  const headings: OutlineHeading[] = [];
-  const walk = (node: RichNodeJSON) => {
-    if (node.type === 'heading') {
-      const level = typeof node.attrs?.level === 'number' ? node.attrs.level : 1;
-      const text = collectText(node).trim();
-      if (text) headings.push({ level, text, index: headings.length });
+/** Derive display title from frontmatter title, first heading, or first non-fence text line. */
+export function extractDocumentTitle(markdown: string, fallback = 'Untitled'): string {
+  const meta = parseFrontmatterMeta(markdown);
+  if (meta.title) return meta.title;
+  const { body } = splitFrontmatter(markdown);
+  let inFence = false;
+  let firstPlain = '';
+  for (const rawLine of body.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (line.startsWith('```') || line.startsWith('~~~')) {
+      inFence = !inFence;
+      continue;
     }
-    if (Array.isArray(node.content)) {
-      for (const child of node.content) walk(child);
-    }
-  };
-  walk(doc);
-  return headings;
-}
-
-function collectText(node: RichNodeJSON): string {
-  if (typeof node.text === 'string') return node.text;
-  if (!Array.isArray(node.content)) return '';
-  return node.content.map(collectText).join('');
-}
-
-export function parseVideoData(raw: string): VideoBlockData {
-  try {
-    const parsed = JSON.parse(raw) as Partial<VideoBlockData>;
-    const markers = Array.isArray(parsed.markers)
-      ? parsed.markers
-          .filter(
-            (m): m is VideoMarker =>
-              typeof m === 'object' &&
-              m !== null &&
-              typeof m.time === 'number' &&
-              Number.isFinite(m.time) &&
-              typeof m.label === 'string',
-          )
-          .sort((a, b) => a.time - b.time)
-      : [];
-    return {
-      src: typeof parsed.src === 'string' ? parsed.src : '',
-      title: typeof parsed.title === 'string' ? parsed.title : undefined,
-      markers,
-    };
-  } catch {
-    return { src: raw.trim(), markers: [] };
+    if (inFence || !line) continue;
+    const heading = /^#{1,6}\s+(.+)$/.exec(line);
+    if (heading) return heading[1].trim().slice(0, 80);
+    if (!firstPlain) firstPlain = line.slice(0, 80);
   }
-}
-
-export function parseCalloutData(raw: string): CalloutBlockData {
-  try {
-    const parsed = JSON.parse(raw) as Partial<CalloutBlockData>;
-    const tone = parsed.tone === 'warning' || parsed.tone === 'success' ? parsed.tone : 'info';
-    return { tone, text: typeof parsed.text === 'string' ? parsed.text : '' };
-  } catch {
-    return { tone: 'info', text: raw.trim() };
-  }
-}
-
-export function parseCodeRefData(raw: string): CodeRefBlockData {
-  try {
-    const parsed = JSON.parse(raw) as Partial<CodeRefBlockData>;
-    return {
-      path: typeof parsed.path === 'string' ? parsed.path : '',
-      startLine: typeof parsed.startLine === 'number' ? parsed.startLine : undefined,
-      endLine: typeof parsed.endLine === 'number' ? parsed.endLine : undefined,
-      label: typeof parsed.label === 'string' ? parsed.label : undefined,
-    };
-  } catch {
-    return { path: raw.trim() };
-  }
-}
-
-export function parseCanvasData(raw: string): CanvasBlockData {
-  try {
-    const parsed = JSON.parse(raw) as Partial<CanvasBlockData>;
-    const strokes = Array.isArray(parsed.strokes)
-      ? parsed.strokes.filter(
-          (s): s is CanvasStroke =>
-            typeof s === 'object' &&
-            s !== null &&
-            typeof s.color === 'string' &&
-            Array.isArray(s.points),
-        )
-      : [];
-    return {
-      title: typeof parsed.title === 'string' ? parsed.title : undefined,
-      strokes,
-    };
-  } catch {
-    return { strokes: [] };
-  }
-}
-
-export function parseWebEmbedData(raw: string): WebEmbedBlockData {
-  try {
-    const parsed = JSON.parse(raw) as Partial<WebEmbedBlockData>;
-    return {
-      url: typeof parsed.url === 'string' ? parsed.url : '',
-      title: typeof parsed.title === 'string' ? parsed.title : undefined,
-    };
-  } catch {
-    return { url: raw.trim() };
-  }
-}
-
-export function hydrateLiveBlocks(doc: RichNodeJSON): RichNodeJSON {
-  if (!Array.isArray(doc.content)) return doc;
-  let changed = false;
-  const content = doc.content.map((child) => {
-    if (child.type === 'codeBlock') {
-      const lang = typeof child.attrs?.language === 'string' ? child.attrs.language.trim() : '';
-      const raw = collectText(child);
-      if (lang === 'maka-video') {
-        changed = true;
-        const data = parseVideoData(raw);
-        return {
-          type: 'makaVideo',
-          attrs: {
-            src: data.src,
-            title: data.title ?? '',
-            markersJson: JSON.stringify(data.markers),
-          },
-        } satisfies RichNodeJSON;
-      }
-      if (lang === 'maka-spec') {
-        changed = true;
-        return {
-          type: 'makaSpec',
-          attrs: { source: raw },
-        } satisfies RichNodeJSON;
-      }
-      if (lang === 'maka-callout') {
-        changed = true;
-        const data = parseCalloutData(raw);
-        return {
-          type: 'makaCallout',
-          attrs: { tone: data.tone, text: data.text },
-        } satisfies RichNodeJSON;
-      }
-      if (lang === 'maka-code-ref') {
-        changed = true;
-        const data = parseCodeRefData(raw);
-        return {
-          type: 'makaCodeRef',
-          attrs: {
-            path: data.path,
-            startLine: data.startLine ?? 1,
-            endLine: data.endLine ?? 25,
-            label: data.label ?? '',
-          },
-        } satisfies RichNodeJSON;
-      }
-      if (lang === 'maka-canvas') {
-        changed = true;
-        const data = parseCanvasData(raw);
-        return {
-          type: 'makaCanvas',
-          attrs: {
-            title: data.title ?? '',
-            strokesJson: JSON.stringify(data.strokes),
-          },
-        } satisfies RichNodeJSON;
-      }
-      if (lang === 'maka-web') {
-        changed = true;
-        const data = parseWebEmbedData(raw);
-        return {
-          type: 'makaWeb',
-          attrs: {
-            url: data.url,
-            title: data.title ?? '',
-          },
-        } satisfies RichNodeJSON;
-      }
-    }
-    const next = hydrateLiveBlocks(child);
-    if (next !== child) changed = true;
-    return next;
-  });
-  return changed ? { ...doc, content } : doc;
-}
-
-export function dehydrateLiveBlocks(doc: RichNodeJSON): RichNodeJSON {
-  if (!Array.isArray(doc.content)) return doc;
-  let changed = false;
-  const content = doc.content.map((child) => {
-    if (child.type === 'makaVideo') {
-      changed = true;
-      const src = typeof child.attrs?.src === 'string' ? child.attrs.src : '';
-      const title = typeof child.attrs?.title === 'string' ? child.attrs.title : '';
-      const markersRaw =
-        typeof child.attrs?.markersJson === 'string' ? child.attrs.markersJson : '[]';
-      let markers: VideoMarker[] = [];
-      try {
-        markers = JSON.parse(markersRaw) as VideoMarker[];
-      } catch {
-        markers = [];
-      }
-      const payload = JSON.stringify(
-        { src, ...(title ? { title } : {}), ...(markers.length ? { markers } : {}) },
-        null,
-        2,
-      );
-      return {
-        type: 'codeBlock',
-        attrs: { language: 'maka-video' },
-        content: [{ type: 'text', text: payload }],
-      } satisfies RichNodeJSON;
-    }
-    if (child.type === 'makaSpec') {
-      changed = true;
-      const source = typeof child.attrs?.source === 'string' ? child.attrs.source : '{}';
-      return {
-        type: 'codeBlock',
-        attrs: { language: 'maka-spec' },
-        content: [{ type: 'text', text: source }],
-      } satisfies RichNodeJSON;
-    }
-    if (child.type === 'makaCallout') {
-      changed = true;
-      const tone = typeof child.attrs?.tone === 'string' ? child.attrs.tone : 'info';
-      const text = typeof child.attrs?.text === 'string' ? child.attrs.text : '';
-      return {
-        type: 'codeBlock',
-        attrs: { language: 'maka-callout' },
-        content: [{ type: 'text', text: JSON.stringify({ tone, text }, null, 2) }],
-      } satisfies RichNodeJSON;
-    }
-    if (child.type === 'makaCodeRef') {
-      changed = true;
-      const path = typeof child.attrs?.path === 'string' ? child.attrs.path : '';
-      const startLine = typeof child.attrs?.startLine === 'number' ? child.attrs.startLine : 1;
-      const endLine = typeof child.attrs?.endLine === 'number' ? child.attrs.endLine : 25;
-      const label = typeof child.attrs?.label === 'string' ? child.attrs.label : '';
-      const payload = JSON.stringify(
-        { path, startLine, endLine, ...(label ? { label } : {}) },
-        null,
-        2,
-      );
-      return {
-        type: 'codeBlock',
-        attrs: { language: 'maka-code-ref' },
-        content: [{ type: 'text', text: payload }],
-      } satisfies RichNodeJSON;
-    }
-    if (child.type === 'makaCanvas') {
-      changed = true;
-      const title = typeof child.attrs?.title === 'string' ? child.attrs.title : '';
-      const strokesRaw =
-        typeof child.attrs?.strokesJson === 'string' ? child.attrs.strokesJson : '[]';
-      let strokes: CanvasStroke[] = [];
-      try {
-        strokes = JSON.parse(strokesRaw) as CanvasStroke[];
-      } catch {
-        strokes = [];
-      }
-      const payload = JSON.stringify({ ...(title ? { title } : {}), strokes }, null, 2);
-      return {
-        type: 'codeBlock',
-        attrs: { language: 'maka-canvas' },
-        content: [{ type: 'text', text: payload }],
-      } satisfies RichNodeJSON;
-    }
-    if (child.type === 'makaWeb') {
-      changed = true;
-      const url = typeof child.attrs?.url === 'string' ? child.attrs.url : '';
-      const title = typeof child.attrs?.title === 'string' ? child.attrs.title : '';
-      const payload = JSON.stringify({ url, ...(title ? { title } : {}) }, null, 2);
-      return {
-        type: 'codeBlock',
-        attrs: { language: 'maka-web' },
-        content: [{ type: 'text', text: payload }],
-      } satisfies RichNodeJSON;
-    }
-    const next = dehydrateLiveBlocks(child);
-    if (next !== child) changed = true;
-    return next;
-  });
-  return changed ? { ...doc, content } : doc;
+  return firstPlain || fallback;
 }
 
 export function formatTimestamp(seconds: number): string {
-  const s = Math.max(0, Math.floor(seconds));
-  const mins = Math.floor(s / 60);
-  const secs = s % 60;
-  return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  const safe = Math.max(0, Math.floor(Number.isFinite(seconds) ? seconds : 0));
+  const hrs = Math.floor(safe / 3600);
+  const mins = Math.floor((safe % 3600) / 60);
+  const secs = safe % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${hrs}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
 }
 
-export const DEFAULT_SPEC_TEMPLATE = JSON.stringify(
-  {
-    root: 'card',
-    elements: {
-      card: {
-        type: 'Card',
-        props: { title: 'Live Metrics' },
-        children: ['row'],
-      },
-      row: {
-        type: 'Grid',
-        props: { columns: 2, gap: 'sm' },
-        children: ['m1', 'm2'],
-      },
-      m1: {
-        type: 'Metric',
-        props: { label: 'Latency p95', value: '18ms', trend: 'down', change: '-24%' },
-      },
-      m2: {
-        type: 'Metric',
-        props: { label: 'Throughput', value: '4.2k/s', trend: 'up', change: '+12%' },
-      },
-    },
-  },
-  null,
-  2,
-);
+function safeJsonParse<T>(raw: string): T | null {
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+function nodeText(node: RichDocNode): string {
+  if (typeof node.text === 'string') return node.text;
+  if (!Array.isArray(node.content)) return '';
+  return node.content.map(nodeText).join('');
+}
+
+function nodeSize(node: RichDocNode): number {
+  if (node.type === 'text') return typeof node.text === 'string' ? node.text.length : 0;
+  if (
+    node.type === 'hardBreak' ||
+    node.type === 'horizontalRule' ||
+    node.type === 'image' ||
+    node.type.startsWith('maka')
+  ) {
+    return 1;
+  }
+  const inner = Array.isArray(node.content)
+    ? node.content.reduce((sum, child) => sum + nodeSize(child), 0)
+    : 0;
+  return node.type === 'doc' ? inner : inner + 2;
+}
+
+export function hydrateLiveBlocks(doc: RichDocNode): RichDocNode {
+  if (!Array.isArray(doc.content)) return doc;
+  const content = doc.content.map((node): RichDocNode => {
+    if (node.type === 'codeBlock') {
+      const lang = String(node.attrs?.language ?? '')
+        .trim()
+        .toLowerCase();
+      const raw = nodeText(node).trim();
+
+      if (lang === 'maka-video') {
+        const parsed = safeJsonParse<Partial<VideoBlockData>>(raw);
+        if (parsed && typeof parsed.src === 'string') {
+          const markers = Array.isArray(parsed.markers)
+            ? parsed.markers
+                .filter(
+                  (m): m is VideoMarker =>
+                    Boolean(m) && typeof m.time === 'number' && typeof m.label === 'string',
+                )
+                .sort((a, b) => a.time - b.time)
+            : [];
+          return {
+            type: 'makaVideo',
+            attrs: {
+              src: parsed.src,
+              title: typeof parsed.title === 'string' ? parsed.title : '',
+              poster: typeof parsed.poster === 'string' ? parsed.poster : '',
+              markersJson: JSON.stringify(markers),
+            },
+          };
+        }
+      }
+
+      if (lang === 'maka-spec') {
+        return {
+          type: 'makaSpec',
+          attrs: { source: raw || '{}' },
+        };
+      }
+
+      if (lang === 'maka-callout') {
+        const parsed = safeJsonParse<{ tone?: string; text?: string }>(raw);
+        if (parsed && typeof parsed.text === 'string') {
+          const tone: CalloutBlockData['tone'] =
+            parsed.tone === 'warning' || parsed.tone === 'warn'
+              ? 'warning'
+              : parsed.tone === 'success'
+                ? 'success'
+                : 'info';
+          return {
+            type: 'makaCallout',
+            attrs: { tone, text: parsed.text },
+          };
+        }
+      }
+
+      if (lang === 'maka-code-ref') {
+        const parsed = safeJsonParse<Partial<CodeRefBlockData>>(raw);
+        if (parsed && typeof parsed.path === 'string') {
+          return {
+            type: 'makaCodeRef',
+            attrs: {
+              path: parsed.path,
+              startLine: typeof parsed.startLine === 'number' ? parsed.startLine : 1,
+              endLine: typeof parsed.endLine === 'number' ? parsed.endLine : 40,
+              label: typeof parsed.label === 'string' ? parsed.label : '',
+            },
+          };
+        }
+      }
+
+      if (lang === 'maka-canvas') {
+        const parsed = safeJsonParse<Partial<CanvasBlockData>>(raw);
+        const strokes = Array.isArray(parsed?.strokes) ? parsed.strokes : [];
+        return {
+          type: 'makaCanvas',
+          attrs: {
+            title: typeof parsed?.title === 'string' ? parsed.title : '',
+            strokesJson: JSON.stringify(strokes),
+          },
+        };
+      }
+
+      if (lang === 'maka-web') {
+        const parsed = safeJsonParse<Partial<WebEmbedBlockData>>(raw);
+        if (parsed && typeof parsed.url === 'string') {
+          return {
+            type: 'makaWeb',
+            attrs: {
+              url: parsed.url,
+              title: typeof parsed.title === 'string' ? parsed.title : '',
+            },
+          };
+        }
+      }
+    }
+    if (Array.isArray(node.content)) {
+      return { ...node, content: hydrateLiveBlocks(node).content };
+    }
+    return node;
+  });
+  return { ...doc, content };
+}
+
+export function dehydrateLiveBlocks(doc: RichDocNode): RichDocNode {
+  if (!Array.isArray(doc.content)) return doc;
+  const content = doc.content.map((node): RichDocNode => {
+    if (node.type === 'makaVideo') {
+      const markers = safeJsonParse<VideoMarker[]>(String(node.attrs?.markersJson ?? '[]')) ?? [];
+      const payload: Record<string, unknown> = {
+        src: String(node.attrs?.src ?? ''),
+      };
+      if (node.attrs?.title) payload.title = String(node.attrs.title);
+      if (node.attrs?.poster) payload.poster = String(node.attrs.poster);
+      if (markers.length > 0) payload.markers = markers;
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'maka-video' },
+        content: [{ type: 'text', text: JSON.stringify(payload, null, 2) }],
+      };
+    }
+
+    if (node.type === 'makaSpec') {
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'maka-spec' },
+        content: [{ type: 'text', text: String(node.attrs?.source ?? '{}') }],
+      };
+    }
+
+    if (node.type === 'makaCallout') {
+      const rawTone = node.attrs?.tone;
+      const payload: CalloutBlockData = {
+        tone:
+          rawTone === 'warning' || rawTone === 'warn'
+            ? 'warning'
+            : rawTone === 'success'
+              ? 'success'
+              : 'info',
+        text: String(node.attrs?.text ?? ''),
+      };
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'maka-callout' },
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      };
+    }
+
+    if (node.type === 'makaCodeRef') {
+      const payload: CodeRefBlockData = {
+        path: String(node.attrs?.path ?? ''),
+        ...(typeof node.attrs?.startLine === 'number' ? { startLine: node.attrs.startLine } : {}),
+        ...(typeof node.attrs?.endLine === 'number' ? { endLine: node.attrs.endLine } : {}),
+        ...(node.attrs?.label ? { label: String(node.attrs.label) } : {}),
+      };
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'maka-code-ref' },
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      };
+    }
+
+    if (node.type === 'makaCanvas') {
+      const strokes = safeJsonParse<CanvasStroke[]>(String(node.attrs?.strokesJson ?? '[]')) ?? [];
+      const payload: CanvasBlockData = {
+        ...(node.attrs?.title ? { title: String(node.attrs.title) } : {}),
+        strokes,
+      };
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'maka-canvas' },
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      };
+    }
+
+    if (node.type === 'makaWeb') {
+      const payload: WebEmbedBlockData = {
+        url: String(node.attrs?.url ?? ''),
+        ...(node.attrs?.title ? { title: String(node.attrs.title) } : {}),
+      };
+      return {
+        type: 'codeBlock',
+        attrs: { language: 'maka-web' },
+        content: [{ type: 'text', text: JSON.stringify(payload) }],
+      };
+    }
+
+    if (Array.isArray(node.content)) {
+      return { ...node, content: dehydrateLiveBlocks(node).content };
+    }
+    return node;
+  });
+  return { ...doc, content };
+}
+
+type SpanMark = { key: string; open: string; close: string };
+
+function normalizeSpanMarks(
+  marks: readonly { type: string; attrs?: Record<string, unknown> }[] | undefined,
+): {
+  isCode: boolean;
+  spans: SpanMark[];
+} {
+  let isCode = false;
+  let linkHref: string | null = null;
+  let bold = false;
+  let italic = false;
+  let strike = false;
+  for (const m of marks ?? []) {
+    if (m.type === 'code') isCode = true;
+    else if (m.type === 'link') linkHref = String(m.attrs?.href ?? '');
+    else if (m.type === 'bold' || m.type === 'strong') bold = true;
+    else if (m.type === 'italic' || m.type === 'em') italic = true;
+    else if (m.type === 'strike') strike = true;
+  }
+  // Outermost -> innermost order so nested spans (e.g. link wrapping bold/code) stay valid Markdown.
+  const spans: SpanMark[] = [];
+  if (linkHref !== null)
+    spans.push({ key: `link:${linkHref}`, open: '[', close: `](${linkHref})` });
+  if (bold) spans.push({ key: 'bold', open: '**', close: '**' });
+  if (italic) spans.push({ key: 'italic', open: '*', close: '*' });
+  if (strike) spans.push({ key: 'strike', open: '~~', close: '~~' });
+  return { isCode, spans };
+}
+
+function serializeInline(nodes: readonly RichDocNode[] | undefined): string {
+  if (!Array.isArray(nodes)) return '';
+  let out = '';
+  let active: SpanMark[] = [];
+
+  const syncSpans = (next: SpanMark[]) => {
+    let common = 0;
+    while (
+      common < active.length &&
+      common < next.length &&
+      active[common]!.key === next[common]!.key
+    ) {
+      common += 1;
+    }
+    for (let i = active.length - 1; i >= common; i--) {
+      out += active[i]!.close;
+    }
+    for (let i = common; i < next.length; i++) {
+      out += next[i]!.open;
+    }
+    active = next;
+  };
+
+  for (const node of nodes) {
+    if (node.type === 'hardBreak') {
+      syncSpans([]);
+      out += '  \n';
+      continue;
+    }
+    if (node.type === 'image') {
+      syncSpans([]);
+      const src = String(node.attrs?.src ?? '');
+      const alt = String(node.attrs?.alt ?? '');
+      out += `![${alt}](${src})`;
+      continue;
+    }
+    if (node.type !== 'text') {
+      syncSpans([]);
+      out += serializeInline(node.content);
+      continue;
+    }
+    const { isCode, spans } = normalizeSpanMarks(node.marks);
+    syncSpans(spans);
+    const raw = node.text ?? '';
+    if (isCode) {
+      const fence = raw.includes('`') ? '``' : '`';
+      out += `${fence}${raw}${fence}`;
+    } else {
+      out += raw;
+    }
+  }
+  syncSpans([]);
+  return out;
+}
+
+function serializeTable(node: RichDocNode): string {
+  const rows = (node.content ?? []).filter((r) => r.type === 'tableRow');
+  if (rows.length === 0) return '';
+  const matrix = rows.map((row) =>
+    (row.content ?? []).map((cell) =>
+      (cell.content ?? [])
+        .map((p) => serializeInline(p.content))
+        .join(' ')
+        .replace(/\|/g, '\\|')
+        .trim(),
+    ),
+  );
+  const cols = Math.max(1, ...matrix.map((r) => r.length));
+  const padRow = (r: string[]) =>
+    `| ${Array.from({ length: cols }, (_, i) => r[i] ?? '').join(' | ')} |`;
+  const sep = `| ${Array.from({ length: cols }, () => '---').join(' | ')} |`;
+  return [padRow(matrix[0] ?? []), sep, ...matrix.slice(1).map(padRow)].join('\n');
+}
+
+function serializeBlock(node: RichDocNode, indent = ''): string {
+  switch (node.type) {
+    case 'paragraph':
+      return `${indent}${serializeInline(node.content)}`;
+    case 'heading': {
+      const level = Math.min(6, Math.max(1, Number(node.attrs?.level ?? 1)));
+      return `${indent}${'#'.repeat(level)} ${serializeInline(node.content)}`;
+    }
+    case 'codeBlock': {
+      const lang = String(node.attrs?.language ?? '').trim();
+      const raw = nodeText(node);
+      const fence = raw.includes('```') ? '````' : '```';
+      return `${indent}${fence}${lang}\n${raw}\n${indent}${fence}`;
+    }
+    case 'blockquote': {
+      const inner = (node.content ?? []).map((child) => serializeBlock(child)).join('\n\n');
+      return inner
+        .split('\n')
+        .map((line) => `${indent}> ${line}`)
+        .join('\n');
+    }
+    case 'bulletList':
+      return (node.content ?? [])
+        .map((item) => {
+          const parts = (item.content ?? []).map((child, idx) =>
+            idx === 0 ? serializeBlock(child) : serializeBlock(child, `${indent}  `),
+          );
+          return `${indent}- ${parts.join('\n')}`;
+        })
+        .join('\n');
+    case 'orderedList': {
+      const start = Number(node.attrs?.start ?? 1);
+      return (node.content ?? [])
+        .map((item, i) => {
+          const parts = (item.content ?? []).map((child, idx) =>
+            idx === 0 ? serializeBlock(child) : serializeBlock(child, `${indent}   `),
+          );
+          return `${indent}${start + i}. ${parts.join('\n')}`;
+        })
+        .join('\n');
+    }
+    case 'taskList':
+      return (node.content ?? [])
+        .map((item) => {
+          const checked = item.attrs?.checked ? 'x' : ' ';
+          const parts = (item.content ?? []).map((child, idx) =>
+            idx === 0 ? serializeBlock(child) : serializeBlock(child, `${indent}  `),
+          );
+          return `${indent}- [${checked}] ${parts.join('\n')}`;
+        })
+        .join('\n');
+    case 'horizontalRule':
+      return `${indent}---`;
+    case 'image': {
+      const src = String(node.attrs?.src ?? '');
+      const alt = String(node.attrs?.alt ?? '');
+      return `${indent}![${alt}](${src})`;
+    }
+    case 'table':
+      return serializeTable(node);
+    default:
+      return (node.content ?? []).map((child) => serializeBlock(child, indent)).join('\n\n');
+  }
+}
+
+/**
+ * Pure, deterministic, zero-FFI ProseMirror JSON -> Markdown serializer.
+ * Dehydrates all `maka*` live blocks to fenced Markdown blocks without spawning
+ * temporary RichEditor instances.
+ */
+export function serializeDocToMarkdown(doc: RichDocNode): string {
+  const dehydrated = dehydrateLiveBlocks(doc);
+  const blocks = (dehydrated.content ?? [])
+    .map((child) => serializeBlock(child))
+    .filter((block, idx, arr) => block.length > 0 || (idx > 0 && idx < arr.length - 1));
+  return blocks.join('\n\n') + (blocks.length > 0 ? '\n' : '');
+}
+
+/** Extract heading outline WITH exact ProseMirror cursor positions for click-to-jump navigation. */
+export function extractOutline(doc: RichDocNode): OutlineHeading[] {
+  const headings: OutlineHeading[] = [];
+  if (!Array.isArray(doc.content)) return headings;
+  let cursor = 0;
+  for (let i = 0; i < doc.content.length; i++) {
+    const node = doc.content[i];
+    const size = nodeSize(node);
+    if (node.type === 'heading') {
+      const level = Number(node.attrs?.level ?? 1);
+      const text = nodeText(node).trim();
+      if (text) {
+        headings.push({ level, text, index: i, pos: cursor + 1 });
+      }
+    }
+    cursor += size;
+  }
+  return headings;
+}
+
+/**
+ * Compute inline block-level diff highlights against an incoming external/Agent revision
+ * so `agentReviewPlugin` can paint real decorations right inside the editor.
+ */
+export function computeIncomingDiffHighlights(
+  doc: RichDocNode,
+  localMarkdown: string,
+  incomingMarkdown: string,
+): DiffSummary {
+  const localLines = splitFrontmatter(localMarkdown).body.split(/\r?\n/);
+  const incomingLines = splitFrontmatter(incomingMarkdown).body.split(/\r?\n/);
+  const incomingSet = new Set(incomingLines.map((l) => l.trim()).filter(Boolean));
+  const localSet = new Set(localLines.map((l) => l.trim()).filter(Boolean));
+
+  let addedLines = 0;
+  for (const line of incomingLines) {
+    const t = line.trim();
+    if (t && !localSet.has(t)) addedLines++;
+  }
+  let removedLines = 0;
+  for (const line of localLines) {
+    const t = line.trim();
+    if (t && !incomingSet.has(t)) removedLines++;
+  }
+
+  const highlights: DiffHighlightRange[] = [];
+  if (Array.isArray(doc.content)) {
+    let cursor = 0;
+    for (const node of doc.content) {
+      const size = nodeSize(node);
+      const text = nodeText(node).trim();
+      if (text) {
+        const lines = text
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .filter(Boolean);
+        const changed = lines.some((l) => !incomingSet.has(l));
+        if (changed && size > 2) {
+          highlights.push({
+            from: cursor + 1,
+            to: cursor + size - 1,
+            kind: 'modified',
+          });
+        }
+      }
+      cursor += size;
+    }
+  }
+
+  return {
+    addedLines,
+    removedLines,
+    changedBlocks: highlights.length,
+    highlights,
+  };
+}

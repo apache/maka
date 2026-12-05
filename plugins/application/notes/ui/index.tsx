@@ -23,19 +23,18 @@ import type {
   StageSearchItem,
   StageViewProps,
   UiActivation,
-  UiCommandContext,
   UiContext,
   UiHost,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
-import { parentPathOf } from '../../../../products/maka/workbench/app/reviewState';
-import { NotesStageView, type NotesStageParams } from './NotesStageView';
+import { NotesStageView, type NotesRouteParams } from './NotesStageView';
 import { createPersonalNotesStore, listWorkspaceMarkdownFiles } from './store';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
-  const host = createHost(context.application);
-  const store = createPersonalNotesStore();
-  const stageTarget = { path: ['notes-ui'], id: 'notes' };
+  const host = createHost(context.host);
+  const store = createPersonalNotesStore(host);
+  // Derive Stage target dynamically from the active deployment instance path (never hardcode).
+  const stageTarget = { path: [...context.instance], id: 'notes' };
 
   return {
     exports: {
@@ -45,64 +44,60 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
           return (
             <HostProvider value={host}>
               <NotesStageView
+                stageProps={stageProps as StageViewProps<NotesRouteParams, JSX.Element>}
                 host={host}
                 store={store}
-                stageProps={stageProps as StageViewProps<NotesStageParams, JSX.Element>}
               />
             </HostProvider>
           );
         },
         async search(query: string, ctx: StageSearchContext): Promise<readonly StageSearchItem[]> {
           await store.ready;
-          const personalHits: StageSearchItem[] = store
+          const items: StageSearchItem[] = store
             .searchPersonal(query)
-            .slice(0, 5)
+            .slice(0, 6)
             .map((note) => ({
-              id: `personal:${note.id}`,
+              id: `note:${note.id}`,
               title: note.title,
-              detail: 'Notes',
+              detail: 'Personal note',
               icon: 'note',
               route: {
                 target: stageTarget,
                 tabKey: `note://${note.id}`,
-                params: { kind: 'personal', noteId: note.id },
+                params: { uri: `note://${note.id}` },
               },
             }));
-
-          const workspaceHits: StageSearchItem[] = ctx.sessionId
-            ? (await listWorkspaceMarkdownFiles(host, ctx.sessionId, query))
-                .slice(0, 5)
-                .map((file) => ({
-                  id: `ws-md:${file.label}`,
-                  title: file.label,
-                  detail: 'Markdown',
-                  icon: 'markdown',
-                  route: {
-                    target: stageTarget,
-                    tabKey: `md:${ctx.sessionId}:${file.label}`,
-                    params: {
-                      kind: 'workspace-markdown',
-                      fileTarget: {
-                        sessionId: ctx.sessionId!,
-                        path: file.path,
-                        parent: parentPathOf(file.path),
-                        title: file.label,
-                      },
+          if (ctx.sessionId) {
+            const wsFiles = await listWorkspaceMarkdownFiles(host, ctx.sessionId, query);
+            for (const file of wsFiles.slice(0, 6)) {
+              items.push({
+                id: `ws-md:${file.label}`,
+                title: file.title,
+                detail: file.label,
+                icon: 'markdown',
+                route: {
+                  target: stageTarget,
+                  tabKey: `file-stage:${ctx.sessionId}:${file.label}`,
+                  params: {
+                    kind: 'file',
+                    fileTarget: {
+                      sessionId: ctx.sessionId,
+                      path: file.path,
+                      parent: null,
+                      title: file.label,
                     },
                   },
-                }))
-            : [];
-
-          return [...personalHits, ...workspaceHits];
+                },
+              });
+            }
+          }
+          return items;
         },
       },
       'open-notes': {
         kind: 'command',
-        run(cmdCtx: UiCommandContext) {
-          context.openStage('notes', {
-            tabKey: 'notes',
-            sessionId: cmdCtx.sessionId,
-          });
+        run() {
+          context.runtime.openStage(stageTarget);
         },
       },
     },

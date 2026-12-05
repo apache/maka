@@ -162,6 +162,11 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
     configuration: typeof configurations.workspaceProcesses;
     exports: { protocol: typeof contracts.protocolProcesses };
   };
+  notes: {
+    implementation: string;
+    configuration: typeof configurations.notes;
+    exports: { notes: typeof contracts.notes };
+  };
   workspaceWeb: {
     implementation: string;
     configuration: typeof configurations.workspaceWeb;
@@ -420,6 +425,11 @@ export const nativeImplementations = /* @__PURE__ */ ((): {
     implementation: 'maka.workspace.protocol-processes',
     configuration: configurations.workspaceProcesses,
     exports: { protocol: contracts.protocolProcesses },
+  },
+  notes: {
+    implementation: 'maka.notes.service',
+    configuration: configurations.notes,
+    exports: { notes: contracts.notes },
   },
   workspaceWeb: {
     implementation: 'maka.workspace.web',

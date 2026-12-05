@@ -347,13 +347,14 @@ export function composition(configuration: CompositionConfiguration): Applicatio
     ],
     receipts: [{ kind: 'instance' as const, path: ['receipts'], export: 'Receipts' }],
   };
-  source.host.instances['conversations-ui']!.bindings = bindings;
+  const { notes: _notes, ...conversationsBindings } = bindings;
+  source.host.instances['conversations-ui']!.bindings = conversationsBindings;
   source.host.instances['settings-ui']!.bindings = selectUiBindings(bindings, settingsUiImports);
   source.host.instances['workspace-files-ui']!.bindings = selectUiBindings(
     bindings,
     workspaceUiImports,
   );
-  source.host.instances['notes-ui']!.bindings = selectUiBindings(bindings, ['agent']);
+  source.host.instances['notes-ui']!.bindings = selectUiBindings(bindings, ['agent', 'notes']);
   return source;
 }
 
@@ -428,6 +429,13 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
     ...new Set(
       configuration.agent.tools
         .filter((tool) => tool.target.kind === 'import' && tool.target.name === 'skills')
+        .map((tool) => tool.method),
+    ),
+  ];
+  const noteMethods = [
+    ...new Set(
+      configuration.agent.tools
+        .filter((tool) => tool.target.kind === 'import' && tool.target.name === 'notes')
         .map((tool) => tool.method),
     ),
   ];
@@ -520,6 +528,7 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
       ...(computerMethods.length ? { computer: [local('workspace-computer', 'computer')] } : {}),
       ...(webMethods.length ? { web: [local('workspace-web', 'web')] } : {}),
       ...(skillCalls.length ? { skills: [local('skills', 'skills')] } : {}),
+      ...(noteMethods.length ? { notes: [local('notes', 'notes')] } : {}),
       ...(uiMethods.length ? { ui: [local('host-deployment-manager', 'Management')] } : {}),
       ...(asksForms ? { forms: [local('forms', 'forms')] } : {}),
       ...(asksQuestions ? { questions: [local('questions', 'questions')] } : {}),
@@ -562,6 +571,16 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         ? { web: [local('workspace-web', 'web')] }
         : {},
     );
+  host.instances.notes = node('notes', {});
+  host.instances.gateway!.bindings!.notes = [local('notes', 'notes')];
+  Object.assign(endpoints, {
+    notes: expose(
+      'gateway',
+      'notes',
+      ['list', 'read', 'readAsset', 'create', 'edit', 'delete', 'storeAsset', 'watch'],
+      true,
+    ),
+  });
   host.instances.gateway!.bindings!.agent = [local('agent', 'agent')];
   if (computerMethods.length) {
     host.instances.gateway!.bindings!.computer = [local('workspace-computer', 'computer')];

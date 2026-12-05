@@ -34,8 +34,11 @@ import {
 import { createHost, HostProvider } from '../../../../products/maka/workbench/app/host';
 import { ImageViewer } from '../../../../products/maka/workbench/app/ImageViewer';
 import { SearchCapture } from './SearchCapture';
-import { ResourcePane } from './ResourcePane';
-import { createResources } from './resources';
+import {
+  bindStageShortcuts,
+  ResourcePane,
+} from '../../../../products/maka/workbench/app/stage/ResourcePane';
+import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
 
 export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<JSX.Element> {
   const host = createHost(context.application);
@@ -49,36 +52,7 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
     prompt: (sessionId, action) => input()?.prompt?.(sessionId, action) ?? false,
     report: (reason) => input()?.report(reason),
   });
-  effect(() => {
-    const bindings: (() => void)[] = [];
-    for (const item of context.runtime.stages()) {
-      if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
-        bindings.push(
-          keymap.bind(item.declaration.shortcut, () => {
-            resources.openPluginStage(item);
-          }),
-        );
-      }
-    }
-    cleanup(() => {
-      for (const unbind of bindings) unbind();
-    });
-  });
-  effect(() => {
-    const bindings: (() => void)[] = [];
-    for (const item of context.runtime.stages()) {
-      if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
-        bindings.push(
-          keymap.bind(item.declaration.shortcut, () => {
-            resources.openPluginStage(item);
-          }),
-        );
-      }
-    }
-    cleanup(() => {
-      for (const unbind of bindings) unbind();
-    });
-  });
+  bindStageShortcuts(context.runtime, resources);
   const handle: WorkspaceViewHandle = {
     shown: resources.shown,
     fullscreen: resources.fullscreen,

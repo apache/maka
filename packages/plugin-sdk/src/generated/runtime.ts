@@ -501,6 +501,7 @@ export type UiContribution =
       singleton?: boolean;
       launchpad?: boolean;
       schemes?: string[];
+      extensions?: string[];
     }
   | {
       kind: 'command';

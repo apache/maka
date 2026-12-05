@@ -49,7 +49,7 @@ export function installation(
       description,
       result,
       confirmation: 'preapproved',
-      nestable: ['files', 'processes', 'web', 'skills', 'ui'].includes(service),
+      nestable: ['files', 'processes', 'web', 'skills', 'ui', 'notes'].includes(service),
     });
   add(
     'files',
@@ -196,6 +196,30 @@ export function installation(
 
   add('skills', 'search', 'SkillSearch', 'Find applicable skills in the selected collections.');
   add('skills', 'load', 'Skill', 'Read a selected skill and its resources.');
+  add(
+    'notes',
+    'list',
+    'NoteList',
+    'List or search Host-managed personal Notes (returns id, title, uri, status, tags, priority, links, revision).',
+  );
+  add(
+    'notes',
+    'read',
+    'NoteRead',
+    'Read the full Markdown content and revision of a personal Note by id.',
+  );
+  add(
+    'notes',
+    'create',
+    'NoteCreate',
+    'Create a new Host-managed personal Note in Markdown (supports YAML frontmatter and fenced live blocks).',
+  );
+  add(
+    'notes',
+    'edit',
+    'NoteEdit',
+    'Update a Host-managed personal Note with full Markdown content; pass expectedRevision for optimistic concurrency.',
+  );
   for (const [method, name, description] of [
     [
       'models',

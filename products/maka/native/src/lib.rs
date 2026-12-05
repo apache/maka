@@ -57,6 +57,7 @@ pub fn provide_with_resources(
     maka_skills_native::provide(registry)?;
     maka_interactions_native::questions::provide(registry)?;
     maka_interactions_native::forms::provide(registry)?;
+    maka_notes_native::provide(registry)?;
     maka_web::provide(registry)?;
     maka_decisions_api_native::provide(registry)?;
     maka_settings_native::provide_with_configuration_root(registry, catalog, configuration_root)?;

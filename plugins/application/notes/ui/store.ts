@@ -17,10 +17,20 @@
  * under the License.
  */
 
-import { randomUUID } from 'crypto';
-import { signal, Storage } from 'nsh';
-import type { AgentFileEntry, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+import { signal } from 'nsh';
+import type {
+  AgentFileEntry,
+  ServiceMethods,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
+
+type NoteSummary = ServiceMethods['notes']['list']['output']['notes'][number];
+type NoteDocument = ServiceMethods['notes']['create']['output']['note'];
+type NotesEditOutput = ServiceMethods['notes']['edit']['output'];
+type NotesStoreAssetOutput = ServiceMethods['notes']['storeAsset']['output'];
+type NotesWatchEvent = ServiceMethods['notes']['watch']['output'];
 import type { Host } from '../../../../products/maka/workbench/app/host';
+import { settingsValue } from '../../../../products/maka/workbench/app/settingsOperations';
 import {
   extractDocumentTitle,
   extractWikiLinks,
@@ -33,8 +43,14 @@ import {
 export interface PersonalNote {
   id: string;
   title: string;
-  content: string;
+  uri: string;
+  status: NoteStatus;
+  tags: string[];
+  priority?: string;
+  links: string[];
+  revision: string;
   updatedAt: number;
+  content?: string;
 }
 
 export interface CollectionDocSummary {
@@ -49,92 +65,233 @@ export interface CollectionDocSummary {
   workspaceLabel?: string;
 }
 
-const STORAGE_KEY = 'maka.notes.personal.v1';
-
-function parsePersonalNotes(raw: string | null): PersonalNote[] {
-  if (!raw) return [];
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed.filter(
-      (item): item is PersonalNote =>
-        typeof item === 'object' &&
-        item !== null &&
-        typeof (item as PersonalNote).id === 'string' &&
-        typeof (item as PersonalNote).title === 'string' &&
-        typeof (item as PersonalNote).content === 'string' &&
-        typeof (item as PersonalNote).updatedAt === 'number',
-    );
-  } catch {
-    return [];
-  }
+function toNoteStatus(raw: string): NoteStatus {
+  if (raw === 'done') return 'done';
+  if (raw === 'in-progress') return 'in-progress';
+  return 'todo';
 }
 
-export function createPersonalNotesStore() {
+function toPriority(raw: string | null | undefined): 'low' | 'medium' | 'high' | undefined {
+  if (raw === 'low' || raw === 'medium' || raw === 'high') return raw;
+  return undefined;
+}
+
+function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
+  return {
+    id: s.id,
+    title: s.title,
+    uri: s.uri,
+    status: toNoteStatus(s.status),
+    tags: [...s.tags],
+    priority: toPriority(s.priority),
+    links: [...s.links],
+    revision: s.revision,
+    updatedAt: s.updatedAt,
+    ...(cachedContent !== undefined ? { content: cachedContent } : {}),
+  };
+}
+
+function docToPersonal(doc: NoteDocument): PersonalNote {
+  const meta = parseFrontmatterMeta(doc.content);
+  return {
+    id: doc.id,
+    title: doc.title,
+    uri: doc.uri,
+    status: meta.status,
+    tags: meta.tags,
+    priority: meta.priority,
+    links: extractWikiLinks(doc.content),
+    revision: doc.revision,
+    updatedAt: doc.updatedAt,
+    content: doc.content,
+  };
+}
+
+function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
+  return settingsValue(attempt.reply) as T;
+}
+
+/**
+ * Host-backed Personal Notes store talking directly to the Rust `maka.notes.Notes` service.
+ * Notes are durable UTF-8 `.md` files on the Host state root, visible to Agents via
+ * NoteList/NoteRead/NoteCreate/NoteEdit and synced live via `watch`.
+ */
+export function createPersonalNotesStore(host: Host) {
   const notes = signal<readonly PersonalNote[]>([]);
   const loaded = signal(false);
-  let persistQueue: Promise<void> = Promise.resolve();
+  const contentCache = new Map<string, { revision: string; content: string }>();
+  const assetDataUriCache = new Map<string, string>();
+  const watchers = new Set<(event: NotesWatchEvent) => void>();
+  let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
+  let watchStarted = false;
 
-  const ready = Storage.getItem(STORAGE_KEY)
-    .then((raw) => {
-      const items = parsePersonalNotes(raw);
-      notes.set(items.sort((a, b) => b.updatedAt - a.updatedAt));
+  const refresh = async (): Promise<readonly PersonalNote[]> => {
+    try {
+      const res = await host.query('notes', 'list', {});
+      const list = (res?.notes ?? []).map((s) => {
+        const cached = contentCache.get(s.id);
+        return summaryToPersonal(
+          s,
+          cached && cached.revision === s.revision ? cached.content : undefined,
+        );
+      });
+      notes.set(list);
       loaded.set(true);
-    })
-    .catch(() => {
+      return list;
+    } catch {
       loaded.set(true);
-    });
-
-  const persist = (next: readonly PersonalNote[]) => {
-    const serialized = JSON.stringify(next);
-    persistQueue = persistQueue
-      .then(() => Storage.setItem(STORAGE_KEY, serialized))
-      .catch(() => undefined);
+      return notes();
+    }
   };
 
-  const createNote = (title = 'Untitled', content = ''): PersonalNote => {
-    const note: PersonalNote = {
-      id: randomUUID().slice(0, 12),
-      title,
-      content,
-      updatedAt: Date.now(),
+  const ensureWatching = () => {
+    if (watchStarted) return;
+    watchStarted = true;
+    void (async () => {
+      try {
+        const sub = await host.subscribe('notes', 'watch', {});
+        watchSub = sub;
+        while (watchSub === sub) {
+          const event = (await sub.next()) as NotesWatchEvent | null;
+          if (!event) break;
+          if (event.kind === 'deleted') {
+            contentCache.delete(event.id);
+          } else if (event.kind === 'changed') {
+            const cached = contentCache.get(event.id);
+            if (cached && cached.revision !== event.revision) {
+              contentCache.delete(event.id);
+            }
+          }
+          void refresh();
+          for (const listener of watchers) {
+            try {
+              listener(event);
+            } catch {
+              // Isolate watcher errors.
+            }
+          }
+        }
+      } catch {
+        watchStarted = false;
+      }
+    })();
+  };
+
+  const ready = refresh().then(() => {
+    ensureWatching();
+  });
+
+  const onWatch = (listener: (event: NotesWatchEvent) => void): (() => void) => {
+    ensureWatching();
+    watchers.add(listener);
+    return () => {
+      watchers.delete(listener);
     };
-    const next = [note, ...notes()];
-    notes.set(next);
-    persist(next);
-    return note;
   };
 
-  const getNote = (id: string): PersonalNote | undefined => notes().find((n) => n.id === id);
-
-  const updateNote = (id: string, content: string): PersonalNote | undefined => {
-    const existing = getNote(id);
-    if (!existing) return undefined;
-    const title = extractDocumentTitle(content, existing.title || 'Untitled');
-    const updated: PersonalNote = { ...existing, title, content, updatedAt: Date.now() };
-    const next = [updated, ...notes().filter((n) => n.id !== id)];
-    notes.set(next);
-    persist(next);
-    return updated;
+  const readNote = async (id: string): Promise<NoteDocument | null> => {
+    const res = await host.query('notes', 'read', { id });
+    const doc = res?.note ?? null;
+    if (doc) {
+      contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+      const mapped = docToPersonal(doc);
+      notes.set(
+        [mapped, ...notes().filter((n) => n.id !== doc.id)].sort(
+          (a, b) => b.updatedAt - a.updatedAt,
+        ),
+      );
+    }
+    return doc;
   };
 
-  const setNoteStatus = (id: string, status: NoteStatus): PersonalNote | undefined => {
-    const existing = getNote(id);
-    if (!existing) return undefined;
-    return updateNote(id, updateFrontmatterStatus(existing.content, status));
+  const createNote = async (title = 'Untitled', content?: string): Promise<PersonalNote> => {
+    const attempt = await host.settingsMutation('notes', 'create', {
+      title,
+      ...(content !== undefined ? { content } : {}),
+    });
+    const out = unwrapMutationReply<{ note: NoteDocument }>(attempt);
+    if (!out?.note) throw new Error('Unable to create note on Host.');
+    const doc = out.note;
+    contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
+    const created = docToPersonal(doc);
+    notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
+    return created;
   };
 
-  const deleteNote = (id: string) => {
-    const next = notes().filter((n) => n.id !== id);
-    notes.set(next);
-    persist(next);
+  const editNote = async (
+    id: string,
+    content: string,
+    expectedRevision?: string,
+  ): Promise<NotesEditOutput> => {
+    const attempt = await host.settingsMutation('notes', 'edit', {
+      id,
+      content,
+      ...(expectedRevision ? { expectedRevision } : {}),
+    });
+    const out = unwrapMutationReply<NotesEditOutput>(attempt);
+    if (!out) throw new Error('Unable to save note on Host.');
+    if (out.kind === 'updated') {
+      contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
+      const updated = docToPersonal(out.note);
+      notes.set([updated, ...notes().filter((n) => n.id !== out.note.id)]);
+    }
+    return out;
+  };
+
+  const setNoteStatus = async (id: string, status: NoteStatus): Promise<void> => {
+    const doc = await readNote(id);
+    if (!doc) return;
+    const next = updateFrontmatterStatus(doc.content, status);
+    await editNote(id, next, doc.revision);
+  };
+
+  const deleteNote = async (id: string): Promise<void> => {
+    await host.settingsMutation('notes', 'delete', { id });
+    contentCache.delete(id);
+    notes.set(notes().filter((n) => n.id !== id));
+  };
+
+  const storeAsset = async (
+    mimeType: string,
+    dataBase64: string,
+    filename?: string,
+  ): Promise<NotesStoreAssetOutput> => {
+    const attempt = await host.settingsMutation('notes', 'storeAsset', {
+      mimeType,
+      dataBase64,
+      ...(filename ? { filename } : {}),
+    });
+    const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
+    if (!out) throw new Error('Unable to store note asset on Host.');
+    assetDataUriCache.set(out.uri, `data:${out.mimeType};base64,${dataBase64}`);
+    return out;
+  };
+
+  const resolveAssetDataUri = async (uri: string): Promise<string | null> => {
+    if (!uri.startsWith('note-asset://')) return uri;
+    const cached = assetDataUriCache.get(uri);
+    if (cached) return cached;
+    const id = uri.slice('note-asset://'.length);
+    try {
+      const res = await host.query('notes', 'readAsset', { id });
+      const asset = res?.asset;
+      if (!asset) return null;
+      const dataUri = `data:${asset.mimeType};base64,${asset.dataBase64}`;
+      assetDataUriCache.set(uri, dataUri);
+      return dataUri;
+    } catch {
+      return null;
+    }
   };
 
   const searchPersonal = (query: string): PersonalNote[] => {
     const q = query.trim().toLowerCase();
     if (!q) return [...notes()];
     return notes().filter(
-      (note) => note.title.toLowerCase().includes(q) || note.content.toLowerCase().includes(q),
+      (note) =>
+        note.title.toLowerCase().includes(q) ||
+        note.tags.some((t) => t.toLowerCase().includes(q)) ||
+        (note.content?.toLowerCase().includes(q) ?? false),
     );
   };
 
@@ -142,11 +299,15 @@ export function createPersonalNotesStore() {
     notes,
     loaded,
     ready,
+    refresh,
+    onWatch,
+    readNote,
     createNote,
-    getNote,
-    updateNote,
+    editNote,
     setNoteStatus,
     deleteNote,
+    storeAsset,
+    resolveAssetDataUri,
     searchPersonal,
   };
 }
@@ -162,6 +323,20 @@ export interface WorkspaceMarkdownFile {
 }
 
 const MD_EXT_RE = /\.(md|markdown|mdx)$/i;
+const WORKSPACE_CACHE_TTL_MS = 15_000;
+
+interface WorkspaceCacheEntry {
+  fetchedAt: number;
+  files: WorkspaceMarkdownFile[];
+  inflight?: Promise<WorkspaceMarkdownFile[]>;
+}
+
+const workspaceMarkdownCache = new Map<string, WorkspaceCacheEntry>();
+
+export function invalidateWorkspaceMarkdownCache(sessionId?: string | null) {
+  if (sessionId) workspaceMarkdownCache.delete(sessionId);
+  else workspaceMarkdownCache.clear();
+}
 
 async function listDirectoryOnce(
   host: Host,
@@ -184,44 +359,17 @@ async function listDirectoryOnce(
   }
 }
 
-export async function listWorkspaceMarkdownFiles(
+async function scanWorkspaceMarkdownFiles(
   host: Host,
   sessionId: string,
-  query = '',
 ): Promise<WorkspaceMarkdownFile[]> {
   const seen = new Map<string, WorkspacePath>();
-  const q = query.trim().toLowerCase();
-
-  // 1. If a search query is given, ask fileCandidates directly first
-  if (q) {
-    let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
-    try {
-      sub = await host.subscribe('agent', 'fileCandidates', {
-        target: { kind: 'session', sessionId },
-        directory: null,
-        query: q,
-      });
-      const next = await sub.next();
-      for (const e of (next?.entries ?? []) as AgentFileEntry[]) {
-        if (e.kind === 'file') {
-          const label = host.pathLabel(e.path);
-          if (MD_EXT_RE.test(label)) seen.set(label, e.path);
-        }
-      }
-    } catch {
-      // Ignore transient query failure.
-    } finally {
-      void sub?.close().catch(() => undefined);
-    }
-  }
-
-  // 2. Scan root + common doc directories (depth 2) so all workspace .md files appear reliably
   const rootEntries = await listDirectoryOnce(host, sessionId, null);
   const dirsToScan: WorkspacePath[] = [];
   for (const entry of rootEntries) {
     const label = host.pathLabel(entry.path);
     if (entry.kind === 'file' && MD_EXT_RE.test(label)) {
-      if (!q || label.toLowerCase().includes(q)) seen.set(label, entry.path);
+      seen.set(label, entry.path);
     } else if (
       entry.kind === 'directory' &&
       !label.startsWith('.') &&
@@ -241,7 +389,7 @@ export async function listWorkspaceMarkdownFiles(
     for (const entry of entries) {
       const label = host.pathLabel(entry.path);
       if (entry.kind === 'file' && MD_EXT_RE.test(label)) {
-        if (!q || label.toLowerCase().includes(q)) seen.set(label, entry.path);
+        seen.set(label, entry.path);
       }
     }
   }
@@ -275,4 +423,50 @@ export async function listWorkspaceMarkdownFiles(
   );
 
   return results.sort((a, b) => a.label.localeCompare(b.label));
+}
+
+/**
+ * Session-cached workspace Markdown index (15s TTL + in-flight deduplication).
+ * Filtering by query happens locally in 0ms instead of rescanning disk on every keystroke.
+ */
+export async function listWorkspaceMarkdownFiles(
+  host: Host,
+  sessionId: string,
+  query = '',
+  options?: { force?: boolean },
+): Promise<WorkspaceMarkdownFile[]> {
+  const now = Date.now();
+  let entry = workspaceMarkdownCache.get(sessionId);
+  let files: WorkspaceMarkdownFile[];
+
+  if (
+    entry &&
+    !options?.force &&
+    now - entry.fetchedAt < WORKSPACE_CACHE_TTL_MS &&
+    !entry.inflight
+  ) {
+    files = entry.files;
+  } else if (entry?.inflight && !options?.force) {
+    files = await entry.inflight;
+  } else {
+    const inflight = scanWorkspaceMarkdownFiles(host, sessionId);
+    entry = { fetchedAt: now, files: entry?.files ?? [], inflight };
+    workspaceMarkdownCache.set(sessionId, entry);
+    try {
+      files = await inflight;
+      workspaceMarkdownCache.set(sessionId, { fetchedAt: Date.now(), files });
+    } catch {
+      workspaceMarkdownCache.delete(sessionId);
+      files = [];
+    }
+  }
+
+  const q = query.trim().toLowerCase();
+  if (!q) return files;
+  return files.filter(
+    (f) =>
+      f.title.toLowerCase().includes(q) ||
+      f.label.toLowerCase().includes(q) ||
+      f.meta.tags.some((t) => t.toLowerCase().includes(q)),
+  );
 }

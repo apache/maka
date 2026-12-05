@@ -39,8 +39,11 @@ import {
   topChromeBar,
 } from '../../../../products/maka/workbench/app/chrome';
 import { tr } from '../../../../products/maka/workbench/app/locale';
-import { createResources } from '../../../workspace/workspace-files/ui/resources';
-import { ResourcePane } from '../../../workspace/workspace-files/ui/ResourcePane';
+import { createResources } from '../../../../products/maka/workbench/app/stage/resources';
+import {
+  bindStageShortcuts,
+  ResourcePane,
+} from '../../../../products/maka/workbench/app/stage/ResourcePane';
 
 export type RoomSidePaneHandle = {
   leave(): Promise<boolean>;
@@ -224,24 +227,9 @@ export function RoomView(props: {
     const sessionId = resources.sessionId();
     if (sessionId) resources.close({ sessionId, instance: resources.instance() });
   };
-  effect(() => {
-    const rt = props.runtime;
-    if (!rt) return;
-    const bindings: (() => void)[] = [];
-    for (const item of rt.stages()) {
-      if (item.declaration.kind === 'stage' && item.declaration.shortcut) {
-        bindings.push(
-          keymap.bind(item.declaration.shortcut, () => {
-            if (!input.visible()) return;
-            const sid = selected();
-            if (sid) resources.openPluginStage(item, { sessionId: sid });
-          }),
-        );
-      }
-    }
-    cleanup(() => {
-      for (const unbind of bindings) unbind();
-    });
+  bindStageShortcuts(props.runtime ?? undefined, resources, {
+    active: () => input.visible(),
+    sessionId: () => selected() ?? null,
   });
 
   const previewFullscreen = () =>

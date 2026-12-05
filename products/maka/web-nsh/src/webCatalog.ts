@@ -273,6 +273,7 @@ export function buildWebUiCatalog() {
         bindingBasis: 'web-notes-v1',
         imports: {
           agent: 1,
+          notes: 1,
         },
         contributions: {
           notes: {
@@ -284,12 +285,12 @@ export function buildWebUiCatalog() {
             singleton: false,
             launchpad: true,
             schemes: ['note'],
+            extensions: ['.md', '.markdown'],
           },
           'open-notes': {
             kind: 'command',
             title: text('Notes'),
             description: text('Open live notes in the right stage'),
-            shortcut: 'shift+mod+n',
           },
         },
       },

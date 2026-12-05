@@ -17,8 +17,8 @@
  * under the License.
  */
 
-import { contracts } from '../../../packages/plugin-sdk/src/index.js';
-import { localizedTitle, one } from '../../shared/package.js';
+import * as sdk from '../../../packages/plugin-sdk/src/index.js';
+import { localizedTitle, native, one } from '../../shared/package.js';
 
 export default {
   schemaVersion: 1,
@@ -27,6 +27,7 @@ export default {
   description:
     'Agent-native live documents with rich media, interactive blocks, and workspace Markdown unification.',
   application: {
+    host: native(sdk.nativeImplementations.notes),
     ui: {
       module: 'ui/index.js',
       configuration: {
@@ -36,7 +37,8 @@ export default {
         additionalProperties: false,
       },
       imports: {
-        agent: one(contracts.agent),
+        agent: one(sdk.contracts.agent),
+        notes: one(sdk.contracts.notes),
       },
       contributions: {
         notes: {
@@ -48,12 +50,12 @@ export default {
           singleton: false,
           launchpad: true,
           schemes: ['note'],
+          extensions: ['.md', '.markdown'],
         },
         'open-notes': {
           kind: 'command',
           title: localizedTitle('Notes'),
           description: { fallback: 'Open live notes in the right stage' },
-          shortcut: 'shift+mod+n',
         },
       },
     },
