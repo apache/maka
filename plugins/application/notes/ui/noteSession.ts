@@ -342,7 +342,7 @@ export function createNotesDocSession(options: {
         doc.diskText = result.diskText;
         doc.lastSavedDocJson = savingDocJson;
         doc.error = null;
-        const currentSave: SaveState = doc.save;
+        const currentSave: SaveState = current.save;
         if (
           currentSave.kind === 'clean' ||
           (currentSave.kind === 'dirty' && currentSave.editVersion === savingVersion)
