@@ -1006,15 +1006,15 @@ fn handle_clear_macos(call: HostCall) {
 
 #[cfg(not(target_os = "macos"))]
 fn handle_upsert_unsupported(call: HostCall) {
-    let id = call
-        .data()
-        .get("id")
-        .and_then(JsonValue::as_str)
-        .unwrap_or_default();
-    call.resolve(serde_json::json!({
+    let payload = serde_json::json!({
         "supported": false,
-        "id": id,
-    }));
+        "id": call
+            .data()
+            .get("id")
+            .and_then(JsonValue::as_str)
+            .unwrap_or_default(),
+    });
+    call.resolve(payload);
 }
 
 #[cfg(not(target_os = "macos"))]
