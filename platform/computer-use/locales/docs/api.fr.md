@@ -14,7 +14,7 @@ Points d'entrée (la sélection émet l'état initial) :
   Passez le PID d'une application observée pour inclure ses panneaux flottants sur macOS.
   Les entrées de fenêtre incluent `pid` et `bindable`. Sélectionnez une fenêtre avec `bindable: true`.
   Une liaison indisponible inclut `bindingError`. Les entrées macOS pouvant être liées incluent également `applicationId` et `appPath`. Le consentement de l'application et son identité en direct sont vérifiés lors de la liaison.
-- `const app = await cua.getApp("Name / bundle ID / app path")` ou `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` ou `getApp({windowId}, {emit?})`.
   macOS lance une application absente. Sous Windows, `getApp` sélectionne une fenêtre déjà ouverte ; utilisez `await cua.computer.launch_app({app: appId})` avec un ID issu de `cua.listApps()`, puis actualisez l'inventaire et sélectionnez sa fenêtre exacte.
   Sélectionnez une fenêtre exacte lorsque les noms sont ambigus. Linux exige que l'application soit déjà ouverte.
 - `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.

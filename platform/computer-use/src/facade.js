@@ -777,7 +777,7 @@ const nativeDragOptions = (options) => {
   }
   return { ...options, button: value };
 };
-const bind = async (method, args, document = true) => {
+const bind = async (method, args, document = true, emit = true) => {
   const result = await invoke(method, args);
   if (result === null) return undefined;
   const handle = result.handle;
@@ -1209,7 +1209,7 @@ const bind = async (method, args, document = true) => {
     });
   }
   if (result.kind === 'tab') target.capabilities = tabCapabilities(result, handle);
-  if (result.state !== undefined) write(result.state);
+  if (emit && result.state !== undefined) write(result.state);
   if (document)
     await showTopics(result.kind === 'app' ? ['core', 'actions'] : ['core', 'actions', 'browser']);
   return Object.freeze(target);
@@ -1835,7 +1835,18 @@ Object.defineProperty(globalThis, 'cua', {
     getState: (options) => observation('getState', options),
     listApps: (options) => observation('listApps', options),
     listWindows: (options) => observation('listWindows', options),
-    getApp: (target) => bind('getApp', { target: validateAppReference(target) }),
+    getApp: (target, options = {}) => {
+      if (
+        options !== undefined &&
+        (typeof options !== 'object' || options === null || Array.isArray(options))
+      ) {
+        throw new ErrorClass('cua.getApp options must be an object (e.g. { emit: false })');
+      }
+      if (options?.emit !== undefined && typeof options.emit !== 'boolean') {
+        throw new ErrorClass('cua.getApp options.emit must be a boolean');
+      }
+      return bind('getApp', { target: validateAppReference(target) }, true, options?.emit !== false);
+    },
     listBrowsers: (options) => observation('listBrowsers', options),
     listTabs: (options) => observation('listTabs', options),
     browsers,

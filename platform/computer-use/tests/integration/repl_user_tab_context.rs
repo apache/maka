@@ -298,3 +298,107 @@ async fn app_click_forwards_foreground_delivery_mode_and_validates_arguments() {
         error.message
     );
 }
+
+#[tokio::test]
+async fn get_app_supports_emit_false_and_validates_options() {
+    let repl = Repl::new(
+        maka_computer_use::facade_for("macos", false),
+        CellLimits::default(),
+    )
+    .expect("create macOS REPL");
+    let calls = Arc::new(Mutex::new(Vec::new()));
+
+    // Default getApp emits the initial AX state text.
+    let default_cell = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+    let default_out = repl
+        .evaluate(
+            r#"let app = await cua.getApp({ windowId: 17 });"#.into(),
+            Arc::new(ReplFixture(calls.clone())),
+            CancellationToken::new(),
+            default_cell.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("evaluate default getApp");
+    assert!(
+        matches!(default_out, CellResult::Success { .. }),
+        "expected default getApp success, got {default_out:?}"
+    );
+    let default_text: String = default_cell
+        .take_output()
+        .into_iter()
+        .filter_map(|o| match o {
+            maka_code_runtime::CellOutput::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        default_text.contains("Owned window"),
+        "default getApp should emit AX state, got: {default_text:?}"
+    );
+
+    // getApp(target, { emit: false }) binds the app without emitting AX state text.
+    let quiet_cell = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+    let quiet_out = repl
+        .evaluate(
+            r#"
+            let quiet = await cua.getApp({ windowId: 17 }, { emit: false });
+            nodeRepl.write("BOUND:" + typeof quiet.click);
+            "#
+            .into(),
+            Arc::new(ReplFixture(calls.clone())),
+            CancellationToken::new(),
+            quiet_cell.clone(),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect("evaluate quiet getApp");
+    assert!(
+        matches!(quiet_out, CellResult::Success { .. }),
+        "expected quiet getApp success, got {quiet_out:?}"
+    );
+    let quiet_text: String = quiet_cell
+        .take_output()
+        .into_iter()
+        .filter_map(|o| match o {
+            maka_code_runtime::CellOutput::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        quiet_text.contains("BOUND:function") && !quiet_text.contains("Owned window"),
+        "emit: false should suppress AX tree emission while returning bound app, got: {quiet_text:?}"
+    );
+
+    // Invalid options must fail clearly.
+    for (snippet, expected) in [
+        (
+            r#"await cua.getApp({ windowId: 17 }, "bad")"#,
+            "options must be an object",
+        ),
+        (
+            r#"await cua.getApp({ windowId: 17 }, { emit: "no" })"#,
+            "options.emit must be a boolean",
+        ),
+    ] {
+        let err_cell = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+        let outcome = repl
+            .evaluate(
+                snippet.into(),
+                Arc::new(ReplFixture(calls.clone())),
+                CancellationToken::new(),
+                err_cell,
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("evaluate invalid getApp options");
+        let CellResult::Failure { error, .. } = outcome else {
+            panic!("expected failure for {snippet}, got {outcome:?}");
+        };
+        assert!(
+            error.message.contains(expected),
+            "unexpected error for {snippet}: {}",
+            error.message
+        );
+    }
+}
