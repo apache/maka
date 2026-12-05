@@ -64,13 +64,11 @@ import {
 } from '../../../../products/maka/workbench/app/ui';
 import { buildNotesEditorConfig, SLASH_ITEMS, type SlashItem } from './editorExtensions';
 import {
-  computeIncomingDiffHighlights,
   extractDocumentTitle,
   extractOutline,
   extractWikiLinks,
   formatTimestamp,
   hydrateLiveBlocks,
-  joinFrontmatter,
   parseFrontmatterMeta,
   serializeDocToMarkdown,
   splitFrontmatter,
@@ -85,6 +83,11 @@ import {
 import { NotesBoardView, NotesTableView } from './NotesCollectionViews';
 import { NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
 import {
+  createNotesDocSession,
+  type NotesSessionSnapshot,
+  type WorkspaceMarkdownFileTarget,
+} from './noteSession.ts';
+import {
   invalidateWorkspaceMarkdownCache,
   listWorkspaceMarkdownFiles,
   VIDEO_ASSET_EXT_RE,
@@ -93,12 +96,7 @@ import {
   type WorkspaceMarkdownFile,
 } from './store';
 
-export interface WorkspaceMarkdownFileTarget {
-  readonly sessionId: string;
-  readonly path: WorkspacePath;
-  readonly parent: WorkspacePath | null;
-  readonly title: string;
-}
+export type { WorkspaceMarkdownFileTarget };
 
 export type NotesRouteParams =
   | StageFileRouteParams
@@ -110,20 +108,6 @@ type ViewMode = 'doc' | 'table' | 'board';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif)(\?.*)?$/i;
 const NOTE_ASSET_URI_RE = /note-asset:\/\/([a-f0-9]{64}\.[a-z0-9]+)/gi;
-
-type RememberedTabDoc =
-  | { readonly kind: 'personal'; readonly id: string }
-  | { readonly kind: 'workspace'; readonly target: WorkspaceMarkdownFileTarget };
-
-function workspaceDocKey(target: WorkspaceMarkdownFileTarget): string {
-  const pathKey =
-    'bytesBase64' in target.path ? target.path.bytesBase64 : JSON.stringify(target.path);
-  return `workspace:${target.sessionId}:${pathKey}`;
-}
-
-function personalDocKey(id: string): string {
-  return `personal:${id}`;
-}
 
 function parentPathOf(path: WorkspacePath): WorkspacePath | null {
   if (!('bytesBase64' in path) || typeof path.bytesBase64 !== 'string') return null;
@@ -145,17 +129,39 @@ export function NotesStageView(props: {
   const { stageProps, host, store } = props;
   const sessionId = stageProps.sessionId;
 
-  const docMode = signal<'personal' | 'workspace'>('personal');
+  const sessionState = signal<NotesSessionSnapshot>({
+    doc: null,
+    loading: false,
+    openError: null,
+  });
+  const docMode = computed<'personal' | 'workspace'>(() =>
+    sessionState().doc?.target.kind === 'workspace' ? 'workspace' : 'personal',
+  );
+  const activePersonalId = computed<string | null>(() => {
+    const target = sessionState().doc?.target;
+    return target?.kind === 'personal' ? target.id : null;
+  });
+  const workspaceTarget = computed<WorkspaceMarkdownFileTarget | null>(() => {
+    const target = sessionState().doc?.target;
+    return target?.kind === 'workspace' ? target.target : null;
+  });
+  const activeVersion = computed<string | null>(() => sessionState().doc?.version ?? null);
+  const frontmatter = computed(() => sessionState().doc?.frontmatter ?? '');
+  const diskText = computed(() => sessionState().doc?.diskText ?? '');
+  const dirty = computed(() => {
+    const save = sessionState().doc?.save;
+    return Boolean(save && save.kind !== 'clean');
+  });
+  const loading = computed(() => sessionState().loading);
+  const saveError = computed(() => sessionState().openError ?? sessionState().doc?.error ?? null);
+  const incomingReview = computed(() => {
+    const save = sessionState().doc?.save;
+    return save?.kind === 'conflict'
+      ? { text: save.externalText, version: save.externalVersion, diff: save.diff }
+      : null;
+  });
+
   const viewMode = signal<ViewMode>('doc');
-  const activePersonalId = signal<string | null>(null);
-  const personalRevision = signal<string | null>(null);
-  const workspaceTarget = signal<WorkspaceMarkdownFileTarget | null>(null);
-  const workspaceVersion = signal<string | null>(null);
-  const frontmatter = signal('');
-  const diskText = signal('');
-  const dirty = signal(false);
-  const loading = signal(false);
-  const saveError = signal<string | null>(null);
   const switcherOpen = signal(false);
   const linksPopoverOpen = signal(false);
   const sidebarOpen = signal(true);
@@ -168,12 +174,6 @@ export function NotesStageView(props: {
 
   const selectionNonEmpty = signal(false);
   const editorTick = signal(0);
-  const incomingReview = signal<{
-    text: string;
-    version: string;
-    diff: DiffSummary;
-  } | null>(null);
-
   const confirmDelete = signal(false);
   const addingTag = signal(false);
   const tagDraft = signal('');
@@ -193,19 +193,8 @@ export function NotesStageView(props: {
 
   let alive = true;
   let suppressChange = false;
-  let lastSavedDocJson = '';
-  let editSeq = 0;
-  let composing = false;
-  let pendingExternalText: { text: string; version: string } | null = null;
-  let saveTimer: ReturnType<typeof setTimeout> | null = null;
-  let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
   let lastSlashKeyCount = -1;
   let lastWikiKeyCount = -1;
-  // Monotonic counter for in-flight open attempts (loadWorkspaceFile / openPersonalNote).
-  let openAttemptSeq = 0;
-  // Monotonic counter for the currently committed editor document; only advances on commit.
-  let loadedDocSeq = 0;
-  let pendingOpenDoc: RememberedTabDoc | null = null;
 
   const quoteToSession = (
     quote: QuoteRef,
@@ -340,13 +329,13 @@ export function NotesStageView(props: {
         );
       },
       insertFrameImage: async ({ time, dataBase64 }, insertAfterPos) => {
-        const docSeq = loadedDocSeq;
+        const targetDoc = docSession.current;
         const ts = formatTimestamp(time);
         const safeTs = ts.replace(/:/g, '-');
         const filename = `video-frame-${safeTs}.png`;
         try {
           const stored = await store.storeAsset('image/png', dataBase64, filename);
-          if (!alive || docSeq !== loadedDocSeq) return;
+          if (!docSession.isCurrent(targetDoc)) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           const imageBlock = {
@@ -361,8 +350,8 @@ export function NotesStageView(props: {
             editor.run(command('setImage', { src: displayUri, alt: `Frame @${ts}` }));
           }
         } catch (reason) {
-          if (alive && docSeq === loadedDocSeq) {
-            saveError.set(
+          if (docSession.isCurrent(targetDoc)) {
+            docSession.setError(
               reason instanceof Error ? reason.message : 'Unable to save captured video frame.',
             );
           }
@@ -490,62 +479,6 @@ export function NotesStageView(props: {
     return { markdown: out, urlMap, blobUrls };
   };
 
-  /** Pure, zero-FFI serialization of current ProseMirror document + preserved frontmatter. */
-  const serializeCurrentMarkdown = (): string => {
-    const doc = editor.getJSON() as RichDocNode;
-    const body = dehydrateNoteAssets(serializeDocToMarkdown(doc));
-    return joinFrontmatter(frontmatter(), body);
-  };
-
-  const currentDocKey = (): string | null => {
-    if (docMode() === 'workspace') {
-      const target = workspaceTarget();
-      return target ? workspaceDocKey(target) : null;
-    }
-    const id = activePersonalId();
-    return id ? personalDocKey(id) : null;
-  };
-
-  const loadMarkdownIntoEditor = async (
-    fullMarkdown: string,
-    isValid: () => boolean,
-    isRestoredDraft = false,
-  ): Promise<boolean> => {
-    const { frontmatter: fm, body } = splitFrontmatter(fullMarkdown);
-    const hydratedAssets = await hydrateNoteAssets(body);
-    if (!alive || !isValid()) {
-      revokeBlobUrls(hydratedAssets.blobUrls);
-      return false;
-    }
-    revokeBlobUrls(ownedBlobUrls);
-    ownedBlobUrls.clear();
-    for (const url of hydratedAssets.blobUrls) ownedBlobUrls.add(url);
-    runtimeUrlToAssetUri.clear();
-    for (const [runtimeUrl, assetUri] of hydratedAssets.urlMap.entries()) {
-      runtimeUrlToAssetUri.set(runtimeUrl, assetUri);
-    }
-    const displayBody = hydratedAssets.markdown;
-    frontmatter.set(fm);
-    suppressChange = true;
-    try {
-      editor.setContent(displayBody, 'markdown');
-      const parsed = editor.getJSON() as RichDocNode;
-      const hydrated = hydrateLiveBlocks(parsed);
-      if (JSON.stringify(hydrated) !== JSON.stringify(parsed)) {
-        editor.setContent(hydrated, 'json');
-      }
-      const settledDoc = editor.getJSON() as RichDocNode;
-      lastSavedDocJson = isRestoredDraft ? '' : JSON.stringify(settledDoc);
-      confirmDelete.set(false);
-      propertiesExpanded.set(false);
-      outline.set(extractOutline(settledDoc));
-      editorTick.set(editorTick() + 1);
-    } finally {
-      suppressChange = false;
-    }
-    return true;
-  };
-
   const publishMetaAndContext = () => {
     const title = currentTitle();
     stageProps.stage.setTabMeta({
@@ -574,432 +507,192 @@ export function NotesStageView(props: {
           : (activePersonalId() ?? 'note'),
       title,
       scope: docMode(),
-      revision:
-        docMode() === 'workspace'
-          ? (workspaceVersion() ?? undefined)
-          : (personalRevision() ?? undefined),
+      revision: activeVersion() ?? undefined,
       uri,
       ...(selectionText ? { selection: selectionText } : {}),
     });
   };
 
-  const handleExternalUpdate = (nextText: string, nextVersion: string) => {
-    if (!alive) return;
-    if (composing) {
-      pendingExternalText = { text: nextText, version: nextVersion };
-      return;
-    }
-    const localMd = serializeCurrentMarkdown();
-    if (nextText.trimEnd() === localMd.trimEnd()) {
-      // Our own in-flight save echoed via watch before RPC resolved, or identical content.
-      if (docMode() === 'workspace') workspaceVersion.set(nextVersion);
-      else personalRevision.set(nextVersion);
-      lastSavedDocJson = JSON.stringify(editor.getJSON());
-      diskText.set(nextText);
-      dirty.set(false);
-      incomingReview.set(null);
-      paintReviewDecorations(null);
-      return;
-    }
-    if (!dirty()) {
-      const docSeq = loadedDocSeq;
-      if (docMode() === 'workspace') workspaceVersion.set(nextVersion);
-      else personalRevision.set(nextVersion);
-      diskText.set(nextText);
-      incomingReview.set(null);
-      paintReviewDecorations(null);
-      void loadMarkdownIntoEditor(nextText, () => docSeq === loadedDocSeq).then((applied) => {
-        if (applied && alive && docSeq === loadedDocSeq) publishMetaAndContext();
-      });
-    } else {
-      const diff = computeIncomingDiffHighlights(
-        editor.getJSON() as RichDocNode,
-        localMd,
-        nextText,
-      );
-      incomingReview.set({ text: nextText, version: nextVersion, diff });
-      paintReviewDecorations(diff);
-    }
-  };
-
-  const flushSave = async (): Promise<boolean> => {
-    if (saveTimer) {
-      clearTimeout(saveTimer);
-      saveTimer = null;
-    }
-    if (incomingReview() !== null) return false;
-    if (!dirty()) return true;
-    if (loading()) return false;
-    const docSeqAtStart = loadedDocSeq;
-    const savingSeq = editSeq;
-    const savingDocJson = JSON.stringify(editor.getJSON());
-    const modeAtStart = docMode();
-    const docKey = currentDocKey();
-    const text = serializeCurrentMarkdown();
-
-    const clearSupersededDraft = () => {
-      if (docKey) store.clearPendingDraft(docKey, savingSeq);
-    };
-
-    const recordFailedDraft = (
-      baseVersion: string | null,
-      hasConflict: boolean,
-      errorMsg: string | null,
-    ) => {
-      if (!docKey) return;
-      store.putPendingDraft(docKey, {
-        version: savingSeq,
-        markdown: text,
-        baseVersion,
-        hasConflict,
-        saveError: errorMsg,
-      });
-    };
-
-    const settleSaved = (): boolean => {
-      clearSupersededDraft();
-      lastSavedDocJson = savingDocJson;
-      saveError.set(null);
-      if (editSeq === savingSeq) {
-        dirty.set(false);
-        publishMetaAndContext();
-        return true;
-      }
-      // User kept typing while save was in flight: keep dirty and flush newer edits.
-      dirty.set(true);
-      scheduleSave();
-      publishMetaAndContext();
-      return false;
-    };
-
-    if (modeAtStart === 'personal') {
-      const id = activePersonalId();
-      const expectedRevision = personalRevision() ?? undefined;
-      if (!id) return false;
-      try {
-        const res = await store.editNote(id, text, expectedRevision);
+  const docSession = createNotesDocSession({
+    backend: {
+      vault: () => store.vault(),
+      readPersonal: (id) => store.readNote(id),
+      createPersonal: async (title, content) => {
+        const created = await store.createNote(title, content);
+        return {
+          id: created.id,
+          content: created.content ?? content,
+          revision: created.revision,
+        };
+      },
+      savePersonal: async (id, content, expectedRevision) => {
+        const res = await store.editNote(id, content, expectedRevision);
         if (res.kind === 'updated') {
-          clearSupersededDraft();
-          if (!alive || docSeqAtStart !== loadedDocSeq) return true;
-          personalRevision.set(res.note.revision);
-          diskText.set(res.note.content);
-          return settleSaved();
+          return { kind: 'saved', version: res.note.revision, diskText: res.note.content };
         }
         if (res.kind === 'conflict') {
-          recordFailedDraft(expectedRevision ?? null, true, null);
-          if (alive && docSeqAtStart === loadedDocSeq) {
-            handleExternalUpdate(res.current.content, res.current.revision);
-          }
-          return false;
+          return {
+            kind: 'conflict',
+            externalText: res.current.content,
+            externalVersion: res.current.revision,
+          };
         }
-        const msg = 'Note no longer exists on Host.';
-        recordFailedDraft(expectedRevision ?? null, false, msg);
-        if (alive && docSeqAtStart === loadedDocSeq) saveError.set(msg);
-        return false;
-      } catch (reason) {
-        const msg = reason instanceof Error ? reason.message : 'Unable to save note.';
-        recordFailedDraft(expectedRevision ?? null, false, msg);
-        if (alive && docSeqAtStart === loadedDocSeq) saveError.set(msg);
-        return false;
-      }
-    }
-
-    const target = workspaceTarget();
-    const version = workspaceVersion();
-    if (!target || !version) return false;
-    try {
-      const { reply } = await host.saveFile(
-        {
-          sessionId: target.sessionId,
-          path: target.path,
-          expectedVersion: version,
-        },
-        text,
-      );
-      const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
-      if (result.kind === 'saved') {
-        clearSupersededDraft();
-        invalidateWorkspaceMarkdownCache(target.sessionId);
-        if (!alive || docSeqAtStart !== loadedDocSeq) return true;
-        workspaceVersion.set(result.version);
-        diskText.set(text);
-        return settleSaved();
-      }
-      if (result.kind === 'conflict') {
-        recordFailedDraft(version, true, null);
-        if (!alive || docSeqAtStart !== loadedDocSeq) return false;
+        return { kind: 'not_found' };
+      },
+      deletePersonal: (id) => store.deleteNote(id),
+      firstPersonalId: () => store.notes()[0]?.id,
+      readWorkspace: async (target) => {
         const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
         try {
-          const latest = await sub.readFile();
-          if (alive && docSeqAtStart === loadedDocSeq && latest.kind === 'text') {
-            handleExternalUpdate(latest.rows.originalText(), latest.version);
+          const view = await sub.readFile();
+          if (view.kind === 'text') {
+            return { kind: 'text', text: view.rows.originalText(), version: view.version };
           }
+          if (view.kind === 'absent') return { kind: 'absent' };
+          return { kind: 'unsupported', label: view.kind };
         } finally {
           await sub.close().catch(() => undefined);
         }
-        return false;
-      }
-      return false;
-    } catch (reason) {
-      const msg = reason instanceof Error ? reason.message : 'Unable to save Markdown file.';
-      recordFailedDraft(version, false, msg);
-      if (alive && docSeqAtStart === loadedDocSeq) saveError.set(msg);
-      return false;
-    }
-  };
-
-  const scheduleSave = () => {
-    if (saveTimer) clearTimeout(saveTimer);
-    saveTimer = setTimeout(() => {
-      saveTimer = null;
-      void flushSave();
-    }, 500);
-  };
-
-  const applyIncomingReview = (accept: boolean) => {
-    const pending = incomingReview();
-    if (!pending) return;
-    const docKey = currentDocKey();
-    incomingReview.set(null);
-    paintReviewDecorations(null);
-    if (accept) {
-      if (docKey) store.clearPendingDraft(docKey);
-      if (docMode() === 'workspace') workspaceVersion.set(pending.version);
-      else personalRevision.set(pending.version);
-      diskText.set(pending.text);
-      dirty.set(false);
-      saveError.set(null);
-      const docSeq = loadedDocSeq;
-      void loadMarkdownIntoEditor(pending.text, () => docSeq === loadedDocSeq).then((applied) => {
-        if (applied && alive && docSeq === loadedDocSeq) publishMetaAndContext();
-      });
-    } else {
-      // Advance base revision/version to incoming AND immediately flush local edits back!
-      if (docMode() === 'workspace') workspaceVersion.set(pending.version);
-      else personalRevision.set(pending.version);
-      dirty.set(true);
-      void flushSave();
-    }
-  };
-
-  const stopWatch = () => {
-    const sub = watchSub;
-    watchSub = null;
-    if (sub) void sub.close().catch(() => undefined);
-  };
-
-  const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) => {
-    if (!(await flushSave())) return;
-    if (!alive) return;
-    const attemptSeq = ++openAttemptSeq;
-    pendingOpenDoc = { kind: 'workspace', target };
-    loading.set(true);
-    saveError.set(null);
-    let committedDocSeq: number | null = null;
-    try {
-      const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
-      try {
-        const view = await sub.readFile();
-        if (!alive || attemptSeq !== openAttemptSeq) return;
-        if (view.kind === 'text') {
-          const raw = view.rows.originalText();
-          const docKey = workspaceDocKey(target);
-          const draft = store.getPendingDraft(docKey);
-          const restoreDraft = Boolean(draft && draft.markdown.trimEnd() !== raw.trimEnd());
-          const markdownToLoad = restoreDraft ? draft!.markdown : raw;
-          const applied = await loadMarkdownIntoEditor(
-            markdownToLoad,
-            () => attemptSeq === openAttemptSeq,
-            restoreDraft,
-          );
-          if (!applied || !alive || attemptSeq !== openAttemptSeq) return;
-          stopWatch();
-          committedDocSeq = ++loadedDocSeq;
-          pendingOpenDoc = null;
-          pendingExternalText = null;
-          viewMode.set('doc');
-          docMode.set('workspace');
-          activePersonalId.set(null);
-          personalRevision.set(null);
-          workspaceTarget.set(target);
-          diskText.set(raw);
-          incomingReview.set(null);
-          paintReviewDecorations(null);
-          if (restoreDraft && draft) {
-            workspaceVersion.set(draft.baseVersion ?? view.version);
-            editSeq = draft.version;
-            dirty.set(true);
-            saveError.set(draft.saveError);
-            if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== view.version)) {
-              const diff = computeIncomingDiffHighlights(
-                editor.getJSON() as RichDocNode,
-                draft.markdown,
-                raw,
-              );
-              incomingReview.set({ text: raw, version: view.version, diff });
-              paintReviewDecorations(diff);
-            }
-          } else {
-            if (draft) store.clearPendingDraft(docKey, draft.version);
-            workspaceVersion.set(view.version);
-            dirty.set(false);
-          }
-          publishMetaAndContext();
-        } else if (view.kind === 'absent') {
-          saveError.set(`File not found: ${target.title}`);
-        } else {
-          saveError.set(`Cannot edit ${target.title} (${view.kind}).`);
+      },
+      saveWorkspace: async (target, content, expectedVersion) => {
+        const { reply } = await host.saveFile(
+          { sessionId: target.sessionId, path: target.path, expectedVersion },
+          content,
+        );
+        const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
+        if (result.kind === 'saved') {
+          invalidateWorkspaceMarkdownCache(target.sessionId);
+          return { kind: 'saved', version: result.version, diskText: content };
         }
-      } finally {
-        await sub.close().catch(() => undefined);
-      }
-
-      if (committedDocSeq === null || !alive || committedDocSeq !== loadedDocSeq) return;
-      const watchDocSeq = committedDocSeq;
-      void (async () => {
-        try {
-          const watched = await host.subscribe('agent', 'watchFiles', {
-            sessionId: target.sessionId,
-            path: target.path,
-          });
-          if (!alive || watchDocSeq !== loadedDocSeq) {
-            void watched.close().catch(() => undefined);
-            return;
+        if (result.kind === 'conflict') {
+          const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
+          try {
+            const latest = await sub.readFile();
+            if (latest.kind === 'text') {
+              return {
+                kind: 'conflict',
+                externalText: latest.rows.originalText(),
+                externalVersion: latest.version,
+              };
+            }
+          } finally {
+            await sub.close().catch(() => undefined);
           }
-          watchSub = watched;
-          while (alive && watchSub === watched && watchDocSeq === loadedDocSeq) {
-            const event = await watched.next();
-            if (!event || !alive || watchSub !== watched || watchDocSeq !== loadedDocSeq) break;
-            const latestSub = await host.readFile({
+        }
+        return { kind: 'not_found' };
+      },
+      watchWorkspace: (target, isActive, onExternal) => {
+        let sub: Awaited<ReturnType<Host['subscribe']>> | null = null;
+        let stopped = false;
+        void (async () => {
+          try {
+            const watched = await host.subscribe('agent', 'watchFiles', {
               sessionId: target.sessionId,
               path: target.path,
             });
-            try {
-              const latest = await latestSub.readFile();
-              if (!alive || watchDocSeq !== loadedDocSeq || latest.kind !== 'text') continue;
-              if (latest.version === workspaceVersion()) continue;
-              handleExternalUpdate(latest.rows.originalText(), latest.version);
-            } finally {
-              await latestSub.close().catch(() => undefined);
+            if (stopped || !isActive()) {
+              void watched.close().catch(() => undefined);
+              return;
             }
+            sub = watched;
+            while (!stopped && isActive() && sub === watched) {
+              const event = await watched.next();
+              if (!event || stopped || !isActive() || sub !== watched) break;
+              const latestSub = await host.readFile({
+                sessionId: target.sessionId,
+                path: target.path,
+              });
+              try {
+                const latest = await latestSub.readFile();
+                if (!stopped && isActive() && latest.kind === 'text') {
+                  onExternal(latest.rows.originalText(), latest.version);
+                }
+              } finally {
+                await latestSub.close().catch(() => undefined);
+              }
+            }
+          } catch {
+            // Watch stream ended cleanly.
           }
-        } catch {
-          // Watch stream ended cleanly.
+        })();
+        return () => {
+          stopped = true;
+          const active = sub;
+          sub = null;
+          if (active) void active.close().catch(() => undefined);
+        };
+      },
+    },
+    editor: {
+      loadMarkdown: async (fullMarkdown, isValid) => {
+        const { frontmatter: fm, body } = splitFrontmatter(fullMarkdown);
+        const hydratedAssets = await hydrateNoteAssets(body);
+        if (!alive || !isValid()) {
+          revokeBlobUrls(hydratedAssets.blobUrls);
+          return { applied: false, frontmatter: fm, docJson: '' };
         }
-      })();
-    } catch (reason) {
-      if (alive && attemptSeq === openAttemptSeq) {
-        saveError.set(reason instanceof Error ? reason.message : 'Unable to read Markdown file.');
-      }
-    } finally {
-      if (alive && attemptSeq === openAttemptSeq) {
-        pendingOpenDoc = null;
-        loading.set(false);
-      }
-    }
-  };
-
-  const openPersonalNote = async (id?: string) => {
-    if (!(await flushSave())) return;
-    if (!alive) return;
-    const attemptSeq = ++openAttemptSeq;
-    pendingOpenDoc = id ? { kind: 'personal', id } : null;
-    loading.set(true);
-    saveError.set(null);
-    try {
-      let targetId = id ?? store.notes()[0]?.id;
-      let content: string;
-      let revision: string;
-      if (targetId) {
-        pendingOpenDoc = { kind: 'personal', id: targetId };
-        const doc = await store.readNote(targetId);
-        if (!alive || attemptSeq !== openAttemptSeq) return;
-        if (doc) {
-          targetId = doc.id;
-          content = doc.content;
-          revision = doc.revision;
-        } else {
-          const created = await store.createNote('Untitled', '# Untitled\n\n');
-          if (!alive || attemptSeq !== openAttemptSeq) return;
-          targetId = created.id;
-          content = created.content ?? '# Untitled\n\n';
-          revision = created.revision;
+        revokeBlobUrls(ownedBlobUrls);
+        ownedBlobUrls.clear();
+        for (const url of hydratedAssets.blobUrls) ownedBlobUrls.add(url);
+        runtimeUrlToAssetUri.clear();
+        for (const [runtimeUrl, assetUri] of hydratedAssets.urlMap.entries()) {
+          runtimeUrlToAssetUri.set(runtimeUrl, assetUri);
         }
-      } else {
-        const created = await store.createNote('Untitled', '# Untitled\n\n');
-        if (!alive || attemptSeq !== openAttemptSeq) return;
-        targetId = created.id;
-        content = created.content ?? '# Untitled\n\n';
-        revision = created.revision;
-      }
-      const docKey = personalDocKey(targetId);
-      const draft = store.getPendingDraft(docKey);
-      const restoreDraft = Boolean(draft && draft.markdown.trimEnd() !== content.trimEnd());
-      const markdownToLoad = restoreDraft ? draft!.markdown : content;
-      const applied = await loadMarkdownIntoEditor(
-        markdownToLoad,
-        () => attemptSeq === openAttemptSeq,
-        restoreDraft,
-      );
-      if (!applied || !alive || attemptSeq !== openAttemptSeq) return;
-      stopWatch();
-      loadedDocSeq += 1;
-      pendingOpenDoc = null;
-      pendingExternalText = null;
-      viewMode.set('doc');
-      docMode.set('personal');
-      workspaceTarget.set(null);
-      workspaceVersion.set(null);
-      activePersonalId.set(targetId);
-      diskText.set(content);
-      incomingReview.set(null);
-      paintReviewDecorations(null);
-      if (restoreDraft && draft) {
-        personalRevision.set(draft.baseVersion ?? revision);
-        editSeq = draft.version;
-        dirty.set(true);
-        saveError.set(draft.saveError);
-        if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== revision)) {
-          const diff = computeIncomingDiffHighlights(
-            editor.getJSON() as RichDocNode,
-            draft.markdown,
-            content,
-          );
-          incomingReview.set({ text: content, version: revision, diff });
-          paintReviewDecorations(diff);
+        let settledJson = '';
+        suppressChange = true;
+        try {
+          editor.setContent(hydratedAssets.markdown, 'markdown');
+          const parsed = editor.getJSON() as RichDocNode;
+          const hydrated = hydrateLiveBlocks(parsed);
+          if (JSON.stringify(hydrated) !== JSON.stringify(parsed)) {
+            editor.setContent(hydrated, 'json');
+          }
+          const settledDoc = editor.getJSON() as RichDocNode;
+          settledJson = JSON.stringify(settledDoc);
+          confirmDelete.set(false);
+          propertiesExpanded.set(false);
+          outline.set(extractOutline(settledDoc));
+          editorTick.set(editorTick() + 1);
+        } finally {
+          suppressChange = false;
         }
-      } else {
-        if (draft) store.clearPendingDraft(docKey, draft.version);
-        personalRevision.set(revision);
-        dirty.set(false);
-      }
+        return { applied: true, frontmatter: fm, docJson: settledJson };
+      },
+      clear: () => {
+        revokeBlobUrls(ownedBlobUrls);
+        ownedBlobUrls.clear();
+        runtimeUrlToAssetUri.clear();
+        suppressChange = true;
+        try {
+          editor.setContent('', 'markdown');
+          confirmDelete.set(false);
+          propertiesExpanded.set(false);
+          outline.set([]);
+          editorTick.set(editorTick() + 1);
+        } finally {
+          suppressChange = false;
+        }
+      },
+      getDocNode: () => editor.getJSON() as RichDocNode,
+      getDocJson: () => JSON.stringify(editor.getJSON()),
+      serializeBody: () =>
+        dehydrateNoteAssets(serializeDocToMarkdown(editor.getJSON() as RichDocNode)),
+      paintHighlights: paintReviewDecorations,
+    },
+    onChange: (snapshot) => {
+      sessionState.set({ ...snapshot });
+      if (snapshot.doc) viewMode.set('doc');
       publishMetaAndContext();
-    } catch (reason) {
-      if (alive && attemptSeq === openAttemptSeq) {
-        saveError.set(reason instanceof Error ? reason.message : 'Unable to open note.');
-      }
-    } finally {
-      if (alive && attemptSeq === openAttemptSeq) {
-        pendingOpenDoc = null;
-        loading.set(false);
-      }
-    }
-  };
+    },
+  });
 
+  const loadWorkspaceFile = (target: WorkspaceMarkdownFileTarget) =>
+    docSession.openWorkspace(target);
+  const openPersonalNote = (id?: string) => docSession.openPersonal(id);
   const createNewPersonalNote = async (title = 'Untitled') => {
-    if (!(await flushSave())) return;
-    if (!alive) return;
     switcherOpen.set(false);
-    try {
-      const created = await store.createNote(title, `# ${title}\n\n`);
-      if (!alive) return;
-      await openPersonalNote(created.id);
-      if (alive) editor.focus();
-    } catch (reason) {
-      if (alive) {
-        saveError.set(reason instanceof Error ? reason.message : 'Unable to create note.');
-      }
-    }
+    const ok = await docSession.createPersonal(title);
+    if (ok && alive) editor.focus();
   };
 
   const openCollectionItem = (item: CollectionDocSummary) => {
@@ -1082,10 +775,10 @@ export function NotesStageView(props: {
   };
 
   const handleFileUris = (uris: readonly string[]) => {
-    const docSeq = loadedDocSeq;
+    const targetDoc = docSession.current;
     void (async () => {
       for (const raw of uris) {
-        if (!alive || docSeq !== loadedDocSeq) return;
+        if (!docSession.isCurrent(targetDoc)) return;
         const uri = raw.trim();
         if (!uri) continue;
         const isLocal =
@@ -1094,18 +787,20 @@ export function NotesStageView(props: {
           let src = uri;
           if (isLocal) {
             if (!host.localFolderPicker) {
-              saveError.set('Local file drops are only supported when connected to a local Host.');
+              docSession.setError(
+                'Local file drops are only supported when connected to a local Host.',
+              );
               continue;
             }
             try {
               const imported = await store.importAsset(uri);
-              if (!alive || docSeq !== loadedDocSeq) return;
+              if (!docSession.isCurrent(targetDoc)) return;
               const playable = imported.playbackUrl ?? uri;
               runtimeUrlToAssetUri.set(playable, imported.uri);
               src = playable;
             } catch (reason) {
-              if (alive && docSeq === loadedDocSeq) {
-                saveError.set(
+              if (docSession.isCurrent(targetDoc)) {
+                docSession.setError(
                   reason instanceof Error
                     ? reason.message
                     : 'Unable to import dropped video asset.',
@@ -1128,13 +823,15 @@ export function NotesStageView(props: {
         } else if (IMAGE_EXT_RE.test(uri)) {
           if (isLocal) {
             if (!host.localFolderPicker) {
-              saveError.set('Local file drops are only supported when connected to a local Host.');
+              docSession.setError(
+                'Local file drops are only supported when connected to a local Host.',
+              );
               continue;
             }
             try {
               const imported = await store.importAsset(uri);
               const displayUri = await store.resolveAssetDataUri(imported.uri);
-              if (!alive || docSeq !== loadedDocSeq) return;
+              if (!docSession.isCurrent(targetDoc)) return;
               if (displayUri) {
                 runtimeUrlToAssetUri.set(displayUri, imported.uri);
                 editor.run(
@@ -1145,8 +842,8 @@ export function NotesStageView(props: {
                 );
               }
             } catch (reason) {
-              if (alive && docSeq === loadedDocSeq) {
-                saveError.set(
+              if (docSession.isCurrent(targetDoc)) {
+                docSession.setError(
                   reason instanceof Error
                     ? reason.message
                     : 'Unable to import dropped image asset.',
@@ -1172,23 +869,23 @@ export function NotesStageView(props: {
 
   const handlePastedFiles = async (
     files: readonly { mime?: string; data?: Uint8Array | string; name?: string }[],
-    expectedDocSeq = loadedDocSeq,
+    targetDoc = docSession.current,
   ) => {
     for (const file of files) {
-      if (!alive || expectedDocSeq !== loadedDocSeq) return;
+      if (!docSession.isCurrent(targetDoc)) return;
       if (!file.mime || !file.data) continue;
       if (file.mime.startsWith('image/')) {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           // Persist content-addressed binary to Host managed assets — never dump base64 into .md!
           const stored = await store.storeAsset(file.mime, dataBase64, file.name);
-          if (!alive || expectedDocSeq !== loadedDocSeq) return;
+          if (!docSession.isCurrent(targetDoc)) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           editor.run(command('setImage', { src: displayUri, alt: file.name ?? 'image' }));
         } catch (reason) {
-          if (alive && expectedDocSeq === loadedDocSeq) {
-            saveError.set(
+          if (docSession.isCurrent(targetDoc)) {
+            docSession.setError(
               reason instanceof Error ? reason.message : 'Unable to store pasted image asset.',
             );
           }
@@ -1197,7 +894,7 @@ export function NotesStageView(props: {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           const stored = await store.storeAsset(file.mime, dataBase64, file.name);
-          if (!alive || expectedDocSeq !== loadedDocSeq) return;
+          if (!docSession.isCurrent(targetDoc)) return;
           let playable = host.localFolderPicker ? (stored.playbackUrl ?? stored.uri) : stored.uri;
           if (
             platform.os === 'web' &&
@@ -1225,8 +922,8 @@ export function NotesStageView(props: {
             }),
           );
         } catch (reason) {
-          if (alive && expectedDocSeq === loadedDocSeq) {
-            saveError.set(
+          if (docSession.isCurrent(targetDoc)) {
+            docSession.setError(
               reason instanceof Error ? reason.message : 'Unable to store dropped video asset.',
             );
           }
@@ -1306,39 +1003,17 @@ export function NotesStageView(props: {
   });
 
   const stopUpdate = editor.on('update', () => {
-    if (suppressChange || loading()) return;
+    if (suppressChange || docSession.loading || !docSession.current) return;
     const currentDoc = editor.getJSON() as RichDocNode;
-    const currentJson = JSON.stringify(currentDoc);
-    if (currentJson === lastSavedDocJson) {
-      if (dirty()) {
-        editSeq = store.nextDraftVersion();
-        dirty.set(false);
-        const docKey = currentDocKey();
-        if (docKey) store.clearPendingDraft(docKey, editSeq);
-        publishMetaAndContext();
-      }
-      return;
-    }
-    editSeq = store.nextDraftVersion();
-    dirty.set(true);
     outline.set(extractOutline(currentDoc));
     editorTick.set(editorTick() + 1);
-    publishMetaAndContext();
-    scheduleSave();
+    docSession.markEditorUpdated(JSON.stringify(currentDoc));
   });
 
   // Live sync Personal Notes edited by Agent tools (NoteEdit / NoteCreate) via Host watch stream
   const stopHostWatch = store.onWatch((event) => {
-    if (!alive || docMode() !== 'personal') return;
-    const currentId = activePersonalId();
-    if (!currentId || event.id !== currentId) return;
-    if (event.kind === 'changed' && event.revision !== personalRevision()) {
-      const docSeq = loadedDocSeq;
-      void store.readNote(currentId).then((doc) => {
-        if (!alive || docSeq !== loadedDocSeq || !doc) return;
-        if (doc.revision === personalRevision()) return;
-        handleExternalUpdate(doc.content, doc.revision);
-      });
+    if (event.kind === 'changed') {
+      docSession.handlePersonalWatchChanged(event.id, event.revision);
     }
   });
 
@@ -1347,14 +1022,13 @@ export function NotesStageView(props: {
     const tabKey = stageProps.tabKey;
     void store.ready.then(() => {
       if (!alive) return;
-      const remembered = tabKey ? store.getRememberedTabDoc(tabKey) : undefined;
+      const remembered = tabKey ? store.vault().getTab(tabKey) : undefined;
       if (remembered && remembered.params === params) {
-        store.deleteRememberedTabDoc(tabKey!);
-        const doc = remembered.doc as RememberedTabDoc;
-        if (doc.kind === 'workspace') {
-          void loadWorkspaceFile(doc.target);
+        store.vault().deleteTab(tabKey!);
+        if (remembered.target.kind === 'workspace') {
+          void loadWorkspaceFile(remembered.target.target);
         } else {
-          void openPersonalNote(doc.id);
+          void openPersonalNote(remembered.target.id);
         }
         return;
       }
@@ -1365,7 +1039,7 @@ export function NotesStageView(props: {
         void openPersonalNote(id || undefined);
       } else if (params && 'kind' in params && params.kind === 'personal') {
         void openPersonalNote(params.noteId);
-      } else if (docMode() === 'personal' && !activePersonalId()) {
+      } else if (!docSession.current) {
         void openPersonalNote();
       }
     });
@@ -1393,42 +1067,8 @@ export function NotesStageView(props: {
   );
 
   cleanup(() => {
-    const tabKey = stageProps.tabKey;
-    const docKey = currentDocKey();
-    if (tabKey) {
-      const rememberedDoc: RememberedTabDoc | null =
-        pendingOpenDoc ??
-        (untracked(docMode) === 'workspace'
-          ? untracked(workspaceTarget)
-            ? { kind: 'workspace', target: untracked(workspaceTarget)! }
-            : null
-          : untracked(activePersonalId)
-            ? { kind: 'personal', id: untracked(activePersonalId)! }
-            : null);
-      if (rememberedDoc) {
-        store.setRememberedTabDoc(tabKey, {
-          params: untracked(stageProps.params),
-          doc: rememberedDoc,
-        });
-      }
-    }
-    if (docKey && !untracked(loading) && (untracked(dirty) || untracked(incomingReview) !== null)) {
-      if (editSeq === 0) editSeq = store.nextDraftVersion();
-      store.putPendingDraft(docKey, {
-        version: editSeq,
-        markdown: serializeCurrentMarkdown(),
-        baseVersion:
-          untracked(docMode) === 'workspace'
-            ? untracked(workspaceVersion)
-            : untracked(personalRevision),
-        hasConflict: untracked(incomingReview) !== null,
-        saveError: untracked(saveError),
-      });
-    }
-    const flushing = flushSave();
+    docSession.dispose(stageProps.tabKey, untracked(stageProps.params));
     alive = false;
-    void flushing;
-    stopWatch();
     stopHostWatch();
     stopTx();
     stopUpdate();
@@ -1442,7 +1082,7 @@ export function NotesStageView(props: {
   const switchToRawSource = () => {
     const target = workspaceTarget();
     if (!target) return;
-    void flushSave().then((ok) => {
+    void docSession.flushSave().then((ok) => {
       if (ok && alive) stageProps.stage.openRawFile?.(target);
     });
   };
@@ -1799,42 +1439,8 @@ export function NotesStageView(props: {
                 confirmDelete.set(true);
                 return;
               }
-              const deletingId = activePersonalId();
-              const docSeqAtDelete = loadedDocSeq;
-              const attemptSeqAtDelete = openAttemptSeq;
               confirmDelete.set(false);
-              if (!deletingId) return;
-              void (async () => {
-                try {
-                  await store.deleteNote(deletingId);
-                  store.clearPendingDraft(personalDocKey(deletingId));
-                  if (
-                    !alive ||
-                    docSeqAtDelete !== loadedDocSeq ||
-                    activePersonalId() !== deletingId
-                  ) {
-                    return;
-                  }
-                  loadedDocSeq += 1;
-                  dirty.set(false);
-                  incomingReview.set(null);
-                  saveError.set(null);
-                  activePersonalId.set(null);
-                  if (attemptSeqAtDelete !== openAttemptSeq) return;
-                  const remaining = store.notes();
-                  if (remaining.length > 0) {
-                    await openPersonalNote(remaining[0]!.id);
-                  } else {
-                    await createNewPersonalNote();
-                  }
-                } catch (reason) {
-                  if (alive) {
-                    saveError.set(
-                      reason instanceof Error ? reason.message : 'Unable to delete note.',
-                    );
-                  }
-                }
-              })();
+              void docSession.deleteCurrentPersonal();
             }}
             style={{
               height: 26,
@@ -1903,7 +1509,7 @@ export function NotesStageView(props: {
           </Text>
           <Button
             accessibilityLabel="Accept incoming edit"
-            onPress={() => applyIncomingReview(true)}
+            onPress={() => docSession.resolveConflict(true)}
             style={{
               height: 24,
               paddingHorizontal: 8,
@@ -1920,7 +1526,7 @@ export function NotesStageView(props: {
           </Button>
           <Button
             accessibilityLabel="Keep local edits"
-            onPress={() => applyIncomingReview(false)}
+            onPress={() => docSession.resolveConflict(false)}
             style={{
               height: 24,
               paddingHorizontal: 8,
@@ -1951,7 +1557,7 @@ export function NotesStageView(props: {
           <Text style={{ ...captionTextStyle, color: C.danger, flex: 1 }}>{saveError()!}</Text>
           <Button
             accessibilityLabel="Dismiss error"
-            onPress={() => saveError.set(null)}
+            onPress={() => docSession.setError(null)}
             style={{ width: 22, height: 22, alignItems: 'center', justifyContent: 'center' }}
           >
             <Icon name="close" size={12} color={C.muted} />
@@ -2061,12 +1667,9 @@ export function NotesStageView(props: {
                     const next = meta.hasExplicitStatus
                       ? order[(order.indexOf(meta.status) + 1) % order.length]!
                       : 'todo';
-                    const nextMd = updateFrontmatterStatus(serializeCurrentMarkdown(), next);
-                    frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                    editSeq = store.nextDraftVersion();
-                    dirty.set(true);
-                    publishMetaAndContext();
-                    void flushSave();
+                    docSession.applyFrontmatterMarkdown(
+                      updateFrontmatterStatus(docSession.serializeCurrentMarkdown(), next),
+                    );
                   }}
                   style={{
                     height: 22,
@@ -2100,12 +1703,9 @@ export function NotesStageView(props: {
                     const cur = docMeta().priority?.toLowerCase() ?? null;
                     const next =
                       order[(order.indexOf(cur as (typeof order)[number]) + 1) % order.length];
-                    const nextMd = updateFrontmatterPriority(serializeCurrentMarkdown(), next);
-                    frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                    editSeq = store.nextDraftVersion();
-                    dirty.set(true);
-                    publishMetaAndContext();
-                    void flushSave();
+                    docSession.applyFrontmatterMarkdown(
+                      updateFrontmatterPriority(docSession.serializeCurrentMarkdown(), next),
+                    );
                   }}
                   style={{
                     height: 22,
@@ -2142,15 +1742,12 @@ export function NotesStageView(props: {
                         accessibilityLabel={`Remove tag ${tag()}`}
                         onPress={() => {
                           const target = tag();
-                          const nextMd = updateFrontmatterTags(
-                            serializeCurrentMarkdown(),
-                            docMeta().tags.filter((t) => t !== target),
+                          docSession.applyFrontmatterMarkdown(
+                            updateFrontmatterTags(
+                              docSession.serializeCurrentMarkdown(),
+                              docMeta().tags.filter((t) => t !== target),
+                            ),
                           );
-                          frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                          editSeq = store.nextDraftVersion();
-                          dirty.set(true);
-                          publishMetaAndContext();
-                          void flushSave();
                         }}
                         style={{
                           width: 14,
@@ -2189,30 +1786,24 @@ export function NotesStageView(props: {
                       tagDraft.set('');
                       addingTag.set(false);
                       if (!clean) return;
-                      const nextMd = updateFrontmatterTags(serializeCurrentMarkdown(), [
-                        ...docMeta().tags,
-                        clean,
-                      ]);
-                      frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                      editSeq = store.nextDraftVersion();
-                      dirty.set(true);
-                      publishMetaAndContext();
-                      void flushSave();
+                      docSession.applyFrontmatterMarkdown(
+                        updateFrontmatterTags(docSession.serializeCurrentMarkdown(), [
+                          ...docMeta().tags,
+                          clean,
+                        ]),
+                      );
                     }}
                     onBlur={() => {
                       const clean = tagDraft().trim().replace(/,/g, '');
                       tagDraft.set('');
                       addingTag.set(false);
                       if (!clean) return;
-                      const nextMd = updateFrontmatterTags(serializeCurrentMarkdown(), [
-                        ...docMeta().tags,
-                        clean,
-                      ]);
-                      frontmatter.set(splitFrontmatter(nextMd).frontmatter);
-                      editSeq = store.nextDraftVersion();
-                      dirty.set(true);
-                      publishMetaAndContext();
-                      void flushSave();
+                      docSession.applyFrontmatterMarkdown(
+                        updateFrontmatterTags(docSession.serializeCurrentMarkdown(), [
+                          ...docMeta().tags,
+                          clean,
+                        ]),
+                      );
                     }}
                     placeholder="tag…"
                     autoFocus
@@ -2232,12 +1823,7 @@ export function NotesStageView(props: {
               bubbleMenu={activeBubbleMenu()}
               bubbleMenuPlacement={slashQuery() !== null || wikiQuery() !== null ? 'bottom' : 'top'}
               onCompositionChange={({ composing: active }) => {
-                composing = active;
-                if (!active && pendingExternalText) {
-                  const pending = pendingExternalText;
-                  pendingExternalText = null;
-                  handleExternalUpdate(pending.text, pending.version);
-                }
+                docSession.setComposing(active);
               }}
               onFileDrop={(event) => {
                 if (event.uris.length > 0) handleFileUris(event.uris);
@@ -2254,7 +1840,7 @@ export function NotesStageView(props: {
                   }
                 ).files;
                 if (droppedFiles && droppedFiles.length > 0) {
-                  const docSeqAtDrop = loadedDocSeq;
+                  const targetDoc = docSession.current;
                   void (async () => {
                     const normalized: {
                       mime?: string;
@@ -2262,8 +1848,9 @@ export function NotesStageView(props: {
                       name?: string;
                     }[] = [];
                     for (const entry of droppedFiles) {
+                      if (!docSession.isCurrent(targetDoc)) return;
                       if (entry.status === 'tooLarge') {
-                        saveError.set(
+                        docSession.setError(
                           entry.name
                             ? `${entry.name} is too large to drop directly.`
                             : 'Dropped file is too large.',
@@ -2279,11 +1866,13 @@ export function NotesStageView(props: {
                             name: entry.name || entry.file.name,
                           });
                         } catch (reason) {
-                          saveError.set(
-                            reason instanceof Error
-                              ? reason.message
-                              : 'Unable to read dropped file.',
-                          );
+                          if (docSession.isCurrent(targetDoc)) {
+                            docSession.setError(
+                              reason instanceof Error
+                                ? reason.message
+                                : 'Unable to read dropped file.',
+                            );
+                          }
                         }
                       } else if (entry.mime && entry.data) {
                         normalized.push({
@@ -2293,8 +1882,8 @@ export function NotesStageView(props: {
                         });
                       }
                     }
-                    if (normalized.length > 0 && alive && docSeqAtDrop === loadedDocSeq) {
-                      await handlePastedFiles(normalized, docSeqAtDrop);
+                    if (normalized.length > 0 && docSession.isCurrent(targetDoc)) {
+                      await handlePastedFiles(normalized, targetDoc);
                     }
                   })();
                 }
