@@ -395,7 +395,7 @@ fn ensure_shell_path(
         let Ok(existing) = fs::read_to_string(&rc_file) else {
             return (ShellPathOutcome::Unwritable, Some(rc_file));
         };
-        if existing.contains(MARKER_COMMENT) {
+        if existing.lines().any(|line| line.trim() == snippet) {
             record_marker(&marker, &rc_file);
             return (ShellPathOutcome::AlreadyConfigured, Some(rc_file));
         }
@@ -632,15 +632,16 @@ mod tests {
         assert!(rc.contains(MARKER_COMMENT));
         assert!(rc.contains("$HOME/.local/bin"));
 
-        // If the user later removes our line from .zprofile, automatic launches
-        // respect that edit instead of re-inserting it.
-        fs::write(home.join(".zprofile"), "# my own config\n").unwrap();
+        // If the user later comments out or removes the PATH line (even leaving
+        // the marker comment behind), automatic launches respect that edit.
+        let edited_rc = format!("# my own config\n{MARKER_COMMENT}\n# {POSIX_PATH_SNIPPET}\n");
+        fs::write(home.join(".zprofile"), &edited_rc).unwrap();
         let second = register(&maka, &env).unwrap();
         assert_eq!(second.symlink, SymlinkOutcome::Unchanged);
         assert_eq!(second.shell_path, ShellPathOutcome::AlreadyAttempted);
         assert_eq!(
             fs::read_to_string(home.join(".zprofile")).unwrap(),
-            "# my own config\n"
+            edited_rc
         );
 
         // Switching shells still configures the new shell's rc even though zsh
@@ -666,7 +667,8 @@ mod tests {
         assert_eq!(third.symlink, SymlinkOutcome::Unchanged);
         assert_eq!(third.shell_path, ShellPathOutcome::Configured);
         let rc_after = fs::read_to_string(home.join(".zprofile")).unwrap();
-        assert!(rc_after.starts_with("# my own config\n\n# Added by Maka\n"));
+        assert!(rc_after.starts_with(&edited_rc));
+        assert!(rc_after.lines().any(|line| line == POSIX_PATH_SNIPPET));
     }
 
     #[test]
