@@ -1679,7 +1679,16 @@ fn next_action(
         {
             return Action::Prepare(Preparation::Notifications { attempt: id });
         }
+        let required_tool_fallback = !attempt.has_tools
+            && protocol.finish_reason == maka_agent_facts::model::ModelFinishReason::Stop
+            && model
+                .as_ref()
+                .and_then(|m| m.request.as_ref())
+                .is_some_and(|req| {
+                    req.required_tool_choice && req.required_tool_fallback_of.is_none()
+                });
         let needs_continuation = truncated
+            || required_tool_fallback
             || protocol.finish_reason == maka_agent_facts::model::ModelFinishReason::ToolCalls
             || (attempt.has_tools && has_local_tool_calls(view, id));
         if let Some(cell) = view

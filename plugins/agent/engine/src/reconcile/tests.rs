@@ -301,6 +301,8 @@ pub(crate) fn model_closure(
         },
         summary_repair_of: None,
         compaction_recovery: None,
+        required_tool_choice: false,
+        required_tool_fallback_of: None,
         source_capture: source.clone(),
         source_digest: source.digest.clone(),
         effective_source_digest: source.digest.clone(),
@@ -1556,6 +1558,8 @@ fn fallback_model_level(step: StepId, request: &ContentRef) -> ModelLevel {
             },
             summary_repair_of: None,
             compaction_recovery: None,
+            required_tool_choice: false,
+            required_tool_fallback_of: None,
             source_capture: request.clone(),
             source_digest: request.digest.clone(),
             effective_source_digest: request.digest.clone(),
@@ -2422,5 +2426,65 @@ fn batch_accept_siblings_stops_at_first_unsettled_or_busy_sibling() {
         )
         .is_empty(),
         "must stop at busy call_b instead of skipping ahead to call_c"
+    );
+}
+
+#[test]
+fn required_tool_choice_stop_without_tools_triggers_one_fallback_then_completes() {
+    use maka_agent_facts::{accounting::Outcome, model::ModelFinishReason};
+    use maka_plugin_core::operation::OperationCleanup;
+
+    let (mut view, request) = admitted_retry_view(0);
+    let now = UnixMillis(1_000);
+    let step1 = StepId::new();
+    let attempt1 = ModelAttemptId::new();
+    for fact in [
+        Fact::StepPrepared {
+            step: step1,
+            request: request.clone(),
+            adjudications: vec![],
+        },
+        Fact::ModelAttemptPrepared {
+            attempt: attempt1,
+            step: step1,
+        },
+        Fact::ModelAttemptAdmitted {
+            attempt: attempt1,
+            upstream: serde_json::Value::Null,
+        },
+        Fact::ModelClosed {
+            attempt: attempt1,
+            outcome: Outcome::Success,
+            diagnostic: None,
+            usage: Default::default(),
+            protocol: closure_protocol(ModelFinishReason::Stop),
+        },
+        Fact::ModelCleanupObserved {
+            attempt: attempt1,
+            cleanup: OperationCleanup::Confirmed,
+        },
+    ] {
+        apply_policy_fact(&mut view, fact);
+    }
+
+    let mut model = fallback_model_level(step1, &request);
+    model.compaction = CompactionLevel::None;
+    model.request.as_mut().unwrap().required_tool_choice = true;
+
+    assert!(
+        matches!(
+            next(&view, &Live::default(), now, Some(&model), false),
+            Action::Prepare(Preparation::ToolContinuation { attempt }) if attempt == attempt1
+        ),
+        "Stop without tools on a Required step must trigger one bounded fallback"
+    );
+
+    model.request.as_mut().unwrap().required_tool_fallback_of = Some(attempt1);
+    assert!(
+        matches!(
+            next(&view, &Live::default(), now, Some(&model), false),
+            Action::Terminate(Terminal::Completed)
+        ),
+        "fallback step that also stops without tools must complete without looping"
     );
 }

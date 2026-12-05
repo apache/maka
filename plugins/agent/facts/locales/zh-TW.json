@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "你派發的任務（messageId: {message_id}）需要介入，尚未結束。用 {instruction} 查看待處理的提問或審批並在權限內處理，需要人工決策時轉告使用者；不要重複派發。任務結束後仍會通知你。",
     "delegated_task_ended": "你派發的任務（messageId: {message_id}）已結束，狀態：{status}。如需完整記錄可呼叫 {read_uri} 或 {session_read}。{inline_result}",
     "operation_result_unknown": "操作結果尚未確認，請檢查目前狀態後繼續。",
-    "computer_repl_state_label": "REPL 狀態"
+    "computer_repl_state_label": "REPL 狀態",
+    "required_tool_fallback_cue": "你上面的回覆是以純文字寫出的，使用者看不到。請呼叫 SendUser 傳送給使用者，或者如果無需使用者關注請呼叫 sleep。"
   },
   "bot": {
     "list_separator": "、",

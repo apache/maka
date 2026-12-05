@@ -126,6 +126,7 @@ pub enum ToolChoiceMode {
     #[default]
     Auto,
     None,
+    Required,
 }
 
 impl ToolChoiceMode {
@@ -146,4 +147,17 @@ pub struct Request {
     pub tool_choice: ToolChoiceMode,
     pub provider_options: Value,
     pub max_output_tokens: Option<u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ToolChoiceMode;
+
+    #[test]
+    fn tool_choice_mode_required_round_trips() {
+        let json = serde_json::to_string(&ToolChoiceMode::Required).expect("serialize");
+        assert_eq!(json, "\"required\"");
+        let parsed: ToolChoiceMode = serde_json::from_str(&json).expect("deserialize");
+        assert_eq!(parsed, ToolChoiceMode::Required);
+    }
 }

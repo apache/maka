@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "委任したタスク（messageId: {message_id}）は対応が必要で、まだ完了していません。現在の権限の範囲内で {instruction} を確認して対処し、人手での操作が必要な場合はユーザーに依頼してください。タスクを再委任しないでください。完了時には別途通知されます。",
     "delegated_task_ended": "委任したタスク（messageId: {message_id}）がステータス {status} で終了しました。完全な文脈やツール出力が必要な場合は {read_uri} または {session_read} を呼び出してください。{inline_result}",
     "operation_result_unknown": "操作結果が不明です。現在の状態を確認してから続行してください。",
-    "computer_repl_state_label": "REPL の状態"
+    "computer_repl_state_label": "REPL の状態",
+    "required_tool_fallback_cue": "上記の回答はプレーンテキストとして書かれており、ユーザーには表示されません。届けるには SendUser を呼び出し、注意が不要な場合は sleep を呼び出してください。"
   },
   "bot": {
     "list_separator": "、",

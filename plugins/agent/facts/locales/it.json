@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "L'attività che hai delegato (messageId: {message_id}) richiede attenzione e non è ancora terminata. Ispeziona {instruction} nell'ambito della tua autorità attuale; chiedi all'utente se è necessario un intervento umano. Non inviare nuovamente l'attività. Riceverai comunque una notifica al termine.",
     "delegated_task_ended": "L'attività che hai delegato (messageId: {message_id}) si è conclusa con stato {status}. Per il contesto completo o gli output degli strumenti, chiama {read_uri} o {session_read}.{inline_result}",
     "operation_result_unknown": "L'esito dell'operazione è sconosciuto. Verifica lo stato attuale e prosegui da lì.",
-    "computer_repl_state_label": "Stato REPL"
+    "computer_repl_state_label": "Stato REPL",
+    "required_tool_fallback_cue": "La risposta sopra è stata scritta come testo semplice e non è visibile all’utente. Chiama SendUser per inviarla, oppure sleep se nulla richiede la sua attenzione."
   },
   "bot": {
     "list_separator": ", ",

@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "Ihre delegierte Aufgabe (messageId: {message_id}) erfordert Aufmerksamkeit und ist noch nicht abgeschlossen. Prüfen Sie {instruction} im Rahmen Ihrer bestehenden Befugnisse; fragen Sie den Benutzer, falls menschliches Eingreifen erforderlich ist. Senden Sie die Aufgabe nicht erneut ab. Sie werden weiterhin benachrichtigt, wenn sie endet.",
     "delegated_task_ended": "Ihre delegierte Aufgabe (messageId: {message_id}) endete mit dem Status {status}. Für den vollständigen Kontext oder Tool-Ausgaben rufen Sie {read_uri} oder {session_read} auf.{inline_result}",
     "operation_result_unknown": "Das Ergebnis des Vorgangs ist unbekannt. Prüfen Sie den aktuellen Zustand und fahren Sie von dort aus fort.",
-    "computer_repl_state_label": "REPL-Zustand"
+    "computer_repl_state_label": "REPL-Zustand",
+    "required_tool_fallback_cue": "Ihre obige Antwort wurde als einfacher Text geschrieben und ist für den Benutzer nicht sichtbar. Rufen Sie SendUser auf, um sie zu senden, oder sleep, wenn nichts seine Aufmerksamkeit erfordert."
   },
   "bot": {
     "list_separator": ", ",

@@ -84,7 +84,8 @@
     "delegated_task_needs_attention": "Your delegated task (messageId: {message_id}) needs attention and has not finished. Inspect {instruction} within your existing authority; ask the user if human action is required. Do not redispatch the task. You will still be notified when it ends.",
     "delegated_task_ended": "Your delegated task (messageId: {message_id}) ended with status {status}. For full context or tool outputs, call {read_uri} or {session_read}.{inline_result}",
     "operation_result_unknown": "The operation result is unknown. Check the current state and continue from there.",
-    "computer_repl_state_label": "REPL state"
+    "computer_repl_state_label": "REPL state",
+    "required_tool_fallback_cue": "Your answer above was written as plain text and is not visible to the user. Call SendUser to deliver it, or sleep if nothing needs their attention."
   },
   "bot": {
     "list_separator": ", ",
