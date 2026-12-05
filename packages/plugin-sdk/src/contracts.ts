@@ -95037,12 +95037,6 @@ export const contracts: {
                 type: 'string',
                 description: 'Local file path or file:// URI dropped by the user into a note.',
               },
-              pinned: {
-                type: 'boolean',
-                description:
-                  'When true (e.g. inserted into a workspace Markdown file outside the plugin\ndirectory), marks the asset as pinned so deleting a personal note never GCs it.',
-                default: false,
-              },
             },
             required: ['path'],
             title: 'NotesImportAssetInput',
@@ -95358,12 +95352,6 @@ export const contracts: {
               filename: {
                 type: ['string', 'null'],
                 default: null,
-              },
-              pinned: {
-                type: 'boolean',
-                description:
-                  'When true (e.g. inserted into a workspace Markdown file outside the plugin\ndirectory), marks the asset as pinned so deleting a personal note never GCs it.',
-                default: false,
               },
             },
             required: ['mimeType', 'dataBase64'],

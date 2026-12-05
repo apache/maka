@@ -7234,11 +7234,6 @@ export interface ServiceMethods {
          * Local file path or file:// URI dropped by the user into a note.
          */
         path: string;
-        /**
-         * When true (e.g. inserted into a workspace Markdown file outside the plugin
-         * directory), marks the asset as pinned so deleting a personal note never GCs it.
-         */
-        pinned?: boolean;
       };
       output: {
         id: string;
@@ -7290,11 +7285,6 @@ export interface ServiceMethods {
         mimeType: string;
         dataBase64: string;
         filename?: string | null;
-        /**
-         * When true (e.g. inserted into a workspace Markdown file outside the plugin
-         * directory), marks the asset as pinned so deleting a personal note never GCs it.
-         */
-        pinned?: boolean;
       };
       output: {
         id: string;

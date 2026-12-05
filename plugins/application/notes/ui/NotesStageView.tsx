@@ -111,6 +111,35 @@ type ViewMode = 'doc' | 'table' | 'board';
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif)(\?.*)?$/i;
 const NOTE_ASSET_URI_RE = /note-asset:\/\/([a-f0-9]{64}\.[a-z0-9]+)/gi;
 
+interface PendingNoteDraft {
+  readonly markdown: string;
+  readonly baseVersion: string | null;
+  readonly hasConflict: boolean;
+  readonly saveError: string | null;
+}
+
+type RememberedTabDoc =
+  | { readonly kind: 'personal'; readonly id: string }
+  | { readonly kind: 'workspace'; readonly target: WorkspaceMarkdownFileTarget };
+
+// Preserves unsaved/conflicting drafts and active document across Stage tab unmounts
+// (ResourcePane mounts only the active tab). Cleared as soon as a save/resolution settles.
+const pendingDrafts = new Map<string, PendingNoteDraft>();
+const rememberedTabDocs = new Map<
+  string,
+  { readonly params: NotesRouteParams; readonly doc: RememberedTabDoc }
+>();
+
+function workspaceDocKey(target: WorkspaceMarkdownFileTarget): string {
+  const pathKey =
+    'bytesBase64' in target.path ? target.path.bytesBase64 : JSON.stringify(target.path);
+  return `workspace:${target.sessionId}:${pathKey}`;
+}
+
+function personalDocKey(id: string): string {
+  return `personal:${id}`;
+}
+
 function parentPathOf(path: WorkspacePath): WorkspacePath | null {
   if (!('bytesBase64' in path) || typeof path.bytesBase64 !== 'string') return null;
   try {
@@ -323,12 +352,11 @@ export function NotesStageView(props: {
       },
       insertFrameImage: async ({ time, dataBase64 }, insertAfterPos) => {
         const seqAtStart = switchSeq;
-        const pinned = docMode() === 'workspace';
         const ts = formatTimestamp(time);
         const safeTs = ts.replace(/:/g, '-');
         const filename = `video-frame-${safeTs}.png`;
         try {
-          const stored = await store.storeAsset('image/png', dataBase64, filename, pinned);
+          const stored = await store.storeAsset('image/png', dataBase64, filename);
           if (!alive || seqAtStart !== switchSeq) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
@@ -480,7 +508,20 @@ export function NotesStageView(props: {
     return joinFrontmatter(frontmatter(), body);
   };
 
-  const loadMarkdownIntoEditor = async (fullMarkdown: string, expectedSeq?: number) => {
+  const currentDocKey = (): string | null => {
+    if (docMode() === 'workspace') {
+      const target = workspaceTarget();
+      return target ? workspaceDocKey(target) : null;
+    }
+    const id = activePersonalId();
+    return id ? personalDocKey(id) : null;
+  };
+
+  const loadMarkdownIntoEditor = async (
+    fullMarkdown: string,
+    expectedSeq?: number,
+    isRestoredDraft = false,
+  ) => {
     const { frontmatter: fm, body } = splitFrontmatter(fullMarkdown);
     const hydratedAssets = await hydrateNoteAssets(body);
     if (!alive || (expectedSeq !== undefined && expectedSeq !== switchSeq)) {
@@ -505,7 +546,7 @@ export function NotesStageView(props: {
         editor.setContent(hydrated, 'json');
       }
       const settledDoc = editor.getJSON() as RichDocNode;
-      lastSavedDocJson = JSON.stringify(settledDoc);
+      lastSavedDocJson = isRestoredDraft ? '' : JSON.stringify(settledDoc);
       confirmDelete.set(false);
       propertiesExpanded.set(false);
       outline.set(extractOutline(settledDoc));
@@ -602,9 +643,17 @@ export function NotesStageView(props: {
     const savingSeq = editSeq;
     const savingDocJson = JSON.stringify(editor.getJSON());
     const modeAtStart = docMode();
+    const docKey = currentDocKey();
     const text = serializeCurrentMarkdown();
 
+    const clearMatchingDraft = () => {
+      if (docKey && pendingDrafts.get(docKey)?.markdown === text) {
+        pendingDrafts.delete(docKey);
+      }
+    };
+
     const settleSaved = (): boolean => {
+      clearMatchingDraft();
       lastSavedDocJson = savingDocJson;
       saveError.set(null);
       if (editSeq === savingSeq) {
@@ -621,25 +670,53 @@ export function NotesStageView(props: {
 
     if (modeAtStart === 'personal') {
       const id = activePersonalId();
+      const expectedRevision = personalRevision() ?? undefined;
       if (!id) return false;
       try {
-        const res = await store.editNote(id, text, personalRevision() ?? undefined);
-        if (!alive || seqAtStart !== switchSeq) return false;
+        const res = await store.editNote(id, text, expectedRevision);
         if (res.kind === 'updated') {
+          clearMatchingDraft();
+          if (!alive || seqAtStart !== switchSeq) return true;
           personalRevision.set(res.note.revision);
           diskText.set(res.note.content);
           return settleSaved();
         }
         if (res.kind === 'conflict') {
-          handleExternalUpdate(res.current.content, res.current.revision);
+          if (docKey) {
+            pendingDrafts.set(docKey, {
+              markdown: text,
+              baseVersion: expectedRevision ?? null,
+              hasConflict: true,
+              saveError: null,
+            });
+          }
+          if (alive && seqAtStart === switchSeq) {
+            handleExternalUpdate(res.current.content, res.current.revision);
+          }
           return false;
         }
-        saveError.set('Note no longer exists on Host.');
+        const msg = 'Note no longer exists on Host.';
+        if (docKey) {
+          pendingDrafts.set(docKey, {
+            markdown: text,
+            baseVersion: expectedRevision ?? null,
+            hasConflict: false,
+            saveError: msg,
+          });
+        }
+        if (alive && seqAtStart === switchSeq) saveError.set(msg);
         return false;
       } catch (reason) {
-        if (alive && seqAtStart === switchSeq) {
-          saveError.set(reason instanceof Error ? reason.message : 'Unable to save note.');
+        const msg = reason instanceof Error ? reason.message : 'Unable to save note.';
+        if (docKey) {
+          pendingDrafts.set(docKey, {
+            markdown: text,
+            baseVersion: expectedRevision ?? null,
+            hasConflict: false,
+            saveError: msg,
+          });
         }
+        if (alive && seqAtStart === switchSeq) saveError.set(msg);
         return false;
       }
     }
@@ -656,15 +733,25 @@ export function NotesStageView(props: {
         },
         text,
       );
-      if (!alive || seqAtStart !== switchSeq) return false;
       const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
       if (result.kind === 'saved') {
+        clearMatchingDraft();
+        invalidateWorkspaceMarkdownCache(target.sessionId);
+        if (!alive || seqAtStart !== switchSeq) return true;
         workspaceVersion.set(result.version);
         diskText.set(text);
-        invalidateWorkspaceMarkdownCache(target.sessionId);
         return settleSaved();
       }
       if (result.kind === 'conflict') {
+        if (docKey) {
+          pendingDrafts.set(docKey, {
+            markdown: text,
+            baseVersion: version,
+            hasConflict: true,
+            saveError: null,
+          });
+        }
+        if (!alive || seqAtStart !== switchSeq) return false;
         const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
         try {
           const latest = await sub.readFile();
@@ -678,9 +765,16 @@ export function NotesStageView(props: {
       }
       return false;
     } catch (reason) {
-      if (alive && seqAtStart === switchSeq) {
-        saveError.set(reason instanceof Error ? reason.message : 'Unable to save Markdown file.');
+      const msg = reason instanceof Error ? reason.message : 'Unable to save Markdown file.';
+      if (docKey) {
+        pendingDrafts.set(docKey, {
+          markdown: text,
+          baseVersion: version,
+          hasConflict: false,
+          saveError: msg,
+        });
       }
+      if (alive && seqAtStart === switchSeq) saveError.set(msg);
       return false;
     }
   };
@@ -696,9 +790,11 @@ export function NotesStageView(props: {
   const applyIncomingReview = (accept: boolean) => {
     const pending = incomingReview();
     if (!pending) return;
+    const docKey = currentDocKey();
     incomingReview.set(null);
     paintReviewDecorations(null);
     if (accept) {
+      if (docKey) pendingDrafts.delete(docKey);
       if (docMode() === 'workspace') workspaceVersion.set(pending.version);
       else personalRevision.set(pending.version);
       diskText.set(pending.text);
@@ -744,11 +840,33 @@ export function NotesStageView(props: {
         if (!alive || seq !== switchSeq) return;
         if (view.kind === 'text') {
           const raw = view.rows.originalText();
-          workspaceVersion.set(view.version);
+          const docKey = workspaceDocKey(target);
+          const draft = pendingDrafts.get(docKey);
           diskText.set(raw);
-          dirty.set(false);
-          await loadMarkdownIntoEditor(raw, seq);
-          if (alive && seq === switchSeq) publishMetaAndContext();
+          if (draft && draft.markdown.trimEnd() !== raw.trimEnd()) {
+            workspaceVersion.set(draft.baseVersion ?? view.version);
+            dirty.set(true);
+            saveError.set(draft.saveError);
+            await loadMarkdownIntoEditor(draft.markdown, seq, true);
+            if (alive && seq === switchSeq) {
+              if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== view.version)) {
+                const diff = computeIncomingDiffHighlights(
+                  editor.getJSON() as RichDocNode,
+                  draft.markdown,
+                  raw,
+                );
+                incomingReview.set({ text: raw, version: view.version, diff });
+                paintReviewDecorations(diff);
+              }
+              publishMetaAndContext();
+            }
+          } else {
+            if (draft) pendingDrafts.delete(docKey);
+            workspaceVersion.set(view.version);
+            dirty.set(false);
+            await loadMarkdownIntoEditor(raw, seq);
+            if (alive && seq === switchSeq) publishMetaAndContext();
+          }
         } else if (view.kind === 'absent') {
           saveError.set(`File not found: ${target.title}`);
         } else {
@@ -839,11 +957,33 @@ export function NotesStageView(props: {
         revision = created.revision;
       }
       activePersonalId.set(targetId);
-      personalRevision.set(revision);
+      const docKey = personalDocKey(targetId);
+      const draft = pendingDrafts.get(docKey);
       diskText.set(content);
-      dirty.set(false);
-      await loadMarkdownIntoEditor(content, seq);
-      if (alive && seq === switchSeq) publishMetaAndContext();
+      if (draft && draft.markdown.trimEnd() !== content.trimEnd()) {
+        personalRevision.set(draft.baseVersion ?? revision);
+        dirty.set(true);
+        saveError.set(draft.saveError);
+        await loadMarkdownIntoEditor(draft.markdown, seq, true);
+        if (alive && seq === switchSeq) {
+          if (draft.hasConflict || (draft.baseVersion && draft.baseVersion !== revision)) {
+            const diff = computeIncomingDiffHighlights(
+              editor.getJSON() as RichDocNode,
+              draft.markdown,
+              content,
+            );
+            incomingReview.set({ text: content, version: revision, diff });
+            paintReviewDecorations(diff);
+          }
+          publishMetaAndContext();
+        }
+      } else {
+        if (draft) pendingDrafts.delete(docKey);
+        personalRevision.set(revision);
+        dirty.set(false);
+        await loadMarkdownIntoEditor(content, seq);
+        if (alive && seq === switchSeq) publishMetaAndContext();
+      }
     } catch (reason) {
       if (alive && seq === switchSeq) {
         saveError.set(reason instanceof Error ? reason.message : 'Unable to open note.');
@@ -950,7 +1090,6 @@ export function NotesStageView(props: {
 
   const handleFileUris = (uris: readonly string[]) => {
     const seqAtStart = switchSeq;
-    const pinned = docMode() === 'workspace';
     void (async () => {
       for (const raw of uris) {
         if (!alive || seqAtStart !== switchSeq) return;
@@ -966,7 +1105,7 @@ export function NotesStageView(props: {
               continue;
             }
             try {
-              const imported = await store.importAsset(uri, pinned);
+              const imported = await store.importAsset(uri);
               if (!alive || seqAtStart !== switchSeq) return;
               const playable = imported.playbackUrl ?? uri;
               runtimeUrlToAssetUri.set(playable, imported.uri);
@@ -1000,7 +1139,7 @@ export function NotesStageView(props: {
               continue;
             }
             try {
-              const imported = await store.importAsset(uri, pinned);
+              const imported = await store.importAsset(uri);
               const displayUri = await store.resolveAssetDataUri(imported.uri);
               if (!alive || seqAtStart !== switchSeq) return;
               if (displayUri) {
@@ -1042,7 +1181,6 @@ export function NotesStageView(props: {
     files: readonly { mime?: string; data?: Uint8Array | string; name?: string }[],
     expectedSeq = switchSeq,
   ) => {
-    const pinned = docMode() === 'workspace';
     for (const file of files) {
       if (!alive || expectedSeq !== switchSeq) return;
       if (!file.mime || !file.data) continue;
@@ -1050,7 +1188,7 @@ export function NotesStageView(props: {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           // Persist content-addressed binary to Host managed assets — never dump base64 into .md!
-          const stored = await store.storeAsset(file.mime, dataBase64, file.name, pinned);
+          const stored = await store.storeAsset(file.mime, dataBase64, file.name);
           if (!alive || expectedSeq !== switchSeq) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
@@ -1065,7 +1203,7 @@ export function NotesStageView(props: {
       } else if (file.mime.startsWith('video/')) {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
-          const stored = await store.storeAsset(file.mime, dataBase64, file.name, pinned);
+          const stored = await store.storeAsset(file.mime, dataBase64, file.name);
           if (!alive || expectedSeq !== switchSeq) return;
           let playable = host.localFolderPicker ? (stored.playbackUrl ?? stored.uri) : stored.uri;
           if (
@@ -1211,8 +1349,19 @@ export function NotesStageView(props: {
 
   effect(() => {
     const params = stageProps.params();
+    const tabKey = stageProps.tabKey;
     void store.ready.then(() => {
       if (!alive) return;
+      const remembered = tabKey ? rememberedTabDocs.get(tabKey) : undefined;
+      if (remembered && remembered.params === params) {
+        rememberedTabDocs.delete(tabKey!);
+        if (remembered.doc.kind === 'workspace') {
+          void loadWorkspaceFile(remembered.doc.target);
+        } else {
+          void openPersonalNote(remembered.doc.id);
+        }
+        return;
+      }
       if (params && 'kind' in params && params.kind === 'file') {
         void loadWorkspaceFile(params.fileTarget as WorkspaceMarkdownFileTarget);
       } else if (params && 'uri' in params && params.uri.startsWith('note://')) {
@@ -1248,8 +1397,41 @@ export function NotesStageView(props: {
   );
 
   cleanup(() => {
+    const tabKey = stageProps.tabKey;
+    const docKey = currentDocKey();
+    if (tabKey) {
+      if (docMode() === 'workspace') {
+        const target = workspaceTarget();
+        if (target) {
+          rememberedTabDocs.set(tabKey, {
+            params: untracked(stageProps.params),
+            doc: { kind: 'workspace', target },
+          });
+        }
+      } else {
+        const id = activePersonalId();
+        if (id) {
+          rememberedTabDocs.set(tabKey, {
+            params: untracked(stageProps.params),
+            doc: { kind: 'personal', id },
+          });
+        }
+      }
+    }
+    if (docKey && (untracked(dirty) || untracked(incomingReview) !== null)) {
+      pendingDrafts.set(docKey, {
+        markdown: serializeCurrentMarkdown(),
+        baseVersion:
+          untracked(docMode) === 'workspace'
+            ? untracked(workspaceVersion)
+            : untracked(personalRevision),
+        hasConflict: untracked(incomingReview) !== null,
+        saveError: untracked(saveError),
+      });
+    }
+    const flushing = flushSave();
     alive = false;
-    void flushSave();
+    void flushing;
     stopWatch();
     stopHostWatch();
     stopTx();
@@ -1622,12 +1804,16 @@ export function NotesStageView(props: {
                 return;
               }
               const deletingId = activePersonalId();
+              const seqAtDelete = switchSeq;
               confirmDelete.set(false);
               if (!deletingId) return;
               void (async () => {
                 try {
                   await store.deleteNote(deletingId);
-                  if (!alive) return;
+                  pendingDrafts.delete(personalDocKey(deletingId));
+                  if (!alive || seqAtDelete !== switchSeq || activePersonalId() !== deletingId) {
+                    return;
+                  }
                   dirty.set(false);
                   incomingReview.set(null);
                   saveError.set(null);

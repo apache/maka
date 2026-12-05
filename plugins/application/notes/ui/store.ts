@@ -260,13 +260,11 @@ export function createPersonalNotesStore(host: Host) {
     mimeType: string,
     dataBase64: string,
     filename?: string,
-    pinned?: boolean,
   ): Promise<NotesStoreAssetOutput> => {
     const attempt = await host.settingsMutation('notes', 'storeAsset', {
       mimeType,
       dataBase64,
       ...(filename ? { filename } : {}),
-      ...(pinned ? { pinned: true } : {}),
     });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out) throw new Error('Unable to store note asset on Host.');
@@ -279,11 +277,8 @@ export function createPersonalNotesStore(host: Host) {
     return out;
   };
 
-  const importAsset = async (path: string, pinned?: boolean): Promise<NotesStoreAssetOutput> => {
-    const attempt = await host.settingsMutation('notes', 'importAsset', {
-      path,
-      ...(pinned ? { pinned: true } : {}),
-    });
+  const importAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
+    const attempt = await host.settingsMutation('notes', 'importAsset', { path });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
     if (out.playbackUrl) {
