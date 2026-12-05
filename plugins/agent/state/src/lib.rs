@@ -801,12 +801,14 @@ fn migrate_external_agent_full_access(
         if role_narrowed {
             continue;
         }
+        // Only upgrade legacy workspace_write sessions; preserve read_only sessions
+        // that may have been explicitly narrowed via RPC or CLI metadata calls.
         let Some(previous_access) = obj
             .get("permissions")
             .and_then(serde_json::Value::as_object)
             .and_then(|perms| perms.get("access"))
             .and_then(serde_json::Value::as_str)
-            .filter(|access| matches!(*access, "read_only" | "workspace_write"))
+            .filter(|access| *access == "workspace_write")
             .map(str::to_owned)
         else {
             continue;
@@ -1479,6 +1481,14 @@ mod migration_tests {
                 }),
             ),
             (
+                "ext-explicit-readonly",
+                serde_json::json!({
+                    "backend": ext_backend,
+                    "permissions": { "access": "read_only", "requestPermissions": false },
+                    "boundary_revision": 1
+                }),
+            ),
+            (
                 "ext-narrow-role",
                 serde_json::json!({
                     "backend": ext_backend,
@@ -1544,6 +1554,10 @@ mod migration_tests {
         let ext_service = read("ext-service-only");
         assert_eq!(ext_service["permissions"]["access"], "workspace_write");
         assert_eq!(ext_service["boundary_revision"], 0);
+
+        let ext_ro = read("ext-explicit-readonly");
+        assert_eq!(ext_ro["permissions"]["access"], "read_only");
+        assert_eq!(ext_ro["boundary_revision"], 1);
 
         let ext_narrow = read("ext-narrow-role");
         assert_eq!(ext_narrow["permissions"]["access"], "read_only");

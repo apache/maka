@@ -253,6 +253,10 @@ impl Owner {
         if recovery {
             configuration.permissions.access = WorkspaceAccess::ReadOnly;
             configuration.permissions.request_permissions = false;
+        } else if basis.model.is_some()
+            && let Some(native_access) = configuration.native_access_before_external
+        {
+            configuration.permissions.access = native_access;
         }
         let permission_ceiling = maka_sandbox::Permissions {
             sandbox: self

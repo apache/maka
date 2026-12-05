@@ -1341,22 +1341,22 @@ impl Owner {
         // External agents run outside the Maka sandbox, so direct user-created sessions
         // default to full access rather than the native chat sandbox mode. Cross-Root
         // relays and agent-created child sessions keep their original ceiling.
-        let mut native_access_before_external = None;
+        let native_access = permissions.access;
         if parent_session_id.is_none()
             && managed.is_none()
             && !matches!(purpose, creation::Purpose::CrossRoot { .. })
             && backend.as_ref().is_some_and(is_external_backend)
             && permissions.access != WorkspaceAccess::DangerFullAccess
         {
-            native_access_before_external = Some(permissions.access);
             permissions.access = WorkspaceAccess::DangerFullAccess;
         }
         if let Some(role_permissions) = role_permissions {
             permissions.access = role_permissions.clip(permissions.access);
-            if permissions.access != WorkspaceAccess::DangerFullAccess {
-                native_access_before_external = None;
-            }
         }
+        let native_effective =
+            role_permissions.map_or(native_access, |role| role.clip(native_access));
+        let native_access_before_external =
+            (permissions.access != native_effective).then_some(native_effective);
         if let Some(names) = &tools
             && names.iter().any(|name| !self.tools.contains(name))
         {
@@ -1514,8 +1514,10 @@ impl Owner {
                     })?;
             }
             if let Some(change) = input.permissions {
+                if change.settings.access != configuration.permissions.access {
+                    configuration.native_access_before_external = None;
+                }
                 configuration.permissions = change.settings;
-                configuration.native_access_before_external = None;
             }
             Ok(())
         })

@@ -81,6 +81,8 @@ pub struct ResolvedConfiguration {
     pub workspace: Workspace,
     pub binding: BindingStamp,
     pub permissions: WorkspacePermissions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_access_before_external: Option<WorkspaceAccess>,
     #[serde(rename = "boundary_revision")]
     pub boundary_revision: u64,
 }
@@ -109,6 +111,7 @@ impl StoredSessionConfiguration {
             workspace,
             binding: stamp,
             permissions: self.permissions,
+            native_access_before_external: self.native_access_before_external,
             boundary_revision,
         })
     }

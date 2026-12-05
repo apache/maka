@@ -808,8 +808,9 @@ async fn external_agent_sessions_default_to_full_access_without_escalating_child
             WorkspaceAccess::ReadOnly
         );
 
-        // A freshly created external session promoted from WorkspaceWrite restores
-        // WorkspaceWrite if later switched to a native model.
+        // A freshly created external session promoted from WorkspaceWrite keeps its
+        // restorable native access across approval-only metadata updates and user forks,
+        // and restores WorkspaceWrite when switched back to a native model.
         let ext_to_native_created = commit_mutation(
             &rig,
             "create",
@@ -829,6 +830,58 @@ async fn external_agent_sessions_default_to_full_access_without_escalating_child
             .as_str()
             .ok_or("ext_to_native id missing")?
             .to_owned();
+        let ext_to_native_rev = owner.mutable_session(&ext_to_native_id).await?.revision;
+        let toggle_approvals = update_permissions(
+            &rig,
+            &ext_to_native_id,
+            ext_to_native_rev,
+            WorkspaceAccess::DangerFullAccess,
+            false,
+            false,
+        )
+        .await?;
+        assert_eq!(toggle_approvals["kind"], "committed", "{toggle_approvals}");
+
+        // User fork inherits restorable native access and restores WorkspaceWrite on native switch.
+        let fork_rev = owner.mutable_session(&ext_to_native_id).await?.revision;
+        let forked_ext = commit_mutation(
+            &rig,
+            "fork",
+            json!({
+                "sessionId": ext_to_native_id,
+                "expectedRevision": fork_rev,
+                "position": {"kind": "end"},
+                "title": "Forked external",
+                "labels": [],
+                "side": true,
+            }),
+        )
+        .await?;
+        assert_eq!(forked_ext["kind"], "forked", "{forked_ext}");
+        let forked_ext_id = forked_ext["session"]["id"]
+            .as_str()
+            .ok_or("forked external id missing")?
+            .to_owned();
+        let fork_back = commit_mutation(
+            &rig,
+            "selectBackend",
+            json!({
+                "sessionId": forked_ext_id,
+                "backend": native_model,
+            }),
+        )
+        .await?;
+        assert_eq!(fork_back["kind"], "committed", "{fork_back}");
+        assert_eq!(
+            owner
+                .mutable_session(&forked_ext_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::WorkspaceWrite
+        );
+
         let back_to_native = commit_mutation(
             &rig,
             "selectBackend",
@@ -1043,6 +1096,66 @@ Inspect only.
     assert!(
         child_cleanup.is_empty(),
         "child external agent fixture cleanup: {child_cleanup:?}"
+    );
+
+    // 5. A one-off native model Run on an auto-promoted external session (without calling
+    // selectBackend) stays bound to the pre-external native sandbox, not DangerFullAccess.
+    let mut oneoff_rig = Rig::new()?;
+    let oneoff_outcome = AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(60), async {
+        let _seed = oneoff_rig
+            .start_configured(None, |config| {
+                config["external"] = json!({"runtimes": {"codex": true}});
+            })
+            .await?;
+        let owner = oneoff_rig.captured.lock().unwrap().clone().unwrap();
+        let workspace = oneoff_rig.directory.path().join("workspace");
+        let external_backend = json!({
+            "kind": "executor",
+            "selection": { "executor": "external", "settings": { "runtime": "codex" } }
+        });
+        let created = commit_mutation(
+            &oneoff_rig,
+            "create",
+            json!({
+                "title": "External with one-off native run",
+                "labels": [],
+                "workspace": { "kind": "directory", "path": workspace },
+                "backend": external_backend,
+            }),
+        )
+        .await?;
+        assert_eq!(created["kind"], "created", "{created}");
+        let session_id = created["session"]["id"]
+            .as_str()
+            .ok_or("oneoff session id missing")?
+            .to_owned();
+        assert_eq!(
+            owner
+                .mutable_session(&session_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::DangerFullAccess
+        );
+        // Assemble a native model Run directly on the external session without selectBackend.
+        oneoff_rig.assemble(&session_id).await?;
+        let access = &oneoff_rig.driver.as_ref().unwrap().access;
+        let live = access.live_configuration().await?;
+        assert_eq!(live.permissions.access, WorkspaceAccess::WorkspaceWrite);
+        assert_ne!(access.workspace_sandbox_floor().await?, Sandbox::Disabled);
+        Ok::<_, Box<dyn Error + Send + Sync>>(())
+    }))
+    .catch_unwind()
+    .await;
+    let oneoff_cleanup = oneoff_rig.finish().await;
+    assert!(
+        matches!(&oneoff_outcome, Ok(Ok(Ok(())))),
+        "one-off native run sandbox regression: {oneoff_outcome:?}"
+    );
+    assert!(
+        oneoff_cleanup.is_empty(),
+        "one-off native run fixture cleanup: {oneoff_cleanup:?}"
     );
     Ok(())
 }
