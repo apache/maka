@@ -276,7 +276,11 @@ function App(
     const root = target();
     return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
   };
-  const sidebarExpanded = signal(isCompactViewport() ? false : (saved?.sidebarExpanded ?? true));
+  const sidebarExpanded = signal(
+    isCompactViewport()
+      ? selection().kind === 'agent' && selected() === null
+      : (saved?.sidebarExpanded ?? true),
+  );
   let wasCompact = isCompactViewport();
   effect(() => {
     const compactNow = isCompactViewport();
@@ -1387,16 +1391,50 @@ function App(
     showComputers() &&
     selected() === null &&
     (!isLocal() || (target() !== undefined && target()!.rootId !== localRootId));
-  const emptyRootView = () => (
-    <RootEmptyState
-      root={target() ?? currentRoot()}
-      checkout={checkout()}
-      creating={targetCreating()}
-      retryCreation={retryCreation()}
-      newConversation={newScoped}
-      openRooms={openRemoteRooms}
-    />
+  const withFallbackHeader = (content: JSX.Element, title?: string) => (
+    <View style={{ flex: 1, minHeight: 0 }}>
+      <If when={!shell.sidebarDocked() && !topChromeBar}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            height: 44,
+            paddingHorizontal: 8,
+            flexShrink: 0,
+          }}
+        >
+          <SidebarToggle
+            expanded={sidebarExpanded()}
+            toggle={() => sidebarExpanded.set(!sidebarExpanded())}
+          />
+          <If when={Boolean(title)}>
+            <Text
+              style={[
+                { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.semibold },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {title}
+            </Text>
+          </If>
+        </View>
+      </If>
+      <View style={{ flex: 1, minHeight: 0 }}>{content}</View>
+    </View>
   );
+  const emptyRootView = () =>
+    withFallbackHeader(
+      <RootEmptyState
+        root={target() ?? currentRoot()}
+        checkout={checkout()}
+        creating={targetCreating()}
+        retryCreation={retryCreation()}
+        newConversation={newScoped}
+        openRooms={openRemoteRooms}
+      />,
+      (target() ?? currentRoot())?.name,
+    );
   const fleetSidebar = (dialog?: boolean) => (
     <RootSidebar
       roots={roots}
@@ -1613,7 +1651,11 @@ function App(
                 else={
                   <If
                     when={viewRuntime()?.ready()}
-                    else={selected() !== null ? <ConversationSkeleton /> : emptyRootView()}
+                    else={
+                      selected() !== null
+                        ? withFallbackHeader(<ConversationSkeleton />)
+                        : emptyRootView()
+                    }
                   >
                     {viewRuntime()?.renderView(
                       configuration.session,
@@ -1622,7 +1664,7 @@ function App(
                         shell,
                         attach: session.set,
                       },
-                      { loading: () => <ConversationSkeleton /> },
+                      { loading: () => withFallbackHeader(<ConversationSkeleton />) },
                     )}
                   </If>
                 }
@@ -1631,12 +1673,15 @@ function App(
               </If>
             }
           >
-            <MirrorBrowser
-              root={currentRoot()}
-              selection={scopedSelection}
-              open={openScoped}
-              local={() => void showLocal()}
-            />
+            {withFallbackHeader(
+              <MirrorBrowser
+                root={currentRoot()}
+                selection={scopedSelection}
+                open={openScoped}
+                local={() => void showLocal()}
+              />,
+              currentRoot()?.name,
+            )}
           </If>
         </Workbench>
         <If when={!shell.sidebarDocked() && !isCompactViewport() && platform.os !== 'web'}>

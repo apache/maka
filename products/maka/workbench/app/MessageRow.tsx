@@ -58,6 +58,7 @@ import {
   layered,
   floatingStyle,
   IconButton,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
@@ -597,7 +598,10 @@ export function MessageRow({
             }
           });
         }
-        const revealed = menu && 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100';
+        const revealed =
+          menu && !isTouchIdiom()
+            ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+            : undefined;
         const toggleSource = () =>
           inputAction(setSourceMode, { sessionId, key: rowKey(row()), value: !sourceMode() });
         const Item = (props: { label: string; disabled?: boolean; select(): void }) => (
@@ -760,7 +764,7 @@ export function MessageRow({
                                 minWidth: 0,
                                 justifyContent: 'flex-start',
                                 alignItems: 'center',
-                                gap: 8,
+                                gap: isTouchIdiom() ? 4 : 8,
                                 // The first glyph starts where the message does.
                                 marginLeft:
                                   platform.idiom === 'terminal'

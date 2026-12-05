@@ -734,8 +734,23 @@ impl ListState {
             return;
         }
         self.items_changed = true;
-        // The visible content keeps its place instead.
-        if !matches!(self.pin, Some(Pin::Reading { .. })) {
+        // Preserve a reading anchor, or an active scroll-to-end pin on a list
+        // that follows its end: live streams append rows while initial scrollToEnd
+        // measurements are still settling.
+        let keep_end_pin = self.follow_end.is_some()
+            && matches!(
+                self.pin,
+                Some(
+                    Pin::Following {
+                        target: PinTarget::End,
+                        ..
+                    } | Pin::WaitingForIdle {
+                        target: PinTarget::End,
+                        ..
+                    }
+                )
+            );
+        if !keep_end_pin && !matches!(self.pin, Some(Pin::Reading { .. })) {
             self.pin = None;
         }
         self.parent_offsets_changed |= self.parent;
@@ -787,7 +802,22 @@ impl ListState {
             return;
         }
         self.items_changed = true;
-        self.pin = None;
+        let keep_end_pin = self.follow_end.is_some()
+            && matches!(
+                self.pin,
+                Some(
+                    Pin::Following {
+                        target: PinTarget::End,
+                        ..
+                    } | Pin::WaitingForIdle {
+                        target: PinTarget::End,
+                        ..
+                    }
+                )
+            );
+        if !keep_end_pin {
+            self.pin = None;
+        }
         let anchor = self.visible_anchor().and_then(|(cut, _)| {
             let (first, _) = self.reading_anchor()?;
             let top = self.natural_offset();
@@ -4345,10 +4375,21 @@ mod tests {
         // The user scrolls away: the pin ends.
         l.reported(4000.0, 2);
         assert!(!l.pinned());
-        // Splices end it too.
+        // Splices end it too when the list is not following its end.
         l.pin(Some(PinTarget::End), 4650.0, false, false);
         l.splice(0, 1, 0);
         assert!(!l.pinned());
+
+        // When autoscroll-to-bottom is active, live tail splices keep an
+        // in-flight scrollToEnd pin alive until visible rows finish measuring.
+        let mut live = list(20, 50.0, 400.0);
+        live.follow_end = Some(24.0);
+        live.pin(Some(PinTarget::End), 600.0, false, false);
+        live.splice(20, 0, 2);
+        assert!(live.pinned());
+        live.measured(21, 90.0);
+        assert!(matches!(live.follow_pin(0.0), Follow::By(d) if d > 0.0));
+        assert_eq!(live.offset, live.own_end());
 
         // Forwarded relative correction shifts a running native animation's
         // destination too; the owner must not retarget that same change.

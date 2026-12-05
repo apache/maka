@@ -23,7 +23,7 @@ import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { lucide } from './lucide';
-import { C, bodyTextStyle } from './ui';
+import { C, inputTextStyle, isTouchIdiom } from './ui';
 
 type Selection = { start: number; end: number };
 type Props = {
@@ -61,7 +61,7 @@ export function SkillInput(props: Props) {
   const status = signal<ComposerInputState | null>(null);
   const composition = signal(false);
   const valueCount = signal(0);
-  const height = signal(bodyTextStyle.lineHeight);
+  const height = signal(inputTextStyle.lineHeight);
   let alive = true;
   let frame: ReturnType<typeof requestAnimationFrame> | undefined;
   const focused = signal(false);
@@ -163,7 +163,7 @@ export function SkillInput(props: Props) {
   });
   effect(() => {
     const node = native();
-    if (node && status() && props.autoFocus) node.focus();
+    if (node && status() && props.autoFocus && !isTouchIdiom()) node.focus();
   });
   const caretMoved = () => {
     if (frame !== undefined || !alive) return;
@@ -195,7 +195,7 @@ export function SkillInput(props: Props) {
   };
   return (
     <View
-      style={[props.style, { height: height(), minHeight: bodyTextStyle.lineHeight }]}
+      style={[props.style, { height: height(), minHeight: inputTextStyle.lineHeight }]}
       onFileDrop={props.onFileDrop}
       onFileDragEnter={props.onFileDragEnter}
       onFileDragLeave={props.onFileDragLeave}
@@ -218,12 +218,12 @@ export function SkillInput(props: Props) {
         tokenIcon={lucide.book[0].d}
         captureKeys={captureKeys()}
         styles={{
-          root: { ...bodyTextStyle, color: C.text },
+          root: { ...inputTextStyle, color: C.text },
           content: { padding: 0 },
           caret: { backgroundColor: C.text },
           placeholder: { color: C.muted },
           nodes: {
-            paragraph: bodyTextStyle,
+            paragraph: inputTextStyle,
             skill: { verticalAlign: 'text-bottom' },
             session: { verticalAlign: 'text-bottom' },
           },

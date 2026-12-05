@@ -69,6 +69,7 @@ import {
   textTooltip,
   fontSizes,
   fontWeights,
+  isTouchIdiom,
   sectionHeaderTextStyle,
 } from './ui';
 
@@ -1004,7 +1005,7 @@ export function RoomReactionStrip(props: {
               accessibilityLabel={tr('Add reaction')}
               tooltip={textTooltip(() => tr('Add reaction'))}
               class={
-                pickerOpen() || platform.idiom === 'terminal'
+                pickerOpen() || platform.idiom === 'terminal' || isTouchIdiom()
                   ? 'opacity-100'
                   : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
               }

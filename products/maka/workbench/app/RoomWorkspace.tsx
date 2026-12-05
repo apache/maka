@@ -63,6 +63,7 @@ import {
   floatingStyle,
   Header,
   inputTextStyle,
+  isTouchIdiom,
   layered,
   lineWidth,
   menuRowHoverStyle,
@@ -615,7 +616,11 @@ export function createRoomWorkspace(options: {
             placeholder={tr('Search rooms…')}
             value={searchQuery()}
             onChange={({ value }) => searchQuery.set(value)}
-            style={{ ...captionTextStyle, color: C.text, flex: 1 }}
+            style={{
+              ...(isTouchIdiom() ? inputTextStyle : captionTextStyle),
+              color: C.text,
+              flex: 1,
+            }}
           />
           <If when={Boolean(searchQuery())}>
             <Button
@@ -1864,7 +1869,7 @@ export function RoomTimeline(props: {
         <ModalDialog size="form" onCancel={() => editingTopic.set(false)}>
           <DialogHeader title={tr('Edit room topic')} />
           <Input
-            autoFocus
+            autoFocus={!isTouchIdiom()}
             accessibilityLabel={tr('Room topic')}
             placeholder={tr('Room topic (optional)')}
             value={topicDraft()}

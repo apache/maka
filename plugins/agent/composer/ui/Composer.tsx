@@ -60,6 +60,7 @@ import {
   C,
   bodyTextStyle,
   inputTextStyle,
+  isTouchIdiom,
   captionTextStyle,
   compact,
   controlStyle,
@@ -933,7 +934,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                             placeholderColor: C.muted,
                           }}
                           focusStyle={{ borderColor: C.accent }}
-                          autoFocus
+                          autoFocus={!isTouchIdiom()}
                           value={path()}
                           onChange={({ value }) => path.set(value)}
                           onSubmit={() => {
@@ -976,7 +977,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         onEscape={escapeComposer}
                         testID="message"
                         accessibilityLabel={tr('Message composer')}
-                        autoFocus={owner !== null || local !== null}
+                        autoFocus={!isTouchIdiom() && (owner !== null || local !== null)}
                         value={owner?.draft() ?? local?.draft() ?? ''}
                         readonly={owner ? !owner.editable() : !local || local.sending()}
                         onChange={

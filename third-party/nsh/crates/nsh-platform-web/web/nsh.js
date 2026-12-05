@@ -291,7 +291,7 @@ const KEYFRAMES = `
    on the desktop backends: no ring of the browser's or the runtime's. */
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
-.nsh-scroll { touch-action: pan-x pan-y; }
+.nsh-scroll { touch-action: pan-x pan-y pinch-zoom; }
 /* In an iframe, swipes the app does not take scroll the embedding page. */
 .nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
 /* Views with native pans: none, or the other axis's scrolling. */
@@ -424,9 +424,9 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 /* With the desktop idiom text is selectable as on a web page unless it is
    set off (selectable={false}) or inside something that takes presses
    or touches (nsh-press). */
-.nsh-desktop .nsh-autoselect, .nsh-desktop .nsh-autoselect * { -webkit-user-select: text; user-select: text; }
-.nsh-desktop .nsh-press .nsh-autoselect, .nsh-desktop .nsh-press .nsh-autoselect *,
-.nsh-desktop .nsh-autoselect.nsh-press, .nsh-desktop .nsh-autoselect.nsh-press * { -webkit-user-select: none; user-select: none; }
+.nsh-root .nsh-autoselect, .nsh-root .nsh-autoselect * { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+.nsh-root .nsh-press .nsh-autoselect, .nsh-root .nsh-press .nsh-autoselect *,
+.nsh-root .nsh-autoselect.nsh-press, .nsh-root .nsh-autoselect.nsh-press * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .nsh-autoselect ::selection { background: var(--nsh-selection, Highlight); }
 /* A selectable view (nsh-area) is selectable as a whole, with every idiom
    and inside views that take presses too: one browser selection spans its

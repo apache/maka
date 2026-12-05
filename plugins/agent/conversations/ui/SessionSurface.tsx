@@ -134,6 +134,7 @@ import {
   radius,
   textTooltip,
   type BrowserHeader,
+  isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
 import {
@@ -651,7 +652,10 @@ export function createConversationUi(
     return owner && owner.sessionId === selected() ? projectComposerSession(owner, host) : null;
   });
   let compactInput: InputRef | undefined;
-  const focusComposer = () => (compactInput ?? editor)?.focus();
+  const focusComposer = () => {
+    if (isTouchIdiom()) return;
+    (compactInput ?? editor)?.focus();
+  };
   const browserFocused = signal(false);
   let alive = true;
   let controlRead = 0;
