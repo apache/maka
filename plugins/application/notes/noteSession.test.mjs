@@ -418,3 +418,44 @@ test('separate draft vaults strictly isolate identical note ids across Roots', a
   assert.equal(hAReturn.editor.body, '# Root A Draft');
   assert.equal(hAReturn.session.current?.save.kind, 'dirty');
 });
+
+test('opening an explicit deleted note id fails honestly without creating an Untitled note', async () => {
+  const vault = createDraftVault();
+  vault.save('personal:gone', {
+    editVersion: vault.nextVersion(),
+    markdown: '# Stale draft',
+    baseVersion: 'r1',
+    hasConflict: false,
+    error: null,
+  });
+  const h = makeHarness({ vault });
+  const beforeCount = h.personal.size;
+
+  const ok = await h.session.openPersonal('gone');
+  assert.equal(ok, false);
+  assert.equal(h.session.current, null);
+  assert.equal(h.session.openError, 'This note no longer exists.');
+  assert.equal(h.personal.size, beforeCount);
+  assert.equal(vault.get('personal:gone'), undefined);
+});
+
+test('watch Deleted event detaches the open note cleanly, clears its draft, and reports deletion', async () => {
+  const vault = createDraftVault();
+  const h = makeHarness({ vault });
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Local edits on A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  vault.save('personal:a', {
+    editVersion: vault.nextVersion(),
+    markdown: '# Local edits on A',
+    baseVersion: 'rA1',
+    hasConflict: false,
+    error: null,
+  });
+
+  h.session.handlePersonalWatchDeleted('a');
+  assert.equal(h.session.current, null);
+  assert.equal(h.editor.body, '');
+  assert.equal(h.session.openError, 'This note was deleted.');
+  assert.equal(vault.get('personal:a'), undefined);
+});

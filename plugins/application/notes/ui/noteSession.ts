@@ -504,7 +504,8 @@ export function createNotesDocSession(options: {
   const openPersonal = async (id?: string): Promise<boolean> => {
     if (!(await flushSave())) return false;
     if (!alive) return false;
-    const initialTargetId = id ?? backend.firstPersonalId();
+    const explicitId = id?.trim() || undefined;
+    const initialTargetId = explicitId ?? backend.firstPersonalId();
     const attempt: { readonly token: symbol; target: DocTarget | null } = {
       token: Symbol('open'),
       target: initialTargetId ? { kind: 'personal', id: initialTargetId } : null,
@@ -516,7 +517,20 @@ export function createNotesDocSession(options: {
       let resolvedId: string;
       let content: string;
       let revision: string;
-      if (initialTargetId) {
+      if (explicitId) {
+        const doc = await backend.readPersonal(explicitId);
+        if (!alive || opening !== attempt) return false;
+        if (!doc) {
+          backend.vault().clear(docKeyOf({ kind: 'personal', id: explicitId }));
+          opening = null;
+          openError = 'This note no longer exists.';
+          emit();
+          return false;
+        }
+        resolvedId = doc.id;
+        content = doc.content;
+        revision = doc.revision;
+      } else if (initialTargetId) {
         const doc = await backend.readPersonal(initialTargetId);
         if (!alive || opening !== attempt) return false;
         if (doc) {
@@ -591,7 +605,7 @@ export function createNotesDocSession(options: {
       if (opening !== null) return true;
       const nextId = backend.firstPersonalId();
       if (nextId) return await openPersonal(nextId);
-      return await createPersonal();
+      return true;
     } catch (reason) {
       if (alive && current === doc) {
         doc.error = reason instanceof Error ? reason.message : 'Unable to delete note.';
@@ -610,6 +624,20 @@ export function createNotesDocSession(options: {
       if (fresh.revision === doc.version) return;
       applyExternalUpdate(doc, fresh.content, fresh.revision);
     });
+  };
+
+  const handlePersonalWatchDeleted = (id: string) => {
+    backend.vault().clear(docKeyOf({ kind: 'personal', id }));
+    const doc = current;
+    if (!alive || !doc || doc.target.kind !== 'personal' || doc.target.id !== id) return;
+    clearSaveTimer();
+    doc.stopWatch();
+    current = null;
+    pendingExternal = null;
+    openError = 'This note was deleted.';
+    editor.paintHighlights(null);
+    editor.clear();
+    emit();
   };
 
   const resolveConflict = (acceptExternal: boolean) => {
@@ -742,6 +770,7 @@ export function createNotesDocSession(options: {
     createPersonal,
     deleteCurrentPersonal,
     handlePersonalWatchChanged,
+    handlePersonalWatchDeleted,
     resolveConflict,
     markEditorUpdated,
     applyFrontmatterMarkdown,
