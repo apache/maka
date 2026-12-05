@@ -17,17 +17,13 @@
 
 name: PR effort label
 
-# Labels a pull request when it first asks for review, then re-checks the whole
-# open set once a day. A push changes the diff and so can change the tier, but
-# subscribing to every push would run this hundreds of times a day to correct a
-# label nobody is misled by in the meantime; the daily sweep absorbs that drift
-# and doubles as the recovery path for any event this misses.
+# Sweeps all open pull requests every hour to assign or update their reading
+# effort label. Running on a schedule keeps newly opened PRs and diff-size
+# drift up to date without subscribing to every push or needing privileged PR
+# triggers.
 on:
-  pull_request_target:
-    types: [opened, reopened, ready_for_review]
-    branches: [main]
   schedule:
-    - cron: "23 4 * * *"
+    - cron: "23 * * * *"
   workflow_dispatch:
     inputs:
       dry_run:
@@ -41,8 +37,8 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: pr-effort-label-${{ github.event.pull_request.number || github.workflow }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request_target' }}
+  group: pr-effort-label
+  cancel-in-progress: false
 
 jobs:
   label:
@@ -50,10 +46,6 @@ jobs:
     timeout-minutes: 10
 
     steps:
-      # pull_request_target runs with a writable token, so the ref is pinned to
-      # the trusted default-branch commit rather than left to the event's
-      # default: pull_request_review and friends resolve to refs/pull/N/merge,
-      # and this job imports the checked-out script.
       - uses: actions/checkout@v7
         with:
           ref: ${{ github.sha }}
@@ -77,16 +69,14 @@ jobs:
             // real pull requests, which is this same sweep minus the writes.
             const dryRun = process.env.DRY_RUN === "true"
 
-            const targets = context.payload.pull_request
-              ? [context.payload.pull_request.number]
-              : (
-                  await github.paginate(github.rest.pulls.list, {
-                    owner,
-                    repo,
-                    state: "open",
-                    per_page: 100,
-                  })
-                ).map((pull) => pull.number)
+            const targets = (
+              await github.paginate(github.rest.pulls.list, {
+                owner,
+                repo,
+                state: "open",
+                per_page: 100,
+              })
+            ).map((pull) => pull.number)
 
             for (const pull_number of targets) {
               const [files, current] = await Promise.all([
