@@ -50,7 +50,7 @@ import { createQuickQuestion, type QuickThread } from './quickQuestion';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
-import { dictationPreferences } from './dictationPreferences';
+import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
@@ -738,12 +738,11 @@ export function Launcher(props: {
     executeRow(row);
     refocus();
   };
-  const macDictation = platform.os === 'macos' && platform.idiom !== 'terminal';
   const voiceRange = signal({ start: 0, end: 0 });
   const composing = signal(false);
   const preferencesReady = signal(false);
   const voiceAvailable = () =>
-    macDictation &&
+    supportsDictation() &&
     quick.attached().some(({ tool }) => dictationTool(tool)) &&
     dictationPreferences.enabled() &&
     props.page() === null &&
@@ -813,7 +812,8 @@ export function Launcher(props: {
         return tr('Dictation');
     }
   };
-  if (macDictation) void dictationPreferences.initialize().then(() => preferencesReady.set(true));
+  if (supportsDictation())
+    void dictationPreferences.initialize().then(() => preferencesReady.set(true));
   effect(() => {
     if (!voiceActive()) {
       untracked(() => {

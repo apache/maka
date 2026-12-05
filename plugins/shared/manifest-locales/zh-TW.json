@@ -49,7 +49,7 @@
   "pkg.maka.composer.displayName": "訊息輸入",
   "pkg.maka.conversations.description": "瀏覽工作階段、閱讀歷史並協調工作階段任務。",
   "pkg.maka.conversations.displayName": "對話",
-  "pkg.maka.dictation.description": "在 macOS 快捷面板中說話，輸入搜尋詞或問題。",
+  "pkg.maka.dictation.description": "在快捷面板中說話，輸入搜尋詞或問題。",
   "pkg.maka.dictation.displayName": "語音聽寫",
   "pkg.maka.file-search.description": "在 macOS 和 Windows 的快速啟動器輸入「檔案」或 f 加名稱，尋找所選目錄中的檔案。",
   "pkg.maka.file-search.displayName": "檔案搜尋",
