@@ -499,8 +499,14 @@ where
     })?;
     tokio::fs::create_dir_all(dir).await?;
 
-    let part_path = dir.join(format!(".maka-update-{}.part", Uuid::new_v4()));
-    let final_path = dir.join(format!("maka-{}{ext}", sanitize_filename(&update.version)));
+    // Keep both in-flight download and pre-staging archive at private hidden paths
+    // so external cache cleanup never unlinks an archive before stage() opens it.
+    let download_id = Uuid::new_v4();
+    let part_path = dir.join(format!(".maka-update-{download_id}.part"));
+    let final_path = dir.join(format!(
+        ".maka-update-{}-{download_id}{ext}",
+        sanitize_filename(&update.version)
+    ));
 
     let client = http_client(DOWNLOAD_TIMEOUT)?;
     let response = client

@@ -10307,6 +10307,7 @@ dependencies = [
  "maka-skills-api",
  "maka-workspace-api",
  "reqwest",
+ "rusqlite",
  "schemars 1.2.3",
  "serde",
  "serde_json",

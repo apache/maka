@@ -70,6 +70,10 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Network'),
         },
+        storage: {
+          kind: 'settings',
+          title: localizedTitle('Storage'),
+        },
         'system-permissions': {
           kind: 'settings',
           title: localizedTitle('System permissions'),

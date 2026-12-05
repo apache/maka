@@ -26,6 +26,7 @@ pub mod network;
 pub mod preferences;
 mod service;
 mod setup;
+pub mod storage;
 pub mod usage;
 pub mod workspace_locations;
 use futures_util::future::BoxFuture;

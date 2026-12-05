@@ -317,6 +317,15 @@ impl Handler for Settings {
                 }
                 "network" => super::network::read(&store, &log, input).await,
                 "updateNetwork" => super::network::update(&store, input, context).await,
+                "storageOverview" => super::storage::overview(&log, input).await,
+                "storageSessions" => super::storage::sessions(&log, input).await,
+                "storageArchivedSessions" => super::storage::archived_sessions(&log, input).await,
+                "storageWorktrees" => super::storage::worktrees(&log, input).await,
+                "storageCheckpoints" => super::storage::checkpoints(&log, input).await,
+                "storageCleanup" => {
+                    context.operation().ok_or("settings_mutation_required")?;
+                    super::storage::cleanup(&log, input).await
+                }
                 "usage" => super::usage::page(&log, input).await,
                 "usageSummary" => super::usage::summary(&log, input).await,
                 "prices" => super::usage::prices(&store, input).await,

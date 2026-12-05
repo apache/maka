@@ -174,7 +174,7 @@ async fn reclaim_step(log: &EventLog, stop: &CancellationToken) -> Result<bool, 
 ///
 /// SQLite yields one `SQLITE_ROW` per freed page; `Connection::execute_batch` only steps
 /// once and therefore reclaims at most a single page per call instead of `pages`.
-fn incremental_vacuum(
+pub(super) fn incremental_vacuum(
     connection: &rusqlite::Connection,
     pages: u32,
 ) -> Result<(), crate::StoreError> {

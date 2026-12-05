@@ -290,6 +290,7 @@ export function buildWebUiCatalog() {
           mcp: { kind: 'settings', title: text('MCP servers') },
           'web-search': { kind: 'settings', title: text('Web search') },
           network: { kind: 'settings', title: text('Network') },
+          storage: { kind: 'settings', title: text('Storage') },
           'system-permissions': { kind: 'settings', title: text('System permissions') },
           'remote-access': { kind: 'settings', title: text('Remote Access') },
           plugins: { kind: 'settings', title: text('Installed plugins') },
