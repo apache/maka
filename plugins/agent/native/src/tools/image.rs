@@ -59,9 +59,12 @@ pub(super) async fn read(
     let value = completion.result.map_err(failed)?;
     match serde_json::from_value::<ReadFrame>(value).map_err(failed)? {
         ReadFrame::Image(ImageFrame::Complete { detail }) => image.finish(detail),
-        ReadFrame::File(result) if image.descriptor.is_none() => serde_json::to_value(result)
-            .map(ToolSuccess::from)
-            .map_err(failed),
+        ReadFrame::File(result) if image.descriptor.is_none() => {
+            let is_error = result.is_error();
+            serde_json::to_value(result)
+                .map(|value| ToolSuccess::from(value).reporting_error(is_error))
+                .map_err(failed)
+        }
         _ => Err(failed("Tool subscription returned a mismatched result")),
     }
 }

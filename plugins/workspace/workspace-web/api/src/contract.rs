@@ -100,6 +100,19 @@ pub enum ResultValue {
     Completed { value: Value },
     Failed { message: String },
 }
+
+impl ResultValue {
+    pub fn is_error(&self) -> bool {
+        matches!(self, Self::Failed { .. })
+    }
+
+    /// Classifies a serialized `maka.workspace.Web@1` method result value.
+    pub fn method_is_error(method: &str, value: &Value) -> bool {
+        matches!(method, "fetch" | "search" | "probe")
+            && value.get("kind").and_then(Value::as_str) == Some("failed")
+            && Self::deserialize(value).is_ok_and(|result| result.is_error())
+    }
+}
 fn method<I: JsonSchema, O: JsonSchema>(mode: MethodMode) -> Method {
     Method {
         mode,

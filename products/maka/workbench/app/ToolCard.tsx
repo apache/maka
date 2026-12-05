@@ -180,14 +180,22 @@ function reference(tool: HistoryTool, field: 'arguments' | 'result'): ToolSource
     : null;
 }
 
-function ProcessOutcome(props: { reference: ToolSourceRef; sessionId: string; through: number }) {
+function ProcessOutcome(props: {
+  reference: ToolSourceRef;
+  sessionId: string;
+  through: number;
+  fallback(): { label: string; kind: StatusKind };
+}) {
   const host = useHost();
   const status = createToolSource(host, props.reference, props.sessionId, props.through, [
     'value',
     'status',
   ]);
   return (
-    <If when={status.complete() && !status.error()} else={<Status label={tr('Recorded')} />}>
+    <If
+      when={status.complete() && !status.error()}
+      else={<Status label={props.fallback().label} kind={props.fallback().kind} />}
+    >
       <Each of={[status.content()]}>
         {(value) => {
           const phase = value();
@@ -232,17 +240,25 @@ function ProcessOutcome(props: { reference: ToolSourceRef; sessionId: string; th
   );
 }
 
-function Outcome(props: { reference: ToolSourceRef; sessionId: string; through: number }) {
+function Outcome(props: {
+  reference: ToolSourceRef;
+  sessionId: string;
+  through: number;
+  fallback(): { label: string; kind: StatusKind };
+}) {
   const host = useHost();
   const kind = createToolSource(host, props.reference, props.sessionId, props.through, ['kind']);
   return (
-    <If when={kind.complete() && !kind.error()} else={<Status label={tr('Recorded')} />}>
+    <If
+      when={kind.complete() && !kind.error()}
+      else={<Status label={props.fallback().label} kind={props.fallback().kind} />}
+    >
       <If
         when={kind.content() === 'completed'}
         else={
           <Status
-            label={kind.content() === 'failed' ? tr('Error') : tr('Recorded')}
-            kind={kind.content() === 'failed' ? 'error' : 'recorded'}
+            label={kind.content() === 'failed' ? tr('Error') : props.fallback().label}
+            kind={kind.content() === 'failed' ? 'error' : props.fallback().kind}
           />
         }
       >
@@ -250,6 +266,7 @@ function Outcome(props: { reference: ToolSourceRef; sessionId: string; through: 
           reference={props.reference}
           sessionId={props.sessionId}
           through={props.through}
+          fallback={props.fallback}
         />
       </If>
     </If>
@@ -599,8 +616,10 @@ export function ToolCard(props: {
       ? tr('Preparing tool')
       : activityTitle(call);
   };
+  const hasProcessOutcome = (settlement?: string | null) =>
+    settlement === 'returned' || settlement === 'failed';
   // Process results already include the recorded command; until read, a
-  // successful settlement is taken to show it so arguments are not duplicated.
+  // returned or failed settlement is taken to show it so arguments are not duplicated.
   const resultShowsCommand = signal<boolean | null>(null);
   const argumentsShown = signal(false);
   const plugins = viewRuntimeContext();
@@ -638,7 +657,7 @@ export function ToolCard(props: {
             field === 'arguments' &&
             !props.original() &&
             processFamily(family()) &&
-            (resultShowsCommand() ?? (result?.settlement === 'returned' && !result.isError))
+            (resultShowsCommand() ?? hasProcessOutcome(result?.settlement))
           )
             return [];
           return value ? [value] : [];
@@ -756,8 +775,7 @@ export function ToolCard(props: {
                   when={
                     processFamily(family()) &&
                     result() &&
-                    tool()?.result?.settlement === 'returned' &&
-                    !tool()?.result?.isError
+                    hasProcessOutcome(tool()?.result?.settlement)
                   }
                   else={<Status label={fallbackState().label} kind={fallbackState().kind} />}
                 >
@@ -767,6 +785,7 @@ export function ToolCard(props: {
                         reference={value()}
                         sessionId={props.sessionId}
                         through={props.row().metadataThrough ?? props.through()}
+                        fallback={fallbackState}
                       />
                     )}
                   </Each>

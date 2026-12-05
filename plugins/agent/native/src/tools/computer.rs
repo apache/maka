@@ -42,7 +42,7 @@ pub(super) async fn project(
     reply: OperationReply,
     language: Language,
 ) -> Result<ToolSuccess, ToolError> {
-    let projected = mutation_result(reply.clone(), language)?;
+    let projected = mutation_result(reply.clone(), |_| false, language)?;
     let Receipt::Recorded {
         outcome:
             OperationOutcome::Returned {

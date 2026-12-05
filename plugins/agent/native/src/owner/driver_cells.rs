@@ -958,7 +958,15 @@ impl RunCells {
                         "local Cell return cannot contain a Host operation",
                     ));
                 };
-                return output(body.output, body.is_error);
+                if result.settlement == ToolSettlement::Failed {
+                    return Err(ToolError::Failed(
+                        body.output
+                            .into_code_value()
+                            .map_err(ToolError::Failed)?
+                            .to_string(),
+                    ));
+                }
+                return Ok(body.output);
             }
             if child.reply.is_none() {
                 return Err(persistence("Cell Host result lost original receipt"));
@@ -2279,7 +2287,7 @@ impl NativeCellPort {
         }
         match value {
             ToolOutput::Operation(reply) => operation_output(*reply),
-            value => output(value, is_error),
+            value => Ok(value),
         }
     }
 }
@@ -2453,17 +2461,6 @@ impl ChildAdmissionCommitError {
 
 fn persistence(error: impl std::fmt::Display) -> ToolError {
     ToolError::Persistence(error.to_string())
-}
-fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
-    if is_error {
-        return Err(ToolError::Failed(
-            output
-                .into_code_value()
-                .map_err(ToolError::Failed)?
-                .to_string(),
-        ));
-    }
-    Ok(output)
 }
 fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
     use maka_plugin_core::operation::OperationOutcome;
