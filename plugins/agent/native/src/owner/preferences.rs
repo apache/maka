@@ -123,12 +123,9 @@ impl Owner {
             .map(|role| role.permissions)
             .unwrap_or(maka_agent_api::role::RolePermissions::Inherit);
         let access_transition = if is_user && !was_external && target_external {
-            (role_permissions == maka_agent_api::role::RolePermissions::Inherit
-                && configuration.permissions.access != WorkspaceAccess::DangerFullAccess)
-                .then_some((
-                    WorkspaceAccess::DangerFullAccess,
-                    Some(configuration.permissions.access),
-                ))
+            let external_access = role_permissions.clip(WorkspaceAccess::DangerFullAccess);
+            (configuration.permissions.access != external_access)
+                .then_some((external_access, Some(configuration.permissions.access)))
         } else if is_user && was_external && !target_external {
             configuration
                 .native_access_before_external

@@ -352,7 +352,12 @@ impl Owner {
             .is_some_and(|executor| executor.selection.executor == "external");
         let language = self.resolve_language(&snapshot);
         let mut mcp_configuration = session.configuration.clone();
-        if !external && let Some(native_access) = mcp_configuration.native_access_before_external {
+        let running_external_cli = executor
+            .as_ref()
+            .is_some_and(|executor| is_external_selection(&executor.selection));
+        if !running_external_cli
+            && let Some(native_access) = mcp_configuration.native_access_before_external
+        {
             mcp_configuration.permissions.access = native_access;
         }
         let mcp_floor = self

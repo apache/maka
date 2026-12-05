@@ -976,6 +976,12 @@ impl Owner {
         if self.settings.bot {
             self.bot.load().await.map_err(|error| error.to_string())?;
         }
+        let mut permissions = caller.permissions;
+        if !is_external_backend_spec(&view.spec.backend)
+            && let Some(native_access) = caller.native_access_before_external
+        {
+            permissions.access = native_access;
+        }
         let fence = maka_agent_state::CallerFence {
             execution: invocation.clone(),
             expected_basis: Some(view.spec.permission_basis),
@@ -983,7 +989,7 @@ impl Owner {
         Ok(Some(AgentCaller {
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
-            permissions: caller.permissions,
+            permissions,
             // The Bot delegates workers; its own conversational tool list is not their ceiling.
             tools: if self.settings.bot && self.bot.is(&invocation.session_id) {
                 None
@@ -1608,16 +1614,27 @@ impl Owner {
         catalog.excluding(&excluded)
     }
 }
+pub(crate) fn is_external_selection(selection: &maka_agent_facts::executor::Selection) -> bool {
+    selection.executor == "external"
+        && selection
+            .settings
+            .runtime
+            .as_deref()
+            .is_some_and(|runtime| !runtime.is_empty())
+}
+
 pub(crate) fn is_external_backend(backend: &BackendPreference) -> bool {
     matches!(
         backend,
-        BackendPreference::Executor { selection }
-            if selection.executor == "external"
-                && selection
-                    .settings
-                    .runtime
-                    .as_deref()
-                    .is_some_and(|runtime| !runtime.is_empty())
+        BackendPreference::Executor { selection } if is_external_selection(selection)
+    )
+}
+
+pub(crate) fn is_external_backend_spec(backend: &maka_agent_facts::durable::BackendSpec) -> bool {
+    matches!(
+        backend,
+        maka_agent_facts::durable::BackendSpec::Executor { selection, .. }
+            if is_external_selection(selection)
     )
 }
 

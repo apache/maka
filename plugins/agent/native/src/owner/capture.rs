@@ -253,7 +253,10 @@ impl Owner {
         if recovery {
             configuration.permissions.access = WorkspaceAccess::ReadOnly;
             configuration.permissions.request_permissions = false;
-        } else if basis.model.is_some()
+        } else if !basis
+            .executor
+            .as_ref()
+            .is_some_and(|executor| is_external_selection(&executor.selection))
             && let Some(native_access) = configuration.native_access_before_external
         {
             configuration.permissions.access = native_access;

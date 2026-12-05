@@ -1144,6 +1144,67 @@ Inspect only.
         let live = access.live_configuration().await?;
         assert_eq!(live.permissions.access, WorkspaceAccess::WorkspaceWrite);
         assert_ne!(access.workspace_sandbox_floor().await?, Sandbox::Disabled);
+
+        // Child session created by that one-off native Run must inherit WorkspaceWrite,
+        // never the external session's auto-promoted DangerFullAccess.
+        let target = maka_plugin_core::contract::ServiceTarget::Export {
+            name: "agent".into(),
+        };
+        let request = owner
+            .services
+            .select_method(&target, "sessionCreate")?
+            .request_with_work(
+                maka_capabilities::call::Identity::Agent {
+                    execution: access.execution().clone(),
+                    operation_id: None,
+                },
+                CancellationToken::new(),
+                access.custody().clone(),
+            )?;
+        let completed = request
+            .begin_mutation_target(
+                &target,
+                "sessionCreate".into(),
+                json!({
+                    "title": "Child from one-off native run",
+                    "workspace": { "kind": "session", "sessionId": session_id },
+                }),
+                Uuid::new_v4(),
+                json!({"test": "oneoff-native-child-ceiling"}),
+                Attachments::new(),
+            )?
+            .await?
+            .completion()
+            .await;
+        completed.cleanup?;
+        request.finish().await?;
+        let Receipt::Recorded {
+            outcome:
+                OperationOutcome::Returned {
+                    result: OperationResult::Success { value: child },
+                },
+            cleanup: OperationCleanup::Confirmed,
+        } = completed.reply.receipt
+        else {
+            return Err(format!(
+                "one-off native child sessionCreate did not commit: {:?}",
+                completed.reply.receipt
+            )
+            .into());
+        };
+        assert_eq!(child["kind"], "created", "{child}");
+        let child_id = child["session"]["id"]
+            .as_str()
+            .ok_or("oneoff child id missing")?;
+        assert_eq!(
+            owner
+                .mutable_session(child_id)
+                .await?
+                .configuration
+                .permissions
+                .access,
+            WorkspaceAccess::WorkspaceWrite
+        );
         Ok::<_, Box<dyn Error + Send + Sync>>(())
     }))
     .catch_unwind()

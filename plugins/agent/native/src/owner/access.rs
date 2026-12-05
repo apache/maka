@@ -515,9 +515,9 @@ impl RunAccess {
         {
             return Err(ToolError::Failed("Run workspace binding changed".into()));
         }
-        // A one-off native model Run on an auto-promoted external session stays within the
-        // pre-external native access bound instead of inheriting DangerFullAccess.
-        if matches!(self.spec.backend, BackendSpec::Model { .. })
+        // Any non-external-CLI Run (native model or service executor) on an auto-promoted
+        // external session stays within the pre-external native access bound.
+        if !is_external_backend_spec(&self.spec.backend)
             && let Some(native_access) = current.native_access_before_external
         {
             current.permissions.access = native_access;
