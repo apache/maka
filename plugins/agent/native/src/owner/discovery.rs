@@ -1010,6 +1010,7 @@ impl Owner {
                         } else {
                             permissions()
                         },
+                        native_access_before_external: None,
                         boundary_revision: 0,
                     },
                     fire.scheduled_at as u64,

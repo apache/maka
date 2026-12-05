@@ -797,6 +797,7 @@ impl Rig {
                 "sessionStop",
                 "sessionManage",
                 "metadata",
+                "selectBackend",
                 "listFiles",
             ]
         };

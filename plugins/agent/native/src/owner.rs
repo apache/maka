@@ -976,6 +976,12 @@ impl Owner {
         if self.settings.bot {
             self.bot.load().await.map_err(|error| error.to_string())?;
         }
+        let mut permissions = caller.permissions;
+        if !is_external_backend_spec(&view.spec.backend)
+            && let Some(native_access) = caller.native_access_before_external
+        {
+            permissions.access = native_access;
+        }
         let fence = maka_agent_state::CallerFence {
             execution: invocation.clone(),
             expected_basis: Some(view.spec.permission_basis),
@@ -983,7 +989,7 @@ impl Owner {
         Ok(Some(AgentCaller {
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
-            permissions: caller.permissions,
+            permissions,
             // The Bot delegates workers; its own conversational tool list is not their ceiling.
             tools: if self.settings.bot && self.bot.is(&invocation.session_id) {
                 None
@@ -1289,24 +1295,8 @@ impl Owner {
                 return Err("agent_checkpoint_permissions_exceed_grant".into());
             }
         }
-        if let Some(names) = &tools
-            && names.iter().any(|name| !self.tools.contains(name))
-        {
-            // A ceiling containing only baseline tools never starts project servers.
-            let floor = self
-                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
-                .await?;
-            let catalog = self.mcp_projects.available(&selected, &floor).await?;
-            if names
-                .iter()
-                .any(|name| !self.tools.contains(name) && !catalog.tools.contains(name))
-            {
-                return Ok(creation::PreparedCreation::Rejected(
-                    Rejection::ToolsUnavailable,
-                ));
-            }
-        }
         let mut role_backend = None;
+        let mut role_permissions = None;
         let applied_role = if let Some(slug) = &input.role {
             let role_ws = isolated_role_source.as_ref().unwrap_or(&selected);
             match self
@@ -1319,7 +1309,7 @@ impl Owner {
                 .await?
             {
                 Ok(resolved) => {
-                    permissions.access = resolved.permissions.clip(permissions.access);
+                    role_permissions = Some(resolved.permissions);
                     role_backend = resolved.backend;
                     Some(resolved.applied)
                 }
@@ -1354,6 +1344,42 @@ impl Owner {
                 Rejection::ToolsUnavailable
             }));
         }
+        // External agents run outside the Maka sandbox, so direct user-created sessions
+        // default to full access rather than the native chat sandbox mode. Cross-Root
+        // relays and agent-created child sessions keep their original ceiling.
+        let native_access = permissions.access;
+        if parent_session_id.is_none()
+            && managed.is_none()
+            && !matches!(purpose, creation::Purpose::CrossRoot { .. })
+            && backend.as_ref().is_some_and(is_external_backend)
+            && permissions.access != WorkspaceAccess::DangerFullAccess
+        {
+            permissions.access = WorkspaceAccess::DangerFullAccess;
+        }
+        if let Some(role_permissions) = role_permissions {
+            permissions.access = role_permissions.clip(permissions.access);
+        }
+        let native_effective =
+            role_permissions.map_or(native_access, |role| role.clip(native_access));
+        let native_access_before_external =
+            (permissions.access != native_effective).then_some(native_effective);
+        if let Some(names) = &tools
+            && names.iter().any(|name| !self.tools.contains(name))
+        {
+            // A ceiling containing only baseline tools never starts project servers.
+            let floor = self
+                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
+                .await?;
+            let catalog = self.mcp_projects.available(&selected, &floor).await?;
+            if names
+                .iter()
+                .any(|name| !self.tools.contains(name) && !catalog.tools.contains(name))
+            {
+                return Ok(creation::PreparedCreation::Rejected(
+                    Rejection::ToolsUnavailable,
+                ));
+            }
+        }
         self.prepare_created_session(
             &id,
             operation,
@@ -1377,6 +1403,7 @@ impl Owner {
                 labels: input.labels.clone(),
                 workspace: binding,
                 permissions: permissions.clone(),
+                native_access_before_external,
                 boundary_revision: 0,
             },
         )
@@ -1493,6 +1520,9 @@ impl Owner {
                     })?;
             }
             if let Some(change) = input.permissions {
+                if change.settings.access != configuration.permissions.access {
+                    configuration.native_access_before_external = None;
+                }
                 configuration.permissions = change.settings;
             }
             Ok(())
@@ -1584,6 +1614,30 @@ impl Owner {
         catalog.excluding(&excluded)
     }
 }
+pub(crate) fn is_external_selection(selection: &maka_agent_facts::executor::Selection) -> bool {
+    selection.executor == "external"
+        && selection
+            .settings
+            .runtime
+            .as_deref()
+            .is_some_and(|runtime| !runtime.is_empty())
+}
+
+pub(crate) fn is_external_backend(backend: &BackendPreference) -> bool {
+    matches!(
+        backend,
+        BackendPreference::Executor { selection } if is_external_selection(selection)
+    )
+}
+
+pub(crate) fn is_external_backend_spec(backend: &maka_agent_facts::durable::BackendSpec) -> bool {
+    matches!(
+        backend,
+        maka_agent_facts::durable::BackendSpec::Executor { selection, .. }
+            if is_external_selection(selection)
+    )
+}
+
 fn metadata_rejection(title: &str, labels: &[String]) -> Option<Rejection> {
     if title.trim().is_empty() || title.chars().any(char::is_control) {
         Some(Rejection::TitleInvalid)
