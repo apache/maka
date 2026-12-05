@@ -57,6 +57,7 @@ import {
   lineWidth,
   quietFocusStyle,
   radius,
+  selectedRowStyle,
   fontSizes,
   fontWeights,
 } from './ui';
@@ -347,11 +348,13 @@ export function RecallSearch(props: {
                 disabled={opening()}
                 onPress={inputAction(widen, value())}
                 style={{ ...controlStyle(), paddingHorizontal: 10 }}
+                selectedStyle={selectedRowStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Text
                   style={{
                     ...captionTextStyle,
+                    fontWeight: within() === value() ? fontWeights.medium : undefined,
                     color: within() === value() ? C.text : C.muted,
                   }}
                 >
@@ -385,10 +388,13 @@ export function RecallSearch(props: {
           placeholderColor: C.muted,
           height: compact() ? 32 : 40,
           backgroundColor: C.background,
+          borderWidth: lineWidth(),
+          borderColor: C.line,
           borderRadius: inputBorderRadius(),
           paddingHorizontal: 12,
           fontSize: platform.idiom === 'phone' || platform.idiom === 'pad' ? 16 : fontSizes.body,
         }}
+        focusStyle={{ borderColor: C.accent }}
       />
       <If when={state().kind === 'empty'}>
         <Text style={{ ...bodyTextStyle, color: C.muted }}>

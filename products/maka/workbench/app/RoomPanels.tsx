@@ -54,6 +54,7 @@ import {
   captionTextStyle,
   controlStyle,
   floatingStyle,
+  inputBorderRadius,
   inputTextStyle,
   layered,
   lineWidth,
@@ -322,6 +323,9 @@ export function RoomHeaderControls(props: {
                 height: headerBtnSize(),
                 width: headerBtnSize(),
                 paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
                 position: 'relative',
                 backgroundColor: pinnedOpen() ? stateLayer('selected') : 'transparent',
               }}
@@ -387,7 +391,16 @@ export function RoomHeaderControls(props: {
                   <Button
                     accessibilityLabel={tr('Unpin message')}
                     onPress={() => props.onUnpin(msg().id)}
-                    style={{ ...controlStyle(), minHeight: 22, width: 22, paddingHorizontal: 0 }}
+                    style={{
+                      ...controlStyle(),
+                      minHeight: 22,
+                      height: 22,
+                      width: 22,
+                      paddingHorizontal: 0,
+                      paddingVertical: 0,
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
                   >
                     <Icon name="close" size={11} color={C.muted} />
                   </Button>
@@ -426,6 +439,9 @@ export function RoomHeaderControls(props: {
               height: headerBtnSize(),
               width: headerBtnSize(),
               paddingHorizontal: 0,
+              paddingVertical: 0,
+              alignItems: 'center',
+              justifyContent: 'center',
               backgroundColor: searchOpen() ? stateLayer('selected') : 'transparent',
             }}
             focusStyle={quietFocusStyle()}
@@ -465,6 +481,9 @@ export function RoomHeaderControls(props: {
                 height: headerBtnSize(),
                 width: headerBtnSize(),
                 paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+                justifyContent: 'center',
               }}
               focusStyle={quietFocusStyle()}
             >
@@ -1124,9 +1143,12 @@ export function RoomMembersModal(props: {
               ...inputTextStyle,
               color: C.text,
               backgroundColor: C.raised,
-              borderRadius: radius(8),
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
               padding: 8,
             }}
+            focusStyle={{ borderColor: C.accent }}
           />
           <Each
             of={addableSessions()}

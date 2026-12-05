@@ -31,7 +31,8 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef } from 'nsh';
-import { Input, Select, Switch } from 'nsh/base';
+import { Checkbox, Input, Select, Switch } from 'nsh/base';
+import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
@@ -41,6 +42,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  controlFocusStyle,
   controlStyle,
   filledActiveStyle,
   filledHoverStyle,
@@ -1300,12 +1302,17 @@ export function SettingsProblem(props: { message?: string; retry?: () => void })
 /** Keeps the decision and its actions together above the settings page. */
 export function SettingsConfirm(props: {
   title: string;
+  titleIcon?: JSX.Element;
   body?: string;
+  note?: string;
   error?: string;
   confirm: string;
+  confirmDisabled?: boolean;
   cancel?: string;
+  cancelAccessibilityLabel?: string;
   destructive?: boolean;
   disabled?: boolean;
+  children?: JSX.Element;
   onConfirm(): void;
   onCancel(): void;
 }) {
@@ -1320,8 +1327,12 @@ export function SettingsConfirm(props: {
       accessibilityDescription={props.body}
       onCancel={cancel}
     >
-      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 8 }}>
-        <DialogHeader title={props.title} detail={props.body} wrapTitle />
+      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
+        <DialogHeader icon={props.titleIcon} title={props.title} detail={props.body} wrapTitle />
+        {props.children}
+        <If when={props.note}>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.note}</Text>
+        </If>
         <If when={props.error}>
           <SettingsProblem message={props.error} />
         </If>
@@ -1329,6 +1340,7 @@ export function SettingsConfirm(props: {
       <DialogFooter>
         <SettingsButton
           label={props.cancel ?? tr('Cancel')}
+          accessibilityLabel={props.cancelAccessibilityLabel}
           tone="quiet"
           autoFocus
           disabled={props.disabled}
@@ -1337,11 +1349,63 @@ export function SettingsConfirm(props: {
         <SettingsButton
           label={props.confirm}
           tone={props.destructive ? 'danger' : 'primary'}
-          disabled={props.disabled}
+          disabled={props.disabled || props.confirmDisabled}
           onPress={props.onConfirm}
         />
       </DialogFooter>
     </ModalDialog>
+  );
+}
+
+/** A deliberate pre-submit acknowledgement inside a confirmation dialog. */
+export function SettingsConsentCheck(props: {
+  label: string;
+  accessibilityLabel?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange(): void;
+}) {
+  return (
+    <Checkbox
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      checked={props.checked}
+      indicator={
+        <ChoiceIndicator kind="checkbox" checked={props.checked} disabled={props.disabled} />
+      }
+      disabled={props.disabled}
+      onChange={
+        typeof props.onChange === 'function'
+          ? () => {
+              clearDraftFocus();
+              props.onChange();
+            }
+          : props.onChange
+      }
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 10,
+        minHeight: terminal ? 16 : 40,
+        paddingHorizontal: terminal ? 4 : 12,
+        paddingVertical: terminal ? 2 : 10,
+        borderRadius: terminal ? radius(6) : radius(12),
+        ...(terminal
+          ? {}
+          : {
+              backgroundColor: C.raised,
+              borderWidth: lineWidth(),
+              borderColor: props.checked && !props.disabled ? C.line : C.lineSoft,
+            }),
+        cursor: props.disabled || terminal ? undefined : 'pointer',
+      }}
+      hoverStyle={
+        terminal || props.disabled ? undefined : { backgroundColor: layered(C.raised, 'hover') }
+      }
+      focusStyle={controlFocusStyle()}
+      disabledStyle={controlDisabledStyle}
+    >
+      <Text style={{ ...labelStyle, color: C.text, flex: 1, minWidth: 0 }}>{props.label}</Text>
+    </Checkbox>
   );
 }
 

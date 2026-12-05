@@ -2034,7 +2034,6 @@ function AutomationDetailPane(props: {
                 <ActionButton
                   label={tr('Run now')}
                   icon="play"
-                  tone="primary"
                   disabled={
                     props.pending() || Boolean(summary().pendingFire) || !summary().approved
                   }
@@ -3138,6 +3137,8 @@ export function Automations(props: AutomationsProps) {
   const showRightPane = () => editor() !== null || selectedSummary() !== null;
   const showListColumn = () => !globalEmpty() && (split() || !showRightPane());
   const showDetailColumn = () => globalEmpty() || split() || showRightPane();
+  const detailEmptyAction = () =>
+    showDetailColumn() && !editor() && !selectedSummary() && !loading() && counts().all === 0;
 
   return (
     <View
@@ -3153,7 +3154,7 @@ export function Automations(props: AutomationsProps) {
         commands={props.commands}
         browser={props.browserHeader()}
         actions={
-          <If when={!editor() && !globalEmpty()}>
+          <If when={!editor() && !detailEmptyAction()}>
             <ActionButton
               label={tr('New automation')}
               icon="plus"

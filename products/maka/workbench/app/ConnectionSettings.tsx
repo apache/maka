@@ -34,6 +34,7 @@ import {
   SettingsBody,
   SettingsButton,
   SettingsConfirm,
+  SettingsConsentCheck,
   SettingsDiscard,
   SettingsLede,
   SettingsProblem,
@@ -41,7 +42,6 @@ import {
   SettingsSearch,
   SettingsSection,
   SettingsSelect,
-  SettingsSwitch,
 } from './SettingsPage';
 import { sameValue } from '../../../../plugins/shared/value';
 
@@ -51,26 +51,27 @@ export function ConnectionSettings(props: {
 }) {
   const owner = props.owner;
   return (
-    <If
-      when={!props.externalAgents?.confirmation()}
-      else={<ExternalAgentConfirmation owner={props.externalAgents!} />}
-    >
-      <If when={!owner.signInConfirmation()} else={<SignInRiskConfirmation owner={owner} />}>
-        <If when={owner.page() === 'connections'}>
-          <ConnectionList owner={owner} externalAgents={props.externalAgents} />
-        </If>
-        <If when={owner.page() === 'providers'}>
-          <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
-        </If>
-        <If when={owner.page() === 'connection' && owner.editor()}>
-          <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
-        </If>
-        <If when={owner.page() === 'advanced' && owner.editor()}>
-          <ConnectionAdvanced settings={owner} />
-        </If>
-        <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
-          <ConnectionModel settings={owner} />
-        </If>
+    <>
+      <If when={owner.page() === 'connections'}>
+        <ConnectionList owner={owner} externalAgents={props.externalAgents} />
+      </If>
+      <If when={owner.page() === 'providers'}>
+        <ProviderPicker owner={owner} externalAgents={props.externalAgents} />
+      </If>
+      <If when={owner.page() === 'connection' && owner.editor()}>
+        <ConnectionForm settings={owner} externalAgents={props.externalAgents} />
+      </If>
+      <If when={owner.page() === 'advanced' && owner.editor()}>
+        <ConnectionAdvanced settings={owner} />
+      </If>
+      <If when={owner.page() === 'model' && owner.editor() && owner.model()}>
+        <ConnectionModel settings={owner} />
+      </If>
+      <If when={props.externalAgents?.confirmation() && !owner.discardTarget()}>
+        <ExternalAgentConfirmation owner={props.externalAgents!} />
+      </If>
+      <If when={owner.signInConfirmation() && !owner.discardTarget()}>
+        <SignInRiskConfirmation owner={owner} />
       </If>
       <If when={owner.confirmation() && !owner.discardTarget()}>
         <Removal owner={owner} />
@@ -78,7 +79,7 @@ export function ConnectionSettings(props: {
       <If when={owner.discardTarget()}>
         <Discard owner={owner} />
       </If>
-    </If>
+    </>
   );
 }
 
@@ -320,33 +321,24 @@ function SignInRiskConfirmation(props: { owner: ModelSettingsOwner }) {
   const ack = signal(false);
   const submit = () =>
     !o.editor()?.baseline || o.dirty() ? tr('Save and sign in') : tr('Sign in with ChatGPT');
-  const footer = (
-    <>
-      <SettingsButton
-        label={tr('Cancel')}
-        tone="quiet"
-        disabled={dis()}
-        onPress={inputAction(o.cancelSignIn, o.action())}
-      />
-      <SettingsButton
-        label={submit()}
-        tone="primary"
-        disabled={dis() || !ack()}
-        onPress={inputAction(o.confirmSignIn, o.action())}
-      />
-    </>
-  );
+  const provider = () => o.editor()?.provider.identity.name;
   return (
-    <SettingsBody accessibilityLabel={tr('ChatGPT sign-in')} footer={footer}>
-      <SettingsLede>{subscriptionRiskDetail()}</SettingsLede>
-      <SettingsSection>
-        <SettingsSwitch
-          label={tr('I understand the account risk')}
-          checked={ack()}
-          disabled={dis()}
-          onPress={() => !dis() && ack.set(!ack())}
-        />
-      </SettingsSection>
-    </SettingsBody>
+    <SettingsConfirm
+      title={tr('ChatGPT sign-in')}
+      titleIcon={provider() ? <BrandIcon id={provider()!} /> : undefined}
+      body={subscriptionRiskDetail()}
+      confirm={submit()}
+      confirmDisabled={!ack()}
+      disabled={dis()}
+      onConfirm={inputAction(o.confirmSignIn, o.action())}
+      onCancel={inputAction(o.cancelSignIn, o.action())}
+    >
+      <SettingsConsentCheck
+        label={tr('I understand the account risk')}
+        checked={ack()}
+        disabled={dis()}
+        onChange={() => !dis() && ack.set(!ack())}
+      />
+    </SettingsConfirm>
   );
 }
