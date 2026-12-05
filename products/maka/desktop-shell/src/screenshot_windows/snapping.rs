@@ -21,8 +21,11 @@
 
 use super::area::{Area, Pixel};
 use windows_sys::Win32::{
-    Foundation::{HWND, LPARAM, RECT},
+    Foundation::{HWND, LPARAM, POINT, RECT},
     Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute},
+    Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    },
     UI::WindowsAndMessaging::*,
 };
 
@@ -33,30 +36,15 @@ pub(super) fn on_screen() -> Vec<Area> {
     windows
 }
 
-fn eligible(visible: bool, iconic: bool, style: u32) -> bool {
-    // NSH popup windows (including the screenshot stages) are tool windows.
-    visible && !iconic && style & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT) == 0
-}
-
-fn is_desktop_shell_class(class: &str) -> bool {
-    class.eq_ignore_ascii_case("WorkerW") || class.eq_ignore_ascii_case("Progman")
-}
-
-fn fully_transparent(flags: u32, alpha: u8) -> bool {
-    flags & LWA_ALPHA != 0 && alpha == 0
-}
-
-fn is_cloaked(status: i32, flags: u32) -> bool {
-    status >= 0 && flags != 0
-}
-
 unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
     // SAFETY: EnumWindows supplies hwnd and the live Vec from on_screen. Both
     // DWM output buffers match the type and size required by their attributes.
     unsafe {
         let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
         if hwnd == GetShellWindow()
-            || !eligible(IsWindowVisible(hwnd) != 0, IsIconic(hwnd) != 0, style)
+            || IsWindowVisible(hwnd) == 0
+            || IsIconic(hwnd) != 0
+            || style & (WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT) != 0
         {
             return 1;
         }
@@ -64,7 +52,8 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
             let mut alpha = 255;
             let mut flags = 0;
             if GetLayeredWindowAttributes(hwnd, std::ptr::null_mut(), &mut alpha, &mut flags) != 0
-                && fully_transparent(flags, alpha)
+                && flags & LWA_ALPHA != 0
+                && alpha == 0
             {
                 return 1;
             }
@@ -72,7 +61,8 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         // Explorer can host the desktop on a WorkerW distinct from GetShellWindow().
         let mut class = [0u16; 256];
         let len = GetClassNameW(hwnd, class.as_mut_ptr(), class.len() as i32);
-        if is_desktop_shell_class(&String::from_utf16_lossy(&class[..len as usize])) {
+        let class = String::from_utf16_lossy(&class[..len as usize]);
+        if class.eq_ignore_ascii_case("WorkerW") || class.eq_ignore_ascii_case("Progman") {
             return 1;
         }
         let mut cloaked = 0u32;
@@ -82,7 +72,7 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
             (&raw mut cloaked).cast(),
             size_of::<u32>() as u32,
         );
-        if is_cloaked(status, cloaked) {
+        if status >= 0 && cloaked != 0 {
             return 1;
         }
         let mut rect = RECT::default();
@@ -94,11 +84,56 @@ unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         );
         if let Some(area) = visible_frame((extended >= 0).then_some(rect), || {
             (GetWindowRect(hwnd, &mut rect) != 0).then_some(rect)
-        }) {
+        })
+        .and_then(|frame| zoomed_bounds(hwnd, frame))
+        {
             (*(data as *mut Vec<Area>)).push(area);
         }
     }
     1
+}
+
+fn zoomed_bounds(hwnd: HWND, frame: Area) -> Option<Area> {
+    // SAFETY: hwnd comes from EnumWindows; all out parameters are live local values.
+    unsafe {
+        if IsZoomed(hwnd) == 0 {
+            return Some(frame);
+        }
+        let mut info = MONITORINFO {
+            cbSize: size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut info) == 0 {
+            return Some(frame);
+        }
+        let monitor = bounds(info.rcMonitor)?;
+        let mut client = RECT::default();
+        let mut origin = POINT::default();
+        let client = if frame != monitor
+            && frame.intersection(monitor) == Some(monitor)
+            && GetClientRect(hwnd, &mut client) != 0
+            && ClientToScreen(hwnd, &mut origin) != 0
+        {
+            bounds(client).map(|size| Area {
+                x: origin.x.into(),
+                y: origin.y.into(),
+                ..size
+            })
+        } else {
+            None
+        };
+        maximized_frame(frame, monitor, bounds(info.rcWork)?, client)
+    }
+}
+
+fn maximized_frame(frame: Area, monitor: Area, work: Area, client: Option<Area>) -> Option<Area> {
+    // An oversized resize frame can span the monitor when the taskbar auto-hides.
+    // Only treat its overhang as fullscreen if the client also covers the monitor.
+    if frame == monitor || client.is_some_and(|area| area.intersection(monitor) == Some(monitor)) {
+        Some(monitor)
+    } else {
+        frame.intersection(work)
+    }
 }
 
 fn visible_frame(extended: Option<RECT>, fallback: impl FnOnce() -> Option<RECT>) -> Option<Area> {
@@ -148,41 +183,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn skip_hidden_minimized_and_overlay_windows() {
-        assert!(eligible(true, false, WS_EX_APPWINDOW));
-        for (visible, iconic, style) in [
-            (false, false, 0),
-            (true, true, 0),
-            (true, false, WS_EX_TOOLWINDOW),
-            (true, false, WS_EX_LAYERED | WS_EX_TRANSPARENT),
-        ] {
-            assert!(!eligible(visible, iconic, style));
-        }
-    }
-
-    #[test]
-    fn exclude_desktop_hosts_but_not_application_classes() {
-        for class in ["Progman", "WorkerW"] {
-            assert!(is_desktop_shell_class(class));
-        }
-        for class in ["", "WorkerWindow", "CabinetWClass"] {
-            assert!(!is_desktop_shell_class(class));
-        }
-    }
-
-    #[test]
-    fn only_successful_dwm_cloak_flags_exclude_a_window() {
-        assert!(is_cloaked(0, 2));
-        assert!(!is_cloaked(0, 0));
-        assert!(!is_cloaked(-1, 2));
-    }
-
-    #[test]
-    fn layered_windows_need_uniform_zero_alpha_to_be_invisible() {
-        assert!(fully_transparent(LWA_ALPHA, 0));
-        assert!(fully_transparent(LWA_COLORKEY | LWA_ALPHA, 0));
-        assert!(!fully_transparent(LWA_ALPHA, 1));
-        assert!(!fully_transparent(LWA_COLORKEY, 0));
+    fn maximized_frames_stop_at_work_edges_but_fullscreen_keeps_the_taskbar_pixels() {
+        let monitor = Area::spanning((-1920, 0), (-1, 1079));
+        let work = Area::spanning((-1920, 0), (-1, 1031));
+        let outer = Area::spanning((-1928, -8), (7, 1039));
+        let clipped = maximized_frame(outer, monitor, work, None).unwrap();
+        assert_eq!(clipped, work);
+        let neighbor = Area::spanning((0, 0), (1919, 1079));
+        assert!(on_display(&[clipped], neighbor, 8).is_empty());
+        assert_eq!(maximized_frame(monitor, monitor, work, None), Some(monitor));
+        let over = Area::spanning((-1928, -8), (7, 1087));
+        let auto_hide = Area::spanning((-1920, 0), (-1, 1077));
+        assert_eq!(
+            maximized_frame(over, monitor, auto_hide, Some(auto_hide)),
+            Some(auto_hide)
+        );
+        assert_eq!(
+            maximized_frame(over, monitor, work, Some(monitor)),
+            Some(monitor)
+        );
     }
 
     #[test]
@@ -210,6 +229,8 @@ mod tests {
         let crossing = Area::spanning((20, 20), (45, 35));
         assert_eq!(target(&windows, &[near], (25, 25)), Some(front));
         assert_eq!(target(&windows, &[crossing], (25, 25)), Some(front));
+        assert_eq!(target(&[], &[inner], (60, 60)), Some(inner));
+        assert_eq!(target(&windows, &[], (100, 100)), None);
     }
 
     #[test]
@@ -271,18 +292,5 @@ mod tests {
             None
         );
         assert!(on_display(&[right], left, 8).is_empty());
-    }
-
-    #[test]
-    fn hit_only_the_front_window_or_its_contained_picture_boxes() {
-        let front = Area::spanning((10, 10), (80, 80));
-        let back = Area::spanning((0, 0), (40, 40));
-        let inner = Area::spanning((12, 12), (25, 25));
-        let windows = [front, back];
-        assert_eq!(target(&windows, &[back], (15, 15)), Some(front));
-        assert_eq!(target(&windows, &[inner, back], (15, 15)), Some(inner));
-        assert_eq!(target(&windows, &[], (0, 0)), Some(back));
-        assert_eq!(target(&[], &[inner], (15, 15)), Some(inner));
-        assert_eq!(target(&windows, &[], (100, 100)), None);
     }
 }

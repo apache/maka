@@ -666,20 +666,30 @@ mod tests {
                 height: 180,
                 pixels: vec![255; 240 * 180 * 4],
             },
-            windows: vec![area::Area::spanning((-217, 15), (-165, 60))],
+            windows: vec![area::Area::spanning((-105, 15), (-61, 44))],
             left: -240,
             top: 0,
         }));
         let source = r#"import {mount, nativeComponent, host} from 'nsh';
             const Canvas = nativeComponent('maka.screenshot', {props:['viewport','folder'],events:['ready','selection','done','failed']});
-            let stage, blankEvents = 0;
+            let stage, step = 0;
             mount(() => Canvas({style:{width:160,height:120}, ref: node => stage=node,
                 folder:FOLDER, viewport:{id:ID,bounds:{x:-240,y:0,width:240,height:180},scale:1.5},
                 onReady:()=>{stage.command('begin',{x:4,y:4});stage.command('end',{x:4,y:4});},
-                onSelection:rect=>{if(blankEvents >= 2) return;
-                    if(rect !== null) {host.post('test.finish',{message:'Blank click produced a selection'});return;}
-                    if(++blankEvents !== 2) return;
-                    const edge={x:Math.fround(23/1.5),y:10};stage.command('begin',edge);stage.command('end',edge);
+                onSelection:rect=>{
+                    if (++step <= 2) {
+                        if (rect !== null) {host.post('test.finish',{message:'Blank click produced a selection'});return;}
+                        if (step === 2) {
+                            const edge={x:90,y:10};
+                            stage.command('hover',edge);stage.command('begin',edge);stage.command('end',edge);
+                        }
+                        return;
+                    }
+                    if (step !== 4) return;
+                    if (rect?.x !== 90 || rect.y !== 10 || rect.width !== 30 || rect.height !== 20) {
+                        host.post('test.finish',{message:'Click did not snap to the frozen window'});return;
+                    }
+                    stage.command('begin',{x:Math.fround(23/1.5),y:10});stage.command('end',{x:50,y:40});
                     stage.command('tool',{tool:'rectangle'});stage.command('ink',{color:'#ff0000',size:'small'});
                     stage.command('begin',{x:17,y:12});stage.command('move',{x:45,y:38});stage.command('interrupt');
                     stage.command('begin',{x:16,y:16});stage.command('move',{x:36,y:30});stage.command('end',{x:40,y:32});stage.command('save');},
