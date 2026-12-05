@@ -228,7 +228,7 @@ export function ScreenshotSettingsPage(props: { settings: ScreenshotSettings }):
               label={tr('Snap to boxes in the picture')}
               description={tr(
                 platform.os === 'windows'
-                  ? 'Snap to solid-color blocks and outlined rectangles in the screenshot.'
+                  ? 'Besides top-level windows, snap to solid-color blocks and outlined rectangles in the screenshot.'
                   : 'Besides windows and their controls, blocks of one color and outlined boxes, such as buttons and fields in web pages and terminals.',
               )}
               checked={settings.current().pictureBoxes}
