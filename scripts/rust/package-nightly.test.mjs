@@ -469,8 +469,10 @@ test('renderInstallScript emits valid shell for nightly and release channels and
     output: outDir,
   });
   execFileSync('tar', ['-xzf', tarball, '-C', extractDir]);
+  const installEnv = { ...process.env, HOME: fakeHome };
+  delete installEnv.MAKA_INSTALL_DIR;
   execFileSync('sh', [join(extractDir, 'maka/install.sh')], {
-    env: { ...process.env, HOME: fakeHome },
+    env: installEnv,
   });
   const invoked = execFileSync('cat', [join(fakeHome, 'maka-invoked.txt')], { encoding: 'utf8' });
   assert.equal(invoked.trim(), 'install-cli-path');

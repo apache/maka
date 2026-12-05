@@ -32,7 +32,7 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
-use crate::app_bundle;
+use crate::{BuildInfo, Channel, app_bundle};
 
 const MARKER_COMMENT: &str = "# Added by Maka";
 const POSIX_PATH_SNIPPET: &str = r#"case ":$PATH:" in *":$HOME/.local/bin:"*) ;; *) export PATH="$PATH:$HOME/.local/bin" ;; esac"#;
@@ -114,7 +114,17 @@ pub fn ensure_for_executable(exe: &Path, path_env: Option<&OsStr>) -> Option<Reg
     let temp_dir = std::env::temp_dir()
         .canonicalize()
         .unwrap_or_else(|_| std::env::temp_dir());
-    let maka_bin = resolve_automatic_maka_binary(&canonical, &temp_dir, Platform::current())?;
+    let excluded_temps = [
+        temp_dir.as_path(),
+        Path::new("/tmp"),
+        Path::new("/private/tmp"),
+    ];
+    let maka_bin = resolve_automatic_maka_binary(
+        &canonical,
+        BuildInfo::current().channel,
+        &excluded_temps,
+        Platform::current(),
+    )?;
     let home = current_home()?;
     let shell = current_shell();
     let zdotdir = abs_env_path("ZDOTDIR");
@@ -243,19 +253,20 @@ pub fn register(maka_bin: &Path, env: &RegistrationEnv<'_>) -> io::Result<Regist
 }
 
 /// Resolves the sibling `maka` binary when `exe` lives in a persistent,
-/// self-contained installation suitable for automatic PATH registration.
+/// self-contained packaged installation suitable for automatic PATH registration.
 pub fn resolve_automatic_maka_binary(
     exe: &Path,
-    temp_dir: &Path,
+    channel: Channel,
+    excluded_temp_dirs: &[&Path],
     platform: Platform,
 ) -> Option<PathBuf> {
-    if !exe.is_absolute() || is_non_persistent_path(exe, temp_dir, platform) {
+    if channel == Channel::Dev
+        || !exe.is_absolute()
+        || is_non_persistent_path(exe, excluded_temp_dirs, platform)
+    {
         return None;
     }
     let parent = exe.parent()?;
-    if is_cargo_build_dir(parent) {
-        return None;
-    }
     match platform {
         Platform::Macos => {
             let bundle = app_bundle(exe)?;
@@ -273,10 +284,8 @@ pub fn resolve_automatic_maka_binary(
     }
 }
 
-fn is_non_persistent_path(path: &Path, temp_dir: &Path, platform: Platform) -> bool {
-    if path.starts_with(temp_dir)
-        || path.starts_with("/tmp")
-        || path.starts_with("/private/tmp")
+fn is_non_persistent_path(path: &Path, excluded_temp_dirs: &[&Path], platform: Platform) -> bool {
+    if excluded_temp_dirs.iter().any(|dir| path.starts_with(dir))
         || (platform == Platform::Macos && path.starts_with("/Volumes"))
     {
         return true;
@@ -287,19 +296,6 @@ fn is_non_persistent_path(path: &Path, temp_dir: &Path, platform: Platform) -> b
             Component::Normal(name) if name == "node_modules" || name == "AppTranslocation"
         )
     })
-}
-
-fn is_cargo_build_dir(dir: &Path) -> bool {
-    let Some(name) = dir.file_name().and_then(OsStr::to_str) else {
-        return false;
-    };
-    if !matches!(name, "debug" | "release" | "dist") {
-        return false;
-    }
-    dir.ancestors()
-        .skip(1)
-        .take(2)
-        .any(|ancestor| ancestor.file_name().and_then(OsStr::to_str) == Some("target"))
 }
 
 fn sync_symlink(maka_bin: &Path, home: &Path, bin_dir: &Path) -> io::Result<SymlinkOutcome> {
@@ -386,20 +382,20 @@ fn ensure_shell_path(
         return (ShellPathOutcome::AlreadyOnPath, None);
     }
 
-    let marker = env.home.join(".maka/cli-path-configured");
-    if env.mode == RegistrationMode::Automatic && marker.exists() {
-        return (ShellPathOutcome::AlreadyAttempted, None);
-    }
-
     let Some((rc_file, snippet)) = select_shell_rc(env) else {
         return (ShellPathOutcome::UnsupportedShell, None);
     };
+
+    let marker = env.home.join(".maka/cli-path-configured");
+    if env.mode == RegistrationMode::Automatic && marker_contains_rc(&marker, &rc_file) {
+        return (ShellPathOutcome::AlreadyAttempted, Some(rc_file));
+    }
 
     if rc_file.exists() {
         let Ok(existing) = fs::read_to_string(&rc_file) else {
             return (ShellPathOutcome::Unwritable, Some(rc_file));
         };
-        if rc_already_configures_local_bin(&existing) {
+        if existing.contains(MARKER_COMMENT) {
             record_marker(&marker, &rc_file);
             return (ShellPathOutcome::AlreadyConfigured, Some(rc_file));
         }
@@ -444,15 +440,11 @@ fn select_shell_rc(env: &RegistrationEnv<'_>) -> Option<(PathBuf, &'static str)>
         }
         "bash" => {
             let file = match env.platform {
-                Platform::Macos => {
-                    let bash_profile = env.home.join(".bash_profile");
-                    let profile = env.home.join(".profile");
-                    if bash_profile.exists() || !profile.exists() {
-                        bash_profile
-                    } else {
-                        profile
-                    }
-                }
+                Platform::Macos => [".bash_profile", ".bash_login", ".profile"]
+                    .into_iter()
+                    .map(|name| env.home.join(name))
+                    .find(|candidate| candidate.exists())
+                    .unwrap_or_else(|| env.home.join(".bash_profile")),
                 Platform::Linux => env.home.join(".bashrc"),
             };
             Some((file, POSIX_PATH_SNIPPET))
@@ -463,14 +455,11 @@ fn select_shell_rc(env: &RegistrationEnv<'_>) -> Option<(PathBuf, &'static str)>
     }
 }
 
-fn rc_already_configures_local_bin(content: &str) -> bool {
-    if content.contains(MARKER_COMMENT) {
-        return true;
-    }
-    content.lines().any(|line| {
-        let trimmed = line.trim();
-        !trimmed.starts_with('#') && trimmed.contains(".local/bin")
-    })
+fn marker_contains_rc(marker: &Path, rc_file: &Path) -> bool {
+    let target = rc_file.to_string_lossy();
+    fs::read_to_string(marker)
+        .map(|content| content.lines().any(|line| line == target))
+        .unwrap_or(false)
 }
 
 fn append_rc_snippet(rc_file: &Path, snippet: &str) -> io::Result<()> {
@@ -497,10 +486,15 @@ fn append_rc_snippet(rc_file: &Path, snippet: &str) -> io::Result<()> {
 }
 
 fn record_marker(marker: &Path, rc_file: &Path) {
+    if marker_contains_rc(marker, rc_file) {
+        return;
+    }
     if let Some(parent) = marker.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let _ = fs::write(marker, format!("{}\n", rc_file.display()));
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(marker) {
+        let _ = writeln!(file, "{}", rc_file.display());
+    }
 }
 
 fn path_contains_dir(path_env: &OsStr, target: &Path, home: &Path) -> bool {
@@ -649,6 +643,20 @@ mod tests {
             "# my own config\n"
         );
 
+        // Switching shells still configures the new shell's rc even though zsh
+        // was already recorded in the marker.
+        let switched_to_fish = RegistrationEnv {
+            shell: Some(Path::new("/opt/homebrew/bin/fish")),
+            ..env
+        };
+        let fish_report = register(&maka, &switched_to_fish).unwrap();
+        assert_eq!(fish_report.shell_path, ShellPathOutcome::Configured);
+        assert!(home.join(".config/fish/conf.d/maka.fish").exists());
+
+        // Switching back to zsh still respects the user's deletion.
+        let back_to_zsh = register(&maka, &env).unwrap();
+        assert_eq!(back_to_zsh.shell_path, ShellPathOutcome::AlreadyAttempted);
+
         // An explicit installer run re-applies the PATH entry when requested.
         let explicit = RegistrationEnv {
             mode: RegistrationMode::Explicit,
@@ -755,9 +763,14 @@ mod tests {
             Some(zdotdir.join(".zshrc").as_path())
         );
 
-        // Linux bash -> ~/.bashrc
+        // Linux bash -> ~/.bashrc, even if another line merely mentions .local/bin
         let bash_home = temp.path().join("bash-home");
         fs::create_dir_all(&bash_home).unwrap();
+        fs::write(
+            bash_home.join(".bashrc"),
+            r#"alias uv="$HOME/.local/bin/uv""#.to_owned() + "\n",
+        )
+        .unwrap();
         let bash_report = register(
             &maka,
             &RegistrationEnv {
@@ -776,6 +789,31 @@ mod tests {
             bash_report.rc_file.as_deref(),
             Some(bash_home.join(".bashrc").as_path())
         );
+
+        // macOS bash follows .bash_profile -> .bash_login -> .profile precedence
+        // so an existing .bash_login is never shadowed by a newly created .bash_profile.
+        let mac_bash_home = temp.path().join("mac-bash-home");
+        fs::create_dir_all(&mac_bash_home).unwrap();
+        fs::write(mac_bash_home.join(".bash_login"), "# existing login\n").unwrap();
+        let mac_bash_report = register(
+            &maka,
+            &RegistrationEnv {
+                home: &mac_bash_home,
+                path_env: Some(OsStr::new("/usr/bin")),
+                shell: Some(Path::new("/bin/bash")),
+                zdotdir: None,
+                xdg_config_home: None,
+                mode: RegistrationMode::Explicit,
+                platform: Platform::Macos,
+            },
+        )
+        .unwrap();
+        assert_eq!(mac_bash_report.shell_path, ShellPathOutcome::Configured);
+        assert_eq!(
+            mac_bash_report.rc_file.as_deref(),
+            Some(mac_bash_home.join(".bash_login").as_path())
+        );
+        assert!(!mac_bash_home.join(".bash_profile").exists());
 
         // fish -> XDG_CONFIG_HOME/fish/conf.d/maka.fish
         let fish_home = temp.path().join("fish-home");
@@ -835,19 +873,48 @@ mod tests {
     fn automatic_eligibility_rejects_dev_npm_temp_and_dmg_paths() {
         let temp = tempfile::tempdir().unwrap();
         let fake_tmp = temp.path().join("sys-tmp");
+        let excluded_temps = [fake_tmp.as_path()];
 
-        // Self-contained persistent macOS bundle succeeds (outside temp_dir).
+        // Self-contained persistent macOS bundle succeeds on packaged channels.
         let (mac_shell, mac_maka) = make_self_contained_macos_app(&temp.path().join("Apps"));
         assert_eq!(
-            resolve_automatic_maka_binary(&mac_shell, &fake_tmp, Platform::Macos),
+            resolve_automatic_maka_binary(
+                &mac_shell,
+                Channel::Nightly,
+                &excluded_temps,
+                Platform::Macos,
+            ),
             Some(mac_maka)
+        );
+
+        // Development builds are always rejected regardless of CARGO_TARGET_DIR layout.
+        let (custom_dev_shell, _) =
+            make_self_contained_linux_dir(&temp.path().join(".cache/maka-build/debug"));
+        assert_eq!(
+            resolve_automatic_maka_binary(
+                &custom_dev_shell,
+                Channel::Dev,
+                &excluded_temps,
+                Platform::Linux,
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_automatic_maka_binary(
+                &mac_shell,
+                Channel::Dev,
+                &excluded_temps,
+                Platform::Macos,
+            ),
+            None
         );
 
         // Mounted DMG volume is rejected.
         assert_eq!(
             resolve_automatic_maka_binary(
                 Path::new("/Volumes/Maka/Maka.app/Contents/MacOS/maka-desktop-shell"),
-                &fake_tmp,
+                Channel::Release,
+                &excluded_temps,
                 Platform::Macos,
             ),
             None
@@ -857,7 +924,12 @@ mod tests {
         let (translocated, _) =
             make_self_contained_macos_app(&temp.path().join("d/AppTranslocation/ABC/d"));
         assert_eq!(
-            resolve_automatic_maka_binary(&translocated, &fake_tmp, Platform::Macos),
+            resolve_automatic_maka_binary(
+                &translocated,
+                Channel::Release,
+                &excluded_temps,
+                Platform::Macos,
+            ),
             None
         );
 
@@ -868,32 +940,37 @@ mod tests {
                 .join("node_modules/@maka-agent/cli-linux-x64-gnu/bin"),
         );
         assert_eq!(
-            resolve_automatic_maka_binary(&npm_shell, &fake_tmp, Platform::Linux),
+            resolve_automatic_maka_binary(
+                &npm_shell,
+                Channel::Release,
+                &excluded_temps,
+                Platform::Linux,
+            ),
             None
         );
 
-        // Cargo target/{debug,release,dist} build directories are rejected.
-        for profile in ["debug", "release", "dist"] {
-            let (dev_shell, _) =
-                make_self_contained_linux_dir(&temp.path().join("repo/target").join(profile));
-            assert_eq!(
-                resolve_automatic_maka_binary(&dev_shell, &fake_tmp, Platform::Linux),
-                None
-            );
-        }
-
-        // Persistent Linux install succeeds.
+        // Persistent Linux install succeeds on packaged channels.
         let (linux_shell, linux_maka) =
             make_self_contained_linux_dir(&temp.path().join("local/share/maka"));
         assert_eq!(
-            resolve_automatic_maka_binary(&linux_shell, &fake_tmp, Platform::Linux),
+            resolve_automatic_maka_binary(
+                &linux_shell,
+                Channel::Release,
+                &excluded_temps,
+                Platform::Linux,
+            ),
             Some(linux_maka)
         );
 
-        // Paths under temp_dir are rejected.
+        // Paths under excluded temp directories are rejected.
         let (tmp_shell, _) = make_self_contained_linux_dir(&fake_tmp.join("maka"));
         assert_eq!(
-            resolve_automatic_maka_binary(&tmp_shell, &fake_tmp, Platform::Linux),
+            resolve_automatic_maka_binary(
+                &tmp_shell,
+                Channel::Release,
+                &excluded_temps,
+                Platform::Linux,
+            ),
             None
         );
     }
