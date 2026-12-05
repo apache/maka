@@ -54,8 +54,13 @@ import { dictationPreferences } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
-import { rememberInput, historyAtSelection } from './quick-input-history';
-import { openQuickToolSettings } from './quick-tool-host';
+import { rememberInput, historyAtSelection, shouldRememberQuery } from './quick-input-history';
+import {
+  hasQuickPanelContribution,
+  openQuickToolPanel,
+  openQuickToolSettings,
+  quickPanelTarget,
+} from './quick-tool-host';
 import {
   GlobalShortcut,
   Window,
@@ -64,6 +69,7 @@ import {
 } from 'nsh/desktop';
 import type { UiContributionRef } from '../../../../packages/plugin-sdk/src/workbench.js';
 import {
+  quickPanelView,
   quickToolView,
   type QuickIcon,
   type QuickAction,
@@ -206,6 +212,7 @@ function createUsageStore(): UsageStore {
 type Row = {
   actions?: (() => Promise<readonly QuickAction[]>) | undefined;
   itemId?: string;
+  privateQuery?: boolean | undefined;
   key: string;
   icon: QuickIcon | 'maka';
   image?: (() => string | undefined) | undefined;
@@ -456,7 +463,6 @@ function isQuickHistory(entry: ToolEntry | null) {
 export function Launcher(props: {
   quick: QuickTools;
   usage: UsageStore;
-  visible(): boolean;
   focused(): boolean;
   commandHeld(): boolean;
   overlay: Signal<boolean>;
@@ -474,13 +480,7 @@ export function Launcher(props: {
   enter(item: ToolEntry, text: string): void;
   leave(): void;
 }) {
-  // A window that does not activate leaves the keyboard with the app in use until focused.
   const popup = desktopAvailable ? currentWindow() : null;
-  if (popup) {
-    effect(() => {
-      if (props.visible()) popup.focus();
-    });
-  }
   const shortcut = (index: number) =>
     props.commandHeld() && index < 9 ? keymap.label(`mod+${index + 1}`) : undefined;
   const { query, failure, selection } = props;
@@ -498,6 +498,7 @@ export function Launcher(props: {
           return {
             key,
             itemId: item.id,
+            privateQuery: item.privateQuery,
             actions: item.actions,
             icon: item.icon,
             image: item.image,
@@ -722,7 +723,7 @@ export function Launcher(props: {
   const executeRow = (row: Row) => {
     if (menuOpen() || confirm()) return;
     cancelVoice();
-    if (!props.scope()) props.remember(query());
+    if (shouldRememberQuery(props.scope() !== null, row.privateQuery)) props.remember(query());
     row.run();
   };
   const activate = () => {
@@ -1529,6 +1530,32 @@ function QuickEditor(props: { editor: QuickTextEditor; back(): void }) {
   );
 }
 
+function QuickToolPanel(props: {
+  runtime: QuickTools['runtime'];
+  tool: UiContributionRef;
+  viewId: string;
+  back(): void;
+}) {
+  // Fallback Escape binding: plugin panels mounted underneath win in LIFO order.
+  cleanup(keymap.bind('escape', props.back, { when: 'always' }));
+  return props.runtime.renderView(
+    quickPanelTarget(props.tool.instance.path, props.viewId),
+    quickPanelView,
+    { back: props.back },
+  );
+}
+
+function QuickPopupSurface(props: { visible(): boolean; children: JSX.Element }) {
+  // A window that does not activate leaves the keyboard with the app in use until focused.
+  const popup = desktopAvailable ? currentWindow() : null;
+  if (popup) {
+    effect(() => {
+      if (props.visible()) popup.focus();
+    });
+  }
+  return <View style={{ width: '100%' }}>{props.children}</View>;
+}
+
 export function QuickLauncher(
   props: Navigation & {
     openSystemPermissions(): void;
@@ -1729,14 +1756,27 @@ export function QuickLauncher(
     if (props.opened() && inQuickHistory() && !reading()) void openHistory();
     else ++loadingLibrary;
   });
-  const editor = signal<QuickTextEditor | null>(null);
+  type Panel = { editor: QuickTextEditor } | { tool: UiContributionRef; viewId: string };
+  const panel = signal<Panel | null>(null);
+  const back = () => panel.set(null);
+  function renderPanel(current: Panel) {
+    if ('editor' in current) return <QuickEditor editor={current.editor} back={back} />;
+    return (
+      <QuickToolPanel
+        runtime={quick.runtime}
+        tool={current.tool}
+        viewId={current.viewId}
+        back={back}
+      />
+    );
+  }
   const focused = () => props.opened() && !panelBlurred();
   const commandHeld = signal(false);
   if (supportsLauncherCommand(platform.os)) {
     const watcher = watchLauncherCommand(shell, (held) => commandHeld.set(held), false);
     cleanup(watcher.close);
     effect(() =>
-      watcher.focus(focused() && quick.enabled() && !reading() && !props.conversing() && !editor()),
+      watcher.focus(focused() && quick.enabled() && !reading() && !props.conversing() && !panel()),
     );
   }
 
@@ -1815,7 +1855,7 @@ export function QuickLauncher(
     }
   };
   const clearSurface = () => {
-    editor.set(null);
+    back();
     reading.set(false);
     failure.set(null);
     page.set(null);
@@ -1909,8 +1949,23 @@ export function QuickLauncher(
           setPage: (target) => page.set(target),
         });
       },
+      openPanel: (viewId) => {
+        void openQuickToolPanel(tool, viewId, {
+          ...surfaceHost,
+          canOpen: (target, id) =>
+            quick.enabled() &&
+            quick.toolEnabled(target) &&
+            hasQuickPanelContribution(
+              quick.runtime.contributions(),
+              target.instance.path,
+              id,
+              quickPanelView.id,
+            ),
+          setPanel: (next) => panel.set(next),
+        });
+      },
       openSystemPermissions: props.openSystemPermissions,
-      editText: (next) => editor.set(next),
+      editText: (editor) => panel.set({ editor }),
       enter: (id, text) => {
         const entry = quick
           .entries()
@@ -1930,7 +1985,7 @@ export function QuickLauncher(
       query.set('');
       selection.set(null);
       tool.set(null);
-      editor.set(null);
+      back();
       reading.set(false);
       failure.set(null);
       page.set(null);
@@ -2011,7 +2066,7 @@ export function QuickLauncher(
           !props.conversing() &&
           page() === null &&
           scope() === null &&
-          editor() === null
+          panel() === null
         }
         closeOnBlur={!props.conversing() && page() === null}
         onFocusChange={({ focused }) => {
@@ -2026,14 +2081,14 @@ export function QuickLauncher(
           if (open) return;
           listenOnOpen.set(null);
           panelBlurred.set(true);
-          editor.set(null);
+          back();
           reading.set(false);
           page.set(null);
           tool.set(null);
           props.closed();
         }}
       >
-        <View style={{ width: '100%' }}>
+        <QuickPopupSurface visible={() => props.opened() && quick.enabled()}>
           <If
             when={reading()}
             else={
@@ -2041,7 +2096,7 @@ export function QuickLauncher(
                 when={props.conversing()}
                 else={
                   <If
-                    when={editor() !== null}
+                    when={panel() !== null}
                     else={
                       <Launcher
                         overlay={launcherOverlay}
@@ -2050,7 +2105,6 @@ export function QuickLauncher(
                         askBot={(text) => void askBot(text)}
                         quick={quick}
                         usage={usage}
-                        visible={props.opened}
                         focused={focused}
                         commandHeld={commandHeld}
                         listenOnOpen={listenOnOpen}
@@ -2064,7 +2118,7 @@ export function QuickLauncher(
                       />
                     }
                   >
-                    <QuickEditor editor={editor()!} back={() => editor.set(null)} />
+                    {renderPanel(panel()!)}
                   </If>
                 }
               >
@@ -2096,7 +2150,7 @@ export function QuickLauncher(
           <If when={props.opened() && quick.enabled()}>
             <Toaster top={12} right={12} maxWidth={340} />
           </If>
-        </View>
+        </QuickPopupSurface>
       </Window>
     </>
   );

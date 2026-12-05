@@ -170,6 +170,8 @@ export interface QuickItem {
   readonly recommendedAt?: number | undefined;
   /** Counts its uses for ranking and recommendations; private results leave it unset. */
   readonly remembered?: boolean | undefined;
+  /** Omit the submitted query from launcher input history. */
+  readonly privateQuery?: boolean | undefined;
   run(): void;
 }
 
@@ -215,9 +217,15 @@ export interface QuickTextEditor {
   error(): string | undefined;
 }
 
+export interface QuickPanelInput {
+  back(): void;
+}
+
 export interface QuickToolInput {
   /** Open this tool's contributed settings inside the launcher. */
   openSettings?(): void;
+  /** Open a panel contributed by the same instance. */
+  openPanel?(viewId: string): void;
   openSystemPermissions(): void;
   editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;
@@ -328,6 +336,7 @@ export const roomWorkspaceView = defineUiViewContract<RoomWorkspaceInput>(
   'maka.conversations.rooms',
 );
 
+export const quickPanelView = defineUiViewContract<QuickPanelInput>('maka.quick-launcher.panel');
 export const quickToolView = defineUiViewContract<QuickToolInput>('maka.quick-launcher.tool');
 /** The workbench's settings page of every quick tool, which holds the tools' own pages. */
 export const quickToolsSettings = 'quickTools';

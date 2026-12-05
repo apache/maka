@@ -74,3 +74,56 @@ export function openQuickToolSettings<T>(
     () => host.setPage(tool),
   );
 }
+
+export interface QuickPanelContributionLike {
+  readonly id: string;
+  readonly instance: { readonly path: readonly string[] };
+  readonly declaration: { readonly kind: string; readonly contract?: string | undefined };
+}
+
+function samePath(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((segment, index) => segment === right[index]);
+}
+
+/** Checks whether the same instance contributes a view matching the quick panel contract. */
+export function hasQuickPanelContribution(
+  contributions: readonly QuickPanelContributionLike[],
+  path: readonly string[],
+  viewId: string,
+  contract: string,
+): boolean {
+  const id = viewId.trim();
+  if (!id) return false;
+  return contributions.some(
+    (item) =>
+      item.id === id &&
+      samePath(item.instance.path, path) &&
+      item.declaration.kind === 'view' &&
+      item.declaration.contract === contract,
+  );
+}
+
+export interface QuickToolPanelHost<T> extends QuickToolSurfaceHost {
+  canOpen?(tool: T, viewId: string): boolean;
+  setPanel(panel: { tool: T; viewId: string }): void;
+}
+
+/** Opens an instance-scoped panel inside the launcher, or no-ops if unavailable. */
+export function openQuickToolPanel<T>(
+  tool: T,
+  viewId: string,
+  host: QuickToolPanelHost<NoInfer<T>>,
+): boolean | Promise<boolean> {
+  const id = viewId.trim();
+  if (!id) return false;
+  return openQuickToolSurface(
+    host,
+    () => host.canOpen?.(tool, id) !== false,
+    () => host.setPanel({ tool, viewId: id }),
+  );
+}
+
+/** Builds the instance-scoped view target for a quick tool panel. */
+export function quickPanelTarget(path: readonly string[], viewId: string) {
+  return { path: [...path], id: viewId };
+}
