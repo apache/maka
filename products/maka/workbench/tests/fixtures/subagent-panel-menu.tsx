@@ -118,12 +118,12 @@ function Fixture() {
               accessibilityLabel="Load mixed statuses"
               onPress={() => {
                 children.set([
-                  makeChild('m-idle-old', 'Idle Old', 1, { activity: 'idle', updatedAt: 10 }),
+                  makeChild('m-idle-old', 'Idle Old', 20, { activity: 'idle', updatedAt: 10 }),
                   makeChild('m-idle-new', 'Idle New', 2, { activity: 'idle', updatedAt: 50 }),
                   makeChild('m-work-old', 'Work Old', 10, { activity: 'working', updatedAt: 90 }),
                   makeChild('m-work-new', 'Work New', 20, { activity: 'working', updatedAt: 25 }),
-                  makeChild('m-wait-old', 'Wait Old', 5, { activity: 'waiting', updatedAt: 30 }),
-                  makeChild('m-wait-new', 'Wait New', 15, { activity: 'waiting', updatedAt: 60 }),
+                  makeChild('m-wait-old', 'Wait Old', 25, { activity: 'waiting', updatedAt: 30 }),
+                  makeChild('m-wait-new', 'Wait New', 5, { activity: 'waiting', updatedAt: 60 }),
                 ]);
               }}
             >

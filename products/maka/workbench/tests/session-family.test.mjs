@@ -56,13 +56,14 @@ const { createPaneSessionCoordinator } = await import(new URL('sessionLifecycle.
 hooks.deregister();
 
 test('sortFamilySessions prioritizes waiting, then working, then idle with stable working order', () => {
+  // Deliberately oppose createdAt vs updatedAt in every tier so wrong sort keys fail.
   const members = [
-    { id: 'idle-old', createdAt: 100, updatedAt: 150, activity: 'idle' },
-    { id: 'idle-recent', createdAt: 200, updatedAt: 800, activity: 'idle' },
+    { id: 'idle-old', createdAt: 200, updatedAt: 150, activity: 'idle' },
+    { id: 'idle-recent', createdAt: 50, updatedAt: 800, activity: 'idle' },
     { id: 'work-old', createdAt: 120, updatedAt: 950, activity: 'working' },
     { id: 'work-new', createdAt: 300, updatedAt: 320, activity: 'working' },
-    { id: 'wait-old', createdAt: 180, updatedAt: 400, activity: 'waiting' },
-    { id: 'wait-new', createdAt: 250, updatedAt: 600, activity: 'waiting' },
+    { id: 'wait-old', createdAt: 250, updatedAt: 400, activity: 'waiting' },
+    { id: 'wait-new', createdAt: 100, updatedAt: 600, activity: 'waiting' },
   ];
   assert.deepEqual(
     sortFamilySessions(members).map((m) => m.id),
@@ -92,10 +93,11 @@ test('sortFamilySessions falls back to updatedAt when createdAt is missing and b
     { id: 'a', updatedAt: 500, activity: 'idle' },
     { id: 'w-b', updatedAt: 300, activity: 'working' },
     { id: 'w-a', updatedAt: 300, activity: 'working' },
+    { id: 'w-z', updatedAt: 400, activity: 'working' },
   ];
   assert.deepEqual(
     sortFamilySessions(members).map((m) => m.id),
-    ['w-a', 'w-b', 'a', 'b'],
+    ['w-z', 'w-a', 'w-b', 'a', 'b'],
   );
 });
 
