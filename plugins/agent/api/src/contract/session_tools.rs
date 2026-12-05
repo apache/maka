@@ -236,6 +236,9 @@ pub struct SessionRunOverview {
     pub stopped: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Single-line preview of the latest completed Run's final assistant reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_preview: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub blockers: Vec<String>,
 }
@@ -271,6 +274,8 @@ pub struct AgentTranscriptEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(max = MAX_SAFE_INT))]
     pub total_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub source_citation: bool,
     pub text: String,
 }
 
