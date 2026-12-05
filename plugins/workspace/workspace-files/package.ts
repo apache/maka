@@ -40,14 +40,6 @@ export default localizePackage({
       },
       contributions: {
         workspace: { kind: 'view', contract: 'maka.workspace.preview' },
-        changes: {
-          kind: 'panel',
-          title: localizedTitle('Changes'),
-        },
-        'change-diff': {
-          kind: 'panel',
-          title: localizedTitle('Current diff'),
-        },
         'show-changes': {
           kind: 'command',
           title: localizedTitle('Changes'),

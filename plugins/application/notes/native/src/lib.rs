@@ -1,0 +1,989 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+//! Host-owned Markdown Notes storage and managed media assets.
+//!
+//! Stores personal notes as real UTF-8 `.md` files under `<state_root>/notes/`
+//! and content-addressed media assets under `<state_root>/notes/assets/`,
+//! keeping them accessible to UI clients across devices and to Agents via
+//! Service-to-Tool projection.
+
+use base64::Engine as _;
+use futures_util::future::BoxFuture;
+use maka_host_runtime::application::{
+    Context, Handler, HandlerError, HandlerResult, HandlerValue, NativeActivation, NativeContext,
+    NativeOwner, NativeRegistry,
+};
+use maka_notes_api::{
+    Configuration, CreateInput, CreateOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
+    EditOutput, IMPLEMENTATION, ListInput, ListOutput, NoteAsset, NoteDocument, NoteSummary,
+    ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, StoreAssetInput, StoreAssetOutput,
+    WatchEvent, WatchInput, contract,
+};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs,
+    io::Write as _,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::{Mutex, broadcast};
+use tokio_util::sync::CancellationToken;
+
+const MAX_ASSET_BYTES: usize = 20 * 1024 * 1024;
+const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
+    registry.insert(
+        IMPLEMENTATION.into(),
+        Arc::new(|context, input| Box::pin(activate(context, input))),
+    )
+}
+
+async fn activate(context: NativeContext, input: Value) -> NativeActivation {
+    let opened = async {
+        let _config: Configuration =
+            serde_json::from_value(input).map_err(|_| "notes_configuration_invalid".to_owned())?;
+        let persistence = context
+            .persistence()
+            .ok_or_else(|| "notes_requires_persistence".to_owned())?;
+        let root = persistence
+            .store()
+            .owned_root()
+            .map_err(|_| "notes_root_unavailable".to_owned())?;
+        let notes_dir = root.canonical_path().join("notes");
+        let dir_for_init = notes_dir.clone();
+        tokio::task::spawn_blocking(move || ensure_dirs(&dir_for_init))
+            .await
+            .map_err(|_| "notes_init_join_failed".to_owned())??;
+        let (events, _) = broadcast::channel(128);
+        Ok::<_, String>(Arc::new(NotesStore {
+            root_id: root.root_id().to_owned(),
+            notes_dir,
+            write_lock: Mutex::new(()),
+            summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            events,
+            stopping: CancellationToken::new(),
+        }))
+    }
+    .await;
+
+    match opened {
+        Ok(store) => {
+            let service = Arc::new(Service(store));
+            NativeActivation {
+                exports: Ok(BTreeMap::from([(
+                    EXPORT.into(),
+                    maka_plugin_core::runtime::Published {
+                        contract: contract(),
+                        value: service.clone() as Arc<dyn Handler>,
+                    },
+                )])),
+                owner: service,
+            }
+        }
+        Err(error) => NativeActivation {
+            exports: Err(error),
+            owner: Arc::new(()),
+        },
+    }
+}
+
+struct CachedSummary {
+    modified: Option<SystemTime>,
+    len: u64,
+    summary: NoteSummary,
+    search_haystack: String,
+}
+
+type SummaryCache = Arc<std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>>;
+
+struct NotesStore {
+    root_id: String,
+    notes_dir: PathBuf,
+    write_lock: Mutex<()>,
+    summary_cache: SummaryCache,
+    events: broadcast::Sender<WatchEvent>,
+    stopping: CancellationToken,
+}
+
+struct Service(Arc<NotesStore>);
+
+impl NativeOwner for Service {
+    fn execution_basis(&self) -> Option<Value> {
+        serde_json::to_value(&self.0.root_id).ok()
+    }
+
+    fn close(&self) -> BoxFuture<'static, Result<(), String>> {
+        self.0.stopping.cancel();
+        Box::pin(async { Ok(()) })
+    }
+}
+
+impl Handler for Service {
+    fn call(
+        &self,
+        method: String,
+        input: Value,
+        context: Context,
+    ) -> BoxFuture<'static, HandlerResult> {
+        let store = self.0.clone();
+        Box::pin(async move {
+            if store.stopping.is_cancelled() || context.scope().cancellation.is_cancelled() {
+                return Err(HandlerError::from("notes_closed"));
+            }
+            match method.as_str() {
+                "list" => {
+                    let input: ListInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_list_invalid: {e}")))?;
+                    let output = store.list(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "read" => {
+                    let input: ReadInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_read_invalid: {e}")))?;
+                    let output = store.read(&input.id).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "readAsset" => {
+                    let input: ReadAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_read_asset_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .read_asset(&input.id)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "create" => {
+                    let input: CreateInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_create_invalid: {e}")))?;
+                    let output = store.create(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "edit" => {
+                    let input: EditInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_edit_invalid: {e}")))?;
+                    let output = store.edit(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "delete" => {
+                    let input: DeleteInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_delete_invalid: {e}")))?;
+                    let output = store.delete(&input.id).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "storeAsset" => {
+                    let input: StoreAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_store_asset_invalid: {e}"))
+                    })?;
+                    let output = store.store_asset(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "watch" => {
+                    let _input: WatchInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_watch_invalid: {e}")))?;
+                    store.watch(&context).await.map_err(HandlerError::from)?;
+                    Ok(HandlerValue::Json(Value::Null))
+                }
+                _ => Err(HandlerError::from(format!(
+                    "notes_unknown_method: {method}"
+                ))),
+            }
+        })
+    }
+}
+
+fn encode<T: serde::Serialize>(value: T) -> HandlerResult {
+    serde_json::to_value(value)
+        .map(HandlerValue::Json)
+        .map_err(|e| HandlerError::from(format!("notes_encode_failed: {e}")))
+}
+
+impl NotesStore {
+    fn invalidate_summary(&self, id: &str) {
+        if let Ok(mut guard) = self.summary_cache.lock() {
+            guard.remove(id);
+        }
+    }
+
+    async fn list(&self, input: ListInput) -> Result<ListOutput, String> {
+        let dir = self.notes_dir.clone();
+        let cache = self.summary_cache.clone();
+        let query = input.query.map(|q| q.trim().to_lowercase());
+        tokio::task::spawn_blocking(move || list_sync(&dir, &cache, query.as_deref()))
+            .await
+            .map_err(|_| "notes_list_join_failed".to_owned())?
+    }
+
+    async fn read(&self, id: &str) -> Result<ReadOutput, String> {
+        validate_id(id)?;
+        let dir = self.notes_dir.clone();
+        let id = id.to_owned();
+        tokio::task::spawn_blocking(move || read_sync(&dir, &id))
+            .await
+            .map_err(|_| "notes_read_join_failed".to_owned())?
+    }
+
+    async fn create(&self, input: CreateInput) -> Result<CreateOutput, String> {
+        let id = match input.id {
+            Some(ref raw) if !raw.trim().is_empty() => {
+                validate_id(raw.trim())?;
+                raw.trim().to_owned()
+            }
+            _ => format!("n-{}", uuid::Uuid::now_v7().simple()),
+        };
+        let title = input
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Untitled")
+            .to_owned();
+        let content = input.content.unwrap_or_else(|| format!("# {title}\n\n"));
+        if content.len() > MAX_NOTE_BYTES {
+            return Err("notes_content_too_large".into());
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id_clone = id.clone();
+        let note = tokio::task::spawn_blocking(move || {
+            ensure_dirs(&dir)?;
+            if note_path(&dir, &id_clone).exists() {
+                return Err(format!(
+                    "notes_already_exists: note `{id_clone}` already exists; use NoteEdit with expectedRevision"
+                ));
+            }
+            write_note_sync(&dir, &id_clone, &content)
+        })
+        .await
+        .map_err(|_| "notes_create_join_failed".to_owned())??;
+        self.invalidate_summary(&note.id);
+        let _ = self.events.send(WatchEvent::Changed {
+            id: note.id.clone(),
+            revision: note.revision.clone(),
+        });
+        Ok(CreateOutput { note })
+    }
+
+    async fn edit(&self, input: EditInput) -> Result<EditOutput, String> {
+        validate_id(&input.id)?;
+        if input.content.len() > MAX_NOTE_BYTES {
+            return Err("notes_content_too_large".into());
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id = input.id.clone();
+        let expected = input.expected_revision.clone();
+        let content = input.content;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let existing = read_sync(&dir, &id)?.note;
+            let Some(current) = existing else {
+                return Ok::<_, String>(EditOutput::NotFound);
+            };
+            if let Some(exp) = expected
+                && exp != current.revision
+            {
+                return Ok(EditOutput::Conflict { current });
+            }
+            let updated = write_note_sync(&dir, &id, &content)?;
+            Ok(EditOutput::Updated { note: updated })
+        })
+        .await
+        .map_err(|_| "notes_edit_join_failed".to_owned())??;
+        if let EditOutput::Updated { ref note } = outcome {
+            self.invalidate_summary(&note.id);
+            let _ = self.events.send(WatchEvent::Changed {
+                id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    async fn delete(&self, id: &str) -> Result<DeleteOutput, String> {
+        validate_id(id)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id_owned = id.to_owned();
+        let deleted = tokio::task::spawn_blocking(move || {
+            let path = note_path(&dir, &id_owned);
+            match fs::remove_file(&path) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(format!("notes_delete_failed: {err}")),
+            }
+        })
+        .await
+        .map_err(|_| "notes_delete_join_failed".to_owned())??;
+        if deleted {
+            self.invalidate_summary(id);
+            let _ = self.events.send(WatchEvent::Deleted { id: id.to_owned() });
+        }
+        Ok(DeleteOutput { deleted })
+    }
+
+    async fn store_asset(&self, input: StoreAssetInput) -> Result<StoreAssetOutput, String> {
+        let mime = normalize_mime(&input.mime_type)?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(input.data_base64.trim())
+            .map_err(|_| "notes_asset_invalid_base64".to_owned())?;
+        if bytes.is_empty() {
+            return Err("notes_asset_empty".into());
+        }
+        if bytes.len() > MAX_ASSET_BYTES {
+            return Err("notes_asset_too_large".into());
+        }
+        let ext = extension_for_mime(&mime, input.filename.as_deref());
+        let hash = hex::encode(Sha256::digest(&bytes));
+        let asset_id = format!("{hash}.{ext}");
+        let byte_length = bytes.len() as u64;
+        let dir = self.notes_dir.clone();
+        let id_clone = asset_id.clone();
+        let mime_clone = mime.clone();
+        tokio::task::spawn_blocking(move || store_asset_sync(&dir, &id_clone, &mime_clone, &bytes))
+            .await
+            .map_err(|_| "notes_store_asset_join_failed".to_owned())??;
+        Ok(StoreAssetOutput {
+            uri: format!("note-asset://{asset_id}"),
+            id: asset_id,
+            mime_type: mime,
+            byte_length,
+        })
+    }
+
+    async fn read_asset(&self, id: &str) -> Result<ReadAssetOutput, String> {
+        validate_asset_id(id)?;
+        let dir = self.notes_dir.clone();
+        let id_owned = id.to_owned();
+        tokio::task::spawn_blocking(move || read_asset_sync(&dir, &id_owned))
+            .await
+            .map_err(|_| "notes_read_asset_join_failed".to_owned())?
+    }
+
+    async fn watch(&self, context: &Context) -> Result<(), String> {
+        let mut rx = self.events.subscribe();
+        loop {
+            tokio::select! {
+                biased;
+                () = context.scope().cancellation.cancelled() => break,
+                () = self.stopping.cancelled() => break,
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(event) => {
+                            let val = serde_json::to_value(&event)
+                                .map_err(|e| format!("notes_watch_encode: {e}"))?;
+                            context.emit(val).await.map_err(|e| format!("notes_watch_emit: {e}"))?;
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn ensure_dirs(notes_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(notes_dir.join("assets")).map_err(|e| format!("notes_mkdir_failed: {e}"))
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty()
+        || id.len() > 128
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return Err(format!("notes_invalid_id: {id}"));
+    }
+    Ok(())
+}
+
+fn validate_asset_id(id: &str) -> Result<(), String> {
+    let Some((stem, ext)) = id.split_once('.') else {
+        return Err(format!("notes_invalid_asset_id: {id}"));
+    };
+    if stem.len() != 64
+        || !stem.bytes().all(|b| b.is_ascii_hexdigit())
+        || ext.is_empty()
+        || ext.len() > 12
+        || !ext.bytes().all(|b| b.is_ascii_alphanumeric())
+    {
+        return Err(format!("notes_invalid_asset_id: {id}"));
+    }
+    Ok(())
+}
+
+fn normalize_mime(raw: &str) -> Result<String, String> {
+    let clean = raw.trim().to_ascii_lowercase();
+    let Some((top, sub)) = clean.split_once('/') else {
+        return Err(format!("notes_invalid_mime: {raw}"));
+    };
+    if top.is_empty() || sub.is_empty() || clean.len() > 128 {
+        return Err(format!("notes_invalid_mime: {raw}"));
+    }
+    Ok(clean)
+}
+
+fn extension_for_mime(mime: &str, filename: Option<&str>) -> String {
+    match mime {
+        "image/png" => "png".into(),
+        "image/jpeg" | "image/jpg" => "jpg".into(),
+        "image/webp" => "webp".into(),
+        "image/gif" => "gif".into(),
+        "image/svg+xml" => "svg".into(),
+        "video/mp4" => "mp4".into(),
+        "video/quicktime" => "mov".into(),
+        "video/webm" => "webm".into(),
+        "audio/mpeg" => "mp3".into(),
+        "audio/wav" => "wav".into(),
+        "application/pdf" => "pdf".into(),
+        _ => filename
+            .and_then(|name| Path::new(name).extension().and_then(|e| e.to_str()))
+            .map(|e| e.to_ascii_lowercase())
+            .filter(|e| {
+                !e.is_empty() && e.len() <= 10 && e.bytes().all(|b| b.is_ascii_alphanumeric())
+            })
+            .unwrap_or_else(|| "bin".into()),
+    }
+}
+
+fn mime_for_extension(ext: &str) -> &'static str {
+    match ext {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "svg" => "image/svg+xml",
+        "mp4" => "video/mp4",
+        "mov" => "video/quicktime",
+        "webm" => "video/webm",
+        "mp3" => "audio/mpeg",
+        "wav" => "audio/wav",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+fn note_path(notes_dir: &Path, id: &str) -> PathBuf {
+    notes_dir.join(format!("{id}.md"))
+}
+
+fn revision_of(content: &str) -> String {
+    hex::encode(Sha256::digest(content.as_bytes()))
+}
+
+fn mtime_ms(meta: &fs::Metadata) -> u64 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+    }
+    let tmp = path.with_extension(format!("tmp-{}", uuid::Uuid::new_v4().simple()));
+    let mut file = fs::File::create(&tmp).map_err(|e| format!("notes_tmp_create_failed: {e}"))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("notes_tmp_write_failed: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("notes_tmp_sync_failed: {e}"))?;
+    drop(file);
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("notes_rename_failed: {e}")
+    })
+}
+
+fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocument, String> {
+    let path = note_path(notes_dir, id);
+    write_atomic(&path, content.as_bytes())?;
+    let meta = fs::metadata(&path).map_err(|e| format!("notes_stat_failed: {e}"))?;
+    let title = extract_title(content, "Untitled");
+    Ok(NoteDocument {
+        id: id.to_owned(),
+        title,
+        uri: format!("note://{id}"),
+        content: content.to_owned(),
+        revision: revision_of(content),
+        updated_at: mtime_ms(&meta),
+    })
+}
+
+fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
+    let path = note_path(notes_dir, id);
+    let content = match fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadOutput { note: None });
+        }
+        Err(err) => return Err(format!("notes_read_failed: {err}")),
+    };
+    let meta = fs::metadata(&path).map_err(|e| format!("notes_stat_failed: {e}"))?;
+    let title = extract_title(&content, "Untitled");
+    Ok(ReadOutput {
+        note: Some(NoteDocument {
+            id: id.to_owned(),
+            title,
+            uri: format!("note://{id}"),
+            revision: revision_of(&content),
+            content,
+            updated_at: mtime_ms(&meta),
+        }),
+    })
+}
+
+fn list_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
+    query: Option<&str>,
+) -> Result<ListOutput, String> {
+    ensure_dirs(notes_dir)?;
+    let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_readdir_failed: {e}"))?;
+    let snapshot = cache.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
+    let mut notes = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        if ext != "md" {
+            continue;
+        }
+        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if validate_id(id).is_err() {
+            continue;
+        }
+        let Ok(fs_meta) = fs::metadata(&path) else {
+            continue;
+        };
+        let modified = fs_meta.modified().ok();
+        let len = fs_meta.len();
+        let cached = match snapshot.get(id) {
+            Some(hit) if hit.modified == modified && hit.len == len => Arc::clone(hit),
+            _ => {
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let parsed = parse_frontmatter(&content);
+                let title = extract_title(&content, "Untitled");
+                let search_haystack = format!(
+                    "{}\n{}\n{}",
+                    title.to_lowercase(),
+                    parsed.tags.join(" ").to_lowercase(),
+                    content.to_lowercase()
+                );
+                Arc::new(CachedSummary {
+                    modified,
+                    len,
+                    summary: NoteSummary {
+                        id: id.to_owned(),
+                        title,
+                        uri: format!("note://{id}"),
+                        status: parsed.status,
+                        tags: parsed.tags,
+                        priority: parsed.priority,
+                        links: extract_wikilinks(&content),
+                        revision: revision_of(&content),
+                        updated_at: mtime_ms(&fs_meta),
+                    },
+                    search_haystack,
+                })
+            }
+        };
+        let matches = match query {
+            Some(q) if !q.is_empty() => cached.search_haystack.contains(q),
+            _ => true,
+        };
+        if matches {
+            notes.push(cached.summary.clone());
+        }
+        next_cache.insert(id.to_owned(), cached);
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = next_cache;
+    }
+    notes.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    Ok(ListOutput { notes })
+}
+
+fn store_asset_sync(
+    notes_dir: &Path,
+    asset_id: &str,
+    mime: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let assets_dir = notes_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
+    let asset_path = assets_dir.join(asset_id);
+    if !asset_path.exists() {
+        write_atomic(&asset_path, bytes)?;
+    }
+    let mime_path = assets_dir.join(format!("{asset_id}.mime"));
+    if !mime_path.exists() {
+        let _ = write_atomic(&mime_path, mime.as_bytes());
+    }
+    Ok(())
+}
+
+fn read_asset_sync(notes_dir: &Path, asset_id: &str) -> Result<ReadAssetOutput, String> {
+    let asset_path = notes_dir.join("assets").join(asset_id);
+    let bytes = match fs::read(&asset_path) {
+        Ok(b) => b,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(ReadAssetOutput { asset: None });
+        }
+        Err(err) => return Err(format!("notes_read_asset_failed: {err}")),
+    };
+    let mime_path = notes_dir.join("assets").join(format!("{asset_id}.mime"));
+    let ext = asset_id.split_once('.').map(|(_, e)| e).unwrap_or("");
+    let mime_type = fs::read_to_string(&mime_path)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| mime_for_extension(ext).to_owned());
+    let byte_length = bytes.len() as u64;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(ReadAssetOutput {
+        asset: Some(NoteAsset {
+            id: asset_id.to_owned(),
+            uri: format!("note-asset://{asset_id}"),
+            mime_type,
+            data_base64,
+            byte_length,
+        }),
+    })
+}
+
+struct ParsedMeta {
+    status: String,
+    tags: Vec<String>,
+    priority: Option<String>,
+    title: Option<String>,
+}
+
+fn split_frontmatter(raw: &str) -> (Option<&str>, &str) {
+    let normalized = raw.strip_prefix('﻿').unwrap_or(raw);
+    let Some(rest) = normalized
+        .strip_prefix("---\n")
+        .or_else(|| normalized.strip_prefix("---\r\n"))
+    else {
+        return (None, normalized);
+    };
+    let mut offset = 0usize;
+    for line in rest.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == "---" {
+            let fm = &rest[..offset];
+            let body = &rest[offset + line.len()..];
+            return (Some(fm), body);
+        }
+        offset += line.len();
+    }
+    (None, normalized)
+}
+
+fn parse_frontmatter(raw: &str) -> ParsedMeta {
+    let (fm, _) = split_frontmatter(raw);
+    let mut status = "todo".to_owned();
+    let mut tags = Vec::new();
+    let mut priority = None;
+    let mut title = None;
+
+    if let Some(fm) = fm {
+        let mut in_tags = false;
+        for line in fm.lines() {
+            let trimmed = line.trim();
+            if in_tags {
+                if let Some(item) = trimmed.strip_prefix("- ") {
+                    let clean = item.trim().trim_matches(['"', '\'']);
+                    if !clean.is_empty() {
+                        tags.push(clean.to_owned());
+                    }
+                    continue;
+                } else if !trimmed.is_empty() {
+                    in_tags = false;
+                }
+            }
+            if let Some((key, val)) = trimmed.split_once(':') {
+                let k = key.trim().to_ascii_lowercase();
+                let v = val.trim();
+                match k.as_str() {
+                    "title" => {
+                        let clean = v.trim_matches(['"', '\'']);
+                        if !clean.is_empty() {
+                            title = Some(clean.to_owned());
+                        }
+                    }
+                    "status" => {
+                        let lower = v.trim_matches(['"', '\'']).to_ascii_lowercase();
+                        status = match lower.as_str() {
+                            "done" | "completed" | "complete" => "done".into(),
+                            "in-progress" | "in_progress" | "in progress" | "doing" | "active" => {
+                                "in-progress".into()
+                            }
+                            _ => "todo".into(),
+                        };
+                    }
+                    "priority" => {
+                        let clean = v.trim_matches(['"', '\'']).trim();
+                        if !clean.is_empty() {
+                            priority = Some(clean.to_owned());
+                        }
+                    }
+                    "tags" => {
+                        if v.is_empty() {
+                            in_tags = true;
+                        } else if let Some(inner) =
+                            v.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+                        {
+                            for part in inner.split(',') {
+                                let clean = part.trim().trim_matches(['"', '\'']);
+                                if !clean.is_empty() {
+                                    tags.push(clean.to_owned());
+                                }
+                            }
+                        } else {
+                            let clean = v.trim_matches(['"', '\'']);
+                            if !clean.is_empty() {
+                                tags.push(clean.to_owned());
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    ParsedMeta {
+        status,
+        tags,
+        priority,
+        title,
+    }
+}
+
+fn extract_title(raw: &str, fallback: &str) -> String {
+    let parsed = parse_frontmatter(raw);
+    if let Some(t) = parsed.title {
+        return t;
+    }
+    let (_, body) = split_frontmatter(raw);
+    let mut in_fence = false;
+    let mut first_plain: Option<String> = None;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let heading = rest.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                return heading.chars().take(80).collect();
+            }
+        }
+        if first_plain.is_none() {
+            first_plain = Some(trimmed.chars().take(80).collect());
+        }
+    }
+    first_plain.unwrap_or_else(|| fallback.to_owned())
+}
+
+fn extract_wikilinks(raw: &str) -> Vec<String> {
+    let (_, body) = split_frontmatter(raw);
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let mut rest = line;
+        while let Some(start) = rest.find("[[") {
+            rest = &rest[start + 2..];
+            let Some(end) = rest.find("]]") else { break };
+            let target = rest[..end].split('|').next().unwrap_or("").trim();
+            if !target.is_empty()
+                && !out
+                    .iter()
+                    .any(|existing: &String| existing.eq_ignore_ascii_case(target))
+            {
+                out.push(target.to_owned());
+            }
+            rest = &rest[end + 2..];
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_store(dir: &Path) -> NotesStore {
+        let (events, _) = broadcast::channel(32);
+        NotesStore {
+            root_id: "test-root".into(),
+            notes_dir: dir.to_path_buf(),
+            write_lock: Mutex::new(()),
+            summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
+            events,
+            stopping: CancellationToken::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn crud_optimistic_concurrency_and_watch_broadcast() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(&tmp.path().join("notes"));
+        let mut rx = store.events.subscribe();
+
+        let created = store
+            .create(CreateInput {
+                id: Some("spec-1".into()),
+                title: Some("Stage Spec".into()),
+                content: Some("---\nstatus: in-progress\npriority: high\ntags:\n  - stage\n  - notes\n---\n# Stage Spec\n\nSee [[Architecture]].\n".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.note.id, "spec-1");
+        assert_eq!(created.note.title, "Stage Spec");
+        assert_eq!(created.note.uri, "note://spec-1");
+        let ev1 = rx.recv().await.unwrap();
+        assert_eq!(
+            ev1,
+            WatchEvent::Changed {
+                id: "spec-1".into(),
+                revision: created.note.revision.clone()
+            }
+        );
+
+        let listed = store
+            .list(ListInput {
+                query: Some("stage".into()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed.notes.len(), 1);
+        assert_eq!(listed.notes[0].status, "in-progress");
+        assert_eq!(listed.notes[0].tags, vec!["stage", "notes"]);
+        assert_eq!(listed.notes[0].priority.as_deref(), Some("high"));
+        assert_eq!(listed.notes[0].links, vec!["Architecture"]);
+
+        // Duplicate NoteCreate with an existing id must fail without overwriting existing content
+        let dup_err = store
+            .create(CreateInput {
+                id: Some("spec-1".into()),
+                title: Some("Overwrite Attempt".into()),
+                content: Some("# Clobbered".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(dup_err.contains("notes_already_exists"), "{dup_err}");
+        let untouched = store.read("spec-1").await.unwrap().note.unwrap();
+        assert_eq!(untouched.revision, created.note.revision);
+
+        // Stale revision must conflict without overwriting
+        let conflict = store
+            .edit(EditInput {
+                id: "spec-1".into(),
+                content: "# Stale".into(),
+                expected_revision: Some("wrong-rev".into()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(conflict, EditOutput::Conflict { .. }));
+
+        // Matching revision succeeds
+        let updated = store
+            .edit(EditInput {
+                id: "spec-1".into(),
+                content: "# Stage Spec v2\n".into(),
+                expected_revision: Some(created.note.revision.clone()),
+            })
+            .await
+            .unwrap();
+        assert!(matches!(updated, EditOutput::Updated { .. }));
+
+        let del = store.delete("spec-1").await.unwrap();
+        assert!(del.deleted);
+        assert!(store.read("spec-1").await.unwrap().note.is_none());
+    }
+
+    #[tokio::test]
+    async fn asset_dedup_roundtrip_and_path_traversal_rejection() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = test_store(&tmp.path().join("notes"));
+
+        assert!(store.read("../secret").await.is_err());
+        assert!(store.read_asset("../etc/passwd").await.is_err());
+
+        let payload = base64::engine::general_purpose::STANDARD.encode(b"fake-png-bytes");
+        let a1 = store
+            .store_asset(StoreAssetInput {
+                mime_type: "image/png".into(),
+                data_base64: payload.clone(),
+                filename: Some("clip.png".into()),
+            })
+            .await
+            .unwrap();
+        let a2 = store
+            .store_asset(StoreAssetInput {
+                mime_type: "image/png".into(),
+                data_base64: payload,
+                filename: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(a1.id, a2.id);
+        assert!(a1.uri.starts_with("note-asset://"));
+        assert!(a1.id.ends_with(".png"));
+
+        let loaded = store.read_asset(&a1.id).await.unwrap().asset.unwrap();
+        assert_eq!(loaded.mime_type, "image/png");
+        assert_eq!(loaded.byte_length, 14);
+    }
+}

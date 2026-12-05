@@ -493,8 +493,15 @@ export type UiContribution =
       contract: string;
     }
   | {
-      kind: 'panel';
+      kind: 'stage';
       title: UiText;
+      icon?: string | null;
+      shortcut?: string | null;
+      order?: number | null;
+      singleton?: boolean;
+      launchpad?: boolean;
+      schemes?: string[];
+      extensions?: string[];
     }
   | {
       kind: 'command';

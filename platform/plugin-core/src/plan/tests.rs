@@ -465,11 +465,18 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
                         ("app".into(), UiContribution::Root),
                         (
                             "main".into(),
-                            UiContribution::Panel {
+                            UiContribution::Stage {
                                 title: UiText {
                                     fallback: "Details".into(),
                                     translations: BTreeMap::new(),
                                 },
+                                icon: None,
+                                shortcut: None,
+                                order: None,
+                                singleton: true,
+                                launchpad: false,
+                                schemes: Vec::new(),
+                                extensions: Vec::new(),
                             },
                         ),
                     ]),

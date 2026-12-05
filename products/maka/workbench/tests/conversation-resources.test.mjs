@@ -23,7 +23,7 @@ import test from 'node:test';
 import { invokeFocusedConversation } from '../app/conversationCommands.ts';
 
 const appRoot = new URL('../app/', import.meta.url);
-const resourceRoot = new URL('../../../../plugins/workspace/workspace-files/ui/', import.meta.url);
+const resourceRoot = new URL('../app/stage/', import.meta.url);
 const native = {
   nsh: 'let tracking;\n    export const signal = initial => {\n      let value = initial;\n      const observers = new Set();\n      const read = () => { if (tracking) observers.add(tracking); return value; };\n      read.set = next => {\n        if (Object.is(value, next)) return;\n        value = next;\n        for (const observer of [...observers]) observer();\n      };\n      return read;\n    };\n    export const computed = fn => fn;\n    export const untracked = fn => { const previous = tracking; tracking = undefined; try { return fn(); } finally { tracking = previous; } };\n    export const effect = fn => {\n      let alive = true;\n      const run = () => {\n        if (!alive) return;\n        const previous = tracking;\n        tracking = run;\n        try { fn(); } finally { tracking = previous; }\n      };\n      globalThis.resourceScope.push(() => { alive = false; });\n      run();\n    };\n    export const cleanup = fn => globalThis.resourceScope.push(fn);',
   locale: `export const tr = key => key;`,
@@ -750,4 +750,143 @@ test('external file links open distinct read-only tabs with basename titles, anc
   assert.equal(secondTab.title, 'main.rs');
   assert.notEqual(secondTab.instance, firstTab.instance);
   assert.equal(resources.tabs().length, 2);
+});
+
+test('plugin stage contributions open as first-class tabs, route URIs, and unify plain .md files', async (t) => {
+  let stageHandler = null;
+  const notesContribution = {
+    key: 'notes-ui/notes',
+    id: 'notes',
+    instance: { instance: ['notes-ui'], path: ['notes-ui'] },
+    declaration: {
+      kind: 'stage',
+      title: { fallback: 'Notes', translations: {} },
+      icon: 'note',
+      singleton: false,
+      launchpad: true,
+      schemes: ['note'],
+    },
+  };
+  const fakeRuntime = {
+    locale: () => 'en',
+    stages: () => [notesContribution],
+    stageForScheme: (scheme) => (scheme === 'note' ? notesContribution : undefined),
+    stageForExtension: (path) => (/\.(?:md|markdown)$/i.test(path) ? notesContribution : undefined),
+    handleStages: (handler) => {
+      stageHandler = handler;
+      return () => {
+        if (stageHandler === handler) stageHandler = null;
+      };
+    },
+  };
+
+  const sessions = signal(['A']);
+  const host = {
+    openLink: async () => null,
+    pathLabel: (path) => Buffer.from(path.bytesBase64, 'base64').toString('utf8'),
+    readFile: async () => ({
+      readFile: async () => ({ kind: 'text', version: '1', rows: { originalText: () => '' } }),
+      close: async () => {},
+    }),
+    subscribe: async () => ({ next: async () => null, close: async () => {} }),
+  };
+  const resources = createResources(host, {
+    runtime: fakeRuntime,
+    sessions,
+    blocked: () => false,
+    directory: () => '/tmp/repo',
+    report: (reason) => {
+      throw reason;
+    },
+  });
+  t.after(() => {
+    sessions.set([]);
+  });
+
+  // 1. Opening via runtime handleStages opens a first-class Stage tab
+  assert.ok(stageHandler);
+  stageHandler(notesContribution, {
+    tabKey: 'note://welcome',
+    params: { uri: 'note://welcome' },
+    sessionId: 'A',
+  });
+  assert.equal(resources.shown(), true);
+  assert.equal(resources.activeTab().kind, 'stage');
+  assert.equal(resources.activeTab().tabKey, 'note://welcome');
+
+  // 2. URI routing through openLink dispatches to matching Stage scheme & records nav history
+  await resources.openLink('A', 'note://spec-1', () => false);
+  assert.equal(resources.activeTab().kind, 'stage');
+  assert.equal(resources.activeTab().tabKey, 'note://spec-1');
+  assert.equal(resources.canGoBack(), true);
+  resources.goBack();
+  assert.equal(resources.activeTab().tabKey, 'note://welcome');
+
+  // 3. Plain workspace .md files unify into any Stage claiming .md via stageForExtension; anchored/raw stay in file source view
+  const mdPath = { bytesBase64: Buffer.from('docs/design.md').toString('base64') };
+  resources.openFile({ sessionId: 'A', path: mdPath, parent: null, title: 'docs/design.md' });
+  assert.equal(resources.activeTab().kind, 'stage');
+  assert.equal(resources.activeTab().params().kind, 'file');
+
+  resources.openFileRaw({ sessionId: 'A', path: mdPath, parent: null, title: 'docs/design.md' });
+  assert.equal(resources.activeTab().kind, 'file');
+
+  resources.openFile({
+    sessionId: 'A',
+    path: mdPath,
+    parent: null,
+    title: 'docs/design.md',
+    anchor: { line: 10 },
+  });
+  assert.equal(resources.activeTab().kind, 'file');
+
+  // 4. Active Stage context generates a lightweight pointer quote for Agent turns and deduplicates
+  const { stageActiveContextQuote } = await import(new URL('stage/resources.ts', appRoot));
+  const ctxQuote = stageActiveContextQuote(
+    {
+      kind: 'note',
+      uri: 'note://spec-1',
+      title: 'Architecture Spec',
+      selection: 'Keep Stage ownership inside workbench',
+    },
+    'Review section 3',
+    [],
+  );
+  assert.ok(ctxQuote !== null);
+  assert.equal(ctxQuote.label, 'Active Stage · Architecture Spec');
+  assert.ok(ctxQuote.text.includes('URI: note://spec-1'));
+  assert.ok(ctxQuote.text.includes('Keep Stage ownership inside workbench'));
+  // Does NOT inject visible quote cards into unrelated chats when nothing is selected in Stage
+  assert.equal(
+    stageActiveContextQuote(
+      { kind: 'note', uri: 'note://spec-1', title: 'Architecture Spec' },
+      'Run cargo test',
+      [],
+    ),
+    null,
+  );
+  // Deduplicates when user already explicitly quoted the same URI
+  assert.equal(
+    stageActiveContextQuote(
+      {
+        kind: 'note',
+        uri: 'note://spec-1',
+        title: 'Architecture Spec',
+        selection: 'Keep Stage ownership inside workbench',
+      },
+      'Review section 3',
+      [{ label: 'Note', text: 'See note://spec-1 for details' }],
+    ),
+    null,
+  );
+  // Skips when prompt is empty or context is null
+  assert.equal(
+    stageActiveContextQuote(
+      { kind: 'note', uri: 'note://spec-1', title: 'Spec', selection: 'Excerpt' },
+      '   ',
+      [],
+    ),
+    null,
+  );
+  assert.equal(stageActiveContextQuote(null, 'Hello', []), null);
 });

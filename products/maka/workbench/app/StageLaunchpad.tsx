@@ -19,7 +19,16 @@
 
 import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
-import type { AgentFileEntry, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+import type {
+  AgentFileEntry,
+  StageRoute,
+  StageSearchItem,
+  UiContributionRef,
+  UiRuntime,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import type { JSX } from 'nsh';
+import { displayText } from './locale';
 import type { WorkspacePullRequestTarget } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -61,6 +70,10 @@ export function StageLaunchpad(props: {
   openFiles(): void;
   openFile(target: WorkspaceFileTarget): void;
   openPullRequest(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
+  runtime?: UiRuntime<JSX.Element> | null;
+  directory?: () => string | undefined;
+  openPluginStage?(contribution: UiContributionRef): void;
+  openStageRoute?(route: StageRoute): void;
 }) {
   const host = useHost();
   const query = signal('');
@@ -69,6 +82,7 @@ export function StageLaunchpad(props: {
   const githubRepo = signal<GitHubRepoRef | null>(null);
   const pulls = signal<GitHubPullSummary[]>([]);
   const fileResults = signal<AgentFileEntry[]>([]);
+  const stageResults = signal<readonly StageSearchItem[]>([]);
   let searchInput: { focus(): void } | null = null;
   let alive = true;
   let searchSeq = 0;
@@ -125,7 +139,25 @@ export function StageLaunchpad(props: {
     const seq = ++searchSeq;
     if (!q || /^#?\d+$/.test(q)) {
       fileResults.set([]);
+      stageResults.set([]);
       return;
+    }
+    const rt = props.runtime;
+    if (rt) {
+      const stages = rt.stages();
+      const workspaceDirectory = props.directory?.();
+      void Promise.all(
+        stages.map((item) =>
+          rt
+            .searchStage(item, q, { sessionId: sid, workspaceDirectory })
+            .catch(() => [] as readonly StageSearchItem[]),
+        ),
+      ).then((batches) => {
+        if (!alive || seq !== searchSeq) return;
+        stageResults.set(batches.flat().slice(0, 8));
+      });
+    } else {
+      stageResults.set([]);
     }
     void (async () => {
       let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
@@ -206,6 +238,11 @@ export function StageLaunchpad(props: {
       props.openChanges(firstWt.isCurrent ? null : firstWt.path);
       return;
     }
+    const firstStage = stageResults()[0];
+    if (firstStage && props.openStageRoute) {
+      props.openStageRoute(firstStage.route);
+      return;
+    }
     const firstFile = fileResults()[0];
     if (firstFile) {
       openFileEntry(firstFile.path);
@@ -224,32 +261,72 @@ export function StageLaunchpad(props: {
 
   const worktrees = (): readonly GitWorktreeEntry[] => revisions()?.worktrees ?? [];
 
-  const newCards = () => [
-    {
-      id: 'terminal',
-      icon: 'terminal' as const,
-      label: tr('Terminal'),
-      action: props.openTerminals,
-    },
-    {
-      id: 'agent-terminals',
-      icon: 'app' as const,
-      label: tr('Agent terminals'),
-      action: props.openAgentTerminals,
-    },
-    {
-      id: 'changes',
-      icon: 'diff' as const,
-      label: tr('Changes'),
-      action: () => props.openChanges(),
-    },
-    {
-      id: 'files',
-      icon: 'folder' as const,
-      label: tr('Files'),
-      action: props.openFiles,
-    },
-  ];
+  const resolveStageCardIcon = (name?: string | null): Parameters<typeof Icon>[0]['name'] => {
+    switch (name) {
+      case 'note':
+      case 'book':
+      case 'file':
+      case 'folder':
+      case 'diff':
+      case 'terminal':
+      case 'code':
+      case 'markdown':
+      case 'image':
+      case 'globe':
+      case 'app':
+      case 'pullRequest':
+      case 'search':
+      case 'edit':
+        return name;
+      default:
+        return 'app';
+    }
+  };
+
+  const newCards = () => {
+    const builtIn: {
+      id: string;
+      icon: Parameters<typeof Icon>[0]['name'];
+      label: string;
+      action: () => void;
+    }[] = [
+      {
+        id: 'terminal',
+        icon: 'terminal',
+        label: tr('Terminal'),
+        action: props.openTerminals,
+      },
+      {
+        id: 'agent-terminals',
+        icon: 'app',
+        label: tr('Agent terminals'),
+        action: props.openAgentTerminals,
+      },
+      {
+        id: 'changes',
+        icon: 'diff',
+        label: tr('Changes'),
+        action: () => props.openChanges(),
+      },
+      {
+        id: 'files',
+        icon: 'folder',
+        label: tr('Files'),
+        action: props.openFiles,
+      },
+    ];
+    const pluginCards = (props.runtime?.stages() ?? [])
+      .filter((item) => item.declaration.kind === 'stage' && item.declaration.launchpad)
+      .map((item) => ({
+        id: `stage:${item.key}`,
+        icon: resolveStageCardIcon(
+          item.declaration.kind === 'stage' ? item.declaration.icon : null,
+        ),
+        label: item.declaration.kind === 'stage' ? displayText(item.declaration.title) : item.id,
+        action: () => props.openPluginStage?.(item),
+      }));
+    return [...pluginCards, ...builtIn];
+  };
 
   const hasSuggestions = () => pulls().length > 0 || worktrees().length > 1;
 
@@ -334,7 +411,8 @@ export function StageLaunchpad(props: {
           <If
             when={
               query().trim().length > 0 &&
-              (parsedPrNumber() !== null ||
+              (stageResults().length > 0 ||
+                parsedPrNumber() !== null ||
                 matchingPulls().length > 0 ||
                 matchingWorktrees().length > 0 ||
                 fileResults().length > 0)
@@ -347,6 +425,44 @@ export function StageLaunchpad(props: {
                 gap: 2,
               }}
             >
+              <Each of={stageResults()} key={(item) => `stage-q:${item.id}`}>
+                {(item) => (
+                  <Button
+                    accessibilityLabel={item().title}
+                    onPress={() => props.openStageRoute?.(item().route)}
+                    style={{
+                      minHeight: 32,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(8),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                    focusStyle={quietFocusStyle()}
+                  >
+                    <Icon name={resolveStageCardIcon(item().icon)} size={14} color={C.accentText} />
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
+                      {item().title}
+                    </Text>
+                    <If when={Boolean(item().detail)}>
+                      <Text
+                        style={[
+                          { ...menuDetailTextStyle, color: C.muted, maxWidth: 180 },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        {item().detail!}
+                      </Text>
+                    </If>
+                  </Button>
+                )}
+              </Each>
+
               <If
                 when={
                   parsedPrNumber() !== null &&

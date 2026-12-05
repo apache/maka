@@ -9894,6 +9894,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "maka-notes-api"
+version = "0.3.0"
+dependencies = [
+ "maka-plugin-core",
+ "schemars 1.2.3",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "maka-notes-native"
+version = "0.3.0"
+dependencies = [
+ "base64 0.23.1",
+ "futures-util",
+ "hex",
+ "maka-host-runtime",
+ "maka-notes-api",
+ "maka-plugin-core",
+ "serde",
+ "serde_json",
+ "sha2 0.11.2",
+ "tempfile",
+ "tokio",
+ "tokio-util",
+ "uuid",
+]
+
+[[package]]
 name = "maka-operation-id"
 version = "0.3.0"
 dependencies = [
@@ -10030,6 +10059,7 @@ dependencies = [
  "maka-interactions-native",
  "maka-model",
  "maka-network",
+ "maka-notes-native",
  "maka-plugin-core",
  "maka-processes-native",
  "maka-providers",
@@ -10227,6 +10257,7 @@ dependencies = [
  "maka-event-log",
  "maka-host-runtime",
  "maka-interactions-api",
+ "maka-notes-api",
  "maka-plugin-core",
  "maka-settings-native",
  "maka-skills-api",

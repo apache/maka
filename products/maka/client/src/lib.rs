@@ -94,7 +94,7 @@ const CONTROL_KIND: &str = "agent-control";
 const SETTINGS_KIND: &str = "settings";
 const TERMINAL_KIND: &str = "terminal";
 const TERMINAL_METHODS: [&str; 4] = ["start", "stop", "control", "release"];
-const SETTINGS_ENDPOINTS: [&str; 7] = [
+const SETTINGS_ENDPOINTS: [&str; 8] = [
     "settings",
     "agent",
     "skills",
@@ -102,6 +102,7 @@ const SETTINGS_ENDPOINTS: [&str; 7] = [
     "management",
     "authentication",
     "web",
+    "notes",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +162,7 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             ))
         || (endpoint == "authentication" && method == "loginCredential")
         || (endpoint == "web" && matches!(method, "save" | "saveKey" | "deleteKey" | "checkKey"))
+        || (endpoint == "notes" && matches!(method, "create" | "edit" | "delete" | "storeAsset"))
 }
 fn settings_owner(operation: &Operation, owner: &ServiceOwner) -> bool {
     operation.draft.is_none()

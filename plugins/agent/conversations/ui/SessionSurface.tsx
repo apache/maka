@@ -3712,6 +3712,9 @@ export function createConversationUi(
                       open({ kind: 'role', sessionId: id(), role, backend })
                     }
                     filesOpener={(node) => resources.attachOpener(id(), node)}
+                    activeStageContext={() =>
+                      previewHandle.shown() ? (workspace()?.activeContext?.() ?? null) : null
+                    }
                     previewImage={previewImage}
                     previewTerminal={(ref, restoreFocus) =>
                       previewTerminal(id(), ref, restoreFocus)

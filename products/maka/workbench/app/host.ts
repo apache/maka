@@ -49,6 +49,7 @@ type Services = {
   setup: ServiceMethods['settingsSetup'];
   management: ServiceMethods['deploymentManager'];
   web: ServiceMethods['workspaceWeb'];
+  notes: ServiceMethods['notes'];
   terminal: ServiceMethods['terminal'];
 };
 type Endpoint = keyof Services;

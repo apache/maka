@@ -42,6 +42,12 @@ import type {
   UiHost,
   UiViewContract,
 } from '../../../../../packages/plugin-sdk/src/workbench.js';
+import type {
+  StageOpenOptions,
+  StageSearchContext,
+  StageSearchItem,
+  StageViewProps,
+} from '../../../../../packages/plugin-sdk/src/stage.js';
 import { UiError } from '../text';
 import { currentLocale } from '../locale';
 import { sameValue } from '../../../../../plugins/shared/value';
@@ -111,7 +117,9 @@ export function createPlugins(application = nativeHost) {
   let watchGeneration = 0;
   let subscription: UiSubscription | undefined;
   let desired: Catalog | null = null;
-  let panelHandler: ((contribution: UiContributionRef, input?: unknown) => void) | undefined;
+  let stageHandler:
+    | ((contribution: UiContributionRef, options?: StageOpenOptions) => void)
+    | undefined;
   const contributions = computed<Contribution[]>(() =>
     entries().flatMap((entry) =>
       Object.entries(entry.instance.contributions).map(([id, declaration]) => ({
@@ -136,9 +144,43 @@ export function createPlugins(application = nativeHost) {
         contributions().map((item) => [JSON.stringify([item.instance.instance, item.id]), item]),
       ),
   );
-  const panels = computed(() =>
-    contributions().filter((item) => item.declaration.kind === 'panel'),
+  const stages = computed(() =>
+    contributions()
+      .filter((item) => item.declaration.kind === 'stage')
+      .sort((a, b) => {
+        const orderA = a.declaration.kind === 'stage' ? (a.declaration.order ?? 100) : 100;
+        const orderB = b.declaration.kind === 'stage' ? (b.declaration.order ?? 100) : 100;
+        return orderA - orderB || a.key.localeCompare(b.key);
+      }),
   );
+  const stageByScheme = computed(
+    () =>
+      new Map(
+        stages().flatMap((item) =>
+          item.declaration.kind === 'stage'
+            ? (item.declaration.schemes ?? []).map(
+                (scheme) => [scheme.toLowerCase(), item] as const,
+              )
+            : [],
+        ),
+      ),
+  );
+  const stageByExtension = computed(
+    () =>
+      new Map(
+        stages().flatMap((item) =>
+          item.declaration.kind === 'stage'
+            ? (item.declaration.extensions ?? []).map((ext) => [ext.toLowerCase(), item] as const)
+            : [],
+        ),
+      ),
+  );
+  const resolveExtension = (pathOrExt: string): string | null => {
+    const clean = pathOrExt.trim().split(/[?#]/)[0] ?? '';
+    const dot = clean.lastIndexOf('.');
+    if (dot < 0 || dot < clean.lastIndexOf('/') || dot < clean.lastIndexOf('\\')) return null;
+    return clean.slice(dot).toLowerCase();
+  };
   const settings = computed(() =>
     contributions().filter((item) => item.declaration.kind === 'settings'),
   );
@@ -393,10 +435,10 @@ export function createPlugins(application = nativeHost) {
       .catch((reason) => fail(entry, reason));
     return promise;
   };
-  const openPanel = (contribution: Contribution, input?: unknown) => {
-    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'panel') return;
-    if (!panelHandler) throw new UiError('The selected root UI does not handle panels.');
-    panelHandler(contribution, input);
+  const openStage = (contribution: Contribution, options?: StageOpenOptions) => {
+    if (reloading() || !current(contribution) || contribution.declaration.kind !== 'stage') return;
+    if (!stageHandler) throw new Error('The selected root UI does not handle stage tabs.');
+    stageHandler(contribution, options);
   };
   const contextFor = (entry: PluginEntry): Context => {
     const state = entry.state();
@@ -446,11 +488,11 @@ export function createPlugins(application = nativeHost) {
         }
         return `asset:/plugin/${encodeURIComponent(JSON.stringify({ source, package: instance.package }))}/${parts.map(encodeURIComponent).join('/')}`;
       },
-      openPanel(id, input) {
+      openStage(id, options) {
         const contribution = byInstance().get(JSON.stringify([instance.instance, id]));
-        if (!contribution || contribution.declaration.kind !== 'panel')
-          throw new UiError('Unknown plugin panel: {panel}', { panel: id });
-        openPanel(contribution, input);
+        if (!contribution || contribution.declaration.kind !== 'stage')
+          throw new Error(`Unknown plugin stage: ${id}`);
+        openStage(contribution, options);
       },
     };
   };
@@ -489,7 +531,10 @@ export function createPlugins(application = nativeHost) {
               (implementation.enabled !== undefined && typeof implementation.enabled !== 'function')
             : typeof implementation.render !== 'function') ||
           (declaration.kind === 'view' &&
-            (implementation.kind !== 'view' || implementation.contract !== declaration.contract))
+            (implementation.kind !== 'view' || implementation.contract !== declaration.contract)) ||
+          (implementation.kind === 'stage' &&
+            implementation.search !== undefined &&
+            typeof implementation.search !== 'function')
         )
           throw new UiError('Plugin contribution does not match its declaration: {contribution}', {
             contribution: id,
@@ -543,14 +588,38 @@ export function createPlugins(application = nativeHost) {
     root: () => catalog()?.ui ?? null,
     ready,
     contributions,
-    panels,
+    stages,
+    stageForScheme: (scheme: string) => stageByScheme().get(scheme.toLowerCase()),
+    stageForExtension: (pathOrExt: string) => {
+      const ext = resolveExtension(pathOrExt);
+      return ext ? stageByExtension().get(ext) : undefined;
+    },
     settings,
     renderer: (presentation) => (presentation == null ? undefined : renderers().get(presentation)),
     view,
     renderView(target, contract, input, options) {
       return renderEmbeddedView(manager, target, contract.id, input, options);
     },
-    render(reference: UiContributionRef, props: UiContributionProps) {
+    renderStage(
+      reference: UiContributionRef,
+      stage: Omit<StageViewProps<unknown, JSX.Element>, 'context' | 'runtime'>,
+    ) {
+      return renderContribution(manager, reference, { sessionId: stage.sessionId, stage });
+    },
+    async searchStage(
+      reference: UiContributionRef,
+      query: string,
+      ctx: StageSearchContext,
+    ): Promise<readonly StageSearchItem[]> {
+      const contribution = byKey().get(reference.key);
+      if (!contribution || reloading() || contribution.declaration.kind !== 'stage') return [];
+      const exports = await load(contribution.entry);
+      if (!current(contribution) || reloading()) return [];
+      const implementation = exports[contribution.id];
+      if (implementation?.kind !== 'stage' || !implementation.search) return [];
+      return implementation.search(query, ctx);
+    },
+    render(reference: UiContributionRef, props: UiContributionProps<JSX.Element>) {
       return renderContribution(manager, reference, props);
     },
     invoke,
@@ -572,16 +641,31 @@ export function createPlugins(application = nativeHost) {
       const implementation = state.activation.exports[contribution.id];
       return implementation.kind === 'command' && (implementation.enabled?.(context) ?? true);
     },
-    openPanel(target, input) {
+    openStage(target, options) {
       const contribution = byTarget().get(targetKey(target));
-      if (!contribution || contribution.declaration.kind !== 'panel')
-        throw new UiError('Unknown plugin panel: {panel}', { panel: target.id });
-      openPanel(contribution, input);
+      if (!contribution || contribution.declaration.kind !== 'stage')
+        throw new Error(`Unknown plugin stage: ${target.id}`);
+      openStage(contribution, options);
     },
-    handlePanels(handler) {
-      panelHandler = handler;
+    openStageUri(uri, sessionId) {
+      const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+      if (!match) return false;
+      const contribution = stageByScheme().get(match[1].toLowerCase());
+      if (!contribution) return false;
+      openStage(contribution, {
+        tabKey:
+          contribution.declaration.kind === 'stage' && contribution.declaration.singleton
+            ? contribution.id
+            : uri,
+        params: { uri },
+        sessionId,
+      });
+      return true;
+    },
+    handleStages(handler) {
+      stageHandler = handler;
       return () => {
-        if (panelHandler === handler) panelHandler = undefined;
+        if (stageHandler === handler) stageHandler = undefined;
       };
     },
     locale: currentLocale,

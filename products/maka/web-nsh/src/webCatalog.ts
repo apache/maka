@@ -21,6 +21,7 @@ import * as workbenchUi from '../../workbench/app/App';
 import * as conversationsUi from '../../../../plugins/agent/conversations/ui/index';
 import * as composerUi from '../../../../plugins/agent/composer/ui/index';
 import * as workspaceFilesUi from '../../../../plugins/workspace/workspace-files/ui/index';
+import * as notesUi from '../../../../plugins/application/notes/ui/index';
 import * as settingsUi from '../../../../plugins/settings/settings/ui';
 import { webHostRuntime } from './webHost';
 
@@ -248,8 +249,6 @@ export function buildWebUiCatalog() {
         },
         contributions: {
           workspace: { kind: 'view', contract: 'maka.workspace.preview' },
-          changes: { kind: 'panel', title: text('Changes') },
-          'change-diff': { kind: 'panel', title: text('Current diff') },
           'show-changes': {
             kind: 'command',
             title: text('Changes'),
@@ -257,6 +256,42 @@ export function buildWebUiCatalog() {
           },
           glob: { kind: 'tool_renderer', presentation: 'maka.workspace.Files@1/glob' },
           grep: { kind: 'tool_renderer', presentation: 'maka.workspace.Files@1/grep' },
+        },
+      },
+      {
+        instance: ['notes-ui'],
+        path: ['notes-ui'],
+        package: { id: 'maka.notes', revision: 'sha256-web-notes' },
+        presentation: {
+          displayName: 'Notes',
+          description:
+            'Agent-native live documents with rich media, interactive blocks, and workspace Markdown unification.',
+        },
+        configuration: {},
+        module: 'ui/index.js',
+        definitionBasis: 'web-notes-v1',
+        bindingBasis: 'web-notes-v1',
+        imports: {
+          agent: 1,
+          notes: 1,
+        },
+        contributions: {
+          notes: {
+            kind: 'stage',
+            title: text('Notes'),
+            icon: 'note',
+            shortcut: 'shift+mod+n',
+            order: 15,
+            singleton: false,
+            launchpad: true,
+            schemes: ['note'],
+            extensions: ['.md', '.markdown'],
+          },
+          'open-notes': {
+            kind: 'command',
+            title: text('Notes'),
+            description: text('Open live notes in the right stage'),
+          },
         },
       },
       {
@@ -319,6 +354,7 @@ export function installWebWorkbenchModules() {
   webHostRuntime.registerUiModule('maka.conversations', async () => conversationsUi);
   webHostRuntime.registerUiModule('maka.composer', async () => composerUi);
   webHostRuntime.registerUiModule('maka.agent.workspace-files', async () => workspaceFilesUi);
+  webHostRuntime.registerUiModule('maka.notes', async () => notesUi);
   webHostRuntime.registerUiModule('maka.agent.settings', async () => settingsUi);
   webHostRuntime.setUiCatalogProvider(buildWebUiCatalog);
 }
