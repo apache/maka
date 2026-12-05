@@ -111,7 +111,11 @@ export function RecentWorkspaces(props: {
           hoverStyle={{ backgroundColor: stateLayer('hover') }}
           focusStyle={quietFocusStyle()}
         >
-          <Icon name="folder" size={composerToolbarIconSize} color={C.muted} />
+          <Icon
+            name="folder"
+            size={composerToolbarIconSize}
+            color={iconOnly() ? C.muted : C.secondary}
+          />
           <If when={!iconOnly()}>
             <Text
               style={[

@@ -1431,7 +1431,7 @@ export function Launcher(props: {
                             name={item().action.icon ?? 'command'}
                             size={16}
                             filled={active()}
-                            color={destructive() ? C.danger : active() ? C.text : C.muted}
+                            color={destructive() ? C.danger : active() ? C.text : C.secondary}
                           />
                           <Text
                             style={{
