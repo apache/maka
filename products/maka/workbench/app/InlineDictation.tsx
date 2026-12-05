@@ -111,8 +111,7 @@ function controller(id: string, open: () => Recording) {
   const seconds = signal(0);
   const error = signal('');
   const permission = signal<'request' | 'settings' | null>(null);
-  const refreshPermission = () => {
-    const status = host.dictationMicrophoneStatus();
+  const refreshPermission = (status = host.dictationMicrophoneStatus()) => {
     permission.set(
       status === 'granted' || status === 'checkOnStart'
         ? null
@@ -164,7 +163,11 @@ function controller(id: string, open: () => Recording) {
       authorizing.set(true);
       try {
         await host.authorizeDictationMicrophone();
-        if (view === original && permission()) refreshPermission();
+        if (view === original && permission()) {
+          const status = host.dictationMicrophoneStatus();
+          // Windows opens Settings without reporting whether desktop mic access changed.
+          if (status !== 'checkOnStart') refreshPermission(status);
+        }
       } catch (reason) {
         if (view === original && permission()) {
           const key = reason instanceof Error ? reason.message : reason;

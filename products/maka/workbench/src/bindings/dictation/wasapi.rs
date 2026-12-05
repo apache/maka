@@ -51,22 +51,28 @@ const MISSING: &str = "dictation.error.selected_microphone_unavailable";
 const BUSY: &str = "dictation.error.already_active";
 
 fn problem(e: Error) -> String {
+    endpoint_problem(e, false)
+}
+
+fn endpoint_problem(e: Error, selected: bool) -> String {
     match e.code() {
         E_ACCESSDENIED => "dictation.error.microphone_permission_denied",
-        AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED => MISSING,
-        code if code == ERROR_NOT_FOUND.to_hresult() => "dictation.error.no_microphone",
+        code if code == ERROR_NOT_FOUND.to_hresult()
+            || matches!(
+                code,
+                AUDCLNT_E_DEVICE_INVALIDATED | AUDCLNT_E_RESOURCES_INVALIDATED
+            ) =>
+        {
+            if selected {
+                MISSING
+            } else {
+                "dictation.error.no_microphone"
+            }
+        }
         AUDCLNT_E_DEVICE_IN_USE => "dictation.error.microphone_in_use",
         _ => FAILED,
     }
     .into()
-}
-
-fn endpoint_problem(e: Error, selected: bool) -> String {
-    if selected && e.code() == ERROR_NOT_FOUND.to_hresult() {
-        MISSING.into()
-    } else {
-        problem(e)
-    }
 }
 
 struct Apartment;
@@ -98,10 +104,7 @@ unsafe fn take_string(ptr: PWSTR) -> String {
         s
     }
 }
-fn endpoint_info(
-    device: IMMDevice,
-    default: Option<&str>,
-) -> windows::core::Result<Option<serde_json::Value>> {
+fn endpoint_info(device: IMMDevice) -> windows::core::Result<Option<serde_json::Value>> {
     unsafe {
         let id = take_string(device.GetId()?);
         let props = device.OpenPropertyStore(STGM_READ)?;
@@ -109,9 +112,7 @@ fn endpoint_info(
         let value = PropVariantToStringAlloc(&name);
         let _ = PropVariantClear(&mut name);
         let name = take_string(value?);
-        Ok((!id.is_empty() && !name.is_empty()).then(
-            || serde_json::json!({"id":id, "name":name, "isDefault":Some(id.as_str()) == default}),
-        ))
+        Ok((!id.is_empty() && !name.is_empty()).then(|| serde_json::json!({"id":id, "name":name})))
     }
 }
 pub(super) fn microphones() -> Vec<serde_json::Value> {
@@ -120,22 +121,11 @@ pub(super) fn microphones() -> Vec<serde_json::Value> {
         let _com = Apartment::enter()?;
         let e = enumerator().map_err(problem)?;
         unsafe {
-            let default = e
-                .GetDefaultAudioEndpoint(eCapture, eConsole)
-                .and_then(|d| d.GetId())
-                .ok()
-                .map(|p| take_string(p));
             let devices = e
                 .EnumAudioEndpoints(eCapture, DEVICE_STATE_ACTIVE)
                 .map_err(problem)?;
             Ok((0..devices.GetCount().map_err(problem)?)
-                .filter_map(|i| {
-                    devices
-                        .Item(i)
-                        .and_then(|d| endpoint_info(d, default.as_deref()))
-                        .ok()
-                        .flatten()
-                })
+                .filter_map(|i| devices.Item(i).and_then(endpoint_info).ok().flatten())
                 .collect())
         }
     })
@@ -146,6 +136,7 @@ pub(super) fn microphones() -> Vec<serde_json::Value> {
 }
 
 struct Stream {
+    selected: bool,
     capture: IAudioCaptureClient,
     client: IAudioClient,
     pcm: Pcm,
@@ -153,6 +144,8 @@ struct Stream {
 }
 impl Stream {
     fn open(id: &str) -> Result<Self, String> {
+        let selected = !id.is_empty();
+        let problem = |e| endpoint_problem(e, selected);
         let e = enumerator().map_err(problem)?;
         unsafe {
             if id.contains('\0') {
@@ -180,9 +173,7 @@ impl Stream {
                 }
                 device
             };
-            let client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| endpoint_problem(e, !id.is_empty()))?;
+            let client: IAudioClient = device.Activate(CLSCTX_ALL, None).map_err(problem)?;
             // GetMixFormat owns the entire WAVEFORMATEX(TENSIBLE) allocation; keep
             // the extension alive through Initialize and free it on every exit.
             let format = client.GetMixFormat().map_err(problem)?;
@@ -225,6 +216,7 @@ impl Stream {
             let capture = client.GetService().map_err(problem)?;
             client.Start().map_err(problem)?;
             Ok(Self {
+                selected,
                 capture,
                 client,
                 pcm,
@@ -233,6 +225,8 @@ impl Stream {
         }
     }
     fn packet(&mut self) -> Result<Option<f64>, String> {
+        let selected = self.selected;
+        let problem = |e| endpoint_problem(e, selected);
         unsafe {
             if self.capture.GetNextPacketSize().map_err(problem)? == 0 {
                 return Ok(None);
@@ -292,7 +286,7 @@ unsafe fn consume_packet(
 }
 
 struct Worker {
-    _lease: Lease,
+    _lease: Arc<Lease>,
     stop: mpsc::Sender<()>,
     join: thread::JoinHandle<Result<Option<Vec<u8>>, String>>,
 }
@@ -323,13 +317,16 @@ impl Recorder {
         if slot.is_some() || ACTIVE.swap(true, Ordering::AcqRel) {
             return Err(BUSY.into());
         }
-        let lease = Lease(&ACTIVE);
+        let lease = Arc::new(Lease(&ACTIVE));
+        let capture_lease = lease.clone();
+        *self.level.lock().unwrap() = ResultLevel::default();
         let level = self.level.clone();
         let (stop, rx) = mpsc::channel();
         let (ready, started) = oneshot::channel();
         let join = thread::Builder::new()
             .name("dictation-capture".into())
             .spawn(move || {
+                let _lease = capture_lease;
                 let result = (|| {
                     let opened = Apartment::enter()
                         .and_then(|com| Stream::open(&id).map(|stream| (com, stream)));
@@ -360,7 +357,7 @@ impl Recorder {
                     let wav = stream.pcm.wav();
                     if let Err(e) = stopped {
                         if wav.is_none() || e.code() != AUDCLNT_E_DEVICE_INVALIDATED {
-                            return Err(problem(e));
+                            return Err(endpoint_problem(e, stream.selected));
                         }
                     }
                     Ok(wav)
@@ -382,16 +379,22 @@ impl Recorder {
         let meter = self.level.lock().unwrap();
         meter.error.clone().map_or(Ok(meter.value), Err)
     }
-    pub(super) fn stop(&self, path: Option<&Path>) -> Result<bool, String> {
-        // Serialize publication of the WAV with cancellation/removal.
-        let mut slot = self.worker.lock().unwrap();
-        let Some(worker) = slot.take() else {
+    fn take_worker(&self) -> Option<Worker> {
+        let worker = self.worker.lock().unwrap().take()?;
+        let _ = worker.stop.send(());
+        Some(worker)
+    }
+    pub(super) fn cancel(&self) {
+        // Dropping the handle detaches; the capture thread owns a lease through COM teardown.
+        drop(self.take_worker());
+    }
+    pub(super) fn finish(&self, path: &Path) -> Result<bool, String> {
+        let Some(worker) = self.take_worker() else {
             return Ok(false);
         };
-        let _ = worker.stop.send(());
         let audio = worker.join.join().map_err(|_| FAILED)?;
         *self.level.lock().unwrap() = ResultLevel::default();
-        if let (Some(path), Some(wav)) = (path, audio?) {
+        if let Some(wav) = audio? {
             std::fs::write(path, wav).map_err(|e| e.to_string())?;
             Ok(true)
         } else {
@@ -401,7 +404,7 @@ impl Recorder {
 }
 impl Drop for Recorder {
     fn drop(&mut self) {
-        let _ = self.stop(None);
+        self.cancel();
     }
 }
 
@@ -415,8 +418,8 @@ mod tests {
         assert!(recorder.start(String::new()).is_err());
         assert_eq!(ready.blocking_recv().unwrap(), Err(MISSING.into()));
         assert!(matches!(Recorder::default().start(String::new()), Err(e) if e == BUSY));
-        assert!(recorder.stop(None).is_err());
-        assert!(!recorder.stop(None).unwrap());
+        assert!(recorder.finish(Path::new("unused")).is_err());
+        assert!(!recorder.finish(Path::new("unused")).unwrap());
         assert_eq!(recorder.level().unwrap(), 0.0);
     }
     #[test]
@@ -442,7 +445,7 @@ mod tests {
         assert_eq!(pcm.wav().unwrap()[44..], [0, 0]);
     }
     #[test]
-    fn maps_privacy_busy_and_disconnect_separately() {
+    fn maps_missing_privacy_and_busy_separately() {
         let missing = || Error::from_hresult(ERROR_NOT_FOUND.to_hresult());
         assert_eq!(endpoint_problem(missing(), true), MISSING);
         assert_eq!(
@@ -457,41 +460,54 @@ mod tests {
             problem(Error::from_hresult(AUDCLNT_E_DEVICE_IN_USE)),
             "dictation.error.microphone_in_use"
         );
-        assert_eq!(
-            problem(Error::from_hresult(AUDCLNT_E_DEVICE_INVALIDATED)),
-            MISSING
-        );
+    }
+    #[test]
+    fn invalidated_endpoints_respect_selection() {
+        for code in [
+            AUDCLNT_E_DEVICE_INVALIDATED,
+            AUDCLNT_E_RESOURCES_INVALIDATED,
+        ] {
+            assert_eq!(endpoint_problem(Error::from_hresult(code), true), MISSING);
+            assert_eq!(
+                endpoint_problem(Error::from_hresult(code), false),
+                "dictation.error.no_microphone"
+            );
+        }
     }
     static TEST_ACTIVE: AtomicBool = AtomicBool::new(false);
-    fn simulated(finished: Arc<AtomicBool>) -> Recorder {
+    fn simulated(release: mpsc::Receiver<()>) -> Recorder {
         assert!(!TEST_ACTIVE.swap(true, Ordering::AcqRel));
         let (stop, rx) = mpsc::channel();
+        let lease = Arc::new(Lease(&TEST_ACTIVE));
+        let capture_lease = lease.clone();
         let join = thread::spawn(move || {
+            let _lease = capture_lease;
             rx.recv().unwrap();
-            finished.store(true, Ordering::Release);
+            release.recv_timeout(Duration::from_secs(5)).unwrap();
             Ok(Some(vec![1, 2]))
         });
         Recorder {
             worker: Mutex::new(Some(Worker {
                 stop,
                 join,
-                _lease: Lease(&TEST_ACTIVE),
+                _lease: lease,
             })),
             level: Arc::default(),
         }
     }
     #[test]
-    fn stop_publishes_once_and_drop_joins_without_saving() {
+    fn stop_publishes_once_and_drop_signals_without_waiting() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("speech.wav");
-        let joined = Arc::new(AtomicBool::new(false));
-        let recorder = simulated(joined.clone());
-        assert!(recorder.stop(Some(&path)).unwrap());
-        assert_eq!(std::fs::read(path).unwrap(), [1, 2]);
-        assert!(!recorder.stop(None).unwrap());
-        joined.store(false, Ordering::Release);
-        drop(simulated(joined.clone()));
-        assert!(!TEST_ACTIVE.load(Ordering::Acquire));
-        assert!(joined.load(Ordering::Acquire));
+        let (release, rx) = mpsc::channel();
+        release.send(()).unwrap();
+        let recorder = simulated(rx);
+        assert!(recorder.finish(&path).unwrap());
+        assert_eq!(std::fs::read(&path).unwrap(), [1, 2]);
+        assert!(!recorder.finish(&path).unwrap());
+        let (release, rx) = mpsc::channel();
+        drop(simulated(rx));
+        assert!(TEST_ACTIVE.load(Ordering::Acquire));
+        release.send(()).unwrap();
     }
 }

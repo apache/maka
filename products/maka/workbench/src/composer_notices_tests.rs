@@ -325,6 +325,36 @@ fn compact_composer_renders_owned_blocks_immediately_without_duplicating_workspa
     app.wait_for("text:submissions:1").unwrap();
 }
 
+fn focus(app: &mut Headless, focused: bool) {
+    use nsh_core::{
+        EventKind, EventPayload,
+        desktop::{WindowEvent, WindowState},
+    };
+    let root = app
+        .screen()
+        .commands()
+        .iter()
+        .find_map(|(id, command)| {
+            if let nsh_core::Command::Desktop(command) = command
+                && let nsh_core::desktop::DesktopCommand::OpenWindow(open) = command.as_ref()
+                && open.options.id == "main"
+            {
+                Some(*id)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(nsh_core::ROOT_ID);
+    let mut state = WindowState::default();
+    state.focused = focused;
+    app.engine().control().dispatch_event(
+        root,
+        EventKind::Window,
+        EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
+    );
+    assert!(app.settle());
+}
+
 #[test]
 fn microphone_permission_keeps_composer_editable_and_sendable() {
     let granted = Arc::new(AtomicBool::new(false));
@@ -350,35 +380,7 @@ fn microphone_permission_keeps_composer_editable_and_sendable() {
     app.wait_for("label:Open System Settings").unwrap();
     app.press("label:Open System Settings").unwrap();
     assert!(app.screen().enabled("label:Open System Settings").unwrap());
-    let focus = |app: &mut Headless, focused| {
-        use nsh_core::{
-            EventKind, EventPayload,
-            desktop::{WindowEvent, WindowState},
-        };
-        let root = app
-            .screen()
-            .commands()
-            .iter()
-            .find_map(|(id, command)| {
-                if let nsh_core::Command::Desktop(command) = command
-                    && let nsh_core::desktop::DesktopCommand::OpenWindow(open) = command.as_ref()
-                    && open.options.id == "main"
-                {
-                    Some(*id)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(nsh_core::ROOT_ID);
-        let mut state = WindowState::default();
-        state.focused = focused;
-        app.engine().control().dispatch_event(
-            root,
-            EventKind::Window,
-            EventPayload::Window(Box::new(WindowEvent::State(Box::new(state)))),
-        );
-        assert!(app.settle());
-    };
+
     focus(&mut app, false);
     granted.store(true, Ordering::SeqCst);
     assert!(app.screen().enabled("label:Open System Settings").unwrap());
@@ -453,7 +455,12 @@ fn dictation_windows_denial_offers_settings_for_desktop_apps() {
     app.press("label:Dictate a message").unwrap();
     app.wait_for("text:Allow desktop apps to access your microphone in Settings.")
         .unwrap();
+    app.press("label:Open settings").unwrap();
+    assert!(app.settle());
     assert!(app.screen().enabled("label:Open settings").unwrap());
+    focus(&mut app, false);
+    focus(&mut app, true);
+    assert!(!app.screen().matches("label:Open settings").unwrap());
     assert!(!app.screen().matches("label:Open System Settings").unwrap());
 }
 

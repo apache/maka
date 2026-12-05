@@ -230,7 +230,7 @@ impl MessageDictation {
     }
     fn stop(&self) {
         #[cfg(windows)]
-        let _ = self.capture.stop(None);
+        self.capture.cancel();
         #[cfg(target_os = "macos")]
         unsafe {
             maka_record_stop(self.path.as_ptr(), std::ptr::null_mut(), None)
@@ -291,7 +291,7 @@ impl MessageDictation {
                     r.capture.start(device)
                 })?;
                 if let Err(e) = ready.await.unwrap_or_else(|e| Err(e.to_string())) {
-                    let _ = this.with(|r| r.capture.stop(None));
+                    this.with(|r| r.capture.cancel());
                     return Err(e);
                 }
                 this.with(|r| {
@@ -395,7 +395,7 @@ impl MessageDictation {
         execute(owner, async move {
             let wav_path = directory.path().join("speech.wav");
             #[cfg(windows)]
-            let destination = wav_path.clone();
+            let (destination, stop_cancelled) = (wav_path.clone(), cancelled.clone());
             finish_audio(
                 &wav_path,
                 &recorded,
@@ -416,9 +416,16 @@ impl MessageDictation {
                     }
                     #[cfg(windows)]
                     {
-                        tokio::task::spawn_blocking(move || path.stop(Some(&destination)))
-                            .await
-                            .map_err(|e| e.to_string())?
+                        tokio::task::spawn_blocking(move || {
+                            let result = path.finish(&destination);
+                            // Cancellation can race WAV publication after the async waiter exits.
+                            if stop_cancelled.is_cancelled() {
+                                let _ = std::fs::remove_file(&destination);
+                            }
+                            result
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
                     }
                     #[cfg(not(any(target_os = "macos", windows)))]
                     {
