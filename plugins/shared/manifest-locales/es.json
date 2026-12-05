@@ -49,7 +49,7 @@
   "pkg.maka.composer.displayName": "Redactor",
   "pkg.maka.conversations.description": "Explora conversaciones, lee el historial y coordina tareas entre sesiones.",
   "pkg.maka.conversations.displayName": "Conversaciones",
-  "pkg.maka.dictation.description": "Habla en Herramientas rápidas para buscar o hacer una pregunta en macOS.",
+  "pkg.maka.dictation.description": "Habla en Herramientas rápidas para buscar o hacer una pregunta.",
   "pkg.maka.dictation.displayName": "Dictado",
   "pkg.maka.file-search.description": "Escribe \"archivo\" o \"f\" y un nombre en el lanzador rápido para buscar archivos en las carpetas seleccionadas en macOS y Windows.",
   "pkg.maka.file-search.displayName": "Búsqueda de archivos",

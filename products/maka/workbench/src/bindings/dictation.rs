@@ -17,6 +17,11 @@
  * under the License.
  */
 
+#[cfg(any(windows, test))]
+mod pcm;
+#[cfg(windows)]
+mod wasapi;
+
 use super::{ApplicationClient, Client, Owner, execute};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use nsh_core::prelude::*;
@@ -100,7 +105,11 @@ pub(super) fn microphones() -> Vec<serde_json::Value> {
         }
         devices
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        wasapi::microphones()
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     Vec::new()
 }
 
@@ -186,6 +195,8 @@ pub struct MessageDictation {
     directory: Arc<tempfile::TempDir>,
     #[cfg(target_os = "macos")]
     path: CString,
+    #[cfg(windows)]
+    capture: Arc<wasapi::Recorder>,
     key: OnceLock<String>,
     recorded: Arc<AtomicBool>,
     cancelled: CancellationToken,
@@ -210,12 +221,16 @@ impl MessageDictation {
             directory: Arc::new(directory),
             #[cfg(target_os = "macos")]
             path,
+            #[cfg(windows)]
+            capture: Arc::default(),
             key: OnceLock::new(),
             recorded: Arc::new(AtomicBool::new(false)),
             cancelled: CancellationToken::new(),
         })
     }
     fn stop(&self) {
+        #[cfg(windows)]
+        self.capture.cancel();
         #[cfg(target_os = "macos")]
         unsafe {
             maka_record_stop(self.path.as_ptr(), std::ptr::null_mut(), None)
@@ -236,7 +251,7 @@ impl MessageDictation {
         connection: Option<serde_json::Value>,
         quick_launcher: Option<bool>,
     ) -> Result<bool, String> {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", windows))]
         {
             // NSH installs the storage context for async engine tasks.
             let prefix =
@@ -246,11 +261,15 @@ impl MessageDictation {
             {
                 return Err("dictation.error.off".into());
             }
-            let device = CString::new(
-                nsh_core::storage::Storage::get_item(&format!("{prefix}microphone"))
-                    .unwrap_or_default(),
-            )
-            .map_err(|_| "Invalid microphone identifier")?;
+            let device = nsh_core::storage::Storage::get_item(&format!("{prefix}microphone"))
+                .unwrap_or_default();
+            #[cfg(target_os = "macos")]
+            let device = CString::new(device).map_err(|_| "Invalid microphone identifier")?;
+            #[cfg(windows)]
+            if connection.is_none() {
+                return Err("dictation.error.model_connection_required".into());
+            }
+            #[cfg(target_os = "macos")]
             let model_connection = connection.is_some();
             if let Some(connection) = connection {
                 let (owner, source) = this.with(|r| (r.owner.clone(), r.source.clone()));
@@ -262,38 +281,64 @@ impl MessageDictation {
                         .map_err(|_| "Already recording")
                 })?;
             }
-            let (tx, rx) = oneshot::channel::<Capture>();
-            this.with(|recording| {
-                if recording.cancelled.is_cancelled() {
-                    return Err("Dictation cancelled".to_string());
+            #[cfg(windows)]
+            {
+                let _ = quick_launcher;
+                let ready = this.with(|r| {
+                    if r.cancelled.is_cancelled() {
+                        return Err("Dictation cancelled".into());
+                    }
+                    r.capture.start(device)
+                })?;
+                if let Err(e) = ready.await.unwrap_or_else(|e| Err(e.to_string())) {
+                    this.with(|r| r.capture.cancel());
+                    return Err(e);
                 }
-                // The native callback owns tx until the permission or recording request resolves.
-                unsafe {
-                    maka_record_message(
-                        recording.path.as_ptr(),
-                        device.as_ptr(),
-                        model_connection,
-                        quick_launcher.unwrap_or(false),
-                        Box::into_raw(Box::new(tx)).cast(),
-                        captured,
-                    )
-                };
-                Ok(())
-            })?;
-            let key = rx.await.map_err(|e| e.to_string())??;
-            this.with(|recording| {
-                let Some(key) = key else { return Ok(false) };
-                if recording.cancelled.is_cancelled() {
-                    return Ok(false);
-                }
-                recording
-                    .key
-                    .set(key)
-                    .map_err(|_| "Already recording".to_string())?;
-                Ok(true)
-            })
+                this.with(|r| {
+                    if r.cancelled.is_cancelled() {
+                        return Ok(false);
+                    }
+                    r.key
+                        .set("model".into())
+                        .map_err(|_| "dictation.error.already_active")?;
+                    Ok(true)
+                })
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let (tx, rx) = oneshot::channel::<Capture>();
+                this.with(|recording| {
+                    if recording.cancelled.is_cancelled() {
+                        return Err("Dictation cancelled".to_string());
+                    }
+                    // The native callback owns tx until the permission or recording request resolves.
+                    unsafe {
+                        maka_record_message(
+                            recording.path.as_ptr(),
+                            device.as_ptr(),
+                            model_connection,
+                            quick_launcher.unwrap_or(false),
+                            Box::into_raw(Box::new(tx)).cast(),
+                            captured,
+                        )
+                    };
+                    Ok(())
+                })?;
+                let key = rx.await.map_err(|e| e.to_string())??;
+                this.with(|recording| {
+                    let Some(key) = key else { return Ok(false) };
+                    if recording.cancelled.is_cancelled() {
+                        return Ok(false);
+                    }
+                    recording
+                        .key
+                        .set(key)
+                        .map_err(|_| "Already recording".to_string())?;
+                    Ok(true)
+                })
+            }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = (this, connection, quick_launcher);
             Err("dictation.error.macos_required".into())
@@ -309,7 +354,11 @@ impl MessageDictation {
             });
             rx.await.map_err(|e| e.to_string())
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(windows)]
+        {
+            this.with(|r| r.capture.level())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
         {
             let _ = this;
             Ok(-1.0)
@@ -336,13 +385,17 @@ impl MessageDictation {
                 r.cancelled.clone(),
                 #[cfg(target_os = "macos")]
                 r.path.clone(),
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(windows)]
+                r.capture.clone(),
+                #[cfg(not(any(target_os = "macos", windows)))]
                 (),
             )
         });
         let key = key.ok_or("Recording has not started")?;
         execute(owner, async move {
             let wav_path = directory.path().join("speech.wav");
+            #[cfg(windows)]
+            let (destination, stop_cancelled) = (wav_path.clone(), cancelled.clone());
             finish_audio(
                 &wav_path,
                 &recorded,
@@ -361,7 +414,20 @@ impl MessageDictation {
                         };
                         Ok(rx.await.map_err(|e| e.to_string())? >= 0.0)
                     }
-                    #[cfg(not(target_os = "macos"))]
+                    #[cfg(windows)]
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            let result = path.finish(&destination);
+                            // Cancellation can race WAV publication after the async waiter exits.
+                            if stop_cancelled.is_cancelled() {
+                                let _ = std::fs::remove_file(&destination);
+                            }
+                            result
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                    }
+                    #[cfg(not(any(target_os = "macos", windows)))]
                     {
                         let _ = path;
                         Ok(true)

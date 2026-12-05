@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
-import { platform, type JSX } from 'nsh';
+import type { JSX } from 'nsh';
 import type { UiEmbeddedViewProps, UiModule } from '../../../packages/plugin-sdk/src/workbench.js';
 import {
   quickToolView,
@@ -26,7 +26,10 @@ import {
 } from '../../../packages/plugin-sdk/src/workbench-views.js';
 import { localizedKeywords, tr } from '../../../products/maka/workbench/app/locale';
 import { DictationMicrophoneSelect } from '../../../products/maka/workbench/app/DictationMicrophoneSelect';
-import { dictationPreferences as preferences } from '../../../products/maka/workbench/app/dictationPreferences';
+import {
+  dictationPreferences as preferences,
+  supportsDictation,
+} from '../../../products/maka/workbench/app/dictationPreferences';
 import {
   SettingsBody,
   SettingsProblem,
@@ -90,7 +93,7 @@ function Preferences() {
 }
 
 export const activate: UiModule<JSX.Element>['activate'] = () => {
-  const supported = platform.os === 'macos' && platform.idiom !== 'terminal';
+  const supported = supportsDictation();
   return {
     exports: {
       tool: {

@@ -29,7 +29,10 @@ import {
 import { settingsItems } from '../../../products/maka/workbench/app/settingsSearchCatalog';
 import { BrandIcon } from '../../../products/maka/workbench/app/BrandIcon';
 import { ModelSettings } from '../../../products/maka/workbench/app/ModelSettings';
-import { dictationPreferences } from '../../../products/maka/workbench/app/dictationPreferences';
+import {
+  dictationPreferences,
+  supportsDictation,
+} from '../../../products/maka/workbench/app/dictationPreferences';
 import { SettingsSkeleton } from '../../../products/maka/workbench/app/Loading';
 import { SettingsBody, SettingsProblem } from '../../../products/maka/workbench/app/SettingsPage';
 import { ConnectionSettings } from '../../../products/maka/workbench/app/ConnectionSettings';
@@ -149,9 +152,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
     undefined,
     restoredConnections,
     undefined,
-    platform.os === 'macos' && platform.idiom !== 'terminal'
-      ? dictationPreferences.enableForConnection
-      : undefined,
+    supportsDictation() ? dictationPreferences.enableForConnection : undefined,
   );
   const general = createGeneralSettings(
     host,
@@ -374,7 +375,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               item.id === 'enable-dictation' ||
               item.id === 'microphone'
             )
-              return platform.os === 'macos' && platform.idiom !== 'terminal';
+              return supportsDictation();
             if (['appearance', 'theme', 'text-size'].includes(item.id)) return appearance.supported;
             if (['context-usage', 'usage-limits', 'role-picker', 'composer'].includes(item.id))
               return composerToolbar.supported;
