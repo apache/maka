@@ -634,7 +634,9 @@ function ModelMenu(props: {
       <If
         when={page() !== null && !loading() && !refreshing() && !error() && choices().length === 0}
       >
-        <Text style={noteStyle()}>{tr('No models match this search.')}</Text>
+        <Text style={noteStyle()}>
+          {query().trim() ? tr('No models match this search.') : tr('No models added yet.')}
+        </Text>
       </If>
       <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
       <Popover
