@@ -715,6 +715,20 @@ test('nsh scrolls the wheels the browser would not scroll the same way', (t) => 
   assert.equal(sideways.el.scrollLeft, 40);
 });
 
+test('native wheel reports directional onScrollIntent on the receiving scroll view', (t) => {
+  t.mock.method(performance, 'now', () => clock);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { p, el } = scroller();
+  el._events = new Set(['onScrollIntent']);
+  el.scrollTop = 200;
+  const sent = [];
+  p.event = (id, name, payload) => sent.push([id, name, payload]);
+  const e = tracked(el, -12);
+  p.wheel(e);
+  assert.ok(!e.prevented, 'native wheel stays browser-driven');
+  assert.deepEqual(sent, [[el._id, 'onScrollIntent', { intent: 'scroll', delta: -12 }]]);
+});
+
 test('onPinch hears a Safari touchpad pinch from its start to its end', (t) => {
   const { p, el } = scroller();
   const sent = [];

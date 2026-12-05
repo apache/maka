@@ -505,6 +505,31 @@ export function RootSidebar(props: {
             >
               {item().session.title || tr('Untitled conversation')}
             </Text>
+            <If
+              when={
+                isTouchIdiom() && actionsShown() && (lane() === 'working' || lane() === 'unread')
+              }
+            >
+              <View
+                style={{ width: 16, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}
+              >
+                <If
+                  when={lane() === 'working'}
+                  else={
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: C.accent,
+                      }}
+                    />
+                  }
+                >
+                  <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                </If>
+              </View>
+            </If>
           </View>
           <If when={Boolean(meta())}>
             <Text

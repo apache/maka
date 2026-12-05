@@ -536,35 +536,40 @@ export function RoomMessageRow(props: {
                         <If when={props.message().pinned}>
                           <Icon name="pin" size={11} color={C.accentText} />
                         </If>
-                        <If when={isTouchIdiom() && !isDeleted()}>
-                          <Menu
-                            offset={4}
-                            margin={8}
-                            popupStyle={floatingStyle()}
-                            trigger={
-                              <Button
-                                accessibilityLabel={tr('More')}
-                                style={{
-                                  width: 28,
-                                  height: 28,
-                                  borderRadius: radius(6),
-                                  alignItems: 'center',
-                                  justifyContent: 'center',
-                                }}
-                                focusStyle={controlFocusStyle()}
-                              >
-                                <Icon name="more" size={14} color={C.muted} />
-                              </Button>
-                            }
-                          >
-                            {contextMenuContent()}
-                          </Menu>
-                        </If>
                       </View>
                     </If>
 
-                    {replyQuoteBlock()}
-                    {bodySection()}
+                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
+                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                        {replyQuoteBlock()}
+                        {bodySection()}
+                      </View>
+                      <If when={isTouchIdiom() && !isDeleted()}>
+                        <Menu
+                          offset={4}
+                          margin={8}
+                          popupStyle={floatingStyle()}
+                          trigger={
+                            <Button
+                              accessibilityLabel={tr('More')}
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: radius(6),
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
+                              }}
+                              focusStyle={controlFocusStyle()}
+                            >
+                              <Icon name="more" size={14} color={C.muted} />
+                            </Button>
+                          }
+                        >
+                          {contextMenuContent()}
+                        </Menu>
+                      </If>
+                    </View>
 
                     <If when={!isDeleted()}>
                       <RoomReactionStrip

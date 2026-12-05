@@ -1391,9 +1391,19 @@ function App(
     showComputers() &&
     selected() === null &&
     (!isLocal() || (target() !== undefined && target()!.rootId !== localRootId));
+  const fallbackSidebarVisible = () =>
+    conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded()) || computersDialog();
+  const toggleFallbackSidebar = () => {
+    if (blocked()) return;
+    if (canDockBrowser(previewShown(), sideCardBudget()) || isCompactViewport()) {
+      sidebarExpanded.set(!sidebarExpanded());
+    } else {
+      computersDialog.set(!computersDialog());
+    }
+  };
   const withFallbackHeader = (content: JSX.Element, title?: string) => (
     <View style={{ flex: 1, minHeight: 0 }}>
-      <If when={!shell.sidebarDocked() && !topChromeBar}>
+      <If when={!conversationSidebarDocked() && !topChromeBar}>
         <View
           style={{
             flexDirection: 'row',
@@ -1404,10 +1414,7 @@ function App(
             flexShrink: 0,
           }}
         >
-          <SidebarToggle
-            expanded={sidebarExpanded()}
-            toggle={() => sidebarExpanded.set(!sidebarExpanded())}
-          />
+          <SidebarToggle expanded={fallbackSidebarVisible()} toggle={toggleFallbackSidebar} />
           <If when={Boolean(title)}>
             <Text
               style={[

@@ -275,7 +275,10 @@ export function ComposerInput(props: ComposerInputProps) {
         accessibilityLabel={props.accessibilityLabel}
         multiline
         submitBehavior={
-          platform.idiom === 'phone' || platform.idiom === 'pad' ? 'newline' : 'submit'
+          (platform.idiom === 'phone' || platform.idiom === 'pad') &&
+          !props.captureKeys?.some((entry) => entry.key === 'enter')
+            ? 'newline'
+            : 'submit'
         }
         pasteBehavior="insert"
         readonly={Boolean(props.readOnly)}
