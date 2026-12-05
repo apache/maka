@@ -32,9 +32,9 @@ use maka_host_runtime::application::{
 };
 use maka_notes_api::{
     Configuration, CreateInput, CreateOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
-    EditOutput, IMPLEMENTATION, ListInput, ListOutput, NoteAsset, NoteDocument, NoteSummary,
-    ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, StoreAssetInput, StoreAssetOutput,
-    WatchEvent, WatchInput, contract,
+    EditOutput, IMPLEMENTATION, ImportAssetInput, ListInput, ListOutput, NoteAsset, NoteDocument,
+    NoteSummary, ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, StoreAssetInput,
+    StoreAssetOutput, WatchEvent, WatchInput, contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -50,6 +50,7 @@ use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
 
 const MAX_ASSET_BYTES: usize = 20 * 1024 * 1024;
+const MAX_IMPORT_VIDEO_BYTES: u64 = 100 * 1024 * 1024;
 const MAX_NOTE_BYTES: usize = 8 * 1024 * 1024;
 
 pub fn provide(registry: &mut NativeRegistry) -> Result<(), String> {
@@ -197,6 +198,16 @@ impl Handler for Service {
                         HandlerError::from(format!("notes_store_asset_invalid: {e}"))
                     })?;
                     let output = store.store_asset(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "importAsset" => {
+                    let input: ImportAssetInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_import_asset_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .import_asset(input)
+                        .await
+                        .map_err(HandlerError::from)?;
                     encode(output)
                 }
                 "watch" => {
@@ -369,6 +380,14 @@ impl NotesStore {
             mime_type: mime,
             byte_length,
         })
+    }
+
+    async fn import_asset(&self, input: ImportAssetInput) -> Result<StoreAssetOutput, String> {
+        let dir = self.notes_dir.clone();
+        let raw_path = input.path;
+        tokio::task::spawn_blocking(move || import_asset_sync(&dir, &raw_path))
+            .await
+            .map_err(|_| "notes_import_asset_join_failed".to_owned())?
     }
 
     async fn read_asset(&self, id: &str) -> Result<ReadAssetOutput, String> {
@@ -639,6 +658,130 @@ fn list_sync(
             .then_with(|| a.id.cmp(&b.id))
     });
     Ok(ListOutput { notes })
+}
+
+fn decode_percent_uri_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))
+        .unwrap_or(trimmed);
+    let mut bytes = Vec::with_capacity(stripped.len());
+    let src = stripped.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'%' && i + 2 < src.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&src[i + 1..i + 3])
+                && let Ok(val) = u8::from_str_radix(hex_str, 16)
+            {
+                bytes.push(val);
+                i += 3;
+                continue;
+            }
+        }
+        bytes.push(src[i]);
+        i += 1;
+    }
+    let decoded = String::from_utf8_lossy(&bytes).into_owned();
+    #[cfg(windows)]
+    if decoded.starts_with('/') && decoded.as_bytes().get(2) == Some(&b':') {
+        return decoded[1..].to_owned();
+    }
+    decoded
+}
+
+fn import_mime_for_extension(ext: &str) -> Option<&'static str> {
+    match ext.to_ascii_lowercase().as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "gif" => Some("image/gif"),
+        "webp" => Some("image/webp"),
+        "svg" => Some("image/svg+xml"),
+        "avif" => Some("image/avif"),
+        "bmp" => Some("image/bmp"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mov" => Some("video/quicktime"),
+        "webm" => Some("video/webm"),
+        "ogv" => Some("video/ogg"),
+        _ => None,
+    }
+}
+
+fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutput, String> {
+    let decoded = decode_percent_uri_path(raw_path);
+    let src = PathBuf::from(&decoded);
+    if !src.is_absolute() {
+        return Err("notes_import_asset_requires_absolute_path".into());
+    }
+    let canonical =
+        fs::canonicalize(&src).map_err(|e| format!("notes_import_asset_missing: {e}"))?;
+    let meta = fs::metadata(&canonical).map_err(|e| format!("notes_import_asset_stat: {e}"))?;
+    if !meta.is_file() {
+        return Err("notes_import_asset_not_a_file".into());
+    }
+    let ext = canonical
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .ok_or_else(|| "notes_import_asset_unsupported_type".to_owned())?;
+    let mime = import_mime_for_extension(&ext)
+        .ok_or_else(|| "notes_import_asset_unsupported_type".to_owned())?;
+    let max_bytes = if mime.starts_with("video/") {
+        MAX_IMPORT_VIDEO_BYTES
+    } else {
+        MAX_ASSET_BYTES as u64
+    };
+    let byte_length = meta.len();
+    if byte_length == 0 {
+        return Err("notes_asset_empty".into());
+    }
+    if byte_length > max_bytes {
+        return Err("notes_asset_too_large".into());
+    }
+    let assets_dir = notes_dir.join("assets");
+    fs::create_dir_all(&assets_dir).map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
+    let tmp_path = assets_dir.join(format!(".import-{}.tmp", uuid::Uuid::now_v7().simple()));
+    let mut reader = fs::File::open(&canonical).map_err(|e| format!("notes_import_open: {e}"))?;
+    let mut writer =
+        fs::File::create(&tmp_path).map_err(|e| format!("notes_import_create: {e}"))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut reader, &mut buf)
+            .map_err(|e| format!("notes_import_read: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        writer
+            .write_all(&buf[..n])
+            .map_err(|e| format!("notes_import_write: {e}"))?;
+    }
+    writer
+        .sync_all()
+        .map_err(|e| format!("notes_import_sync: {e}"))?;
+    drop(writer);
+    let hash = hex::encode(hasher.finalize());
+    let asset_id = format!("{hash}.{ext}");
+    let final_path = assets_dir.join(&asset_id);
+    if final_path.exists() {
+        let _ = fs::remove_file(&tmp_path);
+    } else {
+        fs::rename(&tmp_path, &final_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp_path);
+            format!("notes_import_rename: {e}")
+        })?;
+    }
+    let mime_path = assets_dir.join(format!("{asset_id}.mime"));
+    if !mime_path.exists() {
+        write_atomic(&mime_path, mime.as_bytes())?;
+    }
+    Ok(StoreAssetOutput {
+        uri: format!("note-asset://{asset_id}"),
+        id: asset_id,
+        mime_type: mime.to_owned(),
+        byte_length,
+    })
 }
 
 fn store_asset_sync(
@@ -985,5 +1128,15 @@ mod tests {
         let loaded = store.read_asset(&a1.id).await.unwrap().asset.unwrap();
         assert_eq!(loaded.mime_type, "image/png");
         assert_eq!(loaded.byte_length, 14);
+
+        let dropped = tmp.path().join("my clip.png");
+        fs::write(&dropped, b"fake-png-bytes").unwrap();
+        let file_uri = format!("file://{}", dropped.to_string_lossy().replace(' ', "%20"));
+        let imported = store
+            .import_asset(ImportAssetInput { path: file_uri })
+            .await
+            .unwrap();
+        assert_eq!(imported.id, a1.id);
+        assert_eq!(imported.uri, a1.uri);
     }
 }

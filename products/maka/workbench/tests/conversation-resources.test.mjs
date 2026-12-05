@@ -840,53 +840,33 @@ test('plugin stage contributions open as first-class tabs, route URIs, and unify
   });
   assert.equal(resources.activeTab().kind, 'file');
 
-  // 4. Active Stage context generates a lightweight pointer quote for Agent turns and deduplicates
-  const { stageActiveContextQuote } = await import(new URL('stage/resources.ts', appRoot));
-  const ctxQuote = stageActiveContextQuote(
-    {
-      kind: 'note',
-      uri: 'note://spec-1',
-      title: 'Architecture Spec',
-      selection: 'Keep Stage ownership inside workbench',
-    },
-    'Review section 3',
-    [],
-  );
-  assert.ok(ctxQuote !== null);
-  assert.equal(ctxQuote.label, 'Active Stage · Architecture Spec');
-  assert.ok(ctxQuote.text.includes('URI: note://spec-1'));
-  assert.ok(ctxQuote.text.includes('Keep Stage ownership inside workbench'));
-  // Does NOT inject visible quote cards into unrelated chats when nothing is selected in Stage
-  assert.equal(
-    stageActiveContextQuote(
-      { kind: 'note', uri: 'note://spec-1', title: 'Architecture Spec' },
-      'Run cargo test',
-      [],
-    ),
-    null,
-  );
-  // Deduplicates when user already explicitly quoted the same URI
-  assert.equal(
-    stageActiveContextQuote(
-      {
-        kind: 'note',
-        uri: 'note://spec-1',
-        title: 'Architecture Spec',
-        selection: 'Keep Stage ownership inside workbench',
-      },
-      'Review section 3',
-      [{ label: 'Note', text: 'See note://spec-1 for details' }],
-    ),
-    null,
-  );
-  // Skips when prompt is empty or context is null
-  assert.equal(
-    stageActiveContextQuote(
-      { kind: 'note', uri: 'note://spec-1', title: 'Spec', selection: 'Excerpt' },
-      '   ',
-      [],
-    ),
-    null,
-  );
-  assert.equal(stageActiveContextQuote(null, 'Hello', []), null);
+  // 4. Silent prefix-cache-safe stageContext wire payload (works with or without selection, never creates visible quote bubbles)
+  const { buildStageContextPayload } = await import(new URL('stage/resources.ts', appRoot));
+  const fullPayload = buildStageContextPayload({
+    kind: 'note',
+    uri: 'note://spec-1',
+    title: 'Architecture Spec',
+    scope: 'personal',
+    revision: 'rev-1',
+    selection: 'Keep Stage ownership inside workbench',
+  });
+  assert.deepEqual(fullPayload, {
+    kind: 'note',
+    uri: 'note://spec-1',
+    title: 'Architecture Spec',
+    scope: 'personal',
+    revision: 'rev-1',
+    selection: 'Keep Stage ownership inside workbench',
+  });
+  const pointerOnly = buildStageContextPayload({
+    kind: 'note',
+    uri: 'note://spec-1',
+    title: 'Architecture Spec',
+  });
+  assert.deepEqual(pointerOnly, {
+    kind: 'note',
+    uri: 'note://spec-1',
+    title: 'Architecture Spec',
+  });
+  assert.equal(buildStageContextPayload(null), undefined);
 });

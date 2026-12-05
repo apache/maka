@@ -8386,6 +8386,10 @@ export interface AgentSend {
         QuoteRef,
       ];
   /**
+   * Silent per-turn pointer to the user's currently open Stage document (prefix-cache safe).
+   */
+  stageContext?: StageContextRef | null;
+  /**
    * Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).
    * Pass queue to wait until the current turn finishes before delivering.
    */
@@ -8404,6 +8408,19 @@ export interface AgentSend {
   backend?: AgentBackendPreference | null;
   sessionId: string;
   message: string;
+}
+/**
+ * Lightweight pointer to the user's active Stage document for a single turn.
+ * Recorded on that turn's MessageInput so model prompt prefix caching across prior turns
+ * stays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.
+ */
+export interface StageContextRef {
+  kind: string;
+  uri?: string | null;
+  title: string;
+  scope?: string | null;
+  revision?: string | null;
+  selection?: string | null;
 }
 export interface AgentStop {
   sessionId: string;

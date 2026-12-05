@@ -1661,6 +1661,14 @@ fn encode_command(out: &mut Out, id: u32, command: &Command) {
         Command::Announce(text) => out.item("cmd").num(id).str("announce").str(text).end(),
         Command::AccessibilityFocus => out.item("cmd").num(id).str("a11yFocus").end(),
         Command::Seek(t) => out.item("cmd").num(id).str("seek").num(*t).end(),
+        Command::CaptureFrame { request, time } => {
+            out.item("cmd").num(id).str("captureFrame").str(request);
+            match time {
+                Some(t) => out.num(*t),
+                None => out.raw("null"),
+            };
+            out.end();
+        }
         Command::ZoomTo {
             scale,
             center,

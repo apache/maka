@@ -340,6 +340,102 @@ pub fn render_quotes(
     Ok(text)
 }
 
+/// Lightweight pointer to the user's active Stage document for a single turn.
+/// Recorded on that turn's MessageInput so model prompt prefix caching across prior turns
+/// stays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "StageContextRef")]
+pub struct StageContextRef {
+    #[schemars(length(min = 1, max = 64))]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 512))]
+    pub uri: Option<String>,
+    #[schemars(length(min = 1, max = 256))]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 2048))]
+    pub selection: Option<String>,
+}
+
+impl StageContextRef {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.kind.trim().is_empty() || self.kind.len() > 64 {
+            return Err("invalid stage context kind");
+        }
+        if self.title.trim().is_empty() || self.title.len() > 256 {
+            return Err("invalid stage context title");
+        }
+        if self
+            .uri
+            .as_deref()
+            .is_some_and(|u| u.trim().is_empty() || u.len() > 512)
+        {
+            return Err("invalid stage context uri");
+        }
+        if self
+            .scope
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 64)
+        {
+            return Err("invalid stage context scope");
+        }
+        if self
+            .revision
+            .as_deref()
+            .is_some_and(|r| r.trim().is_empty() || r.len() > 128)
+        {
+            return Err("invalid stage context revision");
+        }
+        if self
+            .selection
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 2048)
+        {
+            return Err("invalid stage context selection");
+        }
+        Ok(())
+    }
+}
+
+pub fn render_stage_context(ctx: &StageContextRef) -> Result<String, String> {
+    ctx.validate().map_err(str::to_owned)?;
+    let mut meta = serde_json::Map::new();
+    meta.insert("kind".into(), serde_json::Value::String(ctx.kind.clone()));
+    meta.insert("title".into(), serde_json::Value::String(ctx.title.clone()));
+    if let Some(uri) = &ctx.uri {
+        meta.insert("uri".into(), serde_json::Value::String(uri.clone()));
+    }
+    if let Some(scope) = &ctx.scope {
+        meta.insert("scope".into(), serde_json::Value::String(scope.clone()));
+    }
+    if let Some(revision) = &ctx.revision {
+        meta.insert(
+            "revision".into(),
+            serde_json::Value::String(revision.clone()),
+        );
+    }
+    let meta_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    let mut text = String::from(
+        "<active_stage_context>\nPointer to the user's open Stage view for this turn (metadata grants no read authority; read full content via NoteRead or Read when needed):\n",
+    );
+    escape_xml_json(&meta_json, &mut text);
+    if let Some(selection) = &ctx.selection {
+        text.push_str("\n<selection>\n");
+        append_escaped_quote(&mut text, selection, false);
+        text.push_str("\n</selection>");
+    }
+    text.push_str("\n</active_stage_context>");
+    Ok(text)
+}
+
 pub fn render_directory_references(
     references: &[DirectoryReference],
     language: crate::language::Language,

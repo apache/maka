@@ -53406,6 +53406,19 @@ export const contracts: {
                 maxItems: 16,
                 default: [],
               },
+              stageContext: {
+                description:
+                  "Silent per-turn pointer to the user's currently open Stage document (prefix-cache safe).",
+                anyOf: [
+                  {
+                    $ref: '#/$defs/StageContextRef',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               delivery: {
                 description:
                   'Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).\nPass queue to wait until the current turn finishes before delivering.',
@@ -53535,6 +53548,45 @@ export const contracts: {
               QuoteNote: {
                 description: 'Non-empty user comment attached to a quoted excerpt.',
                 type: 'string',
+              },
+              StageContextRef: {
+                description:
+                  "Lightweight pointer to the user's active Stage document for a single turn.\nRecorded on that turn's MessageInput so model prompt prefix caching across prior turns\nstays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.",
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: 64,
+                  },
+                  uri: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 512,
+                  },
+                  title: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: 256,
+                  },
+                  scope: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 64,
+                  },
+                  revision: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 128,
+                  },
+                  selection: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 2048,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'title'],
               },
               AgentSendDelivery: {
                 oneOf: [
@@ -94972,6 +95024,46 @@ export const contracts: {
                 required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
               },
             },
+          },
+          resources: {},
+        },
+        importAsset: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+                description: 'Local file path or file:// URI dropped by the user into a note.',
+              },
+            },
+            required: ['path'],
+            title: 'NotesImportAssetInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              byteLength: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['id', 'uri', 'mimeType', 'byteLength'],
+            title: 'NotesStoreAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
           },
           resources: {},
         },

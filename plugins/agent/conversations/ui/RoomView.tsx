@@ -156,6 +156,7 @@ export function RoomView(props: {
     agentSession: input.agentSessionId,
     active: input.active,
     visible: input.visible,
+    activeStageContext: () => (resources.shown() ? resources.activeStageContext() : null),
     browser: () => ({
       navigationDocked: navigationDocked(),
       previewDocked: previewDocked(),

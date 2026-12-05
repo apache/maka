@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { platform, signal, Text, Video, View, type VideoRef } from 'nsh';
+import { cleanup, Image, platform, signal, Text, Video, View, type VideoRef } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
 import {
@@ -31,20 +31,83 @@ import {
 } from '../../../../../products/maka/workbench/app/ui';
 import { formatTimestamp, type VideoMarker } from '../markdownCodec';
 
+export interface CapturedVideoFrame {
+  readonly uri: string;
+  readonly dataBase64: string;
+  readonly bytes: Uint8Array;
+  readonly time: number;
+  readonly width: number;
+  readonly height: number;
+}
+
 export interface VideoBlockCallbacks {
   quoteVideo(info: {
     src: string;
     time: number;
     duration: number | null;
     markers: VideoMarker[];
+    frame?: CapturedVideoFrame;
   }): void;
+  insertFrameImage?(frame: CapturedVideoFrame, insertAfterPos?: number): void | Promise<void>;
 }
 
 const RATES = [1, 1.5, 2] as const;
+const CAPTURE_TIMEOUT_MS = 4500;
+const BASE64_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+const BASE64_LOOKUP = (() => {
+  const table = new Int16Array(128).fill(-1);
+  for (let i = 0; i < BASE64_ALPHABET.length; i += 1) {
+    table[BASE64_ALPHABET.charCodeAt(i)] = i;
+  }
+  return table;
+})();
+
+function decodeDataUriPng(uri: string): { dataBase64: string; bytes: Uint8Array } | null {
+  const comma = uri.indexOf(',');
+  if (comma < 0 || !uri.slice(0, comma).toLowerCase().includes(';base64')) return null;
+  const raw = uri.slice(comma + 1).replace(/\s+/g, '');
+  if (!raw) return null;
+  const padding = raw.endsWith('==') ? 2 : raw.endsWith('=') ? 1 : 0;
+  const outLen = Math.floor((raw.length * 3) / 4) - padding;
+  if (outLen <= 0) return null;
+  const bytes = new Uint8Array(outLen);
+  let out = 0;
+  for (let i = 0; i < raw.length; i += 4) {
+    const c0 = raw.charCodeAt(i);
+    const c1 = raw.charCodeAt(i + 1);
+    const c2 = raw.charCodeAt(i + 2);
+    const c3 = raw.charCodeAt(i + 3);
+    const v0 = c0 < 128 ? BASE64_LOOKUP[c0] : -1;
+    const v1 = c1 < 128 ? BASE64_LOOKUP[c1] : -1;
+    const v2 = c2 === 61 ? 0 : c2 < 128 ? BASE64_LOOKUP[c2] : -1;
+    const v3 = c3 === 61 ? 0 : c3 < 128 ? BASE64_LOOKUP[c3] : -1;
+    if (v0 < 0 || v1 < 0 || v2 < 0 || v3 < 0) return null;
+    const triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
+    if (out < outLen) bytes[out++] = (triple >> 16) & 0xff;
+    if (out < outLen) bytes[out++] = (triple >> 8) & 0xff;
+    if (out < outLen) bytes[out++] = triple & 0xff;
+  }
+  return { dataBase64: raw, bytes };
+}
 
 export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
   return function VideoBlockView(props: RichNodeViewProps) {
     let videoRef: VideoRef | undefined;
+    let captureSeq = 0;
+    let pendingCapture: {
+      request: string;
+      time: number;
+      mode: 'preview' | 'quote';
+      timer: ReturnType<typeof setTimeout>;
+    } | null = null;
+
+    cleanup(() => {
+      if (pendingCapture) {
+        clearTimeout(pendingCapture.timer);
+        pendingCapture = null;
+      }
+    });
+
     const paused = signal(true);
     const muted = signal(false);
     const rateIdx = signal(0);
@@ -55,6 +118,9 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
     const markerDraft = signal('');
     const addingMarker = signal(false);
     const loadError = signal<string | null>(null);
+    const capturing = signal(false);
+    const captureError = signal<string | null>(null);
+    const capturedFrame = signal<CapturedVideoFrame | null>(null);
 
     const src = () => (typeof props.node.attrs.src === 'string' ? props.node.attrs.src : '');
     const title = () => (typeof props.node.attrs.title === 'string' ? props.node.attrs.title : '');
@@ -79,6 +145,8 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
       const trimmed = urlDraft().trim();
       if (!trimmed) return;
       loadError.set(null);
+      captureError.set(null);
+      capturedFrame.set(null);
       const normalized =
         trimmed.startsWith('/') && !trimmed.startsWith('file://') ? `file://${trimmed}` : trimmed;
       props.updateAttributes({ src: normalized });
@@ -109,6 +177,89 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
 
     const cycleRate = () => {
       rateIdx.set((rateIdx() + 1) % RATES.length);
+    };
+
+    const finishCapture = (
+      mode: 'preview' | 'quote',
+      time: number,
+      frame?: CapturedVideoFrame,
+      error?: string,
+    ) => {
+      capturing.set(false);
+      if (error) captureError.set(error);
+      else captureError.set(null);
+      if (frame) capturedFrame.set(frame);
+      if (mode === 'quote') {
+        callbacks.quoteVideo({
+          src: src(),
+          time,
+          duration: duration(),
+          markers: markers(),
+          frame,
+        });
+      }
+    };
+
+    const requestCapture = (mode: 'preview' | 'quote') => {
+      const time = currentTime();
+      captureError.set(null);
+      if (
+        platform.idiom === 'terminal' ||
+        !videoRef ||
+        typeof videoRef.captureFrame !== 'function'
+      ) {
+        finishCapture(
+          mode,
+          time,
+          undefined,
+          mode === 'preview' ? 'Frame capture is unavailable on this surface.' : undefined,
+        );
+        return;
+      }
+      if (pendingCapture) {
+        clearTimeout(pendingCapture.timer);
+        pendingCapture = null;
+      }
+      const request = `vf-${++captureSeq}`;
+      capturing.set(true);
+      const timer = setTimeout(() => {
+        if (pendingCapture?.request !== request) return;
+        pendingCapture = null;
+        finishCapture(mode, time, undefined, 'Timed out waiting for video frame.');
+      }, CAPTURE_TIMEOUT_MS);
+      pendingCapture = { request, time, mode, timer };
+      videoRef.captureFrame({ request, time });
+    };
+
+    const handleFrameCapture = (e: {
+      request: string;
+      uri?: string;
+      width?: number;
+      height?: number;
+      error?: string;
+    }) => {
+      const pending = pendingCapture;
+      if (!pending || pending.request !== e.request) return;
+      clearTimeout(pending.timer);
+      pendingCapture = null;
+      if (e.error || !e.uri) {
+        finishCapture(pending.mode, pending.time, undefined, e.error || 'Unable to capture frame.');
+        return;
+      }
+      const decoded = decodeDataUriPng(e.uri);
+      if (!decoded) {
+        finishCapture(pending.mode, pending.time, undefined, 'Captured frame payload was invalid.');
+        return;
+      }
+      const frame: CapturedVideoFrame = {
+        uri: e.uri,
+        dataBase64: decoded.dataBase64,
+        bytes: decoded.bytes,
+        time: pending.time,
+        width: typeof e.width === 'number' && e.width > 0 ? e.width : 0,
+        height: typeof e.height === 'number' && e.height > 0 ? e.height : 0,
+      };
+      finishCapture(pending.mode, pending.time, frame);
     };
 
     return (
@@ -198,6 +349,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 onProgress={(e) => {
                   if (typeof e.currentTime === 'number') currentTime.set(e.currentTime);
                 }}
+                onFrameCapture={handleFrameCapture}
                 onEnd={() => paused.set(true)}
                 onError={(e) => {
                   const msg = (e as { message?: string } | undefined)?.message;
@@ -303,22 +455,38 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               </Button>
 
               <Button
-                accessibilityLabel="Diagnose frame with Agent"
-                tooltip={textTooltip(() => 'Quote timestamp & frame to Session')}
-                onPress={() =>
-                  callbacks.quoteVideo({
-                    src: src(),
-                    time: currentTime(),
-                    duration: duration(),
-                    markers: markers(),
-                  })
-                }
+                accessibilityLabel="Capture video frame"
+                tooltip={textTooltip(() =>
+                  capturing()
+                    ? 'Capturing frame…'
+                    : `Capture frame @${formatTimestamp(currentTime())}`,
+                )}
+                disabled={capturing()}
+                onPress={() => requestCapture('preview')}
                 style={{
                   width: 26,
                   height: 26,
                   borderRadius: radius(6),
                   alignItems: 'center',
                   justifyContent: 'center',
+                  opacity: capturing() ? 0.5 : 1,
+                }}
+              >
+                <Icon name="camera" size={14} color={C.secondary} />
+              </Button>
+
+              <Button
+                accessibilityLabel="Diagnose frame with Agent"
+                tooltip={textTooltip(() => 'Capture frame & quote timestamp to Session')}
+                disabled={capturing()}
+                onPress={() => requestCapture('quote')}
+                style={{
+                  width: 26,
+                  height: 26,
+                  borderRadius: radius(6),
+                  alignItems: 'center',
+                  justifyContent: 'center',
+                  opacity: capturing() ? 0.5 : 1,
                 }}
               >
                 <Icon name="ask" size={14} color={C.accentText} />
@@ -345,6 +513,118 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               </View>
             </If>
 
+            <If when={captureError() !== null}>
+              <View style={{ paddingHorizontal: 10, paddingBottom: 6 }}>
+                <Text style={{ ...captionTextStyle, color: C.danger }}>{captureError()!}</Text>
+              </View>
+            </If>
+
+            <If when={capturedFrame() !== null}>
+              {() => {
+                const frame = capturedFrame()!;
+                return (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 10,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      borderTopWidth: lineWidth(),
+                      borderTopColor: C.lineSoft,
+                      backgroundColor: C.raised,
+                    }}
+                  >
+                    <Image
+                      src={frame.uri}
+                      style={{
+                        width: 72,
+                        height: 42,
+                        borderRadius: radius(6),
+                        backgroundColor: '#000000',
+                        objectFit: 'cover',
+                      }}
+                    />
+                    <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
+                      <Text
+                        style={{
+                          ...captionTextStyle,
+                          color: C.text,
+                          fontWeight: fontWeights.medium,
+                        }}
+                      >
+                        Frame @{formatTimestamp(frame.time)}
+                      </Text>
+                      <Text style={{ ...captionTextStyle, color: C.muted }}>
+                        {frame.width > 0 && frame.height > 0
+                          ? `${Math.round(frame.width)}×${Math.round(frame.height)} PNG`
+                          : 'PNG frame'}
+                      </Text>
+                    </View>
+                    <If when={Boolean(callbacks.insertFrameImage)}>
+                      <Button
+                        accessibilityLabel="Insert captured frame into note"
+                        onPress={() => {
+                          const pos = props.getPos();
+                          void callbacks.insertFrameImage?.(
+                            frame,
+                            typeof pos === 'number' ? pos + 1 : undefined,
+                          );
+                        }}
+                        style={{
+                          height: 24,
+                          paddingHorizontal: 8,
+                          borderRadius: radius(6),
+                          backgroundColor: C.card,
+                          borderWidth: lineWidth(),
+                          borderColor: C.lineSoft,
+                          justifyContent: 'center',
+                        }}
+                      >
+                        <Text style={{ ...captionTextStyle, color: C.text }}>Insert</Text>
+                      </Button>
+                    </If>
+                    <Button
+                      accessibilityLabel="Attach captured frame to Session"
+                      onPress={() =>
+                        callbacks.quoteVideo({
+                          src: src(),
+                          time: frame.time,
+                          duration: duration(),
+                          markers: markers(),
+                          frame,
+                        })
+                      }
+                      style={{
+                        height: 24,
+                        paddingHorizontal: 8,
+                        borderRadius: radius(6),
+                        backgroundColor: C.card,
+                        borderWidth: lineWidth(),
+                        borderColor: C.accent,
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text style={{ ...captionTextStyle, color: C.accentText }}>Quote</Text>
+                    </Button>
+                    <Button
+                      accessibilityLabel="Dismiss frame preview"
+                      onPress={() => capturedFrame.set(null)}
+                      style={{
+                        width: 22,
+                        height: 22,
+                        borderRadius: radius(6),
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Icon name="close" size={12} color={C.muted} />
+                    </Button>
+                  </View>
+                );
+              }}
+            </If>
+
             <If when={addingMarker()}>
               <View
                 style={{
@@ -367,7 +647,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
                 />
                 <Button
-                  accessibilityLabel="Save bookmark"
+                  accessibilityLabel="Save marker"
                   onPress={commitMarker}
                   style={{
                     height: 24,
@@ -392,51 +672,50 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   paddingBottom: 8,
                 }}
               >
-                <Each of={markers()} key={(m, i) => `${m.time}-${i}`}>
-                  {(marker, index) => (
-                    <View
-                      style={{
-                        flexDirection: 'row',
-                        alignItems: 'center',
-                        gap: 4,
-                        paddingLeft: 8,
-                        paddingRight: 4,
-                        height: 24,
-                        borderRadius: radius(999),
-                        backgroundColor: C.raised,
-                      }}
+                {markers().map((marker, idx) => (
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 4,
+                      paddingHorizontal: 8,
+                      paddingVertical: 3,
+                      borderRadius: radius(999),
+                      backgroundColor: C.raised,
+                      borderWidth: lineWidth(),
+                      borderColor: C.lineSoft,
+                    }}
+                  >
+                    <Button
+                      accessibilityLabel={`Seek to ${formatTimestamp(marker.time)}`}
+                      onPress={() => seekTo(marker.time, true)}
+                      style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
                     >
-                      <Button
-                        accessibilityLabel={`Seek to ${formatTimestamp(marker().time)}`}
-                        onPress={() => seekTo(marker().time)}
-                        style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
-                      >
-                        <Text
-                          style={{
-                            ...captionTextStyle,
-                            color: C.accentText,
-                            fontWeight: fontWeights.medium,
-                          }}
-                        >
-                          {formatTimestamp(marker().time)}
-                        </Text>
-                        <Text style={{ ...captionTextStyle, color: C.text }}>{marker().label}</Text>
-                      </Button>
-                      <Button
-                        accessibilityLabel="Delete bookmark"
-                        onPress={() => removeMarker(index())}
+                      <Text
                         style={{
-                          width: 16,
-                          height: 16,
-                          alignItems: 'center',
-                          justifyContent: 'center',
+                          ...captionTextStyle,
+                          color: C.accentText,
+                          fontWeight: fontWeights.medium,
                         }}
                       >
-                        <Icon name="close" size={10} color={C.muted} />
-                      </Button>
-                    </View>
-                  )}
-                </Each>
+                        @{formatTimestamp(marker.time)}
+                      </Text>
+                      <Text style={{ ...captionTextStyle, color: C.text }}>{marker.label}</Text>
+                    </Button>
+                    <Button
+                      accessibilityLabel="Delete marker"
+                      onPress={() => removeMarker(idx)}
+                      style={{
+                        width: 16,
+                        height: 16,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Icon name="close" size={10} color={C.muted} />
+                    </Button>
+                  </View>
+                ))}
               </View>
             </If>
           </View>

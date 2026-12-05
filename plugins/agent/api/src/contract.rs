@@ -789,6 +789,9 @@ pub struct Send {
     #[serde(default)]
     #[schemars(length(max = 16))]
     pub quotes: Vec<maka_agent_facts::input::QuoteRef>,
+    /// Silent per-turn pointer to the user's currently open Stage document (prefix-cache safe).
+    #[serde(default)]
+    pub stage_context: Option<maka_agent_facts::input::StageContextRef>,
     /// Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).
     /// Pass queue to wait until the current turn finishes before delivering.
     #[serde(default)]

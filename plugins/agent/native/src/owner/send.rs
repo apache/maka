@@ -499,6 +499,13 @@ impl Owner {
         if input.quotes.len() > 16 || input.quotes.iter().any(|q| q.text.trim().is_empty()) {
             return Err("agent_message_invalid".into());
         }
+        if input
+            .stage_context
+            .as_ref()
+            .is_some_and(|ctx| ctx.validate().is_err())
+        {
+            return Err("agent_message_invalid".into());
+        }
         if self
             .rooms()?
             .exists(&input.session_id)
@@ -540,6 +547,7 @@ impl Owner {
     ) -> Result<PreparedSend, String> {
         let mut message: MessageInput = std::mem::take(&mut input.message).into();
         message.quotes = (!input.quotes.is_empty()).then(|| std::mem::take(&mut input.quotes));
+        message.stage_context = input.stage_context.take();
         message.attachments = self
             .attachment_refs(
                 &input.session_id,
@@ -588,6 +596,7 @@ impl Owner {
             session_id: id,
             message: _,
             quotes: _,
+            stage_context: _,
             backend,
             attachments: _,
             delivery,

@@ -187,6 +187,18 @@ pub(crate) fn decode_command<'js>(
         },
         "load" => Command::Load(web_load(&arg)?),
         "seek" => Command::Seek(arg.as_number().unwrap_or(0.0)),
+        "captureFrame" => {
+            let o = arg.as_object();
+            let request = o
+                .as_ref()
+                .and_then(|o| o.get::<_, Option<String>>("request").ok().flatten())
+                .unwrap_or_default();
+            let time = o
+                .as_ref()
+                .and_then(|o| o.get::<_, Option<f64>>("time").ok().flatten())
+                .filter(|t| t.is_finite() && *t >= 0.0);
+            Command::CaptureFrame { request, time }
+        }
         "native" => {
             let o = arg.as_object();
             let name = o

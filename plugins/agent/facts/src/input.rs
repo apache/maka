@@ -24,9 +24,9 @@ mod selections;
 mod sources;
 pub use references::{
     CaptureTime, DirectoryReference, InlineReference, InlineReferenceKind, QuoteNote, QuoteRef,
-    SessionQuoteSource, SessionReference, SessionReferenceKind, extract_room_session_references,
-    extract_session_references, render_directory_references, render_quotes,
-    render_session_references,
+    SessionQuoteSource, SessionReference, SessionReferenceKind, StageContextRef,
+    extract_room_session_references, extract_session_references, render_directory_references,
+    render_quotes, render_session_references, render_stage_context,
 };
 pub use selections::{Selections, validate_selections};
 pub use sources::{
@@ -113,6 +113,8 @@ pub struct MessageInput {
     pub directory_references: Option<Vec<DirectoryReference>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inline_references: Option<Vec<InlineReference>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_context: Option<StageContextRef>,
 }
 
 impl MessageInput {
@@ -208,6 +210,7 @@ impl From<String> for MessageInput {
             quotes: None,
             directory_references: None,
             inline_references: None,
+            stage_context: None,
         }
     }
 }

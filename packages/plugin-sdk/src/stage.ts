@@ -64,12 +64,23 @@ export interface StageSearchItem {
   readonly route: StageRoute;
 }
 
+export interface StagePromptFile {
+  readonly name: string;
+  readonly mime: string;
+  readonly data: Uint8Array;
+}
+
 export interface StageHandle<Element = unknown> {
   setTabMeta(meta: StageTabMeta): void;
   open(target: StageRoute | string): boolean;
   openRawFile?(fileTarget: unknown): boolean;
   close(): void;
-  prompt(input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' }): boolean;
+  prompt(input: {
+    text?: string;
+    quotes?: QuoteRef[];
+    files?: readonly StagePromptFile[];
+    mode: 'insert' | 'send';
+  }): boolean;
   openOverlay(render: (close: () => void) => Element): () => void;
   publishActiveContext(ctx: StageActiveContext | null): void;
 }

@@ -331,7 +331,12 @@ pub(crate) const REFS: &[(&str, Option<&str>, &str, &[&str])] = &[
             "load",
         ],
     ),
-    ("VideoRef", Some("ViewRef"), "A `<Video>`'s ref.", &["seek"]),
+    (
+        "VideoRef",
+        Some("ViewRef"),
+        "A `<Video>`'s ref.",
+        &["seek", "captureFrame"],
+    ),
     (
         "NativeComponentRef",
         Some("ViewRef"),

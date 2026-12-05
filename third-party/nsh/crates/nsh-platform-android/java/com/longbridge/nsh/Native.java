@@ -106,6 +106,7 @@ final class Native {
     static final int OPEN_APP_SETTINGS = 94;
     static final int BACK_PROGRESS = 95;
     static final int SCROLL_INTENT = 96;
+    static final int FRAME_CAPTURE = 97;
 
     /**
      * Draws the SVG {@code bytes} for a view {@code maxPx} pixels on its longer side, with its shorter side that long

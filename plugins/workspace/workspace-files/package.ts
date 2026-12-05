@@ -40,6 +40,38 @@ export default localizePackage({
       },
       contributions: {
         workspace: { kind: 'view', contract: 'maka.workspace.preview' },
+        terminals: {
+          kind: 'stage',
+          title: { fallback: 'Terminal' },
+          icon: 'terminal',
+          order: 20,
+          singleton: true,
+          launchpad: true,
+        },
+        'agent-terminals': {
+          kind: 'stage',
+          title: { fallback: 'Agent terminals' },
+          icon: 'app',
+          order: 30,
+          singleton: true,
+          launchpad: true,
+        },
+        changes: {
+          kind: 'stage',
+          title: localizedTitle('Changes'),
+          icon: 'diff',
+          order: 40,
+          singleton: true,
+          launchpad: true,
+        },
+        files: {
+          kind: 'stage',
+          title: localizedTitle('Files'),
+          icon: 'folder',
+          order: 50,
+          singleton: true,
+          launchpad: true,
+        },
         'show-changes': {
           kind: 'command',
           title: localizedTitle('Changes'),

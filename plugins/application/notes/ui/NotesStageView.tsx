@@ -170,8 +170,12 @@ export function NotesStageView(props: {
   let lastWikiKeyCount = -1;
   let switchSeq = 0;
 
-  const quoteToSession = (quote: QuoteRef, mode: 'insert' | 'send' = 'insert') => {
-    stageProps.stage.prompt({ quotes: [quote], mode });
+  const quoteToSession = (
+    quote: QuoteRef,
+    mode: 'insert' | 'send' = 'insert',
+    files?: readonly { readonly name: string; readonly mime: string; readonly data: Uint8Array }[],
+  ) => {
+    stageProps.stage.prompt({ quotes: [quote], ...(files?.length ? { files } : {}), mode });
   };
 
   const currentTitle = computed(() => {
@@ -270,15 +274,56 @@ export function NotesStageView(props: {
 
   const editorConfig = buildNotesEditorConfig({
     video: {
-      quoteVideo: ({ src, time, duration, markers }) => {
+      quoteVideo: ({ src, time, duration, markers, frame }) => {
         const ts = formatTimestamp(time);
+        const safeTs = ts.replace(/:/g, '-');
         const markerSummary = markers.length
           ? `\nMarkers: ${markers.map((m) => `@${formatTimestamp(m.time)} ${m.label}`).join(', ')}`
           : '';
-        quoteToSession({
-          label: `Video @${ts}`,
-          text: `Video: ${src}\nTimestamp: @${ts}${duration ? ` / ${formatTimestamp(duration)}` : ''}${markerSummary}`,
-        });
+        const frameInfo = frame
+          ? `\nFrame attached: video-frame-${safeTs}.png (${Math.round(frame.width)}×${Math.round(frame.height)})`
+          : '';
+        quoteToSession(
+          {
+            label: `Video @${ts}`,
+            text: `Video: ${src}\nTimestamp: @${ts}${duration ? ` / ${formatTimestamp(duration)}` : ''}${frameInfo}${markerSummary}`,
+          },
+          'insert',
+          frame
+            ? [
+                {
+                  name: `video-frame-${safeTs}.png`,
+                  mime: 'image/png',
+                  data: frame.bytes,
+                },
+              ]
+            : undefined,
+        );
+      },
+      insertFrameImage: async ({ time, dataBase64 }, insertAfterPos) => {
+        const ts = formatTimestamp(time);
+        const safeTs = ts.replace(/:/g, '-');
+        const filename = `video-frame-${safeTs}.png`;
+        try {
+          const stored = await store.storeAsset('image/png', dataBase64, filename);
+          const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
+          runtimeDataToAssetUri.set(displayUri, stored.uri);
+          const imageBlock = {
+            type: 'paragraph',
+            content: [{ type: 'image', attrs: { src: displayUri, alt: `Frame @${ts}` } }],
+          };
+          if (typeof insertAfterPos === 'number') {
+            editor.run(
+              command('insertContentAt', { position: insertAfterPos, content: imageBlock }),
+            );
+          } else {
+            editor.run(command('setImage', { src: displayUri, alt: `Frame @${ts}` }));
+          }
+        } catch (reason) {
+          saveError.set(
+            reason instanceof Error ? reason.message : 'Unable to save captured video frame.',
+          );
+        }
       },
     },
     codeRef: {
@@ -804,25 +849,61 @@ export function NotesStageView(props: {
   };
 
   const handleFileUris = (uris: readonly string[]) => {
-    for (const raw of uris) {
-      const uri = raw.trim();
-      if (!uri) continue;
-      if (VIDEO_EXT_RE.test(uri)) {
-        editor.run(
-          insertContent({
-            type: 'makaVideo',
-            attrs: {
-              src: uri,
-              title: uri.split('/').at(-1) ?? 'Video',
-              poster: '',
-              markersJson: '[]',
-            },
-          }),
-        );
-      } else if (IMAGE_EXT_RE.test(uri)) {
-        editor.run(command('setImage', { src: uri }));
+    void (async () => {
+      for (const raw of uris) {
+        const uri = raw.trim();
+        if (!uri) continue;
+        const isLocal =
+          uri.startsWith('file://') || uri.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(uri);
+        if (VIDEO_EXT_RE.test(uri)) {
+          let src = uri;
+          if (isLocal) {
+            try {
+              const imported = await store.importAsset(uri);
+              src = imported.uri;
+            } catch (reason) {
+              saveError.set(
+                reason instanceof Error ? reason.message : 'Unable to import dropped video asset.',
+              );
+              continue;
+            }
+          }
+          editor.run(
+            insertContent({
+              type: 'makaVideo',
+              attrs: {
+                src,
+                title: decodeURIComponent(uri.split(/[\\/]/).at(-1) ?? 'Video'),
+                poster: '',
+                markersJson: '[]',
+              },
+            }),
+          );
+        } else if (IMAGE_EXT_RE.test(uri)) {
+          if (isLocal) {
+            try {
+              const imported = await store.importAsset(uri);
+              const displayUri = await store.resolveAssetDataUri(imported.uri);
+              if (displayUri) {
+                runtimeDataToAssetUri.set(displayUri, imported.uri);
+                editor.run(
+                  command('setImage', {
+                    src: displayUri,
+                    alt: decodeURIComponent(uri.split(/[\\/]/).at(-1) ?? 'image'),
+                  }),
+                );
+              }
+            } catch (reason) {
+              saveError.set(
+                reason instanceof Error ? reason.message : 'Unable to import dropped image asset.',
+              );
+            }
+          } else {
+            editor.run(command('setImage', { src: uri }));
+          }
+        }
       }
-    }
+    })();
   };
 
   const bytesToBase64 = (bytes: Uint8Array): string => {

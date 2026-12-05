@@ -36,11 +36,14 @@ use windows::{
         Graphics::{
             Direct2D::{
                 Common::{
-                    D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED, D2D1_FIGURE_END_CLOSED,
-                    D2D1_PIXEL_FORMAT,
+                    D2D_SIZE_U, D2D1_ALPHA_MODE_IGNORE, D2D1_FIGURE_BEGIN_FILLED,
+                    D2D1_FIGURE_END_CLOSED, D2D1_PIXEL_FORMAT,
                 },
-                D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1, D2D1_DRAW_TEXT_OPTIONS_NONE,
-                D2D1_ELLIPSE, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_ROUNDED_RECT, ID2D1Bitmap1,
+                D2D1_BITMAP_OPTIONS_CANNOT_DRAW, D2D1_BITMAP_OPTIONS_CPU_READ,
+                D2D1_BITMAP_OPTIONS_NONE, D2D1_BITMAP_PROPERTIES1,
+                D2D1_DEVICE_CONTEXT_OPTIONS_NONE, D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ELLIPSE,
+                D2D1_INTERPOLATION_MODE_LINEAR, D2D1_MAP_OPTIONS_READ, D2D1_ROUNDED_RECT,
+                ID2D1Bitmap1,
             },
             Direct3D11::{
                 D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_TEXTURE2D_DESC,
@@ -320,6 +323,84 @@ impl VideoItem {
             // SAFETY: a call on a live engine.
             let _ = unsafe { engine.SetCurrentTime(seconds.max(0.0)) };
         }
+    }
+
+    pub(crate) fn capture_frame(
+        self: &Rc<Self>,
+        surface: &Rc<Surface>,
+        request: &str,
+        time: Option<f64>,
+    ) {
+        let emit_err = |msg: &str| {
+            let req = request.to_owned();
+            let msg = msg.to_owned();
+            self.emitter.emit(EventKind::FrameCapture, || {
+                EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    ("error", PayloadValue::Str(msg)),
+                ])
+            });
+        };
+        let Some(engine) = self.engine.borrow().clone() else {
+            emit_err("video player is not ready");
+            return;
+        };
+        if let Some(secs) = time {
+            // SAFETY: live media engine.
+            let _ = unsafe { engine.SetCurrentTime(secs.max(0.0)) };
+        }
+        let needs_transfer = self.frame.borrow().as_ref().is_none_or(|f| !f.filled);
+        if needs_transfer || time.is_some() {
+            let _ = self.transfer(&engine);
+        }
+        let Some((bitmap, (w, h))) = self
+            .frame
+            .borrow()
+            .as_ref()
+            .filter(|f| f.filled && f.size.0 > 0 && f.size.1 > 0)
+            .map(|f| (f.bitmap.clone(), f.size))
+        else {
+            emit_err("no decoded video frame available yet");
+            return;
+        };
+        let pixels = match read_video_bitmap(&bitmap, (w, h)) {
+            Ok(pixels) => pixels,
+            Err(err) => {
+                emit_err(&err);
+                return;
+            }
+        };
+        let mut control = None;
+        surface.control(|c| control = Some(c.clone()));
+        let Some(control) = control else {
+            return;
+        };
+        let id = self.id;
+        let req = request.to_owned();
+        let encode_and_send = move || {
+            let payload = match crate::canvas::offscreen::encode_bgra_png(&pixels, w, h) {
+                Ok(png) => EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    (
+                        "uri",
+                        PayloadValue::Str(nsh_core::platform::clipboard::data_uri(
+                            "image/png",
+                            &png,
+                        )),
+                    ),
+                    ("width", PayloadValue::Number(f64::from(w))),
+                    ("height", PayloadValue::Number(f64::from(h))),
+                ]),
+                Err(err) => EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    ("error", PayloadValue::Str(err)),
+                ]),
+            };
+            control.dispatch_event(id, EventKind::FrameCapture, payload);
+        };
+        let _ = std::thread::Builder::new()
+            .name("nsh-video-frame".into())
+            .spawn(encode_and_send);
     }
 
     fn set_buffering(&self, buffering: bool) {
@@ -1011,6 +1092,56 @@ fn make_frame(gfx: &gfx::Gfx, size: (u32, u32), generation: u64) -> Result<Frame
             generation,
             filled: false,
         })
+    }
+}
+
+/// Copies a video frame's Direct2D bitmap into packed opaque straight-BGRA bytes.
+fn read_video_bitmap(
+    bitmap: &ID2D1Bitmap1,
+    (w, h): (u32, u32),
+) -> std::result::Result<Vec<u8>, String> {
+    let gfx = gfx::get().map_err(|e| format!("graphics device unavailable: {e}"))?;
+    let props = D2D1_BITMAP_PROPERTIES1 {
+        pixelFormat: D2D1_PIXEL_FORMAT {
+            format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            alphaMode: D2D1_ALPHA_MODE_IGNORE,
+        },
+        dpiX: 96.0,
+        dpiY: 96.0,
+        bitmapOptions: D2D1_BITMAP_OPTIONS_CPU_READ | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+        colorContext: std::mem::ManuallyDrop::new(None),
+    };
+    let size = D2D_SIZE_U {
+        width: w,
+        height: h,
+    };
+    // SAFETY: COM calls on live objects belonging to this UI thread's device.
+    unsafe {
+        let dc = gfx
+            .device
+            .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
+            .map_err(|e| format!("failed to create D2D context: {e}"))?;
+        let cpu = dc
+            .CreateBitmap(size, None, 0, &props)
+            .map_err(|e| format!("failed to allocate staging bitmap: {e}"))?;
+        cpu.CopyFromBitmap(None, bitmap, None)
+            .map_err(|e| format!("failed to copy video frame: {e}"))?;
+        let mapped = cpu
+            .Map(D2D1_MAP_OPTIONS_READ)
+            .map_err(|e| format!("failed to map video frame: {e}"))?;
+        let row = (w as usize) * 4;
+        let pitch = mapped.pitch as usize;
+        let mut data = Vec::with_capacity(row * (h as usize));
+        for y in 0..(h as usize) {
+            let src = std::slice::from_raw_parts(mapped.bits.add(y * pitch), row);
+            data.extend_from_slice(src);
+        }
+        let _ = cpu.Unmap();
+        // D2D1_ALPHA_MODE_IGNORE does not guarantee alpha bytes are 255.
+        for px in data.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        Ok(data)
     }
 }
 

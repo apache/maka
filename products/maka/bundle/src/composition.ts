@@ -577,7 +577,17 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
     notes: expose(
       'gateway',
       'notes',
-      ['list', 'read', 'readAsset', 'create', 'edit', 'delete', 'storeAsset', 'watch'],
+      [
+        'list',
+        'read',
+        'readAsset',
+        'create',
+        'edit',
+        'delete',
+        'storeAsset',
+        'importAsset',
+        'watch',
+      ],
       true,
     ),
   });

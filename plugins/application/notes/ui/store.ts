@@ -267,6 +267,13 @@ export function createPersonalNotesStore(host: Host) {
     return out;
   };
 
+  const importAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
+    const attempt = await host.settingsMutation('notes', 'importAsset', { path });
+    const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
+    if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
+    return out;
+  };
+
   const resolveAssetDataUri = async (uri: string): Promise<string | null> => {
     if (!uri.startsWith('note-asset://')) return uri;
     const cached = assetDataUriCache.get(uri);
@@ -307,6 +314,7 @@ export function createPersonalNotesStore(host: Host) {
     setNoteStatus,
     deleteNote,
     storeAsset,
+    importAsset,
     resolveAssetDataUri,
     searchPersonal,
   };

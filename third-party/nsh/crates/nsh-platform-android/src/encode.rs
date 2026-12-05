@@ -634,6 +634,11 @@ pub(crate) fn encode(batch: MountBatch, web_generation: u64) -> Encoded {
                         e.int(10);
                         e.float(seconds as f32);
                     }
+                    Command::CaptureFrame { request, time } => {
+                        e.int(70);
+                        e.string(request);
+                        e.float(time.map_or(-1.0, |t| t as f32));
+                    }
                     Command::StatusBar(c) => {
                         e.int(11);
                         e.int(match c.style {

@@ -284,48 +284,56 @@ export function StageLaunchpad(props: {
   };
 
   const newCards = () => {
-    const builtIn: {
-      id: string;
-      icon: Parameters<typeof Icon>[0]['name'];
-      label: string;
-      action: () => void;
-    }[] = [
+    const declared = (props.runtime?.stages() ?? [])
+      .filter((item) => item.declaration.kind === 'stage' && item.declaration.launchpad)
+      .slice()
+      .sort((a, b) => {
+        const ao = a.declaration.kind === 'stage' ? (a.declaration.order ?? 100) : 100;
+        const bo = b.declaration.kind === 'stage' ? (b.declaration.order ?? 100) : 100;
+        return ao - bo;
+      });
+    if (declared.length > 0) {
+      return declared.map((item) => {
+        const label =
+          item.instance.package?.id === 'maka.agent.workspace-files' && item.id === 'terminals'
+            ? tr('Terminal')
+            : item.instance.package?.id === 'maka.agent.workspace-files' &&
+                item.id === 'agent-terminals'
+              ? tr('Agent terminals')
+              : item.declaration.kind === 'stage'
+                ? displayText(item.declaration.title)
+                : item.id;
+        return {
+          id: `stage:${item.key}`,
+          icon: resolveStageCardIcon(
+            item.declaration.kind === 'stage' ? item.declaration.icon : null,
+          ),
+          label,
+          action: () => props.openPluginStage?.(item),
+        };
+      });
+    }
+    return [
       {
         id: 'terminal',
-        icon: 'terminal',
+        icon: 'terminal' as const,
         label: tr('Terminal'),
         action: props.openTerminals,
       },
       {
         id: 'agent-terminals',
-        icon: 'app',
+        icon: 'app' as const,
         label: tr('Agent terminals'),
         action: props.openAgentTerminals,
       },
       {
         id: 'changes',
-        icon: 'diff',
+        icon: 'diff' as const,
         label: tr('Changes'),
         action: () => props.openChanges(),
       },
-      {
-        id: 'files',
-        icon: 'folder',
-        label: tr('Files'),
-        action: props.openFiles,
-      },
+      { id: 'files', icon: 'folder' as const, label: tr('Files'), action: props.openFiles },
     ];
-    const pluginCards = (props.runtime?.stages() ?? [])
-      .filter((item) => item.declaration.kind === 'stage' && item.declaration.launchpad)
-      .map((item) => ({
-        id: `stage:${item.key}`,
-        icon: resolveStageCardIcon(
-          item.declaration.kind === 'stage' ? item.declaration.icon : null,
-        ),
-        label: item.declaration.kind === 'stage' ? displayText(item.declaration.title) : item.id,
-        action: () => props.openPluginStage?.(item),
-      }));
-    return [...pluginCards, ...builtIn];
   };
 
   const hasSuggestions = () => pulls().length > 0 || worktrees().length > 1;

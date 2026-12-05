@@ -136,6 +136,38 @@ export function activate(context: UiContext<UiHost, JSX.Element>): UiActivation<
           );
         },
       },
+      terminals: {
+        kind: 'stage',
+        render: () => (
+          <HostProvider value={host}>
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
+          </HostProvider>
+        ),
+      },
+      'agent-terminals': {
+        kind: 'stage',
+        render: () => (
+          <HostProvider value={host}>
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
+          </HostProvider>
+        ),
+      },
+      changes: {
+        kind: 'stage',
+        render: () => (
+          <HostProvider value={host}>
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
+          </HostProvider>
+        ),
+      },
+      files: {
+        kind: 'stage',
+        render: () => (
+          <HostProvider value={host}>
+            <ResourcePane resources={resources} docked={input()?.docked ?? true} />
+          </HostProvider>
+        ),
+      },
       'show-changes': {
         kind: 'command',
         run(cmdCtx: UiCommandContext) {

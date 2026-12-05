@@ -249,6 +249,38 @@ export function buildWebUiCatalog() {
         },
         contributions: {
           workspace: { kind: 'view', contract: 'maka.workspace.preview' },
+          terminals: {
+            kind: 'stage',
+            title: text('Terminal'),
+            icon: 'terminal',
+            order: 20,
+            singleton: true,
+            launchpad: true,
+          },
+          'agent-terminals': {
+            kind: 'stage',
+            title: text('Agent terminals'),
+            icon: 'app',
+            order: 30,
+            singleton: true,
+            launchpad: true,
+          },
+          changes: {
+            kind: 'stage',
+            title: text('Changes'),
+            icon: 'diff',
+            order: 40,
+            singleton: true,
+            launchpad: true,
+          },
+          files: {
+            kind: 'stage',
+            title: text('Files'),
+            icon: 'folder',
+            order: 50,
+            singleton: true,
+            launchpad: true,
+          },
           'show-changes': {
             kind: 'command',
             title: text('Changes'),

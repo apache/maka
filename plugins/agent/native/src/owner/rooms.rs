@@ -667,6 +667,7 @@ impl Owner {
         }
         let mut content: MessageInput = input.message.clone().into();
         content.attachments = attachment_refs;
+        content.stage_context = input.stage_context.clone();
 
         let replied = match &input.reply_to {
             Some(id) => Some(
@@ -887,6 +888,7 @@ impl Owner {
                     message: forwarded.text.clone(),
                     attachments: Vec::new(),
                     quotes: Vec::new(),
+                    stage_context: input.stage_context.clone(),
                     backend: None,
                     delivery: Some(delivery),
                     expected_run_id: None,

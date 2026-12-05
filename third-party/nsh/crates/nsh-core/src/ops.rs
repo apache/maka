@@ -283,6 +283,7 @@ events! {
     OpenAppSettings = "onOpenAppSettings" as "": "A [`Command::OpenAppSettings`] request finished (root only; payload: `id`, `opened`: whether the system opened the app's page in its settings; [`crate::mobile::open_app_settings`]; never reaches a listener).",
     BackProgress = "onBackProgress" as "": "A step of the system's back gesture that no modal takes, while the app listens (root only; Android 14 and later; payload: [`BackProgressEvent::payload`], `phase`, `progress` and `edge`).",
     ScrollIntent = "onScrollIntent": "The user requested scrolling before the offset changes (payload: `intent`: `\"start\"`, `\"end\"` or `\"scroll\"`, optional signed main-axis `delta` on macOS wheel and end-edge trackpad input; programmatic scrolling does not emit it).",
+    FrameCapture = "onFrameCapture": "A [`Command::CaptureFrame`] request finished on a `<Video>` (payload: `request`, plus `uri`, `width`, `height` on success or `error` on failure).",
 }
 
 /// What an input holds, for the system's autofill and suggestions
@@ -2976,6 +2977,14 @@ pub enum Command {
     Load(WebLoad),
     /// Seek a video to a time in seconds.
     Seek(f64),
+    /// Capture a PNG frame of a video (at `time` seconds when given, else the
+    /// current playback position); replies with [`EventKind::FrameCapture`].
+    CaptureFrame {
+        /// Caller-chosen tag echoed back on [`EventKind::FrameCapture`].
+        request: String,
+        /// Time in seconds, or `None` for the current playback position.
+        time: Option<f64>,
+    },
     /// Scroll a list to an item (resolved by the core into `ScrollTo`).
     ScrollToIndex {
         /// The item.

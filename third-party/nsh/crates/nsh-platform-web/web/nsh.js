@@ -8234,6 +8234,49 @@ class Player {
         if (ended && el._paused === false && !video.loop) this.playVideo(el, video);
         break;
       }
+      case "captureFrame": {
+        const request = String(args[0] ?? "");
+        const targetTime = typeof args[1] === "number" && Number.isFinite(args[1]) ? Math.max(0, args[1]) : null;
+        const video = el?._video;
+        if (!video) {
+          this.event(id, "onFrameCapture", { request, error: "video player is not ready" });
+          break;
+        }
+        const drawNow = () => {
+          const width = video.videoWidth || 0;
+          const height = video.videoHeight || 0;
+          if (width <= 0 || height <= 0) {
+            this.event(id, "onFrameCapture", { request, error: "no decoded video frame available yet" });
+            return;
+          }
+          try {
+            const canvas = document.createElement("canvas");
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) {
+              this.event(id, "onFrameCapture", { request, error: "2D canvas context unavailable" });
+              return;
+            }
+            ctx.drawImage(video, 0, 0, width, height);
+            const uri = canvas.toDataURL("image/png");
+            this.event(id, "onFrameCapture", { request, uri, width, height });
+          } catch (err) {
+            this.event(id, "onFrameCapture", { request, error: err instanceof Error ? err.message : String(err) });
+          }
+        };
+        if (targetTime !== null && Math.abs((video.currentTime || 0) - targetTime) > 0.05) {
+          const onSeeked = () => {
+            video.removeEventListener("seeked", onSeeked);
+            drawNow();
+          };
+          video.addEventListener("seeked", onSeeked, { once: true });
+          video.currentTime = targetTime;
+        } else {
+          drawNow();
+        }
+        break;
+      }
       case "notificationPermission": this.notificationPermission(args[0], args[1]); break;
       case "showNotification": this.showNotification(args[0], args[1], args[2], args[3], args[4]); break;
       case "closeNotification": this.notifications?.get(args[0])?.close(); break;

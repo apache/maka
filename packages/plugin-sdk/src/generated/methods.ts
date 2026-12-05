@@ -7227,6 +7227,21 @@ export interface ServiceMethods {
             kind: 'not_found';
           };
     };
+    importAsset: {
+      mode: 'mutation';
+      input: {
+        /**
+         * Local file path or file:// URI dropped by the user into a note.
+         */
+        path: string;
+      };
+      output: {
+        id: string;
+        uri: string;
+        mimeType: string;
+        byteLength: number;
+      };
+    };
     list: {
       mode: 'query';
       input: {

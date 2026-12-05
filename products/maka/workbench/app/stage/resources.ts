@@ -32,6 +32,7 @@ import type {
   ResourceUpdate,
   StageActiveContext,
   StageOpenOptions,
+  StagePromptFile,
   StageRoute,
   StageTabMeta,
   UiContributionRef,
@@ -138,7 +139,12 @@ export function createResources(
     directory(sessionId: string): string | undefined;
     prompt?(
       sessionId: string,
-      input: { text?: string; quotes?: QuoteRef[]; mode: 'insert' | 'send' },
+      input: {
+        text?: string;
+        quotes?: QuoteRef[];
+        files?: readonly StagePromptFile[];
+        mode: 'insert' | 'send';
+      },
     ): boolean;
     canPrompt?(): boolean;
     report(reason: unknown): void;
@@ -358,6 +364,24 @@ export function createResources(
     if (contribution.declaration.kind !== 'stage') return false;
     const targetSession = resolveSessionForStage(stageOptions?.sessionId);
     if (!targetSession) return false;
+    if (contribution.instance.package?.id === 'maka.agent.workspace-files') {
+      if (contribution.id === 'terminals') {
+        inventory({ sessionId: targetSession, kind: 'terminals' });
+        return true;
+      }
+      if (contribution.id === 'agent-terminals') {
+        inventory({ sessionId: targetSession, kind: 'agent-terminals' });
+        return true;
+      }
+      if (contribution.id === 'changes') {
+        openChanges({ sessionId: targetSession });
+        return true;
+      }
+      if (contribution.id === 'files') {
+        openFiles({ sessionId: targetSession });
+        return true;
+      }
+    }
     const singleton = Boolean(contribution.declaration.singleton);
     const tabKey = singleton ? contribution.id : (stageOptions?.tabKey ?? contribution.id);
     const identity = JSON.stringify(['stage', contribution.instance.path, contribution.id, tabKey]);
@@ -853,7 +877,7 @@ export function createResources(
 
   const deliverPrompt = (
     sessionId: string,
-    payload: string | { text?: string; quotes?: QuoteRef[] },
+    payload: string | { text?: string; quotes?: QuoteRef[]; files?: readonly StagePromptFile[] },
     mode: 'insert' | 'send',
   ): boolean => {
     if (!options.prompt) return false;
@@ -1290,39 +1314,37 @@ export function createResources(
   };
 }
 /**
- * Build a lightweight QuoteRef pointer when the user has an active text selection inside the
- * visible Stage tab. Unselected documents do not inject visible quote cards into unrelated turns.
+ * Build a silent, prefix-cache-safe per-turn stageContext wire payload for agent.send.
+ * Recorded on that turn's MessageInput (never in system_prompt and never rendered as a visible
+ * quote bubble), so both Conversations and Rooms stay aware of the active Stage document with
+ * zero KV prefix invalidation and zero chat-stream noise.
  */
-export function stageActiveContextQuote(
-  ctx: StageActiveContext | null | undefined,
-  promptText: string,
-  existingQuotes: readonly QuoteRef[],
-): QuoteRef | null {
-  if (!ctx || !promptText.trim()) return null;
-  const excerpt = ctx.selection?.trim().slice(0, 320);
-  if (!excerpt) return null;
-  const uri = ctx.uri?.trim();
-  const title = ctx.title.trim();
-  if (!uri && !title) return null;
-  if (
-    existingQuotes.some((q) => {
-      const hay = `${q.label ?? ''} ${q.text}`;
-      return (uri && hay.includes(uri)) || (title && q.label?.includes(title));
-    })
-  ) {
-    return null;
-  }
-  const meta = [
-    uri ? `URI: ${uri}` : null,
-    ctx.scope ? `Scope: ${ctx.scope}` : null,
-    ctx.revision !== undefined ? `Revision: ${ctx.revision}` : null,
-  ]
-    .filter(Boolean)
-    .join(' · ');
-  const text = meta ? `${meta}\n\n${excerpt}` : excerpt;
+export function buildStageContextPayload(ctx: StageActiveContext | null | undefined):
+  | {
+      kind: string;
+      title: string;
+      uri?: string;
+      scope?: string;
+      revision?: string;
+      selection?: string;
+    }
+  | undefined {
+  if (!ctx) return undefined;
+  const kind = ctx.kind.trim().slice(0, 64);
+  const title = ctx.title.trim().slice(0, 256);
+  if (!kind || !title) return undefined;
+  const uri = ctx.uri?.trim().slice(0, 512) || undefined;
+  const scope = ctx.scope?.trim().slice(0, 64) || undefined;
+  const revision =
+    ctx.revision !== undefined ? String(ctx.revision).trim().slice(0, 128) || undefined : undefined;
+  const selection = ctx.selection?.trim().slice(0, 2000) || undefined;
   return {
-    label: `Active Stage · ${title || uri}`,
-    text,
+    kind,
+    title,
+    ...(uri ? { uri } : {}),
+    ...(scope ? { scope } : {}),
+    ...(revision ? { revision } : {}),
+    ...(selection ? { selection } : {}),
   };
 }
 

@@ -162,7 +162,11 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             ))
         || (endpoint == "authentication" && method == "loginCredential")
         || (endpoint == "web" && matches!(method, "save" | "saveKey" | "deleteKey" | "checkKey"))
-        || (endpoint == "notes" && matches!(method, "create" | "edit" | "delete" | "storeAsset"))
+        || (endpoint == "notes"
+            && matches!(
+                method,
+                "create" | "edit" | "delete" | "storeAsset" | "importAsset"
+            ))
 }
 fn settings_owner(operation: &Operation, owner: &ServiceOwner) -> bool {
     operation.draft.is_none()

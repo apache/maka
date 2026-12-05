@@ -43,6 +43,7 @@ import type {
   AgentSessionChanged,
   AgentWorkspaceSelection,
   HistoryPosition,
+  StageActiveContext,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import type { RoomDirectory } from '../../../../packages/plugin-sdk/src/workbench-views.js';
 import { createBrowsing } from './browsing';
@@ -265,6 +266,7 @@ export function createRoomWorkspace(options: {
   agentSession(): string | null;
   active(): boolean;
   visible(): boolean;
+  activeStageContext?(): StageActiveContext | null;
   browser(): BrowserHeader;
   inspecting?(): string | null;
   closeNavigation(): void;
@@ -823,6 +825,7 @@ export function createRoomWorkspace(options: {
               browser={options.browser}
               inspecting={options.inspecting}
               workspacePath={() => known().get(id())?.workspace.path}
+              activeStageContext={options.activeStageContext}
               directory={options.directory}
               roomMenuItems={(extra) =>
                 known().has(id()) ? roomActions(known().get(id())!, extra) : extra
@@ -1089,6 +1092,7 @@ export function RoomTimeline(props: {
   inspecting?(): string | null;
   roomMenuItems?(extra?: JSX.Element): JSX.Element;
   workspacePath?(): string | undefined;
+  activeStageContext?(): StageActiveContext | null;
   name(id: string): string;
   resolveNames(ids: string[]): Promise<void>;
   rememberParticipants?(items: readonly AgentRoomMember[]): void;
@@ -1834,6 +1838,7 @@ export function RoomTimeline(props: {
       <RoomComposer
         sessionId={props.sessionId}
         workspacePath={props.workspacePath}
+        activeStageContext={props.activeStageContext}
         members={members}
         waitingMembers={waitingMembers}
         streamError={error}

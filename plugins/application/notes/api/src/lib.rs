@@ -170,6 +170,14 @@ pub struct StoreAssetInput {
     pub filename: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesImportAssetInput")]
+pub struct ImportAssetInput {
+    /// Local file path or file:// URI dropped by the user into a note.
+    pub path: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NotesStoreAssetOutput")]
@@ -250,6 +258,10 @@ pub fn contract() -> Contract {
         (
             "storeAsset".into(),
             method::<StoreAssetInput, StoreAssetOutput>(MethodMode::Mutation),
+        ),
+        (
+            "importAsset".into(),
+            method::<ImportAssetInput, StoreAssetOutput>(MethodMode::Mutation),
         ),
         (
             "watch".into(),
