@@ -1448,13 +1448,14 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
         return WorktreeGitState::Dirty;
     }
 
-    // Read-only index check: `git status` can return empty output even when tracked files
-    // carry uncommitted edits if `skip-worktree` ('S') or `assume-unchanged` (lowercase tag)
-    // is set. Fail closed as Unknown without modifying the user's index flags.
+    // Read-only index check: `git status` can return empty output even when uncommitted
+    // local files exist if `skip-worktree` ('S') / `assume-unchanged` (lowercase tag) is set
+    // or if a gitlink submodule (mode `160000`) holds gitignored local files.
+    // Fail closed as Unknown without modifying the user's index.
     let Ok(index_output) = std::process::Command::new("git")
         .arg("-C")
         .arg(worktree_dir)
-        .args(["ls-files", "-v", "-z"])
+        .args(["ls-files", "-v", "-s", "-z"])
         .output()
     else {
         return WorktreeGitState::Unknown;
@@ -1462,12 +1463,20 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
     if !index_output.status.success() {
         return WorktreeGitState::Unknown;
     }
-    let has_hidden_index_flag = index_output
+    let has_unsafe_index_entry = index_output
         .stdout
         .split(|&b| b == 0)
         .filter(|entry| !entry.is_empty())
-        .any(|entry| entry.first() != Some(&b'H'));
-    if has_hidden_index_flag {
+        .any(|entry| {
+            let Some(tab_pos) = entry.iter().position(|&b| b == b'\t') else {
+                return true;
+            };
+            let mut fields = entry[..tab_pos].split(|&b| b == b' ');
+            let tag = fields.next();
+            let mode = fields.next();
+            tag != Some(b"H".as_slice()) || mode.is_none() || mode == Some(b"160000".as_slice())
+        });
+    if has_unsafe_index_entry {
         WorktreeGitState::Unknown
     } else {
         WorktreeGitState::Clean
@@ -1475,8 +1484,9 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
 }
 
 fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, WorktreeGitState, bool) {
-    if !worktree_dir.is_dir() {
-        return (None, WorktreeGitState::Clean, false);
+    let git_state = inspect_worktree_dirtiness(worktree_dir);
+    if !fs::symlink_metadata(worktree_dir).is_ok_and(|meta| meta.file_type().is_dir()) {
+        return (None, git_state, false);
     }
     let branch = std::process::Command::new("git")
         .arg("-C")
@@ -1487,8 +1497,6 @@ fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, WorktreeG
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty());
-
-    let git_state = inspect_worktree_dirtiness(worktree_dir);
 
     let git_dir_path = std::process::Command::new("git")
         .arg("-C")
@@ -3030,6 +3038,143 @@ mod tests {
         assert_eq!(manual_res.removed_items, 2);
         assert!(!wt_root.join(&skip_wt_id).exists());
         assert!(!wt_root.join(&assume_wt_id).exists());
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reclaim_safe_preserves_submodule_gitignored_files_and_non_dir_checkout_matches_list() {
+        let (dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let wt_root = root_path.join("subagent-worktrees");
+
+        // 1. Create a real submodule repo + parent repo + linked orphan worktree with committed submodule `lib`.
+        let sub_repo = dir.path().join("sub-lib-repo");
+        init_git_repo(&sub_repo);
+        fs::write(sub_repo.join(".gitignore"), ".env.local\n").unwrap();
+        for args in [
+            vec!["add", ".gitignore"],
+            vec!["commit", "-m", "ignore local env"],
+        ] {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&sub_repo)
+                .args(&args)
+                .status()
+                .unwrap();
+            assert!(status.success());
+        }
+
+        let parent_repo = dir.path().join("parent-sub-repo");
+        init_git_repo(&parent_repo);
+
+        let sub_wt_id = "4".repeat(64);
+        let sub_checkout = wt_root.join(&sub_wt_id).join("worktree");
+        fs::create_dir_all(wt_root.join(&sub_wt_id)).unwrap();
+        let add_wt = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&parent_repo)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "maka-sub-wt",
+                sub_checkout.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap();
+        assert!(add_wt.success());
+
+        let add_sub = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&sub_checkout)
+            .args([
+                "-c",
+                "protocol.file.allow=always",
+                "submodule",
+                "add",
+                sub_repo.to_str().unwrap(),
+                "lib",
+            ])
+            .status()
+            .unwrap();
+        assert!(add_sub.success());
+        let commit_sub = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&sub_checkout)
+            .args(["commit", "-m", "add lib submodule"])
+            .status()
+            .unwrap();
+        assert!(commit_sub.success());
+
+        // Put a gitignored .env.local inside the submodule (parent `git status` is empty!).
+        fs::write(
+            sub_checkout.join("lib/.env.local"),
+            "API_KEY=submodule-secret\n",
+        )
+        .unwrap();
+
+        // 2. Create an orphan allocation whose `worktree` entry is a regular file (not a directory).
+        let file_wt_id = "5".repeat(64);
+        fs::create_dir_all(wt_root.join(&file_wt_id)).unwrap();
+        fs::write(wt_root.join(&file_wt_id).join("worktree"), b"not-a-dir").unwrap();
+
+        // Both MUST appear as Unknown in the worktrees listing (matching deletion boundary!).
+        let wt_page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        let by_id: HashMap<&str, &WorktreeItem> =
+            wt_page.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        assert_eq!(
+            by_id[sub_wt_id.as_str()].git_state,
+            WorktreeGitState::Unknown
+        );
+        assert_eq!(
+            by_id[file_wt_id.as_str()].git_state,
+            WorktreeGitState::Unknown
+        );
+        assert_eq!(wt_page.clean_reclaimable_bytes, 0);
+
+        // ReclaimSafe { CleanWorktrees } MUST preserve lib/.env.local and the non-dir worktree!
+        let safe_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "reclaim_safe",
+                        "targets": ["clean_worktrees"]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(safe_res.removed_items, 0);
+        assert_eq!(
+            fs::read_to_string(sub_checkout.join("lib/.env.local")).unwrap(),
+            "API_KEY=submodule-secret\n"
+        );
+        assert!(wt_root.join(&file_wt_id).join("worktree").is_file());
+
+        // Explicit per-ID allowDirtyIds removes both (since list now reports Unknown so UI sends allowDirtyIds).
+        let manual_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&sub_wt_id, &file_wt_id],
+                        "allowDirtyIds": [&sub_wt_id, &file_wt_id]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manual_res.removed_items, 2);
+        assert!(!wt_root.join(&sub_wt_id).exists());
+        assert!(!wt_root.join(&file_wt_id).exists());
 
         store.close().await.unwrap();
     }
