@@ -225,6 +225,7 @@ pub(crate) fn run_wsl(
         exits,
         mut folders,
         mut text_sizes,
+        mut font_weights,
     } = requests;
     runtime.spawn(async move {
         while let Some(call) = folders.recv().await {
@@ -234,6 +235,11 @@ pub(crate) fn run_wsl(
     runtime.spawn(async move {
         while let Some(scale) = text_sizes.recv().await {
             with_running_view(move |view| view.set_font_scale(Some(scale)));
+        }
+    });
+    runtime.spawn(async move {
+        while let Some(offset) = font_weights.recv().await {
+            with_running_view(move |view| view.set_font_weight_offset(Some(offset)));
         }
     });
     let reloading = config
@@ -497,6 +503,7 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
         mut exits,
         mut folders,
         mut text_sizes,
+        mut font_weights,
     } = requests;
     runtime.spawn(async move {
         if exits.recv().await.is_some() {
@@ -511,6 +518,11 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
     runtime.spawn(async move {
         while let Some(scale) = text_sizes.recv().await {
             with_running_view(move |view| view.set_font_scale(Some(scale)));
+        }
+    });
+    runtime.spawn(async move {
+        while let Some(offset) = font_weights.recv().await {
+            with_running_view(move |view| view.set_font_weight_offset(Some(offset)));
         }
     });
 }

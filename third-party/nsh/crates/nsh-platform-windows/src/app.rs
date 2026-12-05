@@ -605,6 +605,17 @@ impl AppView {
         crate::system::host_environment_changed(&self.surface);
     }
 
+    /// The embedding app's text weight offset (-200..=200; 0 is the default):
+    /// every text and input is laid out again with each span's weight shifted
+    /// and clamped to 100..=900, at once and for every app loaded later.
+    /// `None` resets to the default (0).
+    pub fn set_font_weight_offset(&self, offset: Option<i16>) {
+        let mut host = self.surface.host_environment.get();
+        host.font_weight_offset = offset;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
     /// The embedding app's theme overrides: a theme file of shadcn/ui's
     /// (`{ "cssVars": { "theme": { … }, "light": { … }, "dark": { … } } }`,
     /// values as CSS writes them, as `nsh.json`'s `"theme"`), whose tokens

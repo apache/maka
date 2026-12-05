@@ -450,6 +450,8 @@ pub struct Environment {
     pub color_scheme: ColorScheme,
     /// Preferred text size relative to the default (1.0).
     pub font_scale: f32,
+    /// Preferred text weight offset relative to each style's weight (-200..=200; 0 is the default).
+    pub font_weight_offset: i16,
     /// The user's language is written right to left.
     pub rtl: bool,
     /// The user asked for less motion (iOS Reduce Motion, Android's
@@ -660,6 +662,7 @@ impl Default for Environment {
             keyboard_duration: 250.0,
             color_scheme: ColorScheme::Light,
             font_scale: 1.0,
+            font_weight_offset: 0,
             rtl: false,
             reduce_motion: false,
             pixel_ratio: 1.0,
@@ -710,6 +713,9 @@ pub struct HostEnvironment {
     /// The text size in place of the user's ([`Environment::font_scale`]);
     /// values that are not finite and positive count as `None`.
     pub font_scale: Option<f32>,
+    /// The text weight offset in place of the default ([`Environment::font_weight_offset`]),
+    /// clamped to -200..=200.
+    pub font_weight_offset: Option<i16>,
 }
 
 impl HostEnvironment {
@@ -721,6 +727,9 @@ impl HostEnvironment {
         }
         if let Some(scale) = self.font_scale.filter(|s| s.is_finite() && *s > 0.0) {
             env.font_scale = scale;
+        }
+        if let Some(offset) = self.font_weight_offset {
+            env.font_weight_offset = offset.clamp(-200, 200);
         }
     }
 }
@@ -2150,15 +2159,23 @@ mod tests {
         HostEnvironment {
             locale: Some(zh),
             font_scale: Some(f32::NAN),
+            font_weight_offset: Some(-500),
         }
         .apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (zh, 1.25));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (zh, 1.25, -200)
+        );
         HostEnvironment {
             locale: None,
             font_scale: Some(1.5),
+            font_weight_offset: Some(500),
         }
         .apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (zh, 1.5));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (zh, 1.5, 200)
+        );
     }
 
     #[test]
@@ -2186,7 +2203,7 @@ mod tests {
         env.locale_settings.languages = system;
         HostEnvironment {
             locale: Some(ja),
-            font_scale: None,
+            ..HostEnvironment::default()
         }
         .apply(&mut env);
         assert_eq!(

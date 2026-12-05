@@ -3409,6 +3409,7 @@ fn locale_and_font_scale_follow_the_environment() {
     nsh_engine::HostEnvironment {
         locale: nsh_engine::Locale::parse("de-DE"),
         font_scale: Some(1.5),
+        ..nsh_engine::HostEnvironment::default()
     }
     .apply(&mut environment);
     engine.control().set_environment(environment);

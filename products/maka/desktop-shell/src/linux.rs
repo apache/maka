@@ -245,6 +245,7 @@ fn carry_out(
         mut exits,
         mut folders,
         mut text_sizes,
+        mut font_weights,
     } = requests;
     let context = glib::MainContext::default();
     let weak = window.downgrade();
@@ -288,6 +289,15 @@ fn carry_out(
                 return;
             };
             view.set_font_scale(Some(scale));
+        }
+    });
+    let weak = Rc::downgrade(view);
+    context.spawn_local(async move {
+        while let Some(offset) = font_weights.recv().await {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            view.set_font_weight_offset(Some(offset));
         }
     });
 }
