@@ -934,7 +934,7 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="bot" color={C.secondary} />
+            <Icon name="bot" color={botSelected() ? C.text : C.secondary} filled={botSelected()} />
             <Text style={selectedNavText(botSelected())}>{tr('Maka Bot')}</Text>
           </Button>
           <Each of={shownBotWorkers()} key={(worker) => worker.id}>
@@ -1040,7 +1040,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             }
             disabledStyle={controlDisabledStyle}
           >
-            <Icon name="activity" color={C.secondary} />
+            <Icon
+              name="activity"
+              color={automationsSelected() ? C.text : C.secondary}
+              filled={automationsSelected()}
+            />
             <Text style={{ ...selectedNavText(automationsSelected()), flex: 1 }}>
               {tr('Automations')}
             </Text>
@@ -1114,7 +1118,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             selectedStyle={{ backgroundColor: C.raised }}
             focusStyle={controlFocusStyle()}
           >
-            <Icon name="inbox" color={C.secondary} />
+            <Icon
+              name="inbox"
+              color={browser.filter() === 'needs_you' ? C.text : C.secondary}
+              filled={browser.filter() === 'needs_you'}
+            />
             <Text style={{ ...selectedNavText(browser.filter() === 'needs_you'), flex: 1 }}>
               {tr('Waiting for you')}
             </Text>
@@ -2243,7 +2251,11 @@ export function WorkspaceBrowser(props: WorkspaceBrowserProps) {
             surface="subtle"
             focusStyle={quietFocusStyle()}
           >
-            <Icon name="archive" color={C.secondary} />
+            <Icon
+              name="archive"
+              color={browser.filter() === 'archived' ? C.accentText : C.muted}
+              filled={browser.filter() === 'archived'}
+            />
           </Button>
         </If>
         <SidebarUpdateButton />

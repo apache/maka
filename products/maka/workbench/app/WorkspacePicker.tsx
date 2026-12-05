@@ -602,7 +602,7 @@ export function WorkspacePicker(props: {
                     focusVisibleStyle={{ backgroundColor: stateLayer('hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
-                    <Icon name="folder" color={C.muted} />
+                    <Icon name="folder" color={C.secondary} />
                     <Text
                       style={[
                         { flex: 1, color: C.text, fontSize: fontSizes.secondary },
