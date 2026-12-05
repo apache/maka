@@ -54,7 +54,7 @@ mount(() => {
       localFolderPicker,
       async revealWorkspaceFile(sessionId, path) {
         if (state().kind !== 'binary') throw new Error('agent_reveal_missing');
-        status.set(sessionId + ':' + path.bytesBase64);
+        status.set(sessionId + ':' + ('bytesBase64' in path ? path.bytesBase64 : path.absolute));
         state.set({ kind: 'unsupported', fileKind: 'directory' });
       },
     } satisfies Pick<Host, 'localFolderPicker' | 'revealWorkspaceFile'>;

@@ -33,6 +33,7 @@ import {
   svgToDataUri,
 } from './lib/contentDigest';
 import { collectCapturedFile } from './lib/fileCapture';
+import { parseMarkdownLink } from './lib/markdownLink';
 import {
   SessionOperationStore,
   stageWebIntake,
@@ -91,31 +92,7 @@ const STORAGE_TOKEN_KEY = 'maka.web.token';
 const STORAGE_RECENT_MODEL_KEY = 'maka.web.recentModel';
 const STORAGE_RECENT_WORKSPACES_KEY = 'maka.web.recentWorkspaces';
 
-export function parseMarkdownLink(target: string):
-  | { kind: 'attachment'; id: string }
-  | { kind: 'remote'; uri: string }
-  | {
-      kind: 'disk';
-      pathBytes: number[];
-      line: number | null;
-      endLine: number | null;
-      column: number | null;
-    } {
-  const trimmed = target.trim();
-  if (trimmed.startsWith('attachment:')) {
-    return { kind: 'attachment', id: trimmed.slice('attachment:'.length) };
-  }
-  if (/^https?:\/\//i.test(trimmed)) {
-    return { kind: 'remote', uri: trimmed };
-  }
-  return {
-    kind: 'disk',
-    pathBytes: Array.from(new TextEncoder().encode(trimmed)),
-    line: null,
-    endLine: null,
-    column: null,
-  };
-}
+export { parseMarkdownLink };
 
 const TOOL_IMAGE_PREFIX = 'asset:/tool-image/';
 const ATTACHMENT_IMAGE_PREFIX = 'asset:/attachment-image/';

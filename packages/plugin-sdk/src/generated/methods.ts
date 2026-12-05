@@ -1834,6 +1834,14 @@ export type AgentRequestSystemPermissionOutput_SystemPermissionGrant =
   | 'accessibility'
   | 'screen_recording';
 /**
+ * A file selected for reading. Only workspace paths are accepted by editing APIs.
+ */
+export type AgentResolveRevealTargetInput_FileReadPath =
+  | AgentResolveRevealTargetInput_WorkspacePath
+  | {
+      absolute: string;
+    };
+/**
  * Session sandbox policy. Full access disables isolation and permits Computer Use
  * without additional application, browser or audio consent.
  */
@@ -5404,6 +5412,11 @@ export interface ServiceMethods {
         sessionId: string;
         path: AgentReadFileInput_FileReadPath;
         expectedVersion?: string | null;
+        /**
+         * When true (e.g. inline Markdown image rendering), stop after sniffing the
+         * header if the file is not a supported image instead of buffering and streaming text.
+         */
+        imageOnly?: boolean;
       };
       output: AgentReadFileOutput_AgentFileReadPart | null;
     };
@@ -5531,7 +5544,7 @@ export interface ServiceMethods {
       mode: 'query';
       input: {
         sessionId: string;
-        path: Runtime.WorkspacePath;
+        path: AgentResolveRevealTargetInput_FileReadPath;
       };
       output: string;
     };
@@ -8404,6 +8417,9 @@ export interface AgentReconcileMemoriesInput_ModelSelection {
 export interface AgentRequestSystemPermissionOutput_AgentSystemPermissionState {
   grant: AgentRequestSystemPermissionOutput_SystemPermissionGrant;
   effective: boolean;
+}
+export interface AgentResolveRevealTargetInput_WorkspacePath {
+  bytesBase64: string;
 }
 export interface AgentRestoreSessionCheckpointInput_AgentHistoryCheckpointRead {
   sessionId: string;

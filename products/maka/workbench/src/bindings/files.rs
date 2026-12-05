@@ -314,6 +314,7 @@ mod tests {
                 bytes_base64: STANDARD.encode(b"preview.txt"),
             }),
             expected_version: None,
+            image_only: false,
         };
         for text in [
             String::new(),

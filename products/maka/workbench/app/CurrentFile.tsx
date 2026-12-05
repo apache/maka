@@ -101,7 +101,11 @@ import {
   textTooltip,
   fontSizes,
 } from './ui';
-import type { WorkspaceFileAnchor, WorkspaceFileTarget } from './workspaceFileState';
+import {
+  isWorkspacePath,
+  type WorkspaceFileAnchor,
+  type WorkspaceFileTarget,
+} from './workspaceFileState';
 
 // Rich Markdown mounts every paragraph. Larger documents open in the virtualized source editor.
 const AUTO_FORMAT_MARKDOWN_BYTES = 2 * 1024 * 1024;
@@ -116,6 +120,8 @@ type FileState =
 
 export type CurrentFileModel = {
   target: WorkspaceFileTarget;
+  readOnly: boolean;
+  externalPath?: string;
   anchor(): WorkspaceFileAnchor | undefined;
   setAnchor(anchor?: WorkspaceFileAnchor): void;
   state(): FileState;
@@ -131,6 +137,7 @@ export type CurrentFileModel = {
   activate(): void;
   suspend(): void;
   reveal?: () => Promise<void>;
+  openInDefaultApp?: () => Promise<void>;
   refresh(): void;
   dispose(): void;
 };
@@ -174,6 +181,8 @@ const close = async (resource: { stream: { close(): Promise<void> } | null } | n
 };
 
 export function createCurrentFile(host: Host, target: WorkspaceFileTarget): CurrentFileModel {
+  const externalPath = isWorkspacePath(target.path) ? undefined : target.path.absolute;
+  const isExternal = externalPath !== undefined;
   const state = signal<FileState>({ kind: 'idle' });
   const buffer = signal<FileBuffer | null>(null);
   const saving = signal(false);
@@ -191,7 +200,8 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
   let watching: Watching | null = null;
   let reading: Reading | null = null;
   const ownsWatch = (watch: Watching) => alive && active && watching === watch;
-  const ownsRead = (read: Reading, watch: Watching) => ownsWatch(watch) && reading === read;
+  const ownsRead = (read: Reading, watch: Watching | null) =>
+    alive && active && reading === read && (watch === null || watching === watch);
   const stopRead = () => {
     const previous = reading;
     reading = null;
@@ -213,11 +223,11 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       previous: captured(state()),
     });
   };
-  const read = (watch: Watching) => {
-    if (!ownsWatch(watch) || !watch.ready) return;
+  const read = (watch: Watching | null) => {
+    if (watch ? !ownsWatch(watch) || !watch.ready : !alive || !active) return;
     const previous = reading;
     const request: Reading = { stream: null };
-    const changes = watch.changes;
+    const changes = watch?.changes ?? 0;
     reading = request;
     state.set({ kind: 'loading', previous: captured(state()) });
     void (async () => {
@@ -250,7 +260,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
         } else if (b && !saving() && (result.kind !== 'text' || result.version !== b.version)) {
           saveError.set(message('File changed on disk.'));
         }
-        stale.set(watch.changes !== changes || result.kind === 'changed');
+        stale.set((watch !== null && watch.changes !== changes) || result.kind === 'changed');
         state.set(result);
       } finally {
         await close(request);
@@ -323,6 +333,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     })().catch((reason) => failWatch(watch, reason));
   };
   const write = async (b: FileBuffer) => {
+    if (!isWorkspacePath(target.path)) return true;
     try {
       const { reply } = await host.saveFile(
         { sessionId: target.sessionId, path: target.path, expectedVersion: b.version },
@@ -350,12 +361,18 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     if (state().kind === 'loading') state.set(previous ?? { kind: 'idle' });
     if (previous) stale.set(true);
   };
+  const localDesktop = host.localFolderPicker && platform.idiom === 'desktop';
   const model: CurrentFileModel = {
     target,
+    readOnly: isExternal,
+    externalPath,
     anchor,
-    reveal:
-      host.localFolderPicker && platform.idiom === 'desktop'
-        ? () => host.revealWorkspaceFile(target.sessionId, target.path)
+    reveal: localDesktop
+      ? () => host.revealWorkspaceFile(target.sessionId, target.path)
+      : undefined,
+    openInDefaultApp:
+      localDesktop && host.openWorkspaceFile
+        ? () => host.openWorkspaceFile!(target.sessionId, target.path)
         : undefined,
     setAnchor(next) {
       anchor.set(next);
@@ -367,6 +384,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     saveError,
     revision,
     edit(text) {
+      if (isExternal) return;
       let b = buffer();
       if (!b) {
         const view = captured(state());
@@ -378,6 +396,7 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
       buffer.set({ ...b, text });
     },
     async save() {
+      if (isExternal) return true;
       if (pendingSave) return (await pendingSave) && model.save();
       const b = buffer();
       if (!b || !dirty()) return true;
@@ -400,12 +419,14 @@ export function createCurrentFile(host: Host, target: WorkspaceFileTarget): Curr
     activate() {
       if (!alive || active) return;
       active = true;
-      startWatch();
+      if (isExternal) read(null);
+      else startWatch();
     },
     suspend,
     refresh() {
       if (!alive || !active) return;
-      if (watching?.ready) read(watching);
+      if (isExternal) read(null);
+      else if (watching?.ready) read(watching);
       else startWatch();
     },
     dispose() {
@@ -522,6 +543,14 @@ export function CurrentFile(props: {
   const emptyReveal = () => {
     const value = model.state();
     return (
+      value.kind === 'binary' ||
+      (value.kind === 'unsupported' &&
+        (value.fileKind === 'directory' || (model.readOnly && value.fileKind === 'symlink')))
+    );
+  };
+  const emptyOpenDefault = () => {
+    const value = model.state();
+    return (
       value.kind === 'binary' || (value.kind === 'unsupported' && value.fileKind === 'directory')
     );
   };
@@ -534,10 +563,17 @@ export function CurrentFile(props: {
   return (
     <View style={{ flex: 1, minHeight: 0, gap: 6 }}>
       <If
-        when={model.reveal && (model.state().kind === 'image' || model.state().kind === 'changed')}
+        when={
+          (model.externalPath || model.reveal || model.openInDefaultApp) &&
+          (model.state().kind === 'image' || model.state().kind === 'changed')
+        }
       >
-        <View style={{ flexDirection: 'row', justifyContent: 'flex-end' }}>
+        <View
+          style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
+        >
+          <ExternalPathLabel path={model.externalPath} />
           <RevealFile model={model} />
+          <OpenExternalFile model={model} />
         </View>
       </If>
       <If when={!readable()}>
@@ -587,8 +623,34 @@ export function CurrentFile(props: {
                 >
                   {emptyMessage()}
                 </Text>
-                <If when={emptyReveal()}>
-                  <RevealFile model={model} primary />
+                <If when={Boolean(model.externalPath)}>
+                  <Text
+                    style={{
+                      ...codeTextStyle,
+                      fontSize: fontSizes.caption,
+                      color: C.muted,
+                      textAlign: 'center',
+                    }}
+                  >
+                    {model.externalPath!}
+                  </Text>
+                </If>
+                <If when={emptyReveal() || emptyOpenDefault()}>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      flexWrap: 'wrap',
+                      justifyContent: 'center',
+                      gap: 8,
+                    }}
+                  >
+                    <If when={emptyReveal()}>
+                      <RevealFile model={model} primary />
+                    </If>
+                    <If when={emptyOpenDefault()}>
+                      <OpenExternalFile model={model} primary />
+                    </If>
+                  </View>
                 </If>
                 <If when={view()?.kind === 'changed' && model.state().kind !== 'loading'}>
                   <RetryCurrentFile model={model} />
@@ -707,6 +769,27 @@ function FileAction(props: {
   );
 }
 
+function ExternalPathLabel(props: { path?: string }) {
+  if (!props.path) return null;
+  const fullPath = props.path;
+  return (
+    <Text
+      tooltip={textTooltip(() => fullPath)}
+      style={{
+        ...codeTextStyle,
+        fontSize: fontSizes.caption,
+        color: C.muted,
+        flex: 1,
+        minWidth: 0,
+        numberOfLines: 1,
+        textOverflow: 'ellipsis',
+      }}
+    >
+      {fullPath}
+    </Text>
+  );
+}
+
 function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
   const reveal = props.model.reveal;
   if (!reveal) return null;
@@ -728,6 +811,28 @@ function RevealFile(props: { model: CurrentFileModel; primary?: boolean }) {
             id: 'current-file.reveal',
             tone: 'danger',
             message: renderText(errorText(reason, 'Could not reveal this item.')),
+          });
+        }
+      }, null)}
+    />
+  );
+}
+
+function OpenExternalFile(props: { model: CurrentFileModel; primary?: boolean }) {
+  const open = props.model.openInDefaultApp;
+  if (!open) return null;
+  return (
+    <FileAction
+      label={tr('Open in default app')}
+      icon={props.primary ? undefined : 'arrow'}
+      onPress={inputAction(async () => {
+        try {
+          await open();
+        } catch (reason) {
+          toast.show({
+            id: 'current-file.open',
+            tone: 'danger',
+            message: renderText(errorText(reason, 'Could not open this item.')),
           });
         }
       }, null)}
@@ -773,7 +878,7 @@ function SourceEditorView(props: {
     clearTimeout(hoverTimer);
   });
 
-  if (desktopAvailable && platform.idiom !== 'terminal') {
+  if (!model.readOnly && desktopAvailable && platform.idiom !== 'terminal') {
     cleanup(
       currentWindow().on('focusChange', ({ focused }) => {
         if (!focused) void model.save();
@@ -802,10 +907,11 @@ function SourceEditorView(props: {
 
   const fileNotes = computed<ReviewNote[]>(() => {
     const store = props.navigation?.store;
-    if (!store) return [];
+    const targetPath = model.target.path;
+    if (!store || !isWorkspacePath(targetPath)) return [];
     return store
       .notes(model.target.sessionId)
-      .filter((n) => n.path.bytesBase64 === model.target.path.bytesBase64 && n.area === undefined);
+      .filter((n) => n.path.bytesBase64 === targetPath.bytesBase64 && n.area === undefined);
   });
 
   const decorations = computed<EditorDecoration[]>(() => {
@@ -890,7 +996,9 @@ function SourceEditorView(props: {
 
   effect(() => {
     if (!containerFocused() || hasOpenModalSurface()) return;
-    cleanup(keymap.bind('mod+s', () => void model.save(), { when: 'always', overFocused: true }));
+    if (!model.readOnly) {
+      cleanup(keymap.bind('mod+s', () => void model.save(), { when: 'always', overFocused: true }));
+    }
     cleanup(keymap.bind('mod+f', () => void openFind(), { when: 'always', overFocused: true }));
     cleanup(
       keymap.bind('shift+f12', () => {
@@ -903,17 +1011,23 @@ function SourceEditorView(props: {
       return keymap.bind('escape', () => closeFind(), { when: 'always' });
   });
 
-  const buildNoteInput = (draft: FileDraftNote, comment: string) => ({
-    ...(draft.editId ? { id: draft.editId } : {}),
-    sessionId: model.target.sessionId,
-    path: model.target.path,
-    pathLabel: model.target.title,
-    side: 'new' as const,
-    startLine: draft.startLine,
-    endLine: draft.endLine,
-    excerpt: extractExcerpt(draft.startLine, draft.endLine),
-    comment,
-  });
+  const buildNoteInput = (draft: FileDraftNote, comment: string) => {
+    const targetPath = model.target.path;
+    if (!isWorkspacePath(targetPath)) {
+      throw new Error('Review notes are only supported for workspace files.');
+    }
+    return {
+      ...(draft.editId ? { id: draft.editId } : {}),
+      sessionId: model.target.sessionId,
+      path: targetPath,
+      pathLabel: model.target.title,
+      side: 'new' as const,
+      startLine: draft.startLine,
+      endLine: draft.endLine,
+      excerpt: extractExcerpt(draft.startLine, draft.endLine),
+      comment,
+    };
+  };
 
   const statusNotice = () =>
     props.navigation ? props.navigation.store.statusMessage(model.target.sessionId) : '';
@@ -953,8 +1067,10 @@ function SourceEditorView(props: {
       <View
         style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}
       >
+        <ExternalPathLabel path={model.externalPath} />
         <If when={model.state().kind === 'text'}>
           <RevealFile model={model} />
+          <OpenExternalFile model={model} />
         </If>
         <If when={markdown}>
           <FileAction
@@ -1228,22 +1344,39 @@ function SourceEditorView(props: {
 
       <Each of={formatted() ? [model.revision()] : []} key={(revision) => revision}>
         {() => (
-          <MarkdownFileEditor
-            renderDiagram={(source) => <MermaidView editable source={() => source} />}
-            initialValue={fullText()}
-            linkColor={C.accentText}
-            accessibilityLabel={tr('Markdown document')}
-            styles={{
-              root: { ...bodyTextStyle, color: C.text },
-              content: { padding: 12 },
-              caret: { backgroundColor: C.text },
-              nodes: { paragraph: bodyTextStyle },
-            }}
-            style={{ flex: 1, minHeight: 0 }}
-            onChange={({ value }) => model.edit(value)}
-            onSave={() => void model.save()}
-            onFind={() => void openFind()}
-          />
+          <If
+            when={!model.readOnly}
+            else={
+              <Scroll style={{ flex: 1, minHeight: 0 }}>
+                <View style={{ padding: 12 }}>
+                  <TextView
+                    markdown={fullText()}
+                    styles={{
+                      root: { ...bodyTextStyle, color: C.text },
+                      paragraph: bodyTextStyle,
+                    }}
+                  />
+                </View>
+              </Scroll>
+            }
+          >
+            <MarkdownFileEditor
+              renderDiagram={(source) => <MermaidView editable source={() => source} />}
+              initialValue={fullText()}
+              linkColor={C.accentText}
+              accessibilityLabel={tr('Markdown document')}
+              styles={{
+                root: { ...bodyTextStyle, color: C.text },
+                content: { padding: 12 },
+                caret: { backgroundColor: C.text },
+                nodes: { paragraph: bodyTextStyle },
+              }}
+              style={{ flex: 1, minHeight: 0 }}
+              onChange={({ value }) => model.edit(value)}
+              onSave={() => void model.save()}
+              onFind={() => void openFind()}
+            />
+          </If>
         )}
       </Each>
       <If when={!formatted()}>
@@ -1267,9 +1400,14 @@ function SourceEditorView(props: {
                   editorRef = node;
                   if (node && model.anchor()) applyAnchor(model.anchor());
                 }}
+                readOnly={model.readOnly}
                 value={fullText().replace(/\r\n?/g, '\n')}
-                onChange={({ value }) => model.edit(sourceLineEndings(fullText(), value))}
-                onBlur={() => void model.save()}
+                onChange={({ value }) => {
+                  if (!model.readOnly) model.edit(sourceLineEndings(fullText(), value));
+                }}
+                onBlur={() => {
+                  if (!model.readOnly) void model.save();
+                }}
                 language={model.target.title}
                 lineNumbers
                 folding
