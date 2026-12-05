@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, cleanup, signal, Text, View, type ViewRef } from 'nsh';
+import { Canvas, cleanup, computed, signal, Text, View, type ViewRef } from 'nsh';
 import {
   composerToolbar,
   createToolbarDragController,
@@ -179,12 +179,14 @@ export function ComposerToolbarSettings() {
     });
   };
 
+  const canReset = computed(() => !isDefaultComposerToolbarLayout(composerToolbar.layout()));
+
   return (
     <SettingsAnchor id="composer">
       <SettingsSection
         title={tr('Composer')}
         trailing={
-          <If when={!isDefaultComposerToolbarLayout(composerToolbar.layout())}>
+          canReset() ? (
             <SettingsButton
               label={tr('Reset')}
               tone="quiet"
@@ -193,7 +195,7 @@ export function ComposerToolbarSettings() {
                 composerToolbar.resetLayout();
               }}
             />
-          </If>
+          ) : undefined
         }
       >
         <View
@@ -433,7 +435,9 @@ export function ComposerToolbarSettings() {
         <SettingsAnchor id="role-picker">
           <SettingsSwitch
             label={tr('Role selector')}
-            description={tr('Show the Agent Role selector in the composer toolbar for new conversations.')}
+            description={tr(
+              'Show the Agent Role selector in the composer toolbar for new conversations.',
+            )}
             checked={composerToolbar.rolePicker()}
             onPress={() => composerToolbar.setRolePicker(!composerToolbar.rolePicker())}
           />

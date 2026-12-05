@@ -502,24 +502,15 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
             {
               titleIcon: () => (
                 <If
-                  when={externalAgents.confirmation()}
-                  else={
-                    <If
-                      when={
-                        connections.editor() &&
-                        ['connection', 'advanced', 'model'].includes(connections.page())
-                      }
-                    >
-                      <BrandIcon id={connections.editor()!.provider.identity.name} />
-                    </If>
+                  when={
+                    connections.editor() &&
+                    ['connection', 'advanced', 'model'].includes(connections.page())
                   }
                 >
-                  <BrandIcon agent id={externalAgents.confirmation()!.runtime} />
+                  <BrandIcon id={connections.editor()!.provider.identity.name} />
                 </If>
               ),
               title: () => {
-                if (externalAgents.confirmation()) return externalAgents.title();
-                if (connections.signInConfirmation()) return tr('ChatGPT sign-in');
                 const editor = connections.editor();
                 const model = connections.model();
                 switch (connections.page()) {
@@ -544,19 +535,14 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
                 }
               },
               action: () =>
-                connections.page() === 'connections' &&
-                !connections.signInConfirmation() &&
-                !externalAgents.confirmation()
+                connections.page() === 'connections'
                   ? {
                       label: tr('Add connection'),
                       run: connections.newConnection,
                       disabled: connections.loading() || connections.openingProvider() !== null,
                     }
                   : null,
-              nested: () =>
-                connections.page() !== 'connections' ||
-                !!connections.signInConfirmation() ||
-                !!externalAgents.confirmation(),
+              nested: () => connections.page() !== 'connections',
               navigation: modelsOwner.navigation,
               back: modelsOwner.back,
               revealTarget: (id) => (id === 'external-agents' && openExt.set(true), id),
