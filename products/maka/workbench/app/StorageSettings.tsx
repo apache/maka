@@ -441,7 +441,11 @@ function StorageOverviewView(props: { owner: StorageSettingsOwner }) {
                         color: cat().warning ? C.warning : C.text,
                       }}
                     >
-                      {formatStorageBytes(cat().bytes)}
+                      {data().details.dbstatPending &&
+                      cat().id === 'search_memory' &&
+                      cat().bytes === 0
+                        ? '…'
+                        : formatStorageBytes(cat().bytes)}
                     </Text>
                     <Icon name="right" size={14} color={C.muted} />
                   </View>
@@ -1039,7 +1043,9 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
           description={tr('Derived recall, memory and room search tables')}
           trailing={
             <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
-              {formatStorageBytes(details().searchIndexBytes)}
+              {details().dbstatPending && details().searchIndexBytes === 0
+                ? '…'
+                : formatStorageBytes(details().searchIndexBytes)}
             </Text>
           }
         />
@@ -1050,7 +1056,9 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
           })}
           trailing={
             <Text style={{ ...bodyTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
-              {formatStorageBytes(details().memoryBytes)}
+              {details().dbstatPending && details().memoryBytes === 0
+                ? '…'
+                : formatStorageBytes(details().memoryBytes)}
             </Text>
           }
         />

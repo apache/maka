@@ -158,14 +158,25 @@ export function createStorageSettings(
   let worktreesSeq = 0;
   let checkpointsSeq = 0;
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
+  let dbstatPollTimer: ReturnType<typeof setTimeout> | null = null;
+  let dbstatPollAttempts = 0;
+
+  const clearDbstatPoll = () => {
+    if (dbstatPollTimer) {
+      clearTimeout(dbstatPollTimer);
+      dbstatPollTimer = null;
+    }
+  };
 
   cleanup(() => {
     alive = false;
     if (searchTimer) clearTimeout(searchTimer);
+    clearDbstatPoll();
   });
 
   const loadOverview = async (silent = false) => {
     const seq = ++overviewSeq;
+    clearDbstatPoll();
     if (!silent || !overview()) loading.set(true);
     if (!silent) error.set('');
     try {
@@ -176,6 +187,18 @@ export function createStorageSettings(
         error.set('');
         loading.set(false);
       });
+      if (result.details.dbstatPending) {
+        if (dbstatPollAttempts < 12) {
+          const delayMs = dbstatPollAttempts < 2 ? 750 : 1500;
+          dbstatPollAttempts += 1;
+          dbstatPollTimer = setTimeout(() => {
+            dbstatPollTimer = null;
+            if (alive) void loadOverview(true);
+          }, delayMs);
+        }
+      } else {
+        dbstatPollAttempts = 0;
+      }
     } catch (reason) {
       if (!alive || seq !== overviewSeq) return;
       batch(() => {

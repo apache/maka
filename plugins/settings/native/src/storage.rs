@@ -20,12 +20,12 @@
 //! Host storage overview, drill-down inventories, and safe cleanup orchestration.
 
 use maka_agent_state::storage::{
-    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageBaseline, AgentStorageSummary,
-    SessionStorageEntry, WorktreeAllocationRecord, WorktreeUsageReport,
+    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageSummary, AgentStorageTracker,
+    PersistedAgentSnapshot, SessionStorageEntry, WorktreeAllocationRecord, WorktreeUsageReport,
 };
 use maka_event_log::{
     StoreError,
-    root_store::{DataWriter, QuickDatabaseStorageStats, RootStore},
+    root_store::{DataWriter, QuickDatabaseStorageStats, RootStore, StorageChangesSince},
 };
 use maka_fs_tools::worktree::{Binding, Worktrees, is_valid_id as is_valid_worktree_id};
 use maka_plugin_core::{
@@ -39,6 +39,7 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
+    io::{Read as _, Seek as _, SeekFrom},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, OnceLock},
 };
@@ -48,11 +49,11 @@ const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
 const WORKTREE_CLEANUP_BATCH_SIZE: usize = 64;
 const WORKTREE_SCAN_MAX_THREADS: usize = 8;
 const DISK_CACHE_FILE: &str = ".storage-stats-cache-v1.json";
-const DISK_CACHE_VERSION: u32 = 1;
+const DISK_CACHE_VERSION: u32 = 2;
 /// Databases <= 128 MiB (32,768 * 4 KiB pages) run filtered `dbstat` synchronously (< 20 ms).
 /// Multi-GB databases serve cached `table_bytes` immediately and refresh asynchronously.
 const SYNC_DBSTAT_MAX_PAGES: u64 = 32_768;
-/// Trigger background `dbstat` refresh once database page_count drifts by >= 2% or >= 64 MiB.
+/// Trigger background `dbstat` refresh once total/used/freelist pages drift by >= 2% or >= 64 MiB.
 const DBSTAT_REFRESH_MIN_PAGE_DELTA: u64 = 16_384;
 /// Bound initial uncached cold-open wait for `dbstat` on multi-GB databases so UI never stalls.
 const COLD_DBSTAT_WAIT_MS: u64 = 150;
@@ -74,35 +75,95 @@ impl WorktreeId {
     }
 }
 
+/// Physical file fingerprint of `runtime-rust.sqlite` + `-wal` header/tail (~0.05 ms).
+/// Persisted agent snapshots are trusted across restarts ONLY when this fingerprint
+/// matches bit-for-bit, proving no external process mutated the database while stopped.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+struct DatabaseFileFingerprint {
+    change_counter: u32,
+    db_len: u64,
+    wal_len: u64,
+    wal_tail_sha256: String,
+}
+
+fn read_database_file_fingerprint(root_path: &Path) -> Option<DatabaseFileFingerprint> {
+    let db_path = root_path.join("runtime-rust.sqlite");
+    let mut db_file = fs::File::open(&db_path).ok()?;
+    let db_len = db_file.metadata().ok()?.len();
+    let mut header = [0u8; 28];
+    if db_len >= 28 {
+        db_file.read_exact(&mut header).ok()?;
+    }
+    let change_counter = u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
+
+    let wal_path = root_path.join("runtime-rust.sqlite-wal");
+    let (wal_len, wal_tail_sha256) = match fs::File::open(&wal_path) {
+        Ok(mut wal_file) => {
+            let len = wal_file.metadata().map(|m| m.len()).unwrap_or(0);
+            let mut hasher = Sha256::new();
+            let mut head = [0u8; 32];
+            if len >= 32 && wal_file.read_exact(&mut head).is_ok() {
+                hasher.update(head);
+            }
+            let tail_len = len.min(4096);
+            if tail_len > 0 && wal_file.seek(SeekFrom::End(-(tail_len as i64))).is_ok() {
+                let mut tail = vec![0u8; tail_len as usize];
+                if wal_file.read_exact(&mut tail).is_ok() {
+                    hasher.update(&tail);
+                }
+            }
+            (len, hex::encode(hasher.finalize()))
+        }
+        Err(_) => (0, String::new()),
+    };
+
+    Some(DatabaseFileFingerprint {
+        change_counter,
+        db_len,
+        wal_len,
+        wal_tail_sha256,
+    })
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct PersistedStorageCache {
     version: u32,
     root_id: String,
-    agent_baseline: Option<AgentStorageBaseline>,
+    db_fingerprint: Option<DatabaseFileFingerprint>,
+    agent_snapshot: Option<PersistedAgentSnapshot>,
     dbstat_available: bool,
     dbstat_table_bytes: Option<BTreeMap<String, u64>>,
     dbstat_page_count: u64,
     dbstat_freelist_count: u64,
 }
 
+type DbstatWatchRx = tokio::sync::watch::Receiver<Option<(bool, BTreeMap<String, u64>)>>;
+
 #[derive(Default)]
 struct RootCacheState {
+    invalidation_epoch: u64,
     disk_loaded: bool,
     write_generation: Option<u64>,
     summary: Option<Arc<AgentStorageSummary>>,
-    baseline: Option<AgentStorageBaseline>,
+    tracker_generation: Option<u64>,
+    tracker: Option<AgentStorageTracker>,
+    /// Verified read-only snapshot loaded from disk at startup (valid only while unchanged).
+    persisted_snapshot_generation: Option<u64>,
+    persisted_snapshot: Option<PersistedAgentSnapshot>,
     dbstat_available: bool,
     dbstat_table_bytes: Option<BTreeMap<String, u64>>,
     dbstat_page_count: u64,
     dbstat_freelist_count: u64,
-    dbstat_refreshing: bool,
+    dbstat_inflight: Option<DbstatWatchRx>,
 }
 
 struct RootStorageCache {
     state: Mutex<RootCacheState>,
     agent_refresh_lock: tokio::sync::Mutex<()>,
-    dbstat_refresh_lock: tokio::sync::Mutex<()>,
+    /// Single serialized publisher for disk writes and cleanup invalidations.
+    disk_publish_lock: tokio::sync::Mutex<()>,
 }
 
 impl RootStorageCache {
@@ -110,7 +171,7 @@ impl RootStorageCache {
         Self {
             state: Mutex::new(RootCacheState::default()),
             agent_refresh_lock: tokio::sync::Mutex::new(()),
-            dbstat_refresh_lock: tokio::sync::Mutex::new(()),
+            disk_publish_lock: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -127,78 +188,133 @@ fn cache_for_root(root_id: &str) -> Arc<RootStorageCache> {
         .clone()
 }
 
-fn invalidate_root_cache(root_id: &str, invalidate_dbstat: bool) {
+/// Ordered invalidation: bumps `invalidation_epoch`, clears in-memory state, and removes
+/// the on-disk cache under `disk_publish_lock` so in-flight refreshes cannot overwrite it.
+async fn invalidate_root_cache(root_id: &str, root_path: &Path) {
     let cache = cache_for_root(root_id);
+    let _pub_guard = cache.disk_publish_lock.lock().await;
     if let Ok(mut state) = cache.state.lock() {
+        state.invalidation_epoch = state.invalidation_epoch.saturating_add(1);
         state.write_generation = None;
         state.summary = None;
-        state.baseline = None;
-        if invalidate_dbstat {
-            state.dbstat_page_count = 0;
-            state.dbstat_freelist_count = u64::MAX;
-        }
+        state.tracker_generation = None;
+        state.tracker = None;
+        state.persisted_snapshot_generation = None;
+        state.persisted_snapshot = None;
+        state.dbstat_table_bytes = None;
+        state.dbstat_page_count = 0;
+        state.dbstat_freelist_count = 0;
     }
+    let cache_file = root_path.join(DISK_CACHE_FILE);
+    let _ = tokio::task::spawn_blocking(move || {
+        let _ = fs::remove_file(cache_file);
+    })
+    .await;
 }
 
-fn load_disk_cache(root_path: &Path, root_id: &str) -> Option<PersistedStorageCache> {
+fn load_disk_cache(root_path: &Path, root_id: &str) -> Option<(PersistedStorageCache, bool)> {
     let bytes = fs::read(root_path.join(DISK_CACHE_FILE)).ok()?;
     let parsed: PersistedStorageCache = serde_json::from_slice(&bytes).ok()?;
     if parsed.version != DISK_CACHE_VERSION || parsed.root_id != root_id {
         return None;
     }
-    Some(parsed)
+    let current_fp = read_database_file_fingerprint(root_path);
+    let fingerprint_exact = current_fp.is_some() && parsed.db_fingerprint == current_fp;
+    Some((parsed, fingerprint_exact))
 }
 
-fn persist_disk_cache(root_path: &Path, payload: &PersistedStorageCache) {
-    let Ok(bytes) = serde_json::to_vec(payload) else {
-        return;
+/// Single ordered disk publisher per root: always snapshots the LATEST merged state
+/// (agent + dbstat) under `disk_publish_lock` and verifies `expected_epoch` so older
+/// tasks can never clobber newer dbstat measurements or bypass cleanup invalidations.
+async fn publish_disk_cache(
+    cache: &Arc<RootStorageCache>,
+    root_path: &Path,
+    root_id: &str,
+    expected_epoch: u64,
+) {
+    let _pub_guard = cache.disk_publish_lock.lock().await;
+    let payload_without_fp = {
+        let Ok(state) = cache.state.lock() else {
+            return;
+        };
+        if state.invalidation_epoch != expected_epoch {
+            return;
+        }
+        let agent_snapshot = state
+            .tracker
+            .as_ref()
+            .map(AgentStorageTracker::to_persisted_snapshot)
+            .or_else(|| state.persisted_snapshot.clone());
+        PersistedStorageCache {
+            version: DISK_CACHE_VERSION,
+            root_id: root_id.to_owned(),
+            db_fingerprint: None,
+            agent_snapshot,
+            dbstat_available: state.dbstat_available,
+            dbstat_table_bytes: state.dbstat_table_bytes.clone(),
+            dbstat_page_count: state.dbstat_page_count,
+            dbstat_freelist_count: state.dbstat_freelist_count,
+        }
     };
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = root_path.join(format!(
-        ".storage-stats-cache-v1.tmp.{}.{seq}",
-        std::process::id()
-    ));
-    let dst = root_path.join(DISK_CACHE_FILE);
-    if fs::write(&tmp, bytes).is_ok() {
-        if fs::rename(&tmp, &dst).is_err() {
+
+    let path_owned = root_path.to_owned();
+    let _ = tokio::task::spawn_blocking(move || {
+        let mut payload = payload_without_fp;
+        payload.db_fingerprint = read_database_file_fingerprint(&path_owned);
+        let Ok(bytes) = serde_json::to_vec(&payload) else {
+            return;
+        };
+        static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp = path_owned.join(format!(
+            ".storage-stats-cache-v1.tmp.{}.{seq}",
+            std::process::id()
+        ));
+        let dst = path_owned.join(DISK_CACHE_FILE);
+        if fs::write(&tmp, bytes).is_ok() {
+            if fs::rename(&tmp, &dst).is_err() {
+                let _ = fs::remove_file(&tmp);
+            }
+        } else {
             let _ = fs::remove_file(&tmp);
         }
-    } else {
-        let _ = fs::remove_file(&tmp);
-    }
+    })
+    .await;
 }
 
-fn snapshot_persisted_cache(root_id: &str, state: &RootCacheState) -> PersistedStorageCache {
-    PersistedStorageCache {
-        version: DISK_CACHE_VERSION,
-        root_id: root_id.to_owned(),
-        agent_baseline: state.baseline.clone(),
-        dbstat_available: state.dbstat_available,
-        dbstat_table_bytes: state.dbstat_table_bytes.clone(),
-        dbstat_page_count: state.dbstat_page_count,
-        dbstat_freelist_count: state.dbstat_freelist_count,
-    }
-}
-
-async fn ensure_disk_cache_loaded(cache: &Arc<RootStorageCache>, root_path: &Path, root_id: &str) {
+async fn ensure_disk_cache_loaded(
+    log: &RootStore,
+    cache: &Arc<RootStorageCache>,
+    root_path: &Path,
+    root_id: &str,
+) {
     let already_loaded = cache.state.lock().map(|s| s.disk_loaded).unwrap_or(true);
     if already_loaded {
         return;
     }
+    let gen_before = log.write_generation();
     let path_owned = root_path.to_owned();
     let id_owned = root_id.to_owned();
     let loaded = tokio::task::spawn_blocking(move || load_disk_cache(&path_owned, &id_owned))
         .await
         .ok()
         .flatten();
+    let gen_after = log.write_generation();
     if let Ok(mut state) = cache.state.lock()
         && !state.disk_loaded
     {
         state.disk_loaded = true;
-        if let Some(disk) = loaded {
-            if state.baseline.is_none() {
-                state.baseline = disk.agent_baseline;
+        if let Some((disk, fingerprint_exact)) = loaded {
+            // Only trust persisted agent totals when the physical DB file fingerprint matched
+            // bit-for-bit and no write committed on this Host during load.
+            if fingerprint_exact
+                && gen_before == gen_after
+                && state.tracker.is_none()
+                && state.persisted_snapshot.is_none()
+                && let Some(snap) = disk.agent_snapshot
+            {
+                state.persisted_snapshot = Some(snap);
+                state.persisted_snapshot_generation = Some(gen_before);
             }
             if state.dbstat_table_bytes.is_none() && disk.dbstat_table_bytes.is_some() {
                 state.dbstat_available = disk.dbstat_available;
@@ -210,10 +326,11 @@ async fn ensure_disk_cache_loaded(cache: &Arc<RootStorageCache>, root_path: &Pat
     }
 }
 
-/// Return an up-to-date `AgentStorageSummary` via three fast tiers:
+/// Return an exact, up-to-date `AgentStorageSummary` via three tiers:
 /// - L0 (0.01 ms): exact `RootStore::write_generation()` memory hit
-/// - L1 (~2-5 ms): singleflight O(delta) incremental advance over persisted baseline
-/// - L2 (~2 s on 17 GB): dense flat-array full scan (persisted for future startups)
+/// - L1 (~2-5 ms): exact per-CID differential update driven by SQLite writer `update_hook`,
+///   or verified bit-exact persisted snapshot right after restart
+/// - L2: sparse chunked full scan (memory proportional to occupied ID chunks)
 async fn cached_agent_summary(
     log: &RootStore,
     root_path: &Path,
@@ -226,7 +343,7 @@ async fn cached_agent_summary(
         .to_owned();
     let cache = cache_for_root(&root_id);
 
-    // L0: lock-free generation fast path.
+    // L0: exact generation fast path.
     let gen_before = log.write_generation();
     if let Ok(state) = cache.state.lock()
         && state.write_generation == Some(gen_before)
@@ -238,6 +355,11 @@ async fn cached_agent_summary(
     // Singleflight: coalesce concurrent overview/sessions requests for the same root.
     let _guard = cache.agent_refresh_lock.lock().await;
     let gen_locked = log.write_generation();
+    let start_epoch = cache
+        .state
+        .lock()
+        .map(|s| s.invalidation_epoch)
+        .unwrap_or(0);
     if let Ok(state) = cache.state.lock()
         && state.write_generation == Some(gen_locked)
         && let Some(summary) = state.summary.as_ref()
@@ -245,53 +367,110 @@ async fn cached_agent_summary(
         return Ok(summary.clone());
     }
 
-    ensure_disk_cache_loaded(&cache, root_path, &root_id).await;
+    ensure_disk_cache_loaded(log, &cache, root_path, &root_id).await;
 
-    let existing_baseline = cache.state.lock().ok().and_then(|s| s.baseline.clone());
-    let prev_max_cid = existing_baseline.as_ref().map(|b| b.max_content_id);
-
-    // L1: try O(delta) incremental refresh against existing baseline.
-    let (summary, next_baseline, did_full_scan) = if let Some(baseline) = existing_baseline {
-        match maka_agent_state::storage::refresh_from_baseline(writer, baseline)
-            .await
-            .map_err(|_| "settings_storage_unavailable")?
-        {
-            Some((summary, updated)) => (Arc::new(summary), updated, false),
-            None => {
-                // Deletions / retirements / recompression detected -> fresh dense full scan.
-                let (summary, rebuilt) = maka_agent_state::storage::inspect_with_baseline(writer)
-                    .await
-                    .map_err(|_| "settings_storage_unavailable")?;
-                (Arc::new(summary), rebuilt, true)
-            }
+    // L1a: right after restart, if the physical DB fingerprint matched and zero content/ref
+    // mutations happened since startup, serve directly from the persisted snapshot (~2 ms).
+    let persisted_pair = cache.state.lock().ok().and_then(|s| {
+        if s.tracker.is_none() {
+            s.persisted_snapshot
+                .clone()
+                .zip(s.persisted_snapshot_generation)
+        } else {
+            None
         }
-    } else {
-        // L2: first-ever scan on this root -> dense flat-array full scan.
-        let (summary, rebuilt) = maka_agent_state::storage::inspect_with_baseline(writer)
-            .await
-            .map_err(|_| "settings_storage_unavailable")?;
-        (Arc::new(summary), rebuilt, true)
-    };
-
-    let should_persist = did_full_scan || prev_max_cid != Some(next_baseline.max_content_id);
-    let gen_after = log.write_generation();
-    let persisted_snapshot = if let Ok(mut state) = cache.state.lock() {
-        state.baseline = Some(next_baseline);
-        if gen_after == gen_locked {
+    });
+    if let Some((snapshot, snap_gen)) = persisted_pair
+        && matches!(
+            log.storage_changes_since(snap_gen),
+            StorageChangesSince::Unchanged { .. }
+        )
+    {
+        let summary = Arc::new(
+            maka_agent_state::storage::summary_from_persisted_snapshot(writer, snapshot)
+                .await
+                .map_err(|_| "settings_storage_unavailable")?,
+        );
+        let gen_after = log.write_generation();
+        if gen_after == gen_locked
+            && let Ok(mut state) = cache.state.lock()
+            && state.invalidation_epoch == start_epoch
+        {
             state.write_generation = Some(gen_locked);
             state.summary = Some(summary.clone());
-        } else {
-            state.write_generation = None;
-            state.summary = None;
         }
-        should_persist.then(|| snapshot_persisted_cache(&root_id, &state))
-    } else {
-        None
-    };
+        return Ok(summary);
+    }
 
-    if let Some(payload) = persisted_snapshot {
-        let path_owned = root_path.to_owned();
-        tokio::task::spawn_blocking(move || persist_disk_cache(&path_owned, &payload));
+    // Take existing in-memory tracker out so we can advance it without holding the mutex across SQL.
+    let taken_tracker = cache.state.lock().ok().and_then(|mut s| {
+        let tracker = s.tracker.take()?;
+        let t_gen = s.tracker_generation.take()?;
+        Some((tracker, t_gen))
+    });
+
+    let (summary, updated_tracker, target_gen, applied_delta) =
+        if let Some((tracker, tracker_gen)) = taken_tracker {
+            let changes = log.storage_changes_since(tracker_gen);
+            let current_gen = match &changes {
+                StorageChangesSince::Unchanged { current_generation }
+                | StorageChangesSince::Delta {
+                    current_generation, ..
+                }
+                | StorageChangesSince::RequiresFullRescan { current_generation } => {
+                    *current_generation
+                }
+            };
+            let is_delta = matches!(changes, StorageChangesSince::Delta { .. });
+            match maka_agent_state::storage::refresh_tracker(writer, tracker, changes)
+                .await
+                .map_err(|_| "settings_storage_unavailable")?
+            {
+                Some((summary, next_tracker)) => {
+                    (Arc::new(summary), next_tracker, current_gen, is_delta)
+                }
+                None => {
+                    let gen_scan = log.write_generation();
+                    let (summary, rebuilt) =
+                        maka_agent_state::storage::inspect_with_tracker(writer)
+                            .await
+                            .map_err(|_| "settings_storage_unavailable")?;
+                    (Arc::new(summary), rebuilt, gen_scan, true)
+                }
+            }
+        } else {
+            let gen_scan = log.write_generation();
+            let (summary, rebuilt) = maka_agent_state::storage::inspect_with_tracker(writer)
+                .await
+                .map_err(|_| "settings_storage_unavailable")?;
+            (Arc::new(summary), rebuilt, gen_scan, true)
+        };
+
+    let gen_after = log.write_generation();
+    let mut should_publish = false;
+    if let Ok(mut state) = cache.state.lock()
+        && state.invalidation_epoch == start_epoch
+    {
+        // Only publish tracker/summary if no concurrent write happened during our SQL read;
+        // otherwise return the read summary without caching a mismatched generation.
+        if gen_after == target_gen {
+            state.tracker = Some(updated_tracker);
+            state.tracker_generation = Some(target_gen);
+            state.write_generation = Some(target_gen);
+            state.summary = Some(summary.clone());
+            state.persisted_snapshot = None;
+            state.persisted_snapshot_generation = None;
+            should_publish = applied_delta;
+        }
+    }
+
+    if should_publish {
+        let cache_pub = cache.clone();
+        let path_pub = root_path.to_owned();
+        let id_pub = root_id.clone();
+        tokio::spawn(async move {
+            publish_disk_cache(&cache_pub, &path_pub, &id_pub, start_epoch).await;
+        });
     }
 
     Ok(summary)
@@ -308,50 +487,101 @@ fn should_measure_dbstat_table(name: &str) -> bool {
         || is_conversation_table(name)
 }
 
-async fn refresh_dbstat_now(
-    log: &RootStore,
-    root_path: &Path,
-    root_id: &str,
-    cache: &Arc<RootStorageCache>,
-    page_count: u64,
-    freelist_count: u64,
-) -> Option<(bool, BTreeMap<String, u64>)> {
-    let _guard = cache.dbstat_refresh_lock.lock().await;
-    let res = log
-        .storage_database_table_bytes(should_measure_dbstat_table)
-        .await
-        .ok()?;
-    let (available, table_bytes) = res;
-    let payload = if let Ok(mut state) = cache.state.lock() {
-        state.dbstat_available = available;
-        state.dbstat_table_bytes = Some(table_bytes.clone());
-        state.dbstat_page_count = page_count;
-        state.dbstat_freelist_count = freelist_count;
-        state.dbstat_refreshing = false;
-        Some(snapshot_persisted_cache(root_id, &state))
-    } else {
-        None
-    };
-    if let Some(payload) = payload {
-        let path_owned = root_path.to_owned();
-        let _ =
-            tokio::task::spawn_blocking(move || persist_disk_cache(&path_owned, &payload)).await;
-    }
-    Some((available, table_bytes))
+/// Shared bidirectional drift predicate for both foreground overview and background warmup.
+/// Detects total page growth/shrinkage, freelist growth/shrinkage (e.g. bulk deletes before
+/// VACUUM), and used-page changes so stale table breakdowns never persist indefinitely.
+fn dbstat_needs_refresh(
+    cached_pages: u64,
+    cached_freelist: u64,
+    cur_pages: u64,
+    cur_freelist: u64,
+) -> bool {
+    let threshold = (cached_pages / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
+    let page_delta = cur_pages.abs_diff(cached_pages);
+    let cached_used = cached_pages.saturating_sub(cached_freelist);
+    let cur_used = cur_pages.saturating_sub(cur_freelist);
+    let used_delta = cur_used.abs_diff(cached_used);
+    let freelist_delta = cur_freelist.abs_diff(cached_freelist);
+    page_delta >= threshold
+        || used_delta >= threshold
+        || freelist_delta >= threshold
+        || (cached_freelist > 0 && cur_freelist == 0)
 }
 
+struct ClearDbstatInflight {
+    cache: Arc<RootStorageCache>,
+}
+
+impl Drop for ClearDbstatInflight {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.cache.state.lock() {
+            state.dbstat_inflight = None;
+        }
+    }
+}
+
+/// True singleflight for `dbstat`: at most ONE refresh task runs per root at a time;
+/// concurrent callers (foreground overview or background warmup) join the same watch channel.
+fn start_or_join_dbstat_refresh(
+    log: Arc<RootStore>,
+    root_path: PathBuf,
+    root_id: String,
+    cache: Arc<RootStorageCache>,
+    page_count: u64,
+    freelist_count: u64,
+) -> DbstatWatchRx {
+    let (tx, rx, epoch) = {
+        let mut state = cache.state.lock().expect("dbstat singleflight lock");
+        if let Some(existing) = state.dbstat_inflight.as_ref() {
+            return existing.clone();
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        state.dbstat_inflight = Some(rx.clone());
+        (tx, rx, state.invalidation_epoch)
+    };
+
+    tokio::spawn(async move {
+        let _clear_guard = ClearDbstatInflight {
+            cache: cache.clone(),
+        };
+        let Ok((available, table_bytes)) = log
+            .storage_database_table_bytes(should_measure_dbstat_table)
+            .await
+        else {
+            return;
+        };
+        let mut should_publish = false;
+        if let Ok(mut state) = cache.state.lock()
+            && state.invalidation_epoch == epoch
+        {
+            state.dbstat_available = available;
+            state.dbstat_table_bytes = Some(table_bytes.clone());
+            state.dbstat_page_count = page_count;
+            state.dbstat_freelist_count = freelist_count;
+            should_publish = true;
+        }
+        if should_publish {
+            publish_disk_cache(&cache, &root_path, &root_id, epoch).await;
+        }
+        let _ = tx.send(Some((available, table_bytes)));
+    });
+
+    rx
+}
+
+/// Returns `(dbstat_available, dbstat_pending, table_bytes)`.
 async fn cached_dbstat_table_bytes(
     log: &RootStore,
     bg_log: Option<&Arc<RootStore>>,
     root_path: &Path,
     quick: &QuickDatabaseStorageStats,
-) -> (bool, BTreeMap<String, u64>) {
+) -> (bool, bool, BTreeMap<String, u64>) {
     let Ok(owner) = log.owned_root() else {
-        return (false, BTreeMap::new());
+        return (false, false, BTreeMap::new());
     };
     let root_id = owner.root_id().to_owned();
     let cache = cache_for_root(&root_id);
-    ensure_disk_cache_loaded(&cache, root_path, &root_id).await;
+    ensure_disk_cache_loaded(log, &cache, root_path, &root_id).await;
 
     // Small databases (<= 128 MiB): synchronous filtered dbstat is < 20 ms and exact.
     if quick.page_count <= SYNC_DBSTAT_MAX_PAGES {
@@ -360,110 +590,106 @@ async fn cached_dbstat_table_bytes(
             && state.dbstat_freelist_count == quick.freelist_count
             && let Some(ref map) = state.dbstat_table_bytes
         {
-            return (state.dbstat_available, map.clone());
+            return (state.dbstat_available, false, map.clone());
         }
-        return refresh_dbstat_now(
-            log,
-            root_path,
-            &root_id,
-            &cache,
-            quick.page_count,
-            quick.freelist_count,
-        )
-        .await
-        .unwrap_or((false, BTreeMap::new()));
+        let epoch = cache
+            .state
+            .lock()
+            .map(|s| s.invalidation_epoch)
+            .unwrap_or(0);
+        let Ok((available, table_bytes)) = log
+            .storage_database_table_bytes(should_measure_dbstat_table)
+            .await
+        else {
+            return (false, false, BTreeMap::new());
+        };
+        let mut should_publish = false;
+        if let Ok(mut state) = cache.state.lock()
+            && state.invalidation_epoch == epoch
+        {
+            state.dbstat_available = available;
+            state.dbstat_table_bytes = Some(table_bytes.clone());
+            state.dbstat_page_count = quick.page_count;
+            state.dbstat_freelist_count = quick.freelist_count;
+            should_publish = true;
+        }
+        if should_publish {
+            publish_disk_cache(&cache, root_path, &root_id, epoch).await;
+        }
+        return (available, false, table_bytes);
     }
 
-    // Multi-GB databases: serve cached table_bytes immediately and refresh asynchronously
-    // when page_count drifts significantly, so Storage Management never stalls for seconds.
-    let (cached, needs_refresh) = if let Ok(mut state) = cache.state.lock() {
-        if let Some(map) = state.dbstat_table_bytes.clone() {
-            let page_delta = quick.page_count.abs_diff(state.dbstat_page_count);
-            let threshold = (state.dbstat_page_count / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
-            let drifted = page_delta >= threshold
-                || (state.dbstat_freelist_count != quick.freelist_count
-                    && quick.freelist_count == 0);
-            let trigger = drifted && !state.dbstat_refreshing;
-            if trigger {
-                state.dbstat_refreshing = true;
-            }
-            (Some((state.dbstat_available, map)), trigger)
-        } else {
-            let trigger = !state.dbstat_refreshing;
-            if trigger {
-                state.dbstat_refreshing = true;
-            }
-            (None, trigger)
-        }
-    } else {
-        (None, false)
-    };
+    // Multi-GB databases: serve cached table_bytes immediately and refresh via true singleflight
+    // when total, used, or freelist pages drift significantly.
+    let cached = cache.state.lock().ok().and_then(|state| {
+        state.dbstat_table_bytes.as_ref().map(|map| {
+            let stale = dbstat_needs_refresh(
+                state.dbstat_page_count,
+                state.dbstat_freelist_count,
+                quick.page_count,
+                quick.freelist_count,
+            );
+            (state.dbstat_available, map.clone(), stale)
+        })
+    });
 
-    if let Some(hit) = cached {
-        if needs_refresh {
-            if let Some(arc_log) = bg_log {
-                let log_bg = Arc::clone(arc_log);
-                let path_bg = root_path.to_owned();
-                let id_bg = root_id.clone();
-                let cache_bg = cache.clone();
-                let pc = quick.page_count;
-                let fc = quick.freelist_count;
-                tokio::spawn(async move {
-                    if refresh_dbstat_now(&log_bg, &path_bg, &id_bg, &cache_bg, pc, fc)
-                        .await
-                        .is_none()
-                        && let Ok(mut s) = cache_bg.state.lock()
-                    {
-                        s.dbstat_refreshing = false;
-                    }
-                });
-            } else if let Ok(mut s) = cache.state.lock() {
-                s.dbstat_refreshing = false;
-            }
+    if let Some((available, map, stale)) = cached {
+        if stale && let Some(arc_log) = bg_log {
+            let _ = start_or_join_dbstat_refresh(
+                Arc::clone(arc_log),
+                root_path.to_owned(),
+                root_id,
+                cache,
+                quick.page_count,
+                quick.freelist_count,
+            );
         }
-        return hit;
+        return (available, false, map);
     }
 
     let Some(arc_log) = bg_log else {
-        return refresh_dbstat_now(
-            log,
-            root_path,
-            &root_id,
-            &cache,
-            quick.page_count,
-            quick.freelist_count,
-        )
-        .await
-        .unwrap_or((false, BTreeMap::new()));
+        let Ok((available, table_bytes)) = log
+            .storage_database_table_bytes(should_measure_dbstat_table)
+            .await
+        else {
+            return (false, false, BTreeMap::new());
+        };
+        return (available, false, table_bytes);
     };
 
-    // No cached dbstat yet (first run before background warmup finishes): spawn refresh
-    // and bound wait so UI opens immediately instead of stalling 8+ seconds.
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let log_bg = Arc::clone(arc_log);
-    let path_bg = root_path.to_owned();
-    let id_bg = root_id.clone();
-    let cache_bg = cache.clone();
-    let pc = quick.page_count;
-    let fc = quick.freelist_count;
-    tokio::spawn(async move {
-        let res = refresh_dbstat_now(&log_bg, &path_bg, &id_bg, &cache_bg, pc, fc).await;
-        if res.is_none()
-            && let Ok(mut s) = cache_bg.state.lock()
-        {
-            s.dbstat_refreshing = false;
-        }
-        let _ = tx.send(res);
-    });
-
-    match tokio::time::timeout(std::time::Duration::from_millis(COLD_DBSTAT_WAIT_MS), rx).await {
-        Ok(Ok(Some(result))) => result,
-        _ => (false, BTreeMap::new()),
+    // Cold uncached multi-GB database: start/join the single in-flight dbstat scan and bound wait
+    // so UI opens immediately with `dbstat_pending = true` and auto-refreshes on completion.
+    let mut rx = start_or_join_dbstat_refresh(
+        Arc::clone(arc_log),
+        root_path.to_owned(),
+        root_id,
+        cache,
+        quick.page_count,
+        quick.freelist_count,
+    );
+    if let Some((available, map)) = rx.borrow().clone() {
+        return (available, false, map);
+    }
+    let waited = tokio::time::timeout(
+        std::time::Duration::from_millis(COLD_DBSTAT_WAIT_MS),
+        async {
+            while rx.changed().await.is_ok() {
+                if let Some(res) = rx.borrow().clone() {
+                    return Some(res);
+                }
+            }
+            None
+        },
+    )
+    .await;
+    match waited {
+        Ok(Some((available, map))) => (available, false, map),
+        _ => (true, true, BTreeMap::new()),
     }
 }
 
 /// Low-priority background warmup invoked once when the Settings plugin activates.
-/// Loads or advances the persisted cache so opening Storage Management is instant (< 50 ms).
+/// Shares the exact same singleflight and drift rules as foreground `overview()`.
 pub fn spawn_background_warmup(log: Arc<RootStore>) {
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(2)).await;
@@ -478,43 +704,30 @@ pub fn spawn_background_warmup(log: Arc<RootStore>) {
         let _ = cached_agent_summary(&log, &root_path, &writer).await;
         if let Ok(quick) = log.storage_database_quick_stats().await {
             let cache = cache_for_root(&root_id);
-            ensure_disk_cache_loaded(&cache, &root_path, &root_id).await;
+            ensure_disk_cache_loaded(&log, &cache, &root_path, &root_id).await;
             let needs_dbstat = cache
                 .state
                 .lock()
-                .map(|mut s| {
-                    if s.dbstat_refreshing {
-                        return false;
-                    }
-                    let stale = match s.dbstat_table_bytes.as_ref() {
-                        None => true,
-                        Some(_) => {
-                            let delta = quick.page_count.abs_diff(s.dbstat_page_count);
-                            let threshold =
-                                (s.dbstat_page_count / 50).max(DBSTAT_REFRESH_MIN_PAGE_DELTA);
-                            delta >= threshold
-                        }
-                    };
-                    if stale {
-                        s.dbstat_refreshing = true;
-                    }
-                    stale
+                .map(|s| match s.dbstat_table_bytes.as_ref() {
+                    None => true,
+                    Some(_) => dbstat_needs_refresh(
+                        s.dbstat_page_count,
+                        s.dbstat_freelist_count,
+                        quick.page_count,
+                        quick.freelist_count,
+                    ),
                 })
                 .unwrap_or(false);
-            if needs_dbstat
-                && refresh_dbstat_now(
-                    &log,
-                    &root_path,
-                    &root_id,
-                    &cache,
+            if needs_dbstat {
+                let mut rx = start_or_join_dbstat_refresh(
+                    Arc::clone(&log),
+                    root_path,
+                    root_id,
+                    cache,
                     quick.page_count,
                     quick.freelist_count,
-                )
-                .await
-                .is_none()
-                && let Ok(mut s) = cache.state.lock()
-            {
-                s.dbstat_refreshing = false;
+                );
+                let _ = rx.changed().await;
             }
         }
     });
@@ -581,6 +794,7 @@ pub struct OverviewDetails {
     pub database_freelist_bytes: u64,
     pub pending_content_releases: u64,
     pub dbstat_available: bool,
+    pub dbstat_pending: bool,
     pub config_bytes: u64,
     pub client_state_bytes: u64,
     pub updates_cache_bytes: u64,
@@ -878,7 +1092,7 @@ async fn overview_inner(
         }
     )?;
 
-    let (dbstat_available, table_bytes) =
+    let (dbstat_available, dbstat_pending, table_bytes) =
         cached_dbstat_table_bytes(log, bg_log.as_ref(), &root_path, &quick_stats).await;
 
     let pinned_worktrees: HashSet<String> = raw_fs
@@ -904,6 +1118,7 @@ async fn overview_inner(
         &root_path,
         &quick_stats,
         dbstat_available,
+        dbstat_pending,
         &table_bytes,
         &ckpt_overview,
         &agent_summary,
@@ -1258,7 +1473,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
         }
     };
 
-    invalidate_root_cache(owner.root_id(), true);
+    invalidate_root_cache(owner.root_id(), &root_path).await;
     serde_json::to_value(result).map_err(|_| "settings_storage_encode_failed".into())
 }
 
@@ -1518,10 +1733,12 @@ fn finalize_filesystem_scan(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn assemble_overview(
     root_path: &Path,
     db: &QuickDatabaseStorageStats,
     dbstat_available: bool,
+    dbstat_pending: bool,
     table_bytes: &BTreeMap<String, u64>,
     ckpt: &maka_event_log::root_store::CheckpointStorageOverview,
     agent: &AgentStorageSummary,
@@ -1571,7 +1788,7 @@ fn assemble_overview(
     let checkpoints_bytes = ckpt.total_bytes.saturating_add(checkpoint_table_bytes);
     let search_memory_bytes = search_index_bytes.saturating_add(memory_bytes);
     let plugins_bytes = packages_content_bytes
-        .saturating_add(if dbstat_available {
+        .saturating_add(if dbstat_available && !dbstat_pending {
             plugin_table_bytes
         } else {
             plugin_kv_bytes
@@ -1682,6 +1899,7 @@ fn assemble_overview(
             database_freelist_bytes: db.freelist_bytes,
             pending_content_releases: db.pending_content_releases,
             dbstat_available,
+            dbstat_pending,
             config_bytes: fs_scan.config_bytes,
             client_state_bytes: fs_scan.client_state_bytes,
             updates_cache_bytes: fs_scan.updates_cache_bytes,
@@ -3897,6 +4115,328 @@ mod tests {
             serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
         assert_eq!(s3_page.items.len(), 1);
         assert_eq!(s3_page.items[0].session_id, "s-1");
+
+        // 4. B2 regression: cross-session reuse of an EXISTING content_id (via agent_artifacts),
+        //    payload length UPDATE (recompression), middle content DELETE, and reference DELETE
+        //    MUST match full inspect() byte-for-byte!
+        struct CrossSessionSharedArtifact;
+        impl Statement for CrossSessionSharedArtifact {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    r#"INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                       VALUES('s-3', 'fp-3', 1, 1000, 4000, 0, '{"title":"Three"}')"#,
+                    [],
+                )?;
+                // s-3 publishes an artifact pointing to s-1's EXISTING content_id = 1 (4096 B)!
+                tx.execute(
+                    r#"INSERT INTO agent_artifacts(session, artifact, owner, record_json, content_id)
+                       VALUES('s-3', 'art-shared', 'maka.agent', '{}', 1)"#,
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(CrossSessionSharedArtifact).await.unwrap();
+
+        let inc_after_share: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        let full_after_share = maka_agent_state::storage::inspect(&writer).await.unwrap();
+        let inc_s1 = inc_after_share
+            .items
+            .iter()
+            .find(|i| i.session_id == "s-1")
+            .unwrap();
+        let inc_s3 = inc_after_share
+            .items
+            .iter()
+            .find(|i| i.session_id == "s-3")
+            .unwrap();
+        assert_eq!(inc_s1.referenced_bytes, 4096);
+        assert_eq!(
+            inc_s1.reclaimable_bytes, 0,
+            "shared existing CID must drop s-1 reclaimable to 0"
+        );
+        assert_eq!(inc_s3.referenced_bytes, 4096);
+        assert_eq!(inc_s3.reclaimable_bytes, 0);
+        assert_eq!(inc_s3.artifact_bytes, 4096);
+        assert_eq!(inc_s3.artifact_count, 1);
+        for full_item in &full_after_share.sessions {
+            let inc_item = inc_after_share
+                .items
+                .iter()
+                .find(|i| i.session_id == full_item.session_id)
+                .unwrap();
+            assert_eq!(inc_item.referenced_bytes, full_item.referenced_bytes);
+            assert_eq!(inc_item.reclaimable_bytes, full_item.reclaimable_bytes);
+            assert_eq!(inc_item.artifact_bytes, full_item.artifact_bytes);
+            assert_eq!(inc_item.artifact_count, full_item.artifact_count);
+        }
+
+        // Deleting s-3's artifact reference must trigger RequiresFullRescan and restore s-1 reclaimable to 4096.
+        struct DeleteArtifactRef;
+        impl Statement for DeleteArtifactRef {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute("DELETE FROM agent_artifacts WHERE session = 's-3'", [])?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(DeleteArtifactRef).await.unwrap();
+        let after_del: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        let s1_restored = after_del
+            .items
+            .iter()
+            .find(|i| i.session_id == "s-1")
+            .unwrap();
+        assert_eq!(s1_restored.reclaimable_bytes, 4096);
+
+        // Middle-ID deletion (leaving MIN=1 and MAX=4 unchanged) MUST match full inspect() byte-for-byte.
+        struct AddMiddleAndUpper;
+        impl Statement for AddMiddleAndUpper {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                let p3 = format!(r#"{{"pad":"{}"}}"#, "z".repeat(2038));
+                let p4 = format!(r#"{{"pad":"{}"}}"#, "w".repeat(1014));
+                tx.execute(
+                    "INSERT INTO contents(id, content_sha256, payload, encoding) VALUES(3, 'sha-inc-3', CAST(?1 AS BLOB), 0)",
+                    rusqlite::params![p3],
+                )?;
+                tx.execute(
+                    "INSERT INTO contents(id, content_sha256, payload, encoding) VALUES(4, 'sha-inc-4', CAST(?1 AS BLOB), 0)",
+                    rusqlite::params![p4],
+                )?;
+                tx.execute(
+                    "INSERT INTO agent_content_pins(run, content_id) VALUES('r-1', 3), ('r-1', 4)",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(AddMiddleAndUpper).await.unwrap();
+        let after_mid: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(
+            after_mid
+                .items
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes,
+            4096 + 2048 + 1024
+        );
+
+        struct DeleteMiddleCid;
+        impl Statement for DeleteMiddleCid {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    "DELETE FROM agent_content_pins WHERE run = 'r-1' AND content_id = 3",
+                    [],
+                )?;
+                tx.execute("DELETE FROM contents WHERE id = 3", [])?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(DeleteMiddleCid).await.unwrap();
+        let after_mid_del: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        let full_mid_del = maka_agent_state::storage::inspect(&writer).await.unwrap();
+        assert_eq!(
+            after_mid_del
+                .items
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes,
+            4096 + 1024
+        );
+        assert_eq!(
+            after_mid_del
+                .items
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes,
+            full_mid_del
+                .sessions
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes
+        );
+
+        // 5. I1 regression: cleanup() MUST remove persisted disk cache so restart never reloads stale state.
+        let _ = overview(&store, json!({})).await.unwrap();
+        for _ in 0..40 {
+            if root_path.join(DISK_CACHE_FILE).is_file() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(root_path.join(DISK_CACHE_FILE).is_file());
+        let _ = cleanup(&store, json!({ "action": { "kind": "compact_database" } }))
+            .await
+            .unwrap();
+        assert!(
+            !root_path.join(DISK_CACHE_FILE).exists(),
+            "cleanup() must synchronously delete on-disk storage cache"
+        );
+
+        // 6. I4 regression: dbstat_needs_refresh MUST trigger on bidirectional freelist growth
+        //    even when total page_count stays completely unchanged!
+        assert!(
+            dbstat_needs_refresh(100_000, 0, 100_000, 20_000),
+            "freelist jump from 0 to 20,000 pages with unchanged page_count must trigger refresh"
+        );
+        assert!(!dbstat_needs_refresh(100_000, 100, 100_200, 150));
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn path_only_workspace_binding_protects_managed_worktree_from_cleanup() {
+        let (_dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let wt_root = root_path.join("subagent-worktrees");
+
+        let path_only_wt_id = "6".repeat(64);
+        let checkout = wt_root.join(&path_only_wt_id).join("worktree");
+        init_git_repo(&checkout);
+
+        // Simulate `maka code` path-only binding: {"path": ".../subagent-worktrees/<id>/worktree"}
+        // with NO `worktree` key at all!
+        struct SeedPathOnlySession {
+            checkout_path: String,
+        }
+        impl Statement for SeedPathOnlySession {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                let ws_json = json!({ "path": self.checkout_path }).to_string();
+                let cfg_json = json!({
+                    "title": "Code CLI Session",
+                    "workspace": {
+                        "id": "wb-path-only",
+                        "path": self.checkout_path
+                    }
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO workspace_bindings(id, owner_scope, selection_digest, workspace_json, permission_epoch, metadata_epoch)
+                     VALUES('wb-path-only', 'scope', 'digest', ?1, 0, 1)",
+                    rusqlite::params![ws_json],
+                )?;
+                tx.execute(
+                    "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                     VALUES('s-code-cli', 'fp-code', 1, 1000, 2000, 0, ?1)",
+                    rusqlite::params![cfg_json],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        let writer = store.data_writer().unwrap();
+        writer
+            .write(SeedPathOnlySession {
+                checkout_path: checkout.to_string_lossy().into_owned(),
+            })
+            .await
+            .unwrap();
+
+        let page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        let item = page
+            .items
+            .iter()
+            .find(|i| i.id == path_only_wt_id)
+            .expect("worktree should be listed");
+        assert_eq!(item.status, WorktreeStatus::Idle);
+        assert!(
+            !item.removable,
+            "path-only bound worktree MUST NOT be removable"
+        );
+
+        // Neither ReclaimSafe nor explicit remove_worktrees may delete it!
+        let safe_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "reclaim_safe",
+                        "targets": ["clean_worktrees"]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(safe_res.removed_items, 0);
+        assert!(checkout.exists());
+
+        let manual_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&path_only_wt_id],
+                        "allowDirtyIds": [&path_only_wt_id]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manual_res.removed_items, 0);
+        assert_eq!(manual_res.skipped_items, 1);
+        assert!(checkout.exists());
 
         store.close().await.unwrap();
     }

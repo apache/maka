@@ -19,17 +19,22 @@
 
 //! Read-only storage accounting over canonical Agent tables and content references.
 //!
-//! Uses dense flat arrays for full scans (eliminating millions of HashMap/String allocations)
-//! and an indexed O(delta) incremental engine keyed by monotonic `contents.id` watermarks so
-//! multi-gigabyte State Roots refresh in a few milliseconds.
+//! Uses a sparse chunked ledger (`ChunkedContentLedger`) for full scans (memory proportional
+//! to live ID chunks, never historical MAX(id) span) and exact per-CID differential updates
+//! driven by SQLite's writer `update_hook` (`StorageChangesSince`) so cross-session shared
+//! content, payload recompression, and middle-ID deletions stay 100% exact in milliseconds.
 
-use maka_event_log::{StoreError, connection::Query, root_store::DataWriter};
+use maka_event_log::{
+    StoreError,
+    connection::Query,
+    root_store::{DataWriter, StorageChangesSince, StorageRefTable},
+};
 use maka_sandbox::workspace::BindingRef;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     path::Path,
 };
 
@@ -37,8 +42,11 @@ use std::{
 /// written by `plugins/agent/native/src/owner/worktrees.rs`.
 pub const AGENT_WORKTREE_NAMESPACE_PACKAGE: &str = "maka.agent.api";
 
-pub const BASELINE_VERSION: u32 = 1;
-const MAX_INCREMENTAL_CONTENT_DELTA: i64 = 50_000;
+const CHUNK_SHIFT: u32 = 12;
+const CHUNK_SIZE: usize = 1 << CHUNK_SHIFT;
+const CHUNK_MASK: usize = CHUNK_SIZE - 1;
+const MAX_DELTA_CIDS: usize = 2_048;
+
 const UNOWNED: u32 = u32::MAX;
 const SHARED: u32 = u32::MAX - 1;
 const FLAG_EXTERNAL: u8 = 1 << 0;
@@ -115,7 +123,6 @@ pub struct AgentStorageSummary {
     pub worktree_usage: WorktreeUsageReport,
 }
 
-/// Compact per-session accounting persisted inside `AgentStorageBaseline`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SessionAccountingEntry {
@@ -126,50 +133,92 @@ pub struct SessionAccountingEntry {
     pub imported: bool,
 }
 
-/// Compact serializable baseline (~100 KB for ~1,000 sessions) enabling O(delta)
-/// millisecond refreshes over multi-gigabyte databases without scanning immutable history.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
-pub struct AgentStorageBaseline {
-    pub version: u32,
-    pub min_content_id: i64,
-    pub max_content_id: i64,
-    pub recompression_cursor: i64,
-    pub retirement_count: u64,
-    pub pending_releases_count: u64,
-    pub artifacts_count: u64,
-    pub snapshots_count: u64,
-    pub package_files_count: u64,
-    pub baseline_session_ids: Vec<String>,
-    pub session_accounting: HashMap<String, SessionAccountingEntry>,
+pub struct AccountingTotals {
     pub total_session_unique_bytes: u64,
     pub shared_content_bytes: u64,
     pub artifact_unique_bytes: u64,
     pub imported_snapshot_unique_bytes: u64,
 }
 
+/// Fingerprint of the three `WITHOUT ROWID` content-reference tables that SQLite's
+/// `update_hook` does not report. Checked via O(1) covering index queries (< 0.1 ms).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WithoutRowidFingerprint {
+    pub snapshot_pins_count: u64,
+    pub snapshot_pins_max_cid: i64,
+    pub snapshot_run_refs_count: u64,
+    pub snapshot_run_refs_max_cid: i64,
+    pub executor_profile_count: u64,
+    pub executor_profile_max_cid: i64,
+}
+
+/// Compact serializable snapshot persisted on disk when paired with an exact physical
+/// database file fingerprint. Only trusted across restarts if the DB bytes are unchanged.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PersistedAgentSnapshot {
+    pub session_accounting: HashMap<String, SessionAccountingEntry>,
+    pub totals: AccountingTotals,
+    pub without_rowid: WithoutRowidFingerprint,
+}
+
+/// In-memory ownership tracker enabling exact O(changed CIDs) differential updates
+/// driven by `RootStore::storage_changes_since()`.
+pub struct AgentStorageTracker {
+    ledger: ChunkedContentLedger,
+    sessions: SessionTable,
+    session_accounting: HashMap<String, SessionAccountingEntry>,
+    totals: AccountingTotals,
+    without_rowid: WithoutRowidFingerprint,
+}
+
+impl AgentStorageTracker {
+    pub fn to_persisted_snapshot(&self) -> PersistedAgentSnapshot {
+        PersistedAgentSnapshot {
+            session_accounting: self.session_accounting.clone(),
+            totals: self.totals,
+            without_rowid: self.without_rowid,
+        }
+    }
+}
+
 pub async fn inspect(data: &DataWriter) -> Result<AgentStorageSummary, StoreError> {
-    let (summary, _baseline) = inspect_with_baseline(data).await?;
+    let (summary, _tracker) = inspect_with_tracker(data).await?;
     Ok(summary)
 }
 
-/// Full storage scan using dense flat arrays; returns both the live summary and
-/// a compact baseline that subsequent calls can advance in O(delta).
-pub async fn inspect_with_baseline(
+/// Full storage scan using a sparse chunked ledger; returns both the live summary and
+/// an in-memory tracker that subsequent calls can advance differentially per changed CID.
+pub async fn inspect_with_tracker(
     data: &DataWriter,
-) -> Result<(AgentStorageSummary, AgentStorageBaseline), StoreError> {
+) -> Result<(AgentStorageSummary, AgentStorageTracker), StoreError> {
     data.query(InspectAgentStorageFull).await
 }
 
-/// Attempt an O(delta) incremental refresh against a previously persisted baseline.
-/// Returns `Ok(None)` whenever deletions, retirements, recompression, or a large backlog
-/// require a fresh full scan.
-pub async fn refresh_from_baseline(
+/// Apply exact per-CID differential updates from `RootStore::storage_changes_since()` to
+/// an in-memory tracker. Returns `Ok(None)` whenever a full rescan is required.
+pub async fn refresh_tracker(
     data: &DataWriter,
-    baseline: AgentStorageBaseline,
-) -> Result<Option<(AgentStorageSummary, AgentStorageBaseline)>, StoreError> {
-    data.query(RefreshAgentStorageIncremental { baseline })
+    tracker: AgentStorageTracker,
+    changes: StorageChangesSince,
+) -> Result<Option<(AgentStorageSummary, AgentStorageTracker)>, StoreError> {
+    if matches!(changes, StorageChangesSince::RequiresFullRescan { .. }) {
+        return Ok(None);
+    }
+    data.query(RefreshAgentStorageDelta { tracker, changes })
         .await
+}
+
+/// Assemble a fresh live `AgentStorageSummary` from a verified persisted snapshot (used
+/// immediately after restart when the physical DB fingerprint matches bit-for-bit).
+pub async fn summary_from_persisted_snapshot(
+    data: &DataWriter,
+    snapshot: PersistedAgentSnapshot,
+) -> Result<AgentStorageSummary, StoreError> {
+    data.query(AssembleFromPersistedSnapshot { snapshot }).await
 }
 
 /// Lightweight worktree usage & allocation query without scanning `contents` or session history.
@@ -283,76 +332,37 @@ struct RawSession {
     config: Value,
 }
 
-struct FastSentinels {
-    min_content_id: i64,
-    max_content_id: i64,
-    recompression_cursor: i64,
-    retirement_count: u64,
-    pending_releases_count: u64,
-    artifacts_count: u64,
-    snapshots_count: u64,
-    package_files_count: u64,
-}
-
-fn read_fast_sentinels(conn: &Connection) -> Result<FastSentinels, StoreError> {
-    // Separate scalar subqueries let SQLite apply its O(log N) one-pass B-tree
-    // min/max optimization instead of scanning all 4M+ index entries (0.08 ms vs 282 ms).
-    let (min_content_id, max_content_id): (i64, i64) = conn.query_row(
-        "SELECT COALESCE((SELECT MIN(id) FROM contents), 0), COALESCE((SELECT MAX(id) FROM contents), 0)",
-        [],
-        |row| Ok((row.get(0)?, row.get(1)?)),
-    )?;
-    let recompression_cursor: i64 = conn
-        .query_row(
-            "SELECT COALESCE(MAX(cursor_id), 0) FROM content_recompression_state",
-            [],
-            |row| row.get(0),
-        )
-        .unwrap_or(0);
-    let retirement_count: u64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM session_retirements WHERE remove_session = 1",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u64;
-    let pending_releases_count: u64 = conn
-        .query_row("SELECT COUNT(*) FROM pending_content_releases", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap_or(0)
-        .max(0) as u64;
-    let artifacts_count: u64 = conn
-        .query_row("SELECT COUNT(*) FROM agent_artifacts", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap_or(0)
-        .max(0) as u64;
-    let snapshots_count: u64 = conn
-        .query_row("SELECT COUNT(*) FROM agent_history_snapshots", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .unwrap_or(0)
-        .max(0) as u64;
-    let package_files_count: u64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM application_package_files",
-            [],
-            |row| row.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as u64;
-    Ok(FastSentinels {
-        min_content_id,
-        max_content_id,
-        recompression_cursor,
-        retirement_count,
-        pending_releases_count,
-        artifacts_count,
-        snapshots_count,
-        package_files_count,
-    })
+fn read_without_rowid_fingerprint(conn: &Connection) -> WithoutRowidFingerprint {
+    let pair = |count_sql: &str, max_sql: &str| -> (u64, i64) {
+        let count = conn
+            .query_row(count_sql, [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0)
+            .max(0) as u64;
+        let max_cid = conn
+            .query_row(max_sql, [], |r| r.get::<_, i64>(0))
+            .unwrap_or(0);
+        (count, max_cid)
+    };
+    let (snapshot_pins_count, snapshot_pins_max_cid) = pair(
+        "SELECT COUNT(*) FROM agent_history_snapshot_pins",
+        "SELECT COALESCE(MAX(content_id), 0) FROM agent_history_snapshot_pins",
+    );
+    let (snapshot_run_refs_count, snapshot_run_refs_max_cid) = pair(
+        "SELECT COUNT(*) FROM agent_history_snapshot_run_refs",
+        "SELECT COALESCE(MAX(content_id), 0) FROM agent_history_snapshot_run_refs",
+    );
+    let (executor_profile_count, executor_profile_max_cid) = pair(
+        "SELECT COUNT(*) FROM agent_executor_profile_contents",
+        "SELECT COALESCE(MAX(content_id), 0) FROM agent_executor_profile_contents",
+    );
+    WithoutRowidFingerprint {
+        snapshot_pins_count,
+        snapshot_pins_max_cid,
+        snapshot_run_refs_count,
+        snapshot_run_refs_max_cid,
+        executor_profile_count,
+        executor_profile_max_cid,
+    }
 }
 
 fn load_working_sessions(conn: &Connection) -> Result<HashSet<String>, StoreError> {
@@ -489,94 +499,102 @@ fn assemble_session_entries(
     sessions
 }
 
-/// Dense flat-array content ownership ledger over an integer ID window `[base_id, base_id + len)`.
-/// Replaces multi-million-entry HashMaps/HashSets with contiguous Vec indexing and zero String clones.
-struct DenseContentLedger {
-    base_id: i64,
-    sizes: Vec<u32>,
-    large_sizes: HashMap<i64, u64>,
-    owner: Vec<u32>,
-    shared_sessions: HashMap<usize, Vec<u32>>,
-    artifact_owner: Vec<u32>,
-    shared_artifacts: HashMap<usize, Vec<u32>>,
-    flags: Vec<u8>,
+struct LedgerChunk {
+    sizes: [u32; CHUNK_SIZE],
+    owner: [u32; CHUNK_SIZE],
+    artifact_owner: [u32; CHUNK_SIZE],
+    flags: [u8; CHUNK_SIZE],
 }
 
-impl DenseContentLedger {
-    fn new(base_id: i64, max_id: i64) -> Self {
-        let len = if max_id >= base_id {
-            ((max_id - base_id) as usize).saturating_add(1)
-        } else {
-            0
-        };
-        Self {
-            base_id,
-            sizes: vec![0u32; len],
-            large_sizes: HashMap::new(),
-            owner: vec![UNOWNED; len],
-            shared_sessions: HashMap::new(),
-            artifact_owner: vec![UNOWNED; len],
-            shared_artifacts: HashMap::new(),
-            flags: vec![0u8; len],
+impl LedgerChunk {
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            sizes: [0u32; CHUNK_SIZE],
+            owner: [UNOWNED; CHUNK_SIZE],
+            artifact_owner: [UNOWNED; CHUNK_SIZE],
+            flags: [0u8; CHUNK_SIZE],
+        })
+    }
+}
+
+/// Sparse chunked ownership ledger: allocates 52 KiB chunks only for occupied 4096-ID
+/// blocks, keeping memory proportional to live content IDs even on sparse high-ID roots.
+#[derive(Default)]
+struct ChunkedContentLedger {
+    chunks: HashMap<u64, Box<LedgerChunk>>,
+    large_sizes: HashMap<i64, u64>,
+    shared_sessions: HashMap<i64, Vec<u32>>,
+    shared_artifacts: HashMap<i64, Vec<u32>>,
+}
+
+impl ChunkedContentLedger {
+    #[inline]
+    fn split(cid: i64) -> Option<(u64, usize)> {
+        if cid < 0 {
+            return None;
         }
+        let u = cid as u64;
+        Some((u >> CHUNK_SHIFT, (u as usize) & CHUNK_MASK))
     }
 
     #[inline]
-    fn idx(&self, cid: i64) -> Option<usize> {
-        if cid < self.base_id {
-            return None;
-        }
-        let i = (cid - self.base_id) as usize;
-        (i < self.sizes.len()).then_some(i)
+    fn chunk_mut(&mut self, chunk_key: u64) -> &mut LedgerChunk {
+        self.chunks
+            .entry(chunk_key)
+            .or_insert_with(LedgerChunk::new_boxed)
     }
 
     #[inline]
     fn set_size(&mut self, cid: i64, len: u64) {
-        if let Some(i) = self.idx(cid) {
-            if let Ok(small) = u32::try_from(len) {
-                self.sizes[i] = small;
-            } else {
-                self.sizes[i] = u32::MAX;
-                self.large_sizes.insert(cid, len);
+        let Some((ck, slot)) = Self::split(cid) else {
+            return;
+        };
+        let chunk = self.chunk_mut(ck);
+        if let Ok(small) = u32::try_from(len) {
+            chunk.sizes[slot] = small;
+            if small != u32::MAX {
+                self.large_sizes.remove(&cid);
             }
+        } else {
+            chunk.sizes[slot] = u32::MAX;
+            self.large_sizes.insert(cid, len);
         }
     }
 
     #[inline]
-    fn size_at(&self, i: usize) -> u64 {
-        let s = self.sizes[i];
-        if s == u32::MAX {
-            let cid = self.base_id + i as i64;
+    fn size_of_slot(&self, cid: i64, raw_size: u32) -> u64 {
+        if raw_size == u32::MAX {
             self.large_sizes
                 .get(&cid)
                 .copied()
                 .unwrap_or(u32::MAX as u64)
         } else {
-            s as u64
+            raw_size as u64
         }
     }
 
     #[inline]
     fn mark_flag(&mut self, cid: i64, flag: u8) {
-        if let Some(i) = self.idx(cid) {
-            self.flags[i] |= flag;
-        }
+        let Some((ck, slot)) = Self::split(cid) else {
+            return;
+        };
+        self.chunk_mut(ck).flags[slot] |= flag;
     }
 
     #[inline]
     fn record_session_ref(&mut self, sid_idx: u32, cid: i64) {
-        let Some(i) = self.idx(cid) else {
+        let Some((ck, slot)) = Self::split(cid) else {
             return;
         };
-        let cur = self.owner[i];
+        let cur = self.chunk_mut(ck).owner[slot];
         if cur == UNOWNED {
-            self.owner[i] = sid_idx;
+            self.chunk_mut(ck).owner[slot] = sid_idx;
         } else if cur == sid_idx {
-            // Fast path: duplicate ref from the same session.
+            // Fast path: duplicate reference within the same session.
         } else if cur != SHARED {
-            self.owner[i] = SHARED;
-            self.shared_sessions.insert(i, vec![cur, sid_idx]);
-        } else if let Some(list) = self.shared_sessions.get_mut(&i)
+            self.chunk_mut(ck).owner[slot] = SHARED;
+            self.shared_sessions.insert(cid, vec![cur, sid_idx]);
+        } else if let Some(list) = self.shared_sessions.get_mut(&cid)
             && !list.contains(&sid_idx)
         {
             list.push(sid_idx);
@@ -585,21 +603,183 @@ impl DenseContentLedger {
 
     #[inline]
     fn record_artifact_ref(&mut self, sid_idx: u32, cid: i64) {
-        let Some(i) = self.idx(cid) else {
+        let Some((ck, slot)) = Self::split(cid) else {
             return;
         };
-        let cur = self.artifact_owner[i];
+        let cur = self.chunk_mut(ck).artifact_owner[slot];
         if cur == UNOWNED {
-            self.artifact_owner[i] = sid_idx;
+            self.chunk_mut(ck).artifact_owner[slot] = sid_idx;
         } else if cur == sid_idx {
-            // Fast path: duplicate artifact ref from the same session.
+            // Fast path: duplicate artifact reference within the same session.
         } else if cur != SHARED {
-            self.artifact_owner[i] = SHARED;
-            self.shared_artifacts.insert(i, vec![cur, sid_idx]);
-        } else if let Some(list) = self.shared_artifacts.get_mut(&i)
+            self.chunk_mut(ck).artifact_owner[slot] = SHARED;
+            self.shared_artifacts.insert(cid, vec![cur, sid_idx]);
+        } else if let Some(list) = self.shared_artifacts.get_mut(&cid)
             && !list.contains(&sid_idx)
         {
             list.push(sid_idx);
+        }
+    }
+
+    /// Subtract the current contribution of `cid` from `accounting` and `totals` and clear its slot.
+    fn clear_and_subtract_cid(
+        &mut self,
+        cid: i64,
+        sessions: &SessionTable,
+        accounting: &mut HashMap<String, SessionAccountingEntry>,
+        totals: &mut AccountingTotals,
+    ) {
+        let Some((ck, slot)) = Self::split(cid) else {
+            return;
+        };
+        let Some(chunk) = self.chunks.get_mut(&ck) else {
+            return;
+        };
+        let raw_size = chunk.sizes[slot];
+        let owner = chunk.owner[slot];
+        let art_owner = chunk.artifact_owner[slot];
+        let flag = chunk.flags[slot];
+        let len = if raw_size == u32::MAX {
+            self.large_sizes.remove(&cid).unwrap_or(u32::MAX as u64)
+        } else {
+            raw_size as u64
+        };
+        let prev_shared = self.shared_sessions.remove(&cid);
+        let prev_shared_art = self.shared_artifacts.remove(&cid);
+
+        chunk.sizes[slot] = 0;
+        chunk.owner[slot] = UNOWNED;
+        chunk.artifact_owner[slot] = UNOWNED;
+        chunk.flags[slot] = 0;
+
+        if owner != UNOWNED {
+            let is_external = (flag & FLAG_EXTERNAL) != 0;
+            let is_retained = (flag & FLAG_RETAINED_SNAPSHOT) != 0;
+            if !is_external {
+                totals.total_session_unique_bytes =
+                    totals.total_session_unique_bytes.saturating_sub(len);
+            }
+            if owner != SHARED {
+                if let Some(sid) = sessions.ids.get(owner as usize)
+                    && let Some(entry) = accounting.get_mut(sid)
+                {
+                    entry.referenced_bytes = entry.referenced_bytes.saturating_sub(len);
+                    if !is_external && !is_retained {
+                        entry.reclaimable_bytes = entry.reclaimable_bytes.saturating_sub(len);
+                    }
+                }
+                if is_external || is_retained {
+                    totals.shared_content_bytes = totals.shared_content_bytes.saturating_sub(len);
+                }
+            } else {
+                totals.shared_content_bytes = totals.shared_content_bytes.saturating_sub(len);
+                if let Some(list) = prev_shared {
+                    for s in list {
+                        if let Some(sid) = sessions.ids.get(s as usize)
+                            && let Some(entry) = accounting.get_mut(sid)
+                        {
+                            entry.referenced_bytes = entry.referenced_bytes.saturating_sub(len);
+                        }
+                    }
+                }
+            }
+        }
+
+        if art_owner != UNOWNED {
+            totals.artifact_unique_bytes = totals.artifact_unique_bytes.saturating_sub(len);
+            if art_owner != SHARED {
+                if let Some(sid) = sessions.ids.get(art_owner as usize)
+                    && let Some(entry) = accounting.get_mut(sid)
+                {
+                    entry.artifact_bytes = entry.artifact_bytes.saturating_sub(len);
+                }
+            } else if let Some(list) = prev_shared_art {
+                for s in list {
+                    if let Some(sid) = sessions.ids.get(s as usize)
+                        && let Some(entry) = accounting.get_mut(sid)
+                    {
+                        entry.artifact_bytes = entry.artifact_bytes.saturating_sub(len);
+                    }
+                }
+            }
+        }
+
+        if (flag & FLAG_IMPORTED) != 0 {
+            totals.imported_snapshot_unique_bytes =
+                totals.imported_snapshot_unique_bytes.saturating_sub(len);
+        }
+    }
+
+    /// Add the contribution of `cid` (already written into its slot) into `accounting` and `totals`.
+    fn add_cid_contribution(
+        &self,
+        cid: i64,
+        sessions: &SessionTable,
+        accounting: &mut HashMap<String, SessionAccountingEntry>,
+        totals: &mut AccountingTotals,
+    ) {
+        let Some((ck, slot)) = Self::split(cid) else {
+            return;
+        };
+        let Some(chunk) = self.chunks.get(&ck) else {
+            return;
+        };
+        let len = self.size_of_slot(cid, chunk.sizes[slot]);
+        let owner = chunk.owner[slot];
+        let art_owner = chunk.artifact_owner[slot];
+        let flag = chunk.flags[slot];
+
+        if owner != UNOWNED {
+            let is_external = (flag & FLAG_EXTERNAL) != 0;
+            let is_retained = (flag & FLAG_RETAINED_SNAPSHOT) != 0;
+            if !is_external {
+                totals.total_session_unique_bytes =
+                    totals.total_session_unique_bytes.saturating_add(len);
+            }
+            if owner != SHARED {
+                if let Some(sid) = sessions.ids.get(owner as usize) {
+                    let entry = accounting.entry(sid.clone()).or_default();
+                    entry.referenced_bytes = entry.referenced_bytes.saturating_add(len);
+                    if !is_external && !is_retained {
+                        entry.reclaimable_bytes = entry.reclaimable_bytes.saturating_add(len);
+                    }
+                }
+                if is_external || is_retained {
+                    totals.shared_content_bytes = totals.shared_content_bytes.saturating_add(len);
+                }
+            } else {
+                totals.shared_content_bytes = totals.shared_content_bytes.saturating_add(len);
+                if let Some(list) = self.shared_sessions.get(&cid) {
+                    for &s in list {
+                        if let Some(sid) = sessions.ids.get(s as usize) {
+                            let entry = accounting.entry(sid.clone()).or_default();
+                            entry.referenced_bytes = entry.referenced_bytes.saturating_add(len);
+                        }
+                    }
+                }
+            }
+        }
+
+        if art_owner != UNOWNED {
+            totals.artifact_unique_bytes = totals.artifact_unique_bytes.saturating_add(len);
+            if art_owner != SHARED {
+                if let Some(sid) = sessions.ids.get(art_owner as usize) {
+                    let entry = accounting.entry(sid.clone()).or_default();
+                    entry.artifact_bytes = entry.artifact_bytes.saturating_add(len);
+                }
+            } else if let Some(list) = self.shared_artifacts.get(&cid) {
+                for &s in list {
+                    if let Some(sid) = sessions.ids.get(s as usize) {
+                        let entry = accounting.entry(sid.clone()).or_default();
+                        entry.artifact_bytes = entry.artifact_bytes.saturating_add(len);
+                    }
+                }
+            }
+        }
+
+        if (flag & FLAG_IMPORTED) != 0 {
+            totals.imported_snapshot_unique_bytes =
+                totals.imported_snapshot_unique_bytes.saturating_add(len);
         }
     }
 }
@@ -634,77 +814,74 @@ impl SessionTable {
     }
 }
 
-struct LedgerTotals {
-    session_accounting: HashMap<String, SessionAccountingEntry>,
-    total_session_unique_bytes: u64,
-    shared_content_bytes: u64,
-    artifact_unique_bytes: u64,
-    imported_snapshot_unique_bytes: u64,
-}
-
-fn finalize_ledger(
-    ledger: &DenseContentLedger,
+fn finalize_chunked_ledger(
+    ledger: &ChunkedContentLedger,
     sessions: &SessionTable,
     artifact_counts: &[u64],
     imported_flags: &[bool],
-) -> LedgerTotals {
+) -> (HashMap<String, SessionAccountingEntry>, AccountingTotals) {
     let n = sessions.ids.len();
     let mut referenced = vec![0u64; n];
     let mut reclaimable = vec![0u64; n];
     let mut artifact_bytes = vec![0u64; n];
+    let mut totals = AccountingTotals::default();
 
-    let mut total_session_unique_bytes = 0u64;
-    let mut shared_content_bytes = 0u64;
-    let mut artifact_unique_bytes = 0u64;
-    let mut imported_snapshot_unique_bytes = 0u64;
-
-    for i in 0..ledger.sizes.len() {
-        let len = ledger.size_at(i);
-        let owner = ledger.owner[i];
-        let art_owner = ledger.artifact_owner[i];
-        let flag = ledger.flags[i];
-
-        if owner != UNOWNED {
-            let is_external = (flag & FLAG_EXTERNAL) != 0;
-            let is_retained = (flag & FLAG_RETAINED_SNAPSHOT) != 0;
-            if !is_external {
-                total_session_unique_bytes = total_session_unique_bytes.saturating_add(len);
+    for (&ck, chunk) in &ledger.chunks {
+        let base_cid = (ck << CHUNK_SHIFT) as i64;
+        for slot in 0..CHUNK_SIZE {
+            let owner = chunk.owner[slot];
+            let art_owner = chunk.artifact_owner[slot];
+            let flag = chunk.flags[slot];
+            if owner == UNOWNED && art_owner == UNOWNED && flag == 0 {
+                continue;
             }
-            if owner != SHARED {
-                let s = owner as usize;
-                referenced[s] = referenced[s].saturating_add(len);
-                let extra = usize::from(is_external) + usize::from(is_retained);
-                if extra == 0 {
-                    reclaimable[s] = reclaimable[s].saturating_add(len);
-                } else {
-                    shared_content_bytes = shared_content_bytes.saturating_add(len);
+            let cid = base_cid + slot as i64;
+            let len = ledger.size_of_slot(cid, chunk.sizes[slot]);
+
+            if owner != UNOWNED {
+                let is_external = (flag & FLAG_EXTERNAL) != 0;
+                let is_retained = (flag & FLAG_RETAINED_SNAPSHOT) != 0;
+                if !is_external {
+                    totals.total_session_unique_bytes =
+                        totals.total_session_unique_bytes.saturating_add(len);
                 }
-            } else {
-                shared_content_bytes = shared_content_bytes.saturating_add(len);
-                if let Some(list) = ledger.shared_sessions.get(&i) {
-                    for &s in list {
-                        let s = s as usize;
-                        referenced[s] = referenced[s].saturating_add(len);
+                if owner != SHARED {
+                    let s = owner as usize;
+                    referenced[s] = referenced[s].saturating_add(len);
+                    if !is_external && !is_retained {
+                        reclaimable[s] = reclaimable[s].saturating_add(len);
+                    } else {
+                        totals.shared_content_bytes =
+                            totals.shared_content_bytes.saturating_add(len);
+                    }
+                } else {
+                    totals.shared_content_bytes = totals.shared_content_bytes.saturating_add(len);
+                    if let Some(list) = ledger.shared_sessions.get(&cid) {
+                        for &s in list {
+                            let s = s as usize;
+                            referenced[s] = referenced[s].saturating_add(len);
+                        }
                     }
                 }
             }
-        }
 
-        if art_owner != UNOWNED {
-            artifact_unique_bytes = artifact_unique_bytes.saturating_add(len);
-            if art_owner != SHARED {
-                let s = art_owner as usize;
-                artifact_bytes[s] = artifact_bytes[s].saturating_add(len);
-            } else if let Some(list) = ledger.shared_artifacts.get(&i) {
-                for &s in list {
-                    let s = s as usize;
+            if art_owner != UNOWNED {
+                totals.artifact_unique_bytes = totals.artifact_unique_bytes.saturating_add(len);
+                if art_owner != SHARED {
+                    let s = art_owner as usize;
                     artifact_bytes[s] = artifact_bytes[s].saturating_add(len);
+                } else if let Some(list) = ledger.shared_artifacts.get(&cid) {
+                    for &s in list {
+                        let s = s as usize;
+                        artifact_bytes[s] = artifact_bytes[s].saturating_add(len);
+                    }
                 }
             }
-        }
 
-        if (flag & FLAG_IMPORTED) != 0 {
-            imported_snapshot_unique_bytes = imported_snapshot_unique_bytes.saturating_add(len);
+            if (flag & FLAG_IMPORTED) != 0 {
+                totals.imported_snapshot_unique_bytes =
+                    totals.imported_snapshot_unique_bytes.saturating_add(len);
+            }
         }
     }
 
@@ -729,78 +906,41 @@ fn finalize_ledger(
         }
     }
 
-    LedgerTotals {
-        session_accounting,
-        total_session_unique_bytes,
-        shared_content_bytes,
-        artifact_unique_bytes,
-        imported_snapshot_unique_bytes,
-    }
+    (session_accounting, totals)
 }
 
-/// Populate a dense ledger for all content IDs strictly greater than `after_cid` (use 0 for full scan).
-fn scan_content_window(
-    conn: &Connection,
-    after_cid: i64,
-    max_cid: i64,
-    raw_sessions: &[RawSession],
-) -> Result<LedgerTotals, StoreError> {
-    let base_id = if after_cid > 0 { after_cid + 1 } else { 1 };
-    let mut ledger = DenseContentLedger::new(base_id, max_cid);
-    if ledger.sizes.is_empty() {
-        return Ok(LedgerTotals {
-            session_accounting: HashMap::new(),
-            total_session_unique_bytes: 0,
-            shared_content_bytes: 0,
-            artifact_unique_bytes: 0,
-            imported_snapshot_unique_bytes: 0,
-        });
-    }
+struct InspectAgentStorageFull;
 
-    let mut sessions = SessionTable::new(raw_sessions);
+impl Query for InspectAgentStorageFull {
+    type Output = (AgentStorageSummary, AgentStorageTracker);
 
-    // 1. Load compressed payload sizes into dense Vec (no HashMap overhead).
-    if after_cid > 0 {
-        let mut stmt = conn.prepare("SELECT id, length(payload) FROM contents WHERE id > ?1")?;
-        let mut rows = stmt.query([after_cid])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let len: i64 = row.get(1)?;
-            ledger.set_size(id, len.max(0) as u64);
+    fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
+        let without_rowid = read_without_rowid_fingerprint(conn);
+        let working_sessions = load_working_sessions(conn)?;
+        let raw_sessions = load_visible_sessions(conn)?;
+        let mut sessions = SessionTable::new(&raw_sessions);
+        let mut ledger = ChunkedContentLedger::default();
+
+        // 1. Load compressed payload sizes into sparse chunks (only occupied 4096-ID blocks).
+        {
+            let mut stmt = conn.prepare("SELECT id, length(payload) FROM contents")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let len: i64 = row.get(1)?;
+                ledger.set_size(id, len.max(0) as u64);
+            }
         }
-    } else {
-        let mut stmt = conn.prepare("SELECT id, length(payload) FROM contents")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            let len: i64 = row.get(1)?;
-            ledger.set_size(id, len.max(0) as u64);
-        }
-    }
 
-    // 2. Non-session external content pins (packages, operations, executor profiles).
-    for (full_sql, inc_sql) in [
-        (
+        // 2. Non-session external content pins (packages, operations, executor profiles).
+        for sql in [
             "SELECT content_id FROM application_package_files",
-            "SELECT content_id FROM application_package_files WHERE content_id > ?1",
-        ),
-        (
             "SELECT outcome_content_id FROM application_operations WHERE outcome_content_id IS NOT NULL",
-            "SELECT outcome_content_id FROM application_operations WHERE outcome_content_id > ?1",
-        ),
-        (
             "SELECT content_id FROM agent_executor_profile_contents",
-            "SELECT content_id FROM agent_executor_profile_contents WHERE content_id > ?1",
-        ),
-    ] {
-        let sql = if after_cid > 0 { inc_sql } else { full_sql };
-        if let Ok(mut stmt) = conn.prepare(sql) {
-            let res = if after_cid > 0 {
-                stmt.query([after_cid])
-            } else {
-                stmt.query([])
-            };
-            if let Ok(mut rows) = res {
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(mut rows) = stmt.query([])
+            {
                 while let Ok(Some(row)) = rows.next() {
                     if let Ok(cid) = row.get::<_, i64>(0) {
                         ledger.mark_flag(cid, FLAG_EXTERNAL);
@@ -808,61 +948,41 @@ fn scan_content_window(
                 }
             }
         }
-    }
 
-    // 3. Build compact run -> session_idx lookup once (avoids 8M-row SQL JOINs and String clones).
-    let mut run_to_session: HashMap<String, u32> = HashMap::new();
-    {
-        let mut stmt = conn.prepare("SELECT run, session, spec_content_id FROM agent_run_specs")?;
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let run: String = row.get(0)?;
-            let sid_str = row.get_ref(1)?.as_str().unwrap_or_default();
-            let cid: i64 = row.get(2)?;
-            let s_idx = sessions.intern_str(sid_str);
-            run_to_session.insert(run, s_idx);
-            if cid > after_cid {
+        // 3. Build compact run -> session_idx lookup once (avoids 8M-row SQL JOINs & String clones).
+        let mut run_to_session: HashMap<String, u32> = HashMap::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT run, session, spec_content_id FROM agent_run_specs")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let run: String = row.get(0)?;
+                let sid_str = row.get_ref(1)?.as_str().unwrap_or_default();
+                let cid: i64 = row.get(2)?;
+                let s_idx = sessions.intern_str(sid_str);
+                run_to_session.insert(run, s_idx);
                 ledger.record_session_ref(s_idx, cid);
             }
         }
-    }
 
-    // 4. Run-scoped large tables: scan single-table (zero SQL JOIN, zero String allocation).
-    for (full_sql, inc_sql, is_artifact) in [
-        (
-            "SELECT run, content_id FROM agent_request_specs",
-            "SELECT run, content_id FROM agent_request_specs WHERE content_id > ?1",
-            false,
-        ),
-        (
-            "SELECT run, content_id FROM agent_answer_parts",
-            "SELECT run, content_id FROM agent_answer_parts WHERE content_id > ?1",
-            false,
-        ),
-        (
-            "SELECT run, body_content_id FROM agent_facts",
-            "SELECT run, body_content_id FROM agent_facts WHERE body_content_id > ?1",
-            false,
-        ),
-        (
-            "SELECT run, content_id FROM agent_content_pins",
-            "SELECT run, content_id FROM agent_content_pins WHERE content_id > ?1",
-            false,
-        ),
-        (
-            "SELECT run, content_id FROM agent_history_content_refs",
-            "SELECT run, content_id FROM agent_history_content_refs WHERE content_id > ?1",
-            true,
-        ),
-    ] {
-        let sql = if after_cid > 0 { inc_sql } else { full_sql };
-        if let Ok(mut stmt) = conn.prepare(sql) {
-            let res = if after_cid > 0 {
-                stmt.query([after_cid])
-            } else {
-                stmt.query([])
-            };
-            if let Ok(mut rows) = res {
+        // 4. Run-scoped large tables: single-table scans with zero-copy &str run lookup.
+        for (sql, is_artifact) in [
+            ("SELECT run, content_id FROM agent_request_specs", false),
+            ("SELECT run, content_id FROM agent_answer_parts", false),
+            ("SELECT run, body_content_id FROM agent_facts", false),
+            ("SELECT run, content_id FROM agent_content_pins", false),
+            (
+                "SELECT run, content_id FROM agent_history_content_refs",
+                true,
+            ),
+            (
+                "SELECT run, descriptor_content_id FROM agent_external_steering",
+                false,
+            ),
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(mut rows) = stmt.query([])
+            {
                 while let Ok(Some(row)) = rows.next() {
                     let Ok(run_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) else {
                         continue;
@@ -879,55 +999,57 @@ fn scan_content_window(
                 }
             }
         }
-    }
 
-    // 5. Session-scoped tables.
-    for (full_sql, inc_sql) in [
-        (
+        // 5. Session-scoped tables (plus cell -> session map for standalone cell pins).
+        let mut cell_to_session: HashMap<String, u32> = HashMap::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT cell, session, body_content_id FROM agent_standalone_cell_events")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                let Ok(cell) = row.get::<_, String>(0) else {
+                    continue;
+                };
+                let Ok(sid_str) = row.get_ref(1).and_then(|v| Ok(v.as_str()?)) else {
+                    continue;
+                };
+                let Ok(cid) = row.get::<_, i64>(2) else {
+                    continue;
+                };
+                let s_idx = sessions.intern_str(sid_str);
+                cell_to_session.insert(cell, s_idx);
+                ledger.record_session_ref(s_idx, cid);
+            }
+        }
+        if !cell_to_session.is_empty()
+            && let Ok(mut stmt) =
+                conn.prepare("SELECT cell, content_id FROM agent_standalone_cell_pins")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                let Ok(cell_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) else {
+                    continue;
+                };
+                let Ok(cid) = row.get::<_, i64>(1) else {
+                    continue;
+                };
+                if let Some(&s_idx) = cell_to_session.get(cell_str) {
+                    ledger.record_session_ref(s_idx, cid);
+                }
+            }
+        }
+
+        for sql in [
             "SELECT session, body_content_id FROM agent_queue_events",
-            "SELECT session, body_content_id FROM agent_queue_events WHERE body_content_id > ?1",
-        ),
-        (
             "SELECT session, content_id FROM agent_queue_content_pins",
-            "SELECT session, content_id FROM agent_queue_content_pins WHERE content_id > ?1",
-        ),
-        (
-            "SELECT session, body_content_id FROM agent_standalone_cell_events",
-            "SELECT session, body_content_id FROM agent_standalone_cell_events WHERE body_content_id > ?1",
-        ),
-        (
-            "SELECT e.session, p.content_id FROM agent_standalone_cell_pins p JOIN agent_standalone_cell_events e ON e.cell = p.cell",
-            "SELECT e.session, p.content_id FROM agent_standalone_cell_pins p JOIN agent_standalone_cell_events e ON e.cell = p.cell WHERE p.content_id > ?1",
-        ),
-        (
             "SELECT session, value_content_id FROM agent_session_values",
-            "SELECT session, value_content_id FROM agent_session_values WHERE value_content_id > ?1",
-        ),
-        (
             "SELECT session, content_id FROM agent_cell_notifications",
-            "SELECT session, content_id FROM agent_cell_notifications WHERE content_id > ?1",
-        ),
-        (
             "SELECT session, spec_content_id FROM agent_usage_aux_specs",
-            "SELECT session, spec_content_id FROM agent_usage_aux_specs WHERE spec_content_id > ?1",
-        ),
-        (
             "SELECT s.session, e.body_content_id FROM agent_usage_aux_events e JOIN agent_usage_aux_specs s ON s.request = e.request",
-            "SELECT s.session, e.body_content_id FROM agent_usage_aux_events e JOIN agent_usage_aux_specs s ON s.request = e.request WHERE e.body_content_id > ?1",
-        ),
-        (
-            "SELECT session, descriptor_content_id FROM agent_external_steering",
-            "SELECT session, descriptor_content_id FROM agent_external_steering WHERE descriptor_content_id > ?1",
-        ),
-    ] {
-        let sql = if after_cid > 0 { inc_sql } else { full_sql };
-        if let Ok(mut stmt) = conn.prepare(sql) {
-            let res = if after_cid > 0 {
-                stmt.query([after_cid])
-            } else {
-                stmt.query([])
-            };
-            if let Ok(mut rows) = res {
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(mut rows) = stmt.query([])
+            {
                 while let Ok(Some(row)) = rows.next() {
                     let Ok(sid_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) else {
                         continue;
@@ -940,92 +1062,56 @@ fn scan_content_window(
                 }
             }
         }
-    }
 
-    // 6. Artifacts & artifact registrations.
-    let mut artifact_counts: Vec<u64> = vec![0; sessions.ids.len()];
-    {
-        let sql = if after_cid > 0 {
-            "SELECT session, content_id FROM agent_artifacts WHERE content_id > ?1"
-        } else {
-            "SELECT session, content_id FROM agent_artifacts"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = if after_cid > 0 {
-            stmt.query([after_cid])?
-        } else {
-            stmt.query([])?
-        };
-        while let Some(row) = rows.next()? {
-            let sid_str = row.get_ref(0)?.as_str().unwrap_or_default();
-            let cid: i64 = row.get(1)?;
-            let s_idx = sessions.intern_str(sid_str);
-            if artifact_counts.len() <= s_idx as usize {
-                artifact_counts.resize(s_idx as usize + 1, 0);
-            }
-            artifact_counts[s_idx as usize] += 1;
-            ledger.record_artifact_ref(s_idx, cid);
-            ledger.record_session_ref(s_idx, cid);
-        }
-    }
-    {
-        let sql = if after_cid > 0 {
-            "SELECT session, body_content_id, content_id, provenance_content_id
-             FROM agent_session_artifact_registrations
-             WHERE content_id > ?1 OR body_content_id > ?1 OR provenance_content_id > ?1"
-        } else {
-            "SELECT session, body_content_id, content_id, provenance_content_id
-             FROM agent_session_artifact_registrations"
-        };
-        let mut stmt = conn.prepare(sql)?;
-        let mut rows = if after_cid > 0 {
-            stmt.query([after_cid])?
-        } else {
-            stmt.query([])?
-        };
-        while let Some(row) = rows.next()? {
-            let sid_str = row.get_ref(0)?.as_str().unwrap_or_default();
-            let body_cid: i64 = row.get(1)?;
-            let cid: i64 = row.get(2)?;
-            let prov_cid: Option<i64> = row.get(3)?;
-            let s_idx = sessions.intern_str(sid_str);
-            ledger.record_artifact_ref(s_idx, cid);
-            ledger.record_session_ref(s_idx, body_cid);
-            ledger.record_session_ref(s_idx, cid);
-            if let Some(p) = prov_cid {
-                ledger.record_session_ref(s_idx, p);
+        // 6. Artifacts & artifact registrations.
+        let mut artifact_counts: Vec<u64> = vec![0; sessions.ids.len()];
+        {
+            let mut stmt = conn.prepare("SELECT session, content_id FROM agent_artifacts")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let sid_str = row.get_ref(0)?.as_str().unwrap_or_default();
+                let cid: i64 = row.get(1)?;
+                let s_idx = sessions.intern_str(sid_str);
+                if artifact_counts.len() <= s_idx as usize {
+                    artifact_counts.resize(s_idx as usize + 1, 0);
+                }
+                artifact_counts[s_idx as usize] += 1;
+                ledger.record_artifact_ref(s_idx, cid);
+                ledger.record_session_ref(s_idx, cid);
             }
         }
-    }
+        {
+            let mut stmt = conn.prepare(
+                "SELECT session, body_content_id, content_id, provenance_content_id
+                 FROM agent_session_artifact_registrations",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let sid_str = row.get_ref(0)?.as_str().unwrap_or_default();
+                let body_cid: i64 = row.get(1)?;
+                let cid: i64 = row.get(2)?;
+                let prov_cid: Option<i64> = row.get(3)?;
+                let s_idx = sessions.intern_str(sid_str);
+                ledger.record_artifact_ref(s_idx, cid);
+                ledger.record_session_ref(s_idx, body_cid);
+                ledger.record_session_ref(s_idx, cid);
+                if let Some(p) = prov_cid {
+                    ledger.record_session_ref(s_idx, p);
+                }
+            }
+        }
 
-    // 7. Imported history snapshots (pinned against reclaimable_bytes).
-    let mut imported_flags: Vec<bool> = vec![false; sessions.ids.len()];
-    for (full_sql, inc_sql) in [
-        (
+        // 7. Imported history snapshots (pinned against reclaimable_bytes).
+        let mut imported_flags: Vec<bool> = vec![false; sessions.ids.len()];
+        for sql in [
             "SELECT session, manifest_content_id FROM agent_history_snapshots",
-            "SELECT session, manifest_content_id FROM agent_history_snapshots WHERE manifest_content_id > ?1",
-        ),
-        (
             "SELECT s.session, p.content_id FROM agent_history_snapshot_pins p JOIN agent_history_snapshots s ON s.snapshot = p.snapshot",
-            "SELECT s.session, p.content_id FROM agent_history_snapshot_pins p JOIN agent_history_snapshots s ON s.snapshot = p.snapshot WHERE p.content_id > ?1",
-        ),
-        (
             "SELECT s.session, r.content_id FROM agent_history_snapshot_run_refs r JOIN agent_history_snapshots s ON s.snapshot = r.snapshot",
-            "SELECT s.session, r.content_id FROM agent_history_snapshot_run_refs r JOIN agent_history_snapshots s ON s.snapshot = r.snapshot WHERE r.content_id > ?1",
-        ),
-        (
             "SELECT session, manifest_content_id FROM agent_history_snapshot_imports",
-            "SELECT session, manifest_content_id FROM agent_history_snapshot_imports WHERE manifest_content_id > ?1",
-        ),
-    ] {
-        let sql = if after_cid > 0 { inc_sql } else { full_sql };
-        if let Ok(mut stmt) = conn.prepare(sql) {
-            let res = if after_cid > 0 {
-                stmt.query([after_cid])
-            } else {
-                stmt.query([])
-            };
-            if let Ok(mut rows) = res {
+        ] {
+            if let Ok(mut stmt) = conn.prepare(sql)
+                && let Ok(mut rows) = stmt.query([])
+            {
                 while let Ok(Some(row)) = rows.next() {
                     let Ok(sid_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) else {
                         continue;
@@ -1043,31 +1129,11 @@ fn scan_content_window(
                 }
             }
         }
-    }
 
-    Ok(finalize_ledger(
-        &ledger,
-        &sessions,
-        &artifact_counts,
-        &imported_flags,
-    ))
-}
-
-struct InspectAgentStorageFull;
-
-impl Query for InspectAgentStorageFull {
-    type Output = (AgentStorageSummary, AgentStorageBaseline);
-
-    fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
-        let sentinels = read_fast_sentinels(conn)?;
-        let working_sessions = load_working_sessions(conn)?;
-        let raw_sessions = load_visible_sessions(conn)?;
-        let baseline_session_ids: Vec<String> = raw_sessions.iter().map(|s| s.id.clone()).collect();
-
-        let totals = scan_content_window(conn, 0, sentinels.max_content_id, &raw_sessions)?;
-        let sessions =
-            assemble_session_entries(raw_sessions, &working_sessions, &totals.session_accounting);
-
+        let (session_accounting, totals) =
+            finalize_chunked_ledger(&ledger, &sessions, &artifact_counts, &imported_flags);
+        let session_entries =
+            assemble_session_entries(raw_sessions, &working_sessions, &session_accounting);
         let memory_entry_count: u64 = conn.query_row(
             "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
             [],
@@ -1076,7 +1142,7 @@ impl Query for InspectAgentStorageFull {
         let worktree_usage = load_worktree_usage(conn)?;
 
         let summary = AgentStorageSummary {
-            sessions,
+            sessions: session_entries,
             total_session_unique_bytes: totals.total_session_unique_bytes,
             shared_content_bytes: totals.shared_content_bytes,
             artifact_unique_bytes: totals.artifact_unique_bytes,
@@ -1084,125 +1150,459 @@ impl Query for InspectAgentStorageFull {
             memory_entry_count,
             worktree_usage,
         };
-        let baseline = AgentStorageBaseline {
-            version: BASELINE_VERSION,
-            min_content_id: sentinels.min_content_id,
-            max_content_id: sentinels.max_content_id,
-            recompression_cursor: sentinels.recompression_cursor,
-            retirement_count: sentinels.retirement_count,
-            pending_releases_count: sentinels.pending_releases_count,
-            artifacts_count: sentinels.artifacts_count,
-            snapshots_count: sentinels.snapshots_count,
-            package_files_count: sentinels.package_files_count,
-            baseline_session_ids,
-            session_accounting: totals.session_accounting,
-            total_session_unique_bytes: totals.total_session_unique_bytes,
-            shared_content_bytes: totals.shared_content_bytes,
-            artifact_unique_bytes: totals.artifact_unique_bytes,
-            imported_snapshot_unique_bytes: totals.imported_snapshot_unique_bytes,
+        let tracker = AgentStorageTracker {
+            ledger,
+            sessions,
+            session_accounting,
+            totals,
+            without_rowid,
         };
-        Ok((summary, baseline))
+        Ok((summary, tracker))
     }
 }
 
-struct RefreshAgentStorageIncremental {
-    baseline: AgentStorageBaseline,
+/// Resolve newly inserted reference rowids to their exact `content_id`(s) via O(log N) rowid lookups.
+fn resolve_inserted_ref_cids(
+    conn: &Connection,
+    table: StorageRefTable,
+    rowid: i64,
+    affected_cids: &mut BTreeSet<i64>,
+    affected_artifact_sessions: &mut HashSet<String>,
+    affected_imported_sessions: &mut HashSet<String>,
+) {
+    let single_cid = |sql: &str, out: &mut BTreeSet<i64>| {
+        if let Ok(Some(cid)) = conn
+            .query_row(sql, [rowid], |r| r.get::<_, Option<i64>>(0))
+            .optional()
+            && let Some(cid) = cid
+        {
+            out.insert(cid);
+        }
+    };
+    match table {
+        StorageRefTable::AgentRunSpecs => {
+            single_cid("SELECT spec_content_id FROM agent_run_specs WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentRequestSpecs => {
+            single_cid("SELECT content_id FROM agent_request_specs WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentAnswerParts => {
+            single_cid("SELECT content_id FROM agent_answer_parts WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentFacts => {
+            single_cid("SELECT body_content_id FROM agent_facts WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentContentPins => {
+            single_cid("SELECT content_id FROM agent_content_pins WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentHistoryContentRefs => {
+            single_cid("SELECT content_id FROM agent_history_content_refs WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentQueueEvents => {
+            single_cid("SELECT body_content_id FROM agent_queue_events WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentQueueContentPins => {
+            single_cid("SELECT content_id FROM agent_queue_content_pins WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentStandaloneCellEvents => {
+            single_cid("SELECT body_content_id FROM agent_standalone_cell_events WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentStandaloneCellPins => {
+            single_cid("SELECT content_id FROM agent_standalone_cell_pins WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentSessionValues => {
+            single_cid("SELECT value_content_id FROM agent_session_values WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentCellNotifications => {
+            single_cid("SELECT content_id FROM agent_cell_notifications WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentUsageAuxSpecs => {
+            single_cid("SELECT spec_content_id FROM agent_usage_aux_specs WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentUsageAuxEvents => {
+            single_cid("SELECT body_content_id FROM agent_usage_aux_events WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentExternalSteering => {
+            single_cid("SELECT descriptor_content_id FROM agent_external_steering WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::AgentArtifacts => {
+            if let Ok(Some((sid, cid))) = conn
+                .query_row(
+                    "SELECT session, content_id FROM agent_artifacts WHERE rowid = ?1",
+                    [rowid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+            {
+                affected_cids.insert(cid);
+                affected_artifact_sessions.insert(sid);
+            }
+        }
+        StorageRefTable::AgentSessionArtifactRegistrations => {
+            if let Ok(Some((body_cid, cid, prov_cid))) = conn
+                .query_row(
+                    "SELECT body_content_id, content_id, provenance_content_id
+                     FROM agent_session_artifact_registrations WHERE rowid = ?1",
+                    [rowid],
+                    |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, Option<i64>>(2)?)),
+                )
+                .optional()
+            {
+                affected_cids.insert(body_cid);
+                affected_cids.insert(cid);
+                if let Some(p) = prov_cid {
+                    affected_cids.insert(p);
+                }
+            }
+        }
+        StorageRefTable::AgentHistorySnapshots => {
+            if let Ok(Some((sid, cid))) = conn
+                .query_row(
+                    "SELECT session, manifest_content_id FROM agent_history_snapshots WHERE rowid = ?1",
+                    [rowid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+            {
+                affected_cids.insert(cid);
+                affected_imported_sessions.insert(sid);
+            }
+        }
+        StorageRefTable::AgentHistorySnapshotImports => {
+            if let Ok(Some((sid, cid))) = conn
+                .query_row(
+                    "SELECT session, manifest_content_id FROM agent_history_snapshot_imports WHERE rowid = ?1",
+                    [rowid],
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+                )
+                .optional()
+            {
+                affected_cids.insert(cid);
+                affected_imported_sessions.insert(sid);
+            }
+        }
+        StorageRefTable::ApplicationPackageFiles => {
+            single_cid("SELECT content_id FROM application_package_files WHERE rowid = ?1", affected_cids);
+        }
+        StorageRefTable::ApplicationOperations => {
+            single_cid(
+                "SELECT outcome_content_id FROM application_operations WHERE rowid = ?1",
+                affected_cids,
+            );
+        }
+    }
 }
 
-impl Query for RefreshAgentStorageIncremental {
-    type Output = Option<(AgentStorageSummary, AgentStorageBaseline)>;
+/// Recompute the exact authoritative ownership & size of a single `cid` using indexed
+/// `WHERE content_id = ?1` point lookups (zero full-table scans).
+fn recompute_single_cid(
+    conn: &Connection,
+    cid: i64,
+    tracker: &mut AgentStorageTracker,
+) -> Result<(), StoreError> {
+    tracker.ledger.clear_and_subtract_cid(
+        cid,
+        &tracker.sessions,
+        &mut tracker.session_accounting,
+        &mut tracker.totals,
+    );
+
+    let Some(payload_len) = conn
+        .query_row(
+            "SELECT length(payload) FROM contents WHERE id = ?1",
+            [cid],
+            |r| r.get::<_, i64>(0),
+        )
+        .optional()?
+    else {
+        // Content row was deleted: old contribution already subtracted above.
+        return Ok(());
+    };
+    let len = payload_len.max(0) as u64;
+    tracker.ledger.set_size(cid, len);
+
+    // 1. External pins (all indexed on content_id).
+    for sql in [
+        "SELECT 1 FROM application_package_files WHERE content_id = ?1 LIMIT 1",
+        "SELECT 1 FROM application_operations WHERE outcome_content_id = ?1 LIMIT 1",
+        "SELECT 1 FROM agent_executor_profile_contents WHERE content_id = ?1 LIMIT 1",
+    ] {
+        if conn
+            .query_row(sql, [cid], |r| r.get::<_, i64>(0))
+            .optional()
+            .ok()
+            .flatten()
+            .is_some()
+        {
+            tracker.ledger.mark_flag(cid, FLAG_EXTERNAL);
+            break;
+        }
+    }
+
+    // 2. Run-scoped tables: lookup by content_id index, resolve session via PK on agent_run_specs.
+    for (sql, is_artifact) in [
+        (
+            "SELECT session FROM agent_run_specs WHERE spec_content_id = ?1",
+            false,
+        ),
+        (
+            "SELECT r.session FROM agent_request_specs t JOIN agent_run_specs r ON r.run = t.run WHERE t.content_id = ?1",
+            false,
+        ),
+        (
+            "SELECT r.session FROM agent_answer_parts t JOIN agent_run_specs r ON r.run = t.run WHERE t.content_id = ?1",
+            false,
+        ),
+        (
+            "SELECT r.session FROM agent_facts t JOIN agent_run_specs r ON r.run = t.run WHERE t.body_content_id = ?1",
+            false,
+        ),
+        (
+            "SELECT r.session FROM agent_content_pins t JOIN agent_run_specs r ON r.run = t.run WHERE t.content_id = ?1",
+            false,
+        ),
+        (
+            "SELECT r.session FROM agent_history_content_refs t JOIN agent_run_specs r ON r.run = t.run WHERE t.content_id = ?1",
+            true,
+        ),
+        (
+            "SELECT r.session FROM agent_external_steering t JOIN agent_run_specs r ON r.run = t.run WHERE t.descriptor_content_id = ?1",
+            false,
+        ),
+    ] {
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([cid])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(sid_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) {
+                    let s_idx = tracker.sessions.intern_str(sid_str);
+                    tracker.ledger.record_session_ref(s_idx, cid);
+                    if is_artifact {
+                        tracker.ledger.record_artifact_ref(s_idx, cid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Session-scoped tables (all indexed on content_id).
+    for sql in [
+        "SELECT session FROM agent_queue_events WHERE body_content_id = ?1",
+        "SELECT session FROM agent_queue_content_pins WHERE content_id = ?1",
+        "SELECT session FROM agent_standalone_cell_events WHERE body_content_id = ?1",
+        "SELECT session FROM agent_session_values WHERE value_content_id = ?1",
+        "SELECT session FROM agent_cell_notifications WHERE content_id = ?1",
+        "SELECT session FROM agent_usage_aux_specs WHERE spec_content_id = ?1",
+        "SELECT s.session FROM agent_usage_aux_events e JOIN agent_usage_aux_specs s ON s.request = e.request WHERE e.body_content_id = ?1",
+    ] {
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([cid])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(sid_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) {
+                    let s_idx = tracker.sessions.intern_str(sid_str);
+                    tracker.ledger.record_session_ref(s_idx, cid);
+                }
+            }
+        }
+    }
+
+    // Only touch agent_standalone_cell_events if agent_standalone_cell_pins actually indexes this cid.
+    if let Ok(mut pin_stmt) =
+        conn.prepare("SELECT cell FROM agent_standalone_cell_pins WHERE content_id = ?1")
+        && let Ok(mut pin_rows) = pin_stmt.query([cid])
+    {
+        let mut cells = Vec::new();
+        while let Ok(Some(row)) = pin_rows.next() {
+            if let Ok(cell) = row.get::<_, String>(0) {
+                cells.push(cell);
+            }
+        }
+        for cell in cells {
+            if let Ok(Some(sid)) = conn
+                .query_row(
+                    "SELECT session FROM agent_standalone_cell_events WHERE cell = ?1 LIMIT 1",
+                    [cell.as_str()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+            {
+                let s_idx = tracker.sessions.intern_str(&sid);
+                tracker.ledger.record_session_ref(s_idx, cid);
+            }
+        }
+    }
+
+    // 4. Artifacts & registrations.
+    for (sql, is_artifact) in [
+        (
+            "SELECT session FROM agent_artifacts WHERE content_id = ?1",
+            true,
+        ),
+        (
+            "SELECT session FROM agent_session_artifact_registrations WHERE content_id = ?1",
+            true,
+        ),
+        (
+            "SELECT session FROM agent_session_artifact_registrations WHERE body_content_id = ?1",
+            false,
+        ),
+        (
+            "SELECT session FROM agent_session_artifact_registrations WHERE provenance_content_id = ?1",
+            false,
+        ),
+    ] {
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([cid])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(sid_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) {
+                    let s_idx = tracker.sessions.intern_str(sid_str);
+                    tracker.ledger.record_session_ref(s_idx, cid);
+                    if is_artifact {
+                        tracker.ledger.record_artifact_ref(s_idx, cid);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Imported history snapshots.
+    for sql in [
+        "SELECT session FROM agent_history_snapshots WHERE manifest_content_id = ?1",
+        "SELECT s.session FROM agent_history_snapshot_pins p JOIN agent_history_snapshots s ON s.snapshot = p.snapshot WHERE p.content_id = ?1",
+        "SELECT s.session FROM agent_history_snapshot_run_refs r JOIN agent_history_snapshots s ON s.snapshot = r.snapshot WHERE r.content_id = ?1",
+        "SELECT session FROM agent_history_snapshot_imports WHERE manifest_content_id = ?1",
+    ] {
+        if let Ok(mut stmt) = conn.prepare(sql)
+            && let Ok(mut rows) = stmt.query([cid])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(sid_str) = row.get_ref(0).and_then(|v| Ok(v.as_str()?)) {
+                    let s_idx = tracker.sessions.intern_str(sid_str);
+                    tracker
+                        .ledger
+                        .mark_flag(cid, FLAG_IMPORTED | FLAG_RETAINED_SNAPSHOT);
+                    tracker.ledger.record_session_ref(s_idx, cid);
+                    tracker
+                        .session_accounting
+                        .entry(sid_str.to_owned())
+                        .or_default()
+                        .imported = true;
+                }
+            }
+        }
+    }
+
+    tracker.ledger.add_cid_contribution(
+        cid,
+        &tracker.sessions,
+        &mut tracker.session_accounting,
+        &mut tracker.totals,
+    );
+    Ok(())
+}
+
+struct RefreshAgentStorageDelta {
+    tracker: AgentStorageTracker,
+    changes: StorageChangesSince,
+}
+
+impl Query for RefreshAgentStorageDelta {
+    type Output = Option<(AgentStorageSummary, AgentStorageTracker)>;
 
     fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
-        let mut baseline = self.baseline;
-        if baseline.version != BASELINE_VERSION {
+        let mut tracker = self.tracker;
+
+        // Verify the 3 WITHOUT ROWID tables that SQLite update_hook does not cover.
+        let current_without_rowid = read_without_rowid_fingerprint(conn);
+        if current_without_rowid != tracker.without_rowid {
             return Ok(None);
         }
 
-        let sentinels = read_fast_sentinels(conn)?;
-        // Any deletion, retirement, recompression, content release drain, or large backlog
-        // invalidates the append-only assumption and triggers a fresh dense full scan.
-        let content_deleted = baseline.max_content_id > 0
-            && (sentinels.max_content_id < baseline.max_content_id
-                || sentinels.min_content_id > baseline.min_content_id);
-        let recompressed = sentinels.recompression_cursor != baseline.recompression_cursor;
-        let retired_changed = sentinels.retirement_count != baseline.retirement_count;
-        let releases_drained = sentinels.pending_releases_count < baseline.pending_releases_count;
-        let tables_changed = sentinels.artifacts_count < baseline.artifacts_count
-            || sentinels.snapshots_count != baseline.snapshots_count
-            || sentinels.package_files_count != baseline.package_files_count;
-        let delta_too_large = sentinels
-            .max_content_id
-            .saturating_sub(baseline.max_content_id)
-            > MAX_INCREMENTAL_CONTENT_DELTA;
-
-        if content_deleted
-            || recompressed
-            || retired_changed
-            || releases_drained
-            || tables_changed
-            || delta_too_large
-        {
-            return Ok(None);
+        match self.changes {
+            StorageChangesSince::RequiresFullRescan { .. } => return Ok(None),
+            StorageChangesSince::Unchanged { .. } => {}
+            StorageChangesSince::Delta {
+                dirty_cids,
+                inserted_refs,
+                ..
+            } => {
+                let mut affected_cids: BTreeSet<i64> = dirty_cids.into_iter().collect();
+                let mut affected_artifact_sessions = HashSet::new();
+                let mut affected_imported_sessions = HashSet::new();
+                for (table, rowid) in inserted_refs {
+                    resolve_inserted_ref_cids(
+                        conn,
+                        table,
+                        rowid,
+                        &mut affected_cids,
+                        &mut affected_artifact_sessions,
+                        &mut affected_imported_sessions,
+                    );
+                }
+                if affected_cids.len() > MAX_DELTA_CIDS {
+                    return Ok(None);
+                }
+                for cid in affected_cids {
+                    recompute_single_cid(conn, cid, &mut tracker)?;
+                }
+                for sid in affected_artifact_sessions {
+                    let count: i64 = conn.query_row(
+                        "SELECT COUNT(*) FROM agent_artifacts WHERE session = ?1",
+                        [sid.as_str()],
+                        |r| r.get(0),
+                    )?;
+                    tracker
+                        .session_accounting
+                        .entry(sid)
+                        .or_default()
+                        .artifact_count = count.max(0) as u64;
+                }
+                for sid in affected_imported_sessions {
+                    tracker.session_accounting.entry(sid).or_default().imported = true;
+                }
+            }
         }
 
         let working_sessions = load_working_sessions(conn)?;
         let raw_sessions = load_visible_sessions(conn)?;
+        let session_entries =
+            assemble_session_entries(raw_sessions, &working_sessions, &tracker.session_accounting);
+        let memory_entry_count: u64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )? as u64;
+        let worktree_usage = load_worktree_usage(conn)?;
 
-        // Verify no session from the baseline vanished (e.g. direct DELETE from session_control).
-        let live_set: HashSet<&str> = raw_sessions.iter().map(|s| s.id.as_str()).collect();
-        if baseline
-            .baseline_session_ids
-            .iter()
-            .any(|id| !live_set.contains(id.as_str()))
-        {
-            return Ok(None);
-        }
+        let summary = AgentStorageSummary {
+            sessions: session_entries,
+            total_session_unique_bytes: tracker.totals.total_session_unique_bytes,
+            shared_content_bytes: tracker.totals.shared_content_bytes,
+            artifact_unique_bytes: tracker.totals.artifact_unique_bytes,
+            imported_snapshot_unique_bytes: tracker.totals.imported_snapshot_unique_bytes,
+            memory_entry_count,
+            worktree_usage,
+        };
+        Ok(Some((summary, tracker)))
+    }
+}
 
-        // Advance baseline strictly over disjoint new content IDs `> baseline.max_content_id`.
-        if sentinels.max_content_id > baseline.max_content_id {
-            let delta = scan_content_window(
-                conn,
-                baseline.max_content_id,
-                sentinels.max_content_id,
-                &raw_sessions,
-            )?;
-            for (sid, d) in delta.session_accounting {
-                let entry = baseline.session_accounting.entry(sid).or_default();
-                entry.referenced_bytes = entry.referenced_bytes.saturating_add(d.referenced_bytes);
-                entry.reclaimable_bytes =
-                    entry.reclaimable_bytes.saturating_add(d.reclaimable_bytes);
-                entry.artifact_bytes = entry.artifact_bytes.saturating_add(d.artifact_bytes);
-                entry.artifact_count = entry.artifact_count.saturating_add(d.artifact_count);
-                entry.imported |= d.imported;
-            }
-            baseline.total_session_unique_bytes = baseline
-                .total_session_unique_bytes
-                .saturating_add(delta.total_session_unique_bytes);
-            baseline.shared_content_bytes = baseline
-                .shared_content_bytes
-                .saturating_add(delta.shared_content_bytes);
-            baseline.artifact_unique_bytes = baseline
-                .artifact_unique_bytes
-                .saturating_add(delta.artifact_unique_bytes);
-            baseline.imported_snapshot_unique_bytes = baseline
-                .imported_snapshot_unique_bytes
-                .saturating_add(delta.imported_snapshot_unique_bytes);
-            baseline.max_content_id = sentinels.max_content_id;
-            if baseline.min_content_id == 0 {
-                baseline.min_content_id = sentinels.min_content_id;
-            }
-        }
+struct AssembleFromPersistedSnapshot {
+    snapshot: PersistedAgentSnapshot,
+}
 
-        baseline.pending_releases_count = sentinels.pending_releases_count;
-        baseline.artifacts_count = sentinels.artifacts_count;
-        baseline.snapshots_count = sentinels.snapshots_count;
-        baseline.package_files_count = sentinels.package_files_count;
-        baseline.baseline_session_ids = raw_sessions.iter().map(|s| s.id.clone()).collect();
+impl Query for AssembleFromPersistedSnapshot {
+    type Output = AgentStorageSummary;
 
+    fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
+        let working_sessions = load_working_sessions(conn)?;
+        let raw_sessions = load_visible_sessions(conn)?;
         let sessions = assemble_session_entries(
             raw_sessions,
             &working_sessions,
-            &baseline.session_accounting,
+            &self.snapshot.session_accounting,
         );
         let memory_entry_count: u64 = conn.query_row(
             "SELECT COUNT(*) FROM agent_memory_versions WHERE disposition = 'current'",
@@ -1211,16 +1611,15 @@ impl Query for RefreshAgentStorageIncremental {
         )? as u64;
         let worktree_usage = load_worktree_usage(conn)?;
 
-        let summary = AgentStorageSummary {
+        Ok(AgentStorageSummary {
             sessions,
-            total_session_unique_bytes: baseline.total_session_unique_bytes,
-            shared_content_bytes: baseline.shared_content_bytes,
-            artifact_unique_bytes: baseline.artifact_unique_bytes,
-            imported_snapshot_unique_bytes: baseline.imported_snapshot_unique_bytes,
+            total_session_unique_bytes: self.snapshot.totals.total_session_unique_bytes,
+            shared_content_bytes: self.snapshot.totals.shared_content_bytes,
+            artifact_unique_bytes: self.snapshot.totals.artifact_unique_bytes,
+            imported_snapshot_unique_bytes: self.snapshot.totals.imported_snapshot_unique_bytes,
             memory_entry_count,
             worktree_usage,
-        };
-        Ok(Some((summary, baseline)))
+        })
     }
 }
 
@@ -1242,20 +1641,21 @@ fn effective_session_revision(
 }
 
 fn extract_worktree_dir_id_from_workspace(ws: &Value) -> Option<String> {
-    let wt = ws.get("worktree")?;
-    if let Some(id) = wt.get("id").and_then(Value::as_str)
-        && !id.is_empty()
-    {
-        return Some(id.to_owned());
-    }
-    if let Some(dir) = wt.get("directory").and_then(Value::as_str)
-        && let Some(name) = Path::new(dir)
-            .parent()
-            .and_then(|p| p.file_name())
-            .and_then(|n| n.to_str())
-        && !name.is_empty()
-    {
-        return Some(name.to_owned());
+    if let Some(wt) = ws.get("worktree") {
+        if let Some(id) = wt.get("id").and_then(Value::as_str)
+            && !id.is_empty()
+        {
+            return Some(id.to_owned());
+        }
+        if let Some(dir) = wt.get("directory").and_then(Value::as_str)
+            && let Some(name) = Path::new(dir)
+                .parent()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+            && !name.is_empty()
+        {
+            return Some(name.to_owned());
+        }
     }
     if let Some(path) = ws.get("path").and_then(Value::as_str) {
         let mut iter = Path::new(path).components();

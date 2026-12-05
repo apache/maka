@@ -70,6 +70,7 @@ pub use creation::{CreationRejection, SessionCreationRequest};
 
 mod routes;
 mod storage;
+pub use crate::connection::{StorageChangesSince, StorageRefTable};
 pub use storage::{
     CheckpointCleanupReport, CheckpointStorageOverview, DatabaseStorageStats,
     InstalledPackageStorage, PluginDataStorage, QuickDatabaseStorageStats,
@@ -245,6 +246,11 @@ impl RootStore {
     /// Monotonic O(1) commit counter incremented on every committed SQLite write.
     pub fn write_generation(&self) -> u64 {
         self.log.connection.write_generation()
+    }
+
+    /// Authoritative content & reference mutations committed since `since_generation`.
+    pub fn storage_changes_since(&self, since_generation: u64) -> StorageChangesSince {
+        self.log.connection.storage_changes_since(since_generation)
     }
 
     /// Hold shared custody over a managed worktree ID across creation or session-workspace reuse

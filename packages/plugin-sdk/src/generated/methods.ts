@@ -9514,6 +9514,7 @@ export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
   databaseFreelistBytes: number;
   pendingContentReleases: number;
   dbstatAvailable: boolean;
+  dbstatPending: boolean;
   configBytes: number;
   clientStateBytes: number;
   updatesCacheBytes: number;

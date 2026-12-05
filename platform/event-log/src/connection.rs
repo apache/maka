@@ -731,6 +731,199 @@ impl Drop for CloseWriterIngress {
     }
 }
 
+const MAX_PENDING_STORAGE_CHANGES: usize = 16_384;
+const MAX_FEED_STORAGE_EVENTS: usize = 32_768;
+
+/// ROWID-backed content reference tables tracked via SQLite `update_hook`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum StorageRefTable {
+    AgentRunSpecs,
+    AgentRequestSpecs,
+    AgentAnswerParts,
+    AgentFacts,
+    AgentContentPins,
+    AgentHistoryContentRefs,
+    AgentQueueEvents,
+    AgentQueueContentPins,
+    AgentStandaloneCellEvents,
+    AgentStandaloneCellPins,
+    AgentSessionValues,
+    AgentCellNotifications,
+    AgentUsageAuxSpecs,
+    AgentUsageAuxEvents,
+    AgentExternalSteering,
+    AgentArtifacts,
+    AgentSessionArtifactRegistrations,
+    AgentHistorySnapshots,
+    AgentHistorySnapshotImports,
+    ApplicationPackageFiles,
+    ApplicationOperations,
+}
+
+impl StorageRefTable {
+    fn from_table_name(name: &str) -> Option<Self> {
+        match name {
+            "agent_run_specs" => Some(Self::AgentRunSpecs),
+            "agent_request_specs" => Some(Self::AgentRequestSpecs),
+            "agent_answer_parts" => Some(Self::AgentAnswerParts),
+            "agent_facts" => Some(Self::AgentFacts),
+            "agent_content_pins" => Some(Self::AgentContentPins),
+            "agent_history_content_refs" => Some(Self::AgentHistoryContentRefs),
+            "agent_queue_events" => Some(Self::AgentQueueEvents),
+            "agent_queue_content_pins" => Some(Self::AgentQueueContentPins),
+            "agent_standalone_cell_events" => Some(Self::AgentStandaloneCellEvents),
+            "agent_standalone_cell_pins" => Some(Self::AgentStandaloneCellPins),
+            "agent_session_values" => Some(Self::AgentSessionValues),
+            "agent_cell_notifications" => Some(Self::AgentCellNotifications),
+            "agent_usage_aux_specs" => Some(Self::AgentUsageAuxSpecs),
+            "agent_usage_aux_events" => Some(Self::AgentUsageAuxEvents),
+            "agent_external_steering" => Some(Self::AgentExternalSteering),
+            "agent_artifacts" => Some(Self::AgentArtifacts),
+            "agent_session_artifact_registrations" => Some(Self::AgentSessionArtifactRegistrations),
+            "agent_history_snapshots" => Some(Self::AgentHistorySnapshots),
+            "agent_history_snapshot_imports" => Some(Self::AgentHistorySnapshotImports),
+            "application_package_files" => Some(Self::ApplicationPackageFiles),
+            "application_operations" => Some(Self::ApplicationOperations),
+            _ => None,
+        }
+    }
+}
+
+/// Authoritative storage-accounting changes committed on the writer connection since a prior generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageChangesSince {
+    Unchanged {
+        current_generation: u64,
+    },
+    Delta {
+        current_generation: u64,
+        dirty_cids: Vec<i64>,
+        inserted_refs: Vec<(StorageRefTable, i64)>,
+    },
+    RequiresFullRescan {
+        current_generation: u64,
+    },
+}
+
+#[derive(Default)]
+struct PendingStorageChanges {
+    requires_full_rescan: bool,
+    dirty_cids: Vec<i64>,
+    inserted_refs: Vec<(StorageRefTable, i64)>,
+}
+
+impl PendingStorageChanges {
+    fn clear(&mut self) {
+        self.requires_full_rescan = false;
+        self.dirty_cids.clear();
+        self.inserted_refs.clear();
+    }
+
+    fn record(&mut self, action: rusqlite::hooks::Action, table: &str, rowid: i64) {
+        if self.requires_full_rescan {
+            return;
+        }
+        if table == "contents" {
+            if self.dirty_cids.len() + self.inserted_refs.len() >= MAX_PENDING_STORAGE_CHANGES {
+                self.requires_full_rescan = true;
+                self.dirty_cids.clear();
+                self.inserted_refs.clear();
+            } else {
+                self.dirty_cids.push(rowid);
+            }
+            return;
+        }
+        let Some(ref_table) = StorageRefTable::from_table_name(table) else {
+            return;
+        };
+        if action == rusqlite::hooks::Action::SQLITE_INSERT {
+            if self.dirty_cids.len() + self.inserted_refs.len() >= MAX_PENDING_STORAGE_CHANGES {
+                self.requires_full_rescan = true;
+                self.dirty_cids.clear();
+                self.inserted_refs.clear();
+            } else {
+                self.inserted_refs.push((ref_table, rowid));
+            }
+        } else {
+            self.requires_full_rescan = true;
+            self.dirty_cids.clear();
+            self.inserted_refs.clear();
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum StorageChangeKind {
+    Content(i64),
+    InsertedRef(StorageRefTable, i64),
+}
+
+#[derive(Default)]
+struct StorageChangeFeed {
+    latest_generation: u64,
+    rescan_floor_generation: u64,
+    events: VecDeque<(u64, StorageChangeKind)>,
+}
+
+impl StorageChangeFeed {
+    fn commit(&mut self, pending: &mut PendingStorageChanges) -> u64 {
+        let next_gen = self.latest_generation.saturating_add(1);
+        self.latest_generation = next_gen;
+        if pending.requires_full_rescan {
+            self.events.clear();
+            self.rescan_floor_generation = next_gen;
+        } else {
+            for cid in pending.dirty_cids.drain(..) {
+                self.events
+                    .push_back((next_gen, StorageChangeKind::Content(cid)));
+            }
+            for (table, rowid) in pending.inserted_refs.drain(..) {
+                self.events
+                    .push_back((next_gen, StorageChangeKind::InsertedRef(table, rowid)));
+            }
+            while self.events.len() > MAX_FEED_STORAGE_EVENTS {
+                if let Some((evicted_gen, _)) = self.events.pop_front() {
+                    self.rescan_floor_generation = self.rescan_floor_generation.max(evicted_gen);
+                }
+            }
+        }
+        pending.clear();
+        next_gen
+    }
+
+    fn changes_since(&self, since_generation: u64) -> StorageChangesSince {
+        let current_generation = self.latest_generation;
+        if since_generation > current_generation || since_generation < self.rescan_floor_generation
+        {
+            return StorageChangesSince::RequiresFullRescan { current_generation };
+        }
+        if since_generation == current_generation {
+            return StorageChangesSince::Unchanged { current_generation };
+        }
+        let mut dirty_cids = Vec::new();
+        let mut inserted_refs = Vec::new();
+        for &(event_gen, kind) in &self.events {
+            if event_gen > since_generation {
+                match kind {
+                    StorageChangeKind::Content(cid) => dirty_cids.push(cid),
+                    StorageChangeKind::InsertedRef(table, rowid) => {
+                        inserted_refs.push((table, rowid));
+                    }
+                }
+            }
+        }
+        if dirty_cids.is_empty() && inserted_refs.is_empty() {
+            StorageChangesSince::Unchanged { current_generation }
+        } else {
+            StorageChangesSince::Delta {
+                current_generation,
+                dirty_cids,
+                inserted_refs,
+            }
+        }
+    }
+}
+
 pub struct OwnedConnection {
     admission: Arc<Admission>,
     writer_identity: WriterIdentity,
@@ -741,6 +934,7 @@ pub struct OwnedConnection {
     closed: Shared<BoxFuture<'static, Result<(), String>>>,
     changes: watch::Receiver<()>,
     write_generation: Arc<AtomicU64>,
+    storage_feed: Arc<Mutex<StorageChangeFeed>>,
     custody: Option<Custody>,
 }
 #[derive(Clone)]
@@ -911,6 +1105,7 @@ impl OwnedConnection {
             closed: self.closed.clone(),
             changes: self.changes.clone(),
             write_generation: self.write_generation.clone(),
+            storage_feed: self.storage_feed.clone(),
             custody: self.custody.clone(),
         }
     }
@@ -991,6 +1186,8 @@ impl OwnedConnection {
         let (changed, changes) = watch::channel(());
         let write_generation = Arc::new(AtomicU64::new(0));
         let writer_generation = write_generation.clone();
+        let storage_feed = Arc::new(Mutex::new(StorageChangeFeed::default()));
+        let writer_storage_feed = storage_feed.clone();
         let (ready, initialized) = oneshot::channel();
         let (closed, completion) = oneshot::channel();
         let admission = Arc::new(Admission {
@@ -1047,6 +1244,16 @@ impl OwnedConnection {
                     let _ = closed.send(cleanup);
                     return;
                 }
+                let pending_storage_changes =
+                    Arc::new(Mutex::new(PendingStorageChanges::default()));
+                let hook_pending = pending_storage_changes.clone();
+                let _ = connection.update_hook(Some(
+                    move |action: rusqlite::hooks::Action, _db: &str, table: &str, rowid: i64| {
+                        if let Ok(mut pending) = hook_pending.lock() {
+                            pending.record(action, table, rowid);
+                        }
+                    },
+                ));
                 let mut remaining_readers = 0usize;
                 let mut startup_error = None;
                 let mut readers = Vec::new();
@@ -1135,6 +1342,9 @@ impl OwnedConnection {
                     if let Some(permit) = envelope._permit {
                         permits.push(permit);
                     }
+                    if let Ok(mut pending) = pending_storage_changes.lock() {
+                        pending.clear();
+                    }
                     let changes_before = connection.total_changes();
                     let (clean, notify): (bool, Option<Reply>) =
                         catch_unwind(AssertUnwindSafe(|| match envelope.command {
@@ -1212,7 +1422,18 @@ impl OwnedConnection {
                     let healthy = clean && connection.is_autocommit();
                     if healthy {
                         if connection.total_changes() != changes_before {
-                            writer_generation.fetch_add(1, Ordering::Release);
+                            let next_gen = {
+                                let mut pending = pending_storage_changes
+                                    .lock()
+                                    .expect("writer pending storage changes");
+                                let mut feed = writer_storage_feed
+                                    .lock()
+                                    .expect("writer storage change feed");
+                                feed.commit(&mut pending)
+                            };
+                            writer_generation.store(next_gen, Ordering::Release);
+                        } else if let Ok(mut pending) = pending_storage_changes.lock() {
+                            pending.clear();
                         }
                         drop(active);
                         drop(permits);
@@ -1253,6 +1474,8 @@ impl OwnedConnection {
                         failure.get_or_insert("database preparation worker panicked".into());
                     }
                 }
+                let _ =
+                    connection.update_hook(None::<fn(rusqlite::hooks::Action, &str, &str, i64)>);
                 writer_physical_released.store(true, Ordering::Release);
                 let result = if let Some(reply) = transfer {
                     if failure.is_none() {
@@ -1288,6 +1511,7 @@ impl OwnedConnection {
                 closed: close_receipt,
                 changes,
                 write_generation,
+                storage_feed,
                 custody: None,
             }),
             Err(cause) => {
@@ -1304,6 +1528,14 @@ impl OwnedConnection {
     }
     pub(crate) fn write_generation(&self) -> u64 {
         self.write_generation.load(Ordering::Acquire)
+    }
+    pub(crate) fn storage_changes_since(&self, since_generation: u64) -> StorageChangesSince {
+        self.storage_feed
+            .lock()
+            .map(|feed| feed.changes_since(since_generation))
+            .unwrap_or(StorageChangesSince::RequiresFullRescan {
+                current_generation: self.write_generation(),
+            })
     }
     pub async fn run<T: Send + 'static>(
         &self,
