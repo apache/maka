@@ -21,6 +21,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   groupLatestIsThought,
+  groupLatestToolPresentation,
   groupThought,
   orderProcessRows,
   projectProcessGroups,
@@ -1127,4 +1128,109 @@ test('older follow fence defers newer settlements, and returning from a non-tail
     20,
   );
   assert.equal(rows2.byId.get(stableRowId(t2Call))?.tool?.result?.isError, true);
+});
+
+test('groupLatestToolPresentation resolves the exact latest tool icon from work.lastToolPresentation without jumping on expand', () => {
+  const req = row('req', 'Inspect the repo', 1, { role: 'user', field: 'body' });
+  const lookup = (list) => {
+    const map = new Map(list.map((item) => [stableRowId(item), item]));
+    return (id) => map.get(id);
+  };
+  const workSummary = (id, seq, work) =>
+    row(id, '', seq, {
+      role: 'assistant',
+      field: 'body',
+      work: {
+        end: row('', '', seq + 5).position,
+        lastCall: null,
+        lastThought: null,
+        thoughts: 1,
+        tools: 3,
+        messages: 0,
+        imageCount: 0,
+        images: [],
+        ...work,
+      },
+    });
+
+  // Read file -> Run command -> Read file -> Thought:
+  // work.kinds is deduplicated by first appearance ([read_file, run_command, thought]), while
+  // work.lastToolPresentation records the actual latest tool (read_file) so expanding never jumps.
+  const multiToolFolded = workSummary('w-multi', 2, {
+    last: { kind: 'thought' },
+    lastToolPresentation: 'read_file',
+    kinds: [
+      { kind: 'tool', presentation: 'read_file' },
+      { kind: 'tool', presentation: 'run_command' },
+      { kind: 'thought' },
+    ],
+  });
+  const multiProjected = projectProcessGroups({
+    rows: [req, multiToolFolded],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const multiGroup = multiProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(
+    groupLatestToolPresentation(multiGroup, lookup([req, multiToolFolded])),
+    'read_file',
+  );
+
+  // Generic latest tool (no presentation key) has tools > 0 and omitted lastToolPresentation -> null.
+  const genericToolFolded = workSummary('w-generic', 10, {
+    last: { kind: 'thought' },
+    tools: 2,
+    kinds: [
+      { kind: 'tool', presentation: 'read_file' },
+      { kind: 'tool', presentation: null },
+    ],
+  });
+  const genericProjected = projectProcessGroups({
+    rows: [req, genericToolFolded],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const genericGroup = genericProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(groupLatestToolPresentation(genericGroup, lookup([req, genericToolFolded])), null);
+
+  // Thinking-only group (tools: 0) wears no icon -> undefined.
+  const thoughtOnly = workSummary('w-thought', 20, {
+    last: { kind: 'thought' },
+    kinds: [{ kind: 'thought' }],
+    tools: 0,
+  });
+  const thoughtProjected = projectProcessGroups({
+    rows: [req, thoughtOnly],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const thoughtGroup = thoughtProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(groupLatestToolPresentation(thoughtGroup, lookup([req, thoughtOnly])), undefined);
+
+  // Once step rows are loaded, scanning loaded rowIds resolves the exact same latest tool.
+  const loadedTool = row('t-read', '', 4, {
+    role: 'assistant',
+    field: 'body',
+    tool: {
+      toolUseId: 'tu-read',
+      call: {
+        position: row('', '', 4).position,
+        name: 'read_file',
+        origin: 'executor',
+        ancestorToolUseIds: [],
+        presentation: 'read_file',
+      },
+      result: null,
+    },
+  });
+  const expandedProjected = projectProcessGroups({
+    rows: [req, multiToolFolded, loadedTool],
+    toolActivity: [],
+    activeTurnId: null,
+  });
+  const expandedGroup = expandedProjected.entries.find((entry) => entry.kind === 'process');
+  assert.equal(
+    groupLatestToolPresentation(expandedGroup, lookup([req, multiToolFolded, loadedTool])),
+    'read_file',
+  );
 });
