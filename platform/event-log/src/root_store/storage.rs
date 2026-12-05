@@ -1715,6 +1715,15 @@ mod tests {
                 let (avail, map) = read_filtered_dbstat_table_bytes(conn, &|_| true)?;
                 assert!(avail);
                 assert!(!map.is_empty());
+                let plan: String = conn.query_row(
+                    "EXPLAIN QUERY PLAN SELECT id, length(payload) FROM contents",
+                    [],
+                    |row| row.get(3),
+                )?;
+                assert!(
+                    plan.contains("COVERING INDEX contents_payload_bytes"),
+                    "expected covering index for contents size scan, got: {plan}"
+                );
                 Ok(())
             })
             .await

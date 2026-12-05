@@ -1352,6 +1352,39 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "v66 agent_usage_json_blobs JSON validity violated on {rel}"
                 );
             }
+            if versions.contains(&77) {
+                let has_contents: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_contents {
+                    let has_idx: bool = conn
+                        .query_row(
+                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='contents_payload_bytes')",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert!(
+                        has_idx,
+                        "v77 must create contents_payload_bytes index on {rel}"
+                    );
+                    let plan: String = conn
+                        .query_row(
+                            "EXPLAIN QUERY PLAN SELECT id, length(payload) FROM contents",
+                            [],
+                            |row| row.get(3),
+                        )
+                        .unwrap();
+                    assert!(
+                        plan.contains("COVERING INDEX contents_payload_bytes"),
+                        "v77 contents_payload_bytes must cover SELECT id, length(payload) FROM contents on {rel}, got: {plan}"
+                    );
+                }
+            }
             ledgers.insert(rel, versions);
         }
     }

@@ -72,6 +72,13 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
         configure: None,
         data: None,
     },
+    crate::migration::Migration {
+        version: 77,
+        description: "contents payload bytes index",
+        sql: include_str!("../migrations/0077_contents_payload_bytes_index.sql"),
+        configure: None,
+        data: None,
+    },
 ];
 
 pub(crate) fn initialize_connection(
