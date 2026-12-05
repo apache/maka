@@ -46,7 +46,12 @@ function setup(local = true) {
   const client = {
     desktopPermissionSettings: async () => {
       calls.push('desktop');
-      return { supported: true, microphone: 'denied', accessibility: false };
+      return {
+        supported: true,
+        microphone: 'denied',
+        accessibility: 'missing',
+        screen_recording: 'missing',
+      };
     },
     hostPermissionSettings: async () => {
       calls.push('host');
@@ -65,7 +70,7 @@ test('opening and foreground refresh only read status, including after a request
   await owner.refresh();
   assert.deepEqual(calls, ['desktop', 'host', 'desktop', 'host']);
   await owner.act('desktop', 'request', 'accessibility');
-  assert.equal(owner.desktop().accessibility, false);
+  assert.equal(owner.desktop().accessibility, 'missing');
   assert.deepEqual(calls.slice(-3), [['desktop', 'request', 'accessibility'], 'desktop', 'host']);
   await owner.act('desktop', 'open', 'microphone');
   assert.equal(owner.desktop().microphone, 'denied');
@@ -128,34 +133,59 @@ test('only the selected grant is polled until effective or dismissed', async (t)
   };
   client.desktopPermissionSettings = async () => ({
     supported: true,
-    accessibility: false,
+    accessibility: 'missing',
+    screen_recording: 'missing',
     canRestart: true,
   });
   owner.activate();
   await flush();
   t.mock.timers.tick(2500);
-  assert.equal(owner.restartHint(), null);
-  await owner.act('desktop', 'open', 'accessibility');
+  await owner.act('desktop', 'open', 'screen_recording');
   calls.length = 0;
   t.mock.timers.tick(1250);
   await flush();
-  assert.deepEqual(calls, [['observe', 'desktop', 'accessibility']]);
-  assert.equal(owner.restartHint(), null);
-  await owner.act('desktop', 'restart', 'accessibility');
+  assert.deepEqual(calls, [['observe', 'desktop', 'screen_recording']]);
+  // Missing grants must not trigger restart just because System Settings was opened.
+  await owner.act('desktop', 'restart', 'screen_recording');
   assert.ok(!calls.some((c) => Array.isArray(c) && c[1] === 'restart'));
+  // A live grant flips directly to effective and closes the guide without restarting.
   result = 'effective';
   t.mock.timers.tick(1250);
   await flush();
-  assert.equal(owner.restartHint(), null);
+  assert.equal(owner.desktop().screen_recording, 'effective');
   calls.length = 0;
   t.mock.timers.tick(5000);
   assert.deepEqual(calls, []);
-  await owner.act('desktop', 'open', 'screen_recording');
+  await owner.act('desktop', 'open', 'accessibility');
   owner.deactivate();
   calls.length = 0;
   t.mock.timers.tick(5000);
   await flush();
   assert.deepEqual(calls, []);
+});
+
+test('desktop restart is allowed only when a grant is observed as pendingRestart', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { owner, calls, client } = setup();
+  let state = 'missing';
+  client.desktopPermissionSettings = async () => ({
+    supported: true,
+    accessibility: 'effective',
+    screen_recording: state,
+    canRestart: true,
+  });
+  client.observePermissionSetting = async () => state;
+  owner.activate();
+  await flush();
+  await owner.act('desktop', 'open', 'screen_recording');
+  state = 'pendingRestart';
+  t.mock.timers.tick(1250);
+  await flush();
+  assert.equal(owner.desktop().screen_recording, 'pendingRestart');
+  calls.length = 0;
+  await owner.act('desktop', 'restart', 'screen_recording');
+  assert.deepEqual(calls[0], ['desktop', 'restart', 'screen_recording']);
+  owner.deactivate();
 });
 
 test('microphone and remote settings never start a local guide or offer a restart', async (t) => {
@@ -172,14 +202,17 @@ test('microphone and remote settings never start a local guide or offer a restar
   t.mock.timers.tick(5000);
   await flush();
   assert.deepEqual(calls, []);
-  assert.equal(owner.restartHint(), null);
   owner.deactivate();
 });
 
 test('an already granted Settings guide survives foreground refresh and observation', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const { owner, client, calls } = setup();
-  client.desktopPermissionSettings = async () => ({ supported: true, accessibility: true });
+  client.desktopPermissionSettings = async () => ({
+    supported: true,
+    accessibility: 'effective',
+    screen_recording: 'missing',
+  });
   client.observePermissionSetting = async () => 'effective';
   owner.activate();
   await flush();

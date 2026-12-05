@@ -24,6 +24,7 @@ mod attachment_paths;
 pub mod bindings;
 mod clipboard;
 mod composer_input;
+pub mod desktop_permissions;
 pub mod host;
 mod live_image;
 mod locales;

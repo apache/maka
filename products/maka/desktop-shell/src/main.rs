@@ -200,6 +200,8 @@ fn main() -> ExitCode {
     if let Some(exit) = cli::dispatch() {
         return exit;
     }
+    #[cfg(target_os = "macos")]
+    maka_workbench::desktop_permissions::enable_finite_probe();
     if let Some(text) = answer(std::env::args_os().skip(1)) {
         println!("{text}");
         return ExitCode::SUCCESS;

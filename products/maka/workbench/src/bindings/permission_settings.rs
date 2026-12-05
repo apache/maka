@@ -52,16 +52,16 @@ fn local_subject(subject: &str, source: &str, root: &str, owner: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+use crate::desktop_permissions::DesktopGrant;
+use crate::desktop_permissions::DesktopGrantState;
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn maka_microphone_status() -> i32;
     fn maka_request_microphone(
         context: *mut std::ffi::c_void,
         complete: extern "C" fn(*mut std::ffi::c_void, bool),
     );
-    fn maka_request_accessibility();
-    fn AXIsProcessTrusted() -> bool;
-    fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 #[cfg(target_os = "macos")]
@@ -96,15 +96,11 @@ pub(super) fn desktop_app() -> (String, Option<PathBuf>) {
     (String::new(), None)
 }
 
-pub(super) fn desktop_grant(grant: &str) -> Result<bool, String> {
+pub(super) fn desktop_grant(grant: &str) -> Result<DesktopGrantState, String> {
     #[cfg(target_os = "macos")]
-    // SAFETY: preflight only; these functions have no arguments.
-    unsafe {
-        match grant {
-            "accessibility" => Ok(AXIsProcessTrusted()),
-            "screen_recording" => Ok(CGPreflightScreenCaptureAccess()),
-            _ => Err("Unsupported permission".into()),
-        }
+    {
+        let grant = DesktopGrant::parse(grant).ok_or("Unsupported permission")?;
+        crate::desktop_permissions::observe(grant)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -129,11 +125,12 @@ pub(super) fn desktop() -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     {
         let (application, path) = desktop_app();
-        // SAFETY: these argument-free preflight calls only observe the calling process.
-        let (screen, ax) = unsafe { (CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()) };
+        let grants = crate::desktop_permissions::observe_all()?;
         Ok(
             json!({"supported":true,"application":application,"canReveal":path.is_some(),"bundlePath":path,
-            "microphone": dictation_microphone_status(), "screen_recording": screen, "accessibility": ax}),
+            "microphone": dictation_microphone_status(),
+            "screen_recording": grants.screen_recording,
+            "accessibility": grants.accessibility}),
         )
     }
     #[cfg(not(target_os = "macos"))]
@@ -233,23 +230,10 @@ pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), Stri
             .await
         }
         "request" => {
-            let grant = grant.to_owned();
-            // SAFETY: these APIs take no borrowed arguments. Authorization is requested only on explicit action.
-            tokio::task::spawn_blocking(move || unsafe {
-                match grant.as_str() {
-                    "screen_recording" => {
-                        CGRequestScreenCaptureAccess();
-                        Ok(())
-                    }
-                    "accessibility" => {
-                        maka_request_accessibility();
-                        Ok(())
-                    }
-                    _ => Err("Unknown desktop grant".into()),
-                }
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            let grant = DesktopGrant::parse(grant).ok_or("Unknown desktop grant")?;
+            tokio::task::spawn_blocking(move || crate::desktop_permissions::request(grant))
+                .await
+                .map_err(|e| e.to_string())?
         }
         _ => Err("Unknown permission action".into()),
     }

@@ -35,6 +35,7 @@ use annotate::{Ink, Mark, Marks, Shape, Size, Tool};
 use area::{Area, Edges, Pixel, Window, edges_near, snap, targets};
 use block2::RcBlock;
 use dispatch2::{DispatchQueue, MainThreadBound};
+use maka_workbench::desktop_permissions::{DesktopGrantState, DesktopGrantStates};
 use nsh_engine::{HostCall, JsonValue};
 use nsh_platform_macos::{
     ComponentContext, Components, NativeComponent,
@@ -60,10 +61,7 @@ use nsh_platform_macos::{
     },
 };
 use objc2_core_foundation::{CFRetained, CGPoint, CGRect, CGSize};
-use objc2_core_graphics::{
-    CGDirectDisplayID, CGDisplayBounds, CGImage, CGPreflightScreenCaptureAccess,
-    CGWarpMouseCursorPosition,
-};
+use objc2_core_graphics::{CGDirectDisplayID, CGDisplayBounds, CGImage, CGWarpMouseCursorPosition};
 use objc2_screen_capture_kit::{
     SCCaptureResolutionType, SCContentFilter, SCScreenshotManager, SCShareableContent,
     SCStreamConfiguration, SCWindow,
@@ -389,13 +387,33 @@ impl Stage {
         if AnyClass::get(c"SCScreenshotManager").is_none() {
             return self.fail("screenshots need macOS 14 or later".into(), false);
         }
-        if !CGPreflightScreenCaptureAccess() {
-            return self.fail("Screen Recording permission is missing".into(), true);
-        }
         let Some(display) = display_of(&screen) else {
             return self.fail("the display has no display ID".into(), false);
         };
         let scale = screen.backingScaleFactor();
+        self.in_background(
+            maka_workbench::desktop_permissions::observe_all,
+            move |stage, grants| stage.capture_with_grants(grants, display, scale),
+        );
+    }
+
+    fn capture_with_grants(
+        &self,
+        grants: Result<DesktopGrantStates, String>,
+        display: CGDirectDisplayID,
+        scale: f64,
+    ) {
+        if !matches!(*self.ivars().phase.borrow(), Phase::Capturing) {
+            return;
+        }
+        let grants = match grants {
+            Ok(grants) => grants,
+            Err(message) => return self.fail(message, false),
+        };
+        if grants.screen_recording != DesktopGrantState::Effective {
+            return self.fail("Screen Recording permission is missing".into(), true);
+        }
+        let ax_effective = grants.accessibility == DesktopGrantState::Effective;
         let origin = CGDisplayBounds(display).origin;
         let sources = crate::window_list::on_screen(None);
         let stage = Arc::new(MainThreadBound::new(self.retain(), self.mtm()));
@@ -430,7 +448,10 @@ impl Stage {
                         windows: Vec::new(),
                         origin,
                     });
-                    deliver(stage.clone(), shot.map(|shot| (shot, sources.clone())));
+                    deliver(
+                        stage.clone(),
+                        shot.map(|shot| (shot, sources.clone(), ax_effective)),
+                    );
                 });
                 // SAFETY: the filter and configuration are built above; the block lives until it runs.
                 unsafe {
@@ -450,7 +471,7 @@ impl Stage {
         }
     }
 
-    fn freeze(&self, mut shot: Shot, sources: Vec<crate::window_list::Window>) {
+    fn freeze(&self, mut shot: Shot, sources: Vec<crate::window_list::Window>, trusted: bool) {
         if !matches!(*self.ivars().phase.borrow(), Phase::Capturing) {
             return;
         }
@@ -480,7 +501,6 @@ impl Stage {
         self.ivars().picture.setImage(Some(&image));
         *self.ivars().phase.borrow_mut() = Phase::Frozen(shot);
         self.setNeedsDisplay(true);
-        let trusted = elements::trusted();
         self.ivars()
             .context
             .emit("ready", serde_json::json!({ "elements": trusted }));
@@ -1182,13 +1202,13 @@ impl NativeComponent for StageComponent {
 
 fn deliver(
     stage: Arc<MainThreadBound<Retained<Stage>>>,
-    shot: Result<(Shot, Vec<crate::window_list::Window>), String>,
+    shot: Result<(Shot, Vec<crate::window_list::Window>, bool), String>,
 ) {
     DispatchQueue::main().exec_async(move || {
         let mtm = MainThreadMarker::new().expect("the main queue runs on the main thread");
         let stage = stage.get(mtm);
         match shot {
-            Ok((shot, sources)) => stage.freeze(shot, sources),
+            Ok((shot, sources, trusted)) => stage.freeze(shot, sources, trusted),
             Err(message) => stage.fail(message, false),
         }
     });

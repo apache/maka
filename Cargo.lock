@@ -10569,6 +10569,7 @@ dependencies = [
  "clipboard-win",
  "dirs 7.0.0",
  "image",
+ "libc",
  "maka-agent-api",
  "maka-agent-facts",
  "maka-app-client",
