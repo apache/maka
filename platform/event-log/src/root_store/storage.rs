@@ -25,7 +25,7 @@ use crate::{
     checkpoints::{
         Head, LoadRequest, LoadState, LoadedCheckpoint, Manifest, ObjectRef, Publication,
         PublicationState, invalid,
-        repository::{Commit, CommitReceipt, Source},
+        repository::{Commit, CommitReceipt, ImmutableObjectStore, Source, files::FileObjects},
         valid_digest,
         workspace::{WorkspaceEntry, read_inventory},
     },
@@ -113,6 +113,7 @@ pub struct SessionCheckpointStorage {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointStorageOverview {
+    pub shared_storage: bool,
     pub total_bytes: u64,
     pub objects_bytes: u64,
     pub staging_bytes: u64,
@@ -327,28 +328,48 @@ impl RootStore {
         })
     }
 
+    /// Returns true when history checkpoints are backed by a shared external repository
+    /// rather than local root-owned object storage.
+    pub fn is_shared_checkpoint_storage(&self) -> bool {
+        self.log
+            .checkpoint
+            .as_ref()
+            .and_then(|authority| authority.storage())
+            .is_some()
+    }
+
     /// Inspect local `history-checkpoints/` storage usage, orphan objects, and per-session breakdown.
     pub async fn inspect_checkpoints_storage(
         &self,
     ) -> Result<CheckpointStorageOverview, StoreError> {
         let owner = self.owned_root()?;
         let root_path = owner.canonical_path().to_owned();
+        let root_id = owner.root_id().to_owned();
+        let shared_storage = self.is_shared_checkpoint_storage();
         let db_snapshot = self
             .log
             .connection
             .read(|connection| read_checkpoint_snapshot(connection))
             .await?;
 
-        tokio::task::spawn_blocking(move || build_checkpoint_overview(&root_path, db_snapshot))
-            .await
-            .map_err(|err| StoreError::Io(std::io::Error::other(err)))?
+        tokio::task::spawn_blocking(move || {
+            build_checkpoint_overview(&root_path, &root_id, shared_storage, db_snapshot)
+        })
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))?
     }
 
     /// Remove checkpoint metadata for permanently removed sessions and sweep unreferenced
     /// object files under the checkpoint storage exclusive gate.
     pub async fn gc_orphan_checkpoints(&self) -> Result<CheckpointCleanupReport, StoreError> {
+        if self.is_shared_checkpoint_storage() {
+            return Err(invalid(
+                "local checkpoint GC is unavailable when using shared checkpoint storage",
+            ));
+        }
         let owner = self.owned_root()?;
         let root_path = owner.canonical_path().to_owned();
+        let root_id = owner.root_id().to_owned();
         let Some(_storage_gate) = self.gates.try_write([gates::Key::CheckpointStorage])? else {
             return Err(StoreError::SessionBusy);
         };
@@ -359,10 +380,11 @@ impl RootStore {
             .run(|connection| plan_orphan_checkpoint_gc(connection))
             .await?;
 
-        let report =
-            tokio::task::spawn_blocking(move || execute_checkpoint_sweep(&root_path, plan, true))
-                .await
-                .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
+        let report = tokio::task::spawn_blocking(move || {
+            execute_checkpoint_sweep(&root_path, &root_id, plan, true)
+        })
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
 
         drop(_storage_gate);
         Ok(report)
@@ -374,8 +396,14 @@ impl RootStore {
         &self,
         session_ids: &[String],
     ) -> Result<CheckpointCleanupReport, StoreError> {
+        if self.is_shared_checkpoint_storage() {
+            return Err(invalid(
+                "local checkpoint purge is unavailable when using shared checkpoint storage",
+            ));
+        }
         let owner = self.owned_root()?;
         let root_path = owner.canonical_path().to_owned();
+        let root_id = owner.root_id().to_owned();
         let requested: BTreeSet<String> = session_ids.iter().cloned().collect();
         if requested.is_empty() {
             return Ok(CheckpointCleanupReport::default());
@@ -391,10 +419,11 @@ impl RootStore {
             .run(move |connection| plan_session_checkpoint_purge(connection, &requested))
             .await?;
 
-        let report =
-            tokio::task::spawn_blocking(move || execute_checkpoint_sweep(&root_path, plan, false))
-                .await
-                .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
+        let report = tokio::task::spawn_blocking(move || {
+            execute_checkpoint_sweep(&root_path, &root_id, plan, false)
+        })
+        .await
+        .map_err(|err| StoreError::Io(std::io::Error::other(err)))??;
 
         drop(_storage_gate);
         Ok(report)
@@ -780,6 +809,8 @@ fn read_checkpoint_snapshot(connection: &Connection) -> Result<CheckpointDbSnaps
 
 fn build_checkpoint_overview(
     root_path: &Path,
+    root_id: &str,
+    shared_storage: bool,
     snapshot: CheckpointDbSnapshot,
 ) -> Result<CheckpointStorageOverview, StoreError> {
     let checkpoint_dir = root_path.join("history-checkpoints");
@@ -811,12 +842,57 @@ fn build_checkpoint_overview(
     let staging_bytes = directory_file_bytes(&staging_dir);
     let total_bytes = objects_bytes.saturating_add(staging_bytes);
 
+    if shared_storage {
+        let mut sessions = Vec::new();
+        for (session_id, _) in snapshot.session_roots {
+            if !snapshot.live_sessions.contains(&session_id) {
+                continue;
+            }
+            let count = snapshot
+                .session_publication_counts
+                .get(&session_id)
+                .copied()
+                .unwrap_or(1)
+                .max(1);
+            let active = snapshot.active_sessions.contains(&session_id);
+            sessions.push(SessionCheckpointStorage {
+                session_id,
+                checkpoint_count: count,
+                referenced_bytes: 0,
+                reclaimable_bytes: 0,
+                latest_modified_at_ms: None,
+                active,
+            });
+        }
+        sessions.sort_by(|a, b| a.session_id.cmp(&b.session_id));
+        return Ok(CheckpointStorageOverview {
+            shared_storage: true,
+            total_bytes,
+            objects_bytes,
+            staging_bytes,
+            object_count: object_files.len() as u64,
+            orphan_bytes: 0,
+            orphan_object_count: 0,
+            orphan_session_count: 0,
+            active_operation_count: snapshot.active_operation_count,
+            sessions,
+        });
+    }
+
+    let verified_store = FileObjects::existing(objects_dir.clone(), root_id.to_owned()).ok();
     let mut manifest_cache: HashMap<String, Result<HashSet<String>, String>> = HashMap::new();
-    let global_live_result = expand_root_set_strict(
-        &objects_dir,
-        &snapshot.global_live_roots,
-        &mut manifest_cache,
-    );
+    let global_live_result = match &verified_store {
+        Some(store) => {
+            expand_root_set_strict(store, &snapshot.global_live_roots, &mut manifest_cache)
+        }
+        None if snapshot.global_live_roots.manifests.is_empty() => Ok(snapshot
+            .global_live_roots
+            .opaque_digests
+            .iter()
+            .cloned()
+            .collect()),
+        None => Err(invalid("local checkpoint objects directory unavailable")),
+    };
 
     let mut session_expanded: HashMap<String, HashSet<String>> = HashMap::new();
     let mut digest_owners: HashMap<String, HashSet<String>> = HashMap::new();
@@ -825,7 +901,10 @@ fn build_checkpoint_overview(
         if !snapshot.live_sessions.contains(session_id) {
             continue;
         }
-        let expanded = expand_root_set_best_effort(&objects_dir, roots, &mut manifest_cache);
+        let expanded = match &verified_store {
+            Some(store) => expand_root_set_best_effort(store, roots, &mut manifest_cache),
+            None => HashSet::new(),
+        };
         for digest in &expanded {
             digest_owners
                 .entry(digest.clone())
@@ -907,6 +986,7 @@ fn build_checkpoint_overview(
     });
 
     Ok(CheckpointStorageOverview {
+        shared_storage: false,
         total_bytes,
         objects_bytes,
         staging_bytes,
@@ -935,13 +1015,9 @@ fn plan_orphan_checkpoint_gc(
         return Err(StoreError::SessionBusy);
     }
 
-    let mut deleted_sessions = 0u64;
+    let targets: BTreeSet<String> = snapshot.orphan_sessions.into_iter().collect();
     let mut deleted_roots = CheckpointRootSet::default();
-
-    for session_id in &snapshot.orphan_sessions {
-        delete_session_checkpoint_rows(&tx, session_id, &mut deleted_roots)?;
-        deleted_sessions = deleted_sessions.saturating_add(1);
-    }
+    let deleted_sessions = delete_sessions_checkpoint_rows(&tx, &targets, &mut deleted_roots)?;
 
     // Re-read remaining live roots inside the same transaction so the sweep
     // snapshot is strictly consistent with the committed database state.
@@ -969,15 +1045,8 @@ fn plan_session_checkpoint_purge(
         return Err(StoreError::SessionBusy);
     }
 
-    let mut deleted_sessions = 0u64;
     let mut deleted_roots = CheckpointRootSet::default();
-
-    for session_id in requested {
-        let had_rows = delete_session_checkpoint_rows(&tx, session_id, &mut deleted_roots)?;
-        if had_rows {
-            deleted_sessions = deleted_sessions.saturating_add(1);
-        }
-    }
+    let deleted_sessions = delete_sessions_checkpoint_rows(&tx, requested, &mut deleted_roots)?;
 
     let remaining = read_checkpoint_snapshot(&tx)?;
     if remaining.active_operation_count > 0 {
@@ -993,51 +1062,61 @@ fn plan_session_checkpoint_purge(
     })
 }
 
-fn delete_session_checkpoint_rows(
+fn delete_sessions_checkpoint_rows(
     tx: &Transaction<'_>,
-    session_id: &str,
+    targets: &BTreeSet<String>,
     deleted_roots: &mut CheckpointRootSet,
-) -> Result<bool, StoreError> {
-    {
-        let mut stmt =
-            tx.prepare("SELECT head_json FROM history_checkpoint_heads WHERE session_id = ?1")?;
-        let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let head: Head = serde_json::from_str(&row?)?;
-            deleted_roots.insert_manifest(&head.manifest);
-        }
+) -> Result<u64, StoreError> {
+    if targets.is_empty() {
+        return Ok(0);
     }
-    {
-        let mut stmt = tx.prepare(
-            "SELECT publication_json FROM history_checkpoint_publications WHERE session_id = ?1",
-        )?;
-        let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
-        for row in rows {
-            let publication: Publication = serde_json::from_str(&row?)?;
-            match &publication.state {
-                PublicationState::Prepared { manifest } => deleted_roots.insert_manifest(manifest),
-                PublicationState::Published { head } => {
-                    deleted_roots.insert_manifest(&head.manifest);
-                }
-                _ => {}
+    let mut touched_sessions: HashSet<String> = HashSet::new();
+    for session_id in targets {
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT head_json FROM history_checkpoint_heads WHERE session_id = ?1",
+            )?;
+            let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let head: Head = serde_json::from_str(&row?)?;
+                deleted_roots.insert_manifest(&head.manifest);
             }
         }
+        {
+            let mut stmt = tx.prepare_cached(
+                "SELECT publication_json FROM history_checkpoint_publications WHERE session_id = ?1",
+            )?;
+            let rows = stmt.query_map([session_id], |row| row.get::<_, String>(0))?;
+            for row in rows {
+                let publication: Publication = serde_json::from_str(&row?)?;
+                match &publication.state {
+                    PublicationState::Prepared { manifest } => {
+                        deleted_roots.insert_manifest(manifest);
+                    }
+                    PublicationState::Published { head } => {
+                        deleted_roots.insert_manifest(&head.manifest);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let pubs = tx.execute(
+            "DELETE FROM history_checkpoint_publications WHERE session_id = ?1",
+            [session_id],
+        )?;
+        let heads = tx.execute(
+            "DELETE FROM history_checkpoint_heads WHERE session_id = ?1",
+            [session_id],
+        )?;
+        let bindings = tx.execute(
+            "DELETE FROM history_checkpoint_bindings WHERE session_id = ?1",
+            [session_id],
+        )?;
+        if pubs + heads + bindings > 0 {
+            touched_sessions.insert(session_id.clone());
+        }
     }
 
-    let pubs = tx.execute(
-        "DELETE FROM history_checkpoint_publications WHERE session_id = ?1",
-        [session_id],
-    )?;
-    let heads = tx.execute(
-        "DELETE FROM history_checkpoint_heads WHERE session_id = ?1",
-        [session_id],
-    )?;
-    let bindings = tx.execute(
-        "DELETE FROM history_checkpoint_bindings WHERE session_id = ?1",
-        [session_id],
-    )?;
-
-    // Delete non-preparing load receipts for this session using typed LoadRequest.
     let mut load_keys_to_delete = Vec::new();
     {
         let mut stmt =
@@ -1052,24 +1131,23 @@ fn delete_session_checkpoint_rows(
         for row in rows {
             let (load_key, req_json, res_json) = row?;
             let req: LoadRequest = serde_json::from_str(&req_json)?;
-            if req.session_id == session_id {
+            if targets.contains(&req.session_id) {
                 let loaded: LoadedCheckpoint = serde_json::from_str(&res_json)?;
                 if !matches!(loaded.state, LoadState::Preparing) {
                     deleted_roots.insert_manifest(&loaded.head.manifest);
                     load_keys_to_delete.push(load_key);
+                    touched_sessions.insert(req.session_id);
                 }
             }
         }
     }
-    let mut loads = 0usize;
     for key in load_keys_to_delete {
-        loads += tx.execute(
+        tx.execute(
             "DELETE FROM history_checkpoint_loads WHERE load_key = ?1",
             [&key],
         )?;
     }
 
-    // Delete local checkpoint repository receipts and sources using typed Commit & Source.
     let mut receipt_keys_to_delete = Vec::new();
     {
         let mut stmt = tx.prepare(
@@ -1085,7 +1163,7 @@ fn delete_session_checkpoint_rows(
         for row in rows {
             let (op_key, req_json, receipt_json) = row?;
             let commit: Commit = serde_json::from_str(&req_json)?;
-            if commit.binding.source.session == session_id {
+            if targets.contains(&commit.binding.source.session) {
                 deleted_roots.insert_manifest(&commit.manifest);
                 if let Ok(CommitReceipt::Published { head }) =
                     serde_json::from_str::<CommitReceipt>(&receipt_json)
@@ -1093,12 +1171,12 @@ fn delete_session_checkpoint_rows(
                     deleted_roots.insert_manifest(&head.manifest);
                 }
                 receipt_keys_to_delete.push(op_key);
+                touched_sessions.insert(commit.binding.source.session);
             }
         }
     }
-    let mut repo_receipts = 0usize;
     for key in receipt_keys_to_delete {
-        repo_receipts += tx.execute(
+        tx.execute(
             "DELETE FROM checkpoint_repository_receipts WHERE operation_key = ?1",
             [&key],
         )?;
@@ -1120,39 +1198,39 @@ fn delete_session_checkpoint_rows(
         for row in rows {
             let (source_key, source_json, repo_sid) = row?;
             let source: Source = serde_json::from_str(&source_json)?;
-            if source.session == session_id {
+            if targets.contains(&source.session) {
                 source_keys_to_delete.push(source_key);
                 repo_session_ids.insert(repo_sid);
+                touched_sessions.insert(source.session);
             }
         }
     }
-    let mut repo_removed = 0usize;
     for key in source_keys_to_delete {
-        repo_removed += tx.execute(
+        tx.execute(
             "DELETE FROM checkpoint_repository_sources WHERE source_key = ?1",
             [&key],
         )?;
     }
     for repo_sid in repo_session_ids {
-        // Only remove repository session row if no other sources reference it.
         let remaining_sources: i64 = tx.query_row(
             "SELECT COUNT(*) FROM checkpoint_repository_sources WHERE session_id = ?1",
             [&repo_sid],
             |row| row.get(0),
         )?;
         if remaining_sources == 0 {
-            repo_removed += tx.execute(
+            tx.execute(
                 "DELETE FROM checkpoint_repository_sessions WHERE session_id = ?1",
                 [&repo_sid],
             )?;
         }
     }
 
-    Ok(pubs + heads + bindings + loads + repo_receipts + repo_removed > 0)
+    Ok(touched_sessions.len() as u64)
 }
 
 fn execute_checkpoint_sweep(
     root_path: &Path,
+    root_id: &str,
     plan: CheckpointSweepPlan,
     sweep_loose_orphans: bool,
 ) -> Result<CheckpointCleanupReport, StoreError> {
@@ -1160,15 +1238,28 @@ fn execute_checkpoint_sweep(
     let objects_dir = checkpoint_dir.join("objects");
     let staging_dir = checkpoint_dir.join("staging");
 
+    let verified_store = match FileObjects::existing(objects_dir.clone(), root_id.to_owned()) {
+        Ok(store) => store,
+        Err(_) if plan.live_roots.manifests.is_empty() && !objects_dir.exists() => {
+            return Ok(CheckpointCleanupReport {
+                deleted_sessions: plan.deleted_sessions,
+                deleted_objects: 0,
+                reclaimed_bytes: 0,
+                skipped_active: plan.skipped_active,
+            });
+        }
+        Err(err) => return Err(err),
+    };
+
     let mut manifest_cache: HashMap<String, Result<HashSet<String>, String>> = HashMap::new();
 
-    // FAIL CLOSED: every live manifest and its workspace inventory MUST expand cleanly
-    // before we unlink a single object file.
+    // FAIL CLOSED: every live manifest and its workspace inventory MUST verify SHA-256 digest,
+    // exact byte length, and valid structure via FileObjects::read before unlinking ANY file.
     let live_expanded =
-        expand_root_set_strict(&objects_dir, &plan.live_roots, &mut manifest_cache)?;
+        expand_root_set_strict(&verified_store, &plan.live_roots, &mut manifest_cache)?;
 
     let deleted_expanded =
-        expand_root_set_best_effort(&objects_dir, &plan.deleted_roots, &mut manifest_cache);
+        expand_root_set_best_effort(&verified_store, &plan.deleted_roots, &mut manifest_cache);
 
     let mut deleted_objects = 0u64;
     let mut reclaimed_bytes = 0u64;
@@ -1220,7 +1311,7 @@ fn execute_checkpoint_sweep(
 }
 
 fn expand_root_set_strict(
-    objects_dir: &Path,
+    objects: &FileObjects,
     roots: &CheckpointRootSet,
     cache: &mut HashMap<String, Result<HashSet<String>, String>>,
 ) -> Result<HashSet<String>, StoreError> {
@@ -1232,7 +1323,7 @@ fn expand_root_set_strict(
         out.insert(digest.clone());
         let expanded = cache
             .entry(digest.clone())
-            .or_insert_with(|| expand_manifest_strict(objects_dir, digest, *expected_bytes));
+            .or_insert_with(|| expand_manifest_strict(objects, digest, *expected_bytes));
         match expanded {
             Ok(children) => out.extend(children.iter().cloned()),
             Err(reason) => return Err(invalid(reason.clone())),
@@ -1242,7 +1333,7 @@ fn expand_root_set_strict(
 }
 
 fn expand_root_set_best_effort(
-    objects_dir: &Path,
+    objects: &FileObjects,
     roots: &CheckpointRootSet,
     cache: &mut HashMap<String, Result<HashSet<String>, String>>,
 ) -> HashSet<String> {
@@ -1254,7 +1345,7 @@ fn expand_root_set_best_effort(
         out.insert(digest.clone());
         let expanded = cache
             .entry(digest.clone())
-            .or_insert_with(|| expand_manifest_strict(objects_dir, digest, *expected_bytes));
+            .or_insert_with(|| expand_manifest_strict(objects, digest, *expected_bytes));
         if let Ok(children) = expanded {
             out.extend(children.iter().cloned());
         }
@@ -1263,25 +1354,22 @@ fn expand_root_set_best_effort(
 }
 
 /// Strictly expand a Manifest object and its workspace inventory using the official
-/// `Manifest` and `read_inventory` readers with no arbitrary byte-size truncation cap.
+/// `FileObjects::read` (full SHA-256 + byte-length verification) and `read_inventory`.
 fn expand_manifest_strict(
-    objects_dir: &Path,
+    objects: &FileObjects,
     digest: &str,
     expected_bytes: u64,
 ) -> Result<HashSet<String>, String> {
     if !valid_digest(digest) {
         return Err(format!("invalid live checkpoint manifest digest: {digest}"));
     }
-    let path = objects_dir.join(digest);
-    let meta = fs::symlink_metadata(&path)
-        .map_err(|err| format!("live checkpoint manifest {digest} unavailable: {err}"))?;
-    if !meta.file_type().is_file() || meta.len() != expected_bytes {
-        return Err(format!(
-            "live checkpoint manifest {digest} metadata mismatch (expected {expected_bytes} bytes)"
-        ));
-    }
-    let file = fs::File::open(&path)
-        .map_err(|err| format!("failed to open live checkpoint manifest {digest}: {err}"))?;
+    let manifest_ref = ObjectRef {
+        digest: digest.to_owned(),
+        bytes: expected_bytes,
+    };
+    let file = objects
+        .read(&manifest_ref)
+        .map_err(|err| format!("live checkpoint manifest {digest} verification failed: {err}"))?;
     let manifest: Manifest = serde_json::from_reader(BufReader::new(file))
         .map_err(|err| format!("failed to parse live checkpoint manifest {digest}: {err}"))?;
 
@@ -1294,33 +1382,30 @@ fn expand_manifest_strict(
     expanded.insert(manifest.history.object.digest);
 
     if let Some(ws) = manifest.workspace {
-        let inv_digest = &ws.inventory.digest;
-        if !valid_digest(inv_digest) {
+        if !valid_digest(&ws.inventory.digest) {
             return Err(format!(
                 "live checkpoint manifest {digest} has invalid inventory digest"
             ));
         }
-        expanded.insert(inv_digest.clone());
-        let inv_path = objects_dir.join(inv_digest);
-        let inv_meta = fs::symlink_metadata(&inv_path)
-            .map_err(|err| format!("live checkpoint inventory {inv_digest} unavailable: {err}"))?;
-        if !inv_meta.file_type().is_file() || inv_meta.len() != ws.inventory.bytes {
-            return Err(format!(
-                "live checkpoint inventory {inv_digest} metadata mismatch (expected {} bytes)",
-                ws.inventory.bytes
-            ));
-        }
-        let inv_file = fs::File::open(&inv_path).map_err(|err| {
-            format!("failed to open live checkpoint inventory {inv_digest}: {err}")
+        expanded.insert(ws.inventory.digest.clone());
+        let inv_file = objects.read(&ws.inventory).map_err(|err| {
+            format!(
+                "live checkpoint inventory {} verification failed: {err}",
+                ws.inventory.digest
+            )
         })?;
         let entries = read_inventory(BufReader::new(inv_file)).map_err(|err| {
-            format!("failed to parse live checkpoint inventory {inv_digest}: {err}")
+            format!(
+                "failed to parse live checkpoint inventory {}: {err}",
+                ws.inventory.digest
+            )
         })?;
         for entry in entries {
             if let WorkspaceEntry::File { object, .. } = entry {
                 if !valid_digest(&object.digest) {
                     return Err(format!(
-                        "live checkpoint inventory {inv_digest} has invalid file digest"
+                        "live checkpoint inventory {} has invalid file digest",
+                        ws.inventory.digest
                     ));
                 }
                 expanded.insert(object.digest);
@@ -1790,6 +1875,177 @@ mod tests {
             "fail-closed GC must not delete any files when live graph expansion fails"
         );
         assert!(objects_dir.join(&snap_ref.digest).exists());
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_gc_fails_closed_on_same_length_valid_json_digest_mismatch() {
+        let temp = TempDir::new().unwrap();
+        let ws = temp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let live_file_body = vec![b'L'; 8192];
+        fs::write(ws.join("important.bin"), &live_file_body).unwrap();
+        let live_file_digest = sha256_hex(&live_file_body);
+
+        let store = open_store(temp.path()).await;
+        let scope = test_scope();
+        store
+            .create_session("session-inv", "create-inv", &serde_json::json!({}), 1)
+            .await
+            .unwrap();
+        let hc = store
+            .history_checkpoints("session-inv", scope)
+            .await
+            .unwrap();
+        let (snap_file, snap_ref) =
+            write_snapshot_file(temp.path(), "inv-snap.json", b"inv-history");
+        let rw = store
+            .workspace(
+                cap_std::fs::Dir::open_ambient_dir(&ws, cap_std::ambient_authority()).unwrap(),
+            )
+            .await
+            .unwrap();
+        let fence = store.fence_workspace(&rw).await.unwrap();
+        let published = hc
+            .publish_fenced(
+                PublicationRequest {
+                    operation: Uuid::new_v4(),
+                    fingerprint: "5".repeat(64),
+                    expected_revision: None,
+                    confirmed_subtree_digest: "a".repeat(64),
+                    history: HistorySnapshot {
+                        object: snap_ref,
+                        inventory: vec![],
+                        cut: vec![],
+                    },
+                    workspace: Some(WorkspaceCapture {
+                        root: ws.clone(),
+                        consistency: WorkspaceConsistency::CallerConfirmedQuiescent,
+                    }),
+                },
+                snap_file,
+                &fence,
+            )
+            .await
+            .unwrap();
+        let head_manifest = match published.state {
+            PublicationState::Published { head } => head.manifest,
+            other => panic!("expected published, got {other:?}"),
+        };
+
+        let objects_dir = store
+            .owned_root()
+            .unwrap()
+            .canonical_path()
+            .join("history-checkpoints/objects");
+        let manifest: Manifest =
+            serde_json::from_slice(&fs::read(objects_dir.join(&head_manifest.digest)).unwrap())
+                .unwrap();
+        let inv_digest = manifest.workspace.unwrap().inventory.digest;
+        let inv_path = objects_dir.join(&inv_digest);
+        let original_inv = fs::read_to_string(&inv_path).unwrap();
+
+        // Flip ONE hex character in live_file_digest inside the inventory JSON:
+        // exact same byte length, still 100% valid JSON, but SHA-256 no longer matches inv_digest!
+        let flipped_first = if live_file_digest.starts_with('0') {
+            '1'
+        } else {
+            '0'
+        };
+        let corrupted_file_digest = format!("{flipped_first}{}", &live_file_digest[1..]);
+        let corrupted_inv = original_inv.replacen(&live_file_digest, &corrupted_file_digest, 1);
+        assert_eq!(corrupted_inv.len(), original_inv.len());
+        assert!(serde_json::from_str::<serde_json::Value>(&corrupted_inv).is_ok());
+        fs::write(&inv_path, &corrupted_inv).unwrap();
+
+        let loose_orphan = objects_dir.join("9".repeat(64));
+        fs::write(&loose_orphan, b"loose-orphan").unwrap();
+
+        // Verified FileObjects::read MUST detect the digest mismatch and fail closed!
+        let err = store.gc_orphan_checkpoints().await.unwrap_err();
+        assert!(!matches!(err, StoreError::SessionBusy));
+        assert!(
+            objects_dir.join(&live_file_digest).exists(),
+            "live file object must NOT be unlinked when inventory digest is corrupted"
+        );
+        assert!(
+            loose_orphan.exists(),
+            "fail-closed GC must not unlink even loose orphans when live verification fails"
+        );
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn shared_checkpoint_storage_rejects_local_purge_and_gc_without_modifying_state() {
+        use crate::checkpoints::repository::files::FileRepository;
+
+        let temp = TempDir::new().unwrap();
+        let shared_dir = temp.path().join("shared-repo");
+        let repo = FileRepository::open(&shared_dir).unwrap();
+        let storage = repo.storage(Uuid::new_v4()).unwrap();
+
+        let namespaces = RootNamespaces {
+            ownership: temp.path().join("ownership"),
+            control: temp.path().join("control"),
+        };
+        let owner = Arc::new(RootOwner::create(&temp.path().join("root"), &namespaces).unwrap());
+        let store = RootStore::open_with_checkpoint_storage(owner, ROOT_MIGRATIONS, Some(storage))
+            .await
+            .unwrap();
+        assert!(store.is_shared_checkpoint_storage());
+
+        let scope = test_scope();
+        store
+            .create_session("session-shared", "create-shared", &serde_json::json!({}), 1)
+            .await
+            .unwrap();
+        let hc = store
+            .history_checkpoints("session-shared", scope)
+            .await
+            .unwrap();
+        let (snap_file, snap_ref) =
+            write_snapshot_file(temp.path(), "shared-snap.json", b"shared-history-body");
+        let published = hc
+            .publish(
+                PublicationRequest {
+                    operation: Uuid::new_v4(),
+                    fingerprint: "6".repeat(64),
+                    expected_revision: None,
+                    confirmed_subtree_digest: "b".repeat(64),
+                    history: HistorySnapshot {
+                        object: snap_ref,
+                        inventory: vec![],
+                        cut: vec![],
+                    },
+                    workspace: None,
+                },
+                snap_file,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            published.state,
+            PublicationState::Published { .. }
+        ));
+
+        let overview = store.inspect_checkpoints_storage().await.unwrap();
+        assert!(overview.shared_storage);
+        assert_eq!(overview.orphan_bytes, 0);
+
+        // Both local purge and local orphan GC MUST be rejected before touching any DB rows or remote heads.
+        assert!(
+            store
+                .purge_session_checkpoints(&["session-shared".to_owned()])
+                .await
+                .is_err()
+        );
+        assert!(store.gc_orphan_checkpoints().await.is_err());
+        assert!(
+            hc.read_head().await.unwrap().is_some(),
+            "remote shared head must remain completely intact"
+        );
 
         store.close().await.unwrap();
     }

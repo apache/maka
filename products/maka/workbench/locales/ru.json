@@ -410,6 +410,7 @@
   "Checklist items in progress": "В работе",
   "Checklist items to do": "К выполнению",
   "Checklist updates ended. Reopen the conversation.": "Обновления списка завершены. Откройте диалог заново.",
+  "Checkpoints are managed by shared storage and cannot be cleared locally.": "Контрольные точки управляются общим хранилищем и не могут быть удалены локально.",
   "Child conversation": "Дочерняя сессия",
   "Child conversations": "Дочерние диалоги",
   "Child decision approved": "Решение дочерней сессии одобрено",

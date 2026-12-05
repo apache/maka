@@ -410,6 +410,7 @@
   "Checklist items in progress": "進行中",
   "Checklist items to do": "未着手",
   "Checklist updates ended. Reopen the conversation.": "チェックリストの更新が終了しました。会話を開き直してください。",
+  "Checkpoints are managed by shared storage and cannot be cleared locally.": "チェックポイントは共有ストレージで管理されているため、ローカルから削除できません。",
   "Child conversation": "子会話",
   "Child conversations": "子会話",
   "Child decision approved": "子セッションの決定を承認しました",

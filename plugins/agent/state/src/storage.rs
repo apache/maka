@@ -20,10 +20,14 @@
 //! Read-only storage accounting over canonical Agent tables and content references.
 
 use maka_event_log::{StoreError, connection::Query, root_store::DataWriter};
+use maka_sandbox::workspace::BindingRef;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 /// Matches `maka_agent_api::IMPLEMENTATION`, the authoritative `plugin_data` namespace
 /// written by `plugins/agent/native/src/owner/worktrees.rs`.
@@ -58,14 +62,49 @@ pub struct SessionStorageEntry {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct WorktreeSessionUser {
+    pub session_id: String,
+    pub title: String,
+    pub archived: bool,
+    pub working: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeAllocationRecord {
     pub plugin_data_key: String,
     pub session_id: String,
     pub session_exists: bool,
+    pub session_in_control: bool,
     pub session_archived: bool,
     pub session_working: bool,
     pub session_title: Option<String>,
     pub allocation_json: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct WorktreeUsageReport {
+    pub allocations: Vec<WorktreeAllocationRecord>,
+    /// All live (non-permanently-removed) sessions referencing each worktree dir ID,
+    /// including derived sessions that reused another session's workspace binding.
+    pub dir_live_sessions: HashMap<String, Vec<WorktreeSessionUser>>,
+    /// True when any session creation or Host operation is currently unsettled.
+    pub has_in_flight_creation: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AgentStorageFingerprint {
+    pub contents_count: i64,
+    pub contents_max_id: i64,
+    pub sessions_count: i64,
+    pub sessions_rev_sum: i64,
+    pub sessions_max_updated: i64,
+    pub retirements_count: i64,
+    pub live_runs_count: i64,
+    pub bindings_count: i64,
+    pub bindings_epoch_sum: i64,
+    pub artifacts_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -77,18 +116,21 @@ pub struct AgentStorageSummary {
     pub artifact_unique_bytes: u64,
     pub imported_snapshot_unique_bytes: u64,
     pub memory_entry_count: u64,
-    pub worktree_allocations: Vec<WorktreeAllocationRecord>,
+    pub worktree_usage: WorktreeUsageReport,
 }
 
 pub async fn inspect(data: &DataWriter) -> Result<AgentStorageSummary, StoreError> {
     data.query(InspectAgentStorage).await
 }
 
-/// Lightweight worktree allocation query without scanning `contents` or session history.
-pub async fn list_worktree_allocations(
-    data: &DataWriter,
-) -> Result<Vec<WorktreeAllocationRecord>, StoreError> {
-    data.query(ListWorktreeAllocations).await
+/// Fast O(1) database state fingerprint for validating cached storage summaries across pagination/search.
+pub async fn fingerprint(data: &DataWriter) -> Result<AgentStorageFingerprint, StoreError> {
+    data.query(ReadAgentStorageFingerprint).await
+}
+
+/// Lightweight worktree usage & allocation query without scanning `contents` or session history.
+pub async fn inspect_worktree_usage(data: &DataWriter) -> Result<WorktreeUsageReport, StoreError> {
+    data.query(InspectWorktreeUsage).await
 }
 
 /// Lightweight archived-session target list for bulk cleanup without scanning `contents`.
@@ -134,11 +176,56 @@ impl Query for ListSessionLabels {
     }
 }
 
-struct ListWorktreeAllocations;
-impl Query for ListWorktreeAllocations {
-    type Output = Vec<WorktreeAllocationRecord>;
+struct ReadAgentStorageFingerprint;
+impl Query for ReadAgentStorageFingerprint {
+    type Output = AgentStorageFingerprint;
     fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
-        load_worktree_allocations(conn)
+        let (contents_count, contents_max_id): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM contents",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (sessions_count, sessions_rev_sum, sessions_max_updated): (i64, i64, i64) = conn
+            .query_row(
+                "SELECT COUNT(*), COALESCE(SUM(revision), 0), COALESCE(MAX(max(updated_at, catalog_activity_at)), 0)
+                 FROM session_control",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+        let retirements_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM session_retirements", [], |r| r.get(0))?;
+        let live_runs_count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM agent_runs WHERE terminal IS NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let (bindings_count, bindings_epoch_sum): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(metadata_epoch), 0) FROM workspace_bindings",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let artifacts_count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM agent_artifacts", [], |r| r.get(0))?;
+        Ok(AgentStorageFingerprint {
+            contents_count,
+            contents_max_id,
+            sessions_count,
+            sessions_rev_sum,
+            sessions_max_updated,
+            retirements_count,
+            live_runs_count,
+            bindings_count,
+            bindings_epoch_sum,
+            artifacts_count,
+        })
+    }
+}
+
+struct InspectWorktreeUsage;
+impl Query for InspectWorktreeUsage {
+    type Output = WorktreeUsageReport;
+    fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
+        load_worktree_usage(conn)
     }
 }
 
@@ -147,8 +234,10 @@ impl Query for ListArchivedRemovableSessions {
     type Output = Vec<ArchivedSessionTarget>;
     fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
         let mut stmt = conn.prepare(
-            "SELECT s.id, s.revision
+            "SELECT s.id, s.revision, s.configuration, b.metadata_epoch
              FROM session_control s
+             LEFT JOIN workspace_bindings b
+               ON b.id = json_extract(s.configuration, '$.workspace.id')
              WHERE s.archived = 1
                AND NOT EXISTS (
                    SELECT 1 FROM session_retirements r
@@ -162,13 +251,28 @@ impl Query for ListArchivedRemovableSessions {
         )?;
         let rows = stmt
             .query_map([], |row| {
-                Ok(ArchivedSessionTarget {
-                    session_id: row.get(0)?,
-                    revision: row.get::<_, i64>(1)? as u64,
-                })
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?.max(0) as u64,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, Option<i64>>(3)?,
+                ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let mut targets = Vec::with_capacity(rows.len());
+        for (session_id, local_rev, config_str, metadata_epoch) in rows {
+            let config: Value = serde_json::from_str(&config_str).unwrap_or(Value::Null);
+            let revision = effective_session_revision(
+                local_rev,
+                &config,
+                metadata_epoch.map(|e| e.max(0) as u64),
+            );
+            targets.push(ArchivedSessionTarget {
+                session_id,
+                revision,
+            });
+        }
+        Ok(targets)
     }
 }
 
@@ -218,22 +322,25 @@ impl Query for InspectAgentStorage {
             }
         }
 
-        // 4. Load visible sessions from session_control (excluding sessions actively retiring).
+        // 4. Load visible sessions from session_control joined with workspace_bindings
+        //    so effective revisions match changeSession CAS after workspace relocation.
         struct RawSession {
             id: String,
             revision: u64,
             created_at: u64,
             updated_at: u64,
             archived: bool,
+            workspace_path: Option<String>,
             config: Value,
         }
         let mut raw_sessions = Vec::new();
-        let mut session_meta: HashMap<String, (String, bool, bool)> = HashMap::new();
         {
             let mut stmt = conn.prepare(
                 "SELECT s.id, s.revision, s.created_at, max(s.updated_at, s.catalog_activity_at),
-                        s.archived, s.configuration
+                        s.archived, s.configuration, b.workspace_json, b.metadata_epoch
                  FROM session_control s
+                 LEFT JOIN workspace_bindings b
+                   ON b.id = json_extract(s.configuration, '$.workspace.id')
                  WHERE NOT EXISTS (
                      SELECT 1 FROM session_retirements r
                      WHERE r.session_id = s.id AND r.remove_session = 1
@@ -242,29 +349,50 @@ impl Query for InspectAgentStorage {
             let rows = stmt.query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)? as u64,
+                    row.get::<_, i64>(1)?.max(0) as u64,
                     row.get::<_, i64>(2)?.max(0) as u64,
                     row.get::<_, i64>(3)?.max(0) as u64,
                     row.get::<_, i64>(4)? != 0,
                     row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
+                    row.get::<_, Option<i64>>(7)?,
                 ))
             })?;
             for row in rows {
-                let (id, revision, created_at, updated_at, archived, config_str) = row?;
+                let (
+                    id,
+                    local_rev,
+                    created_at,
+                    updated_at,
+                    archived,
+                    config_str,
+                    binding_ws_json,
+                    metadata_epoch,
+                ) = row?;
                 let config: Value = serde_json::from_str(&config_str).unwrap_or(Value::Null);
-                let title = config
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_owned();
-                let working = working_sessions.contains(&id);
-                session_meta.insert(id.clone(), (title, archived, working));
+                let revision = effective_session_revision(
+                    local_rev,
+                    &config,
+                    metadata_epoch.map(|e| e.max(0) as u64),
+                );
+                let workspace_path = binding_ws_json
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                    .and_then(|v| v.get("path").and_then(Value::as_str).map(ToOwned::to_owned))
+                    .or_else(|| {
+                        config
+                            .get("workspace")
+                            .and_then(|ws| ws.get("path"))
+                            .and_then(Value::as_str)
+                            .map(ToOwned::to_owned)
+                    });
                 raw_sessions.push(RawSession {
                     id,
                     revision,
                     created_at,
                     updated_at,
                     archived,
+                    workspace_path,
                     config,
                 });
             }
@@ -432,12 +560,7 @@ impl Query for InspectAgentStorage {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_owned();
-            let workspace_path = raw
-                .config
-                .get("workspace")
-                .and_then(|ws| ws.get("path"))
-                .and_then(Value::as_str)
-                .map(ToOwned::to_owned);
+            let workspace_path = raw.workspace_path;
             let pinned = raw
                 .config
                 .get("pinned")
@@ -511,8 +634,8 @@ impl Query for InspectAgentStorage {
             |row| row.get::<_, i64>(0),
         )? as u64;
 
-        // 8. Load durable subagent worktree allocations from plugin_data.
-        let worktree_allocations = load_worktree_allocations(conn)?;
+        // 8. Load durable worktree usage across ALL live sessions & allocations.
+        let worktree_usage = load_worktree_usage(conn)?;
 
         Ok(AgentStorageSummary {
             sessions,
@@ -521,14 +644,59 @@ impl Query for InspectAgentStorage {
             artifact_unique_bytes,
             imported_snapshot_unique_bytes,
             memory_entry_count,
-            worktree_allocations,
+            worktree_usage,
         })
     }
 }
 
-fn load_worktree_allocations(
-    conn: &Connection,
-) -> Result<Vec<WorktreeAllocationRecord>, StoreError> {
+fn effective_session_revision(
+    local_revision: u64,
+    config: &Value,
+    metadata_epoch: Option<u64>,
+) -> u64 {
+    match (config.get("workspace"), metadata_epoch) {
+        (Some(value), Some(epoch)) => serde_json::from_value::<BindingRef>(value.clone())
+            .ok()
+            .and_then(|reference| reference.session_revision(local_revision, epoch).ok())
+            .unwrap_or(local_revision),
+        _ => local_revision,
+    }
+}
+
+fn extract_worktree_dir_id_from_workspace(ws: &Value) -> Option<String> {
+    if let Some(wt) = ws.get("worktree") {
+        if let Some(id) = wt.get("id").and_then(Value::as_str)
+            && !id.is_empty()
+        {
+            return Some(id.to_owned());
+        }
+        if let Some(dir) = wt.get("directory").and_then(Value::as_str)
+            && let Some(id) = Path::new(dir)
+                .parent()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+            && !id.is_empty()
+        {
+            return Some(id);
+        }
+    }
+    if let Some(path) = ws.get("path").and_then(Value::as_str) {
+        let mut iter = Path::new(path).components();
+        while let Some(comp) = iter.next() {
+            if comp.as_os_str() == "subagent-worktrees"
+                && let Some(next) = iter.next()
+            {
+                let id = next.as_os_str().to_string_lossy().into_owned();
+                if !id.is_empty() {
+                    return Some(id);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn load_worktree_usage(conn: &Connection) -> Result<WorktreeUsageReport, StoreError> {
     let mut working_sessions: HashSet<String> = HashSet::new();
     {
         let mut stmt = conn.prepare(
@@ -542,11 +710,33 @@ fn load_worktree_allocations(
         }
     }
 
+    let mut all_control_sessions: HashSet<String> = HashSet::new();
+    {
+        let mut stmt = conn.prepare("SELECT id FROM session_control")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            all_control_sessions.insert(row?);
+        }
+    }
+
+    let has_in_flight_creation: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session_creations WHERE ready = 0)
+             OR EXISTS(
+                 SELECT 1 FROM application_operations
+                 WHERE COALESCE(json_extract(outcome_json, '$.kind'), '') NOT IN ('returned', 'not_executed')
+             )",
+        [],
+        |row| row.get(0),
+    )?;
+
     let mut session_meta: HashMap<String, (String, bool, bool)> = HashMap::new();
+    let mut dir_live_sessions: HashMap<String, Vec<WorktreeSessionUser>> = HashMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT s.id, s.archived, s.configuration
+            "SELECT s.id, s.archived, s.configuration, b.workspace_json
              FROM session_control s
+             LEFT JOIN workspace_bindings b
+               ON b.id = json_extract(s.configuration, '$.workspace.id')
              WHERE NOT EXISTS (
                  SELECT 1 FROM session_retirements r
                  WHERE r.session_id = s.id AND r.remove_session = 1 AND r.completed = 1
@@ -557,24 +747,45 @@ fn load_worktree_allocations(
                 row.get::<_, String>(0)?,
                 row.get::<_, i64>(1)? != 0,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         for row in rows {
-            let (id, archived, config_str) = row?;
-            let title = serde_json::from_str::<Value>(&config_str)
-                .ok()
-                .and_then(|v| {
-                    v.get("title")
-                        .and_then(Value::as_str)
-                        .map(ToOwned::to_owned)
-                })
-                .unwrap_or_default();
+            let (id, archived, config_str, binding_ws_json) = row?;
+            let config = serde_json::from_str::<Value>(&config_str).unwrap_or(Value::Null);
+            let title = config
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let working = working_sessions.contains(&id);
-            session_meta.insert(id, (title, archived, working));
+            session_meta.insert(id.clone(), (title.clone(), archived, working));
+
+            // Check workspace binding (authoritative) and inline workspace config for worktree references.
+            let dir_id = binding_ws_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|ws| extract_worktree_dir_id_from_workspace(&ws))
+                .or_else(|| {
+                    config
+                        .get("workspace")
+                        .and_then(extract_worktree_dir_id_from_workspace)
+                });
+            if let Some(dir_id) = dir_id {
+                dir_live_sessions
+                    .entry(dir_id)
+                    .or_default()
+                    .push(WorktreeSessionUser {
+                        session_id: id,
+                        title,
+                        archived,
+                        working,
+                    });
+            }
         }
     }
 
-    let mut worktree_allocations = Vec::new();
+    let mut allocations = Vec::new();
     let mut stmt = conn.prepare(
         "SELECT key, value_json FROM plugin_data
          WHERE package_id = ?1 AND key LIKE '%:worktree' AND value_json IS NOT NULL",
@@ -592,21 +803,28 @@ fn load_worktree_allocations(
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
+        let session_in_control = all_control_sessions.contains(&session_id);
         let (session_title, session_exists, session_archived, session_working) = match session_meta
             .get(&session_id)
         {
             Some((title, archived, working)) => (Some(title.clone()), true, *archived, *working),
             None => (None, false, false, working_sessions.contains(&session_id)),
         };
-        worktree_allocations.push(WorktreeAllocationRecord {
+        allocations.push(WorktreeAllocationRecord {
             plugin_data_key: key,
             session_id,
             session_exists,
+            session_in_control,
             session_archived,
             session_working,
             session_title,
             allocation_json: val,
         });
     }
-    Ok(worktree_allocations)
+
+    Ok(WorktreeUsageReport {
+        allocations,
+        dir_live_sessions,
+        has_in_flight_creation,
+    })
 }

@@ -410,6 +410,7 @@
   "Checklist items in progress": "進行中",
   "Checklist items to do": "待處理",
   "Checklist updates ended. Reopen the conversation.": "清單更新已結束，請重新開啟對話。",
+  "Checkpoints are managed by shared storage and cannot be cleared locally.": "歷史檢查點由共享儲存管理，無法在本機清除。",
   "Child conversation": "子對話",
   "Child conversations": "子對話",
   "Child decision approved": "已核准子對話決定",

@@ -410,6 +410,7 @@
   "Checklist items in progress": "In progress",
   "Checklist items to do": "To do",
   "Checklist updates ended. Reopen the conversation.": "Checklist updates ended. Reopen the conversation.",
+  "Checkpoints are managed by shared storage and cannot be cleared locally.": "Checkpoints are managed by shared storage and cannot be cleared locally.",
   "Child conversation": "Child conversation",
   "Child conversations": "Child conversations",
   "Child decision approved": "Child decision approved",

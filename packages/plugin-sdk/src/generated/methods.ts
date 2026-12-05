@@ -6711,6 +6711,7 @@ export interface ServiceMethods {
       mode: 'query';
       input: {};
       output: {
+        sharedStorage: boolean;
         totalBytes: number;
         orphanBytes: number;
         orphanObjectCount: number;

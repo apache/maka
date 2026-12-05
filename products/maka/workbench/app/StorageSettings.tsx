@@ -880,7 +880,19 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
           </If>
         }
       >
-        <If when={page()!.orphanBytes > 0 || page()!.orphanSessionCount > 0}>
+        <If when={page()!.sharedStorage}>
+          <View style={{ ...sheetStyle(12), padding: 14 }}>
+            <Text style={{ ...captionTextStyle, color: C.muted }}>
+              {tr('Checkpoints are managed by shared storage and cannot be cleared locally.')}
+            </Text>
+          </View>
+        </If>
+
+        <If
+          when={
+            !page()!.sharedStorage && (page()!.orphanBytes > 0 || page()!.orphanSessionCount > 0)
+          }
+        >
           <SettingsSection title={tr('Reclaimable')}>
             <SettingsRow
               line={false}
@@ -911,7 +923,7 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
           </SettingsSection>
         </If>
 
-        <If when={selectedList().length > 0}>
+        <If when={!page()!.sharedStorage && selectedList().length > 0}>
           <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 6 }}>
             <SettingsButton
               label={tr('Clear')}
@@ -962,12 +974,14 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
                     label={title()}
                     description={desc()}
                     leading={
-                      <SelectBox
-                        checked={checked()}
-                        disabled={item().active || owner.busy()}
-                        label={title()}
-                        onToggle={() => owner.toggleCheckpointSelection(item().sessionId)}
-                      />
+                      <If when={!page()!.sharedStorage}>
+                        <SelectBox
+                          checked={checked()}
+                          disabled={item().active || owner.busy()}
+                          label={title()}
+                          onToggle={() => owner.toggleCheckpointSelection(item().sessionId)}
+                        />
+                      </If>
                     }
                     trailing={
                       <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -977,28 +991,30 @@ function CheckpointsDetail(props: { owner: StorageSettingsOwner }) {
                         <If when={!item().active && item().archived}>
                           <Pill label={tr('Archived')} />
                         </If>
-                        <Text
-                          style={{
-                            ...bodyTextStyle,
-                            fontWeight: fontWeights.medium,
-                            color: C.text,
-                          }}
-                        >
-                          {formatStorageBytes(item().reclaimableBytes)}
-                        </Text>
-                        <SettingsButton
-                          label={tr('Clear checkpoints')}
-                          icon="trash"
-                          iconOnly
-                          tone="quiet"
-                          disabled={item().active || owner.busy()}
-                          onPress={() =>
-                            owner.askConfirm({
-                              kind: 'purge_checkpoints',
-                              items: [item()],
-                            })
-                          }
-                        />
+                        <If when={!page()!.sharedStorage}>
+                          <Text
+                            style={{
+                              ...bodyTextStyle,
+                              fontWeight: fontWeights.medium,
+                              color: C.text,
+                            }}
+                          >
+                            {formatStorageBytes(item().reclaimableBytes)}
+                          </Text>
+                          <SettingsButton
+                            label={tr('Clear checkpoints')}
+                            icon="trash"
+                            iconOnly
+                            tone="quiet"
+                            disabled={item().active || owner.busy()}
+                            onPress={() =>
+                              owner.askConfirm({
+                                kind: 'purge_checkpoints',
+                                items: [item()],
+                              })
+                            }
+                          />
+                        </If>
                       </View>
                     }
                   />

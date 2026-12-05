@@ -20,10 +20,13 @@
 //! Host storage overview, drill-down inventories, and safe cleanup orchestration.
 
 use maka_agent_state::storage::{
-    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageSummary, SessionStorageEntry,
-    WorktreeAllocationRecord,
+    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageFingerprint, AgentStorageSummary,
+    SessionStorageEntry, WorktreeAllocationRecord, WorktreeUsageReport,
 };
-use maka_event_log::root_store::{DatabaseStorageStats, RootStore};
+use maka_event_log::{
+    StoreError,
+    root_store::{DataWriter, DatabaseStorageStats, RootStore},
+};
 use maka_fs_tools::worktree::{Binding, Worktrees};
 use maka_plugin_core::{
     scope::Scope as PluginScope,
@@ -37,10 +40,63 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 const WORKTREE_WARNING_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
+
+struct CachedAgentSummary {
+    root_id: String,
+    fingerprint: AgentStorageFingerprint,
+    summary: Arc<AgentStorageSummary>,
+}
+
+static AGENT_SUMMARY_CACHE: OnceLock<Mutex<Option<CachedAgentSummary>>> = OnceLock::new();
+
+fn summary_cache() -> &'static Mutex<Option<CachedAgentSummary>> {
+    AGENT_SUMMARY_CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn invalidate_agent_summary_cache() {
+    if let Ok(mut guard) = summary_cache().lock() {
+        *guard = None;
+    }
+}
+
+async fn cached_agent_summary(
+    log: &RootStore,
+    writer: &DataWriter,
+) -> Result<Arc<AgentStorageSummary>, String> {
+    let root_id = log
+        .owned_root()
+        .map_err(|_| "settings_storage_unavailable")?
+        .root_id()
+        .to_owned();
+    let fp = maka_agent_state::storage::fingerprint(writer)
+        .await
+        .map_err(|_| "settings_storage_unavailable")?;
+    if let Ok(guard) = summary_cache().lock()
+        && let Some(entry) = guard.as_ref()
+        && entry.root_id == root_id
+        && entry.fingerprint == fp
+    {
+        return Ok(entry.summary.clone());
+    }
+    let summary = Arc::new(
+        maka_agent_state::storage::inspect(writer)
+            .await
+            .map_err(|_| "settings_storage_unavailable")?,
+    );
+    if let Ok(mut guard) = summary_cache().lock() {
+        *guard = Some(CachedAgentSummary {
+            root_id,
+            fingerprint: fp,
+            summary: summary.clone(),
+        });
+    }
+    Ok(summary)
+}
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -282,6 +338,7 @@ pub struct CheckpointSessionItem {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "SettingsStorageCheckpointsPage")]
 pub struct CheckpointsPage {
+    pub shared_storage: bool,
     pub total_bytes: u64,
     pub orphan_bytes: u64,
     pub orphan_object_count: u64,
@@ -376,19 +433,14 @@ pub async fn overview(log: &RootStore, input: Value) -> Result<Value, String> {
                 .await
                 .map_err(|_| "settings_storage_unavailable".to_owned())
         },
-        async {
-            maka_agent_state::storage::inspect(&writer)
-                .await
-                .map_err(|_| "settings_storage_unavailable".to_owned())
-        }
+        async { cached_agent_summary(log, &writer).await }
     )?;
 
     let root_for_fs = root_path.clone();
-    let allocations_for_fs = agent_summary.worktree_allocations.clone();
-    let fs_scan =
-        tokio::task::spawn_blocking(move || scan_filesystem(&root_for_fs, &allocations_for_fs))
-            .await
-            .map_err(|_| "settings_storage_unavailable")?;
+    let usage_for_fs = agent_summary.worktree_usage.clone();
+    let fs_scan = tokio::task::spawn_blocking(move || scan_filesystem(&root_for_fs, &usage_for_fs))
+        .await
+        .map_err(|_| "settings_storage_unavailable")?;
 
     let overview = assemble_overview(
         &root_path,
@@ -406,9 +458,7 @@ pub async fn sessions(log: &RootStore, input: Value) -> Result<Value, String> {
     let writer = log
         .data_writer()
         .map_err(|_| "settings_storage_unavailable")?;
-    let summary = maka_agent_state::storage::inspect(&writer)
-        .await
-        .map_err(|_| "settings_storage_unavailable")?;
+    let summary = cached_agent_summary(log, &writer).await?;
 
     let total_count = summary.sessions.len() as u64;
     let archived_count = summary.sessions.iter().filter(|s| s.archived).count() as u64;
@@ -512,11 +562,11 @@ pub async fn worktrees(log: &RootStore, input: Value) -> Result<Value, String> {
     let writer = log
         .data_writer()
         .map_err(|_| "settings_storage_unavailable")?;
-    let allocations = maka_agent_state::storage::list_worktree_allocations(&writer)
+    let usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
         .await
         .map_err(|_| "settings_storage_unavailable")?;
 
-    let page = tokio::task::spawn_blocking(move || inspect_worktrees(&root_path, &allocations))
+    let page = tokio::task::spawn_blocking(move || inspect_worktrees(&root_path, &usage))
         .await
         .map_err(|_| "settings_storage_unavailable")?;
 
@@ -564,6 +614,7 @@ pub async fn checkpoints(log: &RootStore, input: Value) -> Result<Value, String>
         .collect();
 
     serde_json::to_value(CheckpointsPage {
+        shared_storage: ckpt.shared_storage,
         total_bytes: ckpt.total_bytes,
         orphan_bytes: ckpt.orphan_bytes,
         orphan_object_count: ckpt.orphan_object_count,
@@ -608,43 +659,46 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                 removed_items = removed_items.saturating_add(files);
             }
 
-            if set.contains(&SafeReclaimTarget::OrphanCheckpoints) {
-                let report = log
-                    .gc_orphan_checkpoints()
-                    .await
-                    .map_err(|_| "settings_storage_cleanup_failed")?;
-                reclaimed_bytes = reclaimed_bytes.saturating_add(report.reclaimed_bytes);
-                removed_items = removed_items.saturating_add(report.deleted_objects);
-                skipped_items = skipped_items.saturating_add(report.skipped_active);
+            if set.contains(&SafeReclaimTarget::OrphanCheckpoints)
+                && !log.is_shared_checkpoint_storage()
+            {
+                match log.gc_orphan_checkpoints().await {
+                    Ok(report) => {
+                        reclaimed_bytes = reclaimed_bytes.saturating_add(report.reclaimed_bytes);
+                        removed_items = removed_items.saturating_add(report.deleted_objects);
+                        skipped_items = skipped_items.saturating_add(report.skipped_active);
+                    }
+                    Err(StoreError::SessionBusy) => {
+                        // A busy checkpoint worker must not abort independent cleanup targets.
+                        skipped_items = skipped_items.saturating_add(1);
+                    }
+                    Err(_) => return Err("settings_storage_cleanup_failed".into()),
+                }
             }
 
             if set.contains(&SafeReclaimTarget::CleanWorktrees) {
                 let writer = log
                     .data_writer()
                     .map_err(|_| "settings_storage_cleanup_failed")?;
-                let allocations = maka_agent_state::storage::list_worktree_allocations(&writer)
+                let usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
                     .await
                     .map_err(|_| "settings_storage_cleanup_failed")?;
                 let root_clone = root_path.clone();
-                let allocs = allocations.clone();
-                let page =
-                    tokio::task::spawn_blocking(move || inspect_worktrees(&root_clone, &allocs))
-                        .await
-                        .map_err(|_| "settings_storage_cleanup_failed")?;
+                let usage_for_scan = usage.clone();
+                let page = tokio::task::spawn_blocking(move || {
+                    inspect_worktrees(&root_clone, &usage_for_scan)
+                })
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
                 // Automatic safe reclaim ONLY deletes Orphan/Retired worktrees proven Clean.
-                // Session-bound Idle checkouts and Working checkouts are never auto-reclaimed.
                 let clean_ids: Vec<String> = page
                     .items
                     .into_iter()
-                    .filter(|w| {
-                        matches!(w.status, WorktreeStatus::Orphan | WorktreeStatus::Retired)
-                            && w.git_state == WorktreeGitState::Clean
-                    })
+                    .filter(|w| w.removable && w.git_state == WorktreeGitState::Clean)
                     .map(|w| w.id)
                     .collect();
                 if !clean_ids.is_empty() {
-                    let wt_res =
-                        remove_worktrees(log, &root_path, &allocations, &clean_ids, &[]).await?;
+                    let wt_res = remove_worktrees(log, &root_path, &usage, &clean_ids, &[]).await?;
                     reclaimed_bytes = reclaimed_bytes.saturating_add(wt_res.reclaimed_bytes);
                     removed_items = removed_items.saturating_add(wt_res.removed_items);
                     skipped_items = skipped_items.saturating_add(wt_res.skipped_items);
@@ -697,16 +751,22 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
             let writer = log
                 .data_writer()
                 .map_err(|_| "settings_storage_cleanup_failed")?;
-            let allocations = maka_agent_state::storage::list_worktree_allocations(&writer)
+            let usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
-            remove_worktrees(log, &root_path, &allocations, &ids, &allow_dirty_ids).await?
+            remove_worktrees(log, &root_path, &usage, &ids, &allow_dirty_ids).await?
         }
         CleanupAction::PurgeCheckpoints { session_ids } => {
-            let report = log
-                .purge_session_checkpoints(&session_ids)
-                .await
-                .map_err(|_| "settings_storage_cleanup_failed")?;
+            if log.is_shared_checkpoint_storage() {
+                return Err("settings_storage_shared_checkpoints_readonly".into());
+            }
+            let report =
+                log.purge_session_checkpoints(&session_ids)
+                    .await
+                    .map_err(|err| match err {
+                        StoreError::SessionBusy => "settings_storage_busy",
+                        _ => "settings_storage_cleanup_failed",
+                    })?;
             CleanupResult {
                 reclaimed_bytes: report.reclaimed_bytes,
                 removed_items: report.deleted_sessions,
@@ -739,6 +799,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
         }
     };
 
+    invalidate_agent_summary_cache();
     serde_json::to_value(result).map_err(|_| "settings_storage_encode_failed".into())
 }
 
@@ -754,7 +815,7 @@ struct FilesystemScan {
     plugin_data_dirs: BTreeMap<String, u64>,
 }
 
-fn scan_filesystem(root_path: &Path, allocations: &[WorktreeAllocationRecord]) -> FilesystemScan {
+fn scan_filesystem(root_path: &Path, usage: &WorktreeUsageReport) -> FilesystemScan {
     let config_bytes = [
         "configuration-rust.sqlite",
         "configuration-rust.sqlite-wal",
@@ -771,7 +832,7 @@ fn scan_filesystem(root_path: &Path, allocations: &[WorktreeAllocationRecord]) -
     let (updates_cache_bytes, updates_cache_files) = scan_updates_cache(&updates_dir);
 
     let wt_root = root_path.join("subagent-worktrees");
-    let alloc_by_id = map_allocations_by_dir_id(allocations);
+    let alloc_by_id = map_allocations_by_dir_id(&usage.allocations);
     let mut worktrees_total_bytes = 0u64;
     let mut worktrees_reclaimable_bytes = 0u64;
     let mut worktree_count = 0u64;
@@ -788,7 +849,7 @@ fn scan_filesystem(root_path: &Path, allocations: &[WorktreeAllocationRecord]) -
             let id = entry.file_name().to_string_lossy().into_owned();
             let bytes = directory_bytes(&path);
             let retired = path.join("retired").is_file();
-            let status = classify_worktree(&alloc_by_id, &id, retired);
+            let status = classify_worktree(&alloc_by_id, usage, &id, retired);
             worktrees_total_bytes = worktrees_total_bytes.saturating_add(bytes);
             worktree_count = worktree_count.saturating_add(1);
             if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
@@ -1163,24 +1224,48 @@ fn map_allocations_by_dir_id(
     map
 }
 
+/// Classify a worktree directory across ALL live session users (including derived sessions
+/// that reused another session's workspace binding) and in-flight creation windows.
 fn classify_worktree(
     alloc_by_id: &HashMap<String, (&WorktreeAllocationRecord, StoredWorktreeAllocation)>,
+    usage: &WorktreeUsageReport,
     id: &str,
     retired: bool,
 ) -> WorktreeStatus {
+    let live_users = usage.dir_live_sessions.get(id);
+    if live_users.is_some_and(|users| users.iter().any(|user| user.working)) {
+        return WorktreeStatus::Working;
+    }
+    if let Some((rec, _)) = alloc_by_id.get(id) {
+        if rec.session_working {
+            return WorktreeStatus::Working;
+        }
+        // An allocation whose session has not entered session_control while a creation/operation
+        // is in flight must be treated as Working so creation is never raced.
+        if !rec.session_in_control && usage.has_in_flight_creation {
+            return WorktreeStatus::Working;
+        }
+    } else if usage.has_in_flight_creation && !retired {
+        // Untracked directory while a creation operation is in flight may be mid-materialization.
+        return WorktreeStatus::Working;
+    }
+
+    if live_users.is_some_and(|users| !users.is_empty())
+        || alloc_by_id
+            .get(id)
+            .is_some_and(|(rec, _)| rec.session_exists)
+    {
+        return WorktreeStatus::Idle;
+    }
     if retired {
         return WorktreeStatus::Retired;
     }
-    match alloc_by_id.get(id) {
-        Some((rec, _)) if rec.session_working => WorktreeStatus::Working,
-        Some((rec, _)) if rec.session_exists => WorktreeStatus::Idle,
-        _ => WorktreeStatus::Orphan,
-    }
+    WorktreeStatus::Orphan
 }
 
-fn inspect_worktrees(root_path: &Path, allocations: &[WorktreeAllocationRecord]) -> WorktreesPage {
+fn inspect_worktrees(root_path: &Path, usage: &WorktreeUsageReport) -> WorktreesPage {
     let wt_root = root_path.join("subagent-worktrees");
-    let alloc_by_id = map_allocations_by_dir_id(allocations);
+    let alloc_by_id = map_allocations_by_dir_id(&usage.allocations);
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
     let mut clean_reclaimable_bytes = 0u64;
@@ -1197,20 +1282,40 @@ fn inspect_worktrees(root_path: &Path, allocations: &[WorktreeAllocationRecord])
             let id = entry.file_name().to_string_lossy().into_owned();
             let bytes = directory_bytes(&alloc_dir);
             let retired = alloc_dir.join("retired").is_file();
-            let status = classify_worktree(&alloc_by_id, &id, retired);
+            let status = classify_worktree(&alloc_by_id, usage, &id, retired);
             let checkout_dir = alloc_dir.join("worktree");
             let (branch, git_state, locked) = inspect_git_worktree_state(&checkout_dir);
             let dirty = git_state == WorktreeGitState::Dirty;
 
-            let (session_id, session_title, source_path) = match alloc_by_id.get(&id) {
-                Some((rec, parsed)) => (
+            let active_user = usage
+                .dir_live_sessions
+                .get(&id)
+                .and_then(|users| users.iter().find(|u| u.working).or_else(|| users.first()));
+            let (session_id, session_title, source_path) = match (alloc_by_id.get(&id), active_user)
+            {
+                (Some((rec, parsed)), Some(user)) => (
+                    Some(user.session_id.clone()),
+                    if user.title.is_empty() {
+                        rec.session_title.clone()
+                    } else {
+                        Some(user.title.clone())
+                    },
+                    Some(parsed.path.clone()),
+                ),
+                (Some((rec, parsed)), None) => (
                     Some(parsed.session.clone()),
                     rec.session_title.clone(),
                     Some(parsed.path.clone()),
                 ),
-                None => (None, None, None),
+                (None, Some(user)) => (
+                    Some(user.session_id.clone()),
+                    Some(user.title.clone()),
+                    None,
+                ),
+                (None, None) => (None, None, None),
             };
-            let removable = status != WorktreeStatus::Working;
+            // Only Orphan/Retired worktrees with ZERO live bound sessions are removable.
+            let removable = matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired);
             total_bytes = total_bytes.saturating_add(bytes);
             // Safe reclaim only counts Orphan/Retired checkouts that are proven Clean.
             if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired)
@@ -1310,7 +1415,7 @@ fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, WorktreeG
 async fn remove_worktrees(
     log: &RootStore,
     root_path: &Path,
-    allocations: &[WorktreeAllocationRecord],
+    usage: &WorktreeUsageReport,
     ids: &[String],
     allow_dirty_ids: &[String],
 ) -> Result<CleanupResult, String> {
@@ -1333,11 +1438,11 @@ async fn remove_worktrees(
     }
 
     let root_clone = root_path.to_owned();
-    let allocs_clone = allocations.to_vec();
+    let usage_clone = usage.clone();
     let (mut reclaimed_bytes, removed_items, skipped_items, retired_allocs) =
         tokio::task::spawn_blocking(move || {
             let wt_root = root_clone.join("subagent-worktrees");
-            let alloc_by_id = map_allocations_by_dir_id(&allocs_clone);
+            let alloc_by_id = map_allocations_by_dir_id(&usage_clone.allocations);
             let mut reclaimed = 0u64;
             let mut removed = 0u64;
             let mut skipped = 0u64;
@@ -1353,8 +1458,9 @@ async fn remove_worktrees(
                     continue;
                 }
                 let retired = alloc_dir.join("retired").is_file();
-                let status = classify_worktree(&alloc_by_id, &id, retired);
-                if status == WorktreeStatus::Working {
+                let status = classify_worktree(&alloc_by_id, &usage_clone, &id, retired);
+                // Refuse to remove Working or live-session-bound Idle checkouts.
+                if !matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
                     skipped = skipped.saturating_add(1);
                     continue;
                 }
@@ -2033,6 +2139,218 @@ mod tests {
         let (upd_bytes, upd_files) = scan_updates_cache(upd_dir.path());
         assert_eq!(upd_files, 1);
         assert_eq!(upd_bytes, 8192);
+
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktrees_protect_derived_session_users_and_creation_window_and_effective_revision() {
+        let (_dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let wt_root = root_path.join("subagent-worktrees");
+
+        let shared_wt_id = "7".repeat(64);
+        let creating_wt_id = "8".repeat(64);
+        init_git_repo(&wt_root.join(&shared_wt_id).join("worktree"));
+        init_git_repo(&wt_root.join(&creating_wt_id).join("worktree"));
+
+        let binding_uuid = "11111111-2222-3333-4444-555555555555".to_owned();
+        let wt_dir_str = wt_root
+            .join(&shared_wt_id)
+            .join("worktree")
+            .display()
+            .to_string();
+
+        struct SeedDerivedAndRelocated {
+            binding_uuid: String,
+            shared_wt_id: String,
+            wt_dir_str: String,
+        }
+        impl Statement for SeedDerivedAndRelocated {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                // Binding relocated twice: metadata_epoch = 2, workspace points to shared_wt_id!
+                let ws_json = serde_json::to_string(&json!({
+                    "path": self.wt_dir_str,
+                    "worktree": {
+                        "id": self.shared_wt_id,
+                        "source": "/repo/source",
+                        "base_commit": "0".repeat(40),
+                        "common_dir": "/repo/source/.git",
+                        "directory": self.wt_dir_str,
+                    }
+                }))
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO workspace_bindings(id, owner_scope, selection_digest, workspace_json, permission_epoch, metadata_epoch)
+                     VALUES(?1, 'scope', 'digest', ?2, 0, 5)",
+                    rusqlite::params![&self.binding_uuid, &ws_json],
+                )?;
+
+                // Session A (archived, idle, local revision 3, bound at epoch 1 -> effective rev = 3 + (5 - 1) = 7!)
+                let cfg_a = serde_json::to_string(&json!({
+                    "title": "Creator Session A",
+                    "workspace": {
+                        "id": self.binding_uuid,
+                        "permissionEpochAtAttach": 0,
+                        "metadataEpochAtAttach": 1
+                    }
+                }))
+                .unwrap();
+                // Session B (derived from A's workspace, actively running!)
+                let cfg_b = serde_json::to_string(&json!({
+                    "title": "Derived Session B",
+                    "workspace": {
+                        "id": self.binding_uuid,
+                        "permissionEpochAtAttach": 0,
+                        "metadataEpochAtAttach": 1
+                    }
+                }))
+                .unwrap();
+                tx.execute(
+                    "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                     VALUES('s-creator-a', 'fp-a', 3, 1000, 2000, 1, ?1)",
+                    [&cfg_a],
+                )?;
+                tx.execute(
+                    "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                     VALUES('s-derived-b', 'fp-b', 1, 1000, 2500, 0, ?1)",
+                    [&cfg_b],
+                )?;
+                // Mark derived Session B as actively running!
+                tx.execute(
+                    "INSERT INTO contents(id, content_sha256, payload) VALUES(10, 'sha-b', CAST('{}' AS BLOB))",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO agent_run_specs(run, schema_version, owner, session, spec_content_id)
+                     VALUES('run-b', 1, 'owner', 's-derived-b', 10)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO agent_runs(
+                         run, schema_version, owner, session, admission_sequence, local,
+                         revision, control_version, stopped, terminal, tokens, retries,
+                         cancelled_by_risk, replans
+                     ) VALUES('run-b', 1, 'owner', 's-derived-b', 1, 1, 1, 1, 0, NULL, 0, 0, 0, '[]')",
+                    [],
+                )?;
+                // Also mark an in-flight session creation (ready = 0) for creating_wt_id!
+                tx.execute(
+                    "INSERT INTO session_creations(session_id, creation_id, fingerprint, ready, visible)
+                     VALUES('s-creating', 'op-create', 'fp-create', 0, 0)",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+
+        let writer = store.data_writer().unwrap();
+        writer
+            .write(SeedDerivedAndRelocated {
+                binding_uuid,
+                shared_wt_id: shared_wt_id.clone(),
+                wt_dir_str,
+            })
+            .await
+            .unwrap();
+
+        // Creator A owns the durable allocation in maka.agent.api; s-creating owns creating_wt_id.
+        let ns = Namespace::new(AGENT_WORKTREE_NAMESPACE_PACKAGE, PluginScope::Profile).unwrap();
+        let make_alloc = |session: &str, id: &str| {
+            json!({
+                "session": session,
+                "fingerprint": "f".repeat(64),
+                "path": "/repo/source",
+                "identity": {},
+                "binding": {
+                    "id": id,
+                    "source": "/repo/source",
+                    "base_commit": "0".repeat(40),
+                    "common_dir": "/repo/source/.git",
+                    "directory": wt_root.join(id).join("worktree"),
+                }
+            })
+        };
+        store
+            .plugin_data_batch(
+                &ns,
+                vec![
+                    Mutation {
+                        key: "s-creator-a:worktree".into(),
+                        expected_revision: None,
+                        data: Data::Present(make_alloc("s-creator-a", &shared_wt_id)),
+                    },
+                    Mutation {
+                        key: "s-creating:worktree".into(),
+                        expected_revision: None,
+                        data: Data::Present(make_alloc("s-creating", &creating_wt_id)),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        // 1. Even though creator A is archived & idle, derived session B is running in shared_wt_id,
+        //    so shared_wt_id MUST be Working & non-removable! And creating_wt_id MUST be Working!
+        let wt_page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        let by_id: HashMap<&str, &WorktreeItem> =
+            wt_page.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        assert_eq!(by_id[shared_wt_id.as_str()].status, WorktreeStatus::Working);
+        assert!(!by_id[shared_wt_id.as_str()].removable);
+        assert_eq!(
+            by_id[creating_wt_id.as_str()].status,
+            WorktreeStatus::Working
+        );
+        assert!(!by_id[creating_wt_id.as_str()].removable);
+
+        // Attempting manual removal on either MUST skip both and delete ZERO directories!
+        let attempt: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&shared_wt_id, &creating_wt_id],
+                        "allowDirtyIds": [&shared_wt_id, &creating_wt_id]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(attempt.removed_items, 0);
+        assert_eq!(attempt.skipped_items, 2);
+        assert!(wt_root.join(&shared_wt_id).exists());
+        assert!(wt_root.join(&creating_wt_id).exists());
+
+        // 2. Verify effective revision includes workspace binding metadata_epoch delta (3 + (5 - 1) = 7)!
+        let sess_page: SessionsPage = serde_json::from_value(
+            sessions(&store, json!({ "filter": "archived" }))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(sess_page.items.len(), 1);
+        assert_eq!(sess_page.items[0].session_id, "s-creator-a");
+        assert_eq!(sess_page.items[0].revision, 7);
+
+        let archived: ArchivedSessionsOutput =
+            serde_json::from_value(archived_sessions(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(archived.items.len(), 1);
+        assert_eq!(archived.items[0].session_id, "s-creator-a");
+        assert_eq!(archived.items[0].revision, 7);
 
         store.close().await.unwrap();
     }

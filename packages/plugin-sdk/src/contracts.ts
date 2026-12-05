@@ -84937,6 +84937,9 @@ export const contracts: {
             title: 'SettingsStorageCheckpointsPage',
             type: 'object',
             properties: {
+              sharedStorage: {
+                type: 'boolean',
+              },
               totalBytes: {
                 type: 'integer',
                 format: 'uint64',
@@ -84971,6 +84974,7 @@ export const contracts: {
             },
             additionalProperties: false,
             required: [
+              'sharedStorage',
               'totalBytes',
               'orphanBytes',
               'orphanObjectCount',

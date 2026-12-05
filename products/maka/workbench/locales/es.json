@@ -410,6 +410,7 @@
   "Checklist items in progress": "En curso",
   "Checklist items to do": "Por hacer",
   "Checklist updates ended. Reopen the conversation.": "Finalizaron las actualizaciones de la lista. Vuelve a abrir la conversación.",
+  "Checkpoints are managed by shared storage and cannot be cleared locally.": "Los puntos de control se gestionan en almacenamiento compartido y no se pueden borrar localmente.",
   "Child conversation": "Conversación secundaria",
   "Child conversations": "Conversaciones secundarias",
   "Child decision approved": "Decisión secundaria aprobada",
