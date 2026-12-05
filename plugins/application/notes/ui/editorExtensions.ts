@@ -335,18 +335,25 @@ export function buildNotesEditorConfig(callbacks: {
     addNodeView: () => WebEmbedBlockView,
   });
 
-  const slashPlugin = suggestion({
-    key: 'slash',
-    char: '/',
-    allowSpaces: false,
-    captureKeys: ['ArrowUp', 'ArrowDown', 'Enter'],
-  });
-
-  const wikiLinkPlugin = suggestion({
-    key: 'wikilink',
-    char: '[[',
-    allowSpaces: true,
-    captureKeys: ['ArrowUp', 'ArrowDown', 'Enter'],
+  // Priority 1000 ranks suggestion key handling above StarterKit's keymap so Enter selects items
+  // instead of splitting the paragraph.
+  const NotesSuggestionsExtension = defineExtension({
+    name: 'notesSuggestions',
+    priority: 1000,
+    addProseMirrorPlugins: () => [
+      suggestion({
+        key: 'slash',
+        char: '/',
+        allowSpaces: false,
+        captureKeys: ['ArrowUp', 'ArrowDown', 'Enter'],
+      }),
+      suggestion({
+        key: 'wikilink',
+        char: '[[',
+        allowSpaces: true,
+        captureKeys: ['ArrowUp', 'ArrowDown', 'Enter'],
+      }),
+    ],
   });
 
   const agentReviewPlugin = new RichEditorPlugin('agent-review');
@@ -357,6 +364,7 @@ export function buildNotesEditorConfig(callbacks: {
         heading: { levels: [1, 2, 3, 4] },
       }),
       TableKit,
+      NotesSuggestionsExtension,
       MakaVideoExtension,
       MakaSpecExtension,
       MakaCalloutExtension,
@@ -364,6 +372,6 @@ export function buildNotesEditorConfig(callbacks: {
       MakaCanvasExtension,
       MakaWebExtension,
     ],
-    plugins: [markdown(), slashPlugin, wikiLinkPlugin, agentReviewPlugin],
+    plugins: [markdown(), agentReviewPlugin],
   };
 }

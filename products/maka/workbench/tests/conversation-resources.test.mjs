@@ -856,10 +856,24 @@ test('plugin stage contributions open as first-class tabs, route URIs, and unify
   assert.equal(ctxQuote.label, 'Active Stage · Architecture Spec');
   assert.ok(ctxQuote.text.includes('URI: note://spec-1'));
   assert.ok(ctxQuote.text.includes('Keep Stage ownership inside workbench'));
-  // Deduplicates when user already explicitly quoted the same URI
+  // Does NOT inject visible quote cards into unrelated chats when nothing is selected in Stage
   assert.equal(
     stageActiveContextQuote(
       { kind: 'note', uri: 'note://spec-1', title: 'Architecture Spec' },
+      'Run cargo test',
+      [],
+    ),
+    null,
+  );
+  // Deduplicates when user already explicitly quoted the same URI
+  assert.equal(
+    stageActiveContextQuote(
+      {
+        kind: 'note',
+        uri: 'note://spec-1',
+        title: 'Architecture Spec',
+        selection: 'Keep Stage ownership inside workbench',
+      },
       'Review section 3',
       [{ label: 'Note', text: 'See note://spec-1 for details' }],
     ),
@@ -867,7 +881,11 @@ test('plugin stage contributions open as first-class tabs, route URIs, and unify
   );
   // Skips when prompt is empty or context is null
   assert.equal(
-    stageActiveContextQuote({ kind: 'note', uri: 'note://spec-1', title: 'Spec' }, '   ', []),
+    stageActiveContextQuote(
+      { kind: 'note', uri: 'note://spec-1', title: 'Spec', selection: 'Excerpt' },
+      '   ',
+      [],
+    ),
     null,
   );
   assert.equal(stageActiveContextQuote(null, 'Hello', []), null);

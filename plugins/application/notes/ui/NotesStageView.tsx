@@ -146,8 +146,7 @@ export function NotesStageView(props: {
   const slashIndex = signal(0);
   const wikiQuery = signal<string | null>(null);
   const wikiIndex = signal(0);
-  const popupPos = signal<{ x: number; y: number }>({ x: 16, y: 80 });
-  const editorBox = signal<{ width: number; height: number }>({ width: 520, height: 520 });
+
   const selectionNonEmpty = signal(false);
   const editorTick = signal(0);
   const incomingReview = signal<{
@@ -317,7 +316,7 @@ export function NotesStageView(props: {
           to: h.to,
           kind: 'inline' as const,
           attrs: {
-            style: 'background-color: rgba(251, 191, 36, 0.22); border-radius: 3px;',
+            class: 'bg-amber-500/20 rounded-sm',
           },
         })),
       );
@@ -785,34 +784,9 @@ export function NotesStageView(props: {
 
   const jumpToHeading = (heading: OutlineHeading) => {
     viewMode.set('doc');
-    try {
-      editor.run(command('setTextSelection', { pos: heading.pos }));
-      editor.run(command('scrollIntoView'));
-      editor.focus();
-    } catch {
-      editor.focus();
-    }
-  };
-
-  const updatePopupCoords = (pos: number) => {
-    try {
-      const rect = editor.coordsAtPos(pos) as
-        | { x?: number; y?: number; height?: number }
-        | null
-        | undefined;
-      if (rect && typeof rect.x === 'number' && typeof rect.y === 'number') {
-        const box = editorBox();
-        const menuW = 280;
-        const menuH = 260;
-        const clampedX = Math.max(12, Math.min(rect.x, Math.max(12, box.width - menuW - 12)));
-        const belowY = rect.y + (rect.height ?? 20) + 6;
-        const clampedY =
-          belowY + menuH > box.height ? Math.max(12, rect.y - menuH - 6) : Math.max(12, belowY);
-        popupPos.set({ x: Math.round(clampedX), y: Math.round(clampedY) });
-      }
-    } catch {
-      // Fallback to previous popup coordinates.
-    }
+    editor.run(command('setTextSelection', { position: heading.pos }));
+    editor.run(command('scrollIntoView'));
+    editor.focus();
   };
 
   const runSlashItem = (item: SlashItem) => {
@@ -899,7 +873,6 @@ export function NotesStageView(props: {
 
   const stopTx = editor.on('transaction', () => {
     const sel = editor.selection;
-    const from = typeof sel?.from === 'number' ? sel.from : 0;
     selectionNonEmpty.set(Boolean(sel && sel.from !== sel.to));
 
     // Slash "/" command menu
@@ -911,7 +884,6 @@ export function NotesStageView(props: {
       const matches = untracked(filteredSlashItems);
       editor.run(setSuggestionOpen(matches.length > 0, 'slash'));
       if (prevQuery !== q) slashIndex.set(0);
-      if (matches.length > 0) updatePopupCoords(from);
       if (s.keyCount !== lastSlashKeyCount && matches.length > 0) {
         lastSlashKeyCount = s.keyCount;
         if (s.lastKey === 'ArrowDown') {
@@ -936,7 +908,6 @@ export function NotesStageView(props: {
       const matches = untracked(filteredWikiItems);
       editor.run(setSuggestionOpen(matches.length > 0, 'wikilink'));
       if (prevW !== q) wikiIndex.set(0);
-      if (matches.length > 0) updatePopupCoords(from);
       if (w.keyCount !== lastWikiKeyCount && matches.length > 0) {
         lastWikiKeyCount = w.keyCount;
         if (w.lastKey === 'ArrowDown') {
@@ -1038,8 +1009,110 @@ export function NotesStageView(props: {
     });
   };
 
-  const bubbleMenu = () => (
-    <If when={selectionNonEmpty()}>
+  const activeBubbleMenu = (): JSX.Element | undefined => {
+    if (slashQuery() !== null && filteredSlashItems().length > 0) {
+      return (
+        <View
+          style={{
+            ...sheetStyle(12),
+            width: 280,
+            maxHeight: 260,
+            padding: 6,
+          }}
+        >
+          <Scroll style={{ maxHeight: 248 }}>
+            <Each of={filteredSlashItems()} key={(item) => item.id}>
+              {(item, idx) => (
+                <Button
+                  accessibilityLabel={item().label}
+                  onPress={() => runSlashItem(item())}
+                  style={{
+                    minHeight: 34,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: radius(8),
+                    backgroundColor:
+                      idx() === slashIndex() ? stateLayer('selected') : 'transparent',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                  }}
+                >
+                  <Icon name={item().icon} size={14} color={C.accentText} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: C.text,
+                        fontWeight: fontWeights.medium,
+                      }}
+                    >
+                      {item().label}
+                    </Text>
+                    <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                      {item().detail}
+                    </Text>
+                  </View>
+                </Button>
+              )}
+            </Each>
+          </Scroll>
+        </View>
+      );
+    }
+    if (wikiQuery() !== null && filteredWikiItems().length > 0) {
+      return (
+        <View
+          style={{
+            ...sheetStyle(12),
+            width: 280,
+            maxHeight: 240,
+            padding: 6,
+          }}
+        >
+          <Scroll style={{ maxHeight: 228 }}>
+            <Each
+              of={filteredWikiItems()}
+              key={(item) => `${item.title}:${item.isNew ? '1' : '0'}`}
+            >
+              {(item, idx) => (
+                <Button
+                  accessibilityLabel={`Link to ${item().title}`}
+                  onPress={() => runWikiItem(item())}
+                  style={{
+                    minHeight: 34,
+                    paddingHorizontal: 8,
+                    paddingVertical: 5,
+                    borderRadius: radius(8),
+                    backgroundColor: idx() === wikiIndex() ? stateLayer('selected') : 'transparent',
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 8,
+                  }}
+                >
+                  <Icon name={item().isNew ? 'plus' : 'link'} size={13} color={C.accentText} />
+                  <View style={{ flex: 1, minWidth: 0 }}>
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
+                      {item().title}
+                    </Text>
+                    <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
+                      {item().subtitle}
+                    </Text>
+                  </View>
+                </Button>
+              )}
+            </Each>
+          </Scroll>
+        </View>
+      );
+    }
+    if (!selectionNonEmpty()) return undefined;
+    return (
       <View
         style={{
           ...sheetStyle(10),
@@ -1127,8 +1200,8 @@ export function NotesStageView(props: {
           </Text>
         </Button>
       </View>
-    </If>
-  );
+    );
+  };
 
   const totalLinksCount = () => currentOutgoingLinks().length + currentBacklinks().length;
 
@@ -1378,14 +1451,7 @@ export function NotesStageView(props: {
       </If>
 
       {/* Main Content Area */}
-      <View
-        onLayout={({ bounds }) => {
-          if (bounds.size.width > 0 && bounds.size.height > 0) {
-            editorBox.set({ width: bounds.size.width, height: bounds.size.height });
-          }
-        }}
-        style={{ flex: 1, minHeight: 0, flexDirection: 'row', position: 'relative' }}
-      >
+      <View style={{ flex: 1, minHeight: 0, flexDirection: 'row', position: 'relative' }}>
         {/* Fullscreen Collapsible Sidebar */}
         <If when={stageProps.fullscreen() && sidebarOpen() && viewMode() === 'doc'}>
           <NotesFullscreenSidebar
@@ -1446,7 +1512,8 @@ export function NotesStageView(props: {
             <RichEditor
               editor={editor}
               placeholder="Write something, type / for live blocks, or [[ to link a page…"
-              bubbleMenu={bubbleMenu}
+              bubbleMenu={activeBubbleMenu()}
+              bubbleMenuPlacement={slashQuery() !== null || wikiQuery() !== null ? 'bottom' : 'top'}
               onCompositionChange={({ composing: active }) => {
                 composing = active;
                 if (!active && pendingExternalText) {
@@ -1645,116 +1712,6 @@ export function NotesStageView(props: {
                   </Each>
                 </View>
               </If>
-            </Scroll>
-          </View>
-        </If>
-
-        {/* Cursor-Anchored Slash Command Menu ("/") */}
-        <If when={slashQuery() !== null && filteredSlashItems().length > 0 && viewMode() === 'doc'}>
-          <View
-            style={{
-              ...sheetStyle(12),
-              position: 'absolute',
-              top: popupPos().y,
-              left: popupPos().x,
-              width: 280,
-              maxHeight: 260,
-              padding: 6,
-              zIndex: 30,
-            }}
-          >
-            <Scroll style={{ maxHeight: 248 }}>
-              <Each of={filteredSlashItems()} key={(item) => item.id}>
-                {(item, idx) => (
-                  <Button
-                    accessibilityLabel={item().label}
-                    onPress={() => runSlashItem(item())}
-                    style={{
-                      minHeight: 34,
-                      paddingHorizontal: 8,
-                      paddingVertical: 5,
-                      borderRadius: radius(8),
-                      backgroundColor:
-                        idx() === slashIndex() ? stateLayer('selected') : 'transparent',
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                  >
-                    <Icon name={item().icon} size={14} color={C.accentText} />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text
-                        style={{
-                          ...captionTextStyle,
-                          color: C.text,
-                          fontWeight: fontWeights.medium,
-                        }}
-                      >
-                        {item().label}
-                      </Text>
-                      <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-                        {item().detail}
-                      </Text>
-                    </View>
-                  </Button>
-                )}
-              </Each>
-            </Scroll>
-          </View>
-        </If>
-
-        {/* Cursor-Anchored WikiLink Autocomplete Menu ("[[") */}
-        <If when={wikiQuery() !== null && filteredWikiItems().length > 0 && viewMode() === 'doc'}>
-          <View
-            style={{
-              ...sheetStyle(12),
-              position: 'absolute',
-              top: popupPos().y,
-              left: popupPos().x,
-              width: 280,
-              maxHeight: 240,
-              padding: 6,
-              zIndex: 30,
-            }}
-          >
-            <Scroll style={{ maxHeight: 228 }}>
-              <Each
-                of={filteredWikiItems()}
-                key={(item) => `${item.title}:${item.isNew ? '1' : '0'}`}
-              >
-                {(item, idx) => (
-                  <Button
-                    accessibilityLabel={`Link to ${item().title}`}
-                    onPress={() => runWikiItem(item())}
-                    style={{
-                      minHeight: 34,
-                      paddingHorizontal: 8,
-                      paddingVertical: 5,
-                      borderRadius: radius(8),
-                      backgroundColor:
-                        idx() === wikiIndex() ? stateLayer('selected') : 'transparent',
-                      flexDirection: 'row',
-                      alignItems: 'center',
-                      gap: 8,
-                    }}
-                  >
-                    <Icon name={item().isNew ? 'plus' : 'link'} size={13} color={C.accentText} />
-                    <View style={{ flex: 1, minWidth: 0 }}>
-                      <Text
-                        style={[
-                          { ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium },
-                          { numberOfLines: 1 },
-                        ]}
-                      >
-                        {item().title}
-                      </Text>
-                      <Text style={[{ ...captionTextStyle, color: C.muted }, { numberOfLines: 1 }]}>
-                        {item().subtitle}
-                      </Text>
-                    </View>
-                  </Button>
-                )}
-              </Each>
             </Scroll>
           </View>
         </If>

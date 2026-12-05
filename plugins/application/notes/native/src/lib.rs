@@ -44,7 +44,7 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
-    time::UNIX_EPOCH,
+    time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::sync::{Mutex, broadcast};
 use tokio_util::sync::CancellationToken;
@@ -80,6 +80,7 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
             root_id: root.root_id().to_owned(),
             notes_dir,
             write_lock: Mutex::new(()),
+            summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             events,
             stopping: CancellationToken::new(),
         }))
@@ -107,10 +108,19 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
     }
 }
 
+#[derive(Clone)]
+struct CachedSummary {
+    modified: Option<SystemTime>,
+    len: u64,
+    summary: NoteSummary,
+    search_haystack: String,
+}
+
 struct NotesStore {
     root_id: String,
     notes_dir: PathBuf,
     write_lock: Mutex<()>,
+    summary_cache: Arc<std::sync::Mutex<BTreeMap<String, CachedSummary>>>,
     events: broadcast::Sender<WatchEvent>,
     stopping: CancellationToken,
 }
@@ -211,8 +221,9 @@ fn encode<T: serde::Serialize>(value: T) -> HandlerResult {
 impl NotesStore {
     async fn list(&self, input: ListInput) -> Result<ListOutput, String> {
         let dir = self.notes_dir.clone();
+        let cache = self.summary_cache.clone();
         let query = input.query.map(|q| q.trim().to_lowercase());
-        tokio::task::spawn_blocking(move || list_sync(&dir, query.as_deref()))
+        tokio::task::spawn_blocking(move || list_sync(&dir, &cache, query.as_deref()))
             .await
             .map_err(|_| "notes_list_join_failed".to_owned())?
     }
@@ -248,9 +259,17 @@ impl NotesStore {
         let _guard = self.write_lock.lock().await;
         let dir = self.notes_dir.clone();
         let id_clone = id.clone();
-        let note = tokio::task::spawn_blocking(move || write_note_sync(&dir, &id_clone, &content))
-            .await
-            .map_err(|_| "notes_create_join_failed".to_owned())??;
+        let note = tokio::task::spawn_blocking(move || {
+            ensure_dirs(&dir)?;
+            if note_path(&dir, &id_clone).exists() {
+                return Err(format!(
+                    "notes_already_exists: note `{id_clone}` already exists; use NoteEdit with expectedRevision"
+                ));
+            }
+            write_note_sync(&dir, &id_clone, &content)
+        })
+        .await
+        .map_err(|_| "notes_create_join_failed".to_owned())??;
         let _ = self.events.send(WatchEvent::Changed {
             id: note.id.clone(),
             revision: note.revision.clone(),
@@ -528,9 +547,15 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
     })
 }
 
-fn list_sync(notes_dir: &Path, query: Option<&str>) -> Result<ListOutput, String> {
+fn list_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<BTreeMap<String, CachedSummary>>,
+    query: Option<&str>,
+) -> Result<ListOutput, String> {
     ensure_dirs(notes_dir)?;
     let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_readdir_failed: {e}"))?;
+    let snapshot = cache.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut next_cache = BTreeMap::new();
     let mut notes = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
@@ -549,33 +574,54 @@ fn list_sync(notes_dir: &Path, query: Option<&str>) -> Result<ListOutput, String
         if validate_id(id).is_err() {
             continue;
         }
-        let Ok(content) = fs::read_to_string(&path) else {
-            continue;
-        };
         let Ok(fs_meta) = fs::metadata(&path) else {
             continue;
         };
-        let parsed = parse_frontmatter(&content);
-        let title = extract_title(&content, "Untitled");
-        if let Some(q) = query
-            && !q.is_empty()
-            && !title.to_lowercase().contains(q)
-            && !content.to_lowercase().contains(q)
-            && !parsed.tags.iter().any(|t| t.to_lowercase().contains(q))
-        {
-            continue;
+        let modified = fs_meta.modified().ok();
+        let len = fs_meta.len();
+        let cached = match snapshot.get(id) {
+            Some(hit) if hit.modified == modified && hit.len == len => hit.clone(),
+            _ => {
+                let Ok(content) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let parsed = parse_frontmatter(&content);
+                let title = extract_title(&content, "Untitled");
+                let search_haystack = format!(
+                    "{}\n{}\n{}",
+                    title.to_lowercase(),
+                    parsed.tags.join(" ").to_lowercase(),
+                    content.to_lowercase()
+                );
+                CachedSummary {
+                    modified,
+                    len,
+                    summary: NoteSummary {
+                        id: id.to_owned(),
+                        title,
+                        uri: format!("note://{id}"),
+                        status: parsed.status,
+                        tags: parsed.tags,
+                        priority: parsed.priority,
+                        links: extract_wikilinks(&content),
+                        revision: revision_of(&content),
+                        updated_at: mtime_ms(&fs_meta),
+                    },
+                    search_haystack,
+                }
+            }
+        };
+        let matches = match query {
+            Some(q) if !q.is_empty() => cached.search_haystack.contains(q),
+            _ => true,
+        };
+        if matches {
+            notes.push(cached.summary.clone());
         }
-        notes.push(NoteSummary {
-            id: id.to_owned(),
-            title,
-            uri: format!("note://{id}"),
-            status: parsed.status,
-            tags: parsed.tags,
-            priority: parsed.priority,
-            links: extract_wikilinks(&content),
-            revision: revision_of(&content),
-            updated_at: mtime_ms(&fs_meta),
-        });
+        next_cache.insert(id.to_owned(), cached);
+    }
+    if let Ok(mut guard) = cache.lock() {
+        *guard = next_cache;
     }
     notes.sort_by(|a, b| {
         b.updated_at
@@ -704,9 +750,9 @@ fn parse_frontmatter(raw: &str) -> ParsedMeta {
                         };
                     }
                     "priority" => {
-                        let clean = v.trim_matches(['"', '\'']).to_ascii_lowercase();
-                        if matches!(clean.as_str(), "low" | "medium" | "high") {
-                            priority = Some(clean);
+                        let clean = v.trim_matches(['"', '\'']).trim();
+                        if !clean.is_empty() {
+                            priority = Some(clean.to_owned());
                         }
                     }
                     "tags" => {
@@ -813,6 +859,7 @@ mod tests {
             root_id: "test-root".into(),
             notes_dir: dir.to_path_buf(),
             write_lock: Mutex::new(()),
+            summary_cache: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
             events,
             stopping: CancellationToken::new(),
         }
@@ -855,6 +902,19 @@ mod tests {
         assert_eq!(listed.notes[0].tags, vec!["stage", "notes"]);
         assert_eq!(listed.notes[0].priority.as_deref(), Some("high"));
         assert_eq!(listed.notes[0].links, vec!["Architecture"]);
+
+        // Duplicate NoteCreate with an existing id must fail without overwriting existing content
+        let dup_err = store
+            .create(CreateInput {
+                id: Some("spec-1".into()),
+                title: Some("Overwrite Attempt".into()),
+                content: Some("# Clobbered".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(dup_err.contains("notes_already_exists"), "{dup_err}");
+        let untouched = store.read("spec-1").await.unwrap().note.unwrap();
+        assert_eq!(untouched.revision, created.note.revision);
 
         // Stale revision must conflict without overwriting
         let conflict = store

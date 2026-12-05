@@ -1289,13 +1289,18 @@ export function createResources(
     },
   };
 }
-/** Build a lightweight QuoteRef pointer for the active Stage tab when sending an Agent turn. */
+/**
+ * Build a lightweight QuoteRef pointer when the user has an active text selection inside the
+ * visible Stage tab. Unselected documents do not inject visible quote cards into unrelated turns.
+ */
 export function stageActiveContextQuote(
   ctx: StageActiveContext | null | undefined,
   promptText: string,
   existingQuotes: readonly QuoteRef[],
 ): QuoteRef | null {
   if (!ctx || !promptText.trim()) return null;
+  const excerpt = ctx.selection?.trim().slice(0, 320);
+  if (!excerpt) return null;
   const uri = ctx.uri?.trim();
   const title = ctx.title.trim();
   if (!uri && !title) return null;
@@ -1314,8 +1319,7 @@ export function stageActiveContextQuote(
   ]
     .filter(Boolean)
     .join(' · ');
-  const excerpt = ctx.selection?.trim().slice(0, 320);
-  const text = excerpt ? (meta ? `${meta}\n\n${excerpt}` : excerpt) : meta || title;
+  const text = meta ? `${meta}\n\n${excerpt}` : excerpt;
   return {
     label: `Active Stage · ${title || uri}`,
     text,
