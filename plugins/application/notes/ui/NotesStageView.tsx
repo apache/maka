@@ -1801,6 +1801,7 @@ export function NotesStageView(props: {
               }
               const deletingId = activePersonalId();
               const docSeqAtDelete = loadedDocSeq;
+              const attemptSeqAtDelete = openAttemptSeq;
               confirmDelete.set(false);
               if (!deletingId) return;
               void (async () => {
@@ -1819,6 +1820,7 @@ export function NotesStageView(props: {
                   incomingReview.set(null);
                   saveError.set(null);
                   activePersonalId.set(null);
+                  if (attemptSeqAtDelete !== openAttemptSeq) return;
                   const remaining = store.notes();
                   if (remaining.length > 0) {
                     await openPersonalNote(remaining[0]!.id);
