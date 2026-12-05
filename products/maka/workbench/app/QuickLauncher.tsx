@@ -55,7 +55,7 @@ import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
 import { rememberInput, historyAtSelection } from './quick-input-history';
-import { openQuickToolSettings } from './quick-tool-host';
+import { openQuickToolSettings, openQuickToolSurface } from './quick-tool-host';
 import {
   GlobalShortcut,
   Window,
@@ -1815,6 +1815,7 @@ export function QuickLauncher(
     }
   };
   const clearSurface = () => {
+    listenOnOpen.set(null);
     editor.set(null);
     reading.set(false);
     failure.set(null);
@@ -1847,10 +1848,12 @@ export function QuickLauncher(
               await dictationPreferences.initialize();
               if (!quick.toolEnabled(tool)) return;
               if (dictationPreferences.enabled()) show(null, 'manual');
-              else {
-                show(null);
-                page.set(tool);
-              }
+              else
+                await openQuickToolSurface(
+                  surfaceHost,
+                  () => quick.toolEnabled(tool) && quick.page(tool) !== undefined,
+                  () => page.set(tool),
+                );
             },
           }
         : {}),
