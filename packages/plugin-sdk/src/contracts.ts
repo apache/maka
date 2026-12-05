@@ -658,6 +658,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -1208,6 +1220,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -3560,6 +3576,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -4110,6 +4138,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -5296,6 +5328,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -5846,6 +5890,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',
@@ -10611,6 +10659,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -11161,6 +11221,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',
@@ -15976,6 +16040,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -16526,6 +16602,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',
@@ -16821,6 +16901,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -17371,6 +17463,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -25135,6 +25231,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -25685,6 +25793,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -26398,6 +26510,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -26948,6 +27072,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -28713,6 +28841,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -29263,6 +29403,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -34829,6 +34973,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -35379,6 +35535,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',
@@ -36824,6 +36984,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -37374,6 +37546,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',
@@ -38229,6 +38405,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -38779,6 +38967,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentCompactionProgress: {
                 type: 'object',
@@ -42078,6 +42270,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -42525,6 +42729,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRecallPassage: {
                 type: 'object',
@@ -52701,6 +52909,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -53251,6 +53471,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',
@@ -55243,6 +55467,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -55793,6 +56029,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',
@@ -58921,6 +59161,11 @@ export const contracts: {
                   error: {
                     type: ['string', 'null'],
                   },
+                  replyPreview: {
+                    description:
+                      "Single-line preview of the latest completed Run's final assistant reply.",
+                    type: ['string', 'null'],
+                  },
                   blockers: {
                     type: 'array',
                     items: {
@@ -60472,6 +60717,9 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  sourceCitation: {
+                    type: 'boolean',
                   },
                   text: {
                     type: 'string',
@@ -62195,6 +62443,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -62745,6 +63005,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRejection: {
                 type: 'string',

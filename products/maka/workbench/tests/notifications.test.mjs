@@ -35,14 +35,20 @@ const bot = (through, readThrough, preview = 'Reply') => ({
   isBot: true,
 });
 
-// Matches real SessionReadOutput wire shape (pendingInteractions omitted when empty).
-const agentDetail = ({ run = null, pendingInteractions, items = [] } = {}) => ({
+// Matches real SessionReadOutput (view:'status_only') wire shape.
+const agentDetail = ({ run = null, pendingInteractions } = {}) => ({
   run,
   ...(pendingInteractions?.length ? { pendingInteractions } : {}),
-  transcript: { kind: 'agent', items },
 });
-const completed = (items) =>
-  agentDetail({ run: { runId: 'r', state: 'completed', stopped: false }, items });
+const completed = (replyPreview) =>
+  agentDetail({
+    run: {
+      runId: 'r',
+      state: 'completed',
+      stopped: false,
+      ...(replyPreview !== undefined ? { replyPreview } : {}),
+    },
+  });
 const pending = (request) => agentDetail({ pendingInteractions: [{ outcome: null, request }] });
 const summary = (shown) => shown.map(({ id, title, body }) => [id, title, body]);
 
@@ -163,29 +169,15 @@ async function setup(
   };
 }
 
-const msg = (role, text, extra) => ({ role, turnId: 't1', ...extra, text });
-const failed = (error, items = []) =>
-  agentDetail({ run: { runId: 'r', state: 'failed', stopped: false, error }, items });
+const failed = (error) =>
+  agentDetail({ run: { runId: 'r', state: 'failed', stopped: false, error } });
 
-test('settled replies skip trailing citations, fall back on sliced tails, and never replay prior turns', async (t) => {
+test('settled replies surface structured replyPreview, preserve bare URLs, and fall back when empty', async (t) => {
   const details = [
-    completed([
-      msg('user', 'Refactor auth', { messageId: 'u1' }),
-      msg('assistant', 'Moved token refresh\n  into AuthService.', { messageId: 'm1' }),
-      msg('assistant', '[[RFC 9110] Docs](https://example.com/auth)', { messageId: 'c1' }),
-      msg('assistant', 'https://example.com/ref', { messageId: 'c2' }),
-    ]),
-    // Compaction emits zero items in view:'turns'; tail stays m1 (previousTailMessageId).
-    completed([msg('assistant', 'Moved token refresh into AuthService.', { messageId: 'm1' })]),
-    // Tool-only turn must not leak prior turn's reply.
-    completed([
-      msg('assistant', 'Old reply', { messageId: 'm1' }),
-      msg('tool', 'ran tests', { turnId: 't3' }),
-    ]),
-    // Long reply (>32KiB) tail slice with offset > 0 falls back instead of showing a fragment.
-    completed([
-      msg('assistant', '  layer migrated.', { turnId: 't4', messageId: 'm4', offset: 32768 }),
-    ]),
+    completed('Moved token refresh\n  into AuthService.'),
+    completed('https://example.com/pr/7612'),
+    // Compaction / tool-only turns omit replyPreview on the settled Run.
+    completed(undefined),
   ];
   let idx = 0;
   const { owner, shown, badges, permission } = await setup(t, {
@@ -196,6 +188,7 @@ test('settled replies skip trailing citations, fall back on sliced tails, and ne
     ...session(id, activity),
     tailMessageId,
     hasUnread,
+    ...(activity === 'idle' ? { lastRunTerminal: 'completed' } : {}),
   });
   const rows = (activity, tail, unread) =>
     ['a', 'b', 'c'].map((id) => row(id, activity, tail, unread));
@@ -207,44 +200,47 @@ test('settled replies skip trailing citations, fall back on sliced tails, and ne
   await setImmediate();
   owner.view(); // Leaving a window never replays messages seen there.
   owner.update(...rows('idle', 'm1', true));
-  for (const [act, tail] of [
-    ['working', 'm1'],
-    ['idle', 'compact'],
-    ['idle', 't3'],
-    ['idle', 'm4'],
-  ]) {
-    owner.update(row('b', act, tail, true));
-    if (act === 'idle') await setImmediate();
-  }
-  owner.update(row('b', 'idle', 'm4', false));
+  owner.update(row('b', 'idle', 'm2', true));
+  await setImmediate();
+  owner.update(row('b', 'working', 'm2', true));
+  owner.update(row('b', 'idle', 'm2', true));
+  await setImmediate();
+  owner.update(row('b', 'idle', 'm2', false));
   assert.deepEqual(summary(shown), [
     ['b', 'b', 'Moved token refresh into AuthService.'],
-    ['b', 'b', 'Turn finished'],
-    ['b', 'b', 'Turn finished'],
+    ['b', 'b', 'https://example.com/pr/7612'],
     ['b', 'b', 'Turn finished'],
   ]);
   assert.deepEqual(badges, [3, 1, 0]);
 });
 
-test('failed runs prefer failure entries over raw JSON errors and suppress cancelled runs', async (t) => {
+test('failed runs surface diagnostics over raw JSON and cancelled runs skip sessionRead', async (t) => {
   const details = {
-    'fail-entry': failed('{"kind":"operation_unknown"}', [
-      msg('assistant', 'Checking...'),
-      msg('failure', 'Shell command outcome is unknown'),
-    ]),
-    'fail-json': failed('{"kind":"cleanup_unconfirmed"}', [msg('assistant', 'Pre-tool text')]),
+    'fail-json': failed('{"kind":"cleanup_unconfirmed"}'),
     'fail-text': failed('Rate limit exceeded (429)'),
-    cancelled: agentDetail({ run: { runId: 'r', state: 'cancelled', stopped: true } }),
+    'cancelled-detail': agentDetail({ run: { runId: 'r', state: 'cancelled', stopped: true } }),
     running: agentDetail({ run: { runId: 'r', state: 'running', stopped: false } }),
   };
-  const { owner, shown } = await setup(t, { readSession: async (id) => details[id] ?? null });
-  const ids = Object.keys(details);
+  const readIds = [];
+  const { owner, shown } = await setup(t, {
+    readSession: async (id) => {
+      readIds.push(id);
+      return details[id] ?? null;
+    },
+  });
+  const ids = [...Object.keys(details), 'cancelled-catalog'];
   owner.bot(bot(0, 0));
   owner.update(...ids.map((id) => session(id, 'working')));
-  owner.update(...ids.map((id) => session(id, 'idle')));
+  owner.update(
+    ...ids.map((id) => ({
+      ...session(id, 'idle'),
+      ...(id === 'cancelled-catalog' ? { lastRunTerminal: 'cancelled' } : {}),
+      ...(id.startsWith('fail-') ? { lastRunTerminal: 'failed' } : {}),
+    })),
+  );
   await setImmediate();
+  assert.ok(!readIds.includes('cancelled-catalog'));
   assert.deepEqual(summary(shown), [
-    ['fail-entry', 'fail-entry · Failed', 'Shell command outcome is unknown'],
     ['fail-json', 'fail-json · Failed', 'Delivery failed'],
     ['fail-text', 'fail-text · Failed', 'Rate limit exceeded (429)'],
   ]);
@@ -270,10 +266,8 @@ test('waiting sessions describe pending actions, skip resolved ones, truncate, a
     }),
     resolved: agentDetail(),
   };
-  const views = [];
   const { owner, shown } = await setup(t, {
-    readSession: async (id, view) => {
-      views.push(view);
+    readSession: async (id) => {
       if (id === 'err') throw new Error('boom');
       return details[id] ?? null;
     },
@@ -292,7 +286,6 @@ test('waiting sessions describe pending actions, skip resolved ones, truncate, a
     })),
   );
   await setImmediate();
-  assert.ok(views.every((view) => view === 'status_only'));
   const perm = shown.find((item) => item.id === 'perm');
   assert.equal(perm.title, 'Auth › perm');
   assert.ok(perm.body.startsWith('Awaiting permission: echo x') && perm.body.endsWith('…'));
@@ -310,7 +303,7 @@ test('in-flight reads stay non-blocking, supersede on newer transitions, and can
   let slowCalls = 0;
   const { owner, shown } = await setup(t, {
     readSession: async (id) => {
-      if (id === 'fast') return completed([msg('assistant', 'Fast reply')]);
+      if (id === 'fast') return completed('Fast reply');
       if (id === 'slow' && ++slowCalls > 1)
         return pending({ kind: 'question', questions: [{ question: 'Fresh?', options: [] }] });
       return await (gates[id] ??= Promise.withResolvers()).promise;
@@ -348,7 +341,7 @@ test('in-flight reads stay non-blocking, supersede on newer transitions, and can
   gates.slow.resolve(
     pending({ kind: 'question', questions: [{ question: 'Stale?', options: [] }] }),
   );
-  for (const id of cancelIds) gates[id].resolve(completed([msg('assistant', id)]));
+  for (const id of cancelIds) gates[id].resolve(completed(id));
   await setImmediate();
   assert.deepEqual(summary(shown.slice(2)), [['slow', 'slow', 'Fresh?']]);
 
@@ -356,24 +349,39 @@ test('in-flight reads stay non-blocking, supersede on newer transitions, and can
   owner.update(session('afterDispose', 'idle'));
   await setImmediate();
   owner.dispose();
-  gates.afterDispose.resolve(completed([msg('assistant', 'Dropped')]));
+  gates.afterDispose.resolve(completed('Dropped'));
   await setImmediate();
   assert.equal(shown.length, 3);
 });
 
-test('timed-out sessionRead falls back to default caption and cancelled reads clear timers', async (t) => {
+test('timed-out sessionRead preserves failed/cancelled terminal semantics and clears timers on cancel', async (t) => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const { owner, shown } = await setup(t, { readSession: () => new Promise(() => {}) });
+  const readSession = t.mock.fn(() => new Promise(() => {}));
+  const { owner, shown } = await setup(t, { readSession });
   owner.bot(bot(0, 0));
-  owner.update(session('hung', 'working', 'SlowTask'), session('cancelled', 'working', 'SeenTask'));
-  owner.update(session('hung', 'idle', 'SlowTask'), session('cancelled', 'idle', 'SeenTask'));
+  owner.update(
+    session('hung-ok', 'working', 'SlowTask'),
+    session('hung-fail', 'working', 'BrokenTask'),
+    session('hung-cancel', 'working', 'StoppedTask'),
+    session('viewed', 'working', 'SeenTask'),
+  );
+  owner.update(
+    { ...session('hung-ok', 'idle', 'SlowTask'), lastRunTerminal: 'completed' },
+    { ...session('hung-fail', 'idle', 'BrokenTask'), lastRunTerminal: 'failed' },
+    { ...session('hung-cancel', 'idle', 'StoppedTask'), lastRunTerminal: 'cancelled' },
+    { ...session('viewed', 'idle', 'SeenTask'), lastRunTerminal: 'completed' },
+  );
   await setImmediate();
-  owner.view('cancelled');
+  assert.equal(readSession.mock.callCount(), 3);
+  owner.view('viewed');
   owner.view();
   assert.deepEqual(shown, []);
   t.mock.timers.tick(2000);
   await setImmediate();
-  assert.deepEqual(summary(shown), [['hung', 'SlowTask', 'Turn finished']]);
+  assert.deepEqual(summary(shown), [
+    ['hung-ok', 'SlowTask', 'Turn finished'],
+    ['hung-fail', 'BrokenTask · Failed', 'Delivery failed'],
+  ]);
 });
 
 test('SendUser outbox cursor owns Bot notices and contributes one unread conversation', async (t) => {
@@ -491,11 +499,7 @@ test('terminal never owns notifications or badges', async (t) => {
 
 test('a reply in the first new conversation after an empty catalog is delivered', async (t) => {
   const { owner, shown, badges } = await setup(t, {
-    readSession: async () =>
-      agentDetail({
-        run: { runId: 'r1', state: 'completed', stopped: false },
-        items: [{ role: 'assistant', turnId: 't1', text: 'Hello there' }],
-      }),
+    readSession: async () => completed('Hello there'),
   });
   owner.bot({ enabled: false, isBot: false, through: 0, readThrough: 0, preview: '' });
   owner.update();
@@ -519,7 +523,7 @@ test('reconnecting cancels pending Bot and in-flight session reads and preserves
   owner.bot(bot(4, 3));
   owner.bot(null);
   gate.resolve('granted');
-  readGate.resolve(agentDetail({ items: [{ role: 'assistant', turnId: 't', text: 'Dropped' }] }));
+  readGate.resolve(completed('Dropped'));
   await setImmediate();
   owner.bot(bot(2, 2));
   owner.bot(bot(4, 3));

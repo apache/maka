@@ -30,14 +30,12 @@ export type BotHead = Pick<
   'sessionId' | 'through' | 'readThrough' | 'preview' | 'enabled' | 'isBot'
 >;
 export type SessionDetail = Output<'agent', 'sessionRead'>;
-type SessionReadView = 'turns' | 'status_only';
 type InteractionRecord = NonNullable<SessionDetail['pendingInteractions']>[number];
 
 type ReadyNotice = { kind: 'ready'; title: string; body: string };
-type SessionNotice = {
-  kind: 'idle' | 'waiting';
-  previousTailMessageId?: string | null;
-};
+type SessionNotice =
+  | { kind: 'waiting' }
+  | { kind: 'idle'; terminal?: BrowserSession['lastRunTerminal'] };
 type Notice = ReadyNotice | SessionNotice;
 
 const MAX_PREVIEW_CHARS = 160;
@@ -55,13 +53,7 @@ function previewText(raw: string | null | undefined): string | null {
     .trimEnd()}…`;
 }
 
-// sessionRead's chunk_to_entry flattens URL source_citation chunks into role:'assistant'.
-function isCitationOnly(raw: string): boolean {
-  const collapsed = raw.replace(/\s+/g, ' ').trim();
-  return /^(?:\[(?:(?!\]\().)*\]\(https?:\/\/\S+\)|https?:\/\/\S+)$/u.test(collapsed);
-}
-
-// sessionRead falls back to serde_json::to_string(failure) when no human diagnostic exists.
+// sessionRead falls back to serde_json::to_string(failure) only if no human diagnostic exists.
 function isRawJsonObject(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
@@ -126,39 +118,20 @@ function waitingBody(record: InteractionRecord): string {
   }
 }
 
-function latestTurnEntry(
-  detail: SessionDetail,
-  role: 'assistant' | 'failure',
-  previousTailMessageId?: string | null,
-): string | null {
-  if (detail.transcript?.kind !== 'agent') return null;
-  const items = detail.transcript.items;
-  const latestTurnId = items.at(-1)?.turnId;
-  for (let i = items.length - 1; i >= 0; i -= 1) {
-    const item = items[i]!;
-    if (latestTurnId && item.turnId && item.turnId !== latestTurnId) break;
-    if (previousTailMessageId && item.messageId === previousTailMessageId) break;
-    if (item.role === 'user' || item.role === 'compaction') break;
-    if (item.role === role) {
-      if (role === 'assistant' && isCitationOnly(item.text)) continue;
-      if (item.offset) return null;
-      const text = previewText(item.text);
-      if (text) return text;
-    }
-  }
-  return null;
-}
-
 function formatNotice(
   notice: SessionNotice,
   title: string,
   detail: SessionDetail | null,
 ): { title: string; body: string } | null {
   if (!detail) {
-    return {
-      title,
-      body: notice.kind === 'waiting' ? sessionStatusCaption.waiting : tr('Turn finished'),
-    };
+    if (notice.kind === 'waiting') {
+      return { title, body: sessionStatusCaption.waiting };
+    }
+    if (notice.terminal === 'cancelled') return null;
+    if (notice.terminal === 'failed') {
+      return { title: `${title} · ${tr('Failed')}`, body: tr('Delivery failed') };
+    }
+    return { title, body: tr('Turn finished') };
   }
   if (detail.session?.archived) return null;
   if (notice.kind === 'waiting') {
@@ -166,22 +139,18 @@ function formatNotice(
     if (!pending) return null;
     return { title, body: waitingBody(pending) };
   }
-  const state = detail.run?.state;
+  const state = detail.run?.state ?? notice.terminal;
   if (state && state !== 'completed' && state !== 'failed') return null;
   if (state === 'failed') {
-    const runError =
+    const reason =
       detail.run?.error && !isRawJsonObject(detail.run.error)
         ? previewText(detail.run.error)
         : null;
-    const reason =
-      latestTurnEntry(detail, 'failure', notice.previousTailMessageId) ??
-      runError ??
-      tr('Delivery failed');
-    return { title: `${title} · ${tr('Failed')}`, body: reason };
+    return { title: `${title} · ${tr('Failed')}`, body: reason ?? tr('Delivery failed') };
   }
   return {
     title,
-    body: latestTurnEntry(detail, 'assistant', notice.previousTailMessageId) ?? tr('Turn finished'),
+    body: previewText(detail.run?.replyPreview) ?? tr('Turn finished'),
   };
 }
 
@@ -191,7 +160,7 @@ export function watchNotifications(props: {
   bot(): BotHead | null;
   viewing(sessionId: string): boolean;
   open(sessionId: string): void;
-  readSession(sessionId: string, view: SessionReadView): Promise<SessionDetail | null>;
+  readSession(sessionId: string): Promise<SessionDetail | null>;
 }) {
   if (!ownTitleBar) return;
   let seen: Map<string, BrowserSession> | null = null;
@@ -199,18 +168,16 @@ export function watchNotifications(props: {
   let lastBot: BotHead | null = null;
   let pending = new Map<string, Notice>();
   const inFlight = new Map<string, { kind: 'idle' | 'waiting'; cancel(): void }>();
-  const settledTailById = new Map<string, string | null>();
   let badge: number | undefined;
   let checking = false;
 
-  function clearAsyncState() {
+  function cancelInFlight() {
     for (const entry of inFlight.values()) entry.cancel();
-    settledTailById.clear();
   }
 
   cleanup(() => {
     pending.clear();
-    clearAsyncState();
+    cancelInFlight();
   });
   cleanup(
     Notifications.on('press', ({ id }) => {
@@ -239,12 +206,11 @@ export function watchNotifications(props: {
     };
     inFlight.set(id, { kind: notice.kind, cancel });
 
-    const view: SessionReadView = notice.kind === 'waiting' ? 'status_only' : 'turns';
     const timeout = new Promise<null>((resolve) => {
       settleTimeout = resolve;
       timer = setTimeout(() => resolve(null), READ_TIMEOUT_MS);
     });
-    void Promise.race([props.readSession(id, view).catch(() => null), timeout]).then((detail) => {
+    void Promise.race([props.readSession(id).catch(() => null), timeout]).then((detail) => {
       if (cancelled) return;
       cancel();
       if (props.viewing(id)) return;
@@ -276,7 +242,7 @@ export function watchNotifications(props: {
     const head = props.bot();
     if (!head) {
       pending.clear();
-      clearAsyncState();
+      cancelInFlight();
       seen = null;
       connected = false;
       return;
@@ -286,15 +252,13 @@ export function watchNotifications(props: {
     const queued = pending;
     seen = sessions ? new Map(sessions.map((row) => [row.id, row])) : null;
     pending = new Map();
-    if (!sessions) clearAsyncState();
+    if (!sessions) cancelInFlight();
     let unread = 0;
     for (const session of sessions ?? []) {
       const { id, activity, hasUnread, tailMessageId } = session;
       if (id === head.sessionId || session.archived) continue;
       const priorRow = previous?.get(id);
       const before = priorRow && !priorRow.archived ? priorRow : undefined;
-      const previousSettledTail = settledTailById.get(id) ?? null;
-      if (activity === 'idle') settledTailById.set(id, tailMessageId ?? null);
       if (hasUnread) unread++;
       if (props.viewing(id)) continue;
       const waitingChild = !before && previous && (session.branch?.side || session.parentSessionId);
@@ -306,11 +270,14 @@ export function watchNotifications(props: {
         (before?.activity === 'working' ||
           (hasUnread && tailMessageId && tailMessageId !== before?.tailMessageId))
       ) {
-        pending.set(id, { kind: 'idle', previousTailMessageId: previousSettledTail });
+        if (session.lastRunTerminal !== 'cancelled') {
+          pending.set(id, { kind: 'idle', terminal: session.lastRunTerminal });
+        }
       } else if (
         before?.activity === activity &&
         queued.has(id) &&
-        (queued.get(id)!.kind === 'waiting' || !(before.hasUnread && !hasUnread))
+        (queued.get(id)!.kind === 'waiting' ||
+          (session.lastRunTerminal !== 'cancelled' && !(before.hasUnread && !hasUnread)))
       ) {
         pending.set(id, queued.get(id)!);
       }
@@ -328,14 +295,11 @@ export function watchNotifications(props: {
           props.viewing(id) ||
           pending.has(id) ||
           current.activity !== entry.kind ||
+          (entry.kind === 'idle' && current.lastRunTerminal === 'cancelled') ||
           markedRead
         ) {
           entry.cancel();
         }
-      }
-      for (const id of settledTailById.keys()) {
-        const current = seen.get(id);
-        if (!current || current.archived || id === head.sessionId) settledTailById.delete(id);
       }
     }
 

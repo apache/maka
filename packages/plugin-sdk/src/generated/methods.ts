@@ -9111,6 +9111,10 @@ export interface AgentSessionReadOutput_AgentSessionRunOverview {
   state: string;
   stopped: boolean;
   error?: string | null;
+  /**
+   * Single-line preview of the latest completed Run's final assistant reply.
+   */
+  replyPreview?: string | null;
   blockers?: string[];
 }
 export interface AgentSessionReadOutput_InteractionRecord {
@@ -9258,6 +9262,7 @@ export interface AgentSessionReadOutput_AgentTranscriptEntry {
   resultPath?: string | null;
   offset?: number | null;
   totalBytes?: number | null;
+  sourceCitation?: boolean;
   text: string;
 }
 export interface AgentSessionReadOutput_AgentRoomPostEntry {

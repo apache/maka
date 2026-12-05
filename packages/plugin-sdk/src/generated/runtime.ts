@@ -2905,6 +2905,7 @@ export type AgentForkPosition =
       position: HistoryRowAddress;
     };
 export type AgentSessionActivity = 'idle' | 'working' | 'waiting';
+export type Terminal = 'completed' | 'failed' | 'cancelled';
 export type AgentImportsRead =
   | {
       kind: 'sources';
@@ -7997,6 +7998,10 @@ export interface AgentSession {
    */
   tailMessageId: string | null;
   activity: AgentSessionActivity;
+  /**
+   * Terminal outcome of the latest settled Run when the session is idle.
+   */
+  lastRunTerminal?: Terminal | null;
 }
 /**
  * Immutable role snapshot frozen when a session is created from a Role.

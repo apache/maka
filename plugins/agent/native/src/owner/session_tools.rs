@@ -144,6 +144,47 @@ fn tool_result_path(session_id: &str, position: &HistoryRowAddress) -> Option<St
     }
 }
 
+const MAX_REPLY_PREVIEW_CHARS: usize = 160;
+
+fn preview_text(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut truncated = false;
+    for word in raw.split_whitespace() {
+        if !out.is_empty() {
+            if count + 1 >= MAX_REPLY_PREVIEW_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(' ');
+            count += 1;
+        }
+        for ch in word.chars() {
+            if count >= MAX_REPLY_PREVIEW_CHARS {
+                truncated = true;
+                break;
+            }
+            out.push(ch);
+            count += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+    if out.is_empty() {
+        return None;
+    }
+    if truncated {
+        while out.chars().count() >= MAX_REPLY_PREVIEW_CHARS {
+            out.pop();
+        }
+        let trimmed_len = out.trim_end().len();
+        out.truncate(trimmed_len);
+        out.push('…');
+    }
+    Some(out)
+}
+
 fn chunk_to_entry(
     session_id: &str,
     chunk: HistoryChunk,
@@ -164,6 +205,7 @@ fn chunk_to_entry(
             result_path: None,
             offset,
             total_bytes,
+            source_citation: false,
             text: chunk.text,
         }),
         wire::Role::Assistant => {
@@ -184,6 +226,7 @@ fn chunk_to_entry(
                 result_path: None,
                 offset,
                 total_bytes,
+                source_citation: chunk.source_citation,
                 text: chunk.text,
             })
         }
@@ -200,6 +243,7 @@ fn chunk_to_entry(
                     result_path: None,
                     offset,
                     total_bytes,
+                    source_citation: false,
                     text: chunk.text,
                 })
             }
@@ -217,6 +261,7 @@ fn chunk_to_entry(
                     result_path: None,
                     offset,
                     total_bytes,
+                    source_citation: false,
                     text: chunk.text,
                 })
             }
@@ -232,6 +277,7 @@ fn chunk_to_entry(
                     result_path: None,
                     offset,
                     total_bytes,
+                    source_citation: false,
                     text: chunk.text,
                 });
             };
@@ -283,6 +329,7 @@ fn chunk_to_entry(
                 result_path,
                 offset,
                 total_bytes,
+                source_citation: false,
                 text: summary_text,
             })
         }
@@ -305,6 +352,7 @@ fn chunk_to_entry(
                     result_path,
                     offset,
                     total_bytes,
+                    source_citation: false,
                     text: chunk.text,
                 })
             }
@@ -553,6 +601,7 @@ impl Owner {
                     state: enum_snake(&active.state),
                     stopped: view.as_ref().is_some_and(|v| v.stopped),
                     error: None,
+                    reply_preview: None,
                     blockers,
                 },
                 None,
@@ -577,20 +626,31 @@ impl Owner {
             _ => view.recovery_failure().cloned(),
         };
         let mut error = failure.as_ref().and_then(|f| {
-            serde_json::to_value(f)
-                .ok()
-                .and_then(|v| {
-                    v.get("diagnostic")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .or_else(|| serde_json::to_string(f).ok())
+            serde_json::to_value(f).ok().and_then(|v| {
+                v.get("diagnostic")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
         });
-        if error.is_none() && matches!(view.terminal, Some(Terminal::Failed)) {
-            error = self
-                .run_result(session_id, latest_id, &Terminal::Failed)
+        let reply_preview = match &view.terminal {
+            Some(Terminal::Completed) => self
+                .run_result(session_id, latest_id, &Terminal::Completed)
                 .await
-                .failure;
+                .reply
+                .and_then(|reply| preview_text(&reply)),
+            Some(Terminal::Failed) => {
+                if error.is_none() {
+                    error = self
+                        .run_result(session_id, latest_id, &Terminal::Failed)
+                        .await
+                        .failure;
+                }
+                None
+            }
+            _ => None,
+        };
+        if error.is_none() {
+            error = failure.as_ref().and_then(|f| serde_json::to_string(f).ok());
         }
         Ok(Some((
             SessionRunOverview {
@@ -598,6 +658,7 @@ impl Owner {
                 state,
                 stopped: view.stopped,
                 error,
+                reply_preview,
                 blockers: Vec::new(),
             },
             terminal_run,
@@ -2041,4 +2102,77 @@ fn format_room_post_markdown(
     }
     out.push('\n');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HistoryChunk, MAX_REPLY_PREVIEW_CHARS, chunk_to_entry, preview_text, wire};
+
+    #[test]
+    fn preview_text_collapses_whitespace_and_truncates_at_char_limit() {
+        assert_eq!(preview_text("   \n\t  "), None);
+        assert_eq!(
+            preview_text("  Moved   token\n\trefresh  "),
+            Some("Moved token refresh".into())
+        );
+        let exact = "a".repeat(MAX_REPLY_PREVIEW_CHARS);
+        assert_eq!(preview_text(&exact), Some(exact));
+        let over = format!("{} extra", "a".repeat(MAX_REPLY_PREVIEW_CHARS - 1));
+        let truncated = preview_text(&over).unwrap();
+        assert_eq!(truncated.chars().count(), MAX_REPLY_PREVIEW_CHARS);
+        assert!(truncated.ends_with('…'));
+    }
+
+    #[test]
+    fn chunk_to_entry_preserves_source_citation_flag() {
+        let make_chunk = |source_citation: bool, text: &str| HistoryChunk {
+            order: wire::HistoryOrder {
+                path: vec![1],
+                item_index: 0,
+            },
+            position: wire::HistoryRowAddress::Live {
+                sequence: 1,
+                fact: maka_agent_facts::durable::FactId::new(),
+                item_index: 0,
+            },
+            run_id: None,
+            model_part: None,
+            source_citation,
+            citation: None,
+            citation_anchor: None,
+            has_references: false,
+            quotes: Vec::new(),
+            final_output: false,
+            reply_info: None,
+            final_answer: false,
+            model: None,
+            origin: None,
+            compaction: None,
+            timing: None,
+            folded_work: None,
+            work: None,
+            field: wire::HistoryField::Body,
+            imported_turn: None,
+            message_id: None,
+            turn_id: None,
+            timestamp: None,
+            role: wire::Role::Assistant,
+            text: text.into(),
+            offset: 0,
+            total_bytes: text.len() as u64,
+            tool: None,
+            attachments: Vec::new(),
+        };
+        let cited = chunk_to_entry(
+            "s1",
+            make_chunk(true, "Design Doc (design.pdf)"),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(cited.source_citation);
+        let reply =
+            chunk_to_entry("s1", make_chunk(false, "https://example.com"), false, false).unwrap();
+        assert!(!reply.source_citation);
+    }
 }

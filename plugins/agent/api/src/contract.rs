@@ -948,6 +948,9 @@ pub struct Session {
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub tail_message_id: Option<String>,
     pub activity: SessionActivity,
+    /// Terminal outcome of the latest settled Run when the session is idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_terminal: Option<maka_agent_facts::durable::Terminal>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
