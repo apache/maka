@@ -197,6 +197,27 @@ pub(super) fn open(
             _ => call.reject("expected a finite positive text scale"),
         },
     );
+    let weighting = key.clone();
+    let weight_alive = alive.clone();
+    config.host.handle("appearance.fontWeight", move |call| {
+        match crate::shell::parse_font_weight_offset(call.data()) {
+            Some(offset) => {
+                let key = weighting.clone();
+                let alive = weight_alive.clone();
+                nsh_platform_macos::with_running_view(move |_| {
+                    if alive.load(Ordering::Acquire) {
+                        WINDOWS.with(|windows| {
+                            if let Some(window) = windows.borrow().get(&key) {
+                                window.view.set_font_weight_offset(Some(offset));
+                            }
+                        });
+                    }
+                });
+                call.resolve(JsonValue::Null);
+            }
+            None => call.reject("expected an integer font weight offset in -200..=200"),
+        }
+    });
     let closing = key.clone();
     config
         .host

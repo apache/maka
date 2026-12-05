@@ -2194,6 +2194,7 @@ impl<M: TextEngine> Core<M> {
 
     /// The advance of `font`'s `0`, CSS's `ch` (cached per font).
     pub(super) fn zero_advance(&mut self, font: crate::text::ResolvedTextStyle) -> f32 {
+        let font = super::scaled(font, 1.0, self.font_weight_offset);
         let at = (
             font.font_family,
             font.font_size.0.to_bits(),

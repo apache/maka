@@ -7766,6 +7766,182 @@ fn font_scale_scales_text_that_allows_it() {
 }
 
 #[test]
+fn font_weight_offset_shifts_text_and_input_with_clamping_and_relayout() {
+    let mut c = core();
+    apply(
+        &mut c,
+        vec![
+            // Paragraph with body (400), bold (700), and light (200) spans.
+            Op::Create {
+                id: 2,
+                tag: Tag::Text,
+            },
+            Op::CreateText {
+                id: 3,
+                text: "body ".into(),
+            },
+            Op::Create {
+                id: 4,
+                tag: Tag::Text,
+            },
+            style_op(4, &[("fontWeight", StyleValue::Str("bold"))]),
+            Op::CreateText {
+                id: 5,
+                text: "strong ".into(),
+            },
+            Op::Create {
+                id: 6,
+                tag: Tag::Text,
+            },
+            style_op(6, &[("fontWeight", StyleValue::Number(200.0))]),
+            Op::CreateText {
+                id: 7,
+                text: "light".into(),
+            },
+            Op::Insert {
+                parent: 4,
+                child: 5,
+                before: None,
+            },
+            Op::Insert {
+                parent: 6,
+                child: 7,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 3,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 4,
+                before: None,
+            },
+            Op::Insert {
+                parent: 2,
+                child: 6,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 2,
+                before: None,
+            },
+            // Heavy heading (800) with font scaling disabled: weight offset still applies.
+            Op::Create {
+                id: 8,
+                tag: Tag::Text,
+            },
+            style_op(8, &[("fontWeight", StyleValue::Number(800.0))]),
+            Op::SetProp {
+                id: 8,
+                prop: Prop::AllowFontScaling(false),
+            },
+            Op::CreateText {
+                id: 9,
+                text: "heading".into(),
+            },
+            Op::Insert {
+                parent: 8,
+                child: 9,
+                before: None,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 8,
+                before: None,
+            },
+            // Input field (default weight 400).
+            Op::Create {
+                id: 10,
+                tag: Tag::Input,
+            },
+            Op::Insert {
+                parent: ROOT_ID,
+                child: 10,
+                before: None,
+            },
+        ],
+    );
+    let initial = c.commit().unwrap();
+    let span_weights = |batch: &MountBatch, id: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Text { id: i, text, .. } if *i == id => Some(
+                text.spans
+                    .iter()
+                    .map(|s| s.style.font_weight)
+                    .collect::<Vec<_>>(),
+            ),
+            _ => None,
+        })
+    };
+    let strut_weight = |batch: &MountBatch, id: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Text { id: i, text, .. } if *i == id => {
+                text.paragraph_strut.map(|s| s.font_weight)
+            }
+            _ => None,
+        })
+    };
+    let input_weight = |batch: &MountBatch, id: NodeId| {
+        batch.items.iter().find_map(|item| match item {
+            MountItem::Input { id: i, config } if *i == id => Some(config.style.font_weight),
+            _ => None,
+        })
+    };
+
+    assert_eq!(span_weights(&initial, 2), Some(vec![400, 700, 200]));
+    assert_eq!(span_weights(&initial, 8), Some(vec![800]));
+    assert_eq!(input_weight(&initial, 10), Some(400));
+
+    // +100 offset preserves hierarchy (body < strong < heading) and updates inputs and non-scaling text.
+    c.set_font_weight_offset(100);
+    let bold = c.commit().unwrap();
+    assert_eq!(span_weights(&bold, 2), Some(vec![500, 800, 300]));
+    assert_eq!(strut_weight(&bold, 2), Some(500));
+    assert_eq!(span_weights(&bold, 8), Some(vec![900]));
+    assert_eq!(input_weight(&bold, 10), Some(500));
+
+    // Setting the same offset again is a no-op (no relayout or remount).
+    c.set_font_weight_offset(100);
+    assert!(c.commit().is_none());
+
+    // Offset beyond +200 clamps to +200, and individual span weights clamp to 900.
+    c.set_font_weight_offset(500);
+    let max_clamped = c.commit().unwrap();
+    assert_eq!(span_weights(&max_clamped, 2), Some(vec![600, 900, 400]));
+    assert_eq!(
+        span_weights(&max_clamped, 8),
+        None,
+        "heading already clamped at 900 does not remount",
+    );
+    assert_eq!(input_weight(&max_clamped, 10), Some(600));
+
+    // Offset beyond -200 clamps to -200, and individual span weights clamp to 100.
+    c.set_font_weight_offset(-500);
+    let min_clamped = c.commit().unwrap();
+    assert_eq!(span_weights(&min_clamped, 2), Some(vec![200, 500, 100]));
+    assert_eq!(span_weights(&min_clamped, 8), Some(vec![600]));
+    assert_eq!(input_weight(&min_clamped, 10), Some(200));
+
+    // Resetting to 0 restores all baseline weights.
+    c.set_font_weight_offset(0);
+    let reset = c.commit().unwrap();
+    assert_eq!(span_weights(&reset, 2), Some(vec![400, 700, 200]));
+    assert_eq!(span_weights(&reset, 8), Some(vec![800]));
+    assert_eq!(input_weight(&reset, 10), Some(400));
+
+    // Extreme u16 font_weight values clamp via i32 without wrapping or overflowing i16.
+    let extreme = ResolvedTextStyle {
+        font_weight: u16::MAX,
+        ..ResolvedTextStyle::default()
+    };
+    assert_eq!(super::scaled(extreme, 1.0, 200).font_weight, 900);
+    assert_eq!(super::scaled(extreme, 1.0, -200).font_weight, 900);
+}
+
+#[test]
 fn layout_animation_leads_the_batch() {
     let mut c = core();
     apply(

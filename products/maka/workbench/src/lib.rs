@@ -78,6 +78,7 @@ fn system_permission_bundle() -> Bundle {
         "computerPermissions.close".into(),
         "permissionGuide.reveal".into(),
         "appearance.textSize".into(),
+        "appearance.fontWeight".into(),
     ];
     Bundle::source(bundle_source(include_bytes!(concat!(
         env!("OUT_DIR"),
@@ -146,6 +147,7 @@ mod tests {
     fn permission_guide_may_reveal_its_application() {
         let access = super::system_permission_bundle().policy.access();
         assert!(nsh_core::host_channel::check_call(&access, "permissionGuide.reveal").is_ok());
+        assert!(nsh_core::host_channel::check_call(&access, "appearance.fontWeight").is_ok());
         assert!(nsh_core::host_channel::check_call(&access, "workspace.chooseFolder").is_err());
     }
 

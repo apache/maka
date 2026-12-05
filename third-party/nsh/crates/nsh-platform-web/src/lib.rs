@@ -671,6 +671,13 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
     if let Some(scale) = num("fontScale").filter(|s| *s > 0.0) {
         env.font_scale = scale;
     }
+    if let Some(offset) = value
+        .get("fontWeightOffset")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+    {
+        env.font_weight_offset = offset.round().clamp(-200.0, 200.0) as i16;
+    }
     if let Some(ratio) = num("pixelRatio").filter(|r| *r > 0.0) {
         env.pixel_ratio = ratio;
     }
@@ -713,6 +720,7 @@ pub unsafe extern "C" fn nsh_environment(ptr: *const u8, len: usize) -> f64 {
         e.apple_keyboard = env.apple_keyboard;
         e.reduce_motion = env.reduce_motion;
         e.font_scale = env.font_scale;
+        e.font_weight_offset = env.font_weight_offset;
         let rescaled = e.pixel_ratio != env.pixel_ratio;
         e.pixel_ratio = env.pixel_ratio;
         e.safe_area = env.safe_area;
