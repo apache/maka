@@ -51,6 +51,7 @@ import {
   inputBorderRadius,
   inputTextStyle,
   ink,
+  interactiveTransition,
   isDark,
   layered,
   lineWidth,
@@ -300,8 +301,9 @@ export function SettingsSection(props: {
           overflow: 'hidden',
         }}
       >
-        {/* Every row draws the line above it; the first row's line falls outside the clip. */}
-        <View style={{ marginTop: terminal ? 0 : -1 }}>{props.children}</View>
+        {/* Every row draws its top hairline at -1 so the first row's line falls outside the clip
+            without shifting the first row's vertical padding upward. */}
+        <View>{props.children}</View>
       </View>
       <If when={props.note}>
         <Text
@@ -325,7 +327,7 @@ export function RowLine() {
         style={[
           {
             position: 'absolute',
-            top: 0,
+            top: -1,
             left: inset,
             right: 0,
             height: 1,
@@ -456,10 +458,11 @@ function renderSettingsRow(
             }
           : onPress?.()
       }
-      style={hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }}
-      hoverStyle={{ backgroundColor: stateLayer('hover') }}
-      activeStyle={{ backgroundColor: stateLayer('press') }}
-      focusStyle={quietFocusStyle()}
+      style={{
+        ...(hasBelow ? belowRowStyle : { ...rowStyle, justifyContent: 'flex-start' }),
+        ...interactiveTransition(),
+      }}
+      focusVisibleStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <If when={props.line !== false}>
@@ -516,6 +519,7 @@ export function SettingsSwitchControl(props: {
       trackClass="w-[32px] h-[16px] p-[3px] rounded-full flex-row items-center checked:justify-end"
       trackStyle={{
         backgroundColor: props.checked && !props.disabled ? C.accent : C.pressed,
+        ...interactiveTransition(),
       }}
       thumbClass="size-[10px] rounded-full"
       thumbStyle={{
@@ -524,7 +528,7 @@ export function SettingsSwitchControl(props: {
       }}
       hoverStyle={terminal || props.disabled ? undefined : { opacity: 0.85 }}
       activeStyle={terminal || props.disabled ? undefined : { opacity: 0.72 }}
-      focusStyle={
+      focusVisibleStyle={
         terminal
           ? { backgroundColor: C.raised }
           : {
@@ -639,6 +643,7 @@ export function SettingsSelect(props: {
         trigger={
           <View
             style={{
+              ...interactiveTransition(),
               minHeight: terminal ? 16 : 28,
               paddingLeft: terminal ? 0 : 10,
               paddingRight: terminal ? 0 : 6,
@@ -651,7 +656,7 @@ export function SettingsSelect(props: {
             }}
             hoverStyle={cardRaisedHoverStyle()}
             activeStyle={cardRaisedActiveStyle()}
-            focusStyle={quietFocusStyle()}
+            focusVisibleStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             {props.preview}
@@ -872,31 +877,93 @@ export function SettingsSearch(props: {
   onBlur?: () => void;
   contained?: boolean;
 }) {
+  if (terminal) {
+    return (
+      <Input
+        onFocus={props.onFocus}
+        onBlur={props.onBlur}
+        ref={props.ref}
+        accessibilityLabel={props.label}
+        autoFocus={props.autoFocus}
+        placeholder={`${props.label}…`}
+        value={props.value}
+        onChange={({ value }) => props.change(value)}
+        onCompositionChange={({ composing }) => props.composing?.(composing)}
+        onSubmit={props.onSubmit}
+        submitBehavior="submit"
+        autoCapitalize="none"
+        autoCorrect={false}
+        style={{
+          ...fieldStyle(),
+          backgroundColor: props.contained ? C.panel : C.background,
+          height: 16,
+          paddingHorizontal: inset,
+          ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
+        }}
+        focusStyle={{ borderColor: C.accent }}
+      />
+    );
+  }
+  const focused = signal(false);
+  let input: InputRef | undefined;
   return (
-    <Input
-      onFocus={props.onFocus}
-      onBlur={props.onBlur}
-      ref={props.ref}
-      accessibilityLabel={props.label}
-      autoFocus={!touch && props.autoFocus}
-      placeholder={`${props.label}…`}
-      value={props.value}
-      onChange={({ value }) => props.change(value)}
-      onCompositionChange={({ composing }) => props.composing?.(composing)}
-      onSubmit={props.onSubmit}
-      submitBehavior="submit"
-      autoCapitalize="none"
-      autoCorrect={false}
+    <View
+      onPress={() => input?.focus()}
+      focusable={false}
       style={{
-        ...fieldStyle(),
-        ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
-        backgroundColor: props.contained ? C.panel : C.background,
-        height: terminal ? 16 : touch ? 36 : props.contained ? 28 : 32,
-        paddingHorizontal: inset,
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 8,
+        height: touch ? 36 : props.contained ? 28 : 32,
+        paddingHorizontal: 10,
+        backgroundColor: focused() ? C.background : props.contained ? C.panel : C.surface,
+        borderWidth: lineWidth(),
+        borderColor: focused() ? ink(isDark() ? 0.32 : 0.24) : C.line,
+        borderRadius: inputBorderRadius(),
+        ...raisedShadow(),
+        ...interactiveTransition(),
         ...(props.contained ? { flex: 1, minWidth: 160 } : {}),
       }}
-      focusStyle={{ borderColor: C.accent }}
-    />
+    >
+      <Icon name="search" size={14} color={focused() ? C.text : C.muted} />
+      <Input
+        ref={(node) => {
+          input = node;
+          props.ref?.(node);
+        }}
+        accessibilityLabel={props.label}
+        autoFocus={!touch && props.autoFocus}
+        placeholder={`${props.label}…`}
+        value={props.value}
+        onChange={({ value }) => props.change(value)}
+        onCompositionChange={({ composing }) => props.composing?.(composing)}
+        onFocus={() => {
+          focused.set(true);
+          props.onFocus?.();
+        }}
+        onBlur={() => {
+          focused.set(false);
+          props.onBlur?.();
+        }}
+        onSubmit={props.onSubmit}
+        submitBehavior="submit"
+        autoCapitalize="none"
+        autoCorrect={false}
+        style={{
+          ...inputTextStyle,
+          ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
+          flex: 1,
+          minWidth: 0,
+          height: '100%',
+          color: C.text,
+          placeholderColor: C.muted,
+          backgroundColor: 'transparent',
+          borderWidth: 0,
+          paddingHorizontal: 0,
+          paddingVertical: 0,
+        }}
+      />
+    </View>
   );
 }
 
