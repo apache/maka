@@ -87,6 +87,7 @@ import { NotesDocList, NotesFullscreenSidebar } from './NotesSidebar';
 import {
   invalidateWorkspaceMarkdownCache,
   listWorkspaceMarkdownFiles,
+  VIDEO_ASSET_EXT_RE,
   type CollectionDocSummary,
   type PersonalNotesStore,
   type WorkspaceMarkdownFile,
@@ -107,7 +108,6 @@ export type NotesRouteParams =
 
 type ViewMode = 'doc' | 'table' | 'board';
 
-const VIDEO_EXT_RE = /\.(mp4|mov|m4v|webm|mkv)(\?.*)?$/i;
 const IMAGE_EXT_RE = /\.(png|jpe?g|gif|webp|svg|avif)(\?.*)?$/i;
 const NOTE_ASSET_URI_RE = /note-asset:\/\/([a-f0-9]{64}\.[a-z0-9]+)/gi;
 
@@ -322,11 +322,14 @@ export function NotesStageView(props: {
         );
       },
       insertFrameImage: async ({ time, dataBase64 }, insertAfterPos) => {
+        const seqAtStart = switchSeq;
+        const pinned = docMode() === 'workspace';
         const ts = formatTimestamp(time);
         const safeTs = ts.replace(/:/g, '-');
         const filename = `video-frame-${safeTs}.png`;
         try {
-          const stored = await store.storeAsset('image/png', dataBase64, filename);
+          const stored = await store.storeAsset('image/png', dataBase64, filename, pinned);
+          if (!alive || seqAtStart !== switchSeq) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           const imageBlock = {
@@ -341,9 +344,11 @@ export function NotesStageView(props: {
             editor.run(command('setImage', { src: displayUri, alt: `Frame @${ts}` }));
           }
         } catch (reason) {
-          saveError.set(
-            reason instanceof Error ? reason.message : 'Unable to save captured video frame.',
-          );
+          if (alive && seqAtStart === switchSeq) {
+            saveError.set(
+              reason instanceof Error ? reason.message : 'Unable to save captured video frame.',
+            );
+          }
         }
       },
     },
@@ -402,6 +407,11 @@ export function NotesStageView(props: {
     return out;
   };
 
+  const revokeBlobUrls = (urls: Iterable<string>) => {
+    if (typeof URL === 'undefined' || typeof URL.revokeObjectURL !== 'function') return;
+    for (const blobUrl of urls) URL.revokeObjectURL(blobUrl);
+  };
+
   const resolveWebVideoBlobUrl = async (assetUri: string): Promise<string | null> => {
     if (
       platform.os !== 'web' ||
@@ -423,13 +433,7 @@ export function NotesStageView(props: {
       const binary = atob(asset.dataBase64);
       const bytes = new Uint8Array(binary.length);
       for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-      const blobUrl = URL.createObjectURL(new Blob([bytes], { type: asset.mimeType }));
-      if (!alive) {
-        if (typeof URL.revokeObjectURL === 'function') URL.revokeObjectURL(blobUrl);
-        return null;
-      }
-      ownedBlobUrls.add(blobUrl);
-      return blobUrl;
+      return URL.createObjectURL(new Blob([bytes], { type: asset.mimeType }));
     } catch {
       return null;
     }
@@ -438,29 +442,35 @@ export function NotesStageView(props: {
   /**
    * Resolve note-asset://<id> links for runtime display without mutating persisted Markdown:
    * - On local desktop, videos resolve to local streaming file:// URLs (zero base64 in JS RAM).
-   * - On Web, videos <= 20 MiB resolve to owned Blob URLs (revoked on cleanup).
+   * - On Web, videos <= 20 MiB resolve to doc-owned Blob URLs (revoked on doc switch / cleanup).
    * - On remote desktop, Host-local file:// paths are not reachable so video stays unresolved.
    * - Images resolve to data: URIs for cross-platform <Image> rendering.
    */
-  const hydrateNoteAssets = async (markdown: string): Promise<string> => {
+  const hydrateNoteAssets = async (
+    markdown: string,
+  ): Promise<{ markdown: string; urlMap: Map<string, string>; blobUrls: string[] }> => {
     const matches = [...markdown.matchAll(NOTE_ASSET_URI_RE)];
-    if (matches.length === 0) return markdown;
+    const urlMap = new Map<string, string>();
+    const blobUrls: string[] = [];
+    if (matches.length === 0) return { markdown, urlMap, blobUrls };
     let out = markdown;
     const uniqueUris = new Set(matches.map((m) => m[0]));
     await Promise.all(
       [...uniqueUris].map(async (assetUri) => {
-        const resolved = VIDEO_EXT_RE.test(assetUri)
+        const isVideo = VIDEO_ASSET_EXT_RE.test(assetUri);
+        const resolved = isVideo
           ? host.localFolderPicker
             ? await store.resolveAssetPlaybackUrl(assetUri)
             : await resolveWebVideoBlobUrl(assetUri)
           : await store.resolveAssetDataUri(assetUri);
         if (resolved) {
-          runtimeUrlToAssetUri.set(resolved, assetUri);
+          if (resolved.startsWith('blob:')) blobUrls.push(resolved);
+          urlMap.set(resolved, assetUri);
           out = out.split(assetUri).join(resolved);
         }
       }),
     );
-    return out;
+    return { markdown: out, urlMap, blobUrls };
   };
 
   /** Pure, zero-FFI serialization of current ProseMirror document + preserved frontmatter. */
@@ -472,8 +482,19 @@ export function NotesStageView(props: {
 
   const loadMarkdownIntoEditor = async (fullMarkdown: string, expectedSeq?: number) => {
     const { frontmatter: fm, body } = splitFrontmatter(fullMarkdown);
-    const displayBody = await hydrateNoteAssets(body);
-    if (!alive || (expectedSeq !== undefined && expectedSeq !== switchSeq)) return;
+    const hydratedAssets = await hydrateNoteAssets(body);
+    if (!alive || (expectedSeq !== undefined && expectedSeq !== switchSeq)) {
+      revokeBlobUrls(hydratedAssets.blobUrls);
+      return;
+    }
+    revokeBlobUrls(ownedBlobUrls);
+    ownedBlobUrls.clear();
+    for (const url of hydratedAssets.blobUrls) ownedBlobUrls.add(url);
+    runtimeUrlToAssetUri.clear();
+    for (const [runtimeUrl, assetUri] of hydratedAssets.urlMap.entries()) {
+      runtimeUrlToAssetUri.set(runtimeUrl, assetUri);
+    }
+    const displayBody = hydratedAssets.markdown;
     frontmatter.set(fm);
     suppressChange = true;
     try {
@@ -569,55 +590,63 @@ export function NotesStageView(props: {
     }
   };
 
-  const flushSave = async () => {
+  const flushSave = async (): Promise<boolean> => {
     if (saveTimer) {
       clearTimeout(saveTimer);
       saveTimer = null;
     }
-    if (!dirty() || loading()) return;
+    if (incomingReview() !== null) return false;
+    if (!dirty()) return true;
+    if (loading()) return false;
     const seqAtStart = switchSeq;
     const savingSeq = editSeq;
     const savingDocJson = JSON.stringify(editor.getJSON());
     const modeAtStart = docMode();
     const text = serializeCurrentMarkdown();
 
-    const settleSaved = () => {
+    const settleSaved = (): boolean => {
       lastSavedDocJson = savingDocJson;
       saveError.set(null);
       if (editSeq === savingSeq) {
         dirty.set(false);
-      } else {
-        // User kept typing while save was in flight: keep dirty and flush newer edits.
-        dirty.set(true);
-        scheduleSave();
+        publishMetaAndContext();
+        return true;
       }
+      // User kept typing while save was in flight: keep dirty and flush newer edits.
+      dirty.set(true);
+      scheduleSave();
       publishMetaAndContext();
+      return false;
     };
 
     if (modeAtStart === 'personal') {
       const id = activePersonalId();
-      if (!id) return;
+      if (!id) return false;
       try {
         const res = await store.editNote(id, text, personalRevision() ?? undefined);
-        if (!alive || seqAtStart !== switchSeq) return;
+        if (!alive || seqAtStart !== switchSeq) return false;
         if (res.kind === 'updated') {
           personalRevision.set(res.note.revision);
           diskText.set(res.note.content);
-          settleSaved();
-        } else if (res.kind === 'conflict') {
-          handleExternalUpdate(res.current.content, res.current.revision);
+          return settleSaved();
         }
+        if (res.kind === 'conflict') {
+          handleExternalUpdate(res.current.content, res.current.revision);
+          return false;
+        }
+        saveError.set('Note no longer exists on Host.');
+        return false;
       } catch (reason) {
         if (alive && seqAtStart === switchSeq) {
           saveError.set(reason instanceof Error ? reason.message : 'Unable to save note.');
         }
+        return false;
       }
-      return;
     }
 
     const target = workspaceTarget();
     const version = workspaceVersion();
-    if (!target || !version) return;
+    if (!target || !version) return false;
     try {
       const { reply } = await host.saveFile(
         {
@@ -627,14 +656,15 @@ export function NotesStageView(props: {
         },
         text,
       );
-      if (!alive || seqAtStart !== switchSeq) return;
+      if (!alive || seqAtStart !== switchSeq) return false;
       const result = settingsValue(reply) as Output<'agent', 'saveFile'>;
       if (result.kind === 'saved') {
         workspaceVersion.set(result.version);
         diskText.set(text);
         invalidateWorkspaceMarkdownCache(target.sessionId);
-        settleSaved();
-      } else if (result.kind === 'conflict') {
+        return settleSaved();
+      }
+      if (result.kind === 'conflict') {
         const sub = await host.readFile({ sessionId: target.sessionId, path: target.path });
         try {
           const latest = await sub.readFile();
@@ -644,11 +674,14 @@ export function NotesStageView(props: {
         } finally {
           await sub.close().catch(() => undefined);
         }
+        return false;
       }
+      return false;
     } catch (reason) {
       if (alive && seqAtStart === switchSeq) {
         saveError.set(reason instanceof Error ? reason.message : 'Unable to save Markdown file.');
       }
+      return false;
     }
   };
 
@@ -690,7 +723,7 @@ export function NotesStageView(props: {
   };
 
   const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) => {
-    await flushSave();
+    if (!(await flushSave())) return;
     if (!alive) return;
     const seq = ++switchSeq;
     stopWatch();
@@ -767,7 +800,7 @@ export function NotesStageView(props: {
   };
 
   const openPersonalNote = async (id?: string) => {
-    await flushSave();
+    if (!(await flushSave())) return;
     if (!alive) return;
     const seq = ++switchSeq;
     stopWatch();
@@ -821,7 +854,7 @@ export function NotesStageView(props: {
   };
 
   const createNewPersonalNote = async (title = 'Untitled') => {
-    await flushSave();
+    if (!(await flushSave())) return;
     if (!alive) return;
     switcherOpen.set(false);
     try {
@@ -916,13 +949,16 @@ export function NotesStageView(props: {
   };
 
   const handleFileUris = (uris: readonly string[]) => {
+    const seqAtStart = switchSeq;
+    const pinned = docMode() === 'workspace';
     void (async () => {
       for (const raw of uris) {
+        if (!alive || seqAtStart !== switchSeq) return;
         const uri = raw.trim();
         if (!uri) continue;
         const isLocal =
           uri.startsWith('file://') || uri.startsWith('/') || /^[a-zA-Z]:[\\/]/.test(uri);
-        if (VIDEO_EXT_RE.test(uri)) {
+        if (VIDEO_ASSET_EXT_RE.test(uri)) {
           let src = uri;
           if (isLocal) {
             if (!host.localFolderPicker) {
@@ -930,14 +966,19 @@ export function NotesStageView(props: {
               continue;
             }
             try {
-              const imported = await store.importAsset(uri);
+              const imported = await store.importAsset(uri, pinned);
+              if (!alive || seqAtStart !== switchSeq) return;
               const playable = imported.playbackUrl ?? uri;
               runtimeUrlToAssetUri.set(playable, imported.uri);
               src = playable;
             } catch (reason) {
-              saveError.set(
-                reason instanceof Error ? reason.message : 'Unable to import dropped video asset.',
-              );
+              if (alive && seqAtStart === switchSeq) {
+                saveError.set(
+                  reason instanceof Error
+                    ? reason.message
+                    : 'Unable to import dropped video asset.',
+                );
+              }
               continue;
             }
           }
@@ -959,8 +1000,9 @@ export function NotesStageView(props: {
               continue;
             }
             try {
-              const imported = await store.importAsset(uri);
+              const imported = await store.importAsset(uri, pinned);
               const displayUri = await store.resolveAssetDataUri(imported.uri);
+              if (!alive || seqAtStart !== switchSeq) return;
               if (displayUri) {
                 runtimeUrlToAssetUri.set(displayUri, imported.uri);
                 editor.run(
@@ -971,9 +1013,13 @@ export function NotesStageView(props: {
                 );
               }
             } catch (reason) {
-              saveError.set(
-                reason instanceof Error ? reason.message : 'Unable to import dropped image asset.',
-              );
+              if (alive && seqAtStart === switchSeq) {
+                saveError.set(
+                  reason instanceof Error
+                    ? reason.message
+                    : 'Unable to import dropped image asset.',
+                );
+              }
             }
           } else {
             editor.run(command('setImage', { src: uri }));
@@ -994,26 +1040,33 @@ export function NotesStageView(props: {
 
   const handlePastedFiles = async (
     files: readonly { mime?: string; data?: Uint8Array | string; name?: string }[],
+    expectedSeq = switchSeq,
   ) => {
+    const pinned = docMode() === 'workspace';
     for (const file of files) {
+      if (!alive || expectedSeq !== switchSeq) return;
       if (!file.mime || !file.data) continue;
       if (file.mime.startsWith('image/')) {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
           // Persist content-addressed binary to Host managed assets — never dump base64 into .md!
-          const stored = await store.storeAsset(file.mime, dataBase64, file.name);
+          const stored = await store.storeAsset(file.mime, dataBase64, file.name, pinned);
+          if (!alive || expectedSeq !== switchSeq) return;
           const displayUri = `data:${stored.mimeType};base64,${dataBase64}`;
           runtimeUrlToAssetUri.set(displayUri, stored.uri);
           editor.run(command('setImage', { src: displayUri, alt: file.name ?? 'image' }));
         } catch (reason) {
-          saveError.set(
-            reason instanceof Error ? reason.message : 'Unable to store pasted image asset.',
-          );
+          if (alive && expectedSeq === switchSeq) {
+            saveError.set(
+              reason instanceof Error ? reason.message : 'Unable to store pasted image asset.',
+            );
+          }
         }
       } else if (file.mime.startsWith('video/')) {
         try {
           const dataBase64 = typeof file.data === 'string' ? file.data : bytesToBase64(file.data);
-          const stored = await store.storeAsset(file.mime, dataBase64, file.name);
+          const stored = await store.storeAsset(file.mime, dataBase64, file.name, pinned);
+          if (!alive || expectedSeq !== switchSeq) return;
           let playable = host.localFolderPicker ? (stored.playbackUrl ?? stored.uri) : stored.uri;
           if (
             platform.os === 'web' &&
@@ -1041,9 +1094,11 @@ export function NotesStageView(props: {
             }),
           );
         } catch (reason) {
-          saveError.set(
-            reason instanceof Error ? reason.message : 'Unable to store dropped video asset.',
-          );
+          if (alive && expectedSeq === switchSeq) {
+            saveError.set(
+              reason instanceof Error ? reason.message : 'Unable to store dropped video asset.',
+            );
+          }
         }
       }
     }
@@ -1200,18 +1255,17 @@ export function NotesStageView(props: {
     stopTx();
     stopUpdate();
     stageProps.stage.publishActiveContext(null);
-    if (typeof URL !== 'undefined' && typeof URL.revokeObjectURL === 'function') {
-      for (const blobUrl of ownedBlobUrls) URL.revokeObjectURL(blobUrl);
-    }
+    revokeBlobUrls(ownedBlobUrls);
     ownedBlobUrls.clear();
+    runtimeUrlToAssetUri.clear();
     editor.dispose();
   });
 
   const switchToRawSource = () => {
     const target = workspaceTarget();
     if (!target) return;
-    void flushSave().then(() => {
-      stageProps.stage.openRawFile?.(target);
+    void flushSave().then((ok) => {
+      if (ok && alive) stageProps.stage.openRawFile?.(target);
     });
   };
 
@@ -1574,6 +1628,10 @@ export function NotesStageView(props: {
                 try {
                   await store.deleteNote(deletingId);
                   if (!alive) return;
+                  dirty.set(false);
+                  incomingReview.set(null);
+                  saveError.set(null);
+                  activePersonalId.set(null);
                   const remaining = store.notes();
                   if (remaining.length > 0) {
                     await openPersonalNote(remaining[0]!.id);
@@ -2007,6 +2065,7 @@ export function NotesStageView(props: {
                   }
                 ).files;
                 if (droppedFiles && droppedFiles.length > 0) {
+                  const seqAtDrop = switchSeq;
                   void (async () => {
                     const normalized: {
                       mime?: string;
@@ -2045,7 +2104,9 @@ export function NotesStageView(props: {
                         });
                       }
                     }
-                    if (normalized.length > 0) await handlePastedFiles(normalized);
+                    if (normalized.length > 0 && alive && seqAtDrop === switchSeq) {
+                      await handlePastedFiles(normalized, seqAtDrop);
+                    }
                   })();
                 }
               }}

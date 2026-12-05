@@ -78,11 +78,15 @@ async fn activate(context: NativeContext, input: Value) -> NativeActivation {
         ))
         .map_err(|_| "notes_namespace_serialize_failed".to_owned())?;
         let dir_hash = hex::encode(Sha256::digest(identity));
+        let legacy_dir = root.canonical_path().join("notes");
         let notes_dir = root.canonical_path().join("plugin-data").join(dir_hash);
         let dir_for_init = notes_dir.clone();
-        tokio::task::spawn_blocking(move || ensure_dirs(&dir_for_init))
-            .await
-            .map_err(|_| "notes_init_join_failed".to_owned())??;
+        tokio::task::spawn_blocking(move || {
+            migrate_legacy_dir_once(&legacy_dir, &dir_for_init)?;
+            ensure_dirs(&dir_for_init)
+        })
+        .await
+        .map_err(|_| "notes_init_join_failed".to_owned())??;
         let (events, _) = broadcast::channel(128);
         Ok::<_, String>(Arc::new(NotesStore {
             root_id: root.root_id().to_owned(),
@@ -394,9 +398,12 @@ impl NotesStore {
         let dir = self.notes_dir.clone();
         let id_clone = asset_id.clone();
         let mime_clone = mime.clone();
-        tokio::task::spawn_blocking(move || store_asset_sync(&dir, &id_clone, &mime_clone, &bytes))
-            .await
-            .map_err(|_| "notes_store_asset_join_failed".to_owned())??;
+        let pinned = input.pinned;
+        tokio::task::spawn_blocking(move || {
+            store_asset_sync(&dir, &id_clone, &mime_clone, &bytes, pinned)
+        })
+        .await
+        .map_err(|_| "notes_store_asset_join_failed".to_owned())??;
         let playback_url = Some(file_url_for_path(
             &self.notes_dir.join("assets").join(&asset_id),
         ));
@@ -412,7 +419,8 @@ impl NotesStore {
     async fn import_asset(&self, input: ImportAssetInput) -> Result<StoreAssetOutput, String> {
         let dir = self.notes_dir.clone();
         let raw_path = input.path;
-        tokio::task::spawn_blocking(move || import_asset_sync(&dir, &raw_path))
+        let pinned = input.pinned;
+        tokio::task::spawn_blocking(move || import_asset_sync(&dir, &raw_path, pinned))
             .await
             .map_err(|_| "notes_import_asset_join_failed".to_owned())?
     }
@@ -510,8 +518,11 @@ fn extension_for_mime(mime: &str, filename: Option<&str>) -> String {
         "image/gif" => "gif".into(),
         "image/svg+xml" => "svg".into(),
         "video/mp4" => "mp4".into(),
+        "video/x-m4v" => "m4v".into(),
         "video/quicktime" => "mov".into(),
         "video/webm" => "webm".into(),
+        "video/ogg" => "ogv".into(),
+        "video/x-matroska" => "mkv".into(),
         "audio/mpeg" => "mp3".into(),
         "audio/wav" => "wav".into(),
         "application/pdf" => "pdf".into(),
@@ -533,8 +544,11 @@ fn mime_for_extension(ext: &str) -> &'static str {
         "gif" => "image/gif",
         "svg" => "image/svg+xml",
         "mp4" => "video/mp4",
+        "m4v" => "video/x-m4v",
         "mov" => "video/quicktime",
         "webm" => "video/webm",
+        "ogv" => "video/ogg",
+        "mkv" => "video/x-matroska",
         "mp3" => "audio/mpeg",
         "wav" => "audio/wav",
         "pdf" => "application/pdf",
@@ -740,11 +754,34 @@ fn import_mime_for_extension(ext: &str) -> Option<&'static str> {
         "mov" => Some("video/quicktime"),
         "webm" => Some("video/webm"),
         "ogv" => Some("video/ogg"),
+        "mkv" => Some("video/x-matroska"),
         _ => None,
     }
 }
 
-fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutput, String> {
+fn migrate_legacy_dir_once(legacy_dir: &Path, notes_dir: &Path) -> Result<(), String> {
+    if notes_dir.exists() || !legacy_dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = notes_dir.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("notes_migrate_parent_failed: {e}"))?;
+    }
+    fs::rename(legacy_dir, notes_dir).map_err(|e| format!("notes_migrate_rename_failed: {e}"))
+}
+
+fn pin_asset_sync(assets_dir: &Path, asset_id: &str) -> Result<(), String> {
+    let pin_path = assets_dir.join(format!("{asset_id}.pinned"));
+    if !pin_path.exists() {
+        write_atomic(&pin_path, b"1")?;
+    }
+    Ok(())
+}
+
+fn import_asset_sync(
+    notes_dir: &Path,
+    raw_path: &str,
+    pinned: bool,
+) -> Result<StoreAssetOutput, String> {
     let decoded = decode_percent_uri_path(raw_path);
     let src = PathBuf::from(&decoded);
     if !src.is_absolute() {
@@ -813,6 +850,9 @@ fn import_asset_sync(notes_dir: &Path, raw_path: &str) -> Result<StoreAssetOutpu
     if !mime_path.exists() {
         write_atomic(&mime_path, mime.as_bytes())?;
     }
+    if pinned {
+        pin_asset_sync(&assets_dir, &asset_id)?;
+    }
     Ok(StoreAssetOutput {
         uri: format!("note-asset://{asset_id}"),
         id: asset_id,
@@ -851,6 +891,7 @@ fn store_asset_sync(
     asset_id: &str,
     mime: &str,
     bytes: &[u8],
+    pinned: bool,
 ) -> Result<PathBuf, String> {
     let assets_dir = notes_dir.join("assets");
     fs::create_dir_all(&assets_dir).map_err(|e| format!("notes_assets_mkdir_failed: {e}"))?;
@@ -861,6 +902,9 @@ fn store_asset_sync(
     let mime_path = assets_dir.join(format!("{asset_id}.mime"));
     if !mime_path.exists() {
         let _ = write_atomic(&mime_path, mime.as_bytes());
+    }
+    if pinned {
+        pin_asset_sync(&assets_dir, asset_id)?;
     }
     Ok(asset_path)
 }
@@ -1134,6 +1178,10 @@ fn gc_orphaned_assets_sync(notes_dir: &Path, deleted_content: &str) {
     }
     let assets_dir = notes_dir.join("assets");
     for asset_id in candidates {
+        // Never remove assets pinned by workspace Markdown files outside this directory.
+        if assets_dir.join(format!("{asset_id}.pinned")).exists() {
+            continue;
+        }
         let _ = fs::remove_file(assets_dir.join(&asset_id));
         let _ = fs::remove_file(assets_dir.join(format!("{asset_id}.mime")));
     }
@@ -1247,6 +1295,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 data_base64: payload.clone(),
                 filename: Some("clip.png".into()),
+                pinned: false,
             })
             .await
             .unwrap();
@@ -1255,6 +1304,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 data_base64: payload,
                 filename: None,
+                pinned: false,
             })
             .await
             .unwrap();
@@ -1270,7 +1320,10 @@ mod tests {
         fs::write(&dropped, b"fake-png-bytes").unwrap();
         let file_uri = format!("file://{}", dropped.to_string_lossy().replace(' ', "%20"));
         let imported = store
-            .import_asset(ImportAssetInput { path: file_uri })
+            .import_asset(ImportAssetInput {
+                path: file_uri,
+                pinned: false,
+            })
             .await
             .unwrap();
         assert_eq!(imported.id, a1.id);
@@ -1278,7 +1331,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_note_gcs_only_unreferenced_assets() {
+    async fn delete_note_gcs_only_unreferenced_unpinned_assets() {
         let tmp = tempfile::tempdir().unwrap();
         let notes_dir = tmp.path().join("notes");
         let store = test_store(&notes_dir);
@@ -1288,6 +1341,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 data_base64: base64::engine::general_purpose::STANDARD.encode(b"only-in-a"),
                 filename: Some("a.png".into()),
+                pinned: false,
             })
             .await
             .unwrap();
@@ -1296,6 +1350,7 @@ mod tests {
                 mime_type: "image/png".into(),
                 data_base64: base64::engine::general_purpose::STANDARD.encode(b"shared-ab"),
                 filename: Some("shared.png".into()),
+                pinned: false,
             })
             .await
             .unwrap();
@@ -1304,15 +1359,40 @@ mod tests {
                 mime_type: "image/png".into(),
                 data_base64: base64::engine::general_purpose::STANDARD.encode(b"in-flight"),
                 filename: Some("inflight.png".into()),
+                pinned: false,
             })
             .await
             .unwrap();
+        // Same image inserted into a personal note first, then also into a workspace README (pinned).
+        let ws_bytes = base64::engine::general_purpose::STANDARD.encode(b"shared-with-readme");
+        let in_personal = store
+            .store_asset(StoreAssetInput {
+                mime_type: "image/png".into(),
+                data_base64: ws_bytes.clone(),
+                filename: Some("diagram.png".into()),
+                pinned: false,
+            })
+            .await
+            .unwrap();
+        let in_workspace = store
+            .store_asset(StoreAssetInput {
+                mime_type: "image/png".into(),
+                data_base64: ws_bytes,
+                filename: Some("diagram.png".into()),
+                pinned: true,
+            })
+            .await
+            .unwrap();
+        assert_eq!(in_personal.id, in_workspace.id);
 
         store
             .create(CreateInput {
                 id: Some("note-a".into()),
                 title: Some("Note A".into()),
-                content: Some(format!("![a]({})\n![s]({})", only_a.uri, shared.uri)),
+                content: Some(format!(
+                    "![a]({})\n![s]({})\n![w]({})",
+                    only_a.uri, shared.uri, in_personal.uri
+                )),
             })
             .await
             .unwrap();
@@ -1327,7 +1407,7 @@ mod tests {
 
         assert!(store.delete("note-a").await.unwrap().deleted);
 
-        // Unreferenced asset from note-a + its .mime sidecar are reclaimed.
+        // Unreferenced personal-only asset + its .mime sidecar are reclaimed.
         assert!(!notes_dir.join("assets").join(&only_a.id).exists());
         assert!(
             !notes_dir
@@ -1335,9 +1415,48 @@ mod tests {
                 .join(format!("{}.mime", only_a.id))
                 .exists()
         );
-        // Shared asset referenced by note-b survives intact.
+        // Shared personal asset survives intact.
         assert!(notes_dir.join("assets").join(&shared.id).exists());
-        // Unrelated in-flight asset not referenced by note-a is untouched.
+        // Unrelated in-flight asset is untouched.
         assert!(notes_dir.join("assets").join(&unrelated.id).exists());
+        // Workspace-pinned asset survives even after the only personal note referencing it is deleted.
+        assert!(notes_dir.join("assets").join(&in_workspace.id).exists());
+    }
+
+    #[test]
+    fn migrate_legacy_dir_moves_once_without_overwriting() {
+        let tmp = tempfile::tempdir().unwrap();
+        let legacy = tmp.path().join("notes");
+        let target = tmp.path().join("plugin-data").join("abc123");
+        fs::create_dir_all(legacy.join("assets")).unwrap();
+        fs::write(
+            legacy.join("n-1.md"),
+            "# Old Note
+",
+        )
+        .unwrap();
+
+        migrate_legacy_dir_once(&legacy, &target).unwrap();
+        assert!(!legacy.exists());
+        assert_eq!(
+            fs::read_to_string(target.join("n-1.md")).unwrap(),
+            "# Old Note
+"
+        );
+
+        // Subsequent runs when target already exists never clobber it.
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(
+            legacy.join("n-1.md"),
+            "# Stale
+",
+        )
+        .unwrap();
+        migrate_legacy_dir_once(&legacy, &target).unwrap();
+        assert_eq!(
+            fs::read_to_string(target.join("n-1.md")).unwrap(),
+            "# Old Note
+"
+        );
     }
 }

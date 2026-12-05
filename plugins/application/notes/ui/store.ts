@@ -116,13 +116,14 @@ function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
  * Notes are durable UTF-8 `.md` files on the Host state root, visible to Agents via
  * NoteList/NoteRead/NoteCreate/NoteEdit and synced live via `watch`.
  */
+export const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)(\?.*)?$/i;
+
 export function createPersonalNotesStore(host: Host) {
   const notes = signal<readonly PersonalNote[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
   const assetDataUriCache = new Map<string, string>();
   const assetPlaybackUrlCache = new Map<string, string>();
-  const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|ogv)$/i;
   const watchers = new Set<(event: NotesWatchEvent) => void>();
   let watchSub: Awaited<ReturnType<Host['subscribe']>> | null = null;
   let watchStarted = false;
@@ -259,11 +260,13 @@ export function createPersonalNotesStore(host: Host) {
     mimeType: string,
     dataBase64: string,
     filename?: string,
+    pinned?: boolean,
   ): Promise<NotesStoreAssetOutput> => {
     const attempt = await host.settingsMutation('notes', 'storeAsset', {
       mimeType,
       dataBase64,
       ...(filename ? { filename } : {}),
+      ...(pinned ? { pinned: true } : {}),
     });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out) throw new Error('Unable to store note asset on Host.');
@@ -276,8 +279,11 @@ export function createPersonalNotesStore(host: Host) {
     return out;
   };
 
-  const importAsset = async (path: string): Promise<NotesStoreAssetOutput> => {
-    const attempt = await host.settingsMutation('notes', 'importAsset', { path });
+  const importAsset = async (path: string, pinned?: boolean): Promise<NotesStoreAssetOutput> => {
+    const attempt = await host.settingsMutation('notes', 'importAsset', {
+      path,
+      ...(pinned ? { pinned: true } : {}),
+    });
     const out = unwrapMutationReply<NotesStoreAssetOutput>(attempt);
     if (!out?.uri) throw new Error('Unable to import dropped media asset into Host.');
     if (out.playbackUrl) {

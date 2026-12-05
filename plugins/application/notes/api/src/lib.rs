@@ -168,6 +168,10 @@ pub struct StoreAssetInput {
     pub data_base64: String,
     #[serde(default)]
     pub filename: Option<String>,
+    /// When true (e.g. inserted into a workspace Markdown file outside the plugin
+    /// directory), marks the asset as pinned so deleting a personal note never GCs it.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -176,6 +180,10 @@ pub struct StoreAssetInput {
 pub struct ImportAssetInput {
     /// Local file path or file:// URI dropped by the user into a note.
     pub path: String,
+    /// When true (e.g. inserted into a workspace Markdown file outside the plugin
+    /// directory), marks the asset as pinned so deleting a personal note never GCs it.
+    #[serde(default)]
+    pub pinned: bool,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

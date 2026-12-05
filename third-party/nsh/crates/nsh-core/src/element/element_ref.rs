@@ -533,8 +533,9 @@ impl ElementRef {
         self.send(Command::Seek(seconds));
     }
 
-    /// Captures a PNG frame from a video (at `time` seconds when given,
-    /// else the current playback position). Replies with [`EventKind::FrameCapture`].
+    /// Captures a PNG frame from a video (decodes at `time` seconds on
+    /// macOS/iOS/Web, or captures the currently decoded frame on
+    /// Windows/Linux/Android). Replies with [`EventKind::FrameCapture`].
     pub fn capture_frame(&self, request: impl Into<String>, time: Option<f64>) {
         self.send(Command::CaptureFrame {
             request: request.into(),
