@@ -154,6 +154,7 @@ export interface LoadedDoc {
   lastSavedDocJson: string;
   save: SaveState;
   error: string | null;
+  inflightSave: { readonly editVersion: number; readonly markdown: string } | null;
   pendingExternalLoad: symbol | null;
   stopWatch: () => void;
 }
@@ -261,6 +262,19 @@ export function createNotesDocSession(options: {
       return;
     }
     const localMd = serializeCurrentMarkdown(doc);
+    // Own in-flight save echoed via watch after user already typed/undid newer edits:
+    // advance base version without clobbering or raising a spurious conflict on newer local edits.
+    if (
+      doc.inflightSave &&
+      nextText.trimEnd() === doc.inflightSave.markdown.trimEnd() &&
+      nextText.trimEnd() !== localMd.trimEnd()
+    ) {
+      doc.pendingExternalLoad = null;
+      doc.version = nextVersion;
+      doc.diskText = nextText;
+      emit();
+      return;
+    }
     if (nextText.trimEnd() === localMd.trimEnd()) {
       doc.pendingExternalLoad = null;
       doc.version = nextVersion;
@@ -332,6 +346,8 @@ export function createNotesDocSession(options: {
     const text = serializeCurrentMarkdown(doc);
     const expectedVersion = doc.version;
     const vault = backend.vault();
+    const inflight = { editVersion: savingVersion, markdown: text };
+    doc.inflightSave = inflight;
 
     const recordFailedDraft = (hasConflict: boolean, errorMsg: string | null) => {
       vault.save(doc.docKey, {
@@ -348,6 +364,8 @@ export function createNotesDocSession(options: {
         doc.target.kind === 'personal'
           ? await backend.savePersonal(doc.target.id, text, expectedVersion)
           : await backend.saveWorkspace(doc.target.target, text, expectedVersion);
+
+      if (doc.inflightSave === inflight) doc.inflightSave = null;
 
       if (result.kind === 'saved') {
         vault.clear(doc.docKey, savingVersion);
@@ -394,6 +412,7 @@ export function createNotesDocSession(options: {
       }
       return false;
     } catch (reason) {
+      if (doc.inflightSave === inflight) doc.inflightSave = null;
       const msg =
         reason instanceof Error
           ? reason.message
@@ -468,6 +487,7 @@ export function createNotesDocSession(options: {
       lastSavedDocJson: restoreDraft ? '' : loaded.docJson,
       save,
       error: docError,
+      inflightSave: null,
       pendingExternalLoad: null,
       stopWatch: () => undefined,
     };
@@ -481,7 +501,10 @@ export function createNotesDocSession(options: {
         () => alive && current === nextDoc,
         (extText, extVersion) => {
           if (!alive || current !== nextDoc) return;
-          if (extVersion === nextDoc.version) return;
+          if (extVersion === nextDoc.version) {
+            nextDoc.pendingExternalLoad = null;
+            return;
+          }
           applyExternalUpdate(nextDoc, extText, extVersion);
         },
       );
@@ -647,10 +670,16 @@ export function createNotesDocSession(options: {
   const handlePersonalWatchChanged = (id: string, revision: string) => {
     const doc = current;
     if (!alive || !doc || doc.target.kind !== 'personal' || doc.target.id !== id) return;
-    if (revision === doc.version) return;
+    if (revision === doc.version) {
+      doc.pendingExternalLoad = null;
+      return;
+    }
     void backend.readPersonal(id).then((fresh) => {
       if (!alive || current !== doc || !fresh) return;
-      if (fresh.revision === doc.version) return;
+      if (fresh.revision === doc.version) {
+        doc.pendingExternalLoad = null;
+        return;
+      }
       applyExternalUpdate(doc, fresh.content, fresh.revision);
     });
   };
@@ -724,7 +753,7 @@ export function createNotesDocSession(options: {
   const markEditorUpdated = (currentDocJson: string) => {
     const doc = current;
     if (!alive || !doc || opening !== null) return;
-    if (currentDocJson === doc.lastSavedDocJson) {
+    if (currentDocJson === doc.lastSavedDocJson && !doc.inflightSave) {
       if (doc.save.kind === 'dirty') {
         const v = backend.vault().nextVersion();
         doc.save = { kind: 'clean' };

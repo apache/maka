@@ -530,12 +530,12 @@ test('watch Deleted cancels an in-flight open of that note; watch echo before sa
   assert.equal(h2.session.current?.target.id, 'b');
 });
 
-test('undoing back to pre-save text while save RPC is in flight stays dirty instead of losing the undo', async () => {
+test('undoing back to pre-save text while save RPC + watch echo are in flight preserves the undo', async () => {
   const saveGate = deferred();
   const h = makeHarness({
     savePersonal: async (id, content) => {
-      await saveGate.promise;
       h.personal.set(id, { id, content, revision: 'rA2' });
+      await saveGate.promise;
       return { kind: 'saved', version: 'rA2', diskText: content };
     },
   });
@@ -544,19 +544,25 @@ test('undoing back to pre-save text while save RPC is in flight stays dirty inst
   h.session.markEditorUpdated(h.editor.getDocJson());
 
   const switchToB = h.session.openPersonal('b');
-  // While save of '# Edited A' is in flight, user undoes back to '# Note A'.
+  // User undoes back to '# Note A' while save of '# Edited A' is in flight.
   h.editor.setBody('# Note A');
   h.session.markEditorUpdated(h.editor.getDocJson());
-  assert.equal(h.session.current?.save.kind, 'clean');
+  assert.equal(h.session.current?.save.kind, 'dirty');
+
+  // Watch echo for '# Edited A' arrives BEFORE RPC resolves: must NOT overwrite the user's undo!
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# Note A');
 
   saveGate.resolve();
   assert.equal(await switchToB, false);
   assert.equal(h.session.current?.target.id, 'a');
   assert.equal(h.session.current?.save.kind, 'dirty');
   assert.equal(h.editor.body, '# Note A');
+  h.session.dispose();
 });
 
-test('out-of-order external updates (slow r2 then fast r3) never let stale r2 overwrite r3', async () => {
+test('out-of-order external updates (slow r2 then fast r3 or revert back to r1) drop stale r2', async () => {
   const gateR2 = deferred();
   const editor = makeFakeEditor({
     beforeLoad: async (md) => {
@@ -566,18 +572,35 @@ test('out-of-order external updates (slow r2 then fast r3) never let stale r2 ov
   const h = makeHarness({ editor });
   await h.session.openPersonal('a');
 
+  // Case 1: r2 slow, then Host reverts back to r1 (same SHA-256 revision rA1) -> cancels r2!
   h.personal.set('a', { id: 'a', content: '# External r2', revision: 'rA2' });
   h.session.handlePersonalWatchChanged('a', 'rA2');
   await new Promise((r) => setTimeout(r, 0));
 
-  h.personal.set('a', { id: 'a', content: '# External r3', revision: 'rA3' });
-  h.session.handlePersonalWatchChanged('a', 'rA3');
-  await new Promise((r) => setTimeout(r, 0));
-  assert.equal(h.editor.body, '# External r3');
-  assert.equal(h.session.current?.version, 'rA3');
-
+  h.personal.set('a', { id: 'a', content: '# Note A', revision: 'rA1' });
+  h.session.handlePersonalWatchChanged('a', 'rA1');
   gateR2.resolve();
   await new Promise((r) => setTimeout(r, 0));
-  assert.equal(h.editor.body, '# External r3');
-  assert.equal(h.session.current?.version, 'rA3');
+  assert.equal(h.editor.body, '# Note A');
+  assert.equal(h.session.current?.version, 'rA1');
+
+  // Case 2: slow r2 then fast r3 -> r3 wins and stale r2 is dropped!
+  const gateR2b = deferred();
+  const editor2 = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# External r2') await gateR2b.promise;
+    },
+  });
+  const h2 = makeHarness({ editor: editor2 });
+  await h2.session.openPersonal('a');
+  h2.personal.set('a', { id: 'a', content: '# External r2', revision: 'rA2' });
+  h2.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  h2.personal.set('a', { id: 'a', content: '# External r3', revision: 'rA3' });
+  h2.session.handlePersonalWatchChanged('a', 'rA3');
+  await new Promise((r) => setTimeout(r, 0));
+  gateR2b.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h2.editor.body, '# External r3');
+  assert.equal(h2.session.current?.version, 'rA3');
 });
