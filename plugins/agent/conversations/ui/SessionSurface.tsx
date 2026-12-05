@@ -287,6 +287,10 @@ const accessOfSandboxMode = {
   SettingsAssistantPreferences['defaultSandboxMode'],
   AgentWorkspaceAccess
 >;
+function isExternalBackend(backend: ModelBackend | null | undefined): boolean {
+  return backend?.kind === 'executor' && backend.selection.executor === 'external';
+}
+
 function clipAccessByRole(
   access: AgentWorkspaceAccess | null,
   role: RoleSummary | null,
@@ -1533,7 +1537,8 @@ export function createConversationUi(
               id = result.session.id as string;
             }
             requireUnchangedDraft();
-            if (reusingSession || access !== null || requests !== null) {
+            const effectiveAccess = isExternalBackend(backend) ? null : access;
+            if (reusingSession || effectiveAccess !== null || requests !== null) {
               if (
                 !controlsKnown() ||
                 controls().some(
@@ -1546,7 +1551,7 @@ export function createConversationUi(
               });
               const session = observed.session;
               const settings = {
-                access: access ?? session.permissions.access,
+                access: effectiveAccess ?? session.permissions.access,
                 requestPermissions: requests ?? session.permissions.requestPermissions,
               };
               const permissionsChanged =
@@ -2024,9 +2029,10 @@ export function createConversationUi(
           id = result.session.id as string;
         }
         requireOwner();
+        const effectiveAccess = isExternalBackend(backend) ? null : access;
         const session = (await host.query('agent', 'observe', { sessionId: id })).session;
         const settings = {
-          access: access ?? session.permissions.access,
+          access: effectiveAccess ?? session.permissions.access,
           requestPermissions: requests ?? session.permissions.requestPermissions,
         };
         if (
@@ -3828,9 +3834,11 @@ export function createConversationUi(
                             patch.modelChosen = true;
                             patch.rememberedModel = false;
                           }
-                          const clippedAccess = clipAccessByRole(draftAccess(), role);
-                          if (clippedAccess !== null && clippedAccess !== draftAccess()) {
-                            patch.access = clippedAccess;
+                          if (!isExternalBackend(patch.backend ?? pendingBackend())) {
+                            const clippedAccess = clipAccessByRole(draftAccess(), role);
+                            if (clippedAccess !== null && clippedAccess !== draftAccess()) {
+                              patch.access = clippedAccess;
+                            }
                           }
                           updatePending(patch);
                           if (role.backendDisplay?.backend) void pendingModel.refreshModel();
@@ -3840,7 +3848,9 @@ export function createConversationUi(
                           updatePending({ role: null });
                         }}
                         createFromCurrent={() => {
-                          const currentAccess = draftAccess();
+                          const currentAccess = isExternalBackend(pendingBackend())
+                            ? null
+                            : draftAccess();
                           stageRoleNavigation({
                             kind: 'create',
                             prefill: {

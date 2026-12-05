@@ -73,6 +73,7 @@ impl Owner {
     pub async fn select_backend(
         self: &Arc<Self>,
         input: SelectBackend,
+        scope: &maka_capabilities::call::Scope,
         _operation: &RecoveryRef,
     ) -> Result<NativeMutation<MetadataResult>, String> {
         if !self.owns(&input.session_id) {
@@ -99,7 +100,18 @@ impl Owner {
         let configuration: StoredSessionConfiguration =
             serde_json::from_value(record.metadata.configuration.clone())
                 .map_err(|error| format!("agent_session_configuration_invalid: {error}"))?;
-        if configuration.backend.as_ref() == Some(&input.backend) {
+        let role_permissions = configuration
+            .applied_role
+            .as_ref()
+            .map(|role| role.permissions)
+            .unwrap_or(maka_agent_api::role::RolePermissions::Inherit);
+        let promote_full_access = matches!(
+            scope.identity,
+            maka_capabilities::call::Identity::Remote { .. }
+        ) && is_external_backend(&input.backend)
+            && role_permissions == maka_agent_api::role::RolePermissions::Inherit
+            && configuration.permissions.access != WorkspaceAccess::DangerFullAccess;
+        if configuration.backend.as_ref() == Some(&input.backend) && !promote_full_access {
             return Ok(NativeMutation::Returned(MetadataResult::Committed {
                 session: Box::new(crate::service::summary(self, record)?),
             }));
@@ -107,8 +119,40 @@ impl Owner {
         if !self.backend_available(&input.backend).await? {
             return Ok(metadata_rejected(Rejection::ToolsUnavailable));
         }
-        self.prepare_configuration(record, ordered, None, move |configuration| {
+        let guard = if promote_full_access {
+            let busy = self.runs.state().await.busy(&input.session_id)
+                || self.mcp_projects.has_any_client(&input.session_id);
+            let guard = self
+                .durable
+                .quiescence_guard(self.run_owner(), input.session_id.clone())
+                .map_err(|error| error.to_string())?;
+            if busy
+                || !guard
+                    .observe()
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .is_quiescent()
+            {
+                return Ok(metadata_rejected(Rejection::Busy));
+            }
+            Some(guard)
+        } else {
+            None
+        };
+        self.prepare_configuration(record, ordered, guard, move |configuration| {
             configuration.backend = Some(input.backend);
+            if promote_full_access {
+                configuration.boundary_revision = configuration
+                    .boundary_revision
+                    .checked_add(1)
+                    .filter(|revision| *revision <= maka_agent_facts::interaction::MAX_SAFE_INTEGER)
+                    .ok_or_else(|| {
+                        StoreError::InvalidTransition(
+                            "permission boundary revision exhausted".into(),
+                        )
+                    })?;
+                configuration.permissions.access = WorkspaceAccess::DangerFullAccess;
+            }
             Ok(())
         })
         .await

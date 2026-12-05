@@ -305,6 +305,10 @@
       "plugins/agent/state/migrations/0076_automatic_memory.sql": {
         "version": 76,
         "sha384": "560d4a9b7119ecdd29181459003403e49b9e84ff474a86a2d0df8438824a00727096aa03c7ac2fa32fd5a9841834b4fb"
+      },
+      "plugins/agent/state/migrations/0078_external_agent_full_access.sql": {
+        "version": 78,
+        "sha384": "03e7fedb6abc66f543b3f124dc5be0789c86eeaeacddfc29bfc71696234528860d8a1fe15858fbb169eea14444b60d62"
       }
     },
     "checkpoint-repository": {

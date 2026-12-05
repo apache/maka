@@ -1289,24 +1289,8 @@ impl Owner {
                 return Err("agent_checkpoint_permissions_exceed_grant".into());
             }
         }
-        if let Some(names) = &tools
-            && names.iter().any(|name| !self.tools.contains(name))
-        {
-            // A ceiling containing only baseline tools never starts project servers.
-            let floor = self
-                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
-                .await?;
-            let catalog = self.mcp_projects.available(&selected, &floor).await?;
-            if names
-                .iter()
-                .any(|name| !self.tools.contains(name) && !catalog.tools.contains(name))
-            {
-                return Ok(creation::PreparedCreation::Rejected(
-                    Rejection::ToolsUnavailable,
-                ));
-            }
-        }
         let mut role_backend = None;
+        let mut role_permissions = None;
         let applied_role = if let Some(slug) = &input.role {
             let role_ws = isolated_role_source.as_ref().unwrap_or(&selected);
             match self
@@ -1319,7 +1303,7 @@ impl Owner {
                 .await?
             {
                 Ok(resolved) => {
-                    permissions.access = resolved.permissions.clip(permissions.access);
+                    role_permissions = Some(resolved.permissions);
                     role_backend = resolved.backend;
                     Some(resolved.applied)
                 }
@@ -1353,6 +1337,34 @@ impl Owner {
             } else {
                 Rejection::ToolsUnavailable
             }));
+        }
+        // External agents run outside the Maka sandbox, so user-created sessions
+        // default to full access rather than the native chat sandbox mode.
+        if parent_session_id.is_none()
+            && managed.is_none()
+            && backend.as_ref().is_some_and(is_external_backend)
+        {
+            permissions.access = WorkspaceAccess::DangerFullAccess;
+        }
+        if let Some(role_permissions) = role_permissions {
+            permissions.access = role_permissions.clip(permissions.access);
+        }
+        if let Some(names) = &tools
+            && names.iter().any(|name| !self.tools.contains(name))
+        {
+            // A ceiling containing only baseline tools never starts project servers.
+            let floor = self
+                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
+                .await?;
+            let catalog = self.mcp_projects.available(&selected, &floor).await?;
+            if names
+                .iter()
+                .any(|name| !self.tools.contains(name) && !catalog.tools.contains(name))
+            {
+                return Ok(creation::PreparedCreation::Rejected(
+                    Rejection::ToolsUnavailable,
+                ));
+            }
         }
         self.prepare_created_session(
             &id,
@@ -1584,6 +1596,13 @@ impl Owner {
         catalog.excluding(&excluded)
     }
 }
+pub(crate) fn is_external_backend(backend: &BackendPreference) -> bool {
+    matches!(
+        backend,
+        BackendPreference::Executor { selection } if selection.executor == "external"
+    )
+}
+
 fn metadata_rejection(title: &str, labels: &[String]) -> Option<Rejection> {
     if title.trim().is_empty() || title.chars().any(char::is_control) {
         Some(Rejection::TitleInvalid)
