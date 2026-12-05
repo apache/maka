@@ -161,6 +161,7 @@ export function createStorageSettings(
 
   cleanup(() => {
     alive = false;
+    ++overviewSeq;
     if (searchTimer) clearTimeout(searchTimer);
   });
 
@@ -176,6 +177,23 @@ export function createStorageSettings(
         error.set('');
         loading.set(false);
       });
+      if (result.details.dbstatPending && active()) {
+        // Await the single in-flight backend dbstat completion signal once (zero polling).
+        try {
+          const settled = await host.query('settings', 'storageOverview', {
+            waitForDbstat: true,
+          });
+          if (!alive || seq !== overviewSeq || !active()) return;
+          batch(() => {
+            overview.set(settled);
+            error.set('');
+            loading.set(false);
+          });
+        } catch (reason) {
+          if (!alive || seq !== overviewSeq || !active()) return;
+          error.set(errorText(reason, 'Could not read or update settings.'));
+        }
+      }
     } catch (reason) {
       if (!alive || seq !== overviewSeq) return;
       batch(() => {
@@ -672,6 +690,7 @@ export function createStorageSettings(
       void refreshActiveView(Boolean(overview()));
     },
     deactivate() {
+      ++overviewSeq;
       hoveredCategory.set(null);
     },
     refresh() {

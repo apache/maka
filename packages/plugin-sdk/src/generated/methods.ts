@@ -6733,7 +6733,9 @@ export interface ServiceMethods {
     };
     storageOverview: {
       mode: 'query';
-      input: {};
+      input: {
+        waitForDbstat?: boolean;
+      };
       output: {
         stateRootPath: string;
         totalBytes: number;
@@ -9514,6 +9516,7 @@ export interface SettingsStorageOverviewOutput_SettingsStorageOverviewDetails {
   databaseFreelistBytes: number;
   pendingContentReleases: number;
   dbstatAvailable: boolean;
+  dbstatPending: boolean;
   configBytes: number;
   clientStateBytes: number;
   updatesCacheBytes: number;

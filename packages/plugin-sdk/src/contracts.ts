@@ -85190,6 +85190,12 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'SettingsStorageOverviewRead',
             type: 'object',
+            properties: {
+              waitForDbstat: {
+                type: 'boolean',
+                default: false,
+              },
+            },
             additionalProperties: false,
           },
           output: {
@@ -85336,6 +85342,9 @@ export const contracts: {
                   dbstatAvailable: {
                     type: 'boolean',
                   },
+                  dbstatPending: {
+                    type: 'boolean',
+                  },
                   configBytes: {
                     type: 'integer',
                     format: 'uint64',
@@ -85401,6 +85410,7 @@ export const contracts: {
                   'databaseFreelistBytes',
                   'pendingContentReleases',
                   'dbstatAvailable',
+                  'dbstatPending',
                   'configBytes',
                   'clientStateBytes',
                   'updatesCacheBytes',

@@ -317,7 +317,7 @@ impl Handler for Settings {
                 }
                 "network" => super::network::read(&store, &log, input).await,
                 "updateNetwork" => super::network::update(&store, input, context).await,
-                "storageOverview" => super::storage::overview(&log, input).await,
+                "storageOverview" => super::storage::overview_arc(&log, input).await,
                 "storageSessions" => super::storage::sessions(&log, input).await,
                 "storageArchivedSessions" => super::storage::archived_sessions(&log, input).await,
                 "storageWorktrees" => super::storage::worktrees(&log, input).await,
