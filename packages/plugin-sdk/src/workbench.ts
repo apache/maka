@@ -31,6 +31,13 @@ import type {
   UiRoot,
   UiTarget,
 } from './generated/runtime.js';
+import type {
+  StageOpenOptions,
+  StageSearchContext,
+  StageSearchItem,
+  StageViewProps,
+  UiStageImplementation,
+} from './stage.js';
 
 export interface UiSubscription<T = unknown> {
   next(): Promise<T | null>;
@@ -97,7 +104,7 @@ export interface UiContext<Host = UiHost, Element = unknown> {
   readonly restored: unknown;
   locale(): string;
   asset(path: string): string;
-  openPanel(id: string, input?: unknown): void;
+  openStage(id: string, options?: StageOpenOptions): void;
 }
 
 export interface UiCommandContext {
@@ -155,10 +162,11 @@ export interface UiViewImplementation<Input = unknown, Element = unknown> {
   render(props: UiEmbeddedViewProps<Input, Element>): Element;
 }
 
-export interface UiContributionProps {
+export interface UiContributionProps<Element = unknown> {
   readonly sessionId: string | null;
   readonly input?: unknown;
   readonly tool?: Omit<UiToolProps, 'context'>;
+  readonly stage?: Omit<StageViewProps<unknown, Element>, 'context' | 'runtime'>;
 }
 
 export interface UiViewRenderOptions<Element = unknown> {
@@ -179,7 +187,8 @@ export interface UiRuntime<Element = unknown> {
   root(): UiRootSelection | null;
   ready(): boolean;
   contributions(): readonly UiContributionRef[];
-  panels(): readonly UiContributionRef[];
+  stages(): readonly UiContributionRef[];
+  stageForScheme(scheme: string): UiContributionRef | undefined;
   settings(): readonly UiContributionRef[];
   settingsSearch?(page: UiContributionRef): readonly SettingsSearchItem[];
   renderer(presentation: string | null | undefined): UiContributionRef | undefined;
@@ -190,15 +199,27 @@ export interface UiRuntime<Element = unknown> {
     input: Input,
     options?: UiViewRenderOptions<Element>,
   ): Element;
-  render(contribution: UiContributionRef, props: UiContributionProps): Element;
-  openPanel(target: UiTarget, input?: unknown): void;
+  renderStage(
+    contribution: UiContributionRef,
+    props: Omit<StageViewProps<unknown, Element>, 'context' | 'runtime'>,
+  ): Element;
+  searchStage(
+    contribution: UiContributionRef,
+    query: string,
+    ctx: StageSearchContext,
+  ): Promise<readonly StageSearchItem[]>;
+  render(contribution: UiContributionRef, props: UiContributionProps<Element>): Element;
+  openStage(target: UiTarget, options?: StageOpenOptions): void;
+  openStageUri(uri: string, sessionId?: string | null): boolean;
   commandEnabled(contribution: UiContributionRef, context: UiCommandContext): boolean;
   invoke(
     contribution: UiContributionRef,
     context: UiCommandContext,
     current?: () => boolean,
   ): Promise<boolean>;
-  handlePanels(handler: (contribution: UiContributionRef, input?: unknown) => void): () => void;
+  handleStages(
+    handler: (contribution: UiContributionRef, options?: StageOpenOptions) => void,
+  ): () => void;
   locale(): string;
   setLocale(locale: string): void;
   reloading(): boolean;
@@ -227,7 +248,7 @@ export type UiImplementation<Element = unknown> =
       search?(): readonly SettingsSearchItem[];
       render(props: UiViewProps<Element>): Element;
     }
-  | { kind: 'panel'; render(props: UiViewProps<Element>): Element }
+  | UiStageImplementation<unknown, Element>
   | { kind: 'tool_renderer'; render(props: UiToolProps): Element };
 
 export type UiExports<Element = unknown> = Readonly<Record<string, UiImplementation<Element>>>;

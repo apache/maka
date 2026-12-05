@@ -128,8 +128,20 @@ pub enum UiContribution {
     View {
         contract: String,
     },
-    Panel {
+    Stage {
         title: UiText,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        icon: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        shortcut: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        order: Option<i32>,
+        #[serde(default)]
+        singleton: bool,
+        #[serde(default)]
+        launchpad: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        schemes: Vec<String>,
     },
     Command {
         title: UiText,
@@ -184,9 +196,13 @@ impl UiEntry {
                     }
                     &title.fallback
                 }
-                UiContribution::Panel { title } | UiContribution::Settings { title } => {
+                UiContribution::Stage { title, schemes, .. } => {
+                    for scheme in schemes {
+                        crate::name(scheme)?;
+                    }
                     &title.fallback
                 }
+                UiContribution::Settings { title } => &title.fallback,
                 UiContribution::ToolRenderer { presentation } => presentation,
             };
             if label.is_empty() {

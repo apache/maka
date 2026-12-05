@@ -433,11 +433,17 @@ fn ui_root_switch_and_ui_only_upgrade_preserve_host_work_but_host_upgrade_retire
                             ("app".into(), UiContribution::Root),
                             (
                                 "details".into(),
-                                UiContribution::Panel {
+                                UiContribution::Stage {
                                     title: UiText {
                                         fallback: "Details".into(),
                                         translations: BTreeMap::new(),
                                     },
+                                    icon: None,
+                                    shortcut: None,
+                                    order: None,
+                                    singleton: true,
+                                    launchpad: false,
+                                    schemes: Vec::new(),
                                 },
                             ),
                         ]),

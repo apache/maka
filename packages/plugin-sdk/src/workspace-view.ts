@@ -22,6 +22,7 @@ import type {
   AgentToolImageRead,
   QuoteRef,
 } from './generated/runtime.js';
+import type { StageActiveContext } from './stage.js';
 import { defineUiViewContract } from './workbench.js';
 
 export interface WorkspaceFocusTarget {
@@ -85,6 +86,7 @@ export interface WorkspaceViewHandle extends WorkspaceActions {
   close(): void;
   focused(): boolean;
   modalSuppressed(): boolean;
+  activeContext?(): StageActiveContext | null;
 }
 
 export interface WorkspaceViewInput {

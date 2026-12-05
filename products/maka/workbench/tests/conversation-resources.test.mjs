@@ -751,3 +751,91 @@ test('external file links open distinct read-only tabs with basename titles, anc
   assert.notEqual(secondTab.instance, firstTab.instance);
   assert.equal(resources.tabs().length, 2);
 });
+
+test('plugin stage contributions open as first-class tabs, route URIs, and unify plain .md files', async (t) => {
+  let stageHandler = null;
+  const notesContribution = {
+    key: 'notes-ui/notes',
+    id: 'notes',
+    instance: { instance: ['notes-ui'], path: ['notes-ui'] },
+    declaration: {
+      kind: 'stage',
+      title: { fallback: 'Notes', translations: {} },
+      icon: 'note',
+      singleton: false,
+      launchpad: true,
+      schemes: ['note'],
+    },
+  };
+  const fakeRuntime = {
+    locale: () => 'en',
+    stages: () => [notesContribution],
+    stageForScheme: (scheme) => (scheme === 'note' ? notesContribution : undefined),
+    handleStages: (handler) => {
+      stageHandler = handler;
+      return () => {
+        if (stageHandler === handler) stageHandler = null;
+      };
+    },
+  };
+
+  const sessions = signal(['A']);
+  const host = {
+    openLink: async () => null,
+    pathLabel: (path) => Buffer.from(path.bytesBase64, 'base64').toString('utf8'),
+    readFile: async () => ({
+      readFile: async () => ({ kind: 'text', version: '1', rows: { originalText: () => '' } }),
+      close: async () => {},
+    }),
+    subscribe: async () => ({ next: async () => null, close: async () => {} }),
+  };
+  const resources = createResources(host, {
+    runtime: fakeRuntime,
+    sessions,
+    blocked: () => false,
+    directory: () => '/tmp/repo',
+    report: (reason) => {
+      throw reason;
+    },
+  });
+  t.after(() => {
+    sessions.set([]);
+  });
+
+  // 1. Opening via runtime handleStages opens a first-class Stage tab
+  assert.ok(stageHandler);
+  stageHandler(notesContribution, {
+    tabKey: 'note://welcome',
+    params: { uri: 'note://welcome' },
+    sessionId: 'A',
+  });
+  assert.equal(resources.shown(), true);
+  assert.equal(resources.activeTab().kind, 'stage');
+  assert.equal(resources.activeTab().tabKey, 'note://welcome');
+
+  // 2. URI routing through openLink dispatches to matching Stage scheme & records nav history
+  await resources.openLink('A', 'note://spec-1', () => false);
+  assert.equal(resources.activeTab().kind, 'stage');
+  assert.equal(resources.activeTab().tabKey, 'note://spec-1');
+  assert.equal(resources.canGoBack(), true);
+  resources.goBack();
+  assert.equal(resources.activeTab().tabKey, 'note://welcome');
+
+  // 3. Plain workspace .md files unify into Notes Stage editor; anchored/raw stay in file source view
+  const mdPath = { bytesBase64: Buffer.from('docs/design.md').toString('base64') };
+  resources.openFile({ sessionId: 'A', path: mdPath, parent: null, title: 'docs/design.md' });
+  assert.equal(resources.activeTab().kind, 'stage');
+  assert.equal(resources.activeTab().params().kind, 'workspace-markdown');
+
+  resources.openFileRaw({ sessionId: 'A', path: mdPath, parent: null, title: 'docs/design.md' });
+  assert.equal(resources.activeTab().kind, 'file');
+
+  resources.openFile({
+    sessionId: 'A',
+    path: mdPath,
+    parent: null,
+    title: 'docs/design.md',
+    anchor: { line: 10 },
+  });
+  assert.equal(resources.activeTab().kind, 'file');
+});

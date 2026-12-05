@@ -93219,10 +93219,34 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'panel',
+                        const: 'stage',
                       },
                       title: {
                         $ref: '#/$defs/UiText',
+                      },
+                      icon: {
+                        type: ['string', 'null'],
+                      },
+                      shortcut: {
+                        type: ['string', 'null'],
+                      },
+                      order: {
+                        type: ['integer', 'null'],
+                        format: 'int32',
+                      },
+                      singleton: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      launchpad: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      schemes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
                       },
                     },
                     additionalProperties: false,
