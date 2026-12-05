@@ -47,6 +47,9 @@ pub struct Binding {
 }
 
 impl Binding {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
     pub fn directory(&self) -> &Path {
         &self.directory
     }

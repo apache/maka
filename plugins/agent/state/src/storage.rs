@@ -89,22 +89,6 @@ pub struct WorktreeUsageReport {
     /// All live (non-permanently-removed) sessions referencing each worktree dir ID,
     /// including derived sessions that reused another session's workspace binding.
     pub dir_live_sessions: HashMap<String, Vec<WorktreeSessionUser>>,
-    /// True when any session creation or Host operation is currently unsettled.
-    pub has_in_flight_creation: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct AgentStorageFingerprint {
-    pub contents_count: i64,
-    pub contents_max_id: i64,
-    pub sessions_count: i64,
-    pub sessions_rev_sum: i64,
-    pub sessions_max_updated: i64,
-    pub retirements_count: i64,
-    pub live_runs_count: i64,
-    pub bindings_count: i64,
-    pub bindings_epoch_sum: i64,
-    pub artifacts_count: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -121,11 +105,6 @@ pub struct AgentStorageSummary {
 
 pub async fn inspect(data: &DataWriter) -> Result<AgentStorageSummary, StoreError> {
     data.query(InspectAgentStorage).await
-}
-
-/// Fast O(1) database state fingerprint for validating cached storage summaries across pagination/search.
-pub async fn fingerprint(data: &DataWriter) -> Result<AgentStorageFingerprint, StoreError> {
-    data.query(ReadAgentStorageFingerprint).await
 }
 
 /// Lightweight worktree usage & allocation query without scanning `contents` or session history.
@@ -173,51 +152,6 @@ impl Query for ListSessionLabels {
             map.insert(id, (title, archived));
         }
         Ok(map)
-    }
-}
-
-struct ReadAgentStorageFingerprint;
-impl Query for ReadAgentStorageFingerprint {
-    type Output = AgentStorageFingerprint;
-    fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
-        let (contents_count, contents_max_id): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM contents",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let (sessions_count, sessions_rev_sum, sessions_max_updated): (i64, i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(revision), 0), COALESCE(MAX(max(updated_at, catalog_activity_at)), 0)
-                 FROM session_control",
-                [],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )?;
-        let retirements_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM session_retirements", [], |r| r.get(0))?;
-        let live_runs_count: i64 = conn.query_row(
-            "SELECT COUNT(*) FROM agent_runs WHERE terminal IS NULL",
-            [],
-            |r| r.get(0),
-        )?;
-        let (bindings_count, bindings_epoch_sum): (i64, i64) = conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(metadata_epoch), 0) FROM workspace_bindings",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let artifacts_count: i64 =
-            conn.query_row("SELECT COUNT(*) FROM agent_artifacts", [], |r| r.get(0))?;
-        Ok(AgentStorageFingerprint {
-            contents_count,
-            contents_max_id,
-            sessions_count,
-            sessions_rev_sum,
-            sessions_max_updated,
-            retirements_count,
-            live_runs_count,
-            bindings_count,
-            bindings_epoch_sum,
-            artifacts_count,
-        })
     }
 }
 
@@ -719,16 +653,6 @@ fn load_worktree_usage(conn: &Connection) -> Result<WorktreeUsageReport, StoreEr
         }
     }
 
-    let has_in_flight_creation: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM session_creations WHERE ready = 0)
-             OR EXISTS(
-                 SELECT 1 FROM application_operations
-                 WHERE COALESCE(json_extract(outcome_json, '$.kind'), '') NOT IN ('returned', 'not_executed')
-             )",
-        [],
-        |row| row.get(0),
-    )?;
-
     let mut session_meta: HashMap<String, (String, bool, bool)> = HashMap::new();
     let mut dir_live_sessions: HashMap<String, Vec<WorktreeSessionUser>> = HashMap::new();
     {
@@ -825,6 +749,5 @@ fn load_worktree_usage(conn: &Connection) -> Result<WorktreeUsageReport, StoreEr
     Ok(WorktreeUsageReport {
         allocations,
         dir_live_sessions,
-        has_in_flight_creation,
     })
 }

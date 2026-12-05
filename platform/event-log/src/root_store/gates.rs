@@ -31,6 +31,7 @@ use tokio_util::sync::CancellationToken;
 pub(super) enum Key {
     Creation(String),
     CheckpointStorage,
+    Worktree(String),
     CheckpointLoad(String),
     // Session gates precede binding gates for operations that need both.
     Session(String),

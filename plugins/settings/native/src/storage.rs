@@ -20,8 +20,8 @@
 //! Host storage overview, drill-down inventories, and safe cleanup orchestration.
 
 use maka_agent_state::storage::{
-    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageFingerprint, AgentStorageSummary,
-    SessionStorageEntry, WorktreeAllocationRecord, WorktreeUsageReport,
+    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageSummary, SessionStorageEntry,
+    WorktreeAllocationRecord, WorktreeUsageReport,
 };
 use maka_event_log::{
     StoreError,
@@ -48,7 +48,7 @@ const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
 
 struct CachedAgentSummary {
     root_id: String,
-    fingerprint: AgentStorageFingerprint,
+    write_generation: u64,
     summary: Arc<AgentStorageSummary>,
 }
 
@@ -64,6 +64,8 @@ fn invalidate_agent_summary_cache() {
     }
 }
 
+/// Cache the sorted AgentStorageSummary keyed by RootStore's true O(1) monotonic
+/// write_generation counter (incremented on every committed SQLite write, zero table scans).
 async fn cached_agent_summary(
     log: &RootStore,
     writer: &DataWriter,
@@ -73,13 +75,11 @@ async fn cached_agent_summary(
         .map_err(|_| "settings_storage_unavailable")?
         .root_id()
         .to_owned();
-    let fp = maka_agent_state::storage::fingerprint(writer)
-        .await
-        .map_err(|_| "settings_storage_unavailable")?;
+    let gen_before = log.write_generation();
     if let Ok(guard) = summary_cache().lock()
         && let Some(entry) = guard.as_ref()
         && entry.root_id == root_id
-        && entry.fingerprint == fp
+        && entry.write_generation == gen_before
     {
         return Ok(entry.summary.clone());
     }
@@ -88,10 +88,13 @@ async fn cached_agent_summary(
             .await
             .map_err(|_| "settings_storage_unavailable")?,
     );
-    if let Ok(mut guard) = summary_cache().lock() {
+    // Only cache if no write committed while inspect() was running.
+    if log.write_generation() == gen_before
+        && let Ok(mut guard) = summary_cache().lock()
+    {
         *guard = Some(CachedAgentSummary {
             root_id,
-            fingerprint: fp,
+            write_generation: gen_before,
             summary: summary.clone(),
         });
     }
@@ -436,11 +439,14 @@ pub async fn overview(log: &RootStore, input: Value) -> Result<Value, String> {
         async { cached_agent_summary(log, &writer).await }
     )?;
 
+    let pinned_worktrees = collect_pinned_worktrees(log, &root_path).await;
     let root_for_fs = root_path.clone();
     let usage_for_fs = agent_summary.worktree_usage.clone();
-    let fs_scan = tokio::task::spawn_blocking(move || scan_filesystem(&root_for_fs, &usage_for_fs))
-        .await
-        .map_err(|_| "settings_storage_unavailable")?;
+    let fs_scan = tokio::task::spawn_blocking(move || {
+        scan_filesystem(&root_for_fs, &usage_for_fs, &pinned_worktrees)
+    })
+    .await
+    .map_err(|_| "settings_storage_unavailable")?;
 
     let overview = assemble_overview(
         &root_path,
@@ -565,10 +571,13 @@ pub async fn worktrees(log: &RootStore, input: Value) -> Result<Value, String> {
     let usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
         .await
         .map_err(|_| "settings_storage_unavailable")?;
+    let pinned_worktrees = collect_pinned_worktrees(log, &root_path).await;
 
-    let page = tokio::task::spawn_blocking(move || inspect_worktrees(&root_path, &usage))
-        .await
-        .map_err(|_| "settings_storage_unavailable")?;
+    let page = tokio::task::spawn_blocking(move || {
+        inspect_worktrees(&root_path, &usage, &pinned_worktrees)
+    })
+    .await
+    .map_err(|_| "settings_storage_unavailable")?;
 
     serde_json::to_value(page).map_err(|_| "settings_storage_encode_failed".into())
 }
@@ -683,10 +692,10 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                 let usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
                     .await
                     .map_err(|_| "settings_storage_cleanup_failed")?;
+                let pinned_worktrees = collect_pinned_worktrees(log, &root_path).await;
                 let root_clone = root_path.clone();
-                let usage_for_scan = usage.clone();
                 let page = tokio::task::spawn_blocking(move || {
-                    inspect_worktrees(&root_clone, &usage_for_scan)
+                    inspect_worktrees(&root_clone, &usage, &pinned_worktrees)
                 })
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
@@ -698,7 +707,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                     .map(|w| w.id)
                     .collect();
                 if !clean_ids.is_empty() {
-                    let wt_res = remove_worktrees(log, &root_path, &usage, &clean_ids, &[]).await?;
+                    let wt_res = remove_worktrees(log, &root_path, &clean_ids, &[]).await?;
                     reclaimed_bytes = reclaimed_bytes.saturating_add(wt_res.reclaimed_bytes);
                     removed_items = removed_items.saturating_add(wt_res.removed_items);
                     skipped_items = skipped_items.saturating_add(wt_res.skipped_items);
@@ -747,15 +756,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
         CleanupAction::RemoveWorktrees {
             ids,
             allow_dirty_ids,
-        } => {
-            let writer = log
-                .data_writer()
-                .map_err(|_| "settings_storage_cleanup_failed")?;
-            let usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
-                .await
-                .map_err(|_| "settings_storage_cleanup_failed")?;
-            remove_worktrees(log, &root_path, &usage, &ids, &allow_dirty_ids).await?
-        }
+        } => remove_worktrees(log, &root_path, &ids, &allow_dirty_ids).await?,
         CleanupAction::PurgeCheckpoints { session_ids } => {
             if log.is_shared_checkpoint_storage() {
                 return Err("settings_storage_shared_checkpoints_readonly".into());
@@ -815,7 +816,36 @@ struct FilesystemScan {
     plugin_data_dirs: BTreeMap<String, u64>,
 }
 
-fn scan_filesystem(root_path: &Path, usage: &WorktreeUsageReport) -> FilesystemScan {
+async fn collect_pinned_worktrees(log: &RootStore, root_path: &Path) -> HashSet<String> {
+    let wt_root = root_path.join("subagent-worktrees");
+    let dir_names = tokio::task::spawn_blocking(move || {
+        let mut names = Vec::new();
+        if let Ok(entries) = fs::read_dir(&wt_root) {
+            for entry in entries.flatten() {
+                if entry
+                    .path()
+                    .symlink_metadata()
+                    .is_ok_and(|meta| meta.file_type().is_dir())
+                {
+                    names.push(entry.file_name().to_string_lossy().into_owned());
+                }
+            }
+        }
+        names
+    })
+    .await
+    .unwrap_or_default();
+    dir_names
+        .into_iter()
+        .filter(|id| log.is_worktree_pinned(id))
+        .collect()
+}
+
+fn scan_filesystem(
+    root_path: &Path,
+    usage: &WorktreeUsageReport,
+    pinned_worktrees: &HashSet<String>,
+) -> FilesystemScan {
     let config_bytes = [
         "configuration-rust.sqlite",
         "configuration-rust.sqlite-wal",
@@ -849,7 +879,13 @@ fn scan_filesystem(root_path: &Path, usage: &WorktreeUsageReport) -> FilesystemS
             let id = entry.file_name().to_string_lossy().into_owned();
             let bytes = directory_bytes(&path);
             let retired = path.join("retired").is_file();
-            let status = classify_worktree(&alloc_by_id, usage, &id, retired);
+            let status = classify_worktree(
+                &alloc_by_id,
+                usage,
+                &id,
+                retired,
+                pinned_worktrees.contains(&id),
+            );
             worktrees_total_bytes = worktrees_total_bytes.saturating_add(bytes);
             worktree_count = worktree_count.saturating_add(1);
             if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
@@ -1225,28 +1261,24 @@ fn map_allocations_by_dir_id(
 }
 
 /// Classify a worktree directory across ALL live session users (including derived sessions
-/// that reused another session's workspace binding) and in-flight creation windows.
+/// that reused another session's workspace binding) and active per-worktree custody pins.
 fn classify_worktree(
     alloc_by_id: &HashMap<String, (&WorktreeAllocationRecord, StoredWorktreeAllocation)>,
     usage: &WorktreeUsageReport,
     id: &str,
     retired: bool,
+    pinned: bool,
 ) -> WorktreeStatus {
+    if pinned {
+        return WorktreeStatus::Working;
+    }
     let live_users = usage.dir_live_sessions.get(id);
     if live_users.is_some_and(|users| users.iter().any(|user| user.working)) {
         return WorktreeStatus::Working;
     }
-    if let Some((rec, _)) = alloc_by_id.get(id) {
-        if rec.session_working {
-            return WorktreeStatus::Working;
-        }
-        // An allocation whose session has not entered session_control while a creation/operation
-        // is in flight must be treated as Working so creation is never raced.
-        if !rec.session_in_control && usage.has_in_flight_creation {
-            return WorktreeStatus::Working;
-        }
-    } else if usage.has_in_flight_creation && !retired {
-        // Untracked directory while a creation operation is in flight may be mid-materialization.
+    if let Some((rec, _)) = alloc_by_id.get(id)
+        && rec.session_working
+    {
         return WorktreeStatus::Working;
     }
 
@@ -1263,7 +1295,11 @@ fn classify_worktree(
     WorktreeStatus::Orphan
 }
 
-fn inspect_worktrees(root_path: &Path, usage: &WorktreeUsageReport) -> WorktreesPage {
+fn inspect_worktrees(
+    root_path: &Path,
+    usage: &WorktreeUsageReport,
+    pinned_worktrees: &HashSet<String>,
+) -> WorktreesPage {
     let wt_root = root_path.join("subagent-worktrees");
     let alloc_by_id = map_allocations_by_dir_id(&usage.allocations);
     let mut items = Vec::new();
@@ -1282,7 +1318,13 @@ fn inspect_worktrees(root_path: &Path, usage: &WorktreeUsageReport) -> Worktrees
             let id = entry.file_name().to_string_lossy().into_owned();
             let bytes = directory_bytes(&alloc_dir);
             let retired = alloc_dir.join("retired").is_file();
-            let status = classify_worktree(&alloc_by_id, usage, &id, retired);
+            let status = classify_worktree(
+                &alloc_by_id,
+                usage,
+                &id,
+                retired,
+                pinned_worktrees.contains(&id),
+            );
             let checkout_dir = alloc_dir.join("worktree");
             let (branch, git_state, locked) = inspect_git_worktree_state(&checkout_dir);
             let dirty = git_state == WorktreeGitState::Dirty;
@@ -1348,9 +1390,9 @@ fn inspect_worktrees(root_path: &Path, usage: &WorktreeUsageReport) -> Worktrees
     }
 }
 
-/// Explicitly inspect worktree dirtiness including untracked files (overriding any user
-/// `status.showUntrackedFiles=no` config). Git launch failures or non-zero exits fail
-/// closed as `WorktreeGitState::Unknown`, never `Clean`.
+/// Explicitly inspect worktree dirtiness including untracked AND gitignored local files
+/// (such as `.env.local`), overriding any user `status.showUntrackedFiles=no` config.
+/// Git launch failures or non-zero exits fail closed as `WorktreeGitState::Unknown`, never `Clean`.
 fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
     if !worktree_dir.is_dir() {
         return WorktreeGitState::Clean;
@@ -1364,6 +1406,7 @@ fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
             "status",
             "--porcelain=v1",
             "--untracked-files=all",
+            "--ignored",
         ])
         .output()
     else {
@@ -1415,7 +1458,6 @@ fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, WorktreeG
 async fn remove_worktrees(
     log: &RootStore,
     root_path: &Path,
-    usage: &WorktreeUsageReport,
     ids: &[String],
     allow_dirty_ids: &[String],
 ) -> Result<CleanupResult, String> {
@@ -1437,130 +1479,134 @@ async fn remove_worktrees(
         });
     }
 
-    let root_clone = root_path.to_owned();
-    let usage_clone = usage.clone();
-    let (mut reclaimed_bytes, removed_items, skipped_items, retired_allocs) =
-        tokio::task::spawn_blocking(move || {
+    let writer = log
+        .data_writer()
+        .map_err(|_| "settings_storage_cleanup_failed")?;
+    let namespace = Namespace::new(AGENT_WORKTREE_NAMESPACE_PACKAGE, PluginScope::Profile)
+        .map_err(|_| "settings_storage_cleanup_failed")?;
+
+    let mut reclaimed_bytes = 0u64;
+    let mut removed_items = 0u64;
+    let mut skipped_items = 0u64;
+
+    for id in requested {
+        // 1. Acquire exclusive per-worktree custody BEFORE checking live users or touching disk.
+        //    If any creation or derived-session reuse holds the shared pin, skip cleanly.
+        let Some(_exclusive_pin) = log
+            .try_pin_worktree_exclusive(&id)
+            .map_err(|_| "settings_storage_cleanup_failed")?
+        else {
+            skipped_items = skipped_items.saturating_add(1);
+            continue;
+        };
+
+        // 2. Re-read authoritative live users & allocations UNDER the exclusive pin so any
+        //    session B that committed right before we took custody is guaranteed visible.
+        let fresh_usage = maka_agent_state::storage::inspect_worktree_usage(&writer)
+            .await
+            .map_err(|_| "settings_storage_cleanup_failed")?;
+
+        let root_clone = root_path.to_owned();
+        let id_clone = id.clone();
+        let allow_dirty = allow_dirty_set.contains(&id);
+        let outcome = tokio::task::spawn_blocking(move || {
             let wt_root = root_clone.join("subagent-worktrees");
-            let alloc_by_id = map_allocations_by_dir_id(&usage_clone.allocations);
-            let mut reclaimed = 0u64;
-            let mut removed = 0u64;
-            let mut skipped = 0u64;
-            // (id, plugin_data_key, may_remove_tombstone_after_kv_delete)
-            let mut retired_records: Vec<(String, String, bool)> = Vec::new();
-
-            for id in requested {
-                let alloc_dir = wt_root.join(&id);
-                let Ok(meta) = fs::symlink_metadata(&alloc_dir) else {
-                    continue;
-                };
-                if !meta.file_type().is_dir() {
-                    continue;
-                }
-                let retired = alloc_dir.join("retired").is_file();
-                let status = classify_worktree(&alloc_by_id, &usage_clone, &id, retired);
-                // Refuse to remove Working or live-session-bound Idle checkouts.
-                if !matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
-                    skipped = skipped.saturating_add(1);
-                    continue;
-                }
-                let checkout_dir = alloc_dir.join("worktree");
-                let git_state = inspect_worktree_dirtiness(&checkout_dir);
-                // Per-ID authorization: only the exact dirty/unknown IDs explicitly confirmed
-                // by the user may bypass the clean check.
-                if git_state != WorktreeGitState::Clean && !allow_dirty_set.contains(&id) {
-                    skipped = skipped.saturating_add(1);
-                    continue;
-                }
-
-                let before = directory_bytes(&alloc_dir);
-                let ok = if let Some((rec, parsed)) = alloc_by_id.get(&id) {
-                    // Always retire via Worktrees::remove first so the `retired` tombstone
-                    // stays on disk until the persistent KV binding is durably deleted.
-                    let engine_ok = Worktrees::open(&wt_root)
-                        .and_then(|engine| engine.remove(&parsed.binding))
-                        .is_ok();
-                    if engine_ok || (!checkout_dir.exists() && retired) {
-                        let can_remove_tombstone =
-                            matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired);
-                        retired_records.push((
-                            id.clone(),
-                            rec.plugin_data_key.clone(),
-                            can_remove_tombstone,
-                        ));
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    prune_untracked_worktree(&checkout_dir);
-                    fs::remove_dir_all(&alloc_dir).is_ok()
-                };
-
-                if ok {
-                    let after = directory_bytes(&alloc_dir);
-                    reclaimed = reclaimed.saturating_add(before.saturating_sub(after));
-                    removed = removed.saturating_add(1);
-                } else {
-                    skipped = skipped.saturating_add(1);
-                }
+            let alloc_dir = wt_root.join(&id_clone);
+            let Ok(meta) = fs::symlink_metadata(&alloc_dir) else {
+                return (0u64, false, false, None::<String>);
+            };
+            if !meta.file_type().is_dir() {
+                return (0u64, false, false, None);
+            }
+            let alloc_by_id = map_allocations_by_dir_id(&fresh_usage.allocations);
+            let retired = alloc_dir.join("retired").is_file();
+            let status = classify_worktree(&alloc_by_id, &fresh_usage, &id_clone, retired, false);
+            if !matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
+                return (0u64, false, true, None);
+            }
+            let checkout_dir = alloc_dir.join("worktree");
+            let git_state = inspect_worktree_dirtiness(&checkout_dir);
+            if git_state != WorktreeGitState::Clean && !allow_dirty {
+                return (0u64, false, true, None);
             }
 
-            (reclaimed, removed, skipped, retired_records)
+            let before = directory_bytes(&alloc_dir);
+            if let Some((rec, parsed)) = alloc_by_id.get(&id_clone) {
+                // Retire via Worktrees::remove first so the `retired` tombstone stays on disk
+                // until the persistent KV binding is durably deleted.
+                let engine_ok = Worktrees::open(&wt_root)
+                    .and_then(|engine| engine.remove(&parsed.binding))
+                    .is_ok();
+                if engine_ok || (!checkout_dir.exists() && retired) {
+                    let after = directory_bytes(&alloc_dir);
+                    (
+                        before.saturating_sub(after),
+                        true,
+                        false,
+                        Some(rec.plugin_data_key.clone()),
+                    )
+                } else {
+                    (0u64, false, true, None)
+                }
+            } else {
+                prune_untracked_worktree(&checkout_dir);
+                if fs::remove_dir_all(&alloc_dir).is_ok() {
+                    (before, true, false, None)
+                } else {
+                    (0u64, false, true, None)
+                }
+            }
         })
         .await
         .map_err(|_| "settings_storage_cleanup_failed")?;
 
-    // Durably delete KV bindings BEFORE removing orphan tombstone directories so a crash
-    // can never leave a live binding pointing at a vanished directory.
-    if !retired_allocs.is_empty() {
-        let namespace = Namespace::new(AGENT_WORKTREE_NAMESPACE_PACKAGE, PluginScope::Profile)
-            .map_err(|_| "settings_storage_cleanup_failed")?;
-        let mut mutations = Vec::new();
-        for (_, key, _) in &retired_allocs {
+        let (freed, did_remove, did_skip, kv_key_to_delete) = outcome;
+        if did_skip {
+            skipped_items = skipped_items.saturating_add(1);
+            continue;
+        }
+        if !did_remove {
+            continue;
+        }
+        reclaimed_bytes = reclaimed_bytes.saturating_add(freed);
+
+        // 3. Durably delete KV binding BEFORE removing the orphan tombstone directory,
+        //    all while still holding _exclusive_pin.
+        if let Some(key) = kv_key_to_delete {
             let record = log
-                .plugin_data(&namespace, key)
+                .plugin_data(&namespace, &key)
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
             if let Some(record) = record {
-                mutations.push(Mutation {
-                    key: key.clone(),
-                    expected_revision: Some(record.revision),
-                    data: Data::Deleted,
-                });
-            }
-        }
-        if !mutations.is_empty() {
-            log.plugin_data_batch(&namespace, mutations)
+                log.plugin_data_batch(
+                    &namespace,
+                    vec![Mutation {
+                        key,
+                        expected_revision: Some(record.revision),
+                        data: Data::Deleted,
+                    }],
+                )
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
-        }
-
-        // Only remove leftover tombstone directories for Orphan/Retired entries after KV commit.
-        // Manually-retired Idle entries keep their tiny `retired` tombstone so any stale
-        // in-memory binding fails closed.
-        let root_cleanup = root_path.to_owned();
-        let tombstone_ids: Vec<String> = retired_allocs
-            .into_iter()
-            .filter_map(|(id, _, can_remove)| can_remove.then_some(id))
-            .collect();
-        if !tombstone_ids.is_empty() {
+            }
+            let root_cleanup = root_path.to_owned();
+            let id_cleanup = id.clone();
             let extra = tokio::task::spawn_blocking(move || {
-                let wt_root = root_cleanup.join("subagent-worktrees");
-                let mut freed = 0u64;
-                for id in tombstone_ids {
-                    let alloc_dir = wt_root.join(&id);
-                    let len = directory_bytes(&alloc_dir);
-                    if fs::remove_dir_all(&alloc_dir).is_ok() {
-                        freed = freed.saturating_add(len);
-                    }
+                let alloc_dir = root_cleanup.join("subagent-worktrees").join(&id_cleanup);
+                let len = directory_bytes(&alloc_dir);
+                if fs::remove_dir_all(&alloc_dir).is_ok() {
+                    len
+                } else {
+                    0
                 }
-                freed
             })
             .await
             .map_err(|_| "settings_storage_cleanup_failed")?;
             reclaimed_bytes = reclaimed_bytes.saturating_add(extra);
         }
+
+        removed_items = removed_items.saturating_add(1);
+        drop(_exclusive_pin);
     }
 
     Ok(CleanupResult {
@@ -2300,6 +2346,9 @@ mod tests {
             .await
             .unwrap();
 
+        // Hold real shared WorktreePin for creating_wt_id (simulating in-flight isolated_workspace).
+        let _creating_pin = store.pin_worktree_shared(&creating_wt_id).await.unwrap();
+
         // 1. Even though creator A is archived & idle, derived session B is running in shared_wt_id,
         //    so shared_wt_id MUST be Working & non-removable! And creating_wt_id MUST be Working!
         let wt_page: WorktreesPage =
@@ -2352,6 +2401,252 @@ mod tests {
         assert_eq!(archived.items[0].session_id, "s-creator-a");
         assert_eq!(archived.items[0].revision, 7);
 
+        drop(_creating_pin);
+        store.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn worktrees_interleaving_reuse_gitignored_files_self_operation_and_write_generation() {
+        let (_dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let wt_root = root_path.join("subagent-worktrees");
+
+        let reused_id = "a".repeat(64);
+        let ignored_id = "b".repeat(64);
+        let true_orphan_id = "c".repeat(64);
+        init_git_repo(&wt_root.join(&reused_id).join("worktree"));
+        init_git_repo(&wt_root.join(&ignored_id).join("worktree"));
+        init_git_repo(&wt_root.join(&true_orphan_id).join("worktree"));
+
+        // Put a gitignored .env.local inside ignored_id's checkout!
+        let ignored_wt = wt_root.join(&ignored_id).join("worktree");
+        fs::write(
+            ignored_wt.join(".gitignore"),
+            ".env.local
+",
+        )
+        .unwrap();
+        for args in [
+            &["add", ".gitignore"][..],
+            &["commit", "-q", "-m", "ignore env"][..],
+        ] {
+            assert!(
+                std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&ignored_wt)
+                    .args(args)
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+        }
+        fs::write(
+            ignored_wt.join(".env.local"),
+            "SECRET_KEY=only-copy
+",
+        )
+        .unwrap();
+
+        // Seed Session A (creator of reused_id), initially retiring (completed = 0),
+        // PLUS an unresolved application_operations row (simulating storageCleanup's own journal row!).
+        struct SeedInterleaving;
+        impl Statement for SeedInterleaving {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    r#"INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                       VALUES('s-retiring-a', 'fp-ra', 1, 1000, 2000, 0, '{"title":"Session A"}')"#,
+                    [],
+                )?;
+                tx.execute(
+                    r#"INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
+                       VALUES('s-cache-probe', 'fp-cp', 1, 1000, 2000, 0, '{"title":"Cache Probe"}')"#,
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO session_retirements(session_id, remove_session, completed)
+                     VALUES('s-retiring-a', 1, 0)",
+                    [],
+                )?;
+                tx.execute(
+                    "INSERT INTO application_operation_contracts(digest, contract_json)
+                     VALUES('contract-digest', '{}')",
+                    [],
+                )?;
+                tx.execute(
+                    r#"INSERT INTO application_operations(deployment, namespace, operation, source_revision, request_json, outcome_json, cleanup_json, contract_digest)
+                       VALUES('dep', 'ns', 'op-self-cleanup', 1, '{}', '{"kind":"unresolved"}', '{}', 'contract-digest')"#,
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        let writer = store.data_writer().unwrap();
+        writer.write(SeedInterleaving).await.unwrap();
+
+        let ns = Namespace::new(AGENT_WORKTREE_NAMESPACE_PACKAGE, PluginScope::Profile).unwrap();
+        store
+            .plugin_data_batch(
+                &ns,
+                vec![Mutation {
+                    key: "s-retiring-a:worktree".into(),
+                    expected_revision: None,
+                    data: Data::Present(json!({
+                        "session": "s-retiring-a",
+                        "fingerprint": "f".repeat(64),
+                        "path": "/repo/source",
+                        "identity": {},
+                        "binding": {
+                            "id": reused_id,
+                            "source": "/repo/source",
+                            "base_commit": "0".repeat(40),
+                            "common_dir": "/repo/source/.git",
+                            "directory": wt_root.join(&reused_id).join("worktree"),
+                        }
+                    })),
+                }],
+            )
+            .await
+            .unwrap();
+
+        // Populate summary cache while s-retiring-a has completed = 0!
+        let ov_before: StorageOverview =
+            serde_json::from_value(overview(&store, json!({})).await.unwrap()).unwrap();
+        let gen_before = store.write_generation();
+
+        // 1. Interleaving: B selects A's workspace and acquires WorktreePin BEFORE B commits,
+        //    and meanwhile A finishes permanent retirement (UPDATE session_retirements SET completed = 1)!
+        let b_reuse_pin = store.pin_worktree_shared(&reused_id).await.unwrap();
+        struct CompleteRetirement;
+        impl Statement for CompleteRetirement {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    "UPDATE session_retirements SET completed = 1 WHERE session_id = 's-retiring-a'",
+                    [],
+                )?;
+                tx.execute(
+                    "UPDATE session_control SET archived = 1 WHERE id = 's-cache-probe'",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(CompleteRetirement).await.unwrap();
+        assert!(
+            store.write_generation() > gen_before,
+            "UPDATE session_retirements SET completed = 1 MUST bump write_generation"
+        );
+        // Overview must reflect fresh state (not stale cache) immediately without any table-scan fingerprint.
+        let ov_after: StorageOverview =
+            serde_json::from_value(overview(&store, json!({})).await.unwrap()).unwrap();
+        let archived_before = ov_before
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::Conversations)
+            .unwrap()
+            .secondary_count;
+        let archived_after = ov_after
+            .categories
+            .iter()
+            .find(|c| c.id == CategoryId::Conversations)
+            .unwrap()
+            .secondary_count;
+        assert_eq!(archived_before, 0);
+        assert_eq!(archived_after, 1);
+
+        // 2. Inspect worktrees:
+        //    - reused_id MUST be Working & non-removable while B holds pin (even though A is now retired!)
+        //    - ignored_id MUST be Orphan + Dirty (because of gitignored .env.local!)
+        //    - true_orphan_id MUST be Orphan + Clean (NOT blocked by the unresolved application_operations row!)
+        let wt_page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        let by_id: HashMap<&str, &WorktreeItem> =
+            wt_page.items.iter().map(|i| (i.id.as_str(), i)).collect();
+        assert_eq!(by_id[reused_id.as_str()].status, WorktreeStatus::Working);
+        assert!(!by_id[reused_id.as_str()].removable);
+        assert_eq!(by_id[ignored_id.as_str()].status, WorktreeStatus::Orphan);
+        assert_eq!(
+            by_id[ignored_id.as_str()].git_state,
+            WorktreeGitState::Dirty
+        );
+        assert_eq!(
+            by_id[true_orphan_id.as_str()].status,
+            WorktreeStatus::Orphan
+        );
+        assert_eq!(
+            by_id[true_orphan_id.as_str()].git_state,
+            WorktreeGitState::Clean
+        );
+
+        // 3. ReclaimSafe { CleanWorktrees } MUST delete ONLY true_orphan_id, preserving BOTH
+        //    reused_id (held by B's pre-commit pin!) and ignored_id (contains .env.local)!
+        let safe_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "reclaim_safe",
+                        "targets": ["clean_worktrees"]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(safe_res.removed_items, 1);
+        assert!(!wt_root.join(&true_orphan_id).exists());
+        assert!(
+            wt_root.join(&reused_id).exists(),
+            "reused_id must survive while B holds pre-commit WorktreePin"
+        );
+        assert!(
+            wt_root.join(&ignored_id).exists(),
+            "ignored_id with .env.local must NOT be silently deleted by safe reclaim"
+        );
+
+        // 4. Explicit manual removal on reused_id while B holds pin MUST skip it;
+        //    explicit per-ID allowDirtyIds on ignored_id MUST remove it.
+        let manual_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&reused_id, &ignored_id],
+                        "allowDirtyIds": [&reused_id, &ignored_id]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manual_res.removed_items, 1);
+        assert_eq!(manual_res.skipped_items, 1);
+        assert!(wt_root.join(&reused_id).exists());
+        assert!(!wt_root.join(&ignored_id).exists());
+
+        drop(b_reuse_pin);
         store.close().await.unwrap();
     }
 }
