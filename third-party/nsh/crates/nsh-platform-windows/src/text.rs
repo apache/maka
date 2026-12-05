@@ -272,8 +272,8 @@ fn custom_collection() -> Option<IDWriteFontCollection> {
 
 // --- Fonts ------------------------------------------------------------------------------
 
-/// The family of the system's UI font (the message font: Segoe UI).
-pub(crate) fn ui_family() -> Arc<str> {
+/// Raw message font family name reported by `SPI_GETNONCLIENTMETRICS`.
+fn system_message_family() -> Option<String> {
     use windows::Win32::UI::WindowsAndMessaging::{
         NONCLIENTMETRICSW, SPI_GETNONCLIENTMETRICS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
         SystemParametersInfoW,
@@ -294,11 +294,82 @@ pub(crate) fn ui_family() -> Arc<str> {
     .is_ok();
     let face = &metrics.lfMessageFont.lfFaceName;
     let len = face.iter().position(|c| *c == 0).unwrap_or(face.len());
-    if ok && len > 0 {
-        String::from_utf16_lossy(&face[..len]).into()
-    } else {
-        "Segoe UI".into()
+    (ok && len > 0).then(|| String::from_utf16_lossy(&face[..len]))
+}
+
+/// Built-in Windows CJK UI message fonts that localize `SPI_GETNONCLIENTMETRICS`
+/// away from Segoe UI (often lacking intermediate weights like Semibold 600 and
+/// using non-Segoe Latin metrics/glyphs).
+fn is_windows_cjk_ui_family(family: &str) -> bool {
+    matches!(
+        family,
+        "Microsoft YaHei UI"
+            | "Microsoft YaHei"
+            | "Microsoft JhengHei UI"
+            | "Microsoft JhengHei"
+            | "Yu Gothic UI"
+            | "Yu Gothic"
+            | "Meiryo UI"
+            | "Meiryo"
+            | "Malgun Gothic"
+            | "SimSun"
+            | "NSimSun"
+            | "PMingLiU"
+            | "MingLiU"
+    )
+}
+
+/// Selects the primary UI family given the OS message font and a family
+/// availability predicate.
+///
+/// On default Windows locales (including CJK locales whose message font is e.g.
+/// `Microsoft YaHei UI`), prefers Windows 11's `Segoe UI Variable Text` and then
+/// `Segoe UI` so Latin glyphs, metrics, and intermediate weights (such as
+/// Semibold 600) stay consistent; custom user-configured message fonts are
+/// preserved verbatim.
+fn preferred_ui_family(message: Option<&str>, has_family: impl Fn(&str) -> bool) -> String {
+    let use_segoe = match message {
+        None => true,
+        Some("Segoe UI") => true,
+        Some(name) => is_windows_cjk_ui_family(name),
+    };
+    if use_segoe {
+        if has_family("Segoe UI Variable Text") {
+            return "Segoe UI Variable Text".to_owned();
+        }
+        if has_family("Segoe UI") {
+            return "Segoe UI".to_owned();
+        }
     }
+    message.unwrap_or("Segoe UI").to_owned()
+}
+
+fn system_has_family(collection: Option<&IDWriteFontCollection>, name: &str) -> bool {
+    let Some(collection) = collection else {
+        return false;
+    };
+    let name = HSTRING::from(name);
+    let (mut index, mut exists) = (0u32, BOOL(0));
+    // SAFETY: COM call on a live system font collection with local out values.
+    unsafe {
+        collection
+            .FindFamilyName(&name, &mut index, &mut exists)
+            .is_ok()
+            && exists.as_bool()
+    }
+}
+
+/// The family of the system's UI font (Segoe UI Variable Text / Segoe UI on
+/// default Windows locales, or a custom user-configured message font).
+pub(crate) fn ui_family() -> Arc<str> {
+    let message = system_message_family();
+    let mut system = None;
+    // SAFETY: COM call on the shared DirectWrite factory with a local out value.
+    let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
+    preferred_ui_family(message.as_deref(), |name| {
+        system_has_family(system.as_ref(), name)
+    })
+    .into()
 }
 
 /// The families a `fontFamily` value names, in order: CSS generic and
@@ -4465,6 +4536,97 @@ mod tests {
             ["ACME, Inc", "serif"]
         );
         assert_eq!(alias("Menlo"), Some("Consolas"));
+    }
+
+    #[test]
+    fn windows_ui_family_prefers_segoe_for_default_and_cjk_locales() {
+        let win11 = |name: &str| matches!(name, "Segoe UI Variable Text" | "Segoe UI");
+        let win10 = |name: &str| name == "Segoe UI";
+        let none = |_: &str| false;
+
+        // CJK locales promote onto Segoe UI Variable Text (Win11) / Segoe UI (Win10).
+        assert_eq!(
+            preferred_ui_family(Some("Microsoft YaHei UI"), win11),
+            "Segoe UI Variable Text"
+        );
+        assert_eq!(
+            preferred_ui_family(Some("Microsoft YaHei UI"), win10),
+            "Segoe UI"
+        );
+        assert_eq!(
+            preferred_ui_family(Some("Microsoft JhengHei UI"), win11),
+            "Segoe UI Variable Text"
+        );
+        assert_eq!(preferred_ui_family(Some("Yu Gothic UI"), win10), "Segoe UI");
+        assert_eq!(
+            preferred_ui_family(Some("Malgun Gothic"), win10),
+            "Segoe UI"
+        );
+        // Default English Segoe UI upgrades to Segoe UI Variable Text on Win11.
+        assert_eq!(
+            preferred_ui_family(Some("Segoe UI"), win11),
+            "Segoe UI Variable Text"
+        );
+        assert_eq!(preferred_ui_family(Some("Segoe UI"), win10), "Segoe UI");
+        // Missing message font falls back to Segoe UI family.
+        assert_eq!(preferred_ui_family(None, win11), "Segoe UI Variable Text");
+        assert_eq!(preferred_ui_family(None, none), "Segoe UI");
+        // Explicit custom system message fonts are preserved verbatim.
+        assert_eq!(preferred_ui_family(Some("Inter"), win11), "Inter");
+    }
+
+    #[test]
+    fn promoted_segoe_ui_family_falls_back_to_real_cjk_glyphs() {
+        let mut system = None;
+        // SAFETY: COM call on the shared DirectWrite factory with a local out value.
+        let _ = unsafe { crate::gfx::dwrite().GetSystemFontCollection(&mut system, false) };
+        let ui = preferred_ui_family(Some("Microsoft YaHei UI"), |name| {
+            system_has_family(system.as_ref(), name)
+        });
+        assert!(
+            matches!(ui.as_str(), "Segoe UI Variable Text" | "Segoe UI"),
+            "expected Segoe UI family when installed, got {ui}"
+        );
+        let engine = DWriteTextEngine::new(ui.into());
+        let style = ResolvedTextStyle {
+            font_size: px(16.0),
+            font_weight: 600,
+            ..Default::default()
+        };
+        let face = engine.face(&style);
+        assert!(
+            matches!(
+                face.name.to_string().as_str(),
+                "Segoe UI Variable Text" | "Segoe UI"
+            ),
+            "expected Segoe UI face, got {}",
+            face.name
+        );
+        // Leave fallback as None so DirectWrite's locale-aware system fallback handles CJK and emoji.
+        assert!(face.fallback.is_none());
+
+        for (locale, sample) in [
+            ("zh-CN", "Settings 设置 · 1234"),
+            ("ja-JP", "Settings 設定 · 1234"),
+        ] {
+            let mut mixed = text(&[(sample, style)]);
+            mixed.locale = nsh_core::platform::Locale::parse(locale);
+            let (_, layout) = layout_of(&engine, &mixed, None);
+            let l = layout.downcast::<WinLayout>().unwrap();
+            assert!(
+                l.runs.len() >= 2,
+                "expected Latin + CJK fallback runs for {locale}, got {}",
+                l.runs.len()
+            );
+            assert!(
+                l.runs
+                    .iter()
+                    .flat_map(|r| r.glyphs.iter())
+                    .all(|&glyph| glyph != 0),
+                "unexpected .notdef glyph in {locale} layout"
+            );
+            assert_eq!(drawn(&mixed, &layout), sample);
+        }
     }
 
     #[test]
