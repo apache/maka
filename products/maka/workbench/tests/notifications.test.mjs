@@ -34,7 +34,22 @@ const bot = (through, readThrough, preview = 'Reply') => ({
   enabled: true,
   isBot: true,
 });
-async function setup(t, initialStatus = 'granted', desktop = true) {
+
+// Matches real SessionReadOutput wire shape (pendingInteractions omitted when empty).
+const agentDetail = ({ run = null, pendingInteractions, items = [] } = {}) => ({
+  run,
+  ...(pendingInteractions?.length ? { pendingInteractions } : {}),
+  transcript: { kind: 'agent', items },
+});
+const completed = (items) =>
+  agentDetail({ run: { runId: 'r', state: 'completed', stopped: false }, items });
+const pending = (request) => agentDetail({ pendingInteractions: [{ outcome: null, request }] });
+const summary = (shown) => shown.map(({ id, title, body }) => [id, title, body]);
+
+async function setup(
+  t,
+  { initialStatus = 'granted', desktop = true, readSession = async () => null } = {},
+) {
   let status = initialStatus;
   const state = { sessions: null, viewed: [], bot: null };
   const effects = Object.fromEntries(Object.keys(state).map((key) => [key, new Set()]));
@@ -122,6 +137,7 @@ async function setup(t, initialStatus = 'granted', desktop = true) {
         viewing: (id) => read('viewed').includes(id),
         bot: () => read('bot'),
         open: (id) => actions.push(['open', id]),
+        readSession,
       }),
     update: (...rows) => update('sessions', rows),
     view: (...ids) => update('viewed', ids),
@@ -147,8 +163,34 @@ async function setup(t, initialStatus = 'granted', desktop = true) {
   };
 }
 
-test('settled ordinary replies announce once outside visible panes, and reads clear the badge', async (t) => {
-  const { owner, shown, badges, permission } = await setup(t);
+const msg = (role, text, extra) => ({ role, turnId: 't1', ...extra, text });
+const failed = (error, items = []) =>
+  agentDetail({ run: { runId: 'r', state: 'failed', stopped: false, error }, items });
+
+test('settled replies skip trailing citations, fall back on sliced tails, and never replay prior turns', async (t) => {
+  const details = [
+    completed([
+      msg('user', 'Refactor auth', { messageId: 'u1' }),
+      msg('assistant', 'Moved token refresh\n  into AuthService.', { messageId: 'm1' }),
+      msg('assistant', '[[RFC 9110] Docs](https://example.com/auth)', { messageId: 'c1' }),
+      msg('assistant', 'https://example.com/ref', { messageId: 'c2' }),
+    ]),
+    // Compaction emits zero items in view:'turns'; tail stays m1 (previousTailMessageId).
+    completed([msg('assistant', 'Moved token refresh into AuthService.', { messageId: 'm1' })]),
+    // Tool-only turn must not leak prior turn's reply.
+    completed([
+      msg('assistant', 'Old reply', { messageId: 'm1' }),
+      msg('tool', 'ran tests', { turnId: 't3' }),
+    ]),
+    // Long reply (>32KiB) tail slice with offset > 0 falls back instead of showing a fragment.
+    completed([
+      msg('assistant', '  layer migrated.', { turnId: 't4', messageId: 'm4', offset: 32768 }),
+    ]),
+  ];
+  let idx = 0;
+  const { owner, shown, badges, permission } = await setup(t, {
+    readSession: async () => details[idx++] ?? null,
+  });
   owner.bot(bot(0, 0));
   const row = (id, activity, tailMessageId, hasUnread) => ({
     ...session(id, activity),
@@ -159,21 +201,179 @@ test('settled ordinary replies announce once outside visible panes, and reads cl
     ['a', 'b', 'c'].map((id) => row(id, activity, tail, unread));
   owner.update(...rows('idle', 'old', true));
   owner.view('a', 'c');
-  owner.update(...rows('working', 'token1', true));
-  owner.update(...rows('working', 'token2', true));
+  owner.update(...rows('working', 'm1', true));
   assert.equal(permission.mock.callCount(), 0);
-  owner.update(...rows('idle', 'final', true));
+  owner.update(...rows('idle', 'm1', true));
   await setImmediate();
-  owner.view(); // Leaving a window never replays the messages seen there.
-  owner.update(...rows('idle', 'final', true));
-  owner.update(row('b', 'idle', 'next', true)); // A short turn between catalog snapshots.
-  await setImmediate();
-  owner.update(row('b', 'idle', 'next', false));
-  assert.deepEqual(shown, [
-    { id: 'b', title: 'b', body: 'Turn finished', silent: false },
-    { id: 'b', title: 'b', body: 'Turn finished', silent: false },
+  owner.view(); // Leaving a window never replays messages seen there.
+  owner.update(...rows('idle', 'm1', true));
+  for (const [act, tail] of [
+    ['working', 'm1'],
+    ['idle', 'compact'],
+    ['idle', 't3'],
+    ['idle', 'm4'],
+  ]) {
+    owner.update(row('b', act, tail, true));
+    if (act === 'idle') await setImmediate();
+  }
+  owner.update(row('b', 'idle', 'm4', false));
+  assert.deepEqual(summary(shown), [
+    ['b', 'b', 'Moved token refresh into AuthService.'],
+    ['b', 'b', 'Turn finished'],
+    ['b', 'b', 'Turn finished'],
+    ['b', 'b', 'Turn finished'],
   ]);
   assert.deepEqual(badges, [3, 1, 0]);
+});
+
+test('failed runs prefer failure entries over raw JSON errors and suppress cancelled runs', async (t) => {
+  const details = {
+    'fail-entry': failed('{"kind":"operation_unknown"}', [
+      msg('assistant', 'Checking...'),
+      msg('failure', 'Shell command outcome is unknown'),
+    ]),
+    'fail-json': failed('{"kind":"cleanup_unconfirmed"}', [msg('assistant', 'Pre-tool text')]),
+    'fail-text': failed('Rate limit exceeded (429)'),
+    cancelled: agentDetail({ run: { runId: 'r', state: 'cancelled', stopped: true } }),
+    running: agentDetail({ run: { runId: 'r', state: 'running', stopped: false } }),
+  };
+  const { owner, shown } = await setup(t, { readSession: async (id) => details[id] ?? null });
+  const ids = Object.keys(details);
+  owner.bot(bot(0, 0));
+  owner.update(...ids.map((id) => session(id, 'working')));
+  owner.update(...ids.map((id) => session(id, 'idle')));
+  await setImmediate();
+  assert.deepEqual(summary(shown), [
+    ['fail-entry', 'fail-entry · Failed', 'Shell command outcome is unknown'],
+    ['fail-json', 'fail-json · Failed', 'Delivery failed'],
+    ['fail-text', 'fail-text · Failed', 'Rate limit exceeded (429)'],
+  ]);
+});
+
+test('waiting sessions describe pending actions, skip resolved ones, truncate, and prefix parent titles', async (t) => {
+  const details = {
+    q: pending({ kind: 'question', questions: [{ question: 'Keep /v1/login?', options: [] }] }),
+    perm: pending({
+      kind: 'permissions',
+      request: { command: { command: 'echo ' + 'x'.repeat(200) } },
+    }),
+    svc: pending({
+      kind: 'service_approval',
+      toolName: 'github.create_issue',
+      service: 'github',
+      method: 'create_issue',
+    }),
+    sys: pending({
+      kind: 'system_permission',
+      grants: ['accessibility', 'screen_recording'],
+      application: 'Maka',
+    }),
+    resolved: agentDetail(),
+  };
+  const views = [];
+  const { owner, shown } = await setup(t, {
+    readSession: async (id, view) => {
+      views.push(view);
+      if (id === 'err') throw new Error('boom');
+      return details[id] ?? null;
+    },
+  });
+  const ids = [...Object.keys(details), 'err'];
+  owner.bot(bot(0, 0));
+  owner.update(session('root', 'idle', 'Auth'), ...ids.map((id) => session(id, 'working')));
+  owner.update(
+    session('root', 'idle', 'Auth'),
+    ...ids.map((id) => ({
+      ...session(id, 'waiting'),
+      ...(id === 'perm' ? { branch: { side: true, sessionId: 'root' } } : {}),
+      ...(id === 'svc'
+        ? { parentTitle: 'Explicit', branch: { side: true, sessionId: 'root' } }
+        : {}),
+    })),
+  );
+  await setImmediate();
+  assert.ok(views.every((view) => view === 'status_only'));
+  const perm = shown.find((item) => item.id === 'perm');
+  assert.equal(perm.title, 'Auth › perm');
+  assert.ok(perm.body.startsWith('Awaiting permission: echo x') && perm.body.endsWith('…'));
+  assert.ok([...perm.body].length <= 'Awaiting permission: '.length + 160);
+  assert.deepEqual(summary(shown.filter((item) => item.id !== 'perm')), [
+    ['q', 'q', 'Keep /v1/login?'],
+    ['svc', 'Explicit › svc', 'Waiting for approval: github.create_issue'],
+    ['sys', 'sys', 'Awaiting permission: Accessibility, Screen & System Audio Recording'],
+    ['err', 'err', 'Waiting for you'],
+  ]);
+});
+
+test('in-flight reads stay non-blocking, supersede on newer transitions, and cancel on view/read/archive/resume/dispose', async (t) => {
+  const gates = {};
+  let slowCalls = 0;
+  const { owner, shown } = await setup(t, {
+    readSession: async (id) => {
+      if (id === 'fast') return completed([msg('assistant', 'Fast reply')]);
+      if (id === 'slow' && ++slowCalls > 1)
+        return pending({ kind: 'question', questions: [{ question: 'Fresh?', options: [] }] });
+      return await (gates[id] ??= Promise.withResolvers()).promise;
+    },
+  });
+  owner.bot(bot(0, 0));
+  const cancelIds = ['viewed', 'read', 'archived', 'resumed'];
+  owner.update(
+    session('slow', 'working'),
+    session('fast', 'working'),
+    ...cancelIds.map((id) => ({ ...session(id, 'working'), hasUnread: true })),
+  );
+  owner.update(
+    session('slow', 'waiting'),
+    session('fast', 'idle'),
+    ...cancelIds.map((id) => ({ ...session(id, 'idle'), hasUnread: true })),
+  );
+  owner.bot(bot(1, 0, 'Bot ping'));
+  await setImmediate();
+  assert.deepEqual(summary(shown), [
+    ['bot', 'Maka Bot', 'Bot ping'],
+    ['fast', 'fast', 'Fast reply'],
+  ]);
+
+  owner.view('viewed');
+  owner.view();
+  owner.update(
+    session('slow', 'working'),
+    { ...session('viewed', 'idle'), hasUnread: true },
+    { ...session('read', 'idle'), hasUnread: false },
+    { ...session('archived', 'idle'), archived: true, hasUnread: true },
+    { ...session('resumed', 'working'), hasUnread: true },
+  );
+  owner.update(session('slow', 'waiting'), { ...session('archived', 'idle'), archived: false });
+  gates.slow.resolve(
+    pending({ kind: 'question', questions: [{ question: 'Stale?', options: [] }] }),
+  );
+  for (const id of cancelIds) gates[id].resolve(completed([msg('assistant', id)]));
+  await setImmediate();
+  assert.deepEqual(summary(shown.slice(2)), [['slow', 'slow', 'Fresh?']]);
+
+  owner.update(session('afterDispose', 'working'));
+  owner.update(session('afterDispose', 'idle'));
+  await setImmediate();
+  owner.dispose();
+  gates.afterDispose.resolve(completed([msg('assistant', 'Dropped')]));
+  await setImmediate();
+  assert.equal(shown.length, 3);
+});
+
+test('timed-out sessionRead falls back to default caption and cancelled reads clear timers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { owner, shown } = await setup(t, { readSession: () => new Promise(() => {}) });
+  owner.bot(bot(0, 0));
+  owner.update(session('hung', 'working', 'SlowTask'), session('cancelled', 'working', 'SeenTask'));
+  owner.update(session('hung', 'idle', 'SlowTask'), session('cancelled', 'idle', 'SeenTask'));
+  await setImmediate();
+  owner.view('cancelled');
+  owner.view();
+  assert.deepEqual(shown, []);
+  t.mock.timers.tick(2000);
+  await setImmediate();
+  assert.deepEqual(summary(shown), [['hung', 'SlowTask', 'Turn finished']]);
 });
 
 test('SendUser outbox cursor owns Bot notices and contributes one unread conversation', async (t) => {
@@ -229,14 +429,21 @@ test('one in-flight permission check coalesces changes and cancels read, removed
   ]);
 });
 
-test('waiting side questions retain their notification and clicks route once after remount', async (t) => {
+test('waiting side questions resolve parent title from branch.sessionId and clicks route once after remount', async (t) => {
   const { owner, shown, presses, actions } = await setup(t);
   owner.bot(bot(0, 0));
-  const side = (id) => ({ ...session(id, 'waiting'), branch: { side: true } });
-  owner.update(session('a', 'idle'), side('old'));
-  owner.update(session('a', 'idle'), side('old'), session('unrelated', 'waiting'), side('new'));
+  const side = (id) => ({ ...session(id, 'waiting'), branch: { side: true, sessionId: 'a' } });
+  owner.update(session('a', 'idle', 'Main'), side('old'));
+  owner.update(
+    session('a', 'idle', 'Main'),
+    side('old'),
+    session('unrelated', 'waiting'),
+    side('new'),
+  );
   await setImmediate();
-  assert.deepEqual(shown, [{ id: 'new', title: 'new', body: 'Waiting for you', silent: false }]);
+  assert.deepEqual(shown, [
+    { id: 'new', title: 'Main › new', body: 'Waiting for you', silent: false },
+  ]);
   owner.dispose();
   owner.mount();
   presses.emit('press', { id: 'new' });
@@ -248,13 +455,19 @@ test('waiting side questions retain their notification and clicks route once aft
 
 for (const status of ['default', 'denied', 'unavailable']) {
   test('background delivery respects ' + status + ' permission without a prompt', async (t) => {
-    const { owner, shown, requestPermission, setStatus, badges } = await setup(t, status);
-    owner.update();
+    const readSession = t.mock.fn(async () => null);
+    const { owner, shown, requestPermission, setStatus, badges } = await setup(t, {
+      initialStatus: status,
+      readSession,
+    });
+    owner.update(session('w', 'working'));
     owner.bot(bot(0, 0));
+    owner.update(session('w', 'waiting'));
     owner.bot(bot(1, 0));
     await setImmediate();
     assert.deepEqual(shown, []);
     assert.deepEqual(badges, [0, 1]);
+    assert.equal(readSession.mock.callCount(), 0);
     setStatus('granted');
     owner.bot(bot(2, 0));
     await setImmediate();
@@ -264,7 +477,10 @@ for (const status of ['default', 'denied', 'unavailable']) {
 }
 
 test('terminal never owns notifications or badges', async (t) => {
-  const { owner, permission, presses, badges } = await setup(t, 'default', false);
+  const { owner, permission, presses, badges } = await setup(t, {
+    initialStatus: 'default',
+    desktop: false,
+  });
   owner.bot(bot(1, 0));
   owner.update(session('a', 'working'));
   owner.update(session('a', 'idle'));
@@ -274,31 +490,43 @@ test('terminal never owns notifications or badges', async (t) => {
 });
 
 test('a reply in the first new conversation after an empty catalog is delivered', async (t) => {
-  const { owner, shown, badges } = await setup(t);
+  const { owner, shown, badges } = await setup(t, {
+    readSession: async () =>
+      agentDetail({
+        run: { runId: 'r1', state: 'completed', stopped: false },
+        items: [{ role: 'assistant', turnId: 't1', text: 'Hello there' }],
+      }),
+  });
   owner.bot({ enabled: false, isBot: false, through: 0, readThrough: 0, preview: '' });
   owner.update();
   owner.update({ ...session('first', 'idle'), hasUnread: true, tailMessageId: 'final' });
   await setImmediate();
-  assert.deepEqual(shown, [{ id: 'first', title: 'first', body: 'Turn finished', silent: false }]);
+  assert.deepEqual(shown, [{ id: 'first', title: 'first', body: 'Hello there', silent: false }]);
   assert.deepEqual(badges, [0, 1]);
 });
 
-test('reconnecting cancels pending Bot delivery and preserves the cursor across an older snapshot', async (t) => {
-  const { owner, shown, permission } = await setup(t);
+test('reconnecting cancels pending Bot and in-flight session reads and preserves cursor', async (t) => {
+  const readGate = Promise.withResolvers();
+  const readSession = t.mock.fn(async () => await readGate.promise);
+  const { owner, shown, permission } = await setup(t, { readSession });
+  owner.update(session('s', 'working'));
+  owner.bot(bot(3, 3));
+  owner.update(session('s', 'idle'));
+  await setImmediate();
+  assert.equal(readSession.mock.callCount(), 1);
   const gate = Promise.withResolvers();
   permission.mock.mockImplementation(() => gate.promise);
-  owner.update();
-  owner.bot(bot(3, 3));
   owner.bot(bot(4, 3));
   owner.bot(null);
   gate.resolve('granted');
+  readGate.resolve(agentDetail({ items: [{ role: 'assistant', turnId: 't', text: 'Dropped' }] }));
   await setImmediate();
   owner.bot(bot(2, 2));
   owner.bot(bot(4, 3));
   owner.bot(null);
   owner.bot(bot(9, 3));
   await setImmediate();
-  assert.equal(permission.mock.callCount(), 1);
+  assert.equal(permission.mock.callCount(), 2);
   assert.deepEqual(shown, []);
   owner.bot(bot(10, 3));
   await setImmediate();
