@@ -913,6 +913,7 @@ mod tests {
         use std::process::{Command, Stdio};
 
         const CHILD_ENV: &str = "MAKA_MACOS_BACKGROUND_PROCESS_CHILD";
+        const READY_SENTINEL: &str = "__MAKA_BACKGROUND_PROCESS_READY__";
         const TEST_NAME: &str =
             "macos::tests::bundled_process_stays_background_after_appkit_checkin";
 
@@ -930,7 +931,7 @@ mod tests {
                 let _: *mut objc2::runtime::AnyObject = objc2::msg_send![class, screens];
             }
             let mut stdout = std::io::stdout().lock();
-            writeln!(stdout, "READY").unwrap();
+            writeln!(stdout, "\n{READY_SENTINEL}").unwrap();
             stdout.flush().unwrap();
             let mut buf = [0u8; 1];
             let _ = std::io::stdin().read(&mut buf);
@@ -996,7 +997,7 @@ mod tests {
         let mut line = String::new();
         let mut ready = false;
         while reader.read_line(&mut line).expect("read child stdout") > 0 {
-            if line.trim() == "READY" {
+            if line.trim_end().ends_with(READY_SENTINEL) {
                 ready = true;
                 break;
             }
