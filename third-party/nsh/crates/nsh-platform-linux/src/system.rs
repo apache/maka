@@ -494,6 +494,7 @@ fn update(surface: &Surface, appearance: Appearance) {
     env.locale = LOCALE.with(|l| *l);
     env.locale_settings = locale_settings();
     env.font_scale = appearance.font_scale;
+    env.font_weight_offset = 0;
     env.reduce_motion = appearance.reduce_motion;
     env.rtl = appearance.rtl;
     env.screen_reader = appearance.screen_reader;

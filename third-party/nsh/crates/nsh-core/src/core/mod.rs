@@ -14868,7 +14868,8 @@ pub(super) fn scaled(
         style.line_height *= multiplier;
     }
     if weight_offset != 0 {
-        style.font_weight = (style.font_weight as i16 + weight_offset).clamp(100, 900) as u16;
+        style.font_weight =
+            (i32::from(style.font_weight) + i32::from(weight_offset)).clamp(100, 900) as u16;
     }
     style
 }

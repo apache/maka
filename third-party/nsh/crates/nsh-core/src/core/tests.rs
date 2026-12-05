@@ -7931,6 +7931,14 @@ fn font_weight_offset_shifts_text_and_input_with_clamping_and_relayout() {
     assert_eq!(span_weights(&reset, 2), Some(vec![400, 700, 200]));
     assert_eq!(span_weights(&reset, 8), Some(vec![800]));
     assert_eq!(input_weight(&reset, 10), Some(400));
+
+    // Extreme u16 font_weight values clamp via i32 without wrapping or overflowing i16.
+    let extreme = ResolvedTextStyle {
+        font_weight: u16::MAX,
+        ..ResolvedTextStyle::default()
+    };
+    assert_eq!(super::scaled(extreme, 1.0, 200).font_weight, 900);
+    assert_eq!(super::scaled(extreme, 1.0, -200).font_weight, 900);
 }
 
 #[test]

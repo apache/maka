@@ -2154,7 +2154,10 @@ mod tests {
             ..Environment::default()
         };
         HostEnvironment::default().apply(&mut env);
-        assert_eq!((env.locale, env.font_scale), (Locale::EN_US, 1.25));
+        assert_eq!(
+            (env.locale, env.font_scale, env.font_weight_offset),
+            (Locale::EN_US, 1.25, 0)
+        );
         let zh = Locale::parse("zh-Hans-CN").unwrap();
         HostEnvironment {
             locale: Some(zh),
@@ -2176,6 +2179,11 @@ mod tests {
             (env.locale, env.font_scale, env.font_weight_offset),
             (zh, 1.5, 200)
         );
+        // After a platform re-reads system defaults (resetting font_weight_offset to 0),
+        // applying `None` leaves the baseline offset at 0.
+        env.font_weight_offset = 0;
+        HostEnvironment::default().apply(&mut env);
+        assert_eq!(env.font_weight_offset, 0);
     }
 
     #[test]
