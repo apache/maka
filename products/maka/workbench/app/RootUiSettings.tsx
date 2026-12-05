@@ -68,7 +68,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           margin={8}
           popupStyle={{
             ...floatingStyle(),
-            width: 420,
+            width: Math.min(420, Math.max(220, windowSize().width - 16)),
             maxHeight: Math.min(360, Math.max(0, windowSize().height - 16)),
             gap: 8,
           }}
@@ -99,7 +99,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           <If when={open()}>
             <Input
               accessibilityLabel={tr('Search interfaces')}
-              autoFocus
+              autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
               value={owner.query()}
               onChange={({ value }) => owner.query.set(value)}
               placeholder={tr('Search interfaces…')}

@@ -18,7 +18,7 @@
  */
 
 import { LoadingState } from './Loading';
-import { cleanup, inputAction, signal, Text, View } from 'nsh';
+import { cleanup, inputAction, platform, signal, Text, View } from 'nsh';
 import { useHost } from './host';
 import { tr } from './locale';
 import { SettingsEditor } from './SettingsField';
@@ -169,7 +169,7 @@ export function SessionCompactionPrompt(props: {
             value={editorText(value())}
             change={edit}
             disabled={pending()}
-            autoFocus
+            autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           />
         )}
       </Each>

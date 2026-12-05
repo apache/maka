@@ -23,6 +23,7 @@ import {
   effect,
   computed,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -128,7 +129,7 @@ export function WorktreePicker(props: {
       }
       popupStyle={{
         ...floatingStyle(),
-        width: 340,
+        width: Math.min(340, Math.max(220, windowSize().width - 16)),
         maxHeight: Math.min(396, Math.max(180, windowSize().height - 32)),
       }}
       trigger={
@@ -383,7 +384,7 @@ function WorktreeMenu(props: {
           }}
           onFocus={() => searchFocused.set(true)}
           onBlur={() => searchFocused.set(false)}
-          autoFocus
+          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           value={query()}
           onChange={({ value }) => {
             batch(() => {

@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, effect, platform, signal, Text, View, type JSX } from 'nsh';
+import { cleanup, effect, platform, signal, Text, View, windowSize, type JSX } from 'nsh';
 import { Input, Menu, Popover } from 'nsh/base';
 import type {
   AgentCreated,
@@ -153,108 +153,146 @@ export function RoomHeaderControls(props: {
   const searchOpen = signal(false);
   const activeMembers = () => props.members().filter((m) => !m.unavailable);
   const shownMembers = () => activeMembers().slice(0, 5);
+  const narrow = () => platform.idiom !== 'terminal' && windowSize().width < 520;
+  const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
+  const popoverWidth = () => Math.min(340, Math.max(220, windowSize().width - 16));
+  const headerBtnSize = () => (touch || narrow() ? 34 : 26);
   const overflowCount = () => Math.max(0, activeMembers().length - 5);
 
   return (
     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
-      {/* Overlapping member avatar stack */}
-      <View style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}>
-        <Each of={shownMembers()} key={roomMemberId}>
-          {(member, index) => {
-            const isWorking = () => member().activity === 'working';
-            const isWaiting = () =>
-              member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
-            const isInspected = () => props.inspecting() === roomMemberId(member());
-            const title = () =>
-              member().rootId ? props.name(roomMemberId(member())) : member().title;
-            const tip = () => {
-              const status = isWaiting()
-                ? tr('Delivery waiting')
-                : isWorking()
-                  ? tr('Delivery working')
-                  : null;
-              return status ? title() + ' · ' + status : title();
-            };
-            return (
-              <View
-                style={{
-                  position: 'relative',
-                  marginLeft: index() === 0 ? 0 : -6,
-                  zIndex: isInspected() ? 6 : 5 - index(),
-                }}
-              >
-                <If when={isWorking() && !isInspected()}>
-                  <BreathingMemberRing />
-                </If>
-                <Button
-                  accessibilityLabel={title()}
-                  tooltip={textTooltip(tip)}
-                  onPress={() => props.onOpenAgent(roomMemberId(member()))}
-                  style={{
-                    width: 22,
-                    height: 22,
-                    borderRadius: 11,
-                    backgroundColor: roomAvatarColor(roomMemberId(member())),
-                    borderWidth: 2,
-                    borderColor: isInspected() ? C.accent : C.background,
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                  }}
-                  hoverStyle={{ borderColor: C.accent }}
-                  activeStyle={{ borderColor: C.accent, opacity: 0.85 }}
-                  focusStyle={quietFocusStyle()}
-                >
-                  <Text
+      {/* On narrow screens collapse avatar stack to a compact member count pill so the Room title stays readable */}
+      <If
+        when={narrow()}
+        else={
+          <View style={{ flexDirection: 'row', alignItems: 'center', marginRight: 4 }}>
+            <Each of={shownMembers()} key={roomMemberId}>
+              {(member, index) => {
+                const isWorking = () => member().activity === 'working';
+                const isWaiting = () =>
+                  member().activity === 'waiting' || (member().pendingInteractions ?? 0) > 0;
+                const isInspected = () => props.inspecting() === roomMemberId(member());
+                const title = () =>
+                  member().rootId ? props.name(roomMemberId(member())) : member().title;
+                const tip = () => {
+                  const status = isWaiting()
+                    ? tr('Delivery waiting')
+                    : isWorking()
+                      ? tr('Delivery working')
+                      : null;
+                  return status ? title() + ' · ' + status : title();
+                };
+                return (
+                  <View
                     style={{
-                      fontSize: fontSizes.micro,
-                      fontWeight: fontWeights.semibold,
-                      color: '#FFFFFF',
+                      position: 'relative',
+                      marginLeft: index() === 0 ? 0 : -6,
+                      zIndex: isInspected() ? 6 : 5 - index(),
                     }}
                   >
-                    {roomAvatarInitial(member().title)}
-                  </Text>
-                </Button>
-                <If when={isWaiting()}>
-                  <BreathingWaitingDot />
-                </If>
-              </View>
-            );
-          }}
-        </Each>
+                    <If when={isWorking() && !isInspected()}>
+                      <BreathingMemberRing />
+                    </If>
+                    <Button
+                      accessibilityLabel={title()}
+                      tooltip={textTooltip(tip)}
+                      onPress={() => props.onOpenAgent(roomMemberId(member()))}
+                      style={{
+                        width: 22,
+                        height: 22,
+                        borderRadius: 11,
+                        backgroundColor: roomAvatarColor(roomMemberId(member())),
+                        borderWidth: 2,
+                        borderColor: isInspected() ? C.accent : C.background,
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                      hoverStyle={{ borderColor: C.accent }}
+                      activeStyle={{ borderColor: C.accent, opacity: 0.85 }}
+                      focusStyle={quietFocusStyle()}
+                    >
+                      <Text
+                        style={{
+                          fontSize: fontSizes.micro,
+                          fontWeight: fontWeights.semibold,
+                          color: '#FFFFFF',
+                        }}
+                      >
+                        {roomAvatarInitial(member().title)}
+                      </Text>
+                    </Button>
+                    <If when={isWaiting()}>
+                      <BreathingWaitingDot />
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+            <Button
+              accessibilityLabel={tr('Room members')}
+              tooltip={textTooltip(() => tr('Room members'))}
+              onPress={props.onOpenMembers}
+              style={{
+                marginLeft: shownMembers().length > 0 ? -4 : 0,
+                zIndex: 7,
+                minWidth: 22,
+                height: 22,
+                paddingHorizontal: overflowCount() > 0 ? 5 : 0,
+                borderRadius: 11,
+                backgroundColor: C.surface,
+                borderWidth: 1.5,
+                borderColor: C.background,
+                alignItems: 'center',
+                justifyContent: 'center',
+              }}
+              surface="filled"
+              fill={C.surface}
+              focusStyle={quietFocusStyle()}
+            >
+              <If
+                when={overflowCount() > 0}
+                else={<Icon name="plus" size={11} color={C.secondary} />}
+              >
+                <Text
+                  style={{
+                    fontSize: fontSizes.micro,
+                    fontWeight: fontWeights.semibold,
+                    color: C.secondary,
+                  }}
+                >
+                  {'+' + String(overflowCount())}
+                </Text>
+              </If>
+            </Button>
+          </View>
+        }
+      >
         <Button
           accessibilityLabel={tr('Room members')}
           tooltip={textTooltip(() => tr('Room members'))}
           onPress={props.onOpenMembers}
           style={{
-            marginLeft: shownMembers().length > 0 ? -4 : 0,
-            zIndex: 7,
-            minWidth: 22,
-            height: 22,
-            paddingHorizontal: overflowCount() > 0 ? 5 : 0,
-            borderRadius: 11,
-            backgroundColor: C.surface,
-            borderWidth: 1.5,
-            borderColor: C.background,
+            ...controlStyle(),
+            minHeight: headerBtnSize(),
+            height: headerBtnSize(),
+            paddingHorizontal: 8,
+            paddingVertical: 0,
+            borderRadius: radius(PILL),
+            flexDirection: 'row',
             alignItems: 'center',
-            justifyContent: 'center',
+            gap: 4,
+            backgroundColor: C.surface,
           }}
           surface="filled"
           fill={C.surface}
           focusStyle={quietFocusStyle()}
         >
-          <If when={overflowCount() > 0} else={<Icon name="plus" size={11} color={C.secondary} />}>
-            <Text
-              style={{
-                fontSize: fontSizes.micro,
-                fontWeight: fontWeights.semibold,
-                color: C.secondary,
-              }}
-            >
-              {'+' + String(overflowCount())}
-            </Text>
-          </If>
+          <Icon name="rooms" size={13} color={C.secondary} />
+          <Text style={{ ...captionTextStyle, color: C.secondary, fontWeight: fontWeights.medium }}>
+            {String(activeMembers().length)}
+          </Text>
         </Button>
-      </View>
+      </If>
 
       {/* Overlay Pinned popover (only when pins exist, with a quiet dot instead of noisy count) */}
       <If when={props.pinned().length > 0}>
@@ -274,16 +312,22 @@ export function RoomHeaderControls(props: {
               : undefined
           }
           {...popupMotionProps('down')}
-          popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 360, padding: 12, gap: 8 }}
+          popupStyle={{
+            ...floatingStyle(),
+            width: popoverWidth(),
+            maxHeight: 360,
+            padding: 12,
+            gap: 8,
+          }}
           trigger={
             <Button
               accessibilityLabel={tr('Pinned messages')}
               tooltip={textTooltip(() => tr('Pinned messages'))}
               style={{
                 ...controlStyle(),
-                minHeight: 26,
-                height: 26,
-                width: 26,
+                minHeight: headerBtnSize(),
+                height: headerBtnSize(),
+                width: headerBtnSize(),
                 paddingHorizontal: 0,
                 position: 'relative',
                 backgroundColor: pinnedOpen() ? stateLayer('selected') : 'transparent',
@@ -378,16 +422,22 @@ export function RoomHeaderControls(props: {
             : undefined
         }
         {...popupMotionProps('down')}
-        popupStyle={{ ...floatingStyle(), width: 340, maxHeight: 380, padding: 10, gap: 8 }}
+        popupStyle={{
+          ...floatingStyle(),
+          width: popoverWidth(),
+          maxHeight: 380,
+          padding: 10,
+          gap: 8,
+        }}
         trigger={
           <Button
             accessibilityLabel={tr('Search messages')}
             tooltip={textTooltip(() => tr('Search messages'))}
             style={{
               ...controlStyle(),
-              minHeight: 26,
-              height: 26,
-              width: 26,
+              minHeight: headerBtnSize(),
+              height: headerBtnSize(),
+              width: headerBtnSize(),
               paddingHorizontal: 0,
               backgroundColor: searchOpen() ? stateLayer('selected') : 'transparent',
             }}
@@ -424,9 +474,9 @@ export function RoomHeaderControls(props: {
               accessibilityLabel={tr('Room actions')}
               style={{
                 ...controlStyle(),
-                minHeight: 26,
-                height: 26,
-                width: 26,
+                minHeight: headerBtnSize(),
+                height: headerBtnSize(),
+                width: headerBtnSize(),
                 paddingHorizontal: 0,
               }}
               focusStyle={quietFocusStyle()}
@@ -493,7 +543,9 @@ function RoomSearchPopoverBody(props: {
       >
         <Icon name="search" size={13} color={C.muted} />
         <Input
-          autoFocus={platform.idiom !== 'terminal'}
+          autoFocus={
+            platform.idiom !== 'terminal' && platform.idiom !== 'phone' && platform.idiom !== 'pad'
+          }
           accessibilityLabel={tr('Search messages')}
           placeholder={tr('rooms.search_messages')}
           value={query()}

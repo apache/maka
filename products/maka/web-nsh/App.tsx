@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, mount, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, keyboardFrame, mount, safeArea, Scroll, signal, Text, View } from 'nsh';
 
 import { initializeAppearance } from '../workbench/app/appearance';
 import { PANEL_INSET } from '../workbench/app/chrome';
@@ -47,6 +47,7 @@ import {
   getServerOrigin,
   onBrowserEvent,
   replaceBrowserHash,
+  setBrowserHash,
 } from './src/webBridge';
 import { webHostRuntime } from './src/webHost';
 import { ConfigView } from './src/views/ConfigView';
@@ -127,11 +128,15 @@ export default function App() {
   const isAdmin = () => webHostRuntime.whoami()?.role === 'admin';
   const signedIn = () => webHostRuntime.whoami() !== null;
 
-  const navigate = (next: AppSurface) => {
+  const navigate = (next: AppSurface, options?: { fromHash?: boolean }) => {
     const resolved: AppSurface =
       (next === 'config' || next === 'storage') && !isAdmin() ? 'fleet' : next;
+    const enteringConsole = !options?.fromHash && surface() === 'chat' && resolved !== 'chat';
     surface.set(resolved);
-    void replaceBrowserHash(cleanHashForSurface(resolved));
+    const targetHash = cleanHashForSurface(resolved);
+    // Push a history entry when opening Server Console from Chat so mobile swipe-back returns to Chat.
+    if (enteringConsole) void setBrowserHash(targetHash);
+    else void replaceBrowserHash(targetHash);
   };
 
   webHostRuntime.setServerConsoleOpener((section) => {
@@ -165,7 +170,7 @@ export default function App() {
     }
     if (!alive) return;
     if (signedIn()) {
-      navigate(parsed.surface);
+      navigate(parsed.surface, { fromHash: true });
     }
   };
 
@@ -318,6 +323,10 @@ export default function App() {
                     minHeight: 0,
                     flexDirection: isCompact() ? 'column' : 'row',
                     backgroundColor: C.chrome,
+                    paddingTop: safeArea().top,
+                    paddingLeft: safeArea().left,
+                    paddingRight: safeArea().right,
+                    paddingBottom: Math.max(safeArea().bottom, keyboardFrame().height),
                   }}
                 >
                   <If
