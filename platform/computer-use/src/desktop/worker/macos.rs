@@ -225,6 +225,7 @@ fn read_output(mut input: impl Read, limit: usize) -> io::Result<Vec<u8>> {
 
 pub(super) fn bootstrap(arguments: &[OsString]) -> Option<ExitCode> {
     let role = MacRole::parse(arguments)?;
+    crate::macos::ensure_background_process();
     let result = role.and_then(|role| match role {
         MacRole::PermissionStatus(only) => crate::system_permission::process::finite_status(only),
         MacRole::PermissionRequest(grant) => {

@@ -74,8 +74,11 @@ fn status(id: &str, entries: &HashMap<String, Entry>) -> RenderState {
 }
 pub(super) fn run() -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    if !platform_macos::session::has_graphic_access() {
-        return Err("cursor_unavailable: no interactive graphic session".into());
+    {
+        if !platform_macos::session::has_graphic_access() {
+            return Err("cursor_unavailable: no interactive graphic session".into());
+        }
+        crate::macos::ensure_background_process();
     }
     #[cfg(target_os = "linux")]
     if std::env::var_os("DISPLAY").is_none() || std::env::var_os("WAYLAND_DISPLAY").is_some() {
