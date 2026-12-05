@@ -99,7 +99,7 @@ export function RootUiSettings(props: { owner: RootUiSettingsOwner }) {
           <If when={open()}>
             <Input
               accessibilityLabel={tr('Search interfaces')}
-              autoFocus
+              autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
               value={owner.query()}
               onChange={({ value }) => owner.query.set(value)}
               placeholder={tr('Search interfaces…')}

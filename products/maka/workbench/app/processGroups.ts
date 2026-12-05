@@ -172,6 +172,25 @@ export function groupLatestIsThought(
   return Boolean(lastRow && !lastRow.tool && lastRow.field === 'thinking');
 }
 
+/**
+ * Tool presentation key for a process group's icon, or `undefined` when the group has no tool
+ * (thoughts wear no icon). Returns `null` when a tool is present without a presentation key.
+ */
+export function groupLatestToolPresentation(
+  group: ProcessGroup,
+  row: (id: string) => Pick<Row, 'tool' | 'work'> | undefined,
+): string | null | undefined {
+  for (let at = group.rowIds.length - 1; at >= 0; at -= 1) {
+    const item = row(group.rowIds[at]);
+    if (item?.tool) return item.tool.call?.presentation ?? null;
+  }
+  const work = group.workRowId ? row(group.workRowId)?.work : undefined;
+  if (!work) return undefined;
+  if (work.last.kind === 'tool') return work.last.presentation ?? null;
+  if (work.tools > 0) return work.lastToolPresentation ?? null;
+  return undefined;
+}
+
 export function displayOrder(row: ProcessRow): HistoryOrder | undefined {
   if (row.order) return row.order;
   const sequence = row.startSequence ?? row.sequence;

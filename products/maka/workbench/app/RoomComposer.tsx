@@ -76,6 +76,7 @@ import {
   controlStyle,
   floatingStyle,
   inputTextStyle,
+  isTouchIdiom,
   layered,
   lineWidth,
   PILL,
@@ -674,6 +675,14 @@ export function RoomComposer(props: {
         const item = visibleChoices()[choice()];
         if (item) void selectChoice(item);
       }),
+      ...(visibleChoices().length > 0
+        ? [
+            node.bindKey('enter', () => {
+              const item = visibleChoices()[choice()];
+              if (item) void selectChoice(item);
+            }),
+          ]
+        : []),
     ];
     return () => {
       for (const stop of cleanups) stop();
@@ -818,7 +827,7 @@ export function RoomComposer(props: {
                 ref={(node) => searchField.set(node)}
                 onFocus={() => searchFocused.set(true)}
                 onBlur={() => searchFocused.set(false)}
-                autoFocus
+                autoFocus={!isTouchIdiom()}
                 accessibilityLabel={tr('Search sessions…')}
                 placeholder={tr('Search sessions…')}
                 value={query()}

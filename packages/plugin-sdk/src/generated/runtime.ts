@@ -9193,6 +9193,10 @@ export interface HistoryWorkGroup {
    * The first step's tool, when it is one.
    */
   firstToolUseId?: string | null;
+  /**
+   * Presentation key of the group's latest shown tool call, when that tool has one.
+   */
+  lastToolPresentation?: string | null;
   thoughts: number;
   tools: number;
   messages: number;

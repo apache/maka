@@ -31,7 +31,8 @@ import {
   type JSX,
 } from 'nsh';
 import type { InputRef, ScrollRef } from 'nsh';
-import { Input, Select, Switch } from 'nsh/base';
+import { Checkbox, Input, Select, Switch } from 'nsh/base';
+import { ChoiceIndicator } from './ChoiceIndicator';
 import { Icon } from './Icon';
 import { DialogFooter, DialogHeader, hasOpenModalSurface, ModalDialog } from './ModalDialog';
 import { tr } from './locale';
@@ -41,6 +42,7 @@ import {
   C,
   captionTextStyle,
   controlDisabledStyle,
+  controlFocusStyle,
   controlStyle,
   filledActiveStyle,
   filledHoverStyle,
@@ -51,6 +53,7 @@ import {
   ink,
   interactiveTransition,
   isDark,
+  layered,
   lineWidth,
   menuDetailTextStyle,
   menuRowStyle,
@@ -69,6 +72,7 @@ import {
 } from './ui';
 
 const terminal = platform.idiom === 'terminal';
+const touch = platform.idiom === 'phone' || platform.idiom === 'pad';
 /** The page's side margin; groups start here. */
 export const settingsGutter = terminal ? 0 : 24;
 /** Where text starts inside a group; the title, section names and notes align to it. */
@@ -86,7 +90,7 @@ export const settingsColumnStyle = (wide = false) =>
         width: '100%',
         maxWidth: wide ? settingsWideColumnWidth : settingsColumnWidth,
         alignSelf: 'center',
-        paddingHorizontal: settingsGutter,
+        paddingHorizontal: windowSize().width < 640 ? 12 : settingsGutter,
       } as const);
 
 type SettingsWideContext = (wide: boolean) => void;
@@ -712,6 +716,7 @@ export function SettingsSelect(props: {
 
 const fieldStyle = (disabled?: boolean, error?: boolean) => ({
   ...inputTextStyle,
+  ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
   color: disabled ? C.muted : C.text,
   placeholderColor: C.muted,
   backgroundColor: C.panel,
@@ -909,7 +914,7 @@ export function SettingsSearch(props: {
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
-        height: props.contained ? 28 : 32,
+        height: touch ? 36 : props.contained ? 28 : 32,
         paddingHorizontal: 10,
         backgroundColor: focused() ? C.background : props.contained ? C.panel : C.surface,
         borderWidth: lineWidth(),
@@ -927,7 +932,7 @@ export function SettingsSearch(props: {
           props.ref?.(node);
         }}
         accessibilityLabel={props.label}
-        autoFocus={props.autoFocus}
+        autoFocus={!touch && props.autoFocus}
         placeholder={`${props.label}…`}
         value={props.value}
         onChange={({ value }) => props.change(value)}
@@ -946,6 +951,7 @@ export function SettingsSearch(props: {
         autoCorrect={false}
         style={{
           ...inputTextStyle,
+          ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
           flex: 1,
           minWidth: 0,
           height: '100%',
@@ -1053,7 +1059,7 @@ export function SettingsInput(props: {
                 input = node;
               }}
               accessibilityLabel={props.label}
-              autoFocus={props.autoFocus}
+              autoFocus={!touch && props.autoFocus}
               value={props.value}
               placeholder={props.placeholder}
               onChange={({ value }) => props.change(value)}
@@ -1062,7 +1068,11 @@ export function SettingsInput(props: {
               readonly={props.readonly || props.disabled}
               autoCapitalize="none"
               autoCorrect={false}
-              style={{ ...fieldStyle(props.disabled, !!props.error), height: terminal ? 16 : 28 }}
+              style={{
+                ...fieldStyle(props.disabled, !!props.error),
+                ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
+                height: terminal ? 16 : touch ? 36 : 28,
+              }}
               focusStyle={{ borderColor: C.accent }}
             />
           }
@@ -1074,7 +1084,7 @@ export function SettingsInput(props: {
                 : {
                     flexDirection: 'row',
                     alignItems: 'center',
-                    height: 28,
+                    height: touch ? 36 : 28,
                     paddingRight: 2,
                     backgroundColor: C.panel,
                     borderWidth: lineWidth(),
@@ -1091,7 +1101,7 @@ export function SettingsInput(props: {
                 input = node;
               }}
               accessibilityLabel={props.label}
-              autoFocus={props.autoFocus}
+              autoFocus={!touch && props.autoFocus}
               value={props.value}
               placeholder={props.placeholder}
               onChange={({ value }) => props.change(value)}
@@ -1114,6 +1124,7 @@ export function SettingsInput(props: {
                     }
                   : {
                       ...inputTextStyle,
+                      ...(touch ? { fontSize: 16, lineHeight: 22 } : {}),
                       color: props.disabled ? C.muted : C.text,
                       placeholderColor: C.muted,
                       flex: 1,
@@ -1203,7 +1214,7 @@ export function SettingsTextArea(props: {
   monospace?: boolean;
   error?: string;
 }) {
-  const lineHeight = terminal ? 16 : 20;
+  const lineHeight = terminal ? 16 : touch ? 22 : 20;
   const padding = terminal ? 0 : 8;
   const visible = () => (props.lines ?? 8) * lineHeight;
   const focused = signal(false);
@@ -1214,8 +1225,11 @@ export function SettingsTextArea(props: {
   const measured = signal(0);
   const text = () => ({
     ...inputTextStyle,
+    ...(touch ? { fontSize: 16 } : {}),
     lineHeight,
-    ...(props.monospace ? { fontFamily: 'monospace', fontSize: fontSizes.secondary } : {}),
+    ...(props.monospace
+      ? { fontFamily: 'monospace', fontSize: touch ? 16 : fontSizes.secondary }
+      : {}),
   });
   return (
     <View style={{ gap: 4, padding: inset }}>
@@ -1356,12 +1370,17 @@ export function SettingsProblem(props: { message?: string; retry?: () => void })
 /** Keeps the decision and its actions together above the settings page. */
 export function SettingsConfirm(props: {
   title: string;
+  titleIcon?: JSX.Element;
   body?: string;
+  note?: string;
   error?: string;
   confirm: string;
+  confirmDisabled?: boolean;
   cancel?: string;
+  cancelAccessibilityLabel?: string;
   destructive?: boolean;
   disabled?: boolean;
+  children?: JSX.Element;
   onConfirm(): void;
   onCancel(): void;
 }) {
@@ -1376,8 +1395,12 @@ export function SettingsConfirm(props: {
       accessibilityDescription={props.body}
       onCancel={cancel}
     >
-      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 8 }}>
-        <DialogHeader title={props.title} detail={props.body} wrapTitle />
+      <Scroll style={{ flexShrink: 1, minHeight: 0 }} contentStyle={{ gap: 12 }}>
+        <DialogHeader icon={props.titleIcon} title={props.title} detail={props.body} wrapTitle />
+        {props.children}
+        <If when={props.note}>
+          <Text style={{ ...captionTextStyle, color: C.secondary }}>{props.note}</Text>
+        </If>
         <If when={props.error}>
           <SettingsProblem message={props.error} />
         </If>
@@ -1385,6 +1408,7 @@ export function SettingsConfirm(props: {
       <DialogFooter>
         <SettingsButton
           label={props.cancel ?? tr('Cancel')}
+          accessibilityLabel={props.cancelAccessibilityLabel}
           tone="quiet"
           autoFocus
           disabled={props.disabled}
@@ -1393,11 +1417,63 @@ export function SettingsConfirm(props: {
         <SettingsButton
           label={props.confirm}
           tone={props.destructive ? 'danger' : 'primary'}
-          disabled={props.disabled}
+          disabled={props.disabled || props.confirmDisabled}
           onPress={props.onConfirm}
         />
       </DialogFooter>
     </ModalDialog>
+  );
+}
+
+/** A deliberate pre-submit acknowledgement inside a confirmation dialog. */
+export function SettingsConsentCheck(props: {
+  label: string;
+  accessibilityLabel?: string;
+  checked: boolean;
+  disabled?: boolean;
+  onChange(): void;
+}) {
+  return (
+    <Checkbox
+      accessibilityLabel={props.accessibilityLabel ?? props.label}
+      checked={props.checked}
+      indicator={
+        <ChoiceIndicator kind="checkbox" checked={props.checked} disabled={props.disabled} />
+      }
+      disabled={props.disabled}
+      onChange={
+        typeof props.onChange === 'function'
+          ? () => {
+              clearDraftFocus();
+              props.onChange();
+            }
+          : props.onChange
+      }
+      style={{
+        flexDirection: 'row',
+        alignItems: 'center',
+        gap: 10,
+        minHeight: terminal ? 16 : 40,
+        paddingHorizontal: terminal ? 4 : 12,
+        paddingVertical: terminal ? 2 : 10,
+        borderRadius: terminal ? radius(6) : radius(12),
+        ...(terminal
+          ? {}
+          : {
+              backgroundColor: C.raised,
+              borderWidth: lineWidth(),
+              borderColor: props.checked && !props.disabled ? C.line : C.lineSoft,
+            }),
+        cursor: props.disabled || terminal ? undefined : 'pointer',
+      }}
+      hoverStyle={
+        terminal || props.disabled ? undefined : { backgroundColor: layered(C.raised, 'hover') }
+      }
+      focusStyle={controlFocusStyle()}
+      disabledStyle={controlDisabledStyle}
+    >
+      <Text style={{ ...labelStyle, color: C.text, flex: 1, minWidth: 0 }}>{props.label}</Text>
+    </Checkbox>
   );
 }
 

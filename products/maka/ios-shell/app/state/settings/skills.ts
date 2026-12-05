@@ -28,20 +28,30 @@ export async function readSkills(
   rpc: SettingsRpc,
   workspace: AgentWorkspace | null,
   query: string,
+  stillCurrent?: () => boolean,
 ) {
-  const first = await rpc.query('skillLibrary', 'list', { workspace, query, cursor: null });
-  if (first.kind !== 'page')
-    throw new Error(first.kind === 'changed' ? tr('Refresh and try again.') : tr('Unavailable'));
-  const entries = [...first.entries];
-  let cursor = first.after;
-  while (cursor != null) {
-    const page = await rpc.query('skillLibrary', 'list', { workspace, query, cursor });
-    if (page.kind !== 'page')
-      throw new Error(page.kind === 'changed' ? tr('Refresh and try again.') : tr('Unavailable'));
-    entries.push(...page.entries);
-    cursor = page.after;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    const first = await rpc.query('skillLibrary', 'list', { workspace, query, cursor: null });
+    if (stillCurrent && !stillCurrent()) return null;
+    if (first.kind === 'changed') continue;
+    if (first.kind !== 'page') throw new Error(tr('Unavailable'));
+    const entries = [...first.entries];
+    let cursor = first.after;
+    let changed = false;
+    while (cursor != null) {
+      const page = await rpc.query('skillLibrary', 'list', { workspace, query, cursor });
+      if (stillCurrent && !stillCurrent()) return null;
+      if (page.kind === 'changed') {
+        changed = true;
+        break;
+      }
+      if (page.kind !== 'page') throw new Error(tr('Unavailable'));
+      entries.push(...page.entries);
+      cursor = page.after;
+    }
+    if (!changed) return { ...first, entries };
   }
-  return { ...first, entries };
+  throw new Error(tr('Refresh and try again.'));
 }
 
 export async function readSkill(rpc: SettingsRpc, input: Omit<SkillLibraryRead, 'offset'>) {

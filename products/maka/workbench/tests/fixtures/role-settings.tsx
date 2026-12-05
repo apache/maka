@@ -21,11 +21,7 @@ import { cleanup, effect, host as events, mount, signal, Text, View } from 'nsh'
 import { Button } from 'nsh/base';
 import { AppliedRoleDetails } from '../../app/AppliedRoleDetails';
 import { RoleSettings } from '../../app/RoleSettings';
-import {
-  createRoleSettings,
-  type RoleDetail,
-  type RoleSummary,
-} from '../../app/roleSettingsState';
+import { createRoleSettings, type RoleDetail, type RoleSummary } from '../../app/roleSettingsState';
 import { createSettingsOperations } from '../../app/settingsOperations';
 import { C, captionTextStyle } from '../../app/ui';
 import { currentLocale } from '../../app/locale';
@@ -60,22 +56,21 @@ mount(() => {
             sourceName: 'Local',
             thinkingLevel:
               input.backend.kind === 'model'
-                ? input.backend.thinkingLevel ?? null
-                : input.backend.selection?.settings?.thinkingLevel ?? null,
+                ? (input.backend.thinkingLevel ?? null)
+                : (input.backend.selection?.settings?.thinkingLevel ?? null),
             backend: {
               kind: 'model',
               connectionId: 'local',
               modelId: 'test',
               thinkingLevel:
-                input.backend.kind === 'model' ? input.backend.thinkingLevel ?? null : null,
+                input.backend.kind === 'model' ? (input.backend.thinkingLevel ?? null) : null,
             },
           }
         : null,
       permissions: input.permissions ?? 'inherit',
       workspace: input.workspaceMode ?? 'same',
       skills: input.skills ?? [],
-      availability:
-        input.enabled === false ? { kind: 'disabled' } : { kind: 'available' },
+      availability: input.enabled === false ? { kind: 'disabled' } : { kind: 'available' },
       overridden: false,
     };
     return {
@@ -85,9 +80,67 @@ mount(() => {
     };
   };
 
+  const skills = [
+    {
+      bundled: false,
+      location: 'user:agents' as const,
+      path: '/home/.agents/skills/deep-code-review/SKILL.md',
+      installation: null,
+      preference: { enabled: true, pinned: false },
+      reference: 'user:agents:deep-code-review',
+      source: 'user',
+      name: 'deep-code-review',
+      description: 'Evidence-driven deep code review',
+      valid: true,
+      shadowedBy: null,
+      issues: [],
+    },
+    {
+      bundled: false,
+      location: 'user:agents' as const,
+      path: '/home/.agents/skills/simplify-audit/SKILL.md',
+      installation: null,
+      preference: { enabled: false, pinned: false },
+      reference: 'user:agents:simplify-audit',
+      source: 'user',
+      name: 'simplify-audit',
+      description: 'Audit complexity and dead paths',
+      valid: true,
+      shadowedBy: null,
+      issues: [],
+    },
+    {
+      bundled: true,
+      location: null,
+      path: 'bundled/deep-code-review/SKILL.md',
+      installation: null,
+      preference: { enabled: true, pinned: false },
+      reference: 'bundled:deep-code-review',
+      source: 'bundled',
+      name: 'deep-code-review',
+      description: 'Shadowed duplicate',
+      valid: true,
+      shadowedBy: 'user:agents:deep-code-review',
+      issues: [],
+    },
+  ];
+
   const host = {
     pendingSettings: async () => [],
-    query: async (_: string, method: string) => {
+    query: async (endpoint: string, method: string) => {
+      if (endpoint === 'skills' && method === 'list') {
+        return {
+          kind: 'page',
+          writable: true,
+          targets: [],
+          preferencesWritable: true,
+          preferenceRevision: 1,
+          revision: 'skills-1',
+          entries: skills,
+          after: null,
+          diagnostics: [],
+        };
+      }
       if (method === 'roles') {
         return {
           revision,
@@ -99,7 +152,7 @@ mount(() => {
       if (method === 'model') return { kind: 'ready', choice };
       if (method === 'models')
         return { kind: 'ready', revision: 'models', next: null, choices: [choice] };
-      throw Error(method);
+      throw Error(endpoint + ':' + method);
     },
     settingsMutation: async (_: string, method: string, input: Record<string, any>) => {
       let result: Record<string, unknown>;

@@ -634,6 +634,9 @@ pub struct WorkGroup {
     /// The first step's tool, when it is one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first_tool_use_id: Option<String>,
+    /// Presentation key of the group's latest shown tool call, when that tool has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_tool_presentation: Option<Box<str>>,
     pub thoughts: u64,
     pub tools: u64,
     pub messages: u64,

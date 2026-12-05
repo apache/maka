@@ -23,6 +23,7 @@ import {
   effect,
   computed,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -383,7 +384,7 @@ function WorktreeMenu(props: {
           }}
           onFocus={() => searchFocused.set(true)}
           onBlur={() => searchFocused.set(false)}
-          autoFocus
+          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           value={query()}
           onChange={({ value }) => {
             batch(() => {

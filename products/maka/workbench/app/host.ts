@@ -206,6 +206,11 @@ export function createHost(application: UiHost) {
     markdownSource,
     revealWorkspaceFile: (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
       nativeHost.revealWorkspaceFile(sessionId, path),
+    openWorkspaceFile:
+      typeof nativeHost.openWorkspaceFile === 'function'
+        ? (sessionId: string, path: Input<'agent', 'resolveRevealTarget'>['path']) =>
+            nativeHost.openWorkspaceFile(sessionId, path)
+        : undefined,
     openBrowser: (target: string) => nativeHost.openBrowser(target),
     async openLink(target: string, sessionId: string) {
       const source = await markdownSource(sessionId, target);
@@ -222,16 +227,6 @@ export function createHost(application: UiHost) {
           source.uri = await nativeResolveImageUri(source.uri);
         }
         return source;
-      }
-      if ('absolute' in source.path) {
-        const stream = await readFile({ sessionId, path: source.path });
-        try {
-          const file = await stream.readFile();
-          if (file.kind !== 'image') throw new UiError('This file is not a supported image.');
-          return { kind: 'image' as const, uri: file.uri };
-        } finally {
-          await stream.close();
-        }
       }
       return {
         path: source.path,

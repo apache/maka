@@ -19,30 +19,40 @@
 
 import { SettingsAnchor } from './SettingsAnchor';
 import { ModelSourceIcon } from './BrandIcon';
-import { Scroll, signal, Text, View, windowSize } from 'nsh';
+import { platform, Scroll, signal, Text, View, windowSize } from 'nsh';
 import { Popover } from 'nsh/base';
+import type { SkillLibraryEntry } from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon } from './Icon';
 import { ChoiceIndicator } from './ChoiceIndicator';
 import { ConfigurationScope } from './ConfigurationScope';
 import {
   Button,
   C,
+  PILL,
   captionTextStyle,
   controlStyle,
   controlDisabledStyle,
   floatingStyle,
+  lineWidth,
+  menuDetailTextStyle,
+  menuRowStyle,
   quietFocusStyle,
+  radius,
   stateLayer,
 } from './ui';
 import {
   isValidRoleSlug,
   slugFromRoleName,
   type RoleSettingsOwner,
+  type RoleSkillStatus,
   type RoleSummary,
 } from './roleSettingsState';
 import { LoadingIndicator, SettingsSkeleton } from './Loading';
 import { tr } from './locale';
 import {
+  cardRaisedActiveStyle,
+  cardRaisedHoverStyle,
+  settingsInset,
   SettingsBody,
   SettingsButton,
   SettingsConfirm,
@@ -320,14 +330,7 @@ export function RoleSettings(props: { owner: RoleSettingsOwner }) {
               disabled={disabled()}
               change={(value) => owner.change('workspaceMode', value as RoleSummary['workspace'])}
             />
-            <SettingsInput
-              label={tr('Associated skills')}
-              placeholder={tr('e.g. deep-code-review, simplify-audit')}
-              value={draft().skillsText}
-              change={(value) => owner.change('skillsText', value)}
-              disabled={disabled()}
-              stacked
-            />
+            <RoleSkillsSelect owner={owner} disabled={disabled()} />
           </SettingsSection>
 
           <If when={owner.editor()?.original}>
@@ -495,5 +498,269 @@ function RoleBackendSelect(props: { owner: RoleSettingsOwner; disabled: boolean 
         </View>
       </Scroll>
     </Popover>
+  );
+}
+
+function skillScopeLabel(entry: SkillLibraryEntry): string {
+  if (entry.bundled) return tr('Built-in');
+  if (entry.location?.startsWith('project:')) return tr('Project');
+  return tr('Personal');
+}
+
+function skillRowMeta(entry: SkillLibraryEntry): string {
+  const parts = [skillScopeLabel(entry)];
+  if (!entry.preference.enabled) parts.push(tr('Disabled'));
+  return parts.join(' · ');
+}
+
+function skillStatusLabel(status: RoleSkillStatus | null): string | null {
+  switch (status) {
+    case 'disabled':
+      return tr('Disabled');
+    case 'invalid':
+      return tr('Invalid skill');
+    case 'missing':
+      return tr('Unavailable');
+    default:
+      return null;
+  }
+}
+
+function RoleSkillsSelect(props: { owner: RoleSettingsOwner; disabled: boolean }) {
+  const owner = props.owner;
+  const open = signal(false);
+  const terminal = platform.idiom === 'terminal';
+  const selectedSkills = () => owner.editor()?.values.skills ?? [];
+
+  const triggerCaption = () => {
+    const count = selectedSkills().length;
+    return count > 0 ? tr('{count} selected', { count: String(count) }) : tr('Choose skills');
+  };
+
+  return (
+    <View>
+      <SettingsRow
+        label={tr('Associated skills')}
+        trailing={
+          <Popover
+            open={open() && !props.disabled}
+            onOpenChange={({ open: next }) => {
+              if (props.disabled) return;
+              open.set(next);
+              if (next) owner.ensureSkillsLoaded();
+              else owner.skillQuery.set('');
+            }}
+            placement="bottom"
+            align="end"
+            offset={4}
+            margin={8}
+            popupStyle={{
+              ...floatingStyle(),
+              width: Math.min(420, Math.max(0, windowSize().width - 16)),
+              maxHeight: Math.min(420, Math.max(0, windowSize().height - 16)),
+            }}
+            trigger={
+              <Button
+                accessibilityLabel={tr('Choose skills')}
+                disabled={props.disabled}
+                style={{
+                  minHeight: terminal ? 16 : 28,
+                  paddingLeft: terminal ? 0 : 10,
+                  paddingRight: terminal ? 0 : 6,
+                  borderRadius: terminal ? radius(8) : radius(PILL),
+                  backgroundColor: terminal ? undefined : C.cardRaised,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 6,
+                }}
+                hoverStyle={cardRaisedHoverStyle()}
+                activeStyle={cardRaisedActiveStyle()}
+                focusStyle={quietFocusStyle()}
+                disabledStyle={controlDisabledStyle}
+              >
+                <Text
+                  style={[
+                    { ...captionTextStyle, lineHeight: terminal ? 16 : 20, color: C.text },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
+                  {triggerCaption()}
+                </Text>
+                <Icon name="down" color={C.muted} size={14} />
+              </Button>
+            }
+          >
+            <SettingsSearch
+              label={tr('Search skills')}
+              value={owner.skillQuery()}
+              change={(value) => owner.skillQuery.set(value)}
+              onSubmit={owner.submitSkillQuery}
+            />
+            <Scroll style={{ minHeight: 0, flexShrink: 1, marginTop: terminal ? 0 : 4 }}>
+              <View style={{ gap: terminal ? 0 : 2 }}>
+                <If when={owner.skillsError()}>
+                  <SettingsRow label={owner.skillsError()} tone="muted" />
+                </If>
+                <If when={owner.skillsLoading() && !owner.skillsLoaded()}>
+                  <LoadingIndicator />
+                </If>
+                <Each of={owner.availableSkills()} key={(entry) => entry.reference}>
+                  {(entry) => {
+                    const selected = () => owner.isSkillSelected(entry());
+                    return (
+                      <Button
+                        accessibilityLabel={entry().name}
+                        selected={selected()}
+                        style={{
+                          ...menuRowStyle(),
+                          alignItems: 'flex-start',
+                          backgroundColor: selected() ? stateLayer('selected') : undefined,
+                        }}
+                        focusStyle={quietFocusStyle()}
+                        onPress={() => owner.toggleSkill(entry())}
+                      >
+                        <View style={{ paddingTop: terminal ? 0 : 2 }}>
+                          <ChoiceIndicator kind="checkbox" checked={selected()} />
+                        </View>
+                        <View style={{ flex: 1, minWidth: 0, gap: terminal ? 0 : 2 }}>
+                          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                            <Text
+                              style={[
+                                {
+                                  ...captionTextStyle,
+                                  color: entry().preference.enabled ? C.text : C.muted,
+                                  flex: 1,
+                                  minWidth: 0,
+                                },
+                                { numberOfLines: 1, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {entry().name}
+                            </Text>
+                            <Text
+                              style={{
+                                ...menuDetailTextStyle,
+                                color: C.muted,
+                                flexShrink: 0,
+                              }}
+                            >
+                              {skillRowMeta(entry())}
+                            </Text>
+                          </View>
+                          <If when={entry().description}>
+                            <Text
+                              style={[
+                                { ...menuDetailTextStyle, color: C.muted },
+                                { numberOfLines: 2, textOverflow: 'ellipsis' },
+                              ]}
+                            >
+                              {entry().description}
+                            </Text>
+                          </If>
+                        </View>
+                      </Button>
+                    );
+                  }}
+                </Each>
+                <If when={owner.canAddCustomSkill()}>
+                  <SettingsRow
+                    leading={<Icon name="plus" color={C.accentText} size={14} />}
+                    label={tr('Add "{name}"', { name: owner.canAddCustomSkill()! })}
+                    onPress={() => owner.addCustomSkill(owner.canAddCustomSkill()!)}
+                  />
+                </If>
+                <If
+                  when={
+                    !owner.skillsLoading() &&
+                    !owner.skillsError() &&
+                    owner.availableSkills().length === 0 &&
+                    !owner.canAddCustomSkill()
+                  }
+                >
+                  <SettingsRow
+                    label={
+                      owner.skillQuery().trim()
+                        ? tr('No skills match this search.')
+                        : tr('No skills found.')
+                    }
+                    tone="muted"
+                  />
+                </If>
+              </View>
+            </Scroll>
+          </Popover>
+        }
+      />
+      <If when={selectedSkills().length > 0}>
+        <View
+          style={{
+            paddingHorizontal: settingsInset,
+            paddingBottom: terminal ? 0 : 10,
+            flexDirection: 'row',
+            flexWrap: 'wrap',
+            gap: 6,
+          }}
+        >
+          <Each of={selectedSkills()} key={(name) => name}>
+            {(name) => {
+              const status = () => owner.skillStatus(name());
+              const statusText = () => skillStatusLabel(status());
+              const warns = () => status() === 'missing' || status() === 'invalid';
+              return (
+                <View
+                  style={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    gap: 4,
+                    paddingLeft: terminal ? 4 : 8,
+                    paddingRight: terminal ? 2 : 4,
+                    minHeight: terminal ? 16 : 24,
+                    borderRadius: terminal ? radius(6) : radius(PILL),
+                    backgroundColor: terminal ? undefined : C.cardRaised,
+                    borderWidth: terminal ? 0 : lineWidth(),
+                    borderColor: warns() ? C.warning : C.lineSoft,
+                  }}
+                >
+                  <Text
+                    style={{
+                      ...captionTextStyle,
+                      color: status() === 'active' || status() === null ? C.text : C.muted,
+                    }}
+                  >
+                    {name()}
+                  </Text>
+                  <If when={statusText()}>
+                    <Text
+                      style={{
+                        ...captionTextStyle,
+                        color: warns() ? C.warning : C.muted,
+                      }}
+                    >
+                      {'· ' + statusText()}
+                    </Text>
+                  </If>
+                  <Button
+                    accessibilityLabel={tr('Remove skill {name}', { name: name() })}
+                    disabled={props.disabled}
+                    onPress={() => owner.removeSkill(name())}
+                    style={{
+                      width: terminal ? 16 : 18,
+                      height: terminal ? 16 : 18,
+                      borderRadius: radius(PILL),
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                    }}
+                    focusStyle={quietFocusStyle()}
+                    disabledStyle={controlDisabledStyle}
+                  >
+                    <Icon name="close" color={C.muted} size={12} />
+                  </Button>
+                </View>
+              );
+            }}
+          </Each>
+        </View>
+      </If>
+    </View>
   );
 }

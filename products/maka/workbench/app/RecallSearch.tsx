@@ -17,7 +17,18 @@
  * under the License.
  */
 
-import { batch, cleanup, computed, effect, inputAction, List, signal, Text, View } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  List,
+  platform,
+  signal,
+  Text,
+  View,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import type { InputRef, ListRef } from 'nsh';
 import { keymap } from 'nsh';
@@ -46,6 +57,7 @@ import {
   lineWidth,
   quietFocusStyle,
   radius,
+  selectedRowStyle,
   fontSizes,
   fontWeights,
 } from './ui';
@@ -336,11 +348,13 @@ export function RecallSearch(props: {
                 disabled={opening()}
                 onPress={inputAction(widen, value())}
                 style={{ ...controlStyle(), paddingHorizontal: 10 }}
+                selectedStyle={selectedRowStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Text
                   style={{
                     ...captionTextStyle,
+                    fontWeight: within() === value() ? fontWeights.medium : undefined,
                     color: within() === value() ? C.text : C.muted,
                   }}
                 >
@@ -362,7 +376,7 @@ export function RecallSearch(props: {
         onBlur={() => searchFocused.set(false)}
         testID="recall-search"
         accessibilityLabel={tr('Search conversation history')}
-        autoFocus
+        autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
         value={query()}
         onChange={({ value: text }) => search(text)}
         onSubmit={submit}
@@ -374,10 +388,13 @@ export function RecallSearch(props: {
           placeholderColor: C.muted,
           height: compact() ? 32 : 40,
           backgroundColor: C.background,
+          borderWidth: lineWidth(),
+          borderColor: C.line,
           borderRadius: inputBorderRadius(),
           paddingHorizontal: 12,
-          fontSize: fontSizes.body,
+          fontSize: platform.idiom === 'phone' || platform.idiom === 'pad' ? 16 : fontSizes.body,
         }}
+        focusStyle={{ borderColor: C.accent }}
       />
       <If when={state().kind === 'empty'}>
         <Text style={{ ...bodyTextStyle, color: C.muted }}>

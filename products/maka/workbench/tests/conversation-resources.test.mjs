@@ -27,7 +27,17 @@ const resourceRoot = new URL('../../../../plugins/workspace/workspace-files/ui/'
 const native = {
   nsh: 'let tracking;\n    export const signal = initial => {\n      let value = initial;\n      const observers = new Set();\n      const read = () => { if (tracking) observers.add(tracking); return value; };\n      read.set = next => {\n        if (Object.is(value, next)) return;\n        value = next;\n        for (const observer of [...observers]) observer();\n      };\n      return read;\n    };\n    export const computed = fn => fn;\n    export const untracked = fn => { const previous = tracking; tracking = undefined; try { return fn(); } finally { tracking = previous; } };\n    export const effect = fn => {\n      let alive = true;\n      const run = () => {\n        if (!alive) return;\n        const previous = tracking;\n        tracking = run;\n        try { fn(); } finally { tracking = previous; }\n      };\n      globalThis.resourceScope.push(() => { alive = false; });\n      run();\n    };\n    export const cleanup = fn => globalThis.resourceScope.push(fn);',
   locale: `export const tr = key => key;`,
-  workspaceFileState: `export const createWorkspaceFiles = (_host, options) => ({ sessionId: options.sessionId });`,
+  workspaceFileState: `
+    export const createWorkspaceFiles = (_host, options) => ({ sessionId: options.sessionId });
+    export const isWorkspacePath = (path) => 'bytesBase64' in path;
+    export const filePathKey = (path) => isWorkspacePath(path) ? 'ws:' + path.bytesBase64 : 'ext:' + path.absolute;
+    export const externalBasename = (absolute) => {
+      const trimmed = absolute.replace(/[\\/]+$/, '');
+      if (!trimmed) return absolute;
+      const idx = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\\\'));
+      return idx >= 0 && idx < trimmed.length - 1 ? trimmed.slice(idx + 1) : trimmed;
+    };
+  `,
   CurrentFile: `export const createCurrentFile = (_host, target) => ({target, anchorValue: target.anchor, setAnchor(next) { this.anchorValue = next; }, dirty() { return Boolean(this.isDirty); }, saving() { return false; }, async save() { this.isDirty = false; return true; }, activate() {}, suspend() { this.suspended = true; }, dispose() {this.disposed = true;}});`,
   currentDiffState: `
     export const resolveDiffSource = (target) => target.source ?? { kind: 'working', area: target.area ?? 'worktree' };
@@ -698,4 +708,46 @@ test('workspace stage launchpad, PR tabs, fullscreen, worktree selection, and sc
       .scrollOffset,
     0,
   );
+});
+
+test('external file links open distinct read-only tabs with basename titles, anchors, and no workspace navigation', async (t) => {
+  const { resources, errors } = setup(t, async (target) => {
+    if (target.includes('notes.md')) {
+      return {
+        path: { absolute: '/Users/test/Desktop/notes.md' },
+        line: 11,
+        endLine: 19,
+        column: 3,
+      };
+    }
+    return {
+      path: { absolute: '/Users/test/other-repo/src/main.rs' },
+      line: 4,
+    };
+  });
+
+  await resources.openLink('A', 'file:///Users/test/Desktop/notes.md#L12-L20', () => false);
+  assert.deepEqual(errors, []);
+  assert.equal(resources.shown(), true);
+  const firstTab = resources.activeTab();
+  assert.equal(firstTab.kind, 'file');
+  assert.equal(firstTab.title, 'notes.md');
+  assert.deepEqual(firstTab.model.target.path, { absolute: '/Users/test/Desktop/notes.md' });
+  assert.equal(firstTab.model.target.parent, null);
+  assert.deepEqual(
+    {
+      line: firstTab.model.target.anchor?.line,
+      endLine: firstTab.model.target.anchor?.endLine,
+      column: firstTab.model.target.anchor?.column,
+    },
+    { line: 11, endLine: 19, column: 3 },
+  );
+  assert.equal(resources.fileNavigation(firstTab.model.target), undefined);
+
+  await resources.openLink('A', '/Users/test/other-repo/src/main.rs:5', () => false);
+  const secondTab = resources.activeTab();
+  assert.equal(secondTab.kind, 'file');
+  assert.equal(secondTab.title, 'main.rs');
+  assert.notEqual(secondTab.instance, firstTab.instance);
+  assert.equal(resources.tabs().length, 2);
 });

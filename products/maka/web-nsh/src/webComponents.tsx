@@ -21,6 +21,7 @@ import {
   effect,
   Image,
   keymap,
+  platform,
   Scroll,
   signal,
   Text,
@@ -273,7 +274,12 @@ export function ComposerInput(props: ComposerInputProps) {
         testID={props.testID}
         accessibilityLabel={props.accessibilityLabel}
         multiline
-        submitBehavior="submit"
+        submitBehavior={
+          (platform.idiom === 'phone' || platform.idiom === 'pad') &&
+          !props.captureKeys?.some((entry) => entry.key === 'enter')
+            ? 'newline'
+            : 'submit'
+        }
         pasteBehavior="insert"
         readonly={Boolean(props.readOnly)}
         value={props.value}

@@ -749,5 +749,15 @@
   "Slug": "Identifiant",
   "This role changed on disk. Reload and try again.": "Ce rôle a été modifié sur le disque. Rechargez-le puis réessayez.",
   "Worktree": "Worktree",
-  "Permission denied for this role location.": "Autorisation refusée pour cet emplacement de rôle."
+  "Permission denied for this role location.": "Autorisation refusée pour cet emplacement de rôle.",
+  "Built-in": "Intégré",
+  "Invalid skill": "Compétence invalide",
+  "Personal": "Personnel",
+  "Project": "Projet",
+  "Search skills": "Rechercher des compétences",
+  "{count} selected": "{count} sélectionné(s)",
+  "Add \"{name}\"": "Ajouter « {name} »",
+  "Could not load skills.": "Impossible de charger les compétences.",
+  "No skills match this search.": "Aucune compétence ne correspond à cette recherche.",
+  "Selected": "Sélectionnées"
 }

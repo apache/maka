@@ -17,7 +17,7 @@
  * under the License.
  */
 
-import { cleanup, mount, Scroll, signal, Text, View } from 'nsh';
+import { cleanup, keyboardFrame, mount, safeArea, Scroll, signal, Text, View } from 'nsh';
 
 import { initializeAppearance } from '../workbench/app/appearance';
 import { PANEL_INSET } from '../workbench/app/chrome';
@@ -318,6 +318,10 @@ export default function App() {
                     minHeight: 0,
                     flexDirection: isCompact() ? 'column' : 'row',
                     backgroundColor: C.chrome,
+                    paddingTop: safeArea().top,
+                    paddingLeft: safeArea().left,
+                    paddingRight: safeArea().right,
+                    paddingBottom: Math.max(safeArea().bottom, keyboardFrame().height),
                   }}
                 >
                   <If

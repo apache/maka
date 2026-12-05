@@ -60,6 +60,7 @@ import {
   C,
   bodyTextStyle,
   inputTextStyle,
+  isTouchIdiom,
   captionTextStyle,
   compact,
   controlStyle,
@@ -482,7 +483,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       hoverStyle={{ backgroundColor: C.actionHover }}
       focusStyle={actionFocusStyle()}
       activeStyle={{ backgroundColor: C.action }}
-      // Disabled, Send drops to the hover layer rather than fading its ink.
+      // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <If
@@ -491,7 +492,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           <Icon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
             size={composerToolbarIconSize}
-            color={primaryDisabled() && platform.idiom === 'terminal' ? C.muted : C.onAction}
+            color={primaryDisabled() ? C.muted : C.onAction}
           />
         }
       >
@@ -933,7 +934,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                             placeholderColor: C.muted,
                           }}
                           focusStyle={{ borderColor: C.accent }}
-                          autoFocus
+                          autoFocus={!isTouchIdiom()}
                           value={path()}
                           onChange={({ value }) => path.set(value)}
                           onSubmit={() => {
@@ -976,7 +977,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
                         onEscape={escapeComposer}
                         testID="message"
                         accessibilityLabel={tr('Message composer')}
-                        autoFocus={owner !== null || local !== null}
+                        autoFocus={!isTouchIdiom() && (owner !== null || local !== null)}
                         value={owner?.draft() ?? local?.draft() ?? ''}
                         readonly={owner ? !owner.editable() : !local || local.sending()}
                         onChange={

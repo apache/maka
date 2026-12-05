@@ -405,8 +405,6 @@ export function createExternalAgentSettings(
       }
       return true;
     },
-    title: () =>
-      confirmation() ? tr('Enable {name}', { name: confirmation()!.name }) : tr('External agents'),
   };
 }
 export type ExternalAgentSettingsOwner = ReturnType<typeof createExternalAgentSettings>;

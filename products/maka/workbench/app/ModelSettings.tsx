@@ -22,8 +22,10 @@ import {
   computed,
   effect,
   inputAction,
+  keyboardFrame,
   keymap,
   platform,
+  safeArea,
   Scroll,
   signal,
   Text,
@@ -579,6 +581,8 @@ export function ModelSettings(props: {
   };
   const wide = signal(false);
   const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
     <View
       style={{
@@ -586,6 +590,10 @@ export function ModelSettings(props: {
         minHeight: 0,
         flexDirection: rail() ? 'row' : 'column',
         backgroundColor: terminal ? C.background : C.chrome,
+        paddingTop: insets().top,
+        paddingLeft: insets().left,
+        paddingRight: insets().right,
+        paddingBottom: bottomInset(),
       }}
     >
       <If
@@ -600,20 +608,38 @@ export function ModelSettings(props: {
           >
             {narrowBackBar()}
             {!terminal ? searchBox() : null}
-            <View
-              style={{
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                paddingHorizontal: 8,
-                paddingTop: terminal ? 0 : inlineTitleBar ? 0 : 4,
-                paddingBottom: terminal ? 0 : 8,
-                gap: terminal ? 8 : 2,
-              }}
+            <If
+              when={terminal}
+              else={
+                <Scroll
+                  horizontal
+                  style={{ flexShrink: 0 }}
+                  contentStyle={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    paddingHorizontal: 8,
+                    paddingTop: inlineTitleBar ? 0 : 4,
+                    paddingBottom: 8,
+                    gap: 4,
+                  }}
+                >
+                  {sectionButtons()}
+                </Scroll>
+              }
             >
-              {terminal ? backToApp(false) : null}
-              {sectionButtons()}
-            </View>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  paddingHorizontal: 8,
+                  gap: 8,
+                }}
+              >
+                {backToApp(false)}
+                {sectionButtons()}
+              </View>
+            </If>
             {terminal ? searchBox() : null}
           </View>
         }

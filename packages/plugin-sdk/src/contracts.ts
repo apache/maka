@@ -21694,6 +21694,11 @@ export const contracts: {
                     description: "The first step's tool, when it is one.",
                     type: ['string', 'null'],
                   },
+                  lastToolPresentation: {
+                    description:
+                      "Presentation key of the group's latest shown tool call, when that tool has one.",
+                    type: ['string', 'null'],
+                  },
                   thoughts: {
                     type: 'integer',
                     format: 'uint64',
@@ -32441,6 +32446,11 @@ export const contracts: {
                     description: "The first step's tool, when it is one.",
                     type: ['string', 'null'],
                   },
+                  lastToolPresentation: {
+                    description:
+                      "Presentation key of the group's latest shown tool call, when that tool has one.",
+                    type: ['string', 'null'],
+                  },
                   thoughts: {
                     type: 'integer',
                     format: 'uint64',
@@ -40945,6 +40955,11 @@ export const contracts: {
                 maxLength: 71,
                 pattern: '^sha256:[a-f0-9]{64}$',
               },
+              imageOnly: {
+                description:
+                  'When true (e.g. inline Markdown image rendering), stop after sniffing the\nheader if the file is not a supported image instead of buffering and streaming text.',
+                type: 'boolean',
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'path'],
@@ -43701,12 +43716,31 @@ export const contracts: {
                 type: 'string',
               },
               path: {
-                $ref: '#/$defs/WorkspacePath',
+                $ref: '#/$defs/FileReadPath',
               },
             },
             additionalProperties: false,
             required: ['sessionId', 'path'],
             $defs: {
+              FileReadPath: {
+                description:
+                  'A file selected for reading. Only workspace paths are accepted by editing APIs.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/WorkspacePath',
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      absolute: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['absolute'],
+                  },
+                ],
+              },
               WorkspacePath: {
                 type: 'object',
                 properties: {

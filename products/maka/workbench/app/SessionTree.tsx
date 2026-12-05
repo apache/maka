@@ -379,6 +379,7 @@ export function SessionTree(props: {
                             style={{
                               ...controlStyle(),
                               width: 32,
+                              paddingHorizontal: 0,
                               alignItems: 'center',
                               justifyContent: 'center',
                             }}
@@ -438,6 +439,7 @@ export function SessionTree(props: {
                               style={{
                                 ...controlStyle(),
                                 width: 32,
+                                paddingHorizontal: 0,
                                 alignItems: 'center',
                                 justifyContent: 'center',
                               }}

@@ -20,7 +20,7 @@
 import { tr } from './locale';
 import { Text, View } from 'nsh';
 import type { JSX, ViewRef, ViewStyle } from 'nsh';
-import { Button as BaseButton, TitleBar, Tooltip } from 'nsh/base';
+import { Button as BaseButton, Menu, MenuItem, TitleBar, Tooltip } from 'nsh/base';
 import {
   colorScheme,
   computed,
@@ -383,9 +383,11 @@ export const secondaryTextStyle = {
   fontSize: fontSizes.secondary,
   lineHeight: platform.idiom === 'terminal' ? 16 : 20,
 };
+/** True on touch-primary idioms (phone / pad) where hover is absent and <16px inputs auto-zoom on iOS Safari. */
+export const isTouchIdiom = () => platform.idiom === 'phone' || platform.idiom === 'pad';
 export const inputTextStyle = {
-  fontSize: fontSizes.body,
-  lineHeight: platform.idiom === 'terminal' ? 16 : 20,
+  fontSize: isTouchIdiom() ? 16 : fontSizes.body,
+  lineHeight: platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 22 : 20,
 };
 export const captionTextStyle = { fontSize: fontSizes.secondary, lineHeight: 16 };
 export const codeTextStyle = {
@@ -401,17 +403,18 @@ export const shortcut = (label: string, keystroke: string) =>
   `${label} · ${keymap.label(keystroke)}`;
 export const controlStyle = () =>
   ({
-    minHeight: 32,
+    minHeight: isTouchIdiom() ? 36 : 32,
     paddingHorizontal: 12,
     paddingVertical: 8,
     borderRadius: platform.idiom === 'terminal' ? radius(8) : radius(PILL),
     justifyContent: 'center',
   }) as const;
-export const composerToolbarIconSize = platform.idiom === 'terminal' ? 16 : 14;
+export const composerToolbarIconSize =
+  platform.idiom === 'terminal' ? 16 : isTouchIdiom() ? 16 : 14;
 export const composerToolbarChevronSize = platform.idiom === 'terminal' ? 16 : 12;
 export const composerIconSlot = {
-  width: platform.idiom === 'terminal' ? 32 : 28,
-  height: platform.idiom === 'terminal' ? 32 : 28,
+  width: platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 34 : 28,
+  height: platform.idiom === 'terminal' ? 32 : isTouchIdiom() ? 34 : 28,
   flexShrink: 0,
   alignItems: 'center',
   justifyContent: 'center',
@@ -1043,7 +1046,14 @@ export function SidebarToggle(props: { expanded: boolean; toggle(): void }) {
       accessibilityLabel={label()}
       tooltip={textTooltip(label, 'bottom')}
       selected={props.expanded}
-      style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
+      style={{
+        ...controlStyle(),
+        width: isTouchIdiom() ? 36 : 32,
+        height: isTouchIdiom() ? 36 : 32,
+        paddingHorizontal: 8,
+        paddingVertical: 0,
+        alignItems: 'center',
+      }}
       hoverStyle={
         platform.idiom === 'terminal' ? { backgroundColor: C.surface } : controlHoverStyle()
       }
@@ -1128,8 +1138,18 @@ export function Header(props: {
   /** Extra controls for this conversation, before the header's view switcher. */
   actions?: JSX.Element;
   views?: JSX.Element;
+  /** Extra MenuItem entries folded into the narrow-viewport overflow menu. */
+  overflowItems?: JSX.Element;
 }) {
   const desktop = platform.idiom !== 'terminal';
+  const narrow = () => desktop && windowSize().width < 640;
+  const hasOverflow = () =>
+    Boolean(
+      props.files ||
+        props.role ||
+        props.inspector !== undefined ||
+        props.overflowItems !== undefined,
+    );
   const workspaceName = () => {
     const path = props.workspace;
     if (!path) return tr('Files');
@@ -1160,7 +1180,15 @@ export function Header(props: {
         alignItems: 'center',
         paddingLeft: paddingLeft(),
         paddingRight: paddingRight(),
-        height: desktop ? (topChromeBar ? PANEL_HEADER_HEIGHT : 32) : compact() ? 32 : 48,
+        height: desktop
+          ? narrow() || isTouchIdiom()
+            ? 44
+            : topChromeBar
+              ? PANEL_HEADER_HEIGHT
+              : 32
+          : compact()
+            ? 32
+            : 48,
         gap: desktop ? 4 : 8,
         borderBottomWidth: desktop ? 0 : 1,
         borderBottomColor: C.line,
@@ -1189,18 +1217,22 @@ export function Header(props: {
           <Text
             style={[
               desktop
-                ? { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: fontWeights.semibold }
+                ? narrow()
+                  ? { color: C.text, flex: 1, minWidth: 72, fontWeight: fontWeights.semibold }
+                  : { color: C.text, flexShrink: 1, minWidth: 0, fontWeight: fontWeights.semibold }
                 : { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.medium },
-              { numberOfLines: 1 },
+              { numberOfLines: 1, textOverflow: 'ellipsis' },
             ]}
           >
             {props.title}
           </Text>
         }
       >
-        {props.titleSlot}
+        <View style={narrow() ? { flex: 1, minWidth: 72 } : { flexShrink: 1, minWidth: 0 }}>
+          {props.titleSlot}
+        </View>
       </If>
-      <If when={Boolean(props.subtitle)}>
+      <If when={Boolean(props.subtitle) && !narrow()}>
         <Text
           style={[
             {
@@ -1216,7 +1248,7 @@ export function Header(props: {
           {props.subtitle}
         </Text>
       </If>
-      <If when={props.files && (!desktop || Boolean(props.workspace))}>
+      <If when={!narrow() && props.files && (!desktop || Boolean(props.workspace))}>
         <Button
           accessibilityLabel={tr('Browse workspace files')}
           tooltip={textTooltip(() => props.workspace || tr('Browse workspace files'), 'bottom')}
@@ -1253,7 +1285,7 @@ export function Header(props: {
           </Text>
         </Button>
       </If>
-      <If when={props.role}>
+      <If when={!narrow() && props.role}>
         <Button
           accessibilityLabel={tr('Applied role')}
           tooltip={textTooltip(() => `${tr('Applied role')}: ${props.role!.name}`, 'bottom')}
@@ -1288,11 +1320,78 @@ export function Header(props: {
           </Text>
         </Button>
       </If>
-      <If when={desktop}>
+      <If when={desktop && !narrow()}>
         <View style={{ flex: 1 }} />
       </If>
       {props.actions}
-      <If when={desktop && props.inspector !== undefined}>
+      <If when={narrow() && hasOverflow()}>
+        <Menu
+          offset={6}
+          margin={8}
+          popupStyle={{ ...floatingStyle(), minWidth: 180 }}
+          trigger={
+            <Button
+              accessibilityLabel={tr('More')}
+              style={{
+                ...controlStyle(),
+                width: 36,
+                height: 36,
+                minHeight: 36,
+                paddingHorizontal: 0,
+                paddingVertical: 0,
+                alignItems: 'center',
+              }}
+              hoverStyle={quietHoverStyle()}
+              activeStyle={quietActiveStyle()}
+              focusStyle={quietFocusStyle()}
+            >
+              <Icon name="more" size={16} color={C.secondary} />
+            </Button>
+          }
+        >
+          {props.overflowItems}
+          <If when={props.files && Boolean(props.workspace)}>
+            <MenuItem
+              accessibilityLabel={tr('Browse workspace files')}
+              onSelect={() => props.files?.()}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Browse workspace files')}
+              </Text>
+            </MenuItem>
+          </If>
+          <If when={props.role}>
+            <MenuItem
+              accessibilityLabel={tr('Applied role')}
+              onSelect={() => props.role?.open()}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Applied role') + ': ' + props.role!.name}
+              </Text>
+            </MenuItem>
+          </If>
+          <If when={props.inspector !== undefined}>
+            <MenuItem
+              accessibilityLabel={tr('Toggle session details')}
+              onSelect={() => props.inspector?.toggle()}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {tr('Toggle session details')}
+              </Text>
+            </MenuItem>
+          </If>
+        </Menu>
+      </If>
+      <If when={desktop && !narrow() && props.inspector !== undefined}>
         <Button
           accessibilityLabel={tr('Toggle session details')}
           tooltip={textTooltip(() => tr('Toggle session details'), 'bottom')}
@@ -1320,7 +1419,7 @@ export function Header(props: {
           />
         </Button>
       </If>
-      {props.views}
+      <If when={!narrow()}>{props.views}</If>
       <If when={desktop && props.stage !== undefined && !props.browser.close}>
         <Button
           class="group/stage-toggle"
@@ -1330,9 +1429,9 @@ export function Header(props: {
           onPress={props.stage!.toggle}
           style={{
             ...controlStyle(),
-            width: 28,
-            minHeight: 28,
-            height: 28,
+            width: narrow() || isTouchIdiom() ? 36 : 28,
+            minHeight: narrow() || isTouchIdiom() ? 36 : 28,
+            height: narrow() || isTouchIdiom() ? 36 : 28,
             paddingHorizontal: 0,
             paddingVertical: 0,
             alignItems: 'center',

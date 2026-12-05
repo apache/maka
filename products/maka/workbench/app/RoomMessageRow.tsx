@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, platform, signal, Text, View } from 'nsh';
-import { ContextMenu, Input, MenuItem } from 'nsh/base';
+import { ContextMenu, Input, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
@@ -52,6 +52,7 @@ import {
   controlStyle,
   floatingStyle,
   inputTextStyle,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
@@ -463,7 +464,7 @@ export function RoomMessageRow(props: {
                       >
                         <Text
                           class={
-                            platform.idiom === 'terminal'
+                            platform.idiom === 'terminal' || isTouchIdiom()
                               ? undefined
                               : 'opacity-0 group-hover:opacity-100'
                           }
@@ -538,8 +539,37 @@ export function RoomMessageRow(props: {
                       </View>
                     </If>
 
-                    {replyQuoteBlock()}
-                    {bodySection()}
+                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
+                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                        {replyQuoteBlock()}
+                        {bodySection()}
+                      </View>
+                      <If when={isTouchIdiom() && !isDeleted()}>
+                        <Menu
+                          offset={4}
+                          margin={8}
+                          popupStyle={floatingStyle()}
+                          trigger={
+                            <Button
+                              accessibilityLabel={tr('More')}
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: radius(6),
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
+                              }}
+                              focusStyle={controlFocusStyle()}
+                            >
+                              <Icon name="more" size={14} color={C.muted} />
+                            </Button>
+                          }
+                        >
+                          {contextMenuContent()}
+                        </Menu>
+                      </If>
+                    </View>
 
                     <If when={!isDeleted()}>
                       <RoomReactionStrip
@@ -576,7 +606,7 @@ export function RoomMessageRow(props: {
                 >
                   <View
                     class={
-                      platform.idiom === 'terminal'
+                      platform.idiom === 'terminal' || isTouchIdiom()
                         ? undefined
                         : 'opacity-0 group-hover:opacity-100'
                     }
@@ -599,6 +629,30 @@ export function RoomMessageRow(props: {
                     <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
                       {props.timeLabel}
                     </Text>
+                    <If when={isTouchIdiom() && !isDeleted()}>
+                      <Menu
+                        offset={4}
+                        margin={8}
+                        popupStyle={floatingStyle()}
+                        trigger={
+                          <Button
+                            accessibilityLabel={tr('More')}
+                            style={{
+                              width: 28,
+                              height: 28,
+                              borderRadius: radius(6),
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                            focusStyle={controlFocusStyle()}
+                          >
+                            <Icon name="more" size={14} color={C.muted} />
+                          </Button>
+                        }
+                      >
+                        {contextMenuContent()}
+                      </Menu>
+                    </If>
                   </View>
                   <View
                     style={{

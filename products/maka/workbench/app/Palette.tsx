@@ -18,7 +18,7 @@
  */
 
 import { tr } from './locale';
-import { cleanup, computed, effect, signal, Text, View, List } from 'nsh';
+import { cleanup, computed, effect, platform, signal, Text, View, List } from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, ViewStyle } from 'nsh';
 import { keymap } from 'nsh';
@@ -102,7 +102,7 @@ export function Palette(props: {
           onBlur={() => searchFocused.set(false)}
           testID="palette-search"
           accessibilityLabel={tr('Search commands')}
-          autoFocus
+          autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
           value={query()}
           onChange={({ value: text }) => {
             selected.set(0);
@@ -115,7 +115,7 @@ export function Palette(props: {
             placeholderColor: C.muted,
             color: C.text,
             height: compact() ? 32 : 40,
-            fontSize: fontSizes.body,
+            fontSize: platform.idiom === 'phone' || platform.idiom === 'pad' ? 16 : fontSizes.body,
           }}
         />
       </View>
