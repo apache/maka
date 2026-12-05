@@ -189,8 +189,9 @@ export function createStorageSettings(
             error.set('');
             loading.set(false);
           });
-        } catch {
-          // Keep the already-rendered overview if the follow-up is aborted or fails.
+        } catch (reason) {
+          if (!alive || seq !== overviewSeq || !active()) return;
+          error.set(errorText(reason, 'Could not read or update settings.'));
         }
       }
     } catch (reason) {

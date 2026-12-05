@@ -838,7 +838,18 @@ impl PendingStorageChanges {
         };
         match action {
             rusqlite::hooks::Action::SQLITE_INSERT => {
-                if self.dirty_cids.len() + self.inserted_refs.len() >= MAX_PENDING_STORAGE_CHANGES {
+                if matches!(
+                    ref_table,
+                    StorageRefTable::AgentHistorySnapshots
+                        | StorageRefTable::AgentHistorySnapshotImports
+                ) {
+                    // Rare snapshot creation/import also writes WITHOUT ROWID pin/run_ref tables.
+                    self.requires_full_rescan = true;
+                    self.dirty_cids.clear();
+                    self.inserted_refs.clear();
+                } else if self.dirty_cids.len() + self.inserted_refs.len()
+                    >= MAX_PENDING_STORAGE_CHANGES
+                {
                     self.requires_full_rescan = true;
                     self.dirty_cids.clear();
                     self.inserted_refs.clear();
@@ -851,18 +862,17 @@ impl PendingStorageChanges {
                     // Metadata-only updates whose content-reference columns are immutable:
                     // e.g. agent_run_specs.original_user_run (AFTER INSERT trigger),
                     // agent_cell_notifications.consumed_step/fact, agent_external_steering.admitted_fact,
-                    // agent_queue_events.memory_admission, agent_usage_aux_specs.automatic_pending,
-                    // agent_history_snapshots.request_json.
+                    // agent_queue_events.memory_admission, agent_usage_aux_specs.automatic_pending.
                     StorageRefTable::AgentRunSpecs
                     | StorageRefTable::AgentCellNotifications
                     | StorageRefTable::AgentExternalSteering
                     | StorageRefTable::AgentQueueEvents
-                    | StorageRefTable::AgentUsageAuxSpecs
-                    | StorageRefTable::AgentHistorySnapshots => {}
-                    // application_operations updates either mutate cleanup_json only (leaving
-                    // outcome_content_id NULL/unchanged) or settle outcome_content_id from NULL
-                    // to its immutable content ID. Re-read the row by rowid to check if a CID exists.
-                    StorageRefTable::ApplicationOperations => {
+                    | StorageRefTable::AgentUsageAuxSpecs => {}
+                    // application_operations updates either mutate cleanup_json only or settle
+                    // outcome_content_id from NULL -> immutable CID; agent_session_values UPSERTs
+                    // replace value_content_id while the in-memory tracker maps rowid -> old_cid.
+                    StorageRefTable::ApplicationOperations
+                    | StorageRefTable::AgentSessionValues => {
                         if self.dirty_cids.len() + self.inserted_refs.len()
                             >= MAX_PENDING_STORAGE_CHANGES
                         {
@@ -873,7 +883,8 @@ impl PendingStorageChanges {
                             self.inserted_refs.push((ref_table, rowid));
                         }
                     }
-                    // Any other reference-table UPDATE may replace an existing CID -> full rescan.
+                    // Snapshot updates (may populate WITHOUT ROWID snapshot_pins) or any other
+                    // reference-table UPDATE trigger an exact full rescan.
                     _ => {
                         self.requires_full_rescan = true;
                         self.dirty_cids.clear();
@@ -963,7 +974,10 @@ impl StorageChangeFeed {
     }
 }
 
+static NEXT_CONNECTION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 pub struct OwnedConnection {
+    instance_id: u64,
     admission: Arc<Admission>,
     writer_identity: WriterIdentity,
     physical_released: Arc<AtomicBool>,
@@ -1135,6 +1149,7 @@ impl OwnedConnection {
     }
     pub(crate) fn cloned(&self) -> Self {
         Self {
+            instance_id: self.instance_id,
             admission: self.admission.clone(),
             writer_identity: self.writer_identity,
             physical_released: self.physical_released.clone(),
@@ -1541,6 +1556,7 @@ impl OwnedConnection {
             })?;
         match initialized.await.unwrap_or(Err(StoreError::Initialization)) {
             Ok(writer_identity) => Ok(Self {
+                instance_id: NEXT_CONNECTION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
                 admission,
                 writer_identity,
                 physical_released,
@@ -1564,6 +1580,9 @@ impl OwnedConnection {
                 }
             }
         }
+    }
+    pub(crate) fn instance_id(&self) -> u64 {
+        self.instance_id
     }
     pub(crate) fn write_generation(&self) -> u64 {
         self.write_generation.load(Ordering::Acquire)

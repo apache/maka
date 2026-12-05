@@ -33,7 +33,7 @@ use maka_sandbox::workspace::BindingRef;
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
 use std::{
     collections::{BTreeSet, HashMap, HashSet},
     path::Path,
@@ -143,12 +143,11 @@ pub struct AccountingTotals {
     pub imported_snapshot_unique_bytes: u64,
 }
 
-/// Exact SHA-256 digest over the complete ordered primary-key sets of the three
-/// `WITHOUT ROWID` content-reference tables (`agent_history_snapshot_pins`,
-/// `agent_history_snapshot_run_refs`, `agent_executor_profile_contents`) that SQLite's
-/// `update_hook` does not report. Catches any insert, delete, or key replacement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct WithoutRowidDigest([u8; 32]);
+/// Exact ordered key set of the tiny `WITHOUT ROWID` `agent_executor_profile_contents`
+/// table (typically 0-20 rows; snapshot `WITHOUT ROWID` tables are already covered by
+/// `update_hook` on `agent_history_snapshots` / `agent_history_snapshot_imports`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct ExecutorProfilePins(Vec<(String, i64, i64)>);
 
 /// In-memory ownership tracker enabling exact O(changed CIDs) differential updates
 /// driven by `RootStore::storage_changes_since()`.
@@ -157,7 +156,10 @@ pub struct AgentStorageTracker {
     sessions: SessionTable,
     session_accounting: HashMap<String, SessionAccountingEntry>,
     totals: AccountingTotals,
-    without_rowid: WithoutRowidDigest,
+    /// Maps `agent_session_values.rowid -> value_content_id` so UPSERT overwrites
+    /// (`store(key, value)`) recompute both old and new CIDs without a full rescan.
+    session_value_cids: HashMap<i64, i64>,
+    executor_profile_pins: ExecutorProfilePins,
 }
 
 pub async fn inspect(data: &DataWriter) -> Result<AgentStorageSummary, StoreError> {
@@ -298,65 +300,24 @@ struct RawSession {
     config: Value,
 }
 
-fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
-    hasher.update((bytes.len() as u64).to_le_bytes());
-    hasher.update(bytes);
-}
-
-fn read_without_rowid_digest(conn: &Connection) -> WithoutRowidDigest {
-    let mut hasher = Sha256::new();
-
-    hasher.update(b"snapshot_pins\0");
+fn read_executor_profile_pins(conn: &Connection) -> ExecutorProfilePins {
+    let mut rows_out = Vec::new();
     if let Ok(mut stmt) = conn.prepare(
-        "SELECT snapshot, content_id FROM agent_history_snapshot_pins ORDER BY snapshot, content_id",
+        "SELECT profile_key, revision, content_id
+         FROM agent_executor_profile_contents
+         ORDER BY profile_key, revision, content_id",
     ) && let Ok(mut rows) = stmt.query([])
     {
         while let Ok(Some(row)) = rows.next() {
-            if let Ok(snap) = row.get_ref(0).and_then(|v| Ok(v.as_str()?))
-                && let Ok(cid) = row.get::<_, i64>(1)
-            {
-                hash_len_prefixed(&mut hasher, snap.as_bytes());
-                hasher.update(cid.to_le_bytes());
-            }
-        }
-    }
-
-    hasher.update(b"snapshot_run_refs\0");
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT snapshot, run, content_id FROM agent_history_snapshot_run_refs ORDER BY snapshot, run, content_id",
-    ) && let Ok(mut rows) = stmt.query([])
-    {
-        while let Ok(Some(row)) = rows.next() {
-            if let Ok(snap) = row.get_ref(0).and_then(|v| Ok(v.as_str()?))
-                && let Ok(run) = row.get_ref(1).and_then(|v| Ok(v.as_str()?))
-                && let Ok(cid) = row.get::<_, i64>(2)
-            {
-                hash_len_prefixed(&mut hasher, snap.as_bytes());
-                hash_len_prefixed(&mut hasher, run.as_bytes());
-                hasher.update(cid.to_le_bytes());
-            }
-        }
-    }
-
-    hasher.update(b"executor_profile_contents\0");
-    if let Ok(mut stmt) = conn.prepare(
-        "SELECT profile_key, revision, content_id FROM agent_executor_profile_contents ORDER BY profile_key, revision, content_id",
-    ) && let Ok(mut rows) = stmt.query([])
-    {
-        while let Ok(Some(row)) = rows.next() {
-            if let Ok(key) = row.get_ref(0).and_then(|v| Ok(v.as_str()?))
+            if let Ok(key) = row.get::<_, String>(0)
                 && let Ok(rev) = row.get::<_, i64>(1)
                 && let Ok(cid) = row.get::<_, i64>(2)
             {
-                hash_len_prefixed(&mut hasher, key.as_bytes());
-                hasher.update(rev.to_le_bytes());
-                hasher.update(cid.to_le_bytes());
+                rows_out.push((key, rev, cid));
             }
         }
     }
-
-    let digest: [u8; 32] = hasher.finalize().into();
-    WithoutRowidDigest(digest)
+    ExecutorProfilePins(rows_out)
 }
 
 fn load_working_sessions(conn: &Connection) -> Result<HashSet<String>, StoreError> {
@@ -909,7 +870,7 @@ impl Query for InspectAgentStorageFull {
     type Output = (AgentStorageSummary, AgentStorageTracker);
 
     fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
-        let without_rowid = read_without_rowid_digest(conn);
+        let executor_profile_pins = read_executor_profile_pins(conn);
         let working_sessions = load_working_sessions(conn)?;
         let raw_sessions = load_visible_sessions(conn)?;
         let mut sessions = SessionTable::new(&raw_sessions);
@@ -1033,10 +994,26 @@ impl Query for InspectAgentStorageFull {
             }
         }
 
+        let mut session_value_cids: HashMap<i64, i64> = HashMap::new();
+        if let Ok(mut stmt) =
+            conn.prepare("SELECT rowid, session, value_content_id FROM agent_session_values")
+            && let Ok(mut rows) = stmt.query([])
+        {
+            while let Ok(Some(row)) = rows.next() {
+                if let Ok(rowid) = row.get::<_, i64>(0)
+                    && let Ok(sid_str) = row.get_ref(1).and_then(|v| Ok(v.as_str()?))
+                    && let Ok(cid) = row.get::<_, i64>(2)
+                {
+                    let s_idx = sessions.intern_str(sid_str);
+                    session_value_cids.insert(rowid, cid);
+                    ledger.record_session_ref(s_idx, cid);
+                }
+            }
+        }
+
         for sql in [
             "SELECT session, body_content_id FROM agent_queue_events",
             "SELECT session, content_id FROM agent_queue_content_pins",
-            "SELECT session, value_content_id FROM agent_session_values",
             "SELECT session, content_id FROM agent_cell_notifications",
             "SELECT session, spec_content_id FROM agent_usage_aux_specs",
             "SELECT s.session, e.body_content_id FROM agent_usage_aux_events e JOIN agent_usage_aux_specs s ON s.request = e.request",
@@ -1149,7 +1126,8 @@ impl Query for InspectAgentStorageFull {
             sessions,
             session_accounting,
             totals,
-            without_rowid,
+            session_value_cids,
+            executor_profile_pins,
         };
         Ok((summary, tracker))
     }
@@ -1160,6 +1138,7 @@ fn resolve_inserted_ref_cids(
     conn: &Connection,
     table: StorageRefTable,
     rowid: i64,
+    session_value_cids: &mut HashMap<i64, i64>,
     affected_cids: &mut BTreeSet<i64>,
     affected_artifact_sessions: &mut HashSet<String>,
     affected_imported_sessions: &mut HashSet<String>,
@@ -1205,7 +1184,20 @@ fn resolve_inserted_ref_cids(
             single_cid("SELECT content_id FROM agent_standalone_cell_pins WHERE rowid = ?1", affected_cids);
         }
         StorageRefTable::AgentSessionValues => {
-            single_cid("SELECT value_content_id FROM agent_session_values WHERE rowid = ?1", affected_cids);
+            if let Some(old_cid) = session_value_cids.get(&rowid).copied() {
+                affected_cids.insert(old_cid);
+            }
+            if let Ok(Some(new_cid)) = conn
+                .query_row(
+                    "SELECT value_content_id FROM agent_session_values WHERE rowid = ?1",
+                    [rowid],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+            {
+                session_value_cids.insert(rowid, new_cid);
+                affected_cids.insert(new_cid);
+            }
         }
         StorageRefTable::AgentCellNotifications => {
             single_cid("SELECT content_id FROM agent_cell_notifications WHERE rowid = ?1", affected_cids);
@@ -1499,9 +1491,10 @@ impl Query for RefreshAgentStorageDelta {
     fn execute(self, conn: &Connection) -> Result<Self::Output, StoreError> {
         let mut tracker = self.tracker;
 
-        // Verify exact set identity of the 3 WITHOUT ROWID tables that update_hook skips.
-        let current_without_rowid = read_without_rowid_digest(conn);
-        if current_without_rowid != tracker.without_rowid {
+        // Verify the tiny WITHOUT ROWID executor profile table (0-20 rows); snapshot WITHOUT
+        // ROWID tables are already invalidated by update_hook on agent_history_snapshots/imports.
+        let current_executor_pins = read_executor_profile_pins(conn);
+        if current_executor_pins != tracker.executor_profile_pins {
             return Ok(None);
         }
 
@@ -1521,6 +1514,7 @@ impl Query for RefreshAgentStorageDelta {
                         conn,
                         table,
                         rowid,
+                        &mut tracker.session_value_cids,
                         &mut affected_cids,
                         &mut affected_artifact_sessions,
                         &mut affected_imported_sessions,

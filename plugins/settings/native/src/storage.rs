@@ -93,6 +93,7 @@ type DbstatWatchRx = tokio::sync::watch::Receiver<Option<(bool, BTreeMap<String,
 struct RootCacheState {
     invalidation_epoch: u64,
     disk_loaded: bool,
+    instance_id: Option<u64>,
     write_generation: Option<u64>,
     summary: Option<Arc<AgentStorageSummary>>,
     tracker_generation: Option<u64>,
@@ -260,11 +261,14 @@ async fn cached_agent_summary(
         .map_err(|_| "settings_storage_unavailable")?
         .root_id()
         .to_owned();
+    let instance_id = log.instance_id();
     let cache = cache_for_root(&root_id);
 
-    // L0: exact generation fast path.
+    // L0: exact (instance_id, write_generation) fast path so reopening RootStore in-process
+    // with a fresh generation counter starting at 0 can NEVER collide with a closed instance.
     let gen_before = log.write_generation();
     if let Ok(state) = cache.state.lock()
+        && state.instance_id == Some(instance_id)
         && state.write_generation == Some(gen_before)
         && let Some(summary) = state.summary.as_ref()
     {
@@ -280,14 +284,22 @@ async fn cached_agent_summary(
         .map(|s| s.invalidation_epoch)
         .unwrap_or(0);
     if let Ok(state) = cache.state.lock()
+        && state.instance_id == Some(instance_id)
         && state.write_generation == Some(gen_locked)
         && let Some(summary) = state.summary.as_ref()
     {
         return Ok(summary.clone());
     }
 
-    // Take existing in-memory tracker out so we can advance it without holding the mutex across SQL.
+    // Take existing in-memory tracker ONLY if it belongs to this writer instance.
     let taken_tracker = cache.state.lock().ok().and_then(|mut s| {
+        if s.instance_id != Some(instance_id) {
+            s.tracker = None;
+            s.tracker_generation = None;
+            s.summary = None;
+            s.write_generation = None;
+            return None;
+        }
         let tracker = s.tracker.take()?;
         let t_gen = s.tracker_generation.take()?;
         Some((tracker, t_gen))
@@ -329,6 +341,7 @@ async fn cached_agent_summary(
     if let Ok(mut state) = cache.state.lock()
         && state.invalidation_epoch == start_epoch
     {
+        state.instance_id = Some(instance_id);
         state.tracker = Some(updated_tracker);
         state.tracker_generation = Some(snapshot_lower_bound_gen);
         if gen_after == snapshot_lower_bound_gen {
@@ -4285,6 +4298,103 @@ mod tests {
         assert_eq!(s1_after_op.reclaimable_bytes, s1_full_op.reclaimable_bytes);
         assert_eq!(s1_after_op.referenced_bytes, s1_full_op.referenced_bytes);
 
+        // Overwriting an existing store(key, value) via ON CONFLICT DO UPDATE on agent_session_values
+        // MUST stay on incremental path (never RequiresFullRescan) and track both old and new CIDs!
+        let gen_before_sv = store.write_generation();
+        struct SessionValueUpsert {
+            cid: i64,
+            sha: &'static str,
+            len: usize,
+        }
+        impl Statement for SessionValueUpsert {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                let payload = format!(r#"{{"pad":"{}"}}"#, "v".repeat(self.len - 10));
+                tx.execute(
+                    "INSERT INTO contents(id, content_sha256, payload, encoding) VALUES(?1, ?2, CAST(?3 AS BLOB), 0)",
+                    rusqlite::params![self.cid, self.sha, payload],
+                )?;
+                tx.execute(
+                    "INSERT INTO agent_session_values(session, key, value_content_id, fact_id)
+                     VALUES('s-1', 'shared-key', ?1, 'fact-sv')
+                     ON CONFLICT(session, key) DO UPDATE SET value_content_id = excluded.value_content_id",
+                    rusqlite::params![self.cid],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer
+            .write(SessionValueUpsert {
+                cid: 5,
+                sha: "sha-sv-5",
+                len: 512,
+            })
+            .await
+            .unwrap();
+        let after_sv1: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(
+            after_sv1
+                .items
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes,
+            4096 + 512
+        );
+        let gen_before_sv2 = store.write_generation();
+        writer
+            .write(SessionValueUpsert {
+                cid: 6,
+                sha: "sha-sv-6",
+                len: 1536,
+            })
+            .await
+            .unwrap();
+        assert!(
+            !matches!(
+                store.storage_changes_since(gen_before_sv2),
+                StorageChangesSince::RequiresFullRescan { .. }
+            ),
+            "overwriting an existing agent_session_values key MUST NOT trigger full rescan"
+        );
+        let _ = gen_before_sv;
+        let after_sv2: SessionsPage =
+            serde_json::from_value(sessions(&store, json!({})).await.unwrap()).unwrap();
+        let full_sv2 = maka_agent_state::storage::inspect(&writer).await.unwrap();
+        assert_eq!(
+            after_sv2
+                .items
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes,
+            4096 + 1536
+        );
+        assert_eq!(
+            after_sv2
+                .items
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes,
+            full_sv2
+                .sessions
+                .iter()
+                .find(|i| i.session_id == "s-1")
+                .unwrap()
+                .reclaimable_bytes
+        );
+
         // 7. I4 regression: dbstat_needs_refresh MUST trigger on bidirectional freelist growth
         //    even when total page_count stays completely unchanged!
         assert!(
@@ -4331,12 +4441,9 @@ mod tests {
             }
         }
         reopened_writer.write(ShareCid1AfterReopen).await.unwrap();
-        // Reset in-memory cache to simulate brand-new process after restart.
-        {
-            let cache = cache_for_root(&root_id);
-            let mut st = cache.state.lock().unwrap();
-            *st = RootCacheState::default();
-        }
+        // Deliberately do NOT clear the process-wide cache: reopening RootStore in the same
+        // process must isolate memory cache by instance_id even if write_generation matches!
+        let _ = root_id;
         let reopened_page: SessionsPage =
             serde_json::from_value(sessions(&reopened, json!({})).await.unwrap()).unwrap();
         let s1_reopened = reopened_page
@@ -4345,8 +4452,8 @@ mod tests {
             .find(|i| i.session_id == "s-1")
             .unwrap();
         assert_eq!(
-            s1_reopened.reclaimable_bytes, 0,
-            "reopened RootStore must observe newly shared cid=1 rather than stale persisted totals"
+            s1_reopened.reclaimable_bytes, 1536,
+            "reopened RootStore must observe newly shared cid=1 (leaving only cid=6=1536 B) rather than stale totals"
         );
         reopened.close().await.unwrap();
     }
