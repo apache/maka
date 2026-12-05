@@ -154,6 +154,7 @@ export interface LoadedDoc {
   lastSavedDocJson: string;
   save: SaveState;
   error: string | null;
+  pendingExternalLoad: symbol | null;
   stopWatch: () => void;
 }
 
@@ -261,6 +262,7 @@ export function createNotesDocSession(options: {
     }
     const localMd = serializeCurrentMarkdown(doc);
     if (nextText.trimEnd() === localMd.trimEnd()) {
+      doc.pendingExternalLoad = null;
       doc.version = nextVersion;
       doc.diskText = nextText;
       doc.lastSavedDocJson = editor.getDocJson();
@@ -274,10 +276,21 @@ export function createNotesDocSession(options: {
       return;
     }
     if (doc.save.kind === 'clean') {
+      const loadToken = Symbol('external-load');
+      doc.pendingExternalLoad = loadToken;
       void editor
-        .loadMarkdown(nextText, () => alive && current === doc && doc.save.kind === 'clean', false)
+        .loadMarkdown(
+          nextText,
+          () =>
+            alive &&
+            current === doc &&
+            doc.save.kind === 'clean' &&
+            doc.pendingExternalLoad === loadToken,
+          false,
+        )
         .then((res) => {
-          if (!alive || current !== doc) return;
+          if (!alive || current !== doc || doc.pendingExternalLoad !== loadToken) return;
+          doc.pendingExternalLoad = null;
           if (!res.applied) {
             // User started editing the previous revision while nextText was hydrating: enter conflict.
             if (doc.save.kind !== 'clean') applyExternalUpdate(doc, nextText, nextVersion);
@@ -293,6 +306,7 @@ export function createNotesDocSession(options: {
         });
       return;
     }
+    doc.pendingExternalLoad = null;
     const diff = computeIncomingDiffHighlights(editor.getDocNode(), localMd, nextText);
     doc.save = {
       kind: 'conflict',
@@ -343,15 +357,21 @@ export function createNotesDocSession(options: {
         doc.lastSavedDocJson = savingDocJson;
         doc.error = null;
         const currentSave: SaveState = current.save;
+        const matchesSaved =
+          editor.getDocJson() === savingDocJson && serializeCurrentMarkdown(doc) === text;
         if (
-          currentSave.kind === 'clean' ||
-          (currentSave.kind === 'dirty' && currentSave.editVersion === savingVersion)
+          matchesSaved &&
+          (currentSave.kind === 'clean' ||
+            (currentSave.kind === 'dirty' && currentSave.editVersion === savingVersion))
         ) {
           doc.save = { kind: 'clean' };
           emit();
           return true;
         }
-        if (currentSave.kind === 'dirty') {
+        if (currentSave.kind === 'clean') {
+          doc.save = { kind: 'dirty', editVersion: vault.nextVersion() };
+        }
+        if (doc.save.kind === 'dirty') {
           scheduleSave();
         }
         emit();
@@ -448,6 +468,7 @@ export function createNotesDocSession(options: {
       lastSavedDocJson: restoreDraft ? '' : loaded.docJson,
       save,
       error: docError,
+      pendingExternalLoad: null,
       stopWatch: () => undefined,
     };
 
@@ -663,6 +684,8 @@ export function createNotesDocSession(options: {
     const { editVersion, externalText, externalVersion } = doc.save;
     editor.paintHighlights(null);
     if (acceptExternal) {
+      const loadToken = Symbol('accept-external');
+      doc.pendingExternalLoad = loadToken;
       backend.vault().clear(doc.docKey);
       doc.save = { kind: 'clean' };
       doc.error = null;
@@ -670,11 +693,16 @@ export function createNotesDocSession(options: {
       void editor
         .loadMarkdown(
           externalText,
-          () => alive && current === doc && doc.save.kind === 'clean',
+          () =>
+            alive &&
+            current === doc &&
+            doc.save.kind === 'clean' &&
+            doc.pendingExternalLoad === loadToken,
           false,
         )
         .then((res) => {
-          if (!alive || current !== doc) return;
+          if (!alive || current !== doc || doc.pendingExternalLoad !== loadToken) return;
+          doc.pendingExternalLoad = null;
           if (!res.applied) {
             if (doc.save.kind !== 'clean') applyExternalUpdate(doc, externalText, externalVersion);
             return;

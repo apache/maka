@@ -529,3 +529,55 @@ test('watch Deleted cancels an in-flight open of that note; watch echo before sa
   assert.equal(await switchToB, true);
   assert.equal(h2.session.current?.target.id, 'b');
 });
+
+test('undoing back to pre-save text while save RPC is in flight stays dirty instead of losing the undo', async () => {
+  const saveGate = deferred();
+  const h = makeHarness({
+    savePersonal: async (id, content) => {
+      await saveGate.promise;
+      h.personal.set(id, { id, content, revision: 'rA2' });
+      return { kind: 'saved', version: 'rA2', diskText: content };
+    },
+  });
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Edited A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+
+  const switchToB = h.session.openPersonal('b');
+  // While save of '# Edited A' is in flight, user undoes back to '# Note A'.
+  h.editor.setBody('# Note A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  assert.equal(h.session.current?.save.kind, 'clean');
+
+  saveGate.resolve();
+  assert.equal(await switchToB, false);
+  assert.equal(h.session.current?.target.id, 'a');
+  assert.equal(h.session.current?.save.kind, 'dirty');
+  assert.equal(h.editor.body, '# Note A');
+});
+
+test('out-of-order external updates (slow r2 then fast r3) never let stale r2 overwrite r3', async () => {
+  const gateR2 = deferred();
+  const editor = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# External r2') await gateR2.promise;
+    },
+  });
+  const h = makeHarness({ editor });
+  await h.session.openPersonal('a');
+
+  h.personal.set('a', { id: 'a', content: '# External r2', revision: 'rA2' });
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+
+  h.personal.set('a', { id: 'a', content: '# External r3', revision: 'rA3' });
+  h.session.handlePersonalWatchChanged('a', 'rA3');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# External r3');
+  assert.equal(h.session.current?.version, 'rA3');
+
+  gateR2.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# External r3');
+  assert.equal(h.session.current?.version, 'rA3');
+});
