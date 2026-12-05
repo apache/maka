@@ -93,7 +93,7 @@ import {
   View,
 } from 'nsh';
 import type { ListRef, ReadonlyListSource, ViewRef } from 'nsh';
-import { TextView } from 'nsh/base';
+import { MenuItem, TextView } from 'nsh/base';
 import {
   documentTargets,
   recentLinks,
@@ -125,6 +125,8 @@ import {
   IconButton,
   C,
   Header,
+  menuRowHoverStyle,
+  menuRowStyle,
   ViewSegment,
   captionTextStyle,
   controlStyle,
@@ -5377,7 +5379,10 @@ export function Conversation(props: ConversationProps) {
   // Whether the history list has content scrolled out above or below it.
   const historyAbove = signal(false);
   const historyBelow = signal(false);
-  const awayFromLatest = () => historyBelow() || historyFollowPaused();
+  const historyAwayFromEnd = signal(false);
+  // Show "Latest" only when the reader paused following or content sits genuinely
+  // past the follow threshold, avoiding false flashes from sub-threshold layout drift.
+  const awayFromLatest = () => historyAwayFromEnd() || historyFollowPaused();
   // At the end of a paused group there is nothing below to reach, only
   // following to resume, and nothing to follow once the run has ended.
   const pausedAtEnd = () =>
@@ -6250,6 +6255,24 @@ export function Conversation(props: ConversationProps) {
             </View>
           )
         }
+        overflowItems={
+          platform.idiom === 'terminal' || ownHandle.empty() ? undefined : (
+            <MenuItem
+              accessibilityLabel={reading() === 'chat' ? tr('Trajectory') : tr('Chat')}
+              onSelect={inputAction(chooseReading, {
+                owner: sessionId,
+                mode: reading() === 'chat' ? 'trajectory' : 'chat',
+              })}
+              style={menuRowStyle()}
+              hoverStyle={menuRowHoverStyle()}
+              focusStyle={menuRowHoverStyle()}
+            >
+              <Text style={{ ...captionTextStyle, color: C.text }}>
+                {reading() === 'chat' ? tr('Trajectory') : tr('Chat')}
+              </Text>
+            </MenuItem>
+          )
+        }
       />
       <View
         style={{
@@ -6448,7 +6471,7 @@ export function Conversation(props: ConversationProps) {
                 selectedTrajectory() === null &&
                 (reading() !== 'trajectory' || trajectoryRange() === null) &&
                 navigation() === null
-                  ? { autoscrollToBottomThreshold: historyEndTolerance }
+                  ? { autoscrollToBottomThreshold: historyFollowThreshold }
                   : {}
               }
               // The list spans the margins too, so the wheel scrolls it anywhere
@@ -6472,6 +6495,7 @@ export function Conversation(props: ConversationProps) {
                 historyMaxOffset = end;
                 historyAbove.set(offset > 1);
                 historyBelow.set(distance > 1);
+                historyAwayFromEnd.set(distance > historyFollowThreshold);
                 if (movement !== 0 && historyScrollInput === 'pending') historyScrollInput = 'idle';
                 if (scrolled && movement < 0) {
                   deferOlderUntilScroll = false;

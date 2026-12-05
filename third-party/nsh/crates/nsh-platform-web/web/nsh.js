@@ -279,7 +279,7 @@ const KEYFRAMES = `
    box the core laid out to show a focused field. */
 .nsh-root { position: relative; width: 100%; height: 100%; overflow: clip; -webkit-user-select: none; user-select: none;
   -webkit-tap-highlight-color: transparent; -webkit-touch-callout: none;
-  touch-action: none; }
+  touch-action: pinch-zoom; }
 .nsh-root * { box-sizing: border-box; }
 .nsh-v { position: absolute; margin: 0; padding: 0; min-width: 0; min-height: 0; }
 /* Views drawn as document elements (headings, links, \`web={{ element }}\`) look as a view does: none of
@@ -291,9 +291,9 @@ const KEYFRAMES = `
    on the desktop backends: no ring of the browser's or the runtime's. */
 .nsh-v:focus { outline: none; }
 .nsh-scroll { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
-.nsh-scroll { touch-action: pan-x pan-y; }
+.nsh-scroll { touch-action: pan-x pan-y pinch-zoom; }
 /* In an iframe, swipes the app does not take scroll the embedding page. */
-.nsh-root.nsh-embedded { touch-action: pan-x pan-y; }
+.nsh-root.nsh-embedded { touch-action: pan-x pan-y pinch-zoom; }
 /* Views with native pans: none, or the other axis's scrolling. */
 .nsh-pan { touch-action: none; }
 .nsh-pan-x { touch-action: pan-y; }
@@ -424,9 +424,9 @@ a.nsh-link { color: inherit; text-decoration: none; outline: none; }
 /* With the desktop idiom text is selectable as on a web page unless it is
    set off (selectable={false}) or inside something that takes presses
    or touches (nsh-press). */
-.nsh-desktop .nsh-autoselect, .nsh-desktop .nsh-autoselect * { -webkit-user-select: text; user-select: text; }
-.nsh-desktop .nsh-press .nsh-autoselect, .nsh-desktop .nsh-press .nsh-autoselect *,
-.nsh-desktop .nsh-autoselect.nsh-press, .nsh-desktop .nsh-autoselect.nsh-press * { -webkit-user-select: none; user-select: none; }
+.nsh-root .nsh-autoselect, .nsh-root .nsh-autoselect * { -webkit-user-select: text; user-select: text; -webkit-touch-callout: default; }
+.nsh-root .nsh-press .nsh-autoselect, .nsh-root .nsh-press .nsh-autoselect *,
+.nsh-root .nsh-autoselect.nsh-press, .nsh-root .nsh-autoselect.nsh-press * { -webkit-user-select: none; user-select: none; -webkit-touch-callout: none; }
 .nsh-autoselect ::selection { background: var(--nsh-selection, Highlight); }
 /* A selectable view (nsh-area) is selectable as a whole, with every idiom
    and inside views that take presses too: one browser selection spans its
@@ -9997,7 +9997,7 @@ class Player {
     const text = target?.closest?.(".nsh-autoselect");
     if (!text) return null;
     if (text.closest(".nsh-area")) return text;
-    return this.desktopUI && !text.closest(".nsh-press") ? text : null;
+    return !text.closest(".nsh-press") ? text : null;
   }
 
   /** The selectable view `el` is in: the outermost, as an area inside
@@ -10762,18 +10762,26 @@ class Player {
       // alert covers it.
       this.wheelLock = lock = el ? { el, total: 0, snapped: false, native } : null;
       if (!lock) {
+        const edge = chain.find((v) => !!v._horizontal === horizontal && v._events?.has("onScrollIntent"));
+        const d = horizontal ? dx : dy;
+        if (edge && d !== 0) {
+          this.event(edge._id, "onScrollIntent", { intent: "scroll", delta: d });
+        }
         if (this.viewportDialogs && e.target.closest?.(".nsh-viewport")) e.preventDefault();
         return;
       }
     }
     lock.t = now;
+    const el = lock.el;
+    const d = el._horizontal ? dx || dy : dy;
+    if (d !== 0 && el._events?.has("onScrollIntent")) {
+      this.event(el._id, "onScrollIntent", { intent: "scroll", delta: d });
+    }
     if (lock.native) {
-      this.wheelNatively(lock.el);
+      this.wheelNatively(el);
       return;
     }
     e.preventDefault();
-    const el = lock.el;
-    const d = el._horizontal ? dx || dy : dy;
     if (el._snapPoints) {
       // One snap point per scroll.
       lock.total += d;
