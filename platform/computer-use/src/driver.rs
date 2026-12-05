@@ -1534,12 +1534,12 @@ fn adapt_repl_refusal(code: &str, reason: &str) -> String {
     match code {
         "target_occluded" => {
             message.push_str(
-                r#" (In cua_repl: use app.click(index) from getAXState(), dismiss the popup, or call app.click([x, y], { deliveryMode: "foreground" }).)"#,
+                r#" (In cua_repl: use app.click(index) from getAXState(), dismiss the popup, or retry the original coordinate action with { deliveryMode: "foreground" }.)"#,
             );
         }
         "no_focused_text_input" => {
             message.push_str(
-                " (In cua_repl: focus the input first with app.click(index) or app.click([x, y]), or use app.setValue(index, value), then call app.typeText(text).)",
+                " (In cua_repl: either focus the input first with app.click(index) or app.click([x, y]) and then call app.typeText(text), or write directly with app.setValue(index, value).)",
             );
         }
         _ => {}
@@ -1596,7 +1596,9 @@ mod refusal_tests {
             Language::EN,
         );
         assert!(occluded.contains(r#"{ deliveryMode: "foreground" }"#));
-        assert!(occluded.contains(r#"app.click([x, y], { deliveryMode: "foreground" })"#));
+        assert!(occluded.contains(
+            r#"retry the original coordinate action with { deliveryMode: "foreground" }"#
+        ));
         assert!(!occluded.contains(r#"delivery_mode:"foreground""#));
 
         let unfocused = refusal(
@@ -1604,7 +1606,7 @@ mod refusal_tests {
             "Pass the field's element_token, or x,y to focus it first.",
             Language::EN,
         );
-        assert!(unfocused.contains("app.click(index)"));
-        assert!(unfocused.contains("app.setValue(index, value)"));
+        assert!(unfocused.contains("either focus the input first with app.click(index)"));
+        assert!(unfocused.contains("or write directly with app.setValue(index, value)"));
     }
 }

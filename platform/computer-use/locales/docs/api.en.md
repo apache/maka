@@ -135,7 +135,7 @@ input. For native text entry prefer `typeText` or `setValue`; macOS `paste` pref
 background delivery and falls back to foreground clipboard paste only when needed.
 Native menus may activate their window. Some coordinate routes can move the system
 pointer; delivery metadata reports the actual route. Native
-`app.click(position, {deliveryMode:"foreground", mouseButton?, clickCount?})`, `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})`,
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})`, `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})`,
 and `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})`
 explicitly request a foreground route when needed (such as titlebar moves, window
 resizes, or cross-window drags); the default is `"background"`. Do not retry an unverified input

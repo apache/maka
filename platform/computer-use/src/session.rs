@@ -1986,6 +1986,11 @@ impl Session {
         } = &action
             && let Some(macos) = self.targets.get(handle).unwrap().macos.clone()
         {
+            if options.delivery_mode == DeliveryMode::Foreground {
+                return Err(failed(
+                    r#"unsupported: foreground click on macOS requires [x, y] coordinates (call app.bringToFront() before app.click(index), or use app.click([x, y], { deliveryMode: "foreground" }))"#,
+                ));
+            }
             let count = options.click_count.unwrap_or(1);
             if !(1..=3).contains(&count) {
                 return Err(failed("clickCount must be between 1 and 3"));
@@ -1993,8 +1998,7 @@ impl Session {
             let index = i64::try_from(*index).map_err(|_| failed("element index out of range"))?;
             let button = options.mouse_button.unwrap_or(MouseButton::Left);
             let always_simulate =
-                crate::macos::page_scroll::element_click::configured_simulation()?
-                    || options.delivery_mode == DeliveryMode::Foreground;
+                crate::macos::page_scroll::element_click::configured_simulation()?;
             let authority = invocation
                 .native_monitor_authority()
                 .ok_or_else(|| failed("native input requires its current Host monitor lease"))?;

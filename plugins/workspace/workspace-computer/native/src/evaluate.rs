@@ -864,11 +864,21 @@ impl ToolExecutor for Bridge {
 fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
     const TOTAL_CAP: usize = 16 * 1024;
     const ITEM_CAP: usize = 3 * 1024;
+    let texts: Vec<String> = outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            CellOutput::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    let total_bytes: usize = texts.iter().map(|t| t.len() + 1).sum();
+    let per_item_cap = if total_bytes > TOTAL_CAP {
+        ITEM_CAP
+    } else {
+        TOTAL_CAP
+    };
     let mut observations = String::new();
-    for output in outputs {
-        let CellOutput::Text { text } = output else {
-            continue;
-        };
+    for text in texts {
         if observations.len() >= TOTAL_CAP {
             break;
         }
@@ -876,7 +886,7 @@ fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
         let mut truncated = false;
         for c in text.chars() {
             let len = c.len_utf8();
-            if written + len > ITEM_CAP || observations.len() + len > TOTAL_CAP {
+            if written + len > per_item_cap || observations.len() + len > TOTAL_CAP {
                 truncated = true;
                 break;
             }
@@ -933,5 +943,12 @@ mod partial_tests {
         assert!(formatted.contains('…'));
         assert!(formatted.contains(doc));
         assert!(formatted.len() <= 16 * 1024);
+
+        // When total output already fits within the 16 KiB budget, keep a 6 KiB AX state intact.
+        let ax_state = "a".repeat(6 * 1024);
+        let untruncated = format_partial_observations(vec![CellOutput::Text {
+            text: ax_state.clone(),
+        }]);
+        assert_eq!(untruncated, format!("{ax_state}\n"));
     }
 }

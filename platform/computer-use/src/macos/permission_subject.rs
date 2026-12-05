@@ -157,10 +157,15 @@ fn select_unique_window(
             if visible.next().is_some() {
                 return None;
             }
+            let space_query_available = only_visible
+                .space_ids
+                .as_ref()
+                .is_some_and(|ids| !ids.is_empty());
             let has_other_real_window = windows.iter().any(|w| {
                 w.window_id != only_visible.window_id
                     && !w.title.trim().is_empty()
-                    && w.on_current_space.is_some()
+                    && (!space_query_available
+                        || w.space_ids.as_ref().is_some_and(|ids| !ids.is_empty()))
             });
             (!has_other_real_window).then_some(only_visible)
         }
@@ -486,8 +491,8 @@ mod tests {
 
     #[test]
     fn unique_window_selection_ignores_hidden_helpers_but_refuses_real_multi_window_apps() {
-        let win =
-            |id, title: &str, is_on_screen, on_current_space| platform_macos::windows::WindowInfo {
+        let win = |id, title: &str, is_on_screen, on_current_space, space_ids: Option<Vec<u64>>| {
+            platform_macos::windows::WindowInfo {
                 window_id: id,
                 pid: 42,
                 app_name: "Maka".into(),
@@ -503,13 +508,14 @@ mod tests {
                 is_on_screen,
                 current_space_id: None,
                 on_current_space,
-                space_ids: None,
-            };
+                space_ids,
+            }
+        };
 
         // Visible main window + off-screen unmapped auxiliary window (e.g. Maka / GPUI)
         let maka_pair = [
-            win(60059, "Maka", true, Some(true)),
-            win(60058, "Maka", false, None),
+            win(60059, "Maka", true, Some(true), Some(vec![1])),
+            win(60058, "Maka", false, None, None),
         ];
         assert_eq!(
             select_unique_window(&maka_pair).map(|w| w.window_id),
@@ -518,8 +524,8 @@ mod tests {
 
         // Visible window + off-screen untitled helper window (e.g. Chrome / AlDente)
         let chrome_pair = [
-            win(56283, "Pull requests", true, Some(true)),
-            win(56527, "", false, Some(true)),
+            win(56283, "Pull requests", true, Some(true), Some(vec![1])),
+            win(56527, "", false, Some(true), Some(vec![1])),
         ];
         assert_eq!(
             select_unique_window(&chrome_pair).map(|w| w.window_id),
@@ -528,19 +534,28 @@ mod tests {
 
         // Two on-screen windows remain ambiguous and error lists their window IDs.
         let two_visible = [
-            win(101, "Main", true, Some(true)),
-            win(102, "Settings", true, Some(true)),
+            win(101, "Main", true, Some(true), Some(vec![1])),
+            win(102, "Settings", true, Some(true), Some(vec![1])),
         ];
         assert!(select_unique_window(&two_visible).is_none());
         let err = multiple_windows_error(&two_visible);
         assert!(err.contains("application has multiple open windows"));
         assert!(err.contains("101") && err.contains("102"));
 
-        // Visible window + real off-Space titled window also remains ambiguous.
+        // Visible window + real off-Space titled window remains ambiguous even when
+        // on_current_space is None (display active Space unreadable, space_ids known).
         let off_space = [
-            win(201, "Main", true, Some(true)),
-            win(202, "Docs", false, Some(false)),
+            win(201, "Main", true, Some(true), Some(vec![1])),
+            win(202, "Docs", false, None, Some(vec![4])),
         ];
         assert!(select_unique_window(&off_space).is_none());
+
+        // When Space query fails globally (space_ids unavailable on all windows),
+        // a titled off-screen window stays ambiguous rather than treated as a helper.
+        let no_space_query = [
+            win(301, "Main", true, None, None),
+            win(302, "Docs", false, None, None),
+        ];
+        assert!(select_unique_window(&no_space_query).is_none());
     }
 }

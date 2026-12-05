@@ -134,7 +134,7 @@ Preferisci le operazioni su Tab del browser per i siti web: evitano il focus des
 del puntatore. Per l'inserimento nativo di testo preferisci `typeText` o `setValue`; `paste` su macOS preferisce la consegna in background e ricorre all'incolla in primo piano solo quando
 necessario. I menu nativi possono attivare la propria finestra. Alcuni percorsi a coordinate possono spostare
 il puntatore di sistema; i metadati di consegna riportano il percorso effettivo. I metodi nativi
-`app.click(position, {deliveryMode:"foreground", mouseButton?, clickCount?})`, `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` e
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})`, `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` e
 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` richiedono
 esplicitamente un percorso in primo piano quando necessario (come trascinare la barra del titolo, ridimensionare
 o trascinare fuori dalla finestra); il valore predefinito è `"background"`. Non ritentare un input non verificato

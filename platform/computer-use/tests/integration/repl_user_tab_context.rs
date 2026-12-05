@@ -166,90 +166,135 @@ async fn app_bring_to_front_uses_only_the_bound_window() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn app_click_forwards_foreground_delivery_mode_and_validates_arguments() {
-    let repl = Repl::new(facade(), CellLimits::default()).expect("create click REPL");
-    let calls = Arc::new(Mutex::new(Vec::new()));
-    let cell = CellContext::new(CellStore::temporary().expect("create cell store"), vec![])
-        .expect("create cell context");
-    let result = repl
+    for platform in ["mac", "windows"] {
+        let repl = Repl::new(
+            maka_computer_use::facade_for(platform, false),
+            CellLimits::default(),
+        )
+        .expect("create click REPL");
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let cell = CellContext::new(CellStore::temporary().expect("create cell store"), vec![])
+            .expect("create cell context");
+        let result = repl
+            .evaluate(
+                r#"
+                let app = await cua.getApp({ windowId: 17, title: "Main", isOnScreen: true });
+                await app.click([436.5, 441.0], { deliveryMode: "foreground" });
+                "#
+                .into(),
+                Arc::new(ReplFixture(calls.clone())),
+                CancellationToken::new(),
+                cell.clone(),
+                Duration::from_secs(5),
+            )
+            .await
+            .expect("evaluate foreground click");
+        assert!(
+            matches!(result, CellResult::Success { .. }),
+            "{platform}: {result:?}"
+        );
+
+        let calls_snapshot = calls.lock().expect("fixture calls mutex poisoned").clone();
+        assert_eq!(
+            calls_snapshot[0],
+            json!({"method": "getApp", "target": {"windowId": 17}}),
+            "{platform}: extra display fields on windowId object must project to {{windowId}}"
+        );
+        let click_call = calls_snapshot
+            .iter()
+            .find(|c| c["method"] == "action")
+            .expect("recorded click action");
+        assert_eq!(
+            click_call["action"],
+            json!({
+                "kind": "click",
+                "target": [436.5, 441],
+                "options": { "deliveryMode": "foreground" }
+            }),
+            "{platform}"
+        );
+        let parsed: maka_computer_use::protocol::Command =
+            serde_json::from_value(click_call.clone())
+                .expect("deserialize ClickOptions with deliveryMode");
+        assert!(matches!(
+            parsed,
+            maka_computer_use::protocol::Command::Action {
+                action: maka_computer_use::protocol::Action::Click {
+                    options: maka_computer_use::protocol::ClickOptions {
+                        delivery_mode: maka_computer_use::protocol::DeliveryMode::Foreground,
+                        ..
+                    },
+                    ..
+                },
+                ..
+            }
+        ));
+
+        for (snippet, expected) in [
+            (
+                r#"await cua.getApp({ bundleId: "org.example.App" });"#,
+                "{ windowId: number }",
+            ),
+            (r#"await cua.getApp(60059);"#, "{ windowId: number }"),
+            (
+                r#"await app.click({ id: 9 });"#,
+                "element index (number) or [x, y]",
+            ),
+            (
+                r#"await app.scroll([100, 200], 0, -600);"#,
+                "'up', 'down', 'left', or 'right'",
+            ),
+        ] {
+            let err_cell = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+            let outcome = repl
+                .evaluate(
+                    snippet.into(),
+                    Arc::new(ReplFixture(calls.clone())),
+                    CancellationToken::new(),
+                    err_cell,
+                    Duration::from_secs(5),
+                )
+                .await
+                .expect("evaluate invalid arg");
+            let CellResult::Failure { error, .. } = outcome else {
+                panic!("{platform}: expected failure for {snippet}, got {outcome:?}");
+            };
+            assert!(
+                error.message.contains(expected),
+                "{platform}: snippet {snippet} produced unexpected error: {}",
+                error.message
+            );
+        }
+    }
+
+    // Linux click must explicitly reject foreground deliveryMode rather than silently dropping it.
+    let linux_repl = Repl::new(
+        maka_computer_use::facade_for("linux", false),
+        CellLimits::default(),
+    )
+    .expect("create linux click REPL");
+    let linux_calls = Arc::new(Mutex::new(Vec::new()));
+    let linux_cell = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
+    let outcome = linux_repl
         .evaluate(
             r#"
             let app = await cua.getApp({ windowId: 17 });
             await app.click([436.5, 441.0], { deliveryMode: "foreground" });
             "#
             .into(),
-            Arc::new(ReplFixture(calls.clone())),
+            Arc::new(ReplFixture(linux_calls)),
             CancellationToken::new(),
-            cell.clone(),
+            linux_cell,
             Duration::from_secs(5),
         )
         .await
-        .expect("evaluate foreground click");
-    assert!(matches!(result, CellResult::Success { .. }), "{result:?}");
-
-    let calls_snapshot = calls.lock().expect("fixture calls mutex poisoned").clone();
-    let click_call = calls_snapshot
-        .iter()
-        .find(|c| c["method"] == "action")
-        .expect("recorded click action");
-    assert_eq!(
-        click_call["action"],
-        json!({
-            "kind": "click",
-            "target": [436.5, 441],
-            "options": { "deliveryMode": "foreground" }
-        })
+        .expect("evaluate linux foreground click refusal");
+    let CellResult::Failure { error, .. } = outcome else {
+        panic!("expected linux foreground click refusal, got {outcome:?}");
+    };
+    assert!(
+        error.message.contains("unsupported: Linux click"),
+        "unexpected linux error: {}",
+        error.message
     );
-    // Verify the emitted payload deserializes cleanly into protocol::Command.
-    let parsed: maka_computer_use::protocol::Command = serde_json::from_value(click_call.clone())
-        .expect("deserialize ClickOptions with deliveryMode");
-    assert!(matches!(
-        parsed,
-        maka_computer_use::protocol::Command::Action {
-            action: maka_computer_use::protocol::Action::Click {
-                options: maka_computer_use::protocol::ClickOptions {
-                    delivery_mode: maka_computer_use::protocol::DeliveryMode::Foreground,
-                    ..
-                },
-                ..
-            },
-            ..
-        }
-    ));
-
-    // Invalid AppReference, Position, and Direction give clear JS errors instead of raw serde untagged-enum failures.
-    for (snippet, expected) in [
-        (
-            r#"await cua.getApp({ bundleId: "org.example.App" });"#,
-            "{ windowId: number }",
-        ),
-        (r#"await cua.getApp(60059);"#, "{ windowId: number }"),
-        (
-            r#"await app.click({ id: 9 });"#,
-            "element index (number) or [x, y]",
-        ),
-        (
-            r#"await app.scroll([100, 200], 0, -600);"#,
-            "'up', 'down', 'left', or 'right'",
-        ),
-    ] {
-        let err_cell = CellContext::new(CellStore::temporary().unwrap(), vec![]).unwrap();
-        let outcome = repl
-            .evaluate(
-                snippet.into(),
-                Arc::new(ReplFixture(calls.clone())),
-                CancellationToken::new(),
-                err_cell,
-                Duration::from_secs(5),
-            )
-            .await
-            .expect("evaluate invalid arg");
-        let CellResult::Failure { error, .. } = outcome else {
-            panic!("expected failure for {snippet}, got {outcome:?}");
-        };
-        assert!(
-            error.message.contains(expected),
-            "snippet {snippet} produced unexpected error: {}",
-            error.message
-        );
-    }
 }

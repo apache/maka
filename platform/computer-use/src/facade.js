@@ -677,17 +677,15 @@ const observation = async (method, options = {}) => {
 };
 const validateAppReference = (target) => {
   if (typeof target === 'string' && target.trim().length > 0) return target;
-  if (target && typeof target === 'object' && !Array.isArray(target)) {
-    const keys = Object.keys(target);
-    if (
-      keys.length === 1 &&
-      keys[0] === 'windowId' &&
-      typeof target.windowId === 'number' &&
-      Number.isInteger(target.windowId) &&
-      target.windowId >= 0
-    ) {
-      return { windowId: target.windowId };
-    }
+  if (
+    target &&
+    typeof target === 'object' &&
+    !Array.isArray(target) &&
+    typeof target.windowId === 'number' &&
+    Number.isInteger(target.windowId) &&
+    target.windowId >= 0
+  ) {
+    return { windowId: target.windowId };
   }
   throw new ErrorClass(
     'cua.getApp expects a non-empty app name/bundle ID/path string or { windowId: number } (e.g. cua.getApp("Notes") or cua.getApp({ windowId: 60059 }); call cua.listWindows() or cua.rewriteDocumentation() for help)',
@@ -1145,6 +1143,11 @@ const bind = async (method, args, document = true) => {
     if (nativePlatform === 'linux') {
       Object.assign(target, {
         click: (position, options = {}) => {
+          if (options?.deliveryMode !== undefined && options.deliveryMode !== 'background') {
+            throw new ErrorClass(
+              'unsupported: Linux click does not support foreground deliveryMode; call app.bringToFront() before app.click(...)',
+            );
+          }
           const validated = validatePosition(position, 'click', true);
           const input = Array.isArray(validated)
             ? { x: validated[0], y: validated[1] }
