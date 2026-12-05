@@ -756,7 +756,7 @@ function WorktreesDetail(props: { owner: StorageSettingsOwner }) {
             </If>
             <If when={selectedList().length === 0 && page()!.cleanReclaimableBytes > 0}>
               <SettingsButton
-                label={tr('Clean idle & orphaned ({size})', {
+                label={tr('Clean orphaned ({size})', {
                   size: formatStorageBytes(page()!.cleanReclaimableBytes),
                 })}
                 tone="primary"
@@ -815,6 +815,9 @@ function WorktreesDetail(props: { owner: StorageSettingsOwner }) {
                         />
                         <If when={item().dirty}>
                           <Pill label={tr('Modified')} tone="warning" />
+                        </If>
+                        <If when={item().gitState === 'unknown'}>
+                          <Pill label={tr('Unverified')} tone="warning" />
                         </If>
                         <If when={item().locked}>
                           <Pill label={tr('Locked')} tone="warning" />
@@ -1243,7 +1246,7 @@ function StorageConfirmDialog(props: {
         };
       case 'remove_worktrees': {
         const total = req.items.reduce((acc, i) => acc + i.bytes, 0);
-        const dirtyCount = req.items.filter((i) => i.dirty).length;
+        const dirtyCount = req.items.filter((i) => i.dirty || i.gitState !== 'clean').length;
         return {
           title:
             req.items.length === 1

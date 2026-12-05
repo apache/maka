@@ -3802,7 +3802,7 @@ export type SettingsStorageCleanupInput_SettingsStorageCleanupAction =
   | {
       kind: 'remove_worktrees';
       ids: string[];
-      allowDirty?: boolean;
+      allowDirtyIds?: string[];
     }
   | {
       kind: 'purge_checkpoints';
@@ -3835,6 +3835,10 @@ export type SettingsStorageWorktreesOutput_SettingsStorageWorktreeStatus =
   | 'idle'
   | 'orphan'
   | 'retired';
+export type SettingsStorageWorktreesOutput_SettingsStorageWorktreeGitState =
+  | 'clean'
+  | 'dirty'
+  | 'unknown';
 export type SettingsUpdateInput_Nullable_MapOf_ModelOverride = {
   [k: string]: SettingsUpdateInput_ModelOverride | undefined;
 } | null;
@@ -6696,6 +6700,13 @@ export interface ServiceMethods {
       input: Runtime.SetDefaultConnectionTargetInput;
       output: Runtime.CatalogMutationResult;
     };
+    storageArchivedSessions: {
+      mode: 'query';
+      input: {};
+      output: {
+        items: SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef[];
+      };
+    };
     storageCheckpoints: {
       mode: 'query';
       input: {};
@@ -9468,6 +9479,10 @@ export interface SettingsDictationConnectionsOutput_ConnectionVersionBasis {
   connectionId: string;
   revision: number;
 }
+export interface SettingsStorageArchivedSessionsOutput_SettingsStorageArchivedSessionRef {
+  sessionId: string;
+  revision: number;
+}
 export interface SettingsStorageCheckpointsOutput_SettingsStorageCheckpointSessionItem {
   sessionId: string;
   sessionTitle: string;
@@ -9545,6 +9560,7 @@ export interface SettingsStorageWorktreesOutput_SettingsStorageWorktreeItem {
   branch: string | null;
   bytes: number;
   status: SettingsStorageWorktreesOutput_SettingsStorageWorktreeStatus;
+  gitState: SettingsStorageWorktreesOutput_SettingsStorageWorktreeGitState;
   dirty: boolean;
   locked: boolean;
   removable: boolean;

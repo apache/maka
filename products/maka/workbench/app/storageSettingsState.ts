@@ -55,7 +55,7 @@ export type StorageConfirmRequest =
     }
   | {
       kind: 'remove_worktrees';
-      items: Pick<StorageWorktreeItem, 'id' | 'branch' | 'bytes' | 'dirty'>[];
+      items: Pick<StorageWorktreeItem, 'id' | 'branch' | 'bytes' | 'dirty' | 'gitState'>[];
     }
   | {
       kind: 'purge_checkpoints';
@@ -137,7 +137,7 @@ export function createStorageSettings(
   const sessionsError = createText();
   const sessionFilter = signal<StorageSessionFilter>('all');
   const sessionQuery = signal('');
-  const sessionLimit = signal(50);
+  const SESSIONS_PAGE_SIZE = 50;
   const selectedSessions = signal<ReadonlySet<string>>(new Set());
 
   // Worktrees drill-down
@@ -185,23 +185,37 @@ export function createStorageSettings(
     }
   };
 
-  const loadSessions = async (silent = false) => {
+  const loadSessions = async (silent = false, append = false) => {
     const seq = ++sessionsSeq;
+    const prev = append ? sessionsPage() : null;
+    const offset = prev ? prev.items.length : 0;
     if (!silent || !sessionsPage()) sessionsLoading.set(true);
     if (!silent) sessionsError.set('');
     try {
       const result = await host.query('settings', 'storageSessions', {
         filter: sessionFilter(),
         query: sessionQuery(),
-        offset: 0,
-        limit: sessionLimit(),
+        offset,
+        limit: SESSIONS_PAGE_SIZE,
       });
       if (!alive || seq !== sessionsSeq) return;
+      const mergedItems = prev
+        ? [
+            ...prev.items,
+            ...result.items.filter(
+              (item) => !prev.items.some((existing) => existing.sessionId === item.sessionId),
+            ),
+          ]
+        : result.items;
+      const nextPage: StorageSessionsPage = {
+        ...result,
+        items: mergedItems,
+      };
       batch(() => {
-        sessionsPage.set(result);
+        sessionsPage.set(nextPage);
         sessionsError.set('');
         sessionsLoading.set(false);
-        const visible = new Set(result.items.filter((i) => !i.working).map((i) => i.sessionId));
+        const visible = new Set(mergedItems.filter((i) => !i.working).map((i) => i.sessionId));
         const pruned = new Set([...selectedSessions()].filter((id) => visible.has(id)));
         selectedSessions.set(pruned);
       });
@@ -296,10 +310,9 @@ export function createStorageSettings(
     if (sessionFilter() === next) return;
     batch(() => {
       sessionFilter.set(next);
-      sessionLimit.set(50);
       selectedSessions.set(new Set());
     });
-    void loadSessions();
+    void loadSessions(false, false);
   };
 
   const setSessionQuery = (next: string) => {
@@ -307,15 +320,14 @@ export function createStorageSettings(
     if (searchTimer) clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
       if (alive && category() === 'conversations') {
-        sessionLimit.set(50);
-        void loadSessions();
+        void loadSessions(false, false);
       }
     }, 180);
   };
 
   const loadMoreSessions = () => {
-    sessionLimit.set(Math.min(100, sessionLimit() + 50));
-    void loadSessions(true);
+    if (sessionsLoading() || !sessionsPage()?.hasMore) return;
+    void loadSessions(true, true);
   };
 
   const toggleSessionSelection = (sessionId: string) => {
@@ -502,21 +514,7 @@ export function createStorageSettings(
           let skipped = 0;
           const bytesBefore = overview()?.totalBytes ?? 0;
           await operations.run(async () => {
-            let offset = 0;
-            const targets: StorageSessionItem[] = [];
-            while (true) {
-              const page = await host.query('settings', 'storageSessions', {
-                filter: 'archived',
-                query: '',
-                offset,
-                limit: 100,
-              });
-              for (const item of page.items) {
-                if (!item.working) targets.push(item);
-              }
-              if (!page.hasMore || page.items.length === 0) break;
-              offset += page.items.length;
-            }
+            const { items: targets } = await host.query('settings', 'storageArchivedSessions', {});
             for (const item of targets) {
               const reply = roomResult<Output<'agent', 'changeSession'>>(
                 (
@@ -565,14 +563,16 @@ export function createStorageSettings(
             });
           }
         } else if (req.kind === 'remove_worktrees') {
-          const allowDirty = req.items.some((i) => i.dirty);
+          const allowDirtyIds = req.items
+            .filter((i) => i.dirty || i.gitState !== 'clean')
+            .map((i) => i.id);
           let res: StorageCleanupResult | null = null;
           await operations.run(async () => {
             res = (await operations.mutate('settings', 'storageCleanup', {
               action: {
                 kind: 'remove_worktrees',
                 ids: req.items.map((i) => i.id),
-                allowDirty,
+                allowDirtyIds,
               },
             })) as StorageCleanupResult;
           });

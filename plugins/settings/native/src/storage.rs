@@ -20,7 +20,8 @@
 //! Host storage overview, drill-down inventories, and safe cleanup orchestration.
 
 use maka_agent_state::storage::{
-    AgentStorageSummary, SessionStorageEntry, WorktreeAllocationRecord,
+    AGENT_WORKTREE_NAMESPACE_PACKAGE, AgentStorageSummary, SessionStorageEntry,
+    WorktreeAllocationRecord,
 };
 use maka_event_log::root_store::{DatabaseStorageStats, RootStore};
 use maka_fs_tools::worktree::{Binding, Worktrees};
@@ -36,14 +37,10 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const UPDATES_SAFETY_WINDOW: Duration = Duration::from_secs(15);
 const WORKTREE_WARNING_BYTES: u64 = 512 * 1024 * 1024;
-const DEFAULT_VACUUM_PAGES: u32 = 65_536;
 const MAX_SESSIONS_PAGE_LIMIT: usize = 100;
-const AGENT_PACKAGE_ID: &str = "maka.agent";
 
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -192,6 +189,26 @@ pub struct SessionsPage {
 #[schemars(rename = "SettingsStorageWorktreesRead")]
 pub struct WorktreesRead {}
 
+#[derive(Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageArchivedSessionsRead")]
+pub struct ArchivedSessionsRead {}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageArchivedSessionRef")]
+pub struct ArchivedSessionRef {
+    pub session_id: String,
+    pub revision: u64,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "SettingsStorageArchivedSessionsOutput")]
+pub struct ArchivedSessionsOutput {
+    pub items: Vec<ArchivedSessionRef>,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "SettingsStorageWorktreeStatus")]
@@ -200,6 +217,15 @@ pub enum WorktreeStatus {
     Idle,
     Orphan,
     Retired,
+}
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[schemars(rename = "SettingsStorageWorktreeGitState")]
+pub enum WorktreeGitState {
+    Clean,
+    Dirty,
+    Unknown,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema)]
@@ -217,6 +243,7 @@ pub struct WorktreeItem {
     pub branch: Option<String>,
     pub bytes: u64,
     pub status: WorktreeStatus,
+    pub git_state: WorktreeGitState,
     pub dirty: bool,
     pub locked: bool,
     pub removable: bool,
@@ -290,7 +317,7 @@ pub enum CleanupAction {
     RemoveWorktrees {
         ids: Vec<String>,
         #[serde(default)]
-        allow_dirty: bool,
+        allow_dirty_ids: Vec<String>,
     },
     PurgeCheckpoints {
         session_ids: Vec<String>,
@@ -455,6 +482,26 @@ pub async fn sessions(log: &RootStore, input: Value) -> Result<Value, String> {
     .map_err(|_| "settings_storage_encode_failed".into())
 }
 
+pub async fn archived_sessions(log: &RootStore, input: Value) -> Result<Value, String> {
+    let _: ArchivedSessionsRead =
+        serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
+    let writer = log
+        .data_writer()
+        .map_err(|_| "settings_storage_unavailable")?;
+    let targets = maka_agent_state::storage::list_archived_removable_sessions(&writer)
+        .await
+        .map_err(|_| "settings_storage_unavailable")?;
+    let items = targets
+        .into_iter()
+        .map(|t| ArchivedSessionRef {
+            session_id: t.session_id,
+            revision: t.revision,
+        })
+        .collect();
+    serde_json::to_value(ArchivedSessionsOutput { items })
+        .map_err(|_| "settings_storage_encode_failed".into())
+}
+
 pub async fn worktrees(log: &RootStore, input: Value) -> Result<Value, String> {
     let _: WorktreesRead =
         serde_json::from_value(input).map_err(|_| "settings_storage_input_invalid")?;
@@ -465,11 +512,10 @@ pub async fn worktrees(log: &RootStore, input: Value) -> Result<Value, String> {
     let writer = log
         .data_writer()
         .map_err(|_| "settings_storage_unavailable")?;
-    let summary = maka_agent_state::storage::inspect(&writer)
+    let allocations = maka_agent_state::storage::list_worktree_allocations(&writer)
         .await
         .map_err(|_| "settings_storage_unavailable")?;
 
-    let allocations = summary.worktree_allocations;
     let page = tokio::task::spawn_blocking(move || inspect_worktrees(&root_path, &allocations))
         .await
         .map_err(|_| "settings_storage_unavailable")?;
@@ -483,24 +529,18 @@ pub async fn checkpoints(log: &RootStore, input: Value) -> Result<Value, String>
     let writer = log
         .data_writer()
         .map_err(|_| "settings_storage_unavailable")?;
-    let (ckpt, agent) = tokio::try_join!(
+    let (ckpt, session_lookup) = tokio::try_join!(
         async {
             log.inspect_checkpoints_storage()
                 .await
                 .map_err(|_| "settings_storage_unavailable".to_owned())
         },
         async {
-            maka_agent_state::storage::inspect(&writer)
+            maka_agent_state::storage::list_session_labels(&writer)
                 .await
                 .map_err(|_| "settings_storage_unavailable".to_owned())
         }
     )?;
-
-    let session_lookup: HashMap<&str, (&str, bool)> = agent
-        .sessions
-        .iter()
-        .map(|s| (s.session_id.as_str(), (s.title.as_str(), s.archived)))
-        .collect();
 
     let sessions = ckpt
         .sessions
@@ -508,7 +548,7 @@ pub async fn checkpoints(log: &RootStore, input: Value) -> Result<Value, String>
         .map(|entry| {
             let (title, archived) = session_lookup
                 .get(entry.session_id.as_str())
-                .copied()
+                .map(|(t, a)| (t.as_str(), *a))
                 .unwrap_or(("", false));
             CheckpointSessionItem {
                 session_id: entry.session_id,
@@ -545,7 +585,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
     let result = match req.action {
         CleanupAction::CompactDatabase => {
             let report = log
-                .compact_storage(DEFAULT_VACUUM_PAGES)
+                .compact_storage()
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
             CleanupResult {
@@ -582,39 +622,29 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                 let writer = log
                     .data_writer()
                     .map_err(|_| "settings_storage_cleanup_failed")?;
-                let summary = maka_agent_state::storage::inspect(&writer)
+                let allocations = maka_agent_state::storage::list_worktree_allocations(&writer)
                     .await
                     .map_err(|_| "settings_storage_cleanup_failed")?;
                 let root_clone = root_path.clone();
-                let allocs = summary.worktree_allocations.clone();
+                let allocs = allocations.clone();
                 let page =
                     tokio::task::spawn_blocking(move || inspect_worktrees(&root_clone, &allocs))
                         .await
                         .map_err(|_| "settings_storage_cleanup_failed")?;
+                // Automatic safe reclaim ONLY deletes Orphan/Retired worktrees proven Clean.
+                // Session-bound Idle checkouts and Working checkouts are never auto-reclaimed.
                 let clean_ids: Vec<String> = page
                     .items
                     .into_iter()
                     .filter(|w| {
-                        w.removable
-                            && !w.dirty
-                            && matches!(
-                                w.status,
-                                WorktreeStatus::Orphan
-                                    | WorktreeStatus::Retired
-                                    | WorktreeStatus::Idle
-                            )
+                        matches!(w.status, WorktreeStatus::Orphan | WorktreeStatus::Retired)
+                            && w.git_state == WorktreeGitState::Clean
                     })
                     .map(|w| w.id)
                     .collect();
                 if !clean_ids.is_empty() {
-                    let wt_res = remove_worktrees(
-                        log,
-                        &root_path,
-                        &summary.worktree_allocations,
-                        &clean_ids,
-                        false,
-                    )
-                    .await?;
+                    let wt_res =
+                        remove_worktrees(log, &root_path, &allocations, &clean_ids, &[]).await?;
                     reclaimed_bytes = reclaimed_bytes.saturating_add(wt_res.reclaimed_bytes);
                     removed_items = removed_items.saturating_add(wt_res.removed_items);
                     skipped_items = skipped_items.saturating_add(wt_res.skipped_items);
@@ -647,7 +677,7 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
 
             if set.contains(&SafeReclaimTarget::Database) {
                 let report = log
-                    .compact_storage(DEFAULT_VACUUM_PAGES)
+                    .compact_storage()
                     .await
                     .map_err(|_| "settings_storage_cleanup_failed")?;
                 reclaimed_bytes = reclaimed_bytes.saturating_add(report.reclaimed_bytes);
@@ -660,21 +690,17 @@ pub async fn cleanup(log: &RootStore, input: Value) -> Result<Value, String> {
                 skipped_items,
             }
         }
-        CleanupAction::RemoveWorktrees { ids, allow_dirty } => {
+        CleanupAction::RemoveWorktrees {
+            ids,
+            allow_dirty_ids,
+        } => {
             let writer = log
                 .data_writer()
                 .map_err(|_| "settings_storage_cleanup_failed")?;
-            let summary = maka_agent_state::storage::inspect(&writer)
+            let allocations = maka_agent_state::storage::list_worktree_allocations(&writer)
                 .await
                 .map_err(|_| "settings_storage_cleanup_failed")?;
-            remove_worktrees(
-                log,
-                &root_path,
-                &summary.worktree_allocations,
-                &ids,
-                allow_dirty,
-            )
-            .await?
+            remove_worktrees(log, &root_path, &allocations, &ids, &allow_dirty_ids).await?
         }
         CleanupAction::PurgeCheckpoints { session_ids } => {
             let report = log
@@ -767,9 +793,9 @@ fn scan_filesystem(root_path: &Path, allocations: &[WorktreeAllocationRecord]) -
             worktree_count = worktree_count.saturating_add(1);
             if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired) {
                 worktree_orphan_count = worktree_orphan_count.saturating_add(1);
-            }
-            if status != WorktreeStatus::Working && !is_worktree_dirty(&path.join("worktree")) {
-                worktrees_reclaimable_bytes = worktrees_reclaimable_bytes.saturating_add(bytes);
+                if inspect_worktree_dirtiness(&path.join("worktree")) == WorktreeGitState::Clean {
+                    worktrees_reclaimable_bytes = worktrees_reclaimable_bytes.saturating_add(bytes);
+                }
             }
         }
     }
@@ -839,17 +865,11 @@ fn assemble_overview(
         }
     }
 
-    let packages_content_bytes: u64 = db.installed_packages.iter().map(|p| p.content_bytes).sum();
+    let packages_content_bytes = db.installed_packages_unique_content_bytes;
     let plugin_kv_bytes: u64 = db.plugin_data_by_package.iter().map(|p| p.bytes).sum();
 
     let (plugins, orphan_plugin_dir_bytes) = build_plugin_items(db, &fs_scan.plugin_data_dirs);
     let plugin_dirs_total: u64 = fs_scan.plugin_data_dirs.values().sum();
-
-    let contents_allocated = agent
-        .total_session_unique_bytes
-        .saturating_add(packages_content_bytes)
-        .saturating_add(db.operation_content_bytes);
-    let unattributed_contents = db.contents_total_bytes.saturating_sub(contents_allocated);
 
     let conversations_bytes = agent
         .total_session_unique_bytes
@@ -865,6 +885,8 @@ fn assemble_overview(
         })
         .saturating_add(plugin_dirs_total);
 
+    // Physical total is ALWAYS the exact measured sum of on-disk files, never inflated
+    // by overlapping logical attributions or SQLite page-overhead rounding.
     let total_bytes = runtime_total_bytes
         .saturating_add(fs_scan.config_bytes)
         .saturating_add(fs_scan.client_state_bytes)
@@ -878,17 +900,9 @@ fn assemble_overview(
         .saturating_add(checkpoints_bytes)
         .saturating_add(search_memory_bytes)
         .saturating_add(plugins_bytes);
-    let system_bytes = total_bytes.saturating_sub(non_system_sum).max(
-        fs_scan
-            .config_bytes
-            .saturating_add(fs_scan.client_state_bytes)
-            .saturating_add(fs_scan.updates_cache_bytes)
-            .saturating_add(db.freelist_bytes)
-            .saturating_add(db.wal_bytes)
-            .saturating_add(system_table_bytes)
-            .saturating_add(unattributed_contents),
-    );
-    let final_total_bytes = non_system_sum.saturating_add(system_bytes);
+    let _ = system_table_bytes;
+    let system_bytes = total_bytes.saturating_sub(non_system_sum);
+    let final_total_bytes = total_bytes;
 
     let archived_sessions_count = agent.sessions.iter().filter(|s| s.archived).count() as u64;
     let archived_reclaimable: u64 = agent
@@ -1185,7 +1199,8 @@ fn inspect_worktrees(root_path: &Path, allocations: &[WorktreeAllocationRecord])
             let retired = alloc_dir.join("retired").is_file();
             let status = classify_worktree(&alloc_by_id, &id, retired);
             let checkout_dir = alloc_dir.join("worktree");
-            let (branch, dirty, locked) = inspect_git_worktree_state(&checkout_dir);
+            let (branch, git_state, locked) = inspect_git_worktree_state(&checkout_dir);
+            let dirty = git_state == WorktreeGitState::Dirty;
 
             let (session_id, session_title, source_path) = match alloc_by_id.get(&id) {
                 Some((rec, parsed)) => (
@@ -1197,7 +1212,10 @@ fn inspect_worktrees(root_path: &Path, allocations: &[WorktreeAllocationRecord])
             };
             let removable = status != WorktreeStatus::Working;
             total_bytes = total_bytes.saturating_add(bytes);
-            if removable && !dirty {
+            // Safe reclaim only counts Orphan/Retired checkouts that are proven Clean.
+            if matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired)
+                && git_state == WorktreeGitState::Clean
+            {
                 clean_reclaimable_bytes = clean_reclaimable_bytes.saturating_add(bytes);
             }
             items.push(WorktreeItem {
@@ -1208,6 +1226,7 @@ fn inspect_worktrees(root_path: &Path, allocations: &[WorktreeAllocationRecord])
                 branch,
                 bytes,
                 status,
+                git_state,
                 dirty,
                 locked,
                 removable,
@@ -1224,23 +1243,40 @@ fn inspect_worktrees(root_path: &Path, allocations: &[WorktreeAllocationRecord])
     }
 }
 
-fn is_worktree_dirty(worktree_dir: &Path) -> bool {
+/// Explicitly inspect worktree dirtiness including untracked files (overriding any user
+/// `status.showUntrackedFiles=no` config). Git launch failures or non-zero exits fail
+/// closed as `WorktreeGitState::Unknown`, never `Clean`.
+fn inspect_worktree_dirtiness(worktree_dir: &Path) -> WorktreeGitState {
     if !worktree_dir.is_dir() {
-        return false;
+        return WorktreeGitState::Clean;
     }
-    std::process::Command::new("git")
+    let Ok(output) = std::process::Command::new("git")
         .arg("-C")
         .arg(worktree_dir)
-        .args(["status", "--porcelain"])
+        .args([
+            "-c",
+            "status.showUntrackedFiles=all",
+            "status",
+            "--porcelain=v1",
+            "--untracked-files=all",
+        ])
         .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .is_some_and(|o| !o.stdout.is_empty())
+    else {
+        return WorktreeGitState::Unknown;
+    };
+    if !output.status.success() {
+        return WorktreeGitState::Unknown;
+    }
+    if output.stdout.is_empty() {
+        WorktreeGitState::Clean
+    } else {
+        WorktreeGitState::Dirty
+    }
 }
 
-fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, bool, bool) {
+fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, WorktreeGitState, bool) {
     if !worktree_dir.is_dir() {
-        return (None, false, false);
+        return (None, WorktreeGitState::Clean, false);
     }
     let branch = std::process::Command::new("git")
         .arg("-C")
@@ -1252,7 +1288,7 @@ fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, bool, boo
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
         .filter(|s| !s.is_empty());
 
-    let dirty = is_worktree_dirty(worktree_dir);
+    let git_state = inspect_worktree_dirtiness(worktree_dir);
 
     let git_dir_path = std::process::Command::new("git")
         .arg("-C")
@@ -1268,7 +1304,7 @@ fn inspect_git_worktree_state(worktree_dir: &Path) -> (Option<String>, bool, boo
         .as_deref()
         .is_some_and(|dir| dir.join("locked").exists());
 
-    (branch, dirty, locked)
+    (branch, git_state, locked)
 }
 
 async fn remove_worktrees(
@@ -1276,9 +1312,14 @@ async fn remove_worktrees(
     root_path: &Path,
     allocations: &[WorktreeAllocationRecord],
     ids: &[String],
-    allow_dirty: bool,
+    allow_dirty_ids: &[String],
 ) -> Result<CleanupResult, String> {
     let requested: HashSet<String> = ids
+        .iter()
+        .filter(|id| is_safe_single_component(id))
+        .cloned()
+        .collect();
+    let allow_dirty_set: HashSet<String> = allow_dirty_ids
         .iter()
         .filter(|id| is_safe_single_component(id))
         .cloned()
@@ -1293,14 +1334,15 @@ async fn remove_worktrees(
 
     let root_clone = root_path.to_owned();
     let allocs_clone = allocations.to_vec();
-    let (reclaimed_bytes, removed_items, skipped_items, keys_to_delete) =
+    let (mut reclaimed_bytes, removed_items, skipped_items, retired_allocs) =
         tokio::task::spawn_blocking(move || {
             let wt_root = root_clone.join("subagent-worktrees");
             let alloc_by_id = map_allocations_by_dir_id(&allocs_clone);
             let mut reclaimed = 0u64;
             let mut removed = 0u64;
             let mut skipped = 0u64;
-            let mut deleted_keys = Vec::new();
+            // (id, plugin_data_key, may_remove_tombstone_after_kv_delete)
+            let mut retired_records: Vec<(String, String, bool)> = Vec::new();
 
             for id in requested {
                 let alloc_dir = wt_root.join(&id);
@@ -1317,27 +1359,30 @@ async fn remove_worktrees(
                     continue;
                 }
                 let checkout_dir = alloc_dir.join("worktree");
-                let (_, dirty, _) = inspect_git_worktree_state(&checkout_dir);
-                if dirty && !allow_dirty {
+                let git_state = inspect_worktree_dirtiness(&checkout_dir);
+                // Per-ID authorization: only the exact dirty/unknown IDs explicitly confirmed
+                // by the user may bypass the clean check.
+                if git_state != WorktreeGitState::Clean && !allow_dirty_set.contains(&id) {
                     skipped = skipped.saturating_add(1);
                     continue;
                 }
 
                 let before = directory_bytes(&alloc_dir);
                 let ok = if let Some((rec, parsed)) = alloc_by_id.get(&id) {
-                    let removed_via_engine = Worktrees::open(&wt_root)
+                    // Always retire via Worktrees::remove first so the `retired` tombstone
+                    // stays on disk until the persistent KV binding is durably deleted.
+                    let engine_ok = Worktrees::open(&wt_root)
                         .and_then(|engine| engine.remove(&parsed.binding))
                         .is_ok();
-                    if removed_via_engine {
-                        let _ = fs::remove_dir_all(&alloc_dir);
-                        deleted_keys.push(rec.plugin_data_key.clone());
+                    if engine_ok || (!checkout_dir.exists() && retired) {
+                        let can_remove_tombstone =
+                            matches!(status, WorktreeStatus::Orphan | WorktreeStatus::Retired);
+                        retired_records.push((
+                            id.clone(),
+                            rec.plugin_data_key.clone(),
+                            can_remove_tombstone,
+                        ));
                         true
-                    } else if !checkout_dir.exists() || retired {
-                        let res = fs::remove_dir_all(&alloc_dir).is_ok();
-                        if res {
-                            deleted_keys.push(rec.plugin_data_key.clone());
-                        }
-                        res
                     } else {
                         false
                     }
@@ -1355,26 +1400,60 @@ async fn remove_worktrees(
                 }
             }
 
-            (reclaimed, removed, skipped, deleted_keys)
+            (reclaimed, removed, skipped, retired_records)
         })
         .await
         .map_err(|_| "settings_storage_cleanup_failed")?;
 
-    if !keys_to_delete.is_empty()
-        && let Ok(namespace) = Namespace::new(AGENT_PACKAGE_ID, PluginScope::Profile)
-    {
+    // Durably delete KV bindings BEFORE removing orphan tombstone directories so a crash
+    // can never leave a live binding pointing at a vanished directory.
+    if !retired_allocs.is_empty() {
+        let namespace = Namespace::new(AGENT_WORKTREE_NAMESPACE_PACKAGE, PluginScope::Profile)
+            .map_err(|_| "settings_storage_cleanup_failed")?;
         let mut mutations = Vec::new();
-        for key in keys_to_delete {
-            if let Ok(Some(record)) = log.plugin_data(&namespace, &key).await {
+        for (_, key, _) in &retired_allocs {
+            let record = log
+                .plugin_data(&namespace, key)
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+            if let Some(record) = record {
                 mutations.push(Mutation {
-                    key,
+                    key: key.clone(),
                     expected_revision: Some(record.revision),
                     data: Data::Deleted,
                 });
             }
         }
         if !mutations.is_empty() {
-            let _ = log.plugin_data_batch(&namespace, mutations).await;
+            log.plugin_data_batch(&namespace, mutations)
+                .await
+                .map_err(|_| "settings_storage_cleanup_failed")?;
+        }
+
+        // Only remove leftover tombstone directories for Orphan/Retired entries after KV commit.
+        // Manually-retired Idle entries keep their tiny `retired` tombstone so any stale
+        // in-memory binding fails closed.
+        let root_cleanup = root_path.to_owned();
+        let tombstone_ids: Vec<String> = retired_allocs
+            .into_iter()
+            .filter_map(|(id, _, can_remove)| can_remove.then_some(id))
+            .collect();
+        if !tombstone_ids.is_empty() {
+            let extra = tokio::task::spawn_blocking(move || {
+                let wt_root = root_cleanup.join("subagent-worktrees");
+                let mut freed = 0u64;
+                for id in tombstone_ids {
+                    let alloc_dir = wt_root.join(&id);
+                    let len = directory_bytes(&alloc_dir);
+                    if fs::remove_dir_all(&alloc_dir).is_ok() {
+                        freed = freed.saturating_add(len);
+                    }
+                }
+                freed
+            })
+            .await
+            .map_err(|_| "settings_storage_cleanup_failed")?;
+            reclaimed_bytes = reclaimed_bytes.saturating_add(extra);
         }
     }
 
@@ -1411,6 +1490,22 @@ fn prune_untracked_worktree(worktree_dir: &Path) {
     }
 }
 
+/// Only completed update archives are eligible for accounting and cleanup.
+/// Hidden files and `.part` files (such as `.maka-update-<uuid>.part` held by
+/// active downloads in `maka-updater`) are strictly excluded so stalled downloads
+/// are never disrupted.
+fn is_reclaimable_update_file(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    if name.starts_with('.') || name.ends_with(".part") {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    Some(meta.len())
+}
+
 fn scan_updates_cache(dir: &Path) -> (u64, u64) {
     let mut bytes = 0u64;
     let mut files = 0u64;
@@ -1418,15 +1513,8 @@ fn scan_updates_cache(dir: &Path) -> (u64, u64) {
         return (0, 0);
     };
     for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.file_type().is_file() {
-            bytes = bytes.saturating_add(meta.len());
-            files = files.saturating_add(1);
-        } else if meta.file_type().is_dir() {
-            bytes = bytes.saturating_add(directory_bytes(&path));
+        if let Some(len) = is_reclaimable_update_file(&entry.path()) {
+            bytes = bytes.saturating_add(len);
             files = files.saturating_add(1);
         }
     }
@@ -1435,9 +1523,6 @@ fn scan_updates_cache(dir: &Path) -> (u64, u64) {
 
 fn clean_updates_cache() -> (u64, u64) {
     let dir = std::env::temp_dir().join("maka-updates");
-    let cutoff = SystemTime::now()
-        .checked_sub(UPDATES_SAFETY_WINDOW)
-        .unwrap_or(UNIX_EPOCH);
     let mut bytes = 0u64;
     let mut removed = 0u64;
     let Ok(entries) = fs::read_dir(&dir) else {
@@ -1445,25 +1530,11 @@ fn clean_updates_cache() -> (u64, u64) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        let is_old = meta.modified().ok().is_some_and(|mtime| mtime <= cutoff);
-        if !is_old {
-            continue;
-        }
-        if meta.file_type().is_file() {
-            let len = meta.len();
-            if fs::remove_file(&path).is_ok() {
-                bytes = bytes.saturating_add(len);
-                removed = removed.saturating_add(1);
-            }
-        } else if meta.file_type().is_dir() {
-            let len = directory_bytes(&path);
-            if fs::remove_dir_all(&path).is_ok() {
-                bytes = bytes.saturating_add(len);
-                removed = removed.saturating_add(1);
-            }
+        if let Some(len) = is_reclaimable_update_file(&path)
+            && fs::remove_file(&path).is_ok()
+        {
+            bytes = bytes.saturating_add(len);
+            removed = removed.saturating_add(1);
         }
     }
     (bytes, removed)
@@ -1733,6 +1804,235 @@ mod tests {
         assert!(clean_res.reclaimed_bytes >= 24_576 + 40_960);
         assert!(!orphan_plugin_dir.exists());
         assert!(!orphan_wt_dir.exists());
+
+        store.close().await.unwrap();
+    }
+
+    fn init_git_repo(dir: &Path) {
+        fs::create_dir_all(dir).unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init", "-q"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        fs::write(
+            dir.join("README.md"),
+            "hello
+",
+        )
+        .unwrap();
+        run(&["add", "README.md"]);
+        run(&["commit", "-q", "-m", "init"]);
+    }
+
+    #[tokio::test]
+    async fn worktrees_protect_agent_api_working_idle_untracked_unknown_and_per_id_allow_dirty() {
+        let (_dir, store) = open_agent_root().await;
+        let root_path = store.owned_root().unwrap().canonical_path().to_owned();
+        let writer = store.data_writer().unwrap();
+        writer.write(SeedStorage).await.unwrap();
+
+        // Mark s-active as actively running (terminal IS NULL).
+        struct SeedRunningRun;
+        impl Statement for SeedRunningRun {
+            type Value = ();
+            type Output = ();
+            fn execute(&self, tx: &rusqlite::Connection) -> Result<Prepared<()>, StoreError> {
+                tx.execute(
+                    "INSERT INTO agent_runs(
+                         run, schema_version, owner, session, admission_sequence, local,
+                         revision, control_version, stopped, terminal, tokens, retries,
+                         cancelled_by_risk, replans
+                     ) VALUES('r1', 1, 'owner', 's-active', 1, 1, 1, 1, 0, NULL, 0, 0, 0, '[]')",
+                    [],
+                )?;
+                Ok(Prepared {
+                    value: (),
+                    changed: true,
+                    notification: Notification::default(),
+                })
+            }
+            fn committed(_: ()) {}
+            fn isolated_rejection(_: &StoreError) -> bool {
+                false
+            }
+        }
+        writer.write(SeedRunningRun).await.unwrap();
+
+        let wt_root = root_path.join("subagent-worktrees");
+        let working_id = "1".repeat(64);
+        let idle_id = "2".repeat(64);
+        let dirty_untracked_id = "3".repeat(64);
+        let dirty_second_id = "4".repeat(64);
+        let unknown_git_id = "5".repeat(64);
+
+        // 1. Real git repos in each worktree checkout dir.
+        init_git_repo(&wt_root.join(&working_id).join("worktree"));
+        init_git_repo(&wt_root.join(&idle_id).join("worktree"));
+        init_git_repo(&wt_root.join(&dirty_untracked_id).join("worktree"));
+        init_git_repo(&wt_root.join(&dirty_second_id).join("worktree"));
+        // Corrupt/non-git worktree directory -> Unknown git state!
+        fs::create_dir_all(wt_root.join(&unknown_git_id).join("worktree")).unwrap();
+        fs::write(
+            wt_root
+                .join(&unknown_git_id)
+                .join("worktree/unverified.bin"),
+            vec![7u8; 8192],
+        )
+        .unwrap();
+
+        // Configure status.showUntrackedFiles=no on dirty_untracked_id and drop an untracked draft!
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(wt_root.join(&dirty_untracked_id).join("worktree"))
+            .args(["config", "status.showUntrackedFiles", "no"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::write(
+            wt_root.join(&dirty_untracked_id).join("worktree/draft.txt"),
+            "unsaved work",
+        )
+        .unwrap();
+        fs::write(
+            wt_root.join(&dirty_second_id).join("worktree/README.md"),
+            "modified content",
+        )
+        .unwrap();
+
+        // Write durable worktree allocations under the REAL author namespace: maka.agent.api!
+        let ns = Namespace::new(AGENT_WORKTREE_NAMESPACE_PACKAGE, PluginScope::Profile).unwrap();
+        let make_alloc = |session: &str, id: &str| {
+            json!({
+                "session": session,
+                "fingerprint": "f".repeat(64),
+                "path": "/repo/source",
+                "identity": {},
+                "binding": {
+                    "id": id,
+                    "source": "/repo/source",
+                    "base_commit": "0".repeat(40),
+                    "common_dir": "/repo/source/.git",
+                    "directory": wt_root.join(id).join("worktree"),
+                }
+            })
+        };
+        store
+            .plugin_data_batch(
+                &ns,
+                vec![
+                    Mutation {
+                        key: "s-active:worktree".into(),
+                        expected_revision: None,
+                        data: Data::Present(make_alloc("s-active", &working_id)),
+                    },
+                    Mutation {
+                        key: "s-arch:worktree".into(),
+                        expected_revision: None,
+                        data: Data::Present(make_alloc("s-arch", &idle_id)),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+        let page: WorktreesPage =
+            serde_json::from_value(worktrees(&store, json!({})).await.unwrap()).unwrap();
+        let by_id: HashMap<&str, &WorktreeItem> =
+            page.items.iter().map(|i| (i.id.as_str(), i)).collect();
+
+        // Running session MUST be Working & non-removable!
+        assert_eq!(by_id[working_id.as_str()].status, WorktreeStatus::Working);
+        assert!(!by_id[working_id.as_str()].removable);
+
+        // Live archived session MUST be Idle (and NOT counted in clean_reclaimable_bytes)!
+        assert_eq!(by_id[idle_id.as_str()].status, WorktreeStatus::Idle);
+        assert_eq!(page.clean_reclaimable_bytes, 0);
+
+        // Untracked file with status.showUntrackedFiles=no MUST still be Dirty!
+        assert_eq!(
+            by_id[dirty_untracked_id.as_str()].git_state,
+            WorktreeGitState::Dirty
+        );
+        assert!(by_id[dirty_untracked_id.as_str()].dirty);
+
+        // Corrupt/non-git checkout dir MUST be Unknown (never Clean)!
+        assert_eq!(
+            by_id[unknown_git_id.as_str()].git_state,
+            WorktreeGitState::Unknown
+        );
+
+        // One-click ReclaimSafe { CleanWorktrees } MUST touch ZERO of these 5 directories!
+        let safe_res: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "reclaim_safe",
+                        "targets": ["clean_worktrees"]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(safe_res.removed_items, 0);
+        assert!(wt_root.join(&working_id).exists());
+        assert!(wt_root.join(&idle_id).exists());
+        assert!(wt_root.join(&dirty_untracked_id).exists());
+        assert!(wt_root.join(&dirty_second_id).exists());
+        assert!(wt_root.join(&unknown_git_id).exists());
+
+        // Per-ID allowDirtyIds: authorizing ONLY dirty_untracked_id MUST remove it and SKIP dirty_second_id & unknown_git_id!
+        let selective: CleanupResult = serde_json::from_value(
+            cleanup(
+                &store,
+                json!({
+                    "action": {
+                        "kind": "remove_worktrees",
+                        "ids": [&dirty_untracked_id, &dirty_second_id, &unknown_git_id, &working_id],
+                        "allowDirtyIds": [&dirty_untracked_id]
+                    }
+                }),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(selective.removed_items, 1);
+        assert_eq!(selective.skipped_items, 3);
+        assert!(!wt_root.join(&dirty_untracked_id).exists());
+        assert!(wt_root.join(&dirty_second_id).exists());
+        assert!(wt_root.join(&unknown_git_id).exists());
+        assert!(wt_root.join(&working_id).exists());
+
+        // Verify archived_sessions returns only archived non-working targets directly.
+        let archived: ArchivedSessionsOutput =
+            serde_json::from_value(archived_sessions(&store, json!({})).await.unwrap()).unwrap();
+        assert_eq!(archived.items.len(), 1);
+        assert_eq!(archived.items[0].session_id, "s-arch");
+        assert_eq!(archived.items[0].revision, 3);
+
+        // Verify updates cache predicate strictly excludes .part and hidden files.
+        let upd_dir = tempfile::tempdir().unwrap();
+        fs::write(
+            upd_dir.path().join(".maka-update-abc.part"),
+            vec![0u8; 4096],
+        )
+        .unwrap();
+        fs::write(upd_dir.path().join("download.part"), vec![0u8; 4096]).unwrap();
+        fs::write(upd_dir.path().join("maka-0.3.0.dmg"), vec![1u8; 8192]).unwrap();
+        let (upd_bytes, upd_files) = scan_updates_cache(upd_dir.path());
+        assert_eq!(upd_files, 1);
+        assert_eq!(upd_bytes, 8192);
 
         store.close().await.unwrap();
     }

@@ -696,6 +696,13 @@ pub fn contract() -> Contract {
                     ),
                 ),
                 (
+                    "storageArchivedSessions".into(),
+                    method::<
+                        super::storage::ArchivedSessionsRead,
+                        super::storage::ArchivedSessionsOutput,
+                    >(MethodMode::Query),
+                ),
+                (
                     "storageWorktrees".into(),
                     method::<super::storage::WorktreesRead, super::storage::WorktreesPage>(
                         MethodMode::Query,

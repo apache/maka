@@ -319,6 +319,7 @@ impl Handler for Settings {
                 "updateNetwork" => super::network::update(&store, input, context).await,
                 "storageOverview" => super::storage::overview(&log, input).await,
                 "storageSessions" => super::storage::sessions(&log, input).await,
+                "storageArchivedSessions" => super::storage::archived_sessions(&log, input).await,
                 "storageWorktrees" => super::storage::worktrees(&log, input).await,
                 "storageCheckpoints" => super::storage::checkpoints(&log, input).await,
                 "storageCleanup" => {

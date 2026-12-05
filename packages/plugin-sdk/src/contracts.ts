@@ -84882,6 +84882,48 @@ export const contracts: {
           },
           resources: {},
         },
+        storageArchivedSessions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageArchivedSessionsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageArchivedSessionsOutput',
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageArchivedSessionRef',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['items'],
+            $defs: {
+              SettingsStorageArchivedSessionRef: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'revision'],
+              },
+            },
+          },
+          resources: {},
+        },
         storageCheckpoints: {
           mode: 'query',
           input: {
@@ -85046,9 +85088,12 @@ export const contracts: {
                           type: 'string',
                         },
                       },
-                      allowDirty: {
-                        type: 'boolean',
-                        default: false,
+                      allowDirtyIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
                       },
                     },
                     additionalProperties: false,
@@ -85635,6 +85680,9 @@ export const contracts: {
                   status: {
                     $ref: '#/$defs/SettingsStorageWorktreeStatus',
                   },
+                  gitState: {
+                    $ref: '#/$defs/SettingsStorageWorktreeGitState',
+                  },
                   dirty: {
                     type: 'boolean',
                   },
@@ -85654,6 +85702,7 @@ export const contracts: {
                   'branch',
                   'bytes',
                   'status',
+                  'gitState',
                   'dirty',
                   'locked',
                   'removable',
@@ -85662,6 +85711,10 @@ export const contracts: {
               SettingsStorageWorktreeStatus: {
                 type: 'string',
                 enum: ['working', 'idle', 'orphan', 'retired'],
+              },
+              SettingsStorageWorktreeGitState: {
+                type: 'string',
+                enum: ['clean', 'dirty', 'unknown'],
               },
             },
           },
