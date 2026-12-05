@@ -42,6 +42,7 @@ concurrency:
 
 jobs:
   label:
+    if: github.repository == 'apache/maka'
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
