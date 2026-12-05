@@ -2645,6 +2645,18 @@ mod tests {
         assert_eq!(r2.recompressed, 1);
         assert!(r2.done);
         assert_eq!(read(&conn, &small_digest).unwrap().unwrap(), small);
+
+        // Side table projection must track the shrunk compressed payload sizes after streaming recompression.
+        let mismatched: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM contents c
+                 LEFT JOIN content_payload_sizes s ON s.id = c.id
+                 WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(mismatched, 0);
     }
 
     #[test]

@@ -876,9 +876,10 @@ impl Query for InspectAgentStorageFull {
         let mut sessions = SessionTable::new(&raw_sessions);
         let mut ledger = ChunkedContentLedger::default();
 
-        // 1. Load compressed payload sizes into sparse chunks (only occupied 4096-ID blocks).
+        // 1. Load compressed payload sizes from the compact side table (~10 B/row, id-ordered)
+        //    into sparse chunks (only occupied 4096-ID blocks).
         {
-            let mut stmt = conn.prepare("SELECT id, length(payload) FROM contents")?;
+            let mut stmt = conn.prepare("SELECT id, payload_bytes FROM content_payload_sizes")?;
             let mut rows = stmt.query([])?;
             while let Some(row) = rows.next()? {
                 let id: i64 = row.get(0)?;
@@ -1295,7 +1296,7 @@ fn recompute_single_cid(
 
     let Some(payload_len) = conn
         .query_row(
-            "SELECT length(payload) FROM contents WHERE id = ?1",
+            "SELECT payload_bytes FROM content_payload_sizes WHERE id = ?1",
             [cid],
             |r| r.get::<_, i64>(0),
         )

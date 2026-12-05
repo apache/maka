@@ -1352,6 +1352,43 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     "v66 agent_usage_json_blobs JSON validity violated on {rel}"
                 );
             }
+            if versions.contains(&77) {
+                let has_contents: bool = conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='contents')",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                if has_contents {
+                    let mismatched: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM contents c
+                             LEFT JOIN content_payload_sizes s ON s.id = c.id
+                             WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    let extra: i64 = conn
+                        .query_row(
+                            "SELECT COUNT(*) FROM content_payload_sizes s
+                             LEFT JOIN contents c ON c.id = s.id
+                             WHERE c.id IS NULL",
+                            [],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(
+                        mismatched, 0,
+                        "v77 content_payload_sizes must match every contents row on {rel}"
+                    );
+                    assert_eq!(
+                        extra, 0,
+                        "v77 content_payload_sizes must not contain orphan rows on {rel}"
+                    );
+                }
+            }
             ledgers.insert(rel, versions);
         }
     }

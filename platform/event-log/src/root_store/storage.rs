@@ -211,13 +211,13 @@ impl RootStore {
             .read(move |connection| {
                 let quick = read_quick_database_stats(connection, db_bytes, wal_bytes, shm_bytes)?;
                 let contents_total_bytes: i64 = connection.query_row(
-                    "SELECT COALESCE(SUM(length(payload)), 0) FROM contents",
+                    "SELECT COALESCE(SUM(payload_bytes), 0) FROM content_payload_sizes",
                     [],
                     |row| row.get(0),
                 )?;
                 let operation_content_bytes: i64 = connection.query_row(
-                    "SELECT COALESCE(SUM(length(c.payload)), 0)
-                     FROM contents c
+                    "SELECT COALESCE(SUM(c.payload_bytes), 0)
+                     FROM content_payload_sizes c
                      WHERE c.id IN (
                          SELECT DISTINCT outcome_content_id
                          FROM application_operations
@@ -497,8 +497,8 @@ fn read_quick_database_stats(
             row.get(0)
         })?;
     let installed_packages_unique_content_bytes: i64 = connection.query_row(
-        "SELECT COALESCE(SUM(length(c.payload)), 0)
-         FROM contents c
+        "SELECT COALESCE(SUM(c.payload_bytes), 0)
+         FROM content_payload_sizes c
          WHERE c.id IN (
              SELECT DISTINCT content_id
              FROM application_package_files
@@ -608,8 +608,8 @@ fn read_installed_packages(
                  WHERE f.id = p.id
              ) AS file_count,
              COALESCE((
-                 SELECT SUM(length(c.payload))
-                 FROM contents c
+                 SELECT SUM(c.payload_bytes)
+                 FROM content_payload_sizes c
                  WHERE c.id IN (
                      SELECT DISTINCT f.content_id
                      FROM application_package_files f
@@ -1715,6 +1715,25 @@ mod tests {
                 let (avail, map) = read_filtered_dbstat_table_bytes(conn, &|_| true)?;
                 assert!(avail);
                 assert!(!map.is_empty());
+                let mismatched: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM contents c
+                     LEFT JOIN content_payload_sizes s ON s.id = c.id
+                     WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)",
+                    [],
+                    |row| row.get(0),
+                )?;
+                let extra: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM content_payload_sizes s
+                     LEFT JOIN contents c ON c.id = s.id
+                     WHERE c.id IS NULL",
+                    [],
+                    |row| row.get(0),
+                )?;
+                assert_eq!(mismatched, 0, "content_payload_sizes must match contents");
+                assert_eq!(
+                    extra, 0,
+                    "content_payload_sizes must not retain deleted rows"
+                );
                 Ok(())
             })
             .await
