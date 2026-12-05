@@ -124,7 +124,7 @@ export function InteractionAction(props: {
       }}
       surface={props.primary ? 'action' : 'filled'}
       fill={C.card}
-      focusStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
+      focusVisibleStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
     >
       <If when={props.kind}>
         <ChoiceIndicator kind="radio" checked={!!props.selected} disabled={props.disabled} />
@@ -986,7 +986,7 @@ export function InteractionComposer({
                               }}
                               surface="filled"
                               fill={C.card}
-                              focusStyle={cardFocusStyle()}
+                              focusVisibleStyle={cardFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
                               {/* As tall as the label's line, so the mark centres on it. */}

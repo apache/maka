@@ -30,7 +30,6 @@ import {
   captionTextStyle,
   IconButton,
   PILL,
-  quietFocusStyle,
   quietHoverStyle,
   radius,
   fontSizes,
@@ -292,7 +291,6 @@ export function DraftQuotes(props: {
                 alignItems: 'center',
                 gap: 5,
               }}
-              focusStyle={quietFocusStyle()}
             >
               <Icon name="ask" size={12} color={C.accentText} />
               <Text

@@ -46,7 +46,6 @@ import {
   menuRowStyle,
   menuSeparatorStyle,
   PILL,
-  quietFocusStyle,
   radius,
   stateLayer,
   textTooltip,
@@ -152,7 +151,6 @@ export function WorktreePicker(props: {
             }}
             surface="filled"
             fill={C.raised}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="gitBranch" size={14} color={isOverridden() ? C.accentText : C.secondary} />
             <View style={{ flex: 1, minWidth: 0, gap: 2 }}>
@@ -218,7 +216,6 @@ export function WorktreePicker(props: {
             }}
             surface="filled"
             fill={C.card}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="gitBranch" size={13} color={isOverridden() ? C.accentText : C.secondary} />
             <Text
@@ -432,7 +429,6 @@ function WorktreeMenu(props: {
               justifyContent: 'center',
               flexShrink: 0,
             }}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="close" size={11} color={C.muted} />
           </Button>
@@ -504,7 +500,7 @@ function WorktreeMenu(props: {
                         paddingVertical: 6,
                         backgroundColor: focusedRow() ? stateLayer('hover') : undefined,
                       }}
-                      focusStyle={menuRowHoverStyle()}
+                      focusVisibleStyle={menuRowHoverStyle()}
                     >
                       <Icon
                         name="gitBranch"
