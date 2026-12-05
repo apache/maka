@@ -49,7 +49,7 @@
   "pkg.maka.composer.displayName": "メッセージ入力",
   "pkg.maka.conversations.description": "会話の一覧表示、履歴の閲覧、セッションタスクの調整を行います。",
   "pkg.maka.conversations.displayName": "会話",
-  "pkg.maka.dictation.description": "macOS のクイックツールに話しかけて、検索や質問を入力します。",
+  "pkg.maka.dictation.description": "クイックツールに話しかけて、検索や質問を入力します。",
   "pkg.maka.dictation.displayName": "音声入力",
   "pkg.maka.file-search.description": "macOS または Windows のクイックランチャーで「ファイル」または f に続けて名前を入力し、選択したフォルダー内のファイルを検索します。",
   "pkg.maka.file-search.displayName": "ファイル検索",
@@ -101,6 +101,7 @@
   "title.Reset interface scale to 100%": "表示倍率を 100% にリセット",
   "title.Resume a conversation": "会話を再開",
   "title.Return to the newest messages": "最新のメッセージに戻る",
+  "title.Roles": "ロール",
   "title.Screenshot": "スクリーンショット",
   "title.Scroll the whole conversation": "会話全体をスクロール",
   "title.Search files": "ファイル検索",
@@ -111,10 +112,10 @@
   "title.Skills": "スキル",
   "title.Start a conversation in another folder": "別のフォルダーで会話を開始",
   "title.Stop": "停止",
+  "title.Storage": "ストレージ",
   "title.Summarize context for the next request": "次のリクエストに向けてコンテキストを要約",
   "title.System permissions": "システム権限",
   "title.Text Snippets": "テキストスニペット",
   "title.Web search": "ウェブ検索",
-  "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話",
-  "title.Roles": "ロール"
+  "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話"
 }

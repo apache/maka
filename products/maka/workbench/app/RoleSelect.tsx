@@ -28,20 +28,22 @@ import { useToolbarCompact } from './composerToolbar';
 import {
   Button,
   C,
+  PILL,
   captionTextStyle,
+  composerIconSlot,
   composerToolbarChevronSize,
   composerToolbarControlStyle,
+  composerToolbarIconSize,
   controlDisabledStyle,
   floatingStyle,
   lineWidth,
   menuDetailTextStyle,
+  menuLabelStyle,
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
   radius,
   textTooltip,
-  stateLayer,
-  quietFocusStyle,
 } from './ui';
 
 function roleReason(role: RoleSummary): string | null {
@@ -90,7 +92,6 @@ export function RoleSelect(props: {
   createFromCurrent(): void;
 }) {
   const host = useHost();
-  const compact = useToolbarCompact();
   const open = signal(false);
   const roles = signal<RoleSummary[]>([]);
   const hovered = signal<RoleSummary | null>(null);
@@ -169,7 +170,9 @@ export function RoleSelect(props: {
   const otherRoles = () => visibleRoles().filter((r) => !recentSet().has(r.slug));
   const previewRole = () => hovered() ?? props.selected() ?? visibleRoles()[0] ?? null;
   const widePreview = () => windowSize().width >= 680;
+  const showPreview = () => widePreview() && Boolean(previewRole());
   const current = () => props.selected();
+  const iconOnly = () => useToolbarCompact();
 
   const renderRoleRow = (role: RoleSummary) => {
     const unavailable = role.availability.kind !== 'available';
@@ -191,7 +194,7 @@ export function RoleSelect(props: {
           alignItems: 'center',
           gap: 8,
         }}
-        focusStyle={menuRowHoverStyle()}
+        focusVisibleStyle={menuRowHoverStyle()}
         disabledStyle={controlDisabledStyle}
       >
         <Icon name="bot" size={14} color={unavailable ? C.muted : C.secondary} />
@@ -227,55 +230,74 @@ export function RoleSelect(props: {
         }
       }}
       placement="top"
-      align="start"
-      offset={6}
+      align="end"
+      offset={8}
       margin={8}
+      style={{
+        minWidth: 0,
+        flexShrink: iconOnly() ? 0 : 1,
+        maxWidth: '100%',
+        alignItems: 'flex-end',
+      }}
       popupStyle={{
         ...floatingStyle(),
-        width: Math.min(widePreview() ? 520 : 280, Math.max(0, windowSize().width - 16)),
+        width: Math.min(showPreview() ? 520 : 280, Math.max(0, windowSize().width - 16)),
         maxHeight: Math.min(380, Math.max(0, windowSize().height - 32)),
       }}
       trigger={
         <Button
           accessibilityLabel={current() ? `${tr('Role')}: ${current()!.name}` : tr('Role')}
           tooltip={textTooltip(() =>
-            current()
-              ? `${tr('Role')}: ${current()!.name} · ${backendSummary(current()!)}`
-              : tr('Choose a role'),
+            open()
+              ? undefined
+              : current()
+                ? `${tr('Role')}: ${current()!.name} · ${backendSummary(current()!)}`
+                : tr('Choose a role'),
           )}
           disabled={props.disabled?.()}
-          style={{
-            ...composerToolbarControlStyle(),
-            flexDirection: 'row',
-            alignItems: 'center',
-            gap: 5,
-            maxWidth: 180,
-          }}
-          focusStyle={quietFocusStyle()}
+          style={
+            iconOnly()
+              ? { ...composerIconSlot, borderRadius: radius(PILL) }
+              : {
+                  ...composerToolbarControlStyle(),
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: 5,
+                  maxWidth: 180,
+                }
+          }
           disabledStyle={controlDisabledStyle}
         >
-          <Icon name="bot" size={14} color={current() ? C.accentText : C.muted} />
-          <Text
-            style={[
-              {
-                ...captionTextStyle,
-                color: current() ? C.text : C.muted,
-                flexShrink: 1,
-                minWidth: 0,
-              },
-              { numberOfLines: 1, textOverflow: 'ellipsis' },
-            ]}
-          >
-            {current() ? current()!.name : tr('Role')}
-          </Text>
-          <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
+          <Icon
+            name="bot"
+            size={composerToolbarIconSize}
+            color={current() ? C.accentText : C.muted}
+          />
+          <If when={!iconOnly()}>
+            <Text
+              style={[
+                {
+                  ...captionTextStyle,
+                  color: current() ? C.text : C.muted,
+                  flexShrink: 1,
+                  minWidth: 0,
+                },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {current() ? current()!.name : tr('Role')}
+            </Text>
+          </If>
+          <If when={!iconOnly()}>
+            <Icon name="down" size={composerToolbarChevronSize} color={C.muted} />
+          </If>
         </Button>
       }
     >
-      <View style={{ flexDirection: 'row', minHeight: 0, flexShrink: 1 }}>
+      <View style={{ flexDirection: 'row', gap: 4, minHeight: 0, flexShrink: 1 }}>
         <View style={{ flex: 1, minWidth: 0, minHeight: 0 }}>
           <Scroll style={{ minHeight: 0, flexShrink: 1 }}>
-            <View style={{ padding: 4, gap: 2 }}>
+            <View style={{ gap: 2 }}>
               <If when={!!current()}>
                 <Button
                   accessibilityLabel={tr('No role')}
@@ -284,31 +306,22 @@ export function RoleSelect(props: {
                     open.set(false);
                   }}
                   style={menuRowStyle()}
-                  focusStyle={menuRowHoverStyle()}
+                  focusVisibleStyle={menuRowHoverStyle()}
                 >
                   <Text style={{ ...captionTextStyle, color: C.secondary, flex: 1 }}>
                     {tr('None (keep settings)')}
                   </Text>
                 </Button>
-                <View style={menuSeparatorStyle()} />
+                <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
               </If>
 
               <If when={recentRoles().length > 0}>
-                <Text
-                  style={{
-                    ...menuDetailTextStyle,
-                    color: C.muted,
-                    paddingHorizontal: 8,
-                    paddingTop: 4,
-                  }}
-                >
-                  {tr('Recently used')}
-                </Text>
+                <Text style={menuLabelStyle()}>{tr('Recently used')}</Text>
                 <Each of={recentRoles()} key={(r) => `recent:${r.location}:${r.slug}`}>
                   {(r) => renderRoleRow(r())}
                 </Each>
                 <If when={otherRoles().length > 0}>
-                  <View style={menuSeparatorStyle()} />
+                  <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
                 </If>
               </If>
 
@@ -317,42 +330,46 @@ export function RoleSelect(props: {
               </Each>
 
               <If when={visibleRoles().length === 0}>
-                <Text style={{ ...menuDetailTextStyle, color: C.muted, padding: 10 }}>
+                <Text
+                  style={{
+                    ...menuDetailTextStyle,
+                    color: C.muted,
+                    paddingHorizontal: 8,
+                    paddingVertical: 10,
+                  }}
+                >
                   {tr('No roles yet.')}
                 </Text>
               </If>
             </View>
           </Scroll>
-          <View style={menuSeparatorStyle()} />
-          <View style={{ padding: 4 }}>
-            <Button
-              accessibilityLabel={tr('New role from current settings')}
-              onPress={() => {
-                open.set(false);
-                props.createFromCurrent();
-              }}
-              style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 6 }}
-              focusStyle={menuRowHoverStyle()}
-            >
-              <Icon name="plus" size={13} color={C.accentText} />
-              <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
-                {tr('New role from current settings')}
-              </Text>
-            </Button>
-          </View>
+          <View style={[menuSeparatorStyle(), { pointerEvents: 'none' }]} />
+          <Button
+            accessibilityLabel={tr('New role from current settings')}
+            onPress={() => {
+              open.set(false);
+              props.createFromCurrent();
+            }}
+            style={{ ...menuRowStyle(), flexDirection: 'row', alignItems: 'center', gap: 6 }}
+            focusVisibleStyle={menuRowHoverStyle()}
+          >
+            <Icon name="plus" size={13} color={C.accentText} />
+            <Text style={{ ...captionTextStyle, color: C.text, flex: 1 }}>
+              {tr('New role from current settings')}
+            </Text>
+          </Button>
         </View>
 
-        <If when={widePreview() && !!previewRole()}>
+        <If when={showPreview()}>
           <View
             style={{
               width: 220,
-              borderLeftWidth: lineWidth(),
-              borderLeftColor: C.line,
+              borderWidth: lineWidth(),
+              borderColor: C.lineSoft,
               padding: 12,
               gap: 6,
               backgroundColor: C.surface,
-              borderTopRightRadius: radius(10),
-              borderBottomRightRadius: radius(10),
+              borderRadius: radius(8),
             }}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{previewRole()!.name}</Text>

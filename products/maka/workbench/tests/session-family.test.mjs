@@ -55,37 +55,66 @@ const hooks = registerHooks({
 const { createPaneSessionCoordinator } = await import(new URL('sessionLifecycle.ts', appRoot));
 hooks.deregister();
 
-test('sortFamilySessions preserves creation order even when earlier sessions are updated more recently', () => {
+test('sortFamilySessions prioritizes waiting, then working, then idle with stable working order', () => {
+  // Deliberately oppose createdAt vs updatedAt in every tier so wrong sort keys fail.
   const members = [
-    { id: 'c', createdAt: 300, updatedAt: 400, activity: 'waiting' },
-    { id: 'a', createdAt: 100, updatedAt: 950, activity: 'idle' },
-    { id: 'b', createdAt: 200, updatedAt: 600, activity: 'working' },
+    { id: 'idle-old', createdAt: 200, updatedAt: 150, activity: 'idle' },
+    { id: 'idle-recent', createdAt: 50, updatedAt: 800, activity: 'idle' },
+    { id: 'work-old', createdAt: 120, updatedAt: 950, activity: 'working' },
+    { id: 'work-new', createdAt: 300, updatedAt: 320, activity: 'working' },
+    { id: 'wait-old', createdAt: 250, updatedAt: 400, activity: 'waiting' },
+    { id: 'wait-new', createdAt: 100, updatedAt: 600, activity: 'waiting' },
   ];
   assert.deepEqual(
     sortFamilySessions(members).map((m) => m.id),
-    ['a', 'b', 'c'],
+    ['wait-new', 'wait-old', 'work-new', 'work-old', 'idle-recent', 'idle-old'],
   );
-  // Updating status/recency on an earlier member must not reorder the popover list.
-  const afterUpdate = members.map((m) =>
-    m.id === 'a' ? { ...m, updatedAt: 2000, activity: 'waiting' } : m,
+
+  // Streaming updates on a running subagent must not shuffle the working tier.
+  const duringStream = members.map((m) => (m.id === 'work-old' ? { ...m, updatedAt: 5000 } : m));
+  assert.deepEqual(
+    sortFamilySessions(duringStream).map((m) => m.id),
+    ['wait-new', 'wait-old', 'work-new', 'work-old', 'idle-recent', 'idle-old'],
+  );
+
+  // Once a working subagent finishes, it lands at the top of idle right below active work.
+  const afterFinish = members.map((m) =>
+    m.id === 'work-old' ? { ...m, activity: 'idle', updatedAt: 1200 } : m,
   );
   assert.deepEqual(
-    sortFamilySessions(afterUpdate).map((m) => m.id),
-    ['a', 'b', 'c'],
+    sortFamilySessions(afterFinish).map((m) => m.id),
+    ['wait-new', 'wait-old', 'work-new', 'work-old', 'idle-recent', 'idle-old'],
   );
 });
 
-test('siblingTarget steps cleanly across creation order and clamps at boundaries', () => {
-  const siblings = [
-    { id: 's3', createdAt: 30, updatedAt: 30, activity: 'idle' },
-    { id: 's1', createdAt: 10, updatedAt: 50, activity: 'waiting' },
-    { id: 's2', createdAt: 20, updatedAt: 40, activity: 'working' },
+test('sortFamilySessions falls back to updatedAt when createdAt is missing and breaks ties by id', () => {
+  const members = [
+    { id: 'b', updatedAt: 500, activity: 'idle' },
+    { id: 'a', updatedAt: 500, activity: 'idle' },
+    { id: 'w-b', updatedAt: 300, activity: 'working' },
+    { id: 'w-a', updatedAt: 300, activity: 'working' },
+    { id: 'w-z', updatedAt: 400, activity: 'working' },
   ];
-  assert.equal(siblingTarget(siblings, 's1', -1), null);
-  assert.equal(siblingTarget(siblings, 's1', 1)?.id, 's2');
-  assert.equal(siblingTarget(siblings, 's2', -1)?.id, 's1');
-  assert.equal(siblingTarget(siblings, 's2', 1)?.id, 's3');
-  assert.equal(siblingTarget(siblings, 's3', 1), null);
+  assert.deepEqual(
+    sortFamilySessions(members).map((m) => m.id),
+    ['w-z', 'w-a', 'w-b', 'a', 'b'],
+  );
+});
+
+test('siblingTarget steps cleanly across status-prioritized order and clamps at boundaries', () => {
+  const siblings = [
+    { id: 's-idle-old', createdAt: 10, updatedAt: 10, activity: 'idle' },
+    { id: 's-idle-new', createdAt: 20, updatedAt: 90, activity: 'idle' },
+    { id: 's-work', createdAt: 30, updatedAt: 40, activity: 'working' },
+    { id: 's-wait', createdAt: 5, updatedAt: 50, activity: 'waiting' },
+  ];
+  // Expected order: s-wait -> s-work -> s-idle-new -> s-idle-old
+  assert.equal(siblingTarget(siblings, 's-wait', -1), null);
+  assert.equal(siblingTarget(siblings, 's-wait', 1)?.id, 's-work');
+  assert.equal(siblingTarget(siblings, 's-work', -1)?.id, 's-wait');
+  assert.equal(siblingTarget(siblings, 's-work', 1)?.id, 's-idle-new');
+  assert.equal(siblingTarget(siblings, 's-idle-new', 1)?.id, 's-idle-old');
+  assert.equal(siblingTarget(siblings, 's-idle-old', 1), null);
 });
 
 test('familySummary counts total, waiting, and working children', () => {

@@ -369,10 +369,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
     let isEnabled = enabled;
     let opened = initiallyOpen;
     let isConversing = conversing;
-    let shown = 0;
-    let cleared = 0;
-    let closedCalls = 0;
-    let batched = 0;
+    let query = 'saved';
     let currentPage = null;
     let editor = surface.editor;
     let reading = surface.reading;
@@ -388,7 +385,6 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
         opened: () => opened,
         conversing: () => isConversing,
         close: async () => {
-          closedCalls++;
           onClose?.();
           if (closeResult) {
             isConversing = false;
@@ -397,24 +393,20 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
           return closeResult;
         },
         show: () => {
-          shown++;
           opened = true;
+          query = '';
           editor = null;
           reading = false;
           failure = null;
           currentPage = null;
         },
         clearSurface: () => {
-          cleared++;
           editor = null;
           reading = false;
           failure = null;
           currentPage = null;
         },
-        batch: (run) => {
-          batched++;
-          run();
-        },
+        batch: (run) => run(),
         setPage: (tool) => {
           currentPage = tool;
         },
@@ -422,10 +414,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
       state: () => ({
         opened,
         conversing: isConversing,
-        shown,
-        cleared,
-        closedCalls,
-        batched,
+        query,
         currentPage,
         editor,
         reading,
@@ -439,10 +428,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(closed.state(), {
     opened: true,
     conversing: false,
-    shown: 1,
-    cleared: 0,
-    closedCalls: 0,
-    batched: 1,
+    query: '',
     currentPage: 'menu-bar',
     editor: null,
     reading: false,
@@ -454,10 +440,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(open.state(), {
     opened: true,
     conversing: false,
-    shown: 0,
-    cleared: 1,
-    closedCalls: 0,
-    batched: 1,
+    query: 'saved',
     currentPage: 'menu-bar',
     editor: null,
     reading: false,
@@ -469,10 +452,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(missing.state(), {
     opened: false,
     conversing: false,
-    shown: 0,
-    cleared: 0,
-    closedCalls: 0,
-    batched: 0,
+    query: 'saved',
     currentPage: null,
     editor: 'draft',
     reading: true,
@@ -484,10 +464,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(disabled.state(), {
     opened: true,
     conversing: true,
-    shown: 0,
-    cleared: 0,
-    closedCalls: 0,
-    batched: 0,
+    query: 'saved',
     currentPage: null,
     editor: 'draft',
     reading: true,
@@ -503,10 +480,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(conversingAccepted.state(), {
     opened: true,
     conversing: false,
-    shown: 1,
-    cleared: 0,
-    closedCalls: 1,
-    batched: 1,
+    query: '',
     currentPage: 'menu-bar',
     editor: null,
     reading: false,
@@ -522,10 +496,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(conversingCancelled.state(), {
     opened: true,
     conversing: true,
-    shown: 0,
-    cleared: 0,
-    closedCalls: 1,
-    batched: 0,
+    query: 'saved',
     currentPage: null,
     editor: 'draft',
     reading: true,
@@ -542,10 +513,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(disabledMidClose.state(), {
     opened: false,
     conversing: false,
-    shown: 0,
-    cleared: 0,
-    closedCalls: 1,
-    batched: 0,
+    query: 'saved',
     currentPage: null,
     editor: 'draft',
     reading: true,
@@ -562,10 +530,7 @@ test('openQuickToolSettings guards enabled/conversing state, clears surfaces, an
   assert.deepEqual(pageRemovedMidClose.state(), {
     opened: false,
     conversing: false,
-    shown: 0,
-    cleared: 0,
-    closedCalls: 1,
-    batched: 0,
+    query: 'saved',
     currentPage: null,
     editor: 'draft',
     reading: true,

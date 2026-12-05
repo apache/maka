@@ -22,8 +22,10 @@ import {
   computed,
   effect,
   inputAction,
+  keyboardFrame,
   keymap,
   platform,
+  safeArea,
   Scroll,
   signal,
   Text,
@@ -77,11 +79,9 @@ import {
   compact,
   captionTextStyle,
   controlStyle,
-  controlHoverStyle,
   controlDisabledStyle,
+  interactiveTransition,
   quietActiveStyle,
-  quietFocusStyle,
-  quietHoverStyle,
   radius,
   selectedRowStyle,
   stateLayer,
@@ -98,9 +98,11 @@ const sectionIcons: Partial<Record<string, Parameters<typeof Icon>[0]['name']>> 
   mcp: 'link',
   'web-search': 'search',
   network: 'globe',
+  storage: 'folder',
   'remote-access': 'inspector',
   plugins: 'app',
   marketplace: 'archive',
+  'system-permissions': 'shield',
   [quickToolsSettings]: 'command',
 };
 type Registration = { key: string; value: SettingsPageNavigation<JSX.Element> };
@@ -283,7 +285,7 @@ export function ModelSettings(props: {
     cleanup(keymap.bind('escape', clearSearch, { when: 'always' }));
   });
   const searchBox = () => (
-    <View style={{ paddingHorizontal: 8, gap: 2 }}>
+    <View style={{ paddingHorizontal: terminal || !rail() ? 8 : 12, gap: 4 }}>
       <SettingsSearch
         label={tr('Search settings')}
         composing={composing.set}
@@ -298,7 +300,10 @@ export function ModelSettings(props: {
         onSubmit={() => jump(activeResult())}
       />
       <If when={Boolean(query().trim())}>
-        <Scroll style={{ maxHeight: 180, flexShrink: 1 }}>
+        <Scroll
+          style={{ maxHeight: 180, flexShrink: 1 }}
+          contentStyle={{ gap: terminal ? 0 : 2, paddingTop: terminal ? 0 : 2 }}
+        >
           <Each of={results()} key={resultKey}>
             {(row) => (
               <Button
@@ -307,19 +312,39 @@ export function ModelSettings(props: {
                   resultNodes.set(key, node);
                   cleanup(() => resultNodes.delete(key));
                 }}
+                surface="subtle"
                 selected={activeResult() === row()}
-                selectedStyle={{ backgroundColor: stateLayer('selected') }}
+                selectedStyle={selectedRowStyle()}
                 onPress={() => jump(row())}
-                style={{ padding: 6 }}
+                style={{
+                  ...interactiveTransition(),
+                  paddingHorizontal: 8,
+                  paddingVertical: 6,
+                  borderRadius: terminal ? 0 : radius(8),
+                }}
               >
-                <Text style={{ color: C.text }}>
+                <Text
+                  style={[
+                    { ...captionTextStyle, lineHeight: terminal ? 16 : 18, color: C.text },
+                    { numberOfLines: 1, textOverflow: 'ellipsis' },
+                  ]}
+                >
                   {[row().group, row().title].filter(Boolean).join(' › ')}
                 </Text>
               </Button>
             )}
           </Each>
           <If when={!results().length}>
-            <Text style={{ color: C.muted }}>{tr('No matching settings')}</Text>
+            <Text
+              style={{
+                ...captionTextStyle,
+                color: C.muted,
+                paddingHorizontal: 8,
+                paddingVertical: 6,
+              }}
+            >
+              {tr('No matching settings')}
+            </Text>
           </If>
         </Scroll>
       </If>
@@ -430,23 +455,22 @@ export function ModelSettings(props: {
     }) as const;
   const backToApp = (fullWidth: boolean) => (
     <Button
+      surface="subtle"
       accessibilityLabel={tr('Back to app')}
       disabled={busy()}
       onPress={inputAction(close, null)}
       style={{
         ...controlStyle(),
+        ...interactiveTransition(),
         ...(terminal
           ? { minHeight: 16, paddingHorizontal: 8, paddingVertical: 0, borderRadius: 0 }
-          : { paddingHorizontal: 8, paddingVertical: 6 }),
+          : { paddingHorizontal: 8, paddingVertical: 6, borderRadius: radius(8) }),
         flexDirection: 'row',
         alignItems: 'center',
         justifyContent: 'flex-start',
         gap: 8,
         ...(fullWidth ? { width: '100%' } : { flexShrink: 0 }),
       }}
-      hoverStyle={controlHoverStyle()}
-      activeStyle={quietActiveStyle()}
-      focusStyle={quietFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
       <Icon name="back" color={terminal ? C.secondary : C.muted} />
@@ -480,6 +504,7 @@ export function ModelSettings(props: {
           })}
           style={{
             ...controlStyle(),
+            ...interactiveTransition(),
             flexDirection: 'row',
             alignItems: 'center',
             justifyContent: 'flex-start',
@@ -497,13 +522,13 @@ export function ModelSettings(props: {
             backgroundColor: stateLayer(contributed()?.key === item().key ? 'selected' : 'quiet'),
           }}
           activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >
           <Icon
             name={Object.hasOwn(sectionIcons, item().id) ? sectionIcons[item().id]! : 'settings'}
             size={16}
-            color={contributed()?.key === item().key ? C.text : C.secondary}
+            color={contributed()?.key === item().key ? C.text : terminal ? C.secondary : C.muted}
+            filled={contributed()?.key === item().key}
           />
           <Text
             style={[
@@ -557,6 +582,8 @@ export function ModelSettings(props: {
   };
   const wide = signal(false);
   const columnMaxWidth = () => (wide() ? settingsWideColumnWidth : settingsColumnWidth);
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
     <View
       style={{
@@ -564,6 +591,10 @@ export function ModelSettings(props: {
         minHeight: 0,
         flexDirection: rail() ? 'row' : 'column',
         backgroundColor: terminal ? C.background : C.chrome,
+        paddingTop: insets().top,
+        paddingLeft: insets().left,
+        paddingRight: insets().right,
+        paddingBottom: bottomInset(),
       }}
     >
       <If
@@ -578,20 +609,38 @@ export function ModelSettings(props: {
           >
             {narrowBackBar()}
             {!terminal ? searchBox() : null}
-            <View
-              style={{
-                flexDirection: 'row',
-                flexWrap: 'wrap',
-                alignItems: 'center',
-                paddingHorizontal: 8,
-                paddingTop: terminal ? 0 : inlineTitleBar ? 0 : 4,
-                paddingBottom: terminal ? 0 : 8,
-                gap: terminal ? 8 : 2,
-              }}
+            <If
+              when={terminal}
+              else={
+                <Scroll
+                  horizontal
+                  style={{ flexShrink: 0 }}
+                  contentStyle={{
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    paddingHorizontal: 8,
+                    paddingTop: inlineTitleBar ? 0 : 4,
+                    paddingBottom: 8,
+                    gap: 4,
+                  }}
+                >
+                  {sectionButtons()}
+                </Scroll>
+              }
             >
-              {terminal ? backToApp(false) : null}
-              {sectionButtons()}
-            </View>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  flexWrap: 'wrap',
+                  alignItems: 'center',
+                  paddingHorizontal: 8,
+                  gap: 8,
+                }}
+              >
+                {backToApp(false)}
+                {sectionButtons()}
+              </View>
+            </If>
             {terminal ? searchBox() : null}
           </View>
         }
@@ -667,12 +716,9 @@ export function ModelSettings(props: {
                 onPress={inputAction(back, backAction())}
                 style={{
                   ...iconButton(),
+                  ...interactiveTransition(),
                   marginLeft: terminal ? 0 : -8,
                 }}
-                hoverStyle={quietHoverStyle()}
-                activeStyle={quietActiveStyle()}
-                focusStyle={quietFocusStyle()}
-                disabledStyle={controlDisabledStyle}
               >
                 <Icon name="back" color={C.secondary} />
               </Button>
@@ -688,6 +734,7 @@ export function ModelSettings(props: {
                   fontWeight: fontWeights.semibold,
                   fontSize: fontSizes.title,
                   lineHeight: terminal ? 16 : 24,
+                  ...(terminal ? {} : { letterSpacing: -0.2 }),
                 },
                 { numberOfLines: 1, textOverflow: 'ellipsis' },
               ]}

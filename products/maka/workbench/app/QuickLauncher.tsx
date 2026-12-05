@@ -50,7 +50,7 @@ import { createQuickQuestion, type QuickThread } from './quickQuestion';
 import { supportsLauncherCommand, watchLauncherCommand } from './launcherCommand';
 import { inputEditor } from './ComposerEditor';
 import { attachDictation } from './InlineDictation';
-import { dictationPreferences } from './dictationPreferences';
+import { dictationPreferences, supportsDictation } from './dictationPreferences';
 import { InlineCallout, Toaster } from './Feedback';
 import { QuickQuestionPanel } from './QuickQuestionPanel';
 import type { ConversationLauncher } from '../../../../plugins/agent/conversations/ui/QuickConversations';
@@ -59,6 +59,7 @@ import {
   hasQuickPanelContribution,
   openQuickToolPanel,
   openQuickToolSettings,
+  openQuickToolSurface,
   quickPanelTarget,
 } from './quick-tool-host';
 import {
@@ -740,12 +741,11 @@ export function Launcher(props: {
     executeRow(row);
     refocus();
   };
-  const macDictation = platform.os === 'macos' && platform.idiom !== 'terminal';
   const voiceRange = signal({ start: 0, end: 0 });
   const composing = signal(false);
   const preferencesReady = signal(false);
   const voiceAvailable = () =>
-    macDictation &&
+    supportsDictation() &&
     quick.attached().some(({ tool }) => dictationTool(tool)) &&
     dictationPreferences.enabled() &&
     props.page() === null &&
@@ -815,7 +815,8 @@ export function Launcher(props: {
         return tr('Dictation');
     }
   };
-  if (macDictation) void dictationPreferences.initialize().then(() => preferencesReady.set(true));
+  if (supportsDictation())
+    void dictationPreferences.initialize().then(() => preferencesReady.set(true));
   effect(() => {
     if (!voiceActive()) {
       untracked(() => {
@@ -1855,6 +1856,7 @@ export function QuickLauncher(
     }
   };
   const clearSurface = () => {
+    listenOnOpen.set(null);
     back();
     reading.set(false);
     failure.set(null);
@@ -1887,10 +1889,12 @@ export function QuickLauncher(
               await dictationPreferences.initialize();
               if (!quick.toolEnabled(tool)) return;
               if (dictationPreferences.enabled()) show(null, 'manual');
-              else {
-                show(null);
-                page.set(tool);
-              }
+              else
+                await openQuickToolSurface(
+                  surfaceHost,
+                  () => quick.toolEnabled(tool) && quick.page(tool) !== undefined,
+                  () => page.set(tool),
+                );
             },
           }
         : {}),

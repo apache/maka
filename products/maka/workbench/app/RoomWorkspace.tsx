@@ -62,7 +62,9 @@ import {
   controlStyle,
   floatingStyle,
   Header,
+  inputBorderRadius,
   inputTextStyle,
+  isTouchIdiom,
   layered,
   lineWidth,
   menuRowHoverStyle,
@@ -615,7 +617,11 @@ export function createRoomWorkspace(options: {
             placeholder={tr('Search rooms…')}
             value={searchQuery()}
             onChange={({ value }) => searchQuery.set(value)}
-            style={{ ...captionTextStyle, color: C.text, flex: 1 }}
+            style={{
+              ...(isTouchIdiom() ? inputTextStyle : captionTextStyle),
+              color: C.text,
+              flex: 1,
+            }}
           />
           <If when={Boolean(searchQuery())}>
             <Button
@@ -858,9 +864,12 @@ export function createRoomWorkspace(options: {
                 ...inputTextStyle,
                 color: C.text,
                 backgroundColor: C.raised,
-                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.line,
+                borderRadius: inputBorderRadius(),
                 padding: 10,
               }}
+              focusStyle={{ borderColor: C.accent }}
             />
             <Input
               accessibilityLabel={tr('Room topic')}
@@ -872,9 +881,12 @@ export function createRoomWorkspace(options: {
                 ...captionTextStyle,
                 color: C.text,
                 backgroundColor: C.raised,
-                borderRadius: radius(8),
+                borderWidth: lineWidth(),
+                borderColor: C.line,
+                borderRadius: inputBorderRadius(),
                 padding: 10,
               }}
+              focusStyle={{ borderColor: C.accent }}
             />
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
               <Icon name="folder" size={14} color={C.muted} />
@@ -953,9 +965,12 @@ export function createRoomWorkspace(options: {
               ...inputTextStyle,
               color: C.text,
               backgroundColor: C.raised,
-              borderRadius: radius(8),
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
               padding: 10,
             }}
+            focusStyle={{ borderColor: C.accent }}
           />
           <If when={error()}>
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
@@ -979,15 +994,17 @@ export function createRoomWorkspace(options: {
 
       <If when={removing()}>
         <ModalDialog
-          size="form"
+          size="alert"
+          role="alertdialog"
+          accessibilityLabel={tr('Delete room')}
           onCancel={() => {
             if (!createBusy()) removing.set(null);
           }}
         >
-          <DialogHeader title={tr('Delete room')} />
-          <Text style={{ ...bodyTextStyle, color: C.text }}>
-            {tr('Delete “{title}” and its messages?', { title: removing()!.title })}
-          </Text>
+          <DialogHeader
+            title={tr('Delete “{title}” and its messages?', { title: removing()!.title })}
+            wrapTitle
+          />
           <If when={error()}>
             <Text style={{ ...captionTextStyle, color: C.danger }}>{error()}</Text>
           </If>
@@ -1864,7 +1881,7 @@ export function RoomTimeline(props: {
         <ModalDialog size="form" onCancel={() => editingTopic.set(false)}>
           <DialogHeader title={tr('Edit room topic')} />
           <Input
-            autoFocus
+            autoFocus={!isTouchIdiom()}
             accessibilityLabel={tr('Room topic')}
             placeholder={tr('Room topic (optional)')}
             value={topicDraft()}
@@ -1874,9 +1891,12 @@ export function RoomTimeline(props: {
               ...inputTextStyle,
               color: C.text,
               backgroundColor: C.raised,
-              borderRadius: radius(8),
+              borderWidth: lineWidth(),
+              borderColor: C.line,
+              borderRadius: inputBorderRadius(),
               padding: 10,
             }}
+            focusStyle={{ borderColor: C.accent }}
           />
           <DialogFooter>
             <ActionButton

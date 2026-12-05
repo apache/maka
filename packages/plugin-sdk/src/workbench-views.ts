@@ -223,7 +223,7 @@ export interface QuickPanelInput {
 
 export interface QuickToolInput {
   /** Open this tool's contributed settings inside the launcher. */
-  openSettings?(): void;
+  openSettings(): void;
   /** Open a panel contributed by the same instance. */
   openPanel?(viewId: string): void;
   openSystemPermissions(): void;

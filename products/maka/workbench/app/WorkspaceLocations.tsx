@@ -17,9 +17,9 @@
  * under the License.
  */
 
-import { DialogHeader, dialogCardStyle } from './ModalDialog';
+import { DialogFooter, DialogHeader, dialogCardStyle } from './ModalDialog';
 import { LoadingIndicator } from './Loading';
-import { cleanup, inputAction, List, signal, Text, View } from 'nsh';
+import { cleanup, inputAction, keymap, List, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import { windowSize } from 'nsh';
 import type {
@@ -32,6 +32,7 @@ import { createSettingsOperations } from './settingsOperations';
 import { UiError } from './text';
 import { createPendingRecovery } from './pendingRecovery';
 import {
+  ActionButton,
   Button,
   C,
   controlStyle,
@@ -39,6 +40,7 @@ import {
   controlFocusStyle,
   controlDisabledStyle,
   inputBorderRadius,
+  lineWidth,
   fontSizes,
   menuDetailTextStyle,
 } from './ui';
@@ -136,9 +138,20 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
     color: C.text,
     placeholderColor: C.muted,
     backgroundColor: C.background,
+    borderWidth: lineWidth(),
+    borderColor: C.line,
     borderRadius: inputBorderRadius(),
     fontSize: fontSizes.body,
   });
+  cleanup(
+    keymap.bind(
+      'escape',
+      () => {
+        if (!operations.busy()) props.close(null);
+      },
+      { when: 'always' },
+    ),
+  );
   void load();
   return (
     <View
@@ -209,6 +222,7 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         accessibilityLabel={tr('Workspace location name')}
         placeholder={tr('Location name')}
         style={inputStyle()}
+        focusStyle={{ borderColor: C.accent }}
       />
       <Input
         value={path()}
@@ -217,6 +231,7 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
         accessibilityLabel={tr('Workspace location path')}
         placeholder={tr('Absolute folder path on this Host')}
         style={inputStyle()}
+        focusStyle={{ borderColor: C.accent }}
       />
       <Button
         {...button()}
@@ -238,25 +253,25 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
           {operations.error() || tr('Checking whether workspace locations were saved…')}
         </Text>
       </If>
-      <View style={{ flexDirection: 'row', justifyContent: 'flex-end', gap: 8 }}>
-        <Button
-          {...button()}
-          disabled={locked()}
+      <DialogFooter>
+        <ActionButton
+          label={tr('Reload')}
           accessibilityLabel={tr('Reload')}
+          tone="quiet"
+          disabled={locked()}
           onPress={inputAction(() => void load(), null)}
-        >
-          <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>{tr('Reload')}</Text>
-        </Button>
-        <Button
-          {...button()}
-          disabled={operations.busy()}
+        />
+        <ActionButton
+          label={tr('Back')}
           accessibilityLabel={tr('Back')}
+          tone="quiet"
+          disabled={operations.busy()}
           onPress={inputAction(props.close, null)}
-        >
-          <Text style={{ color: C.secondary, fontSize: fontSizes.secondary }}>{tr('Back')}</Text>
-        </Button>
-        <Button
-          {...button()}
+        />
+        <ActionButton
+          label={operations.busy() ? tr('Saving…') : tr('Save locations')}
+          accessibilityLabel={tr('Save workspace locations')}
+          tone="primary"
           disabled={
             locked() ||
             !snapshot() ||
@@ -265,14 +280,9 @@ export function WorkspaceLocations(props: { close(roots: DirectoryRootSpec[] | n
             !!label().trim() ||
             !!path().trim()
           }
-          accessibilityLabel={tr('Save workspace locations')}
           onPress={inputAction(save, null)}
-        >
-          <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
-            {operations.busy() ? tr('Saving…') : tr('Save locations')}
-          </Text>
-        </Button>
-      </View>
+        />
+      </DialogFooter>
     </View>
   );
 }

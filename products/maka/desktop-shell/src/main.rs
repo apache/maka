@@ -59,6 +59,10 @@ mod placement;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod shell;
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod status_items;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
+mod system_metrics;
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod updater;
 #[cfg(windows)]
 mod wsl_stdio;
@@ -200,6 +204,8 @@ fn main() -> ExitCode {
     if let Some(exit) = cli::dispatch() {
         return exit;
     }
+    #[cfg(target_os = "macos")]
+    maka_workbench::desktop_permissions::enable_finite_probe();
     if let Some(text) = answer(std::env::args_os().skip(1)) {
         println!("{text}");
         return ExitCode::SUCCESS;
@@ -416,6 +422,16 @@ fn run_direct(explicit_root: Option<PathBuf>) -> Result<(), String> {
         if let Some(path) = login_path {
             std::env::set_var("PATH", path);
         }
+    }
+    #[cfg(unix)]
+    {
+        let exe = shell.clone();
+        let path_env = std::env::var_os("PATH");
+        let _ = std::thread::Builder::new()
+            .name("maka-cli-path".into())
+            .spawn(move || {
+                maka_updater::cli_path::ensure_for_executable(&exe, path_env.as_deref());
+            });
     }
     #[cfg(target_os = "macos")]
     appkit::relaunch::enable_direct_relaunch();

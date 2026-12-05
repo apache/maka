@@ -37,40 +37,39 @@ const ENTRY: &str = "__maka-browser-handoff";
 const RESTORE: &str = "__maka-browser-restore";
 const STARTUP: Duration = Duration::from_secs(15);
 
+pub(crate) async fn run_restore() -> ExitCode {
+    use cua_driver_core::browser::host_handoff::{BrowserFamily, restore_browser};
+    let mut errors = Vec::new();
+    for browser in [BrowserFamily::Chrome, BrowserFamily::Chromium] {
+        let result = match ConfiguredHandoff::captured(browser).map_err(failed) {
+            Ok(Some(config)) => supervisor::recover(config).await,
+            Ok(None) => restore_browser(browser).map_err(failed),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = result {
+            errors.push(format!("{}: {error}", browser.as_str()));
+        }
+    }
+    if errors.is_empty() {
+        eprintln!("Restored the original browser host registration.");
+        ExitCode::SUCCESS
+    } else {
+        eprintln!("Maka browser handoff: {}", errors.join("; "));
+        ExitCode::FAILURE
+    }
+}
+
 pub(crate) fn bootstrap() -> Option<ExitCode> {
     let argument = std::env::args_os().nth(1);
-    let restore_cli = argument.as_deref() == Some(std::ffi::OsStr::new("browser"))
-        && std::env::args_os().nth(2).as_deref() == Some(std::ffi::OsStr::new("restore"))
-        && std::env::args_os().len() == 3;
-    if restore_cli
-        || argument
-            .as_deref()
-            .is_some_and(|arg| arg == ENTRY || arg == RESTORE)
+    if argument
+        .as_deref()
+        .is_some_and(|arg| arg == ENTRY || arg == RESTORE)
     {
         let result = (|| {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(failed)?;
-            if restore_cli {
-                use cua_driver_core::browser::host_handoff::{BrowserFamily, restore_browser};
-                let mut errors = Vec::new();
-                for browser in [BrowserFamily::Chrome, BrowserFamily::Chromium] {
-                    let result = match ConfiguredHandoff::captured(browser).map_err(failed) {
-                        Ok(Some(config)) => runtime.block_on(supervisor::recover(config)),
-                        Ok(None) => restore_browser(browser).map_err(failed),
-                        Err(error) => Err(error),
-                    };
-                    if let Err(error) = result {
-                        errors.push(format!("{}: {error}", browser.as_str()));
-                    }
-                }
-                return if errors.is_empty() {
-                    Ok(())
-                } else {
-                    Err(failed(errors.join("; ")))
-                };
-            }
             let recovering = argument.as_deref() == Some(std::ffi::OsStr::new(RESTORE));
             let config = if recovering {
                 let family = std::env::args()
@@ -91,12 +90,7 @@ pub(crate) fn bootstrap() -> Option<ExitCode> {
             }
         })();
         return Some(match result {
-            Ok(()) => {
-                if restore_cli {
-                    eprintln!("Restored the original browser host registration.");
-                }
-                ExitCode::SUCCESS
-            }
+            Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("Maka browser handoff: {error}");
                 ExitCode::FAILURE

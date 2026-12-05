@@ -18,7 +18,18 @@
  */
 
 import { formatCount } from './numberFormat';
-import { cleanup, computed, effect, Scroll, signal, Text, untracked, View, windowSize } from 'nsh';
+import {
+  cleanup,
+  computed,
+  effect,
+  platform,
+  Scroll,
+  signal,
+  Text,
+  untracked,
+  View,
+  windowSize,
+} from 'nsh';
 import {
   DiffView,
   type DiffAnnotation,
@@ -1577,7 +1588,7 @@ export function ChangesStudio(props: {
                   <View style={{ ...menuRowStyle(), gap: 8, flexShrink: 0 }}>
                     <Icon name="search" size={14} color={C.muted} />
                     <Input
-                      autoFocus
+                      autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                       value={branchSearch()}
                       onChange={({ value }) => branchSearch.set(value)}
                       placeholder={tr('Filter branches…')}
@@ -1704,7 +1715,7 @@ export function ChangesStudio(props: {
                   <View style={{ ...menuRowStyle(), gap: 8, flexShrink: 0 }}>
                     <Icon name="search" size={14} color={C.muted} />
                     <Input
-                      autoFocus
+                      autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                       value={commitSearch()}
                       onChange={({ value }) => commitSearch.set(value)}
                       placeholder={tr('Filter commits…')}

@@ -13,7 +13,7 @@ Computer Use は独立した永続的な JavaScript REPL です。cua_repl を�
   macOS で観察済みのアプリ PID を渡すと、そのアプリのフローティングパネルも含まれます。
   ウィンドウ項目には `pid` と `bindable` が含まれます。`bindable: true` のウィンドウを選択してください。
   バインド不可の項目には `bindingError` が含まれます。macOS のバインド可能な項目には `applicationId` と `appPath` も含まれます。バインド時にはアプリの承認と現在のウィンドウ実体が確認されます。
-- `const app = await cua.getApp("Name / bundle ID / app path")` または `getApp({windowId})`。
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` または `getApp({windowId}, {emit?})`。
   macOS では未起動のアプリを起動します。Windows の getApp はすでに開いているウィンドウを選択します。未起動の場合は cua.listApps() の ID を使って `await cua.computer.launch_app({app: appId})` を呼び出し、一覧を更新してから正確なウィンドウを選択してください。名前が曖昧な場合は正確なウィンドウを指定してください。Linux ではアプリがすでに開いている必要があります。
 - `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
 - `const browser = await cua.getBrowser({id? , url?})`: タブを開かずに選択のみ行います。対象 URL はすでに開いている必要はありません。複数のプロバイダーが利用可能な場合は ID を指定してください。
@@ -57,7 +57,7 @@ Windows は座標点と正の有限距離 `{pixels:500}` を必須とし、距�
 ブラウザーの座標操作は CSS ビューポート座標を使用し、事前のスクリーンショットは不要です。スクリーンショットによって座標がスケーリングされることはありません。
 Linux のウィンドウローカル座標はスクリーンショットを撮らずに使用できます。ネイティブのスクリーンショットマッピング（macOS、Linux、Windows）は別の観察で置き換えられるかウィンドウのジオメトリ・倍率が変化するまで入力操作後も維持されます。AX のみの観察では画像マッピングがクリアされますが、スクリーンショットのみの観察では保持された macOS アクセシビリティ要素を維持し、ピクセル寸法（`Screenshot: WxH px`）を出力します。
 ネイティブのセマンティック操作は保持されたアクセシビリティ要素を使用します。アプリメニューは所有プロセスと正確にバインドされたウィンドウに限定され、閉じているメニューの内容は開くまで省略されます。メニュー操作はバインドされたウィンドウをアクティブ化することがあり、メニューが開いている間アクティブ状態を維持します。
-ネイティブの座標入力とキーボード入力は、デフォルトでバインドされた正確なウィンドウへのバックグラウンド配信を行います。バックグラウンド配信に非対応の場合は理由が報告され、フォアグラウンドへ自動的に再送されることはありません。未検証の操作はすでに配信されている可能性があります。ウェブサイトではデスクトップのフォーカスやポインター入力を避けるため、ブラウザー Tab 操作を優先してください。ネイティブのテキスト入力では `typeText` または `setValue` を優先してください。macOS の `paste` はバックグラウンド配信を優先し、必要な場合のみフォアグラウンドのクリップボード貼り付けへフォールバックします。ネイティブメニューもウィンドウをアクティブ化する場合があります。一部の座標経路はシステムポインターを移動する可能性があり、実際の経路は配信メタデータで報告されます。必要な場合はネイティブの `app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})`、または `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` で明示的にフォアグラウンド配信を要求できます（タイトルバー移動・リサイズ・ウィンドウ外ドラッグなど、デフォルトは `"background"`）。未検証の入力を自動で再試行したり、黙ってモードを切り替えたりしないでください。
+ネイティブの座標入力とキーボード入力は、デフォルトでバインドされた正確なウィンドウへのバックグラウンド配信を行います。バックグラウンド配信に非対応の場合は理由が報告され、フォアグラウンドへ自動的に再送されることはありません。未検証の操作はすでに配信されている可能性があります。ウェブサイトではデスクトップのフォーカスやポインター入力を避けるため、ブラウザー Tab 操作を優先してください。ネイティブのテキスト入力では `typeText` または `setValue` を優先してください。macOS の `paste` はバックグラウンド配信を優先し、必要な場合のみフォアグラウンドのクリップボード貼り付けへフォールバックします。ネイティブメニューもウィンドウをアクティブ化する場合があります。一部の座標経路はシステムポインターを移動する可能性があり、実際の経路は配信メタデータで報告されます。必要な場合はネイティブの `app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows)、`app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})`、または `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` で明示的にフォアグラウンド配信を要求できます（タイトルバー移動・リサイズ・ウィンドウ外ドラッグなど、デフォルトは `"background"`）。未検証の入力を自動で再試行したり、黙ってモードを切り替えたりしないでください。
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->

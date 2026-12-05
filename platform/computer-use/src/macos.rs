@@ -57,6 +57,69 @@ unsafe extern "C" {
     fn CGSessionCopyCurrentDictionary() -> core_foundation::dictionary::CFDictionaryRef;
 }
 
+#[repr(C)]
+struct ProcessSerialNumber {
+    high_long_of_psn: u32,
+    low_long_of_psn: u32,
+}
+
+const CURRENT_PROCESS: ProcessSerialNumber = ProcessSerialNumber {
+    high_long_of_psn: 0,
+    low_long_of_psn: 2, // kCurrentProcess
+};
+const PROCESS_TRANSFORM_TO_BACKGROUND_APPLICATION: u32 = 2;
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn TransformProcessType(psn: *const ProcessSerialNumber, transform_state: u32) -> i32;
+}
+
+static BACKGROUND_PROCESS_READY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Keep bundled non-GUI processes (`Maka.app/Contents/MacOS/maka`) out of the
+/// macOS Dock before AppKit implicitly checks into LaunchServices.
+///
+/// Inside a packaged `Maka.app`, `maka` resolves its bundle to the foreground
+/// `Maka.app` (`Info.plist` has no `LSUIElement`). Without transforming first,
+/// AppKit calls such as `-[NSEvent CGEvent]` or `NSScreen::screens` promote
+/// the headless Host to `Foreground`, showing a duplicate unclickable Dock icon.
+pub(crate) fn ensure_background_process() {
+    use std::sync::{Mutex, atomic::Ordering};
+
+    static GUARD: Mutex<()> = Mutex::new(());
+    if BACKGROUND_PROCESS_READY.load(Ordering::Acquire) {
+        return;
+    }
+    let _guard = GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if BACKGROUND_PROCESS_READY.load(Ordering::Acquire) {
+        return;
+    }
+    if !platform_macos::session::has_graphic_access() {
+        return;
+    }
+    // SAFETY: `CURRENT_PROCESS` is a static `ProcessSerialNumber` constant
+    // valid for the duration of the synchronous `TransformProcessType` call.
+    let status = unsafe {
+        TransformProcessType(
+            &CURRENT_PROCESS,
+            PROCESS_TRANSFORM_TO_BACKGROUND_APPLICATION,
+        )
+    };
+    if status == 0 {
+        BACKGROUND_PROCESS_READY.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) async fn ensure_background_process_async() {
+    if BACKGROUND_PROCESS_READY.load(std::sync::atomic::Ordering::Acquire) {
+        return;
+    }
+    let _ = tokio::task::spawn_blocking(ensure_background_process).await;
+}
+
 pub(crate) async fn require_desktop() -> Result<(), ToolError> {
     tokio::task::spawn_blocking(require_desktop_blocking)
         .await
@@ -64,6 +127,7 @@ pub(crate) async fn require_desktop() -> Result<(), ToolError> {
 }
 
 pub(crate) fn require_desktop_blocking() -> Result<(), ToolError> {
+    ensure_background_process();
     tcc::require(tcc::Grant::Accessibility)?;
     use core_foundation::{
         boolean::{CFBooleanGetTypeID, kCFBooleanTrue},
@@ -841,5 +905,126 @@ mod tests {
                 .contains("text_not_found")
         );
         assert!(selection("abc", "", &SelectOptions::default()).is_err());
+    }
+
+    #[test]
+    fn bundled_process_stays_background_after_appkit_checkin() {
+        use std::io::{BufRead, BufReader, Read, Write};
+        use std::process::{Command, Stdio};
+
+        const CHILD_ENV: &str = "MAKA_MACOS_BACKGROUND_PROCESS_CHILD";
+        const READY_SENTINEL: &str = "__MAKA_BACKGROUND_PROCESS_READY__";
+        const TEST_NAME: &str =
+            "macos::tests::bundled_process_stays_background_after_appkit_checkin";
+
+        if std::env::var_os(CHILD_ENV).is_some() {
+            // Mirror Host usage: transform from a worker thread (as spawn_blocking does),
+            // then trigger an AppKit LaunchServices check-in.
+            std::thread::spawn(ensure_background_process)
+                .join()
+                .expect("background transform thread panicked");
+            // SAFETY: NSScreen is linked through AppKit; +[NSScreen screens] is a
+            // standard class method that checks into LaunchServices when uninitialized.
+            unsafe {
+                let class = objc2::runtime::AnyClass::get(c"NSScreen")
+                    .expect("NSScreen class must be linked");
+                let _: *mut objc2::runtime::AnyObject = objc2::msg_send![class, screens];
+            }
+            let mut stdout = std::io::stdout().lock();
+            writeln!(stdout, "\n{READY_SENTINEL}").unwrap();
+            stdout.flush().unwrap();
+            let mut buf = [0u8; 1];
+            let _ = std::io::stdin().read(&mut buf);
+            return;
+        }
+
+        if !platform_macos::session::has_graphic_access() {
+            return;
+        }
+
+        let dir = tempfile::tempdir().expect("create temp bundle dir");
+        let app = dir.path().join("TestMaka.app/Contents");
+        std::fs::create_dir_all(app.join("MacOS")).expect("create MacOS dir");
+        std::fs::write(
+            app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>maka-desktop-shell</string>
+  <key>CFBundleIdentifier</key><string>org.apache.maka.test.background-process</string>
+  <key>CFBundleName</key><string>TestMaka</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+</dict>
+</plist>
+"#,
+        )
+        .expect("write foreground Info.plist");
+
+        let bundled_exe = app.join("MacOS/maka");
+        let current_exe = std::env::current_exe().expect("locate test binary");
+        std::fs::copy(&current_exe, &bundled_exe).expect("copy test binary into bundle");
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+
+        let mut child = ChildGuard(Some(
+            Command::new(&bundled_exe)
+                .args(["--exact", TEST_NAME, "--nocapture"])
+                .env(CHILD_ENV, "1")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn bundled test child"),
+        ));
+
+        let stdout = child
+            .0
+            .as_mut()
+            .unwrap()
+            .stdout
+            .take()
+            .expect("child stdout");
+        let mut reader = BufReader::new(stdout);
+        let mut line = String::new();
+        let mut ready = false;
+        while reader.read_line(&mut line).expect("read child stdout") > 0 {
+            if line.trim_end().ends_with(READY_SENTINEL) {
+                ready = true;
+                break;
+            }
+            line.clear();
+        }
+        assert!(ready, "bundled child exited before signaling READY");
+
+        let pid = child.0.as_ref().unwrap().id().to_string();
+        let inspect = Command::new("/usr/bin/lsappinfo")
+            .args(["info", "-only", "ApplicationType", &pid])
+            .output()
+            .expect("run lsappinfo");
+
+        let mut running = child.0.take().unwrap();
+        drop(running.stdin.take());
+        let status = running.wait().expect("wait for bundled child");
+        assert!(status.success(), "bundled child failed: {status}");
+
+        let output = String::from_utf8_lossy(&inspect.stdout);
+        assert!(
+            inspect.status.success(),
+            "lsappinfo failed: {}",
+            String::from_utf8_lossy(&inspect.stderr)
+        );
+        assert!(
+            output.contains("BackgroundOnly") && !output.contains("Foreground"),
+            "bundled non-GUI process must stay BackgroundOnly, got: {output}"
+        );
     }
 }

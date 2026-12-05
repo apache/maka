@@ -134,6 +134,7 @@ import {
   radius,
   textTooltip,
   type BrowserHeader,
+  isTouchIdiom,
 } from '../../../../products/maka/workbench/app/ui';
 import { Conversation, type Control, type ConversationHandle } from './Conversation';
 import {
@@ -286,6 +287,14 @@ const accessOfSandboxMode = {
   SettingsAssistantPreferences['defaultSandboxMode'],
   AgentWorkspaceAccess
 >;
+function isExternalBackend(backend: ModelBackend | null | undefined): boolean {
+  return (
+    backend?.kind === 'executor' &&
+    backend.selection.executor === 'external' &&
+    Boolean(backend.selection.settings.runtime)
+  );
+}
+
 function clipAccessByRole(
   access: AgentWorkspaceAccess | null,
   role: RoleSummary | null,
@@ -651,7 +660,10 @@ export function createConversationUi(
     return owner && owner.sessionId === selected() ? projectComposerSession(owner, host) : null;
   });
   let compactInput: InputRef | undefined;
-  const focusComposer = () => (compactInput ?? editor)?.focus();
+  const focusComposer = () => {
+    if (isTouchIdiom()) return;
+    (compactInput ?? editor)?.focus();
+  };
   const browserFocused = signal(false);
   let alive = true;
   let controlRead = 0;
@@ -1529,7 +1541,8 @@ export function createConversationUi(
               id = result.session.id as string;
             }
             requireUnchangedDraft();
-            if (reusingSession || access !== null || requests !== null) {
+            const effectiveAccess = isExternalBackend(backend) ? null : access;
+            if (reusingSession || effectiveAccess !== null || requests !== null) {
               if (
                 !controlsKnown() ||
                 controls().some(
@@ -1542,7 +1555,7 @@ export function createConversationUi(
               });
               const session = observed.session;
               const settings = {
-                access: access ?? session.permissions.access,
+                access: effectiveAccess ?? session.permissions.access,
                 requestPermissions: requests ?? session.permissions.requestPermissions,
               };
               const permissionsChanged =
@@ -2020,9 +2033,10 @@ export function createConversationUi(
           id = result.session.id as string;
         }
         requireOwner();
+        const effectiveAccess = isExternalBackend(backend) ? null : access;
         const session = (await host.query('agent', 'observe', { sessionId: id })).session;
         const settings = {
-          access: access ?? session.permissions.access,
+          access: effectiveAccess ?? session.permissions.access,
           requestPermissions: requests ?? session.permissions.requestPermissions,
         };
         if (
@@ -2270,6 +2284,8 @@ export function createConversationUi(
         bot: watchBotHead(host),
         viewing: (id) => viewing(id) || window.sideViewing(id),
         open: (id) => pressed.set(id),
+        readSession: (sessionId) =>
+          host.query('agent', 'sessionRead', { sessionId, view: 'status_only' }),
       });
     }
   }
@@ -3824,9 +3840,11 @@ export function createConversationUi(
                             patch.modelChosen = true;
                             patch.rememberedModel = false;
                           }
-                          const clippedAccess = clipAccessByRole(draftAccess(), role);
-                          if (clippedAccess !== null && clippedAccess !== draftAccess()) {
-                            patch.access = clippedAccess;
+                          if (!isExternalBackend(patch.backend ?? pendingBackend())) {
+                            const clippedAccess = clipAccessByRole(draftAccess(), role);
+                            if (clippedAccess !== null && clippedAccess !== draftAccess()) {
+                              patch.access = clippedAccess;
+                            }
                           }
                           updatePending(patch);
                           if (role.backendDisplay?.backend) void pendingModel.refreshModel();
@@ -3836,17 +3854,22 @@ export function createConversationUi(
                           updatePending({ role: null });
                         }}
                         createFromCurrent={() => {
-                          const currentAccess = draftAccess();
+                          const rolePerm = pendingRole()?.permissions;
+                          const currentAccess = isExternalBackend(pendingBackend())
+                            ? null
+                            : draftAccess();
                           stageRoleNavigation({
                             kind: 'create',
                             prefill: {
                               backend: pendingBackend(),
                               permissions:
-                                currentAccess === 'read_only'
-                                  ? 'read_only'
-                                  : currentAccess === 'workspace_write'
-                                    ? 'workspace_write'
-                                    : 'inherit',
+                                rolePerm && rolePerm !== 'inherit'
+                                  ? rolePerm
+                                  : currentAccess === 'read_only'
+                                    ? 'read_only'
+                                    : currentAccess === 'workspace_write'
+                                      ? 'workspace_write'
+                                      : 'inherit',
                             },
                           });
                           shell()?.openSettings(undefined, 'roles');

@@ -252,8 +252,9 @@ jobs:
 
       - name: Include installer script and ASF DISCLAIMER
         run: |
-          cp scripts/install-nightly.sh dist/install.sh
-          chmod +x dist/install.sh
+          node scripts/rust/package-nightly.mjs render-install-script \
+            --channel nightly \
+            --output dist/install.sh
           cp DISCLAIMER dist/DISCLAIMER
 
       - name: Roll previous nightly into nightly-previous

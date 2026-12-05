@@ -232,6 +232,13 @@ impl Session {
             NativeComputerMethod::Click => Action::Click {
                 target: position()?,
                 options: ClickOptions {
+                    delivery_mode: input
+                        .get("delivery_mode")
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(failed)?
+                        .unwrap_or_default(),
                     mouse_button: Some(input::mac_mouse_button(&input["mouse_button"])?),
                     click_count: Some(
                         serde_json::from_value(input["click_count"].clone()).map_err(failed)?,

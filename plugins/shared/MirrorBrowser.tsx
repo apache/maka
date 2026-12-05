@@ -530,6 +530,9 @@ export function MirrorBrowser(props: {
               color: props.theme().colors.text,
               placeholderColor: props.theme().colors.muted,
               ...props.theme().type.body,
+              ...(touch || platform.idiom === 'phone' || platform.idiom === 'pad'
+                ? { fontSize: 16, lineHeight: 22 }
+                : {}),
             }}
             focusStyle={
               terminal

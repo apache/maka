@@ -13,7 +13,7 @@ Computer Use는 독립적인 영구 JavaScript REPL입니다. `cua_repl`을 직�
   macOS에서 관찰된 앱 PID를 전달하면 해당 앱의 플로팅 패널도 포함됩니다.
   창 항목에는 `pid`와 `bindable`이 포함됩니다. `bindable: true`인 창을 선택하세요.
   바인딩할 수 없는 항목에는 `bindingError`가 포함됩니다. 바인딩 가능한 macOS 항목에는 `applicationId`와 `appPath`도 포함됩니다. 바인딩 시 앱 동의 여부와 실시간 신원이 확인됩니다.
-- `const app = await cua.getApp("Name / bundle ID / app path")` 또는 `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` 또는 `getApp({windowId}, {emit?})`.
   macOS에서는 실행되지 않은 앱을 자동으로 실행합니다. Windows의 `getApp`은 이미 열려 있는 창을 선택합니다. 앱을 실행하려면 `cua.listApps()`에서 얻은 ID로 `await cua.computer.launch_app({app: appId})`를 호출한 뒤 목록을 새로고침하여 정확한 창을 선택하세요. 이름이 모호할 때는 정확한 창을 선택하세요. Linux에서는 앱이 이미 열려 있어야 합니다.
 - `await cua.listBrowsers({emit?})`, `await cua.listTabs({browser?, emit?})`.
 - `const browser = await cua.getBrowser({id? , url?})`: 탭을 열지 않고 브라우저만 선택합니다. 이동할 URL이 이미 열려 있을 필요는 없습니다. 여러 제공자가 있을 때는 ID를 지정하세요.
@@ -62,7 +62,7 @@ Windows는 좌표 지점과 양의 유한 `{pixels:500}` 거리를 필수로 요
 Linux 창 로컬 좌표는 스크린샷을 찍지 않고도 사용할 수 있습니다. 네이티브 스크린샷 매핑(macOS, Linux, Windows)은 다른 관찰로 대체되거나 창 위치/크기/배율이 변경될 때까지 입력 작업 후에도 유지됩니다. AX 전용 관찰은 이미지 매핑을 지우지만, 스크린샷 전용 관찰은 유지된 macOS 접근성 요소를 보존하고 픽셀 크기(`Screenshot: WxH px`)를 출력합니다.
 네이티브 시맨틱 작업은 유지된 접근성 요소를 사용합니다. 애플리케이션 메뉴는 소속 프로세스와 정확히 바인딩된 창 범위로 제한되며, 닫힌 메뉴의 내용은 메뉴를 열기 전까지 생략됩니다. 메뉴와 상호작용하면 바인딩된 창이 활성화될 수 있으며 메뉴가 열려 있는 동안 활성 상태가 유지됩니다.
 네이티브 좌표 및 키보드 입력은 기본적으로 정확히 바인딩된 창으로 백그라운드 전달됩니다. 지원되지 않는 백그라운드 전달은 오류로 보고되며, 자동으로 포그라운드에서 재실행되지 않습니다. 검증되지 않은 효과가 이미 전달되었을 수 있습니다.
-웹사이트에는 데스크톱 포커스와 포인터 입력을 피할 수 있는 브라우저 Tab 작업을 우선 사용하세요. 네이티브 텍스트 입력에는 `typeText` 또는 `setValue`를 우선 사용하세요. macOS `paste`는 백그라운드 전달을 우선하며 필요할 때만 포그라운드 클립보드 붙여넣기로 폴백합니다. 네이티브 메뉴는 해당 창을 활성화할 수 있습니다. 일부 좌표 경로는 시스템 포인터를 이동시킬 수 있으며, 전달 메타데이터가 실제 경로를 보고합니다. 필요할 때는 네이티브 `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})`, `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})`로 포그라운드 경로를 명시적으로 요청할 수 있으며(제목 표시줄 이동, 창 크기 조절, 창 밖 드래그 등) 기본값은 `"background"`입니다. 검증되지 않은 입력을 자동으로 재시도하거나 전달 모드를 암묵적으로 전환하지 마세요.
+웹사이트에는 데스크톱 포커스와 포인터 입력을 피할 수 있는 브라우저 Tab 작업을 우선 사용하세요. 네이티브 텍스트 입력에는 `typeText` 또는 `setValue`를 우선 사용하세요. macOS `paste`는 백그라운드 전달을 우선하며 필요할 때만 포그라운드 클립보드 붙여넣기로 폴백합니다. 네이티브 메뉴는 해당 창을 활성화할 수 있습니다. 일부 좌표 경로는 시스템 포인터를 이동시킬 수 있으며, 전달 메타데이터가 실제 경로를 보고합니다. 필요할 때는 네이티브 `app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})`, `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})`로 포그라운드 경로를 명시적으로 요청할 수 있으며(제목 표시줄 이동, 창 크기 조절, 창 밖 드래그 등) 기본값은 `"background"`입니다. 검증되지 않은 입력을 자동으로 재시도하거나 전달 모드를 암묵적으로 전환하지 마세요.
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->

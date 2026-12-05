@@ -21,7 +21,9 @@ import {
   cleanup,
   effect,
   inputAction,
+  keyboardFrame,
   keymap,
+  safeArea,
   signal,
   View,
   platform,
@@ -208,11 +210,21 @@ export function Workbench(props: {
         dockedCardWidth() +
         (preview() ? PREVIEW_MIN : 0)) +
     inset() * (browser() ? 1 : 2);
+  const insets = () => safeArea();
+  const bottomInset = () => Math.max(insets().bottom, keyboardFrame().height);
   return (
     <View
       onFocusIn={() => focused.set(true)}
       onFocusOut={() => focused.set(false)}
-      style={{ flex: 1, flexDirection: 'row', minHeight: 0 }}
+      style={{
+        flex: 1,
+        flexDirection: 'row',
+        minHeight: 0,
+        paddingTop: insets().top,
+        paddingLeft: insets().left,
+        paddingRight: insets().right,
+        paddingBottom: bottomInset(),
+      }}
     >
       <ResizablePanelGroup
         axis="horizontal"
@@ -295,6 +307,9 @@ export function Workbench(props: {
               width: Math.min(320, Math.max(260, Math.floor(windowSize().width * 0.84))),
               backgroundColor: C.chrome,
               overflow: 'hidden',
+              paddingTop: insets().top,
+              paddingLeft: insets().left,
+              paddingBottom: bottomInset(),
             }}
           >
             {props.navigation()}
@@ -312,7 +327,14 @@ export function Workbench(props: {
         <WindowDialog
           animation="none"
           onOpenChange={inputAction(props.closePreview, null)}
-          style={{ flex: 1, padding: 8, paddingTop: dialogTop(8), backgroundColor: C.scrim }}
+          style={{
+            flex: 1,
+            paddingTop: dialogTop(8) + insets().top,
+            paddingLeft: 8 + insets().left,
+            paddingRight: 8 + insets().right,
+            paddingBottom: 8 + bottomInset(),
+            backgroundColor: C.scrim,
+          }}
         >
           {props.preview(false)}
         </WindowDialog>

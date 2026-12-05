@@ -20,6 +20,9 @@
 //! Channel-isolated self-update for packaged Maka desktop and CLI installations,
 //! built directly on `nsh-updater` and Maka's durable Host restart flow.
 
+#[cfg(unix)]
+pub mod cli_path;
+
 use futures_util::StreamExt as _;
 use maka_event_log::root::{RootNamespaces, RootOwner};
 use maka_host_runtime::application::host::Client as HostClient;
@@ -499,8 +502,14 @@ where
     })?;
     tokio::fs::create_dir_all(dir).await?;
 
-    let part_path = dir.join(format!(".maka-update-{}.part", Uuid::new_v4()));
-    let final_path = dir.join(format!("maka-{}{ext}", sanitize_filename(&update.version)));
+    // Keep both in-flight download and pre-staging archive at private hidden paths
+    // so external cache cleanup never unlinks an archive before stage() opens it.
+    let download_id = Uuid::new_v4();
+    let part_path = dir.join(format!(".maka-update-{download_id}.part"));
+    let final_path = dir.join(format!(
+        ".maka-update-{}-{download_id}{ext}",
+        sanitize_filename(&update.version)
+    ));
 
     let client = http_client(DOWNLOAD_TIMEOUT)?;
     let response = client

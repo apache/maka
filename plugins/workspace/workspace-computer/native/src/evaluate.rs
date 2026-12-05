@@ -861,18 +861,50 @@ impl ToolExecutor for Bridge {
         })
     }
 }
-fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
+    const TOTAL_CAP: usize = 16 * 1024;
+    const ITEM_CAP: usize = 3 * 1024;
+    let texts: Vec<String> = outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            CellOutput::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    let total_bytes: usize = texts.iter().map(|t| t.len() + 1).sum();
+    let per_item_cap = if total_bytes > TOTAL_CAP {
+        ITEM_CAP
+    } else {
+        TOTAL_CAP
+    };
     let mut observations = String::new();
-    for output in context.take_output() {
-        if let CellOutput::Text { text } = output {
-            for c in text.chars().chain(std::iter::once('\n')) {
-                if observations.len() + c.len_utf8() > 16 * 1024 {
-                    break;
-                }
-                observations.push(c);
+    for text in texts {
+        if observations.len() >= TOTAL_CAP {
+            break;
+        }
+        let mut written = 0;
+        let mut truncated = false;
+        for c in text.chars() {
+            let len = c.len_utf8();
+            if written + len > per_item_cap || observations.len() + len > TOTAL_CAP {
+                truncated = true;
+                break;
             }
+            observations.push(c);
+            written += len;
+        }
+        if truncated && observations.len() + "…".len() <= TOTAL_CAP {
+            observations.push('…');
+        }
+        if observations.len() < TOTAL_CAP {
+            observations.push('\n');
         }
     }
+    observations
+}
+
+fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+    let observations = format_partial_observations(context.take_output());
     let mut suffix = String::new();
     if !observations.is_empty() {
         suffix += maka_computer_use::language::partial_observations(language);
@@ -890,5 +922,33 @@ fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolE
             message: message + suffix.as_str(),
         },
         error => error,
+    }
+}
+
+#[cfg(test)]
+mod partial_tests {
+    use super::format_partial_observations;
+    use maka_code_runtime::CellOutput;
+
+    #[test]
+    fn oversized_first_output_does_not_starve_subsequent_docs_or_writes() {
+        let huge_inventory = "x".repeat(30 * 1024);
+        let doc = "API docs: cua.getApp({ windowId })";
+        let formatted = format_partial_observations(vec![
+            CellOutput::Text {
+                text: huge_inventory,
+            },
+            CellOutput::Text { text: doc.into() },
+        ]);
+        assert!(formatted.contains('…'));
+        assert!(formatted.contains(doc));
+        assert!(formatted.len() <= 16 * 1024);
+
+        // When total output already fits within the 16 KiB budget, keep a 6 KiB AX state intact.
+        let ax_state = "a".repeat(6 * 1024);
+        let untruncated = format_partial_observations(vec![CellOutput::Text {
+            text: ax_state.clone(),
+        }]);
+        assert_eq!(untruncated, format!("{ax_state}\n"));
     }
 }

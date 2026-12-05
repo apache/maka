@@ -49,7 +49,7 @@
   "pkg.maka.composer.displayName": "訊息輸入",
   "pkg.maka.conversations.description": "瀏覽工作階段、閱讀歷史並協調工作階段任務。",
   "pkg.maka.conversations.displayName": "對話",
-  "pkg.maka.dictation.description": "在 macOS 快捷面板中說話，輸入搜尋詞或問題。",
+  "pkg.maka.dictation.description": "在快捷面板中說話，輸入搜尋詞或問題。",
   "pkg.maka.dictation.displayName": "語音聽寫",
   "pkg.maka.file-search.description": "在 macOS 和 Windows 的快速啟動器輸入「檔案」或 f 加名稱，尋找所選目錄中的檔案。",
   "pkg.maka.file-search.displayName": "檔案搜尋",
@@ -101,6 +101,7 @@
   "title.Reset interface scale to 100%": "重設介面縮放為 100%",
   "title.Resume a conversation": "繼續對話",
   "title.Return to the newest messages": "返回最新訊息",
+  "title.Roles": "角色",
   "title.Screenshot": "截圖",
   "title.Scroll the whole conversation": "捲動整個對話",
   "title.Search files": "檔案搜尋",
@@ -111,10 +112,10 @@
   "title.Skills": "技能",
   "title.Start a conversation in another folder": "在其他資料夾中開始對話",
   "title.Stop": "停止",
+  "title.Storage": "儲存空間",
   "title.Summarize context for the next request": "為下一次請求整理上下文摘要",
   "title.System permissions": "系統權限",
   "title.Text Snippets": "文字片段",
   "title.Web search": "網頁搜尋",
-  "title.Your persistent Bot conversation, created on first use": "常駐的 Bot 對話，首次使用時建立",
-  "title.Roles": "角色"
+  "title.Your persistent Bot conversation, created on first use": "常駐的 Bot 對話，首次使用時建立"
 }

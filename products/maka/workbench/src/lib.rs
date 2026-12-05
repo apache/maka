@@ -24,6 +24,7 @@ mod attachment_paths;
 pub mod bindings;
 mod clipboard;
 mod composer_input;
+pub mod desktop_permissions;
 pub mod host;
 mod live_image;
 mod locales;
@@ -1058,55 +1059,40 @@ mod tests {
             nsh_testing::Headless::start(config).unwrap()
         };
 
-        // macOS desktop: general.search() includes microphone (English + Chinese), and
-        // revealTarget('microphone') routes directly into Settings > General > Dictation.
-        let mut mac_desktop = start(
-            nsh_core::platform::Os::MacOs,
-            nsh_core::platform::Idiom::Desktop,
-        );
-        mac_desktop
-            .wait_for("text:search-has-microphone:true")
-            .unwrap();
-        let keywords = mac_desktop
-            .screen()
-            .texts()
-            .into_iter()
-            .find(|text| text.starts_with("search-mic-keywords:"))
-            .unwrap_or_default()
-            .to_string();
-        assert!(
-            keywords.contains("Microphone"),
-            "missing English keyword: {keywords}"
-        );
-        assert!(
-            keywords.contains("麦克风"),
-            "missing Chinese keyword: {keywords}"
-        );
-        mac_desktop.wait_for("text:Dictation").unwrap();
-        // Search for "麦克风" in the real Settings search bar and confirm it routes via
-        // revealTarget('microphone') directly into Settings > General > Dictation.
-        mac_desktop
-            .type_text("label:Search settings", "麦克风")
-            .unwrap();
-        mac_desktop.press_key("enter").unwrap();
-        mac_desktop.wait_for("text:Enable dictation").unwrap();
-        mac_desktop.wait_for("text:Microphone").unwrap();
-        mac_desktop.wait_for("text:Follow system input").unwrap();
-
-        // Non-desktop macOS (terminal) and non-macOS platforms filter out microphone from general search.
+        use nsh_core::platform::{Idiom, Os};
+        for os in [Os::MacOs, Os::Windows] {
+            let mut desktop = start(os, Idiom::Desktop);
+            desktop.wait_for("text:search-has-microphone:true").unwrap();
+            let keywords = desktop
+                .screen()
+                .texts()
+                .into_iter()
+                .find(|text| text.starts_with("search-mic-keywords:"))
+                .unwrap_or_default()
+                .to_string();
+            assert!(
+                keywords.contains("Microphone"),
+                "missing English keyword: {keywords}"
+            );
+            assert!(
+                keywords.contains("麦克风"),
+                "missing Chinese keyword: {keywords}"
+            );
+            desktop.wait_for("text:Dictation").unwrap();
+            // Search for "麦克风" in the real Settings search bar and confirm it routes via
+            // revealTarget('microphone') directly into Settings > General > Dictation.
+            desktop
+                .type_text("label:Search settings", "麦克风")
+                .unwrap();
+            desktop.press_key("enter").unwrap();
+            desktop.wait_for("text:Enable dictation").unwrap();
+            desktop.wait_for("text:Microphone").unwrap();
+            desktop.wait_for("text:Follow system input").unwrap();
+        }
         for (os, idiom) in [
-            (
-                nsh_core::platform::Os::MacOs,
-                nsh_core::platform::Idiom::Terminal,
-            ),
-            (
-                nsh_core::platform::Os::Linux,
-                nsh_core::platform::Idiom::Desktop,
-            ),
-            (
-                nsh_core::platform::Os::Windows,
-                nsh_core::platform::Idiom::Desktop,
-            ),
+            (Os::MacOs, Idiom::Terminal),
+            (Os::Windows, Idiom::Terminal),
+            (Os::Linux, Idiom::Desktop),
         ] {
             let mut app = start(os, idiom);
             app.wait_for("text:search-has-microphone:false").unwrap();
@@ -2888,17 +2874,19 @@ mod tests {
         );
 
         app.press("role:switch[Claude Code]").unwrap();
+        app.wait_for("role:alertdialog[Enable Claude Code]")
+            .unwrap();
         app.wait_for("text:Confirm permissions and enable").unwrap();
-        assert_eq!(
+        assert!(
             app.screen()
-                .press_target("text:I understand and accept these permissions")
-                .unwrap(),
-            None
+                .matches("role:checkbox[I understand and accept the external agent permissions]")
+                .unwrap()
         );
         assert!(
             app.screen()
-                .matches("role:switch[I understand and accept the external agent permissions]")
+                .press_target("text:I understand and accept these permissions")
                 .unwrap()
+                .is_some()
         );
         press_all(
             &mut app,
@@ -3495,11 +3483,33 @@ mod tests {
             Size::new(px(800.0), px(560.0)),
         );
 
+        let row_y = |app: &nsh_testing::Headless, selector: &str| -> f32 {
+            let screen = app.screen();
+            let id = screen.id(selector).unwrap();
+            screen
+                .layout_nodes()
+                .into_iter()
+                .find(|n| n.id == id)
+                .unwrap()
+                .bounds
+                .origin
+                .y
+                .into()
+        };
+
         app.wait_for("label:3 subagents").unwrap();
         app.press("label:3 subagents").unwrap();
         app.wait_for("label:Researcher, Idle").unwrap();
         app.wait_for("label:Reviewer, Idle").unwrap();
         app.wait_for("label:Cleaner, Idle").unwrap();
+        // Idle subagents render most-recently-updated first.
+        let y_cleaner = row_y(&app, "label:Cleaner, Idle");
+        let y_reviewer = row_y(&app, "label:Reviewer, Idle");
+        let y_researcher = row_y(&app, "label:Researcher, Idle");
+        assert!(
+            y_cleaner < y_reviewer && y_reviewer < y_researcher,
+            "expected idle subagents newest-first: cleaner={y_cleaner}, reviewer={y_reviewer}, researcher={y_researcher}",
+        );
 
         // 1. Right-click a subagent row and open it to the side; the popover closes.
         app.right_click("label:Researcher, Idle").unwrap();
@@ -3552,6 +3562,39 @@ mod tests {
         app.set_viewport(Size::new(px(480.0), px(560.0))).unwrap();
         app.wait_for("text:hidden").unwrap();
         assert!(!app.screen().matches("label:Researcher, Idle").unwrap());
+
+        // 5. Mixed statuses order waiting -> working -> idle with active/idle visual separation.
+        app.set_viewport(Size::new(px(800.0), px(560.0))).unwrap();
+        app.wait_for("text:visible").unwrap();
+        app.press("label:Load mixed statuses").unwrap();
+        app.wait_for("label:6 subagents, 2 waiting, 2/6 Working")
+            .unwrap();
+        app.press("label:6 subagents, 2 waiting, 2/6 Working")
+            .unwrap();
+        let row_labels = [
+            "label:Wait New, Waiting for you",
+            "label:Wait Old, Waiting for you",
+            "label:Work New, Working",
+            "label:Work Old, Working",
+            "label:Idle New, Idle",
+            "label:Idle Old, Idle",
+        ];
+        for label in row_labels {
+            app.wait_for(label).unwrap();
+        }
+        let ys: Vec<f32> = row_labels.iter().map(|label| row_y(&app, label)).collect();
+        for pair in ys.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "expected subagent rows ordered waiting -> working -> idle, got ys={ys:?}",
+            );
+        }
+        let active_gap = ys[3] - ys[2];
+        let divider_gap = ys[4] - ys[3];
+        assert!(
+            divider_gap > active_gap + 4.0,
+            "expected hairline divider spacing between working and idle rows: active_gap={active_gap}, divider_gap={divider_gap}",
+        );
     }
 
     #[test]
@@ -3794,16 +3837,41 @@ mod tests {
             app.screen().id("role:tablist[Connection method]").unwrap(),
             tabs_id
         );
-        press_all(
-            &mut app,
-            "^f11|role:switch[Codex]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:Retry|?role:tab[Codex]|^f11|text:Retry|?role:switch[Codex]|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?text:I understand the account risk",
+        let codex_callout = app
+            .screen()
+            .layout("text:/native full-access mode/")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        let codex_switch = app
+            .screen()
+            .layout("role:switch[Codex]")
+            .unwrap()
+            .unwrap()
+            .bounds;
+        assert!(
+            codex_switch.origin.y - (codex_callout.origin.y + codex_callout.size.height) < px(60.0),
+            "unexpected ghost gap between warning callout and Codex card"
         );
-        assert!(!app.screen().enabled("text:Save and sign in").unwrap());
-        app.press("label:I understand the account risk").unwrap();
-        assert!(app.screen().enabled("text:Save and sign in").unwrap());
         press_all(
             &mut app,
-            "^escape|?text:Account restriction risk|^escape|?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
+            "^f11|role:switch[Codex]|?role:alertdialog[Enable Codex]|role:checkbox[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:Retry|?role:tab[Codex]|^f11|text:Retry|?role:switch[Codex]|role:tab[ChatGPT sign-in]|?text:Account restriction risk|?text:OpenAI|!label:Save connection|text:Save and sign in|?role:alertdialog[ChatGPT sign-in]|?role:checkbox[I understand the account risk]",
+        );
+        assert!(
+            !app.screen()
+                .enabled("role:alertdialog[ChatGPT sign-in] >> text:Save and sign in")
+                .unwrap()
+        );
+        app.press("role:checkbox[I understand the account risk]")
+            .unwrap();
+        assert!(
+            app.screen()
+                .enabled("role:alertdialog[ChatGPT sign-in] >> text:Save and sign in")
+                .unwrap()
+        );
+        press_all(
+            &mut app,
+            "^escape|!role:alertdialog[ChatGPT sign-in]|?text:Account restriction risk|^escape|?text:Popular|!label:Search providers|label:Add connection|?label:Search providers|?text:Popular|?text:Custom & local|?text:All providers|?label:Connect OpenAI Chat Completions|?text:Local runtime · Cloud API key|?label:Connect Alibaba Cloud|!label:Connect Ollama Cloud|!text:Alibaba Coding Plan|!text:MiniMax 中国站",
         );
         assert!(!app.screen().selected("label:Connect OpenAI").unwrap());
         press_all(
@@ -3821,7 +3889,7 @@ mod tests {
         );
         press_all(
             &mut app,
-            "label:Back from connection settings|text:Discard changes|~qwen|?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers|~chatgpt|label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings|~claude code|label:Connect Anthropic|role:switch[Claude Code]|role:switch[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected|~zzzz-missing|?text:No matching providers.",
+            "label:Back from connection settings|text:Discard changes|~qwen|?label:Connect Alibaba Cloud|!text:Popular|!text:Custom & local|!text:All providers|~chatgpt|label:Connect OpenAI|?text:Account restriction risk|label:Back from connection settings|~claude code|label:Connect Anthropic|role:switch[Claude Code]|?role:alertdialog[Enable Claude Code]|role:checkbox[I understand and accept the external agent permissions]|text:Confirm permissions and enable|?text:External agents|?role:switch[Claude Code]|!text:Popular|label:Add connection|?label:Search providers|?text:Connected|~zzzz-missing|?text:No matching providers.",
         );
         let sid = app.screen().id("label:Search providers").unwrap();
         let before = app.screen().commands().len();

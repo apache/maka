@@ -162,6 +162,50 @@ describe('pull request lifecycle', () => {
     assert.equal(plan.action, 'warn');
   });
 
+  it('removes stale when a PR was reopened after the latest warning', () => {
+    const plan = planLifecycle(
+      pullRequest({
+        labels: ['stale'],
+        comments: [warning(10)],
+        lastReopenedAt: daysAgo(1),
+      }),
+      NOW,
+    );
+    assert.deepEqual(plan, {
+      action: 'unstale',
+      reason: 'reopened after warning',
+    });
+  });
+
+  it('still closes after grace when the latest reopen predates the warning', () => {
+    const pending = pullRequest({
+      labels: ['stale'],
+      comments: [warning(6)],
+      lastReopenedAt: daysAgo(8),
+    });
+    const expired = pullRequest({
+      labels: ['stale'],
+      comments: [warning(7)],
+      lastReopenedAt: daysAgo(8),
+    });
+    assert.deepEqual(planLifecycle(pending, NOW), {
+      action: 'none',
+      reason: 'within grace period',
+    });
+    assert.equal(planLifecycle(expired, NOW).action, 'close');
+  });
+
+  it('does not reset the PR inactivity clock from lastReopenedAt alone', () => {
+    const plan = planLifecycle(
+      pullRequest({
+        lastCommitAt: daysAgo(40),
+        lastReopenedAt: daysAgo(1),
+      }),
+      NOW,
+    );
+    assert.equal(plan.action, 'warn');
+  });
+
   it('still finds human activity when more than 100 comments are present', () => {
     const comments = [
       humanComment(1),

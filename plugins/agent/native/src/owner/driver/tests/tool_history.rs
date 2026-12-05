@@ -4315,6 +4315,105 @@ async fn work_group_last_thought_tracks_unfinished_turns_and_executor_deltas() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn work_group_last_tool_presentation_tracks_latest_tool_across_trailing_thought()
+-> TestResult<()> {
+    let mut rig = Rig::new()?;
+    let session = rig.start().await?;
+    rig.assemble(&session).await?;
+    let attempt = rig.attempt().await?;
+    rig.tool_with_display(
+        attempt,
+        "read_file",
+        "call-read-1",
+        json!({"path": "README.md"}),
+        ToolDisplay {
+            title: None,
+            presentation: Some("maka.workspace.Read@1".into()),
+        },
+    )
+    .await?;
+    rig.tool_with_display(
+        attempt,
+        "run_command",
+        "call-cmd-1",
+        json!({"command": "cargo test"}),
+        ToolDisplay {
+            title: None,
+            presentation: Some("maka.workspace.Command@1".into()),
+        },
+    )
+    .await?;
+    rig.tool_with_display(
+        attempt,
+        "read_file",
+        "call-read-2",
+        json!({"path": "Cargo.toml"}),
+        ToolDisplay {
+            title: None,
+            presentation: Some("maka.workspace.Read@1".into()),
+        },
+    )
+    .await?;
+    let driver = rig.driver.as_ref().unwrap();
+    let view = driver
+        .state
+        .frontier(driver.access.execution().run_id)
+        .await?;
+    rig.append(
+        vec![Fact::ModelObserved {
+            attempt,
+            index: view.attempts[&attempt].observed,
+            part: ModelPart::Text {
+                text_kind: maka_agent_facts::model::TextKind::Thinking,
+                text: "Summarizing findings.".into(),
+                provider_options: None,
+            },
+            continuation: None,
+        }],
+        vec![],
+    )
+    .await?;
+
+    let page = query(
+        &rig,
+        "history",
+        json!({
+            "sessionId": session,
+            "position": {"kind": "tail"},
+            "includeThinking": true,
+            "view": "chat",
+        }),
+    )
+    .await?;
+    let group = page["chunks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|chunk| !chunk["work"].is_null())
+        .ok_or("missing work group")?;
+    let work = &group["work"];
+    assert_eq!(work["last"]["kind"], "thought", "{group}");
+    assert!(work["lastCall"].is_null(), "{group}");
+    assert_eq!(work["tools"], 3, "{group}");
+    assert_eq!(
+        work["kinds"],
+        json!([
+            {"kind": "tool", "presentation": "maka.workspace.Read@1"},
+            {"kind": "tool", "presentation": "maka.workspace.Command@1"},
+            {"kind": "thought"},
+        ]),
+        "{group}"
+    );
+    assert_eq!(
+        work["lastToolPresentation"], "maka.workspace.Read@1",
+        "lastToolPresentation should reflect the final read_file call, not kinds.last() ({group})"
+    );
+    assert!(rig.finish().await.is_empty());
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn continue_run_recovers_across_interrupted_boundaries() -> TestResult<()> {
     const PIXEL_PNG: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 

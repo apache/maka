@@ -41,7 +41,13 @@ import { activityMessage, type Row } from './history';
 import { MessageRow, type MessageViewState } from './MessageRow';
 import type { MessageSenders } from './messageSenders';
 import type { ProcessGroup, TurnPresentation } from './processGroups';
-import { groupLatestIsThought, groupThought, turnOutcome, turnThought } from './processGroups';
+import {
+  groupLatestIsThought,
+  groupLatestToolPresentation,
+  groupThought,
+  turnOutcome,
+  turnThought,
+} from './processGroups';
 import {
   C,
   captionTextStyle,
@@ -887,18 +893,8 @@ function GroupHeader(props: TurnPanelProps) {
   // the row above the groups, and thoughts have no icon of their own: one icon
   // down every row would be read as a pattern, not as what each group did.
   const icon = () => {
-    const group = props.group();
-    for (let at = group.rowIds.length - 1; at >= 0; at -= 1) {
-      const kind = stepKind(props.row(group.rowIds[at]));
-      if (kind?.kind === 'tool') return activityIcon(kind.presentation);
-    }
-    const work = groupWork(group, props.row);
-    if (!work) return undefined;
-    if (work.last.kind === 'tool') return activityIcon(work.last.presentation);
-    // `work.kinds` is deduplicated by first appearance, so it only names the
-    // latest tool unambiguously when the group used one tool presentation.
-    const tools = work.kinds.filter((kind) => kind.kind === 'tool');
-    return tools.length === 1 ? activityIcon(tools[0].presentation) : undefined;
+    const presentation = groupLatestToolPresentation(props.group(), props.row);
+    return presentation === undefined ? undefined : activityIcon(presentation);
   };
   if (desktop)
     return (

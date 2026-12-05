@@ -1767,17 +1767,12 @@ impl ApplicationHost {
             else {
                 return Ok(JsonValue::Null);
             };
-            use maka_agent_facts::interaction::HostPermissionState;
             let state = if subject == "desktop" {
-                let effective =
+                let observed =
                     tokio::task::spawn_blocking(move || permission_settings::desktop_grant(&grant))
                         .await
                         .map_err(|e| e.to_string())??;
-                if effective {
-                    HostPermissionState::Effective
-                } else {
-                    HostPermissionState::Missing
-                }
+                serde_json::to_value(observed).map_err(|e| e.to_string())?
             } else {
                 let client = source.resolve(&owner).await?;
                 let snapshot = permission_settings::host(&client, Some(&[&grant])).await?;
@@ -1789,12 +1784,12 @@ impl ApplicationHost {
                     .grants
                     .first()
                     .ok_or("Unsupported Host permission")?;
-                item.state
+                serde_json::to_value(item.state).map_err(|e| e.to_string())?
             };
             if !guide.active() {
                 return Ok(JsonValue::Null);
             }
-            Ok(serde_json::json!(state))
+            Ok(state)
         })
         .await
     }
