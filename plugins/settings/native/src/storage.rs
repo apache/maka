@@ -357,8 +357,14 @@ async fn cached_agent_summary(
     Ok(summary)
 }
 
+fn is_contents_storage_object(name: &str) -> bool {
+    name == "contents"
+        || name.starts_with("sqlite_autoindex_contents")
+        || name == "content_payload_sizes"
+}
+
 fn should_measure_dbstat_table(name: &str) -> bool {
-    if name == "contents" || name.starts_with("sqlite_autoindex_contents") {
+    if is_contents_storage_object(name) {
         return false;
     }
     is_search_index_table(name)
@@ -1664,7 +1670,7 @@ fn assemble_overview(
     let mut system_table_bytes = 0u64;
 
     for (name, bytes) in table_bytes {
-        if name == "contents" || name.starts_with("sqlite_autoindex_contents") {
+        if is_contents_storage_object(name) {
             continue;
         }
         if is_search_index_table(name) {
