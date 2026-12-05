@@ -482,7 +482,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
       hoverStyle={{ backgroundColor: C.actionHover }}
       focusStyle={actionFocusStyle()}
       activeStyle={{ backgroundColor: C.action }}
-      // Disabled, Send drops to the hover layer rather than fading its ink.
+      // Disabled, Send drops to the hover layer with muted ink for contrast.
       disabledStyle={{ backgroundColor: stateLayer('hover') }}
     >
       <If
@@ -491,7 +491,7 @@ export function Composer(props: ComposerViewInput<JSX.Element>) {
           <Icon
             name={stopPrimary() ? 'stop' : continuationSource() !== null ? 'play' : 'send'}
             size={composerToolbarIconSize}
-            color={primaryDisabled() && platform.idiom === 'terminal' ? C.muted : C.onAction}
+            color={primaryDisabled() ? C.muted : C.onAction}
           />
         }
       >
