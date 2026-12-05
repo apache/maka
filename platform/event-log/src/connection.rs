@@ -740,6 +740,7 @@ pub struct OwnedConnection {
     temporary: bool,
     closed: Shared<BoxFuture<'static, Result<(), String>>>,
     changes: watch::Receiver<()>,
+    write_generation: Arc<AtomicU64>,
     custody: Option<Custody>,
 }
 #[derive(Clone)]
@@ -909,6 +910,7 @@ impl OwnedConnection {
             temporary: self.temporary,
             closed: self.closed.clone(),
             changes: self.changes.clone(),
+            write_generation: self.write_generation.clone(),
             custody: self.custody.clone(),
         }
     }
@@ -987,6 +989,8 @@ impl OwnedConnection {
         let failures = Arc::new(AtomicU64::new(0));
         let capacity = Arc::new(Semaphore::new(WRITE_CAPACITY));
         let (changed, changes) = watch::channel(());
+        let write_generation = Arc::new(AtomicU64::new(0));
+        let writer_generation = write_generation.clone();
         let (ready, initialized) = oneshot::channel();
         let (closed, completion) = oneshot::channel();
         let admission = Arc::new(Admission {
@@ -1131,6 +1135,7 @@ impl OwnedConnection {
                     if let Some(permit) = envelope._permit {
                         permits.push(permit);
                     }
+                    let changes_before = connection.total_changes();
                     let (clean, notify): (bool, Option<Reply>) =
                         catch_unwind(AssertUnwindSafe(|| match envelope.command {
                             Command::Run(job) => {
@@ -1206,6 +1211,9 @@ impl OwnedConnection {
                         });
                     let healthy = clean && connection.is_autocommit();
                     if healthy {
+                        if connection.total_changes() != changes_before {
+                            writer_generation.fetch_add(1, Ordering::Release);
+                        }
                         drop(active);
                         drop(permits);
                         if let Some(notify) = notify {
@@ -1279,6 +1287,7 @@ impl OwnedConnection {
                 temporary,
                 closed: close_receipt,
                 changes,
+                write_generation,
                 custody: None,
             }),
             Err(cause) => {
@@ -1292,6 +1301,9 @@ impl OwnedConnection {
                 }
             }
         }
+    }
+    pub(crate) fn write_generation(&self) -> u64 {
+        self.write_generation.load(Ordering::Acquire)
     }
     pub async fn run<T: Send + 'static>(
         &self,

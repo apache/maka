@@ -38,6 +38,7 @@ pub mod room;
 pub mod session_catalog;
 pub mod session_history;
 mod sql;
+pub mod storage;
 mod store;
 pub mod usage;
 pub use store::{

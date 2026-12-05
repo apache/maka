@@ -110,6 +110,7 @@ impl Owner {
         project: Option<maka_event_log::root_store::ProjectWorkspacePlan>,
         scope: &maka_capabilities::call::Scope,
         caller: Option<maka_agent_state::CallerFence>,
+        worktree_pin: Option<maka_event_log::root_store::WorktreePin>,
         purpose: Purpose,
         configuration: F,
     ) -> Result<PreparedCreation, String>
@@ -213,6 +214,7 @@ impl Owner {
                     reply_format,
                     relay,
                     guard,
+                    _worktree_pin: worktree_pin,
                     caller,
                     bot: self.bot.clone(),
                 })
@@ -231,6 +233,7 @@ struct Creation<S, B> {
     reply_format: ReplyFormat,
     relay: Option<Relay>,
     guard: Option<Arc<tokio::sync::OwnedMutexGuard<()>>>,
+    _worktree_pin: Option<maka_event_log::root_store::WorktreePin>,
     caller: Option<maka_agent_state::CallerFence>,
     bot: Arc<bot::Bot>,
 }

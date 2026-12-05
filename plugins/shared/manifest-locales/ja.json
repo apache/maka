@@ -101,6 +101,7 @@
   "title.Reset interface scale to 100%": "表示倍率を 100% にリセット",
   "title.Resume a conversation": "会話を再開",
   "title.Return to the newest messages": "最新のメッセージに戻る",
+  "title.Roles": "ロール",
   "title.Screenshot": "スクリーンショット",
   "title.Scroll the whole conversation": "会話全体をスクロール",
   "title.Search files": "ファイル検索",
@@ -111,10 +112,10 @@
   "title.Skills": "スキル",
   "title.Start a conversation in another folder": "別のフォルダーで会話を開始",
   "title.Stop": "停止",
+  "title.Storage": "ストレージ",
   "title.Summarize context for the next request": "次のリクエストに向けてコンテキストを要約",
   "title.System permissions": "システム権限",
   "title.Text Snippets": "テキストスニペット",
   "title.Web search": "ウェブ検索",
-  "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話",
-  "title.Roles": "ロール"
+  "title.Your persistent Bot conversation, created on first use": "初回利用時に作成される常駐 Bot との会話"
 }

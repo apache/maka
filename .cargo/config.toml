@@ -43,7 +43,7 @@ rustc-wrapper = ""
 # masks Unix write sizes to 17 bits, and the spill copy is written in
 # STMTJRNL_SPILL-sized chunks (see platform/event-log/src/schema.rs tests).
 [env]
-LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS SQLITE_STMTJRNL_SPILL=122880"
+LIBSQLITE3_FLAGS = "SQLITE_DEFAULT_MEMSTATUS=0 SQLITE_DISABLE_PAGECACHE_OVERFLOW_STATS SQLITE_STMTJRNL_SPILL=122880 SQLITE_ENABLE_DBSTAT_VTAB"
 
 # MXC's release build otherwise enables Required ETW diagnostics independently
 # of the per-request telemetry preference. Use the SDK's unrouted build.

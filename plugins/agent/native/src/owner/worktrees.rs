@@ -65,13 +65,28 @@ impl Owner {
         path: &str,
         operation: &maka_plugin_core::operation::RecoveryRef,
         scope: &Scope,
-    ) -> Result<Option<Workspace>, String> {
+    ) -> Result<Option<(Workspace, maka_event_log::root_store::WorktreePin)>, String> {
         if !self.settings.isolated_workspaces
             || self.settings.permissions.access == WorkspaceAccess::ReadOnly
         {
             return Ok(None);
         }
         let session = self.operation_id(operation);
+        let worktree_id = hex::encode(Sha256::digest(
+            serde_json::to_vec(&(
+                self.store
+                    .owned_root()
+                    .map_err(|_| "agent_worktree_unavailable")?
+                    .canonical_path(),
+                &session,
+            ))
+            .expect("worktree identity"),
+        ));
+        let worktree_pin = self
+            .store
+            .pin_worktree_shared(&worktree_id)
+            .await
+            .map_err(|_| "agent_worktree_unavailable")?;
         let key = format!("{session}:worktree");
         let namespace = Namespace::new(IMPLEMENTATION, maka_plugin_core::scope::Scope::Profile)
             .expect("native Agent namespace");
@@ -97,16 +112,7 @@ impl Owner {
                     return Ok(None);
                 };
                 let managed = self.managed_worktrees.clone();
-                let id = hex::encode(Sha256::digest(
-                    serde_json::to_vec(&(
-                        self.store
-                            .owned_root()
-                            .map_err(|_| "agent_worktree_unavailable")?
-                            .canonical_path(),
-                        &session,
-                    ))
-                    .expect("worktree identity"),
-                ));
+                let id = worktree_id.clone();
                 let binding = blocking(scope, &self.stop, move |cancel| {
                     Ok(Worktrees::open(&managed)
                         .and_then(|worktrees| {
@@ -215,6 +221,6 @@ impl Owner {
             worktree: Some(Box::new(allocation.binding)),
         };
         workspace::validate(&self.workspace_roots, &selected, &self.managed_worktrees).await?;
-        Ok(Some(selected))
+        Ok(Some((selected, worktree_pin)))
     }
 }

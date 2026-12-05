@@ -101,6 +101,7 @@
   "title.Reset interface scale to 100%": "Сбросить масштаб интерфейса на 100%",
   "title.Resume a conversation": "Продолжить диалог",
   "title.Return to the newest messages": "Вернуться к самым новым сообщениям",
+  "title.Roles": "Роли",
   "title.Screenshot": "Снимок экрана",
   "title.Scroll the whole conversation": "Прокручивать весь диалог",
   "title.Search files": "Поиск файлов",
@@ -111,10 +112,10 @@
   "title.Skills": "Навыки",
   "title.Start a conversation in another folder": "Начать диалог в другой папке",
   "title.Stop": "Остановить",
+  "title.Storage": "Хранилище",
   "title.Summarize context for the next request": "Суммировать контекст для следующего запроса",
   "title.System permissions": "Системные разрешения",
   "title.Text Snippets": "Фрагменты текста",
   "title.Web search": "Поиск в интернете",
-  "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании",
-  "title.Roles": "Роли"
+  "title.Your persistent Bot conversation, created on first use": "Ваш постоянный диалог с Bot, создаваемый при первом использовании"
 }

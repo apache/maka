@@ -1150,7 +1150,7 @@ impl Owner {
         // than the freshly checked-out worktree (which excludes gitignored .agents/ or
         // uncommitted .maka/agents/ edits) and reject invalid roles before allocating a worktree.
         let mut isolated_role_source: Option<Workspace> = None;
-        let (selected, project) = match input.workspace {
+        let (selected, project, worktree_pin) = match input.workspace {
             WorkspaceSelection::IsolatedGit { path } => {
                 let Some(located) = workspace::selected(
                     self.workspace_roots.clone(),
@@ -1182,13 +1182,14 @@ impl Owner {
                     return Ok(creation::PreparedCreation::Rejected(reason));
                 }
                 isolated_role_source = Some(source_ws);
-                let Some(workspace) = self.isolated_workspace(&path, operation, scope).await?
+                let Some((workspace, worktree_pin)) =
+                    self.isolated_workspace(&path, operation, scope).await?
                 else {
                     return Ok(creation::PreparedCreation::Rejected(
                         Rejection::WorkspaceUnavailable,
                     ));
                 };
-                (workspace, None)
+                (workspace, None, Some(worktree_pin))
             }
             WorkspaceSelection::Project { project_id, path } => {
                 let Some(prepared) = self.select_project(project_id, &path).await? else {
@@ -1196,7 +1197,7 @@ impl Owner {
                         Rejection::WorkspaceUnavailable,
                     ));
                 };
-                (prepared.workspace, Some(prepared.project))
+                (prepared.workspace, Some(prepared.project), None)
             }
             WorkspaceSelection::Directory { path } => {
                 let Some(prepared) = self.create_project_workspace(&path).await? else {
@@ -1204,7 +1205,7 @@ impl Owner {
                         Rejection::WorkspaceUnavailable,
                     ));
                 };
-                (prepared.workspace, Some(prepared.project))
+                (prepared.workspace, Some(prepared.project), None)
             }
             WorkspaceSelection::Session { session_id } => {
                 if !self.owns(&session_id) {
@@ -1234,6 +1235,19 @@ impl Owner {
                         Rejection::SessionUnavailable,
                     ));
                 }
+                // Hold shared worktree custody BEFORE validating the directory through session
+                // commit so concurrent storage cleanup cannot retire the checkout under B.
+                let worktree_pin =
+                    if let Some(binding) = session.configuration.workspace.worktree.as_ref() {
+                        Some(
+                            self.store
+                                .pin_worktree_shared(binding.id())
+                                .await
+                                .map_err(|_| "agent_worktree_unavailable")?,
+                        )
+                    } else {
+                        None
+                    };
                 if workspace::validate(
                     &self.workspace_roots,
                     &session.configuration.workspace,
@@ -1246,7 +1260,7 @@ impl Owner {
                         Rejection::WorkspaceUnavailable,
                     ));
                 }
-                (session.configuration.workspace, None)
+                (session.configuration.workspace, None, worktree_pin)
             }
         };
         if let Some(execution) = managed {
@@ -1347,6 +1361,7 @@ impl Owner {
             project,
             scope,
             caller_fence,
+            worktree_pin,
             purpose,
             move |binding| StoredSessionConfiguration {
                 incognito,
