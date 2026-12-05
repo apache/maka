@@ -328,19 +328,27 @@ impl Session {
         if !changed && !has_effects {
             return Ok(self.frame(None));
         }
-        // The UI paints its caret; the hidden terminal cursor still anchors IME.
         let writer = self.terminal.backend_mut().writer_mut();
         crossterm::queue!(writer, crossterm::terminal::BeginSynchronizedUpdate)
             .map_err(|error| error.to_string())?;
         *self.terminal.current_buffer_mut() = self.surface.buffer().clone();
         self.terminal.flush().map_err(|error| error.to_string())?;
-        self.terminal
-            .hide_cursor()
-            .map_err(|error| error.to_string())?;
-        let cursor = self
-            .surface
-            .cursor_position()
-            .unwrap_or_else(|| (self.area.x, self.area.y).into());
+        // NSH draws no caret in the cells: the terminal cursor is the focused
+        // input's caret, and the IME anchors to it.
+        let cursor = match self.surface.cursor_position() {
+            Some(caret) => {
+                self.terminal
+                    .show_cursor()
+                    .map_err(|error| error.to_string())?;
+                caret
+            }
+            None => {
+                self.terminal
+                    .hide_cursor()
+                    .map_err(|error| error.to_string())?;
+                (self.area.x, self.area.y).into()
+            }
+        };
         self.terminal
             .set_cursor_position(cursor)
             .map_err(|error| error.to_string())?;
@@ -1712,7 +1720,7 @@ mod tests {
         assert_eq!(editor.text.as_deref(), Some("你好😀"));
         assert_eq!(editor.selection, 4..4);
         let bytes = session.advance(command([])).unwrap().bytes.unwrap();
-        assert!(bytes.ends_with(b"\x1b[1;7H\x1b[?2026l"));
+        assert!(bytes.ends_with(b"\x1b[?25h\x1b[1;7H\x1b[?2026l"));
         session.surface.submit_batch(nsh_core::MountBatch {
             items: vec![MountItem::Command {
                 id: editor.node,
@@ -1720,7 +1728,7 @@ mod tests {
             }],
         });
         let bytes = session.advance(command([])).unwrap().bytes.unwrap();
-        assert!(bytes.ends_with(b"\x1b[1;1H\x1b[?2026l"));
+        assert!(bytes.ends_with(b"\x1b[?25l\x1b[1;1H\x1b[?2026l"));
     }
 
     #[test]
