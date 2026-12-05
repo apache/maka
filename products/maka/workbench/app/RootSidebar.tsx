@@ -82,6 +82,7 @@ import {
   IconButton,
   ink,
   inputBorderRadius,
+  isTouchIdiom,
   inputTextStyle,
   isDark,
   lineWidth,
@@ -178,7 +179,7 @@ function FilterSwitch(props: {
         flexDirection: 'row',
         alignItems: 'center',
         flexShrink: 0,
-        minHeight: 24,
+        minHeight: isTouchIdiom() ? 32 : 24,
         padding: 2,
         gap: 2,
         borderRadius: radius(PILL),
@@ -199,9 +200,9 @@ function FilterSwitch(props: {
               selected={selected()}
               onPress={() => props.onChange(option().value)}
               style={{
-                minHeight: 20,
-                paddingHorizontal: 8,
-                paddingVertical: 2,
+                minHeight: isTouchIdiom() ? 28 : 20,
+                paddingHorizontal: isTouchIdiom() ? 10 : 8,
+                paddingVertical: isTouchIdiom() ? 4 : 2,
                 borderRadius: radius(PILL),
                 flexShrink: 0,
                 justifyContent: 'center',
@@ -411,6 +412,7 @@ export function RootSidebar(props: {
     const actionsShown = () =>
       canAct() &&
       (platform.idiom === 'terminal' ||
+        isTouchIdiom() ||
         hovered() ||
         focusedWithin() ||
         menuOpen() ||
@@ -503,6 +505,31 @@ export function RootSidebar(props: {
             >
               {item().session.title || tr('Untitled conversation')}
             </Text>
+            <If
+              when={
+                isTouchIdiom() && actionsShown() && (lane() === 'working' || lane() === 'unread')
+              }
+            >
+              <View
+                style={{ width: 16, alignItems: 'center', justifyContent: 'center', flexShrink: 0 }}
+              >
+                <If
+                  when={lane() === 'working'}
+                  else={
+                    <View
+                      style={{
+                        width: 6,
+                        height: 6,
+                        borderRadius: 3,
+                        backgroundColor: C.accent,
+                      }}
+                    />
+                  }
+                >
+                  <LoadingIndicator size={12} label={sessionStatusCaption.working} />
+                </If>
+              </View>
+            </If>
           </View>
           <If when={Boolean(meta())}>
             <Text
@@ -755,7 +782,7 @@ export function RootSidebar(props: {
                   root().connected &&
                   root().endpoints.includes('agent');
                 const roomsVisible = () =>
-                  platform.idiom === 'terminal' || hovered() || focusedWithin();
+                  platform.idiom === 'terminal' || isTouchIdiom() || hovered() || focusedWithin();
                 const reconnecting = () => !root().connected && root().state === 'reconnecting';
                 const connecting = () => !root().connected && root().connecting;
                 const pathLabel = () => {
