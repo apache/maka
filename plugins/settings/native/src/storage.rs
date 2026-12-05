@@ -360,7 +360,7 @@ async fn cached_agent_summary(
 fn is_contents_storage_object(name: &str) -> bool {
     name == "contents"
         || name.starts_with("sqlite_autoindex_contents")
-        || name == "contents_payload_bytes"
+        || name == "content_payload_sizes"
 }
 
 fn should_measure_dbstat_table(name: &str) -> bool {

@@ -1361,27 +1361,31 @@ fn verify_sqlite_integrity_and_migrations(root: &Path) -> BTreeMap<String, Vec<i
                     )
                     .unwrap();
                 if has_contents {
-                    let has_idx: bool = conn
+                    let mismatched: i64 = conn
                         .query_row(
-                            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='contents_payload_bytes')",
+                            "SELECT COUNT(*) FROM contents c
+                             LEFT JOIN content_payload_sizes s ON s.id = c.id
+                             WHERE s.payload_bytes IS NULL OR s.payload_bytes != length(c.payload)",
                             [],
                             |row| row.get(0),
                         )
                         .unwrap();
-                    assert!(
-                        has_idx,
-                        "v77 must create contents_payload_bytes index on {rel}"
-                    );
-                    let plan: String = conn
+                    let extra: i64 = conn
                         .query_row(
-                            "EXPLAIN QUERY PLAN SELECT id, length(payload) FROM contents",
+                            "SELECT COUNT(*) FROM content_payload_sizes s
+                             LEFT JOIN contents c ON c.id = s.id
+                             WHERE c.id IS NULL",
                             [],
-                            |row| row.get(3),
+                            |row| row.get(0),
                         )
                         .unwrap();
-                    assert!(
-                        plan.contains("COVERING INDEX contents_payload_bytes"),
-                        "v77 contents_payload_bytes must cover SELECT id, length(payload) FROM contents on {rel}, got: {plan}"
+                    assert_eq!(
+                        mismatched, 0,
+                        "v77 content_payload_sizes must match every contents row on {rel}"
+                    );
+                    assert_eq!(
+                        extra, 0,
+                        "v77 content_payload_sizes must not contain orphan rows on {rel}"
                     );
                 }
             }

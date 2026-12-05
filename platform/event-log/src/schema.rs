@@ -74,8 +74,8 @@ pub const ROOT_MIGRATIONS: &[crate::migration::Migration] = &[
     },
     crate::migration::Migration {
         version: 77,
-        description: "contents payload bytes index",
-        sql: include_str!("../migrations/0077_contents_payload_bytes_index.sql"),
+        description: "content payload sizes projection",
+        sql: include_str!("../migrations/0077_content_payload_sizes.sql"),
         configure: None,
         data: None,
     },

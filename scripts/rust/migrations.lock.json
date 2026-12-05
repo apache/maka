@@ -30,9 +30,9 @@
         "version": 72,
         "sha384": "db962147efd735c7f931178c77cffc8fdb55cd35fe7787b9712e6a28bbe29f224756051d5e31fb08c54c77ebfa1067a9"
       },
-      "platform/event-log/migrations/0077_contents_payload_bytes_index.sql": {
+      "platform/event-log/migrations/0077_content_payload_sizes.sql": {
         "version": 77,
-        "sha384": "f959de394648d9434435de3ba6af4a481ed304f29f929f22ea1957492c9bc4d3c55cd7beb2ae5f904521ef937dc393b6"
+        "sha384": "2e054e746d04de58afa1caa3a53703cda8dcffb6bd8343f2bf351588c0053166323bab814d29232a19f5346c97b9cdd3"
       },
       "plugins/agent/state/migrations/0002_agent.sql": {
         "version": 2,
