@@ -161,6 +161,7 @@ deno_core = "=0.413.0"
 # Deno Core fixes the shared error ABI to this exact release.
 deno_error = "=0.7.1"
 fastrand = "2.5.0"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "sha256"] }
 imagesize = { version = "=0.15.0", default-features = false, features = ["png", "jpeg", "gif", "webp"] }

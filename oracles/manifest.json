@@ -17,6 +17,13 @@
     "tools/mock-ai/src/proxy.rs",
     "products/maka/cli/Cargo.toml",
     "products/maka/cli/tests/upgrade_compat.rs",
-    "products/maka/cli/tests/mainline_reopen.rs"
+    "products/maka/cli/tests/mainline_reopen.rs",
+    "plugins/agent/provider-protocol/tests/invariants.rs",
+    "platform/event-log/tests/content_invariants.rs",
+    "plugins/agent/engine/src/reconcile/invariants.rs",
+    "platform/sandbox/tests/invariants.rs",
+    "plugins/workspace/workspace-files/patch/tests/invariants.rs",
+    "plugins/agent/scheduler/engine/tests/invariants.rs",
+    "platform/plugin-core/tests/invariants.rs"
   ]
 }

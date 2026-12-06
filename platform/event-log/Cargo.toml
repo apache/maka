@@ -51,6 +51,7 @@ tempfile.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["process"] }
 zstd = { workspace = true, features = ["zdict_builder"] }
 
@@ -72,3 +73,7 @@ path = "tests/checkpoint_repository.rs"
 [[test]]
 name = "checkpoint_execution"
 path = "tests/checkpoint_execution.rs"
+
+[[test]]
+name = "content_invariants"
+path = "tests/content_invariants.rs"
