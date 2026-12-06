@@ -953,6 +953,70 @@ export function extractOutline(doc: RichDocNode): OutlineHeading[] {
   return headings;
 }
 
+export interface TextMatchRange {
+  from: number;
+  to: number;
+}
+
+/** Find exact ProseMirror offsets of all case-insensitive occurrences of `query` inside `doc`. */
+export function findTextRangesInDoc(doc: RichDocNode, query: string): TextMatchRange[] {
+  const needle = query.trim().toLowerCase();
+  if (!needle) return [];
+  const matches: TextMatchRange[] = [];
+  const walk = (node: RichDocNode, pos: number) => {
+    if (node.type === 'text') {
+      const text = node.text ?? '';
+      const lower = text.toLowerCase();
+      let idx = 0;
+      while (idx < lower.length) {
+        const hit = lower.indexOf(needle, idx);
+        if (hit < 0) break;
+        matches.push({ from: pos + hit, to: pos + hit + needle.length });
+        idx = hit + Math.max(1, needle.length);
+      }
+      return;
+    }
+    if (!Array.isArray(node.content)) return;
+    let cursor = node.type === 'doc' ? pos : pos + 1;
+    for (const child of node.content) {
+      walk(child, cursor);
+      cursor += nodeSize(child);
+    }
+  };
+  walk(doc, 0);
+  return matches;
+}
+
+export interface DocumentStats {
+  words: number;
+  chars: number;
+}
+
+/** Count words (handling both CJK characters and Latin words) and non-newline characters. */
+export function countDocumentStats(doc: RichDocNode): DocumentStats {
+  const parts: string[] = [];
+  const collect = (node: RichDocNode) => {
+    if (node.type === 'text' && node.text) {
+      parts.push(node.text);
+      return;
+    }
+    if (Array.isArray(node.content)) {
+      for (const child of node.content) collect(child);
+      parts.push(' ');
+    }
+  };
+  collect(doc);
+  const combined = parts.join('');
+  const chars = combined.replace(/\s/g, '').length;
+  const cjk = (combined.match(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g) ?? []).length;
+  const latin = combined
+    .replace(/[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]/g, ' ')
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean).length;
+  return { words: cjk + latin, chars };
+}
+
 /**
  * Compute inline block-level diff highlights against an incoming external/Agent revision
  * so `agentReviewPlugin` can paint real decorations right inside the editor.
