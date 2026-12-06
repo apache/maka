@@ -422,6 +422,23 @@ export function executor(
       await node(['scripts/ci/oracle-guard.mjs', 'check']);
     } else if (id === 'comments') {
       await node(['scripts/ci/comment-hygiene.mjs', 'check']);
+    } else if (id === 'invariants') {
+      const invariantRuns = [
+        ['test', '--locked', '-p', 'maka-provider-protocol', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-event-log', '--test', 'content_invariants'],
+        ['test', '--locked', '-p', 'maka-agent-engine', '--lib', 'reconcile::invariants'],
+        ['test', '--locked', '-p', 'maka-sandbox', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'apply-patch', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-scheduler', '--test', 'invariants'],
+        ['test', '--locked', '-p', 'maka-plugin-core', '--test', 'invariants'],
+      ];
+      for (const args of invariantRuns) {
+        const output = await cargo(args, { capture: true });
+        if (output) process.stdout.write(output);
+        if (!/test result: ok\. [1-9]\d* passed/.test(output ?? '')) {
+          throw new Error(`Invariant suite matched zero tests: cargo ${args.join(' ')}`);
+        }
+      }
     } else {
       throw new Error(`Unknown check: ${id}`);
     }
@@ -987,19 +1004,14 @@ export function executor(
     await prepareRuntimeHelpers(listing, selected, args);
     const config = readFileSync(join(root, '.config/nextest.toml'), 'utf8');
     const groups = [];
-    for (const [group, shards, name] of [
-      ['native', 3, 'maka-agent-native'],
-      ['cli', 2, 'maka-cli'],
-    ]) {
+    for (const [group, shards, name] of [['cli', 2, 'maka-cli']]) {
       groups.push({
         group,
         shards,
         binaries: selected.filter((suite) => suite['package-name'] === name),
       });
     }
-    const remaining = selected.filter(
-      (binary) => !['maka-agent-native', 'maka-cli'].includes(binary['package-name']),
-    );
+    const remaining = selected.filter((binary) => binary['package-name'] !== 'maka-cli');
     if (remaining.length) {
       groups.push({
         group: 'rest',
