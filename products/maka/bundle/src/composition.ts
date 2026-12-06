@@ -587,6 +587,8 @@ function agentComposition(configuration: CompositionConfiguration): ApplicationS
         'delete',
         'storeAsset',
         'importAsset',
+        'listAssets',
+        'deleteAssets',
         'watch',
       ],
       true,

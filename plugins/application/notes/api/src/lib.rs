@@ -233,6 +233,59 @@ pub struct ReadAssetOutput {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesListAssetsInput")]
+pub struct ListAssetsInput {}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesAssetRef")]
+pub struct NoteAssetRef {
+    pub id: String,
+    pub title: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesAssetInfo")]
+pub struct NoteAssetInfo {
+    pub id: String,
+    pub uri: String,
+    pub mime_type: String,
+    pub byte_length: u64,
+    pub updated_at: u64,
+    pub referenced_by: Vec<NoteAssetRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesListAssetsOutput")]
+pub struct ListAssetsOutput {
+    pub assets: Vec<NoteAssetInfo>,
+    pub total_bytes: u64,
+    pub unreferenced_bytes: u64,
+    pub unreferenced_count: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesDeleteAssetsInput")]
+pub struct DeleteAssetsInput {
+    #[serde(default)]
+    pub ids: Vec<String>,
+    #[serde(default)]
+    pub unreferenced_only: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "NotesDeleteAssetsOutput")]
+pub struct DeleteAssetsOutput {
+    pub deleted_ids: Vec<String>,
+    pub reclaimed_bytes: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[schemars(rename = "NotesWatchInput")]
 pub struct WatchInput {}
 
@@ -275,6 +328,14 @@ pub fn contract() -> Contract {
         (
             "resolveAsset".into(),
             method::<ResolveAssetInput, ResolveAssetOutput>(MethodMode::Query),
+        ),
+        (
+            "listAssets".into(),
+            method::<ListAssetsInput, ListAssetsOutput>(MethodMode::Query),
+        ),
+        (
+            "deleteAssets".into(),
+            method::<DeleteAssetsInput, DeleteAssetsOutput>(MethodMode::Mutation),
         ),
         (
             "create".into(),

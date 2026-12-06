@@ -7209,6 +7209,17 @@ export interface ServiceMethods {
         deleted: boolean;
       };
     };
+    deleteAssets: {
+      mode: 'mutation';
+      input: {
+        ids?: string[];
+        unreferencedOnly?: boolean;
+      };
+      output: {
+        deletedIds: string[];
+        reclaimedBytes: number;
+      };
+    };
     edit: {
       mode: 'mutation';
       input: {
@@ -7253,6 +7264,16 @@ export interface ServiceMethods {
       output: {
         notes: NotesListOutput_NoteSummary[];
         rootId?: string | null;
+      };
+    };
+    listAssets: {
+      mode: 'query';
+      input: {};
+      output: {
+        assets: NotesListAssetsOutput_NotesAssetInfo[];
+        totalBytes: number;
+        unreferencedBytes: number;
+        unreferencedCount: number;
       };
     };
     read: {
@@ -10150,6 +10171,18 @@ export interface NotesListOutput_NoteSummary {
   links: string[];
   revision: string;
   updatedAt: number;
+}
+export interface NotesListAssetsOutput_NotesAssetInfo {
+  id: string;
+  uri: string;
+  mimeType: string;
+  byteLength: number;
+  updatedAt: number;
+  referencedBy: NotesListAssetsOutput_NotesAssetRef[];
+}
+export interface NotesListAssetsOutput_NotesAssetRef {
+  id: string;
+  title: string;
 }
 export interface NotesReadOutput_NoteDocument {
   id: string;

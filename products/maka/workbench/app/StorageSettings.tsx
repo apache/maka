@@ -17,7 +17,13 @@
  * under the License.
  */
 
-import { Text, View, platform } from 'nsh';
+import { Text, View, platform, type JSX } from 'nsh';
+import {
+  resolveLocalizedPresentation,
+  storagePluginView,
+  type UiContributionRef,
+  type UiRuntime,
+} from '../../../../packages/plugin-sdk/src/index.js';
 import { Icon, type IconName } from './Icon';
 import { SettingsSkeleton } from './Loading';
 import { tr } from './locale';
@@ -196,8 +202,14 @@ function SelectBox(props: {
   );
 }
 
-export function StorageSettings(props: { owner: StorageSettingsOwner }) {
+export function StorageSettings(props: {
+  owner: StorageSettingsOwner;
+  runtime?: UiRuntime<JSX.Element>;
+  onOpenStageUri?: (uri: string) => boolean;
+}) {
   const owner = props.owner;
+  const openStageUri = (uri: string) =>
+    props.onOpenStageUri ? props.onOpenStageUri(uri) : (props.runtime?.openStageUri(uri) ?? false);
   return (
     <>
       <If
@@ -228,8 +240,21 @@ export function StorageSettings(props: { owner: StorageSettingsOwner }) {
         <If when={owner.category() === 'search_memory'}>
           <SearchMemoryDetail owner={owner} />
         </If>
-        <If when={owner.category() === 'plugins'}>
-          <PluginsDetail owner={owner} />
+        <If when={owner.category() === 'plugins' && owner.selectedPlugin() === null}>
+          <PluginsDetail owner={owner} runtime={props.runtime} />
+        </If>
+        <If
+          when={
+            owner.category() === 'plugins' &&
+            owner.selectedPlugin() !== null &&
+            Boolean(props.runtime)
+          }
+        >
+          <PluginStorageDetail
+            owner={owner}
+            runtime={props.runtime!}
+            onOpenStageUri={openStageUri}
+          />
         </If>
         <If when={owner.category() === 'system'}>
           <SystemDetail owner={owner} />
@@ -1068,9 +1093,76 @@ function SearchMemoryDetail(props: { owner: StorageSettingsOwner }) {
   );
 }
 
-function PluginsDetail(props: { owner: StorageSettingsOwner }) {
+function PluginStorageDetail(props: {
+  owner: StorageSettingsOwner;
+  runtime: UiRuntime<JSX.Element>;
+  onOpenStageUri: (uri: string) => boolean;
+}) {
+  const selected = props.owner.selectedPlugin()!;
+  return props.runtime.renderView(
+    selected.target,
+    storagePluginView,
+    {
+      packageId: selected.packageId,
+      refreshOverview: props.owner.refreshOverviewSilently,
+      openStageUri: props.onOpenStageUri,
+    },
+    {
+      loading: () => (
+        <SettingsBody>
+          <SettingsSkeleton padded={false} rows={4} label={tr('Loading plugin storage…')} />
+        </SettingsBody>
+      ),
+    },
+  );
+}
+
+function pluginStorageTitle(
+  contribution: UiContributionRef | undefined,
+  packageId: string,
+  locale: string,
+): string {
+  const presentation = contribution?.instance.presentation;
+  if (presentation) {
+    const resolved = resolveLocalizedPresentation(presentation, locale);
+    if (resolved?.displayName) return resolved.displayName;
+  }
+  return packageId;
+}
+
+function PluginsDetail(props: { owner: StorageSettingsOwner; runtime?: UiRuntime<JSX.Element> }) {
   const owner = props.owner;
-  const plugins = () => owner.overview()!.details.plugins;
+  const storageViews = () => {
+    const map = new Map<string, UiContributionRef>();
+    for (const item of props.runtime?.contributions() ?? []) {
+      if (item.declaration.kind === 'view' && item.declaration.contract === storagePluginView.id) {
+        if (!map.has(item.instance.package.id)) {
+          map.set(item.instance.package.id, item);
+        }
+      }
+    }
+    return map;
+  };
+  const plugins = () => {
+    const base = owner.overview()!.details.plugins;
+    const seen = new Set(base.map((p) => p.packageId));
+    const extras = [...storageViews().keys()]
+      .filter((pkgId) => !seen.has(pkgId))
+      .map((pkgId) => ({
+        packageId: pkgId,
+        installed: true,
+        active: true,
+        versions: 1,
+        packageBytes: 0,
+        kvBytes: 0,
+        dirBytes: 0,
+        totalBytes: 0,
+        orphaned: false,
+        dirName: null as string | null,
+      }));
+    return [...base, ...extras];
+  };
+  const locale = () => props.runtime?.locale() ?? 'en';
   return (
     <SettingsBody>
       <If
@@ -1086,6 +1178,12 @@ function PluginsDetail(props: { owner: StorageSettingsOwner }) {
         <SettingsSection>
           <Each of={plugins()} key={(p) => `${p.packageId}:${p.dirName ?? ''}`}>
             {(item, index) => {
+              const viewContribution = () =>
+                item().orphaned ? undefined : storageViews().get(item().packageId);
+              const label = () =>
+                item().orphaned
+                  ? item().packageId.slice(0, 16)
+                  : pluginStorageTitle(viewContribution(), item().packageId, locale());
               const desc = () => {
                 const parts: string[] = [];
                 if (item().packageBytes > 0) {
@@ -1099,13 +1197,26 @@ function PluginsDetail(props: { owner: StorageSettingsOwner }) {
                 if (item().dirBytes > 0) {
                   parts.push(tr('Files {size}', { size: formatStorageBytes(item().dirBytes) }));
                 }
+                if (parts.length === 0 && viewContribution()) {
+                  return tr('Manage plugin files & attachments');
+                }
                 return parts.join(' · ');
+              };
+              const openManager = () => {
+                const contribution = viewContribution();
+                if (!contribution) return;
+                owner.openPluginStorage({
+                  packageId: item().packageId,
+                  title: label(),
+                  target: { path: [...contribution.instance.path], id: contribution.id },
+                });
               };
               return (
                 <SettingsRow
                   line={index() > 0}
-                  label={item().orphaned ? item().packageId.slice(0, 16) : item().packageId}
+                  label={label()}
                   description={desc()}
+                  onPress={viewContribution() ? openManager : undefined}
                   trailing={
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
                       <If when={item().orphaned}>
@@ -1120,6 +1231,9 @@ function PluginsDetail(props: { owner: StorageSettingsOwner }) {
                       >
                         {formatStorageBytes(item().totalBytes)}
                       </Text>
+                      <If when={Boolean(viewContribution())}>
+                        <Icon name="right" size={14} color={C.muted} />
+                      </If>
                       <If when={item().orphaned && item().dirName !== null}>
                         <SettingsButton
                           label={tr('Remove')}

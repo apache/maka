@@ -143,6 +143,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
           initialModel: null,
         }
       : restored?.connections;
+  let closeSettings: (() => void) | null = null;
   const mounted = new Map<string, number>();
   const active = (id: string) => () => (mounted.get(id) ?? 0) > 0;
   const connections = createModelSettings(
@@ -324,6 +325,7 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
         contract: 'maka.settings',
         render(props) {
           const input = props.input as SettingsViewInput;
+          closeSettings = input.close;
           let restoreOpen = restored !== null && input.opened();
           effect(() => {
             if (!input.opened()) return;
@@ -731,10 +733,20 @@ export const activate: UiModule<JSX.Element>['activate'] = (context) => {
               navigation: storage.navigation,
               back: storage.back,
               returnToRoot: storage.returnToRoot,
-              backLabel: () => tr('Back to storage overview'),
+              backLabel: storage.backLabel,
               busy: storage.busy,
             },
-            () => <StorageSettings owner={storage} />,
+            () => (
+              <StorageSettings
+                owner={storage}
+                runtime={runtime}
+                onOpenStageUri={(uri) => {
+                  const opened = runtime.openStageUri(uri);
+                  if (opened) closeSettings?.();
+                  return opened;
+                }}
+              />
+            ),
           ),
       },
       'system-permissions': {

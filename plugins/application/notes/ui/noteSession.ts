@@ -60,6 +60,10 @@ export interface RememberedTabEntry {
 export interface DraftVault {
   nextVersion(): number;
   get(docKey: string): SavedNoteDraft | undefined;
+  allDrafts(): readonly SavedNoteDraft[];
+  registerLiveDraft(id: symbol, read: () => string | null): () => void;
+  unregisterLiveDraft?(id: symbol): void;
+  allLiveMarkdowns(): readonly string[];
   save(docKey: string, draft: SavedNoteDraft): void;
   clear(docKey: string, upToVersion?: number): void;
   getTab(tabKey: string): RememberedTabEntry | undefined;
@@ -71,6 +75,8 @@ export interface DraftVault {
 export function createDraftVault(): DraftVault {
   let versionCounter = 0;
   const drafts = new Map<string, SavedNoteDraft>();
+  const liveReaders = new Map<symbol, () => string | null>();
+  let mergedTarget: DraftVault | null = null;
   const discardedThrough = new Map<string, number>();
   const rememberedTabs = new Map<string, RememberedTabEntry>();
 
@@ -80,6 +86,31 @@ export function createDraftVault(): DraftVault {
   };
 
   const get = (docKey: string): SavedNoteDraft | undefined => drafts.get(docKey);
+  const allDrafts = (): readonly SavedNoteDraft[] => Array.from(drafts.values());
+  const unregisterLiveDraft = (id: symbol): void => {
+    liveReaders.delete(id);
+    mergedTarget?.unregisterLiveDraft?.(id);
+  };
+  const registerLiveDraft = (id: symbol, read: () => string | null): (() => void) => {
+    if (mergedTarget) return mergedTarget.registerLiveDraft(id, read);
+    liveReaders.set(id, read);
+    return () => {
+      unregisterLiveDraft(id);
+    };
+  };
+  const allLiveMarkdowns = (): readonly string[] => {
+    const out: string[] = [];
+    for (const draft of drafts.values()) out.push(draft.markdown);
+    for (const read of liveReaders.values()) {
+      try {
+        const md = read();
+        if (md) out.push(md);
+      } catch {
+        // Ignore detached editor readers.
+      }
+    }
+    return out;
+  };
 
   const save = (docKey: string, draft: SavedNoteDraft): void => {
     if (draft.editVersion > versionCounter) versionCounter = draft.editVersion;
@@ -119,11 +150,20 @@ export function createDraftVault(): DraftVault {
     for (const [tabKey, entry] of rememberedTabs) {
       other.setTab(tabKey, entry);
     }
+    mergedTarget = other;
+    for (const [id, read] of liveReaders) {
+      other.registerLiveDraft(id, read);
+    }
+    liveReaders.clear();
   };
 
   return {
     nextVersion,
     get,
+    allDrafts,
+    registerLiveDraft,
+    unregisterLiveDraft,
+    allLiveMarkdowns,
     save,
     clear,
     getTab,
@@ -274,6 +314,13 @@ export function createNotesDocSession(options: {
 
   const serializeCurrentMarkdown = (doc: LoadedDoc): string =>
     joinFrontmatter(doc.frontmatter, editor.serializeBody());
+
+  const liveDraftToken = Symbol('live-note-session');
+  const unregisterLiveDraft = backend
+    .vault()
+    .registerLiveDraft(liveDraftToken, () =>
+      alive && current && current.save.kind !== 'clean' ? serializeCurrentMarkdown(current) : null,
+    );
 
   const scheduleSave = () => {
     clearSaveTimer();
@@ -858,6 +905,7 @@ export function createNotesDocSession(options: {
         error: doc.error,
       });
     }
+    unregisterLiveDraft();
     const flushing = flushSave();
     alive = false;
     void flushing;
