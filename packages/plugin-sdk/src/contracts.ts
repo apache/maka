@@ -48921,6 +48921,178 @@ export const contracts: {
           },
           resources: {},
         },
+        sample: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSampleInput',
+            type: 'object',
+            properties: {
+              system: {
+                type: ['string', 'null'],
+              },
+              messages: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSampleMessage',
+                },
+                minItems: 1,
+              },
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              model: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ModelSelection',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              thinkingLevel: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/ThinkingLevel',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              maxTokens: {
+                type: ['integer', 'null'],
+                format: 'uint32',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['messages'],
+            $defs: {
+              AgentSampleMessage: {
+                type: 'object',
+                properties: {
+                  role: {
+                    $ref: '#/$defs/AgentSampleRole',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['role', 'content'],
+              },
+              AgentSampleRole: {
+                type: 'string',
+                enum: ['user', 'assistant'],
+              },
+              ModelSelection: {
+                description:
+                  'Selected model and optional service tier, resolved from the connection at admission.',
+                type: 'object',
+                properties: {
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  connectionId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  modelId: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                },
+                required: ['connectionId', 'modelId'],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSampleEvent',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'delta',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'text'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'done',
+                  },
+                  modelId: {
+                    type: 'string',
+                  },
+                  text: {
+                    type: 'string',
+                  },
+                  finishReason: {
+                    $ref: '#/$defs/ModelFinishReason',
+                  },
+                  usage: {
+                    $ref: '#/$defs/ModelUsage',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'modelId', 'text', 'finishReason', 'usage'],
+              },
+            ],
+            $defs: {
+              ModelFinishReason: {
+                type: 'string',
+                enum: ['stop', 'tool-calls', 'length'],
+              },
+              ModelUsage: {
+                type: 'object',
+                properties: {
+                  input_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  output_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_read_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  cache_write_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reasoning_tokens: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+              },
+            },
+          },
+          resources: {},
+        },
         saveFile: {
           mode: 'mutation',
           input: {
@@ -90199,8 +90371,22 @@ export const contracts: {
                 required: ['id', 'revision'],
               },
               PackageUse: {
-                type: 'string',
-                enum: ['host', 'ui', 'composition'],
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['host', 'ui', 'composition'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      hostEntry: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['hostEntry'],
+                    additionalProperties: false,
+                  },
+                ],
               },
             },
           },
@@ -90374,6 +90560,9 @@ export const contracts: {
                       },
                       package: {
                         $ref: '#/$defs/PackageRef',
+                      },
+                      hostEntry: {
+                        type: ['string', 'null'],
                       },
                       export: {
                         type: 'string',
@@ -90990,8 +91179,22 @@ export const contracts: {
                 required: ['id', 'revision'],
               },
               PackageUse: {
-                type: 'string',
-                enum: ['host', 'ui', 'composition'],
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['host', 'ui', 'composition'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      hostEntry: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['hostEntry'],
+                    additionalProperties: false,
+                  },
+                ],
               },
               SettingChange: {
                 type: 'object',
@@ -91466,6 +91669,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  hosts: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
                   ui: {
                     type: 'boolean',
                     default: false,
@@ -91640,6 +91849,12 @@ export const contracts: {
                     type: 'boolean',
                     default: false,
                   },
+                  hosts: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
                   ui: {
                     type: 'boolean',
                     default: false,
@@ -91806,6 +92021,12 @@ export const contracts: {
                   host: {
                     type: 'boolean',
                     default: false,
+                  },
+                  hosts: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
                   },
                   ui: {
                     type: 'boolean',
@@ -92129,8 +92350,22 @@ export const contracts: {
                 required: ['id', 'revision'],
               },
               PackageUse: {
-                type: 'string',
-                enum: ['host', 'ui', 'composition'],
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['host', 'ui', 'composition'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      hostEntry: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['hostEntry'],
+                    additionalProperties: false,
+                  },
+                ],
               },
               SettingChange: {
                 type: 'object',
@@ -92720,8 +92955,22 @@ export const contracts: {
                 required: ['path'],
               },
               PackageUse: {
-                type: 'string',
-                enum: ['host', 'ui', 'composition'],
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['host', 'ui', 'composition'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      hostEntry: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['hostEntry'],
+                    additionalProperties: false,
+                  },
+                ],
               },
               ConfigurationField: {
                 description:
@@ -94234,8 +94483,22 @@ export const contracts: {
                 required: ['path'],
               },
               PackageUse: {
-                type: 'string',
-                enum: ['host', 'ui', 'composition'],
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['host', 'ui', 'composition'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      hostEntry: {
+                        type: 'string',
+                      },
+                    },
+                    required: ['hostEntry'],
+                    additionalProperties: false,
+                  },
+                ],
               },
               ConfigurationField: {
                 description:

@@ -54,6 +54,8 @@ mod todo;
 pub use todo::*;
 mod predictions;
 pub use predictions::*;
+mod sample;
+pub use sample::*;
 mod scheduler;
 pub use scheduler::*;
 mod bot;
@@ -2473,6 +2475,10 @@ pub fn contract() -> Contract {
                 (
                     "predictNextMessage".into(),
                     method::<PredictNextMessage, MessagePrediction>(MethodMode::Mutation),
+                ),
+                (
+                    "sample".into(),
+                    method::<SampleInput, SampleEvent>(MethodMode::Subscription),
                 ),
                 (
                     "watchWorkerProgress".into(),

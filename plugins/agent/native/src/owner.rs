@@ -84,6 +84,7 @@ mod queue;
 mod quick_question;
 mod recall;
 mod runs;
+mod sample;
 mod scheduler;
 pub(crate) mod setup;
 mod skills;

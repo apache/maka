@@ -2201,6 +2201,17 @@ export type AgentRoomSearchOutput_AgentRoomDeliveryState =
       sessionId: string;
       reason: string;
     };
+export type AgentSampleInput_AgentSampleRole = 'user' | 'assistant';
+export type AgentSampleInput_ThinkingLevel =
+  | 'off'
+  | 'minimal'
+  | 'low'
+  | 'medium'
+  | 'high'
+  | 'xhigh'
+  | 'max'
+  | 'ultra';
+export type AgentSampleOutput_ModelFinishReason = 'stop' | 'tool-calls' | 'length';
 export type AgentSaveGitHubTokenOutput_AgentGitHubTokenSource =
   | 'manual'
   | 'env'
@@ -5707,6 +5718,32 @@ export interface ServiceMethods {
         pinned: Runtime.AgentRoomMessage[];
       };
     };
+    sample: {
+      mode: 'subscription';
+      input: {
+        system?: string | null;
+        /**
+         * @minItems 1
+         */
+        messages: [AgentSampleInput_AgentSampleMessage, ...AgentSampleInput_AgentSampleMessage[]];
+        sessionId?: string | null;
+        model?: AgentSampleInput_ModelSelection | null;
+        thinkingLevel?: AgentSampleInput_ThinkingLevel | null;
+        maxTokens?: number | null;
+      };
+      output:
+        | {
+            kind: 'delta';
+            text: string;
+          }
+        | {
+            kind: 'done';
+            modelId: string;
+            text: string;
+            finishReason: AgentSampleOutput_ModelFinishReason;
+            usage: AgentSampleOutput_ModelUsage;
+          };
+    };
     saveFile: {
       mode: 'mutation';
       input: {
@@ -9027,6 +9064,27 @@ export interface AgentRoomSearchOutput_AgentPublishedRoomEvidence {
 export interface AgentRoomSearchOutput_AgentRoomReaction {
   emoji: string;
   actors: AgentRoomSearchOutput_AgentRoomActor[];
+}
+export interface AgentSampleInput_AgentSampleMessage {
+  role: AgentSampleInput_AgentSampleRole;
+  content: string;
+}
+/**
+ * Selected model and optional service tier, resolved from the connection at admission.
+ */
+export interface AgentSampleInput_ModelSelection {
+  serviceTier?: string | null;
+  connectionId: string;
+  modelId: string;
+  [k: string]: unknown | undefined;
+}
+export interface AgentSampleOutput_ModelUsage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_tokens?: number | null;
+  cache_write_tokens?: number | null;
+  reasoning_tokens?: number | null;
+  [k: string]: unknown | undefined;
 }
 export interface AgentSaveGitHubTokenOutput_AgentGitHubAuthStatus {
   host: string;

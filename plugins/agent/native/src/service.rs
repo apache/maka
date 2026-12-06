@@ -996,6 +996,9 @@ impl Handler for Agent {
                     }
                 }
             }),
+            "sample" => json_rpc(&mut args, |owner, input, context| async move {
+                owner.sample(decode(input)?, context).await
+            }),
             "predictNextMessage" => json_rpc(&mut args, |owner, input, context| async move {
                 let operation = context.operation().ok_or("agent_mutation_required")?;
                 encode(

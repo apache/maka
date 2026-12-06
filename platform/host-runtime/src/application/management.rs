@@ -293,6 +293,7 @@ impl Manager {
                 let d = decl.declaration();
                 PackageEntries {
                     host: d.host.is_some(),
+                    hosts: d.hosts.keys().cloned().collect(),
                     ui: d.ui.is_some(),
                     composition: d.composition.is_some(),
                 }

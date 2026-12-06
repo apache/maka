@@ -437,7 +437,11 @@ export type HostLogPage =
       hasMore: boolean;
     };
 export type HostLogReset = 'replaced' | 'truncated';
-export type PackageUse = 'host' | 'ui' | 'composition';
+export type PackageUse =
+  | ('host' | 'ui' | 'composition')
+  | {
+      hostEntry: string;
+    };
 export type Target =
   | {
       kind: 'instance';
@@ -581,6 +585,7 @@ export type BindingCandidate =
       label: string;
       presentation?: PackagePresentation;
       package: PackageRef;
+      hostEntry?: string | null;
       export: string;
     };
 export type Cardinality =
@@ -5828,6 +5833,7 @@ export interface PackageInstalled {
 }
 export interface PackageEntries {
   host?: boolean;
+  hosts?: string[];
   ui?: boolean;
   composition?: boolean;
 }
@@ -6052,6 +6058,9 @@ export interface DeploymentDocumentChunk {
 }
 export interface PackageDeclaration {
   host?: EntryDeclaration | null;
+  hosts?: {
+    [k: string]: EntryDeclaration | undefined;
+  };
   ui?: UiEntry | null;
   composition?: Template | null;
 }

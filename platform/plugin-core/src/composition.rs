@@ -94,12 +94,24 @@ pub struct Node {
     pub overrides: Vec<Override>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PackageUse {
     Host,
+    #[serde(rename = "hostEntry")]
+    HostEntry(String),
     Ui,
     Composition,
+}
+
+impl PackageUse {
+    pub fn host_entry(&self) -> Option<Option<&str>> {
+        match self {
+            Self::Host => Some(None),
+            Self::HostEntry(name) => Some(Some(name.as_str())),
+            Self::Ui | Self::Composition => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -429,8 +441,8 @@ impl Node {
                 if let Some(package) = &patch.package {
                     self.package = package.clone().into();
                 }
-                if let Some(use_package) = patch.use_package {
-                    self.use_package = use_package;
+                if let Some(use_package) = &patch.use_package {
+                    self.use_package = use_package.clone();
                 }
                 for (field, value) in &patch.parameters {
                     self.parameters.parameters.remove(field);
