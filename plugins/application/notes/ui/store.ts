@@ -36,7 +36,6 @@ import {
   extractWikiLinks,
   parseFrontmatterMeta,
   type NoteFrontmatterMeta,
-  type NoteStatus,
 } from './markdownCodec';
 import { createDraftVault, type DraftVault } from './noteSession.ts';
 
@@ -44,9 +43,7 @@ export interface PersonalNote {
   id: string;
   title: string;
   uri: string;
-  status: NoteStatus;
   tags: string[];
-  priority?: string;
   links: string[];
   revision: string;
   updatedAt: number;
@@ -64,25 +61,12 @@ export interface CollectionDocSummary {
   workspaceLabel?: string;
 }
 
-function toNoteStatus(raw: string): NoteStatus {
-  if (raw === 'done') return 'done';
-  if (raw === 'in-progress') return 'in-progress';
-  return 'todo';
-}
-
-function toPriority(raw: string | null | undefined): 'low' | 'medium' | 'high' | undefined {
-  if (raw === 'low' || raw === 'medium' || raw === 'high') return raw;
-  return undefined;
-}
-
 function summaryToPersonal(s: NoteSummary, cachedContent?: string): PersonalNote {
   return {
     id: s.id,
     title: s.title,
     uri: s.uri,
-    status: toNoteStatus(s.status),
     tags: [...s.tags],
-    priority: toPriority(s.priority),
     links: [...s.links],
     revision: s.revision,
     updatedAt: s.updatedAt,
@@ -96,9 +80,7 @@ function docToPersonal(doc: NoteDocument): PersonalNote {
     id: doc.id,
     title: doc.title,
     uri: doc.uri,
-    status: meta.status,
     tags: meta.tags,
-    priority: meta.priority,
     links: extractWikiLinks(doc.content),
     revision: doc.revision,
     updatedAt: doc.updatedAt,
