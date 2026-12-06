@@ -32,13 +32,14 @@ use maka_host_runtime::application::{
 };
 use maka_notes_api::{
     AbortAssetUploadInput, AbortAssetUploadOutput, AppendAssetChunkInput, AppendAssetChunkOutput,
-    BeginAssetUploadInput, BeginAssetUploadOutput, Configuration, CreateInput, CreateOutput,
-    DeleteAssetsInput, DeleteAssetsOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
+    BeginAssetUploadInput, BeginAssetUploadOutput, Configuration, CreateFolderInput,
+    CreateFolderOutput, CreateInput, CreateOutput, DeleteAssetsInput, DeleteAssetsOutput,
+    DeleteFolderInput, DeleteFolderOutput, DeleteInput, DeleteOutput, EXPORT, EditInput,
     EditOutput, FinishAssetUploadInput, IMPLEMENTATION, ImportAssetInput, ListAssetsInput,
-    ListAssetsOutput, ListInput, ListOutput, NoteAsset, NoteAssetInfo, NoteAssetRef, NoteDocument,
-    NoteSummary, ReadAssetChunkInput, ReadAssetChunkOutput, ReadAssetInput, ReadAssetOutput,
-    ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput, ResolvedAsset, StoreAssetInput,
-    StoreAssetOutput, WatchEvent, WatchInput, contract,
+    ListAssetsOutput, ListInput, ListOutput, MoveInput, MoveOutput, NoteAsset, NoteAssetInfo,
+    NoteAssetRef, NoteDocument, NoteSummary, PatchInput, ReadAssetChunkInput, ReadAssetChunkOutput,
+    ReadAssetInput, ReadAssetOutput, ReadInput, ReadOutput, ResolveAssetInput, ResolveAssetOutput,
+    ResolvedAsset, StoreAssetInput, StoreAssetOutput, WatchEvent, WatchInput, contract,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -143,7 +144,8 @@ struct CachedSummary {
     asset_refs: Vec<String>,
 }
 
-type SummaryCache = Arc<std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>>;
+type SummaryMap = BTreeMap<String, Arc<CachedSummary>>;
+type SummaryCache = Arc<std::sync::Mutex<SummaryMap>>;
 
 const UPLOAD_IDLE_TTL: Duration = Duration::from_secs(30 * 60);
 
@@ -282,6 +284,38 @@ impl Handler for Service {
                     let input: EditInput = serde_json::from_value(input)
                         .map_err(|e| HandlerError::from(format!("notes_edit_invalid: {e}")))?;
                     let output = store.edit(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "patch" => {
+                    let input: PatchInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_patch_invalid: {e}")))?;
+                    let output = store.patch(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "moveNote" => {
+                    let input: MoveInput = serde_json::from_value(input)
+                        .map_err(|e| HandlerError::from(format!("notes_move_invalid: {e}")))?;
+                    let output = store.move_note(input).await.map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "createFolder" => {
+                    let input: CreateFolderInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_create_folder_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .create_folder(input)
+                        .await
+                        .map_err(HandlerError::from)?;
+                    encode(output)
+                }
+                "deleteFolder" => {
+                    let input: DeleteFolderInput = serde_json::from_value(input).map_err(|e| {
+                        HandlerError::from(format!("notes_delete_folder_invalid: {e}"))
+                    })?;
+                    let output = store
+                        .delete_folder(input)
+                        .await
+                        .map_err(HandlerError::from)?;
                     encode(output)
                 }
                 "delete" => {
@@ -515,6 +549,170 @@ impl NotesStore {
             });
         }
         Ok(outcome)
+    }
+
+    async fn patch(&self, input: PatchInput) -> Result<EditOutput, String> {
+        validate_id(&input.id)?;
+        if input.old_string.is_empty() {
+            return Err("notes_patch_empty_old_string".into());
+        }
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let id = input.id.clone();
+        let expected = input.expected_revision.clone();
+        let old_str = input.old_string;
+        let new_str = input.new_string;
+        let replace_all = input.replace_all;
+        let outcome = tokio::task::spawn_blocking(move || {
+            let existing = read_sync(&dir, &id)?.note;
+            let Some(current) = existing else {
+                return Ok::<_, String>(EditOutput::NotFound);
+            };
+            if let Some(exp) = expected
+                && exp != current.revision
+            {
+                return Ok(EditOutput::Conflict { current });
+            }
+            let Some(first_pos) = current.content.find(&old_str) else {
+                return Err("notes_patch_not_found: oldString not found in note".into());
+            };
+            let next_start = first_pos
+                + current.content[first_pos..]
+                    .chars()
+                    .next()
+                    .map_or(1, char::len_utf8);
+            if !replace_all && current.content[next_start..].contains(&old_str) {
+                return Err(
+                    "notes_patch_ambiguous: oldString matched multiple times; provide more surrounding context or set replaceAll=true"
+                        .into(),
+                );
+            }
+            let replace_count = if replace_all {
+                current.content.matches(&old_str).count()
+            } else {
+                1
+            };
+            let removed = replace_count
+                .checked_mul(old_str.len())
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            let added = replace_count
+                .checked_mul(new_str.len())
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            let next_len = current
+                .content
+                .len()
+                .checked_sub(removed)
+                .and_then(|base| base.checked_add(added))
+                .ok_or_else(|| "notes_content_too_large".to_owned())?;
+            if next_len > MAX_NOTE_BYTES {
+                return Err("notes_content_too_large".into());
+            }
+            let next_content = if replace_all {
+                current.content.replace(&old_str, &new_str)
+            } else {
+                current.content.replacen(&old_str, &new_str, 1)
+            };
+            let updated = write_note_sync(&dir, &id, &next_content)?;
+            Ok(EditOutput::Updated { note: updated })
+        })
+        .await
+        .map_err(|_| "notes_patch_join_failed".to_owned())??;
+        if let EditOutput::Updated { ref note } = outcome {
+            self.invalidate_summary(&note.id);
+            let _ = self.events.send(WatchEvent::Changed {
+                id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        }
+        Ok(outcome)
+    }
+
+    async fn move_note(&self, input: MoveInput) -> Result<MoveOutput, String> {
+        let src_id = input.id.trim().to_owned();
+        let dst_id = input.target_id.trim().to_owned();
+        validate_id(&src_id)?;
+        validate_id(&dst_id)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let src_clone = src_id.clone();
+        let dst_clone = dst_id.clone();
+        let note = tokio::task::spawn_blocking(move || {
+            let src_path = note_path(&dir, &src_clone);
+            if !src_path.is_file() {
+                return Err(format!("notes_not_found: {src_clone}"));
+            }
+            if src_clone == dst_clone {
+                return read_sync(&dir, &src_clone)?
+                    .note
+                    .ok_or_else(|| format!("notes_not_found: {src_clone}"));
+            }
+            let content =
+                fs::read_to_string(&src_path).map_err(|e| format!("notes_read_failed: {e}"))?;
+            let meta = fs::metadata(&src_path).map_err(|e| format!("notes_stat_failed: {e}"))?;
+            let dst_path = note_path(&dir, &dst_clone);
+            if dst_path.exists() {
+                return Err(format!(
+                    "notes_already_exists: target note `{dst_clone}` already exists"
+                ));
+            }
+            if let Some(parent) = dst_path.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("notes_mkdir_failed: {e}"))?;
+            }
+            fs::rename(&src_path, &dst_path).map_err(|e| format!("notes_move_failed: {e}"))?;
+            let title = extract_title(&content, "Untitled");
+            Ok::<_, String>(NoteDocument {
+                id: dst_clone.clone(),
+                title,
+                uri: note_uri(&dst_clone),
+                revision: revision_of(&content),
+                content,
+                updated_at: mtime_ms(&meta),
+            })
+        })
+        .await
+        .map_err(|_| "notes_move_join_failed".to_owned())??;
+        if src_id != dst_id {
+            self.invalidate_summary(&src_id);
+            self.invalidate_summary(&dst_id);
+            let _ = self.events.send(WatchEvent::Moved {
+                from_id: src_id,
+                to_id: note.id.clone(),
+                revision: note.revision.clone(),
+            });
+        }
+        Ok(MoveOutput { note })
+    }
+
+    async fn create_folder(&self, input: CreateFolderInput) -> Result<CreateFolderOutput, String> {
+        let clean = normalize_folder_path(&input.path)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let path_clone = clean.clone();
+        tokio::task::spawn_blocking(move || {
+            let target = folder_path(&dir, &path_clone);
+            fs::create_dir_all(&target).map_err(|e| format!("notes_mkdir_failed: {e}"))
+        })
+        .await
+        .map_err(|_| "notes_create_folder_join_failed".to_owned())??;
+        Ok(CreateFolderOutput { path: clean })
+    }
+
+    async fn delete_folder(&self, input: DeleteFolderInput) -> Result<DeleteFolderOutput, String> {
+        let clean = normalize_folder_path(&input.path)?;
+        let _guard = self.write_lock.lock().await;
+        let dir = self.notes_dir.clone();
+        let path_clone = clean.clone();
+        let deleted = tokio::task::spawn_blocking(move || {
+            let target = folder_path(&dir, &path_clone);
+            match fs::remove_dir(&target) {
+                Ok(()) => Ok(true),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(err) => Err(format!("notes_folder_not_empty: {err}")),
+            }
+        })
+        .await
+        .map_err(|_| "notes_delete_folder_join_failed".to_owned())??;
+        Ok(DeleteFolderOutput { deleted })
     }
 
     async fn delete(&self, id: &str) -> Result<DeleteOutput, String> {
@@ -915,16 +1113,90 @@ fn ensure_dirs(notes_dir: &Path) -> Result<(), String> {
     fs::create_dir_all(notes_dir.join("assets")).map_err(|e| format!("notes_mkdir_failed: {e}"))
 }
 
-fn validate_id(id: &str) -> Result<(), String> {
-    if id.is_empty()
-        || id.len() > 128
-        || !id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+fn validate_segment(seg: &str) -> Result<(), String> {
+    if seg.is_empty()
+        || seg.len() > 128
+        || seg == "."
+        || seg == ".."
+        || seg.starts_with('.')
+        || seg.ends_with('.')
+        || seg.trim() != seg
+        || seg.chars().any(|c| {
+            matches!(
+                c,
+                '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '\0'
+            ) || c.is_control()
+        })
     {
-        return Err(format!("notes_invalid_id: {id}"));
+        return Err(format!("notes_invalid_path_segment: {seg}"));
+    }
+    // Enforce single plain path component across platforms (blocks Windows drive prefixes).
+    let mut comps = Path::new(seg).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    ) {
+        return Err(format!("notes_invalid_path_segment: {seg}"));
     }
     Ok(())
+}
+
+fn note_uri(id: &str) -> String {
+    let mut out = String::with_capacity(7 + id.len());
+    out.push_str("note://");
+    for ch in id.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '#' => out.push_str("%23"),
+            '?' => out.push_str("%3F"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn validate_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > 512 || id.starts_with('/') || id.ends_with('/') {
+        return Err(format!("notes_invalid_id: {id}"));
+    }
+    let segments: Vec<&str> = id.split('/').collect();
+    if segments.is_empty() || segments.len() > 8 {
+        return Err(format!("notes_invalid_id: {id}"));
+    }
+    // Root directory `assets/` holds managed media; single-segment `assets` (`assets.md`) remains valid.
+    if segments.len() > 1 && segments[0].eq_ignore_ascii_case("assets") {
+        return Err(format!("notes_invalid_id: reserved prefix in {id}"));
+    }
+    for seg in segments {
+        validate_segment(seg).map_err(|_| format!("notes_invalid_id: {id}"))?;
+    }
+    Ok(())
+}
+
+fn normalize_folder_path(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 512 {
+        return Err(format!("notes_invalid_folder: {raw}"));
+    }
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    if segments.len() > 7 {
+        return Err(format!("notes_invalid_folder: {raw}"));
+    }
+    if segments[0].eq_ignore_ascii_case("assets") {
+        return Err(format!("notes_invalid_folder: reserved name {raw}"));
+    }
+    for seg in &segments {
+        validate_segment(seg).map_err(|_| format!("notes_invalid_folder: {raw}"))?;
+    }
+    Ok(segments.join("/"))
+}
+
+fn folder_path(notes_dir: &Path, folder: &str) -> PathBuf {
+    let mut out = notes_dir.to_path_buf();
+    for seg in folder.split('/') {
+        out.push(seg);
+    }
+    out
 }
 
 fn validate_asset_id(id: &str) -> Result<(), String> {
@@ -1000,7 +1272,16 @@ fn mime_for_extension(ext: &str) -> &'static str {
 }
 
 fn note_path(notes_dir: &Path, id: &str) -> PathBuf {
-    notes_dir.join(format!("{id}.md"))
+    let mut out = notes_dir.to_path_buf();
+    let mut parts = id.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        if parts.peek().is_none() {
+            out.push(format!("{seg}.md"));
+        } else {
+            out.push(seg);
+        }
+    }
+    out
 }
 
 fn revision_of(content: &str) -> String {
@@ -1040,7 +1321,7 @@ fn write_note_sync(notes_dir: &Path, id: &str, content: &str) -> Result<NoteDocu
     Ok(NoteDocument {
         id: id.to_owned(),
         title,
-        uri: format!("note://{id}"),
+        uri: note_uri(id),
         content: content.to_owned(),
         revision: revision_of(content),
         updated_at: mtime_ms(&meta),
@@ -1062,7 +1343,7 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
         note: Some(NoteDocument {
             id: id.to_owned(),
             title,
-            uri: format!("note://{id}"),
+            uri: note_uri(id),
             revision: revision_of(&content),
             content,
             updated_at: mtime_ms(&meta),
@@ -1070,16 +1351,42 @@ fn read_sync(notes_dir: &Path, id: &str) -> Result<ReadOutput, String> {
     })
 }
 
-fn scan_summaries_sync(
-    notes_dir: &Path,
-    cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
-) -> Result<BTreeMap<String, Arc<CachedSummary>>, String> {
-    ensure_dirs(notes_dir)?;
-    let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_readdir_failed: {e}"))?;
-    let snapshot = cache.lock().map(|g| g.clone()).unwrap_or_default();
-    let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
+fn scan_dir_recursive(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    snapshot: &BTreeMap<String, Arc<CachedSummary>>,
+    next_cache: &mut BTreeMap<String, Arc<CachedSummary>>,
+    folders: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > 7 {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("notes_readdir_failed: {e}"))?;
     for entry in entries.flatten() {
         let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        if path.is_dir() {
+            if depth == 0 && name.eq_ignore_ascii_case("assets") {
+                continue;
+            }
+            if validate_segment(name).is_err() {
+                continue;
+            }
+            let rel_folder = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            folders.insert(rel_folder.clone());
+            scan_dir_recursive(&path, &rel_folder, depth + 1, snapshot, next_cache, folders)?;
+            continue;
+        }
         if !path.is_file() {
             continue;
         }
@@ -1089,10 +1396,15 @@ fn scan_summaries_sync(
         if ext != "md" {
             continue;
         }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if validate_id(id).is_err() {
+        let id = if prefix.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{prefix}/{stem}")
+        };
+        if validate_id(&id).is_err() {
             continue;
         }
         let Ok(fs_meta) = fs::metadata(&path) else {
@@ -1100,7 +1412,7 @@ fn scan_summaries_sync(
         };
         let modified = fs_meta.modified().ok();
         let len = fs_meta.len();
-        let cached = match snapshot.get(id) {
+        let cached = match snapshot.get(&id) {
             Some(hit) if hit.modified == modified && hit.len == len => Arc::clone(hit),
             _ => {
                 let Ok(content) = fs::read_to_string(&path) else {
@@ -1109,7 +1421,8 @@ fn scan_summaries_sync(
                 let parsed = parse_frontmatter(&content);
                 let title = extract_title(&content, "Untitled");
                 let search_haystack = format!(
-                    "{}\n{}\n{}",
+                    "{}\n{}\n{}\n{}",
+                    id.to_lowercase(),
                     title.to_lowercase(),
                     parsed.tags.join(" ").to_lowercase(),
                     content.to_lowercase()
@@ -1119,9 +1432,9 @@ fn scan_summaries_sync(
                     modified,
                     len,
                     summary: NoteSummary {
-                        id: id.to_owned(),
+                        id: id.clone(),
                         title,
-                        uri: format!("note://{id}"),
+                        uri: note_uri(&id),
                         status: parsed.status,
                         tags: parsed.tags,
                         priority: parsed.priority,
@@ -1134,12 +1447,24 @@ fn scan_summaries_sync(
                 })
             }
         };
-        next_cache.insert(id.to_owned(), cached);
+        next_cache.insert(id, cached);
     }
+    Ok(())
+}
+
+fn scan_summaries_sync(
+    notes_dir: &Path,
+    cache: &std::sync::Mutex<SummaryMap>,
+) -> Result<(SummaryMap, Vec<String>), String> {
+    ensure_dirs(notes_dir)?;
+    let snapshot = cache.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut next_cache: BTreeMap<String, Arc<CachedSummary>> = BTreeMap::new();
+    let mut folders = BTreeSet::new();
+    scan_dir_recursive(notes_dir, "", 0, &snapshot, &mut next_cache, &mut folders)?;
     if let Ok(mut guard) = cache.lock() {
         *guard = next_cache.clone();
     }
-    Ok(next_cache)
+    Ok((next_cache, folders.into_iter().collect()))
 }
 
 fn list_sync(
@@ -1147,7 +1472,7 @@ fn list_sync(
     cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
     query: Option<&str>,
 ) -> Result<ListOutput, String> {
-    let summaries = scan_summaries_sync(notes_dir, cache)?;
+    let (summaries, folders) = scan_summaries_sync(notes_dir, cache)?;
     let mut notes: Vec<NoteSummary> = summaries
         .values()
         .filter(|cached| match query {
@@ -1163,6 +1488,7 @@ fn list_sync(
     });
     Ok(ListOutput {
         notes,
+        folders,
         root_id: None,
     })
 }
@@ -1189,7 +1515,7 @@ fn list_assets_sync(
     notes_dir: &Path,
     cache: &std::sync::Mutex<BTreeMap<String, Arc<CachedSummary>>>,
 ) -> Result<ListAssetsOutput, String> {
-    let summaries = scan_summaries_sync(notes_dir, cache)?;
+    let (summaries, _) = scan_summaries_sync(notes_dir, cache)?;
     let mut refs_by_asset: BTreeMap<String, Vec<NoteAssetRef>> = BTreeMap::new();
     for cached in summaries.values() {
         for asset_id in &cached.asset_refs {
@@ -1280,14 +1606,41 @@ fn list_assets_sync(
 /// Strict reference scan used before destructive unreferenced-only deletion.
 /// Unlike `scan_summaries_sync`, any unreadable directory entry or `.md` file
 /// aborts with an error rather than treating unreadable notes as zero references.
-fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<String>, String> {
-    ensure_dirs(notes_dir)?;
-    let entries = fs::read_dir(notes_dir).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
-    let mut referenced = BTreeSet::new();
+fn collect_referenced_asset_ids_strict_dir(
+    dir: &Path,
+    prefix: &str,
+    depth: usize,
+    referenced: &mut BTreeSet<String>,
+) -> Result<(), String> {
+    if depth > 7 {
+        return Ok(());
+    }
+    let entries = fs::read_dir(dir).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
     for entry_res in entries {
         let entry = entry_res.map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
         let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
         let meta = fs::metadata(&path).map_err(|e| format!("notes_asset_scan_failed: {e}"))?;
+        if meta.is_dir() {
+            if depth == 0 && name.eq_ignore_ascii_case("assets") {
+                continue;
+            }
+            if validate_segment(name).is_err() {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                name.to_owned()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            collect_referenced_asset_ids_strict_dir(&path, &rel, depth + 1, referenced)?;
+            continue;
+        }
         if !meta.is_file() {
             continue;
         }
@@ -1297,10 +1650,15 @@ fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<Stri
         if ext != "md" {
             continue;
         }
-        let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
             continue;
         };
-        if validate_id(id).is_err() {
+        let id = if prefix.is_empty() {
+            stem.to_owned()
+        } else {
+            format!("{prefix}/{stem}")
+        };
+        if validate_id(&id).is_err() {
             continue;
         }
         let content =
@@ -1309,6 +1667,13 @@ fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<Stri
             referenced.insert(asset_id);
         }
     }
+    Ok(())
+}
+
+fn collect_referenced_asset_ids_strict(notes_dir: &Path) -> Result<BTreeSet<String>, String> {
+    ensure_dirs(notes_dir)?;
+    let mut referenced = BTreeSet::new();
+    collect_referenced_asset_ids_strict_dir(notes_dir, "", 0, &mut referenced)?;
     Ok(referenced)
 }
 

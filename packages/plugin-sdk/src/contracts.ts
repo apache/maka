@@ -95293,6 +95293,34 @@ export const contracts: {
           },
           resources: {},
         },
+        createFolder: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+            },
+            required: ['path'],
+            title: 'NotesCreateFolderInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+            },
+            required: ['path'],
+            title: 'NotesCreateFolderOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
         delete: {
           mode: 'mutation',
           input: {
@@ -95360,6 +95388,34 @@ export const contracts: {
             },
             required: ['deletedIds', 'reclaimedBytes'],
             title: 'NotesDeleteAssetsOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        deleteFolder: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+            },
+            required: ['path'],
+            title: 'NotesDeleteFolderInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              deleted: {
+                type: 'boolean',
+              },
+            },
+            required: ['deleted'],
+            title: 'NotesDeleteFolderOutput',
             $schema: 'https://json-schema.org/draft/2020-12/schema',
           },
           resources: {},
@@ -95570,6 +95626,13 @@ export const contracts: {
                   $ref: '#/$defs/NoteSummary',
                 },
               },
+              folders: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
               rootId: {
                 type: ['string', 'null'],
               },
@@ -95715,6 +95778,170 @@ export const contracts: {
                   },
                 },
                 required: ['id', 'title'],
+              },
+            },
+          },
+          resources: {},
+        },
+        moveNote: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              targetId: {
+                type: 'string',
+              },
+            },
+            required: ['id', 'targetId'],
+            title: 'NotesMoveInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              note: {
+                $ref: '#/$defs/NoteDocument',
+              },
+            },
+            required: ['note'],
+            title: 'NotesMoveOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        patch: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              oldString: {
+                type: 'string',
+              },
+              newString: {
+                type: 'string',
+              },
+              replaceAll: {
+                type: 'boolean',
+                default: false,
+              },
+              expectedRevision: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            required: ['id', 'oldString', 'newString'],
+            title: 'NotesPatchInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'updated',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'note'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                  current: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'current'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            title: 'NotesEditOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
               },
             },
           },
@@ -96050,6 +96277,26 @@ export const contracts: {
                   },
                 },
                 required: ['kind', 'id'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'moved',
+                  },
+                  fromId: {
+                    type: 'string',
+                  },
+                  toId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'fromId', 'toId', 'revision'],
               },
             ],
             title: 'NotesWatchEvent',

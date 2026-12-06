@@ -88,8 +88,10 @@ import {
   type WorkspaceMarkdownFileTarget,
 } from './noteSession.ts';
 import {
+  formatNoteUri,
   invalidateWorkspaceMarkdownCache,
   listWorkspaceMarkdownFiles,
+  parseNoteUri,
   VIDEO_ASSET_EXT_RE,
   type CollectionDocSummary,
   type PersonalNotesStore,
@@ -467,7 +469,7 @@ export function NotesStageView(props: {
           ? `file://${workspaceTarget()!.title}`
           : undefined
         : activePersonalId()
-          ? `note://${activePersonalId()!}`
+          ? formatNoteUri(activePersonalId()!)
           : undefined;
     stageProps.stage.publishActiveContext({
       kind: 'note',
@@ -487,8 +489,8 @@ export function NotesStageView(props: {
     backend: {
       vault: () => store.vault(),
       readPersonal: (id) => store.readNote(id),
-      createPersonal: async (title, content) => {
-        const created = await store.createNote(title, content);
+      createPersonal: async (title, content, folder) => {
+        const created = await store.createNote(title, content, folder);
         return {
           id: created.id,
           content: created.content ?? content,
@@ -667,11 +669,35 @@ export function NotesStageView(props: {
   const loadWorkspaceFile = async (target: WorkspaceMarkdownFileTarget) =>
     docSession.openWorkspace(target);
   const openPersonalNote = async (id?: string) => docSession.openPersonal(id);
-  const createNewPersonalNote = async (title = tr('Untitled')) => {
+  const createNewPersonalNote = async (title = tr('Untitled'), folder?: string) => {
     switcherOpen.set(false);
-    const ok = await docSession.createPersonal(title);
+    const ok = await docSession.createPersonal(title, folder);
     if (ok && alive) {
       editor.focus();
+    }
+  };
+
+  const handleCreateFolder = async (path: string) => {
+    try {
+      await store.createFolder(path);
+    } catch (reason) {
+      if (alive) {
+        docSession.setError(
+          reason instanceof Error ? reason.message : tr('Unable to create folder.'),
+        );
+      }
+    }
+  };
+
+  const handleDeleteFolder = async (path: string) => {
+    try {
+      await store.deleteFolder(path);
+    } catch (reason) {
+      if (alive) {
+        docSession.setError(
+          reason instanceof Error ? reason.message : tr('Unable to delete folder.'),
+        );
+      }
     }
   };
 
@@ -962,6 +988,8 @@ export function NotesStageView(props: {
   const stopHostWatch = store.onWatch((event) => {
     if (event.kind === 'changed') {
       docSession.handlePersonalWatchChanged(event.id, event.revision);
+    } else if (event.kind === 'moved') {
+      docSession.handlePersonalWatchMoved(event.fromId, event.toId, event.revision);
     } else if (event.kind === 'deleted') {
       docSession.handlePersonalWatchDeleted(event.id);
     }
@@ -985,7 +1013,7 @@ export function NotesStageView(props: {
       if (params && 'kind' in params && params.kind === 'file') {
         void loadWorkspaceFile(params.fileTarget as WorkspaceMarkdownFileTarget);
       } else if (params && 'uri' in params && params.uri.startsWith('note://')) {
-        const id = params.uri.slice('note://'.length).split('#')[0];
+        const id = parseNoteUri(params.uri);
         void openPersonalNote(id || undefined);
       } else if (params && 'kind' in params && params.kind === 'personal') {
         void openPersonalNote(params.noteId);
@@ -1000,9 +1028,11 @@ export function NotesStageView(props: {
     const needsList =
       switcherOpen() || linksPopoverOpen() || stageProps.fullscreen() || wikiQuery() !== null;
     if (!sid || !needsList) return;
-    void listWorkspaceMarkdownFiles(host, sid).then((files) => {
-      if (alive) workspaceDocs.set(files);
-    });
+    void listWorkspaceMarkdownFiles(host, sid)
+      .then((files) => {
+        if (alive) workspaceDocs.set(files);
+      })
+      .catch(() => undefined);
   });
 
   cleanup(
@@ -1485,6 +1515,7 @@ export function NotesStageView(props: {
         <If when={stageProps.fullscreen() && sidebarOpen()}>
           <NotesFullscreenSidebar
             notes={store.notes}
+            folders={store.folders}
             workspaceDocs={workspaceDocs}
             outline={outline}
             outgoingLinks={currentOutgoingLinks}
@@ -1493,7 +1524,9 @@ export function NotesStageView(props: {
             isWorkspaceSelected={(label) =>
               docMode() === 'workspace' && workspaceTarget()?.title === label
             }
-            onCreateNew={() => void createNewPersonalNote()}
+            onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
+            onCreateFolder={handleCreateFolder}
+            onDeleteFolder={handleDeleteFolder}
             onOpenPersonal={(id) => {
               switcherOpen.set(false);
               void openPersonalNote(id);
@@ -1898,12 +1931,15 @@ export function NotesStageView(props: {
             <Scroll style={{ maxHeight: 340 }}>
               <NotesDocList
                 notes={store.notes}
+                folders={store.folders}
                 workspaceDocs={workspaceDocs}
                 isPersonalSelected={(id) => docMode() === 'personal' && activePersonalId() === id}
                 isWorkspaceSelected={(label) =>
                   docMode() === 'workspace' && workspaceTarget()?.title === label
                 }
-                onCreateNew={() => void createNewPersonalNote()}
+                onCreateNew={(folder) => void createNewPersonalNote(tr('Untitled'), folder)}
+                onCreateFolder={handleCreateFolder}
+                onDeleteFolder={handleDeleteFolder}
                 onOpenPersonal={(id) => {
                   switcherOpen.set(false);
                   void openPersonalNote(id);

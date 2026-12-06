@@ -102,12 +102,27 @@ function unwrapMutationReply<T>(attempt: { reply: unknown }): T {
  */
 export const VIDEO_ASSET_EXT_RE = /\.(mp4|m4v|mov|webm|mkv|ogv)(\?.*)?$/i;
 
+export function formatNoteUri(id: string): string {
+  return `note://${id.replace(/%/g, '%25').replace(/#/g, '%23').replace(/\?/g, '%3F')}`;
+}
+
+export function parseNoteUri(uri: string): string {
+  if (!uri.startsWith('note://')) return '';
+  const body = uri.slice('note://'.length).split('#')[0]?.split('?')[0] ?? '';
+  try {
+    return decodeURIComponent(body);
+  } catch {
+    return body;
+  }
+}
+
 // Keyed by authoritative Host rootId so drafts & remembered tabs survive Root switches
 // on Web while remaining strictly isolated across distinct Roots.
 const draftVaultsByRoot = new Map<string, DraftVault>();
 
 export function createPersonalNotesStore(host: Host) {
   const notes = signal<readonly PersonalNote[]>([]);
+  const folders = signal<readonly string[]>([]);
   const loaded = signal(false);
   const contentCache = new Map<string, { revision: string; content: string }>();
   const assetDataUriCache = new Map<string, string>();
@@ -144,6 +159,7 @@ export function createPersonalNotesStore(host: Host) {
         );
       });
       notes.set(list);
+      folders.set([...(res?.folders ?? [])].sort());
       loaded.set(true);
       return list;
     } catch {
@@ -164,6 +180,15 @@ export function createPersonalNotesStore(host: Host) {
           if (!event) break;
           if (event.kind === 'deleted') {
             contentCache.delete(event.id);
+          } else if (event.kind === 'moved') {
+            activeVault.migratePersonalId(event.fromId, event.toId);
+            const prev = contentCache.get(event.fromId);
+            contentCache.delete(event.fromId);
+            if (prev && prev.revision === event.revision) {
+              contentCache.set(event.toId, prev);
+            } else {
+              contentCache.delete(event.toId);
+            }
           } else if (event.kind === 'changed') {
             const cached = contentCache.get(event.id);
             if (cached && cached.revision !== event.revision) {
@@ -212,8 +237,17 @@ export function createPersonalNotesStore(host: Host) {
     return doc;
   };
 
-  const createNote = async (title = 'Untitled', content?: string): Promise<PersonalNote> => {
+  const createNote = async (
+    title = 'Untitled',
+    content?: string,
+    folder?: string,
+  ): Promise<PersonalNote> => {
+    const cleanFolder = folder?.trim().replace(/^\/+|\/+$/g, '');
+    const id = cleanFolder
+      ? `${cleanFolder}/n-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`
+      : undefined;
     const attempt = await host.settingsMutation('notes', 'create', {
+      ...(id ? { id } : {}),
       title,
       ...(content !== undefined ? { content } : {}),
     });
@@ -223,7 +257,45 @@ export function createPersonalNotesStore(host: Host) {
     contentCache.set(doc.id, { revision: doc.revision, content: doc.content });
     const created = docToPersonal(doc);
     notes.set([created, ...notes().filter((n) => n.id !== doc.id)]);
+    if (cleanFolder && !folders().includes(cleanFolder)) {
+      folders.set([...folders(), cleanFolder].sort());
+    }
     return created;
+  };
+
+  const createFolder = async (path: string): Promise<string> => {
+    const attempt = await host.settingsMutation('notes', 'createFolder', { path });
+    const out = unwrapMutationReply<ServiceMethods['notes']['createFolder']['output']>(attempt);
+    if (!out?.path) throw new Error('Unable to create note folder on Host.');
+    const next = new Set(folders());
+    const parts = out.path.split('/');
+    for (let i = 1; i <= parts.length; i += 1) {
+      next.add(parts.slice(0, i).join('/'));
+    }
+    folders.set([...next].sort());
+    return out.path;
+  };
+
+  const deleteFolder = async (path: string): Promise<boolean> => {
+    const attempt = await host.settingsMutation('notes', 'deleteFolder', { path });
+    const out = unwrapMutationReply<ServiceMethods['notes']['deleteFolder']['output']>(attempt);
+    if (out?.deleted) {
+      folders.set(folders().filter((f) => f !== path));
+      return true;
+    }
+    return false;
+  };
+
+  const moveNote = async (id: string, targetId: string): Promise<PersonalNote> => {
+    const attempt = await host.settingsMutation('notes', 'moveNote', { id, targetId });
+    const out = unwrapMutationReply<ServiceMethods['notes']['moveNote']['output']>(attempt);
+    if (!out?.note) throw new Error('Unable to move note on Host.');
+    contentCache.delete(id);
+    contentCache.set(out.note.id, { revision: out.note.revision, content: out.note.content });
+    const moved = docToPersonal(out.note);
+    notes.set([moved, ...notes().filter((n) => n.id !== id && n.id !== moved.id)]);
+    void refresh();
+    return moved;
   };
 
   const editNote = async (
@@ -505,12 +577,16 @@ export function createPersonalNotesStore(host: Host) {
 
   return {
     notes,
+    folders,
     loaded,
     ready,
     refresh,
     onWatch,
     readNote,
     createNote,
+    createFolder,
+    deleteFolder,
+    moveNote,
     editNote,
     deleteNote,
     storeAsset,
@@ -552,68 +628,92 @@ export function invalidateWorkspaceMarkdownCache(sessionId?: string | null) {
   else workspaceMarkdownCache.clear();
 }
 
-async function listDirectoryOnce(
+function titleFromMarkdownPath(label: string): string {
+  const filename = label.split(/[\\/]/).at(-1) || label;
+  return filename.replace(MD_EXT_RE, '') || filename;
+}
+
+/**
+ * Stream the entire workspace's Markdown files via `agent.fileCandidates`
+ * (which already respects `.gitignore` and streams every batch without capping
+ * directory depth or file count). Titles derive instantaneously from filenames
+ * so large monorepos index in milliseconds without opening every file.
+ */
+const SKIPPED_WORKSPACE_DIRS = new Set(['.git']);
+const WORKSPACE_WALK_CONCURRENCY = 6;
+const WORKSPACE_META_CONCURRENCY = 8;
+
+async function listDirectoryAll(
   host: Host,
   sessionId: string,
   directory: WorkspacePath | null,
 ): Promise<AgentFileEntry[]> {
-  let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
+  const out: AgentFileEntry[] = [];
+  const sub = await host.subscribe('agent', 'fileCandidates', {
+    target: { kind: 'session', sessionId },
+    directory,
+    query: '',
+  });
   try {
-    sub = await host.subscribe('agent', 'fileCandidates', {
-      target: { kind: 'session', sessionId },
-      directory,
-      query: '',
-    });
-    const next = await sub.next();
-    return ((next?.entries ?? []) as AgentFileEntry[]) || [];
-  } catch {
-    return [];
+    while (true) {
+      const batch = await sub.next();
+      if (!batch) break;
+      const entries = (batch.entries ?? []) as AgentFileEntry[];
+      for (const entry of entries) out.push(entry);
+    }
   } finally {
-    void sub?.close().catch(() => undefined);
+    void sub.close().catch(() => undefined);
   }
+  return out;
+}
+
+function shouldDescendWorkspaceDir(label: string): boolean {
+  const leaf = label.split(/[\\/]/).at(-1) ?? label;
+  if (!leaf) return false;
+  // Defer gitignore/exclusion filtering to Host's fileCandidates stream; only guard .git.
+  return !SKIPPED_WORKSPACE_DIRS.has(leaf);
 }
 
 async function scanWorkspaceMarkdownFiles(
   host: Host,
   sessionId: string,
 ): Promise<WorkspaceMarkdownFile[]> {
-  const seen = new Map<string, WorkspacePath>();
-  const rootEntries = await listDirectoryOnce(host, sessionId, null);
-  const dirsToScan: WorkspacePath[] = [];
-  for (const entry of rootEntries) {
-    const label = host.pathLabel(entry.path);
-    if (entry.kind === 'file' && MD_EXT_RE.test(label)) {
-      seen.set(label, entry.path);
-    } else if (
-      entry.kind === 'directory' &&
-      !label.startsWith('.') &&
-      label !== 'node_modules' &&
-      label !== 'target'
-    ) {
-      dirsToScan.push(entry.path);
-    } else if (entry.kind === 'directory' && label === '.maka') {
-      dirsToScan.push(entry.path);
-    }
-  }
+  const seenFiles = new Map<string, WorkspacePath>();
+  const visitedDirs = new Set<string>(['']);
+  const queue: (WorkspacePath | null)[] = [null];
+  let queueIdx = 0;
 
-  const nestedBatches = await Promise.all(
-    dirsToScan.slice(0, 10).map((dir) => listDirectoryOnce(host, sessionId, dir)),
-  );
-  for (const entries of nestedBatches) {
-    for (const entry of entries) {
-      const label = host.pathLabel(entry.path);
-      if (entry.kind === 'file' && MD_EXT_RE.test(label)) {
-        seen.set(label, entry.path);
+  while (queueIdx < queue.length) {
+    const wave = queue.slice(queueIdx, queueIdx + WORKSPACE_WALK_CONCURRENCY);
+    queueIdx += wave.length;
+    const batches = await Promise.all(wave.map((dir) => listDirectoryAll(host, sessionId, dir)));
+    for (const entries of batches) {
+      for (const entry of entries) {
+        const label = host.pathLabel(entry.path);
+        if (entry.kind === 'file') {
+          if (MD_EXT_RE.test(label) && !seenFiles.has(label)) {
+            seenFiles.set(label, entry.path);
+          }
+        } else if (
+          entry.kind === 'directory' &&
+          !visitedDirs.has(label) &&
+          shouldDescendWorkspaceDir(label)
+        ) {
+          visitedDirs.add(label);
+          queue.push(entry.path);
+        }
       }
     }
   }
 
-  const results: WorkspaceMarkdownFile[] = [];
-  const entriesList = [...seen.entries()].slice(0, 30);
-
-  await Promise.all(
-    entriesList.map(async ([label, path]) => {
-      let title = label.split('/').at(-1) || label;
+  const fileList = [...seenFiles.entries()];
+  const results: WorkspaceMarkdownFile[] = new Array(fileList.length);
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < fileList.length) {
+      const i = cursor++;
+      const [label, path] = fileList[i]!;
+      let title = titleFromMarkdownPath(label);
       let meta: NoteFrontmatterMeta = { status: 'todo', tags: [] };
       let links: string[] = [];
       try {
@@ -630,12 +730,14 @@ async function scanWorkspaceMarkdownFiles(
           await sub.close().catch(() => undefined);
         }
       } catch {
-        // Keep filename fallback if unreadable.
+        // Keep filename fallback if an individual file is unreadable.
       }
-      results.push({ path, label, title, meta, links });
-    }),
+      results[i] = { path, label, title, meta, links };
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(WORKSPACE_META_CONCURRENCY, fileList.length) }, () => worker()),
   );
-
   return results.sort((a, b) => a.label.localeCompare(b.label));
 }
 
@@ -657,16 +759,19 @@ export async function listWorkspaceMarkdownFiles(
   } else if (entry?.inflight) {
     files = await entry.inflight;
   } else {
-    const inflight = scanWorkspaceMarkdownFiles(host, sessionId);
+    const inflight = scanWorkspaceMarkdownFiles(host, sessionId).then(
+      (scanned) => {
+        workspaceMarkdownCache.set(sessionId, { fetchedAt: Date.now(), files: scanned });
+        return scanned;
+      },
+      (err) => {
+        workspaceMarkdownCache.delete(sessionId);
+        throw err;
+      },
+    );
     entry = { fetchedAt: now, files: entry?.files ?? [], inflight };
     workspaceMarkdownCache.set(sessionId, entry);
-    try {
-      files = await inflight;
-      workspaceMarkdownCache.set(sessionId, { fetchedAt: Date.now(), files });
-    } catch {
-      workspaceMarkdownCache.delete(sessionId);
-      files = [];
-    }
+    files = await inflight;
   }
 
   const q = query.trim().toLowerCase();

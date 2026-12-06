@@ -48,7 +48,12 @@ import {
   sheetStyle,
   stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
-import type { NoteAssetInfo, NotesListAssetsOutput, PersonalNotesStore } from './store';
+import {
+  formatNoteUri,
+  type NoteAssetInfo,
+  type NotesListAssetsOutput,
+  type PersonalNotesStore,
+} from './store';
 
 type AssetFilter = 'all' | 'unlinked' | 'images' | 'videos' | 'other';
 
@@ -541,7 +546,7 @@ export function NotesStorageView(props: {
                                 <Button
                                   focusStyle={quietFocusStyle()}
                                   onPress={() => {
-                                    props.input.openStageUri?.(`note://${ref().id}`);
+                                    props.input.openStageUri?.(formatNoteUri(ref().id));
                                   }}
                                   style={{
                                     paddingHorizontal: 8,

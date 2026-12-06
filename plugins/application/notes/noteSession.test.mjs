@@ -20,7 +20,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { splitFrontmatter } from './ui/markdownCodec.ts';
-import { createDraftVault, createNotesDocSession } from './ui/noteSession.ts';
+import { createDraftVault, createNotesDocSession, docKeyOf } from './ui/noteSession.ts';
 
 function deferred() {
   let resolve;
@@ -603,4 +603,42 @@ test('out-of-order external updates (slow r2 then fast r3 or revert back to r1) 
   await new Promise((r) => setTimeout(r, 0));
   assert.equal(h2.editor.body, '# External r3');
   assert.equal(h2.session.current?.version, 'rA3');
+});
+
+test('DraftVault migration forwards exact pre-move save clear without affecting reused note IDs', () => {
+  const vault = createDraftVault();
+  const keyA = docKeyOf({ kind: 'personal', id: 'a' });
+  const keyArchA = docKeyOf({ kind: 'personal', id: 'archive/a' });
+
+  // 1. Late save reply for the exact pre-move editVersion clears the migrated draft at archive/a.
+  const v1 = vault.nextVersion();
+  vault.save(keyA, {
+    target: { kind: 'personal', id: 'a' },
+    text: '# Saved before move',
+    baseVersion: 'r1',
+    editVersion: v1,
+    saveKind: 'dirty',
+    error: null,
+  });
+  vault.migratePersonalId('a', 'archive/a');
+  assert.equal(vault.get(keyArchA)?.text, '# Saved before move');
+  vault.clear(keyA, v1);
+  assert.equal(vault.get(keyArchA), undefined);
+
+  // 2. Reusing old ID "a" for a new note with a newer editVersion must NOT clear archive/a's draft.
+  const v2 = vault.nextVersion();
+  vault.save(keyA, {
+    target: { kind: 'personal', id: 'a' },
+    text: '# Conflicted draft on A',
+    baseVersion: 'r2',
+    editVersion: v2,
+    saveKind: 'conflict',
+    error: null,
+  });
+  vault.migratePersonalId('a', 'archive/a');
+  assert.equal(vault.get(keyArchA)?.text, '# Conflicted draft on A');
+
+  const vNewA = vault.nextVersion();
+  vault.clear(keyA, vNewA);
+  assert.equal(vault.get(keyArchA)?.text, '# Conflicted draft on A');
 });
