@@ -682,6 +682,37 @@ test('buildNoteExportHtml handles unclosed $$, single-escaped query URLs, and sa
     },
   });
   assert.deepEqual(matrixSeen, ['\\begin{pmatrix}a&b\\\\c&d\\end{pmatrix}']);
+
+  // Default dollar-delimited makaMath inside a list item serializes as a standard math fence so reopen preserves it
+  const listDollarMathDoc = {
+    type: 'doc',
+    content: [
+      {
+        type: 'bulletList',
+        content: [
+          {
+            type: 'listItem',
+            content: [
+              { type: 'paragraph', content: [{ type: 'text', text: 'First' }] },
+              { type: 'makaMath', attrs: { source: 'E = mc^2', delimiter: 'dollar' } },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(
+    serializeDocToMarkdown(listDollarMathDoc),
+    '- First\n  ```math\n  E = mc^2\n  ```\n',
+  );
+
+  // Deeply nested lists (14 levels) never silently drop content past the recursion depth cap
+  const deepListMd = Array.from(
+    { length: 14 },
+    (_, idx) => `${'  '.repeat(idx)}- Level ${idx + 1}`,
+  ).join('\n');
+  const deepHtml = buildNoteExportHtml({ markdown: deepListMd });
+  assert.ok(deepHtml.includes('Level 14'), deepHtml);
   assert.ok(inlineHtml.includes('<em>italics</em>'), inlineHtml);
 
   assert.ok(html.includes('<h1>Technical Spec</h1>'));

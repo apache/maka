@@ -460,6 +460,18 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
         continue;
       }
 
+      const renderContinuation = (cont: string[]): string => {
+        if (cont.length === 0) return '';
+        if (depth < 12) return renderBlockLines(cont, depth + 1);
+        return cont
+          .filter((l) => l.trim().length > 0)
+          .map(
+            (l) =>
+              `<p>${renderInlineMarkdown(l.trim(), assets, options.renderMathSvg, options.onImageAssetUri)}</p>`,
+          )
+          .join('');
+      };
+
       // Unordered or task list
       const ulStart = line.match(/^( {0,3})([-*+])( +)(.*)$/);
       if (ulStart) {
@@ -470,7 +482,7 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
           const minIndent = itemMatch[1]!.length + itemMatch[2]!.length + itemMatch[3]!.length;
           const rawItem = itemMatch[4]!;
           const { cont, nextIdx } = collectListContinuation(lines, i + 1, minIndent);
-          const contHtml = cont.length > 0 && depth < 12 ? renderBlockLines(cont, depth + 1) : '';
+          const contHtml = renderContinuation(cont);
           const task = rawItem.match(/^\[([ xX])\]\s+(.*)$/);
           if (task) {
             const checked = task[1]!.toLowerCase() === 'x';
@@ -506,7 +518,7 @@ export function buildNoteExportHtml(options: NoteExportOptions): string {
           const minIndent = itemMatch[1]!.length + itemMatch[2]!.length + 1 + itemMatch[3]!.length;
           const rawItem = itemMatch[4]!;
           const { cont, nextIdx } = collectListContinuation(lines, i + 1, minIndent);
-          const contHtml = cont.length > 0 && depth < 12 ? renderBlockLines(cont, depth + 1) : '';
+          const contHtml = renderContinuation(cont);
           items.push(
             `<li>${renderInlineMarkdown(rawItem, assets, options.renderMathSvg, options.onImageAssetUri)}${contHtml}</li>`,
           );

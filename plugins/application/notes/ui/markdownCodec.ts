@@ -829,7 +829,7 @@ function serializeTable(node: RichDocNode): string {
   return [padRow(matrix[0] ?? []), sep, ...matrix.slice(1).map(padRow)].join('\n');
 }
 
-function serializeBlock(node: RichDocNode, indent = ''): string {
+function serializeBlock(node: RichDocNode, indent = '', inContainer = false): string {
   switch (node.type) {
     case 'paragraph':
       return `${indent}${serializeInline(node.content)}`;
@@ -847,14 +847,17 @@ function serializeBlock(node: RichDocNode, indent = ''): string {
               .split('\n')
               .map((line) => (line.length > 0 ? `${indent}${line}` : ''))
               .join('\n');
-      if (lang === 'maka-math-dollar') {
-        return `${indent}$$\n${indentLines(raw.trim())}\n${indent}$$`;
+      if (lang === 'maka-math-dollar' && !inContainer && indent.length === 0) {
+        return `$$\n${raw.trim()}\n$$`;
       }
+      const effectiveLang = lang === 'maka-math-dollar' ? 'math' : lang;
       const fence = raw.includes('```') ? '````' : '```';
-      return `${indent}${fence}${lang}\n${indentLines(raw)}\n${indent}${fence}`;
+      return `${indent}${fence}${effectiveLang}\n${indentLines(raw)}\n${indent}${fence}`;
     }
     case 'blockquote': {
-      const inner = (node.content ?? []).map((child) => serializeBlock(child)).join('\n\n');
+      const inner = (node.content ?? [])
+        .map((child) => serializeBlock(child, '', true))
+        .join('\n\n');
       return inner
         .split('\n')
         .map((line) => `${indent}> ${line}`)
