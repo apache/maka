@@ -18,9 +18,9 @@
  */
 
 import * as sdk from '../../../packages/plugin-sdk/src/index.js';
-import { localizedTitle, native, one } from '../../shared/package.js';
+import { localizePackage, localizedTitle, native, one } from '../../shared/package.js';
 
-export default {
+export default localizePackage({
   schemaVersion: 1,
   id: 'maka.notes',
   displayName: 'Notes',
@@ -55,9 +55,9 @@ export default {
         'open-notes': {
           kind: 'command',
           title: localizedTitle('Notes'),
-          description: { fallback: 'Open live notes in the right stage' },
+          description: localizedTitle('Open live notes in the right stage'),
         },
       },
     },
   },
-};
+});

@@ -30,6 +30,7 @@ import {
 } from 'nsh';
 import { Input, type RichNodeViewProps } from 'nsh/base';
 import { Icon } from '../../../../../products/maka/workbench/app/Icon';
+import { tr } from '../../../../../products/maka/workbench/app/locale';
 import {
   Button,
   C,
@@ -245,7 +246,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
           mode,
           time,
           undefined,
-          mode === 'preview' ? 'Frame capture is unavailable on this surface.' : undefined,
+          mode === 'preview' ? tr('Frame capture is unavailable on this surface.') : undefined,
         );
         return;
       }
@@ -258,7 +259,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
       const timer = setTimeout(() => {
         if (pendingCapture?.request !== request) return;
         pendingCapture = null;
-        finishCapture(mode, time, undefined, 'Timed out waiting for video frame.');
+        finishCapture(mode, time, undefined, tr('Timed out waiting for video frame.'));
       }, CAPTURE_TIMEOUT_MS);
       pendingCapture = { request, time, mode, timer };
       // Omit `time` so every platform captures the exact currently displayed frame
@@ -317,11 +318,11 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 value={urlDraft()}
                 onChange={({ value }) => urlDraft.set(value)}
                 onSubmit={commitSrc}
-                placeholder="Video URL or local file path…"
+                placeholder={tr('Video URL or local file path…')}
                 style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
               />
               <Button
-                accessibilityLabel="Embed video"
+                accessibilityLabel={tr('Embed video')}
                 onPress={commitSrc}
                 style={{
                   height: 28,
@@ -334,11 +335,11 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 <Text
                   style={{ ...captionTextStyle, color: C.text, fontWeight: fontWeights.medium }}
                 >
-                  Embed
+                  {tr('Embed')}
                 </Text>
               </Button>
               <Button
-                accessibilityLabel="Remove block"
+                accessibilityLabel={tr('Remove block')}
                 onPress={() => props.deleteNode()}
                 style={{
                   width: 28,
@@ -389,7 +390,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 onError={(e) => {
                   const msg = (e as { message?: string } | undefined)?.message;
                   loadError.set(
-                    typeof msg === 'string' && msg.trim() ? msg.trim() : 'Unable to load video',
+                    typeof msg === 'string' && msg.trim() ? msg.trim() : tr('Unable to load video'),
                   );
                 }}
               />
@@ -441,7 +442,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               }}
             >
               <Button
-                accessibilityLabel={paused() ? 'Play' : 'Pause'}
+                accessibilityLabel={paused() ? tr('Play') : tr('Pause')}
                 onPress={() => paused.set(!paused())}
                 style={{
                   width: 26,
@@ -461,7 +462,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               </Text>
 
               <Button
-                accessibilityLabel="Playback rate"
+                accessibilityLabel={tr('Playback rate')}
                 onPress={cycleRate}
                 style={{
                   height: 24,
@@ -474,7 +475,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               </Button>
 
               <Button
-                accessibilityLabel={muted() ? 'Unmute video' : 'Mute video'}
+                accessibilityLabel={muted() ? tr('Unmute video') : tr('Mute video')}
                 onPress={() => muted.set(!muted())}
                 style={{
                   height: 24,
@@ -484,15 +485,17 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 }}
               >
                 <Text style={{ ...captionTextStyle, color: muted() ? C.accentText : C.muted }}>
-                  {muted() ? 'Muted' : 'Sound'}
+                  {muted() ? tr('Muted') : tr('Sound')}
                 </Text>
               </Button>
 
               <View style={{ flex: 1 }} />
 
               <Button
-                accessibilityLabel="Mark timestamp"
-                tooltip={textTooltip(() => `Bookmark @${formatTimestamp(currentTime())}`)}
+                accessibilityLabel={tr('Mark timestamp')}
+                tooltip={textTooltip(() =>
+                  tr('Bookmark @{time}', { time: formatTimestamp(currentTime()) }),
+                )}
                 onPress={() => addingMarker.set(!addingMarker())}
                 style={{
                   height: 24,
@@ -510,11 +513,13 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
               </Button>
 
               <Button
-                accessibilityLabel="Capture video frame"
+                accessibilityLabel={tr('Capture video frame')}
                 tooltip={textTooltip(() =>
                   capturing()
-                    ? 'Capturing frame…'
-                    : `Capture frame @${formatTimestamp(currentTime())} (Insert or Quote)`,
+                    ? tr('Capturing frame…')
+                    : tr('Capture frame @{time} (Insert or Quote)', {
+                        time: formatTimestamp(currentTime()),
+                      }),
                 )}
                 disabled={capturing()}
                 onPress={() => requestCapture('preview')}
@@ -530,11 +535,11 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                 }}
               >
                 <Icon name="camera" size={13} color={C.accentText} />
-                <Text style={{ ...captionTextStyle, color: C.text }}>Frame</Text>
+                <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Frame')}</Text>
               </Button>
 
               <Button
-                accessibilityLabel="Remove video"
+                accessibilityLabel={tr('Remove video')}
                 onPress={() => props.deleteNode()}
                 style={{
                   width: 26,
@@ -594,17 +599,17 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                           fontWeight: fontWeights.medium,
                         }}
                       >
-                        Frame @{formatTimestamp(frame.time)}
+                        {tr('Frame @{time}', { time: formatTimestamp(frame.time) })}
                       </Text>
                       <Text style={{ ...captionTextStyle, color: C.muted }}>
                         {frame.width > 0 && frame.height > 0
                           ? `${Math.round(frame.width)}×${Math.round(frame.height)} PNG`
-                          : 'PNG frame'}
+                          : tr('PNG frame')}
                       </Text>
                     </View>
                     <If when={Boolean(callbacks.insertFrameImage)}>
                       <Button
-                        accessibilityLabel="Insert captured frame into note"
+                        accessibilityLabel={tr('Insert captured frame into note')}
                         onPress={() => {
                           const pos = props.getPos();
                           void callbacks.insertFrameImage?.(
@@ -622,11 +627,11 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                           justifyContent: 'center',
                         }}
                       >
-                        <Text style={{ ...captionTextStyle, color: C.text }}>Insert</Text>
+                        <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Insert')}</Text>
                       </Button>
                     </If>
                     <Button
-                      accessibilityLabel="Attach captured frame to Session"
+                      accessibilityLabel={tr('Attach captured frame to Session')}
                       onPress={() =>
                         callbacks.quoteVideo({
                           src: src(),
@@ -646,10 +651,12 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                         justifyContent: 'center',
                       }}
                     >
-                      <Text style={{ ...captionTextStyle, color: C.accentText }}>Quote</Text>
+                      <Text style={{ ...captionTextStyle, color: C.accentText }}>
+                        {tr('Quote')}
+                      </Text>
                     </Button>
                     <Button
-                      accessibilityLabel="Dismiss frame preview"
+                      accessibilityLabel={tr('Dismiss frame preview')}
                       onPress={() => capturedFrame.set(null)}
                       style={{
                         width: 22,
@@ -683,12 +690,12 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                   value={markerDraft()}
                   onChange={({ value }) => markerDraft.set(value)}
                   onSubmit={commitMarker}
-                  placeholder="Note at this timestamp…"
+                  placeholder={tr('Note at this timestamp…')}
                   autoFocus
                   style={{ ...captionTextStyle, flex: 1, minWidth: 0, color: C.text }}
                 />
                 <Button
-                  accessibilityLabel="Save marker"
+                  accessibilityLabel={tr('Save marker')}
                   onPress={commitMarker}
                   style={{
                     height: 24,
@@ -698,7 +705,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                     justifyContent: 'center',
                   }}
                 >
-                  <Text style={{ ...captionTextStyle, color: C.text }}>Add</Text>
+                  <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Add')}</Text>
                 </Button>
               </View>
             </If>
@@ -728,7 +735,9 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                     }}
                   >
                     <Button
-                      accessibilityLabel={`Seek to ${formatTimestamp(marker.time)}`}
+                      accessibilityLabel={tr('Seek to {time}', {
+                        time: formatTimestamp(marker.time),
+                      })}
                       onPress={() => seekTo(marker.time, true)}
                       style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}
                     >
@@ -744,7 +753,7 @@ export function createVideoBlockView(callbacks: VideoBlockCallbacks) {
                       <Text style={{ ...captionTextStyle, color: C.text }}>{marker.label}</Text>
                     </Button>
                     <Button
-                      accessibilityLabel="Delete marker"
+                      accessibilityLabel={tr('Delete marker')}
                       onPress={() => removeMarker(idx)}
                       style={{
                         width: 16,

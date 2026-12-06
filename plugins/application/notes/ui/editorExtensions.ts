@@ -32,6 +32,7 @@ import {
   type RichPluginSpec,
 } from 'nsh/base';
 import type { IconName } from '../../../../products/maka/workbench/app/Icon';
+import { tr, type MessageKey } from '../../../../products/maka/workbench/app/locale';
 import { CalloutBlockView } from './blocks/CalloutBlockView';
 import { CanvasBlockView } from './blocks/CanvasBlockView';
 import { createCodeRefBlockView, type CodeRefCallbacks } from './blocks/CodeRefBlockView';
@@ -41,8 +42,8 @@ import { WebEmbedBlockView } from './blocks/WebEmbedBlockView';
 
 export interface SlashItem {
   readonly id: string;
-  readonly label: string;
-  readonly detail: string;
+  readonly label: MessageKey;
+  readonly detail: MessageKey;
   readonly icon: IconName;
   readonly keywords: string;
   readonly run: (editor: RichEditorSession) => void;
@@ -162,7 +163,7 @@ export const SLASH_ITEMS: readonly SlashItem[] = [
       e.run(
         insertContent({
           type: 'makaCallout',
-          attrs: { tone: 'info', text: 'Key takeaway or Agent note…' },
+          attrs: { tone: 'info', text: tr('Key takeaway or Agent note…') },
         }),
       ),
   },
