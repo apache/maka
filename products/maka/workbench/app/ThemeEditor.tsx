@@ -31,7 +31,7 @@ import {
   Text,
   View,
 } from 'nsh';
-import { Button, ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from 'nsh/base';
+import { ColorArea, ColorField, ColorPicker, ColorSlider, Popover, Slider } from 'nsh/base';
 import { tr } from './locale';
 import { appearance, colorThemes } from './appearance';
 import {
@@ -82,14 +82,17 @@ import { errorText, renderText } from './text';
 import { SettingsPreset, SettingsPresetGrid } from './SettingsPreset';
 import { Specimen } from './ThemeSpecimen';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
   defaultColors,
   floatingStyle,
   lineWidth,
+  PILL,
   radius,
   secondaryTextStyle,
+  stateLayer,
 } from './ui';
 
 export const lookLabel = (id: LookId) =>
@@ -254,7 +257,7 @@ export function ThemeEditor() {
             paddingTop: 12,
             paddingBottom: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
           }}
         >
           <View style={settingsColumnStyle()}>
@@ -385,6 +388,7 @@ function ThemeStatus() {
         opacity: disabled() ? 0.5 : 1,
       }}
       hoverStyle={{ backgroundColor: fixed().raised }}
+      activeStyle={{ backgroundColor: fixed().pressed }}
     >
       <Text style={{ ...captionTextStyle, color: fixed().text }}>{label}</Text>
     </Button>
@@ -578,11 +582,10 @@ function ColorWell(props: {
               gap: 8,
               paddingHorizontal: 8,
               paddingVertical: 4,
-              borderRadius: radius(6),
+              borderRadius: radius(PILL),
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={{ backgroundColor: C.cardRaised }}
           >
             <Text style={{ ...captionTextStyle, ...codeTextStyle, color: C.secondary }}>
               {props.value}

@@ -153,8 +153,10 @@ struct App {
 /// Starts `nsh run`, which builds the host it needs, in a process group of
 /// its own.
 fn launch(root: &Path, args: &RunArgs) -> anyhow::Result<App> {
-    let nsh = format!("target/debug/nsh{}", std::env::consts::EXE_SUFFIX);
-    let mut cmd = Command::new(root.join(&nsh));
+    let nsh = crate::cargo::target_dir()?
+        .join("debug")
+        .join(format!("nsh{}", std::env::consts::EXE_SUFFIX));
+    let mut cmd = Command::new(&nsh);
     // Not an app: a demo of the gallery, which reads where to open from
     // the environment its host inherits (`examples/gallery/App.tsx`).
     let entry = if root.join(&args.entry).exists() {
@@ -196,7 +198,9 @@ fn launch(root: &Path, args: &RunArgs) -> anyhow::Result<App> {
         use std::os::windows::process::CommandExt as _;
         cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NEW_PROCESS_GROUP);
     }
-    let child = cmd.spawn().with_context(|| format!("launch {nsh}"))?;
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("launch {}", nsh.display()))?;
     Ok(App {
         #[cfg(windows)]
         _job: win::Job::assign(&child),

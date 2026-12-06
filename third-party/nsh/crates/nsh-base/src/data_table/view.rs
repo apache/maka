@@ -40,7 +40,10 @@ use super::{
     controller::{CustomCell, Dt, Geo, MOVE_SLOP, PressRegion, SORT_WIDTH, secondary_modifier},
     selection::Selection,
 };
-use crate::{HandleEdge, text_view::merge_styles};
+use crate::{
+    HandleEdge,
+    text_view::{merge_styles, state_part_style},
+};
 
 /// The thickness of the desktops' horizontal scroll bar's band.
 const STRIP: f32 = 12.0;
@@ -51,14 +54,45 @@ const DROP_LINE: f32 = 2.0;
 const ROW_CHUNK: usize = 1024;
 const COLUMN_CHUNK: usize = 256;
 
+/// The parts a row's `list` can give.
+const ROW_PARTS: &[DataTablePart] = &[
+    DataTablePart::Row,
+    DataTablePart::RowOdd,
+    DataTablePart::RowHover,
+    DataTablePart::RowSelected,
+    DataTablePart::RowActive,
+];
+/// The parts a row number's `list` can give.
+const ROW_HEADER_PARTS: &[DataTablePart] = &[
+    DataTablePart::RowHeader,
+    DataTablePart::RowHeaderHighlighted,
+];
+/// The parts a cell's `list` can give.
+const CELL_PARTS: &[DataTablePart] = &[
+    DataTablePart::Cell,
+    DataTablePart::CellColumnSelected,
+    DataTablePart::CellSelected,
+    DataTablePart::CellActive,
+];
+/// The parts a title's `list` can give.
+const TITLE_PARTS: &[DataTablePart] = &[
+    DataTablePart::HeaderCell,
+    DataTablePart::HeaderCellSorted,
+    DataTablePart::HeaderCellSelected,
+    DataTablePart::HeaderCellDragging,
+];
+
 /// `el` with the classes and styles of the parts `list` gives, in order
-/// (later parts win), kept up to date.
+/// (later parts win), kept up to date. `states` are all the parts `list`
+/// can give: when one has typed styles, the style follows them as the
+/// table's state adds their parts (`state_part_style`).
 fn parts<E: Element>(
     el: E,
     props: DataTableProps,
+    states: &'static [DataTablePart],
     list: impl Fn() -> Vec<DataTablePart> + Clone + 'static,
 ) -> E {
-    parts_with(el, props, list, || None)
+    parts_with(el, props, states, list, || None)
 }
 
 fn part_styled(props: DataTableProps, which: DataTablePart) -> bool {
@@ -72,12 +106,13 @@ fn part_styled(props: DataTableProps, which: DataTablePart) -> bool {
 fn parts_with<E: Element>(
     el: E,
     props: DataTableProps,
+    states: &'static [DataTablePart],
     list: impl Fn() -> Vec<DataTablePart> + Clone + 'static,
     own: impl Fn() -> Option<SharedString> + 'static,
 ) -> E {
     let styles = list.clone();
     let own = computed(own);
-    el.app_class(move || {
+    let el = el.app_class(move || {
         let own = own.get();
         props.classes.with(|c| {
             let list = list();
@@ -90,8 +125,9 @@ fn parts_with<E: Element>(
             }
             (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
         })
-    })
-    .inline_style(move || {
+    });
+    let typed = props.styles.with_untracked(|s| s.any_typed(states));
+    state_part_style(el, typed, move || {
         props.styles.with(|s| {
             if s.is_empty() {
                 return Style::default();
@@ -101,8 +137,10 @@ fn parts_with<E: Element>(
     })
 }
 
+/// [`parts`] of one part, which an element keeps all its life: its typed
+/// styles, there as it is made, are followed as they are.
 fn part<E: Element>(el: E, props: DataTableProps, which: DataTablePart) -> E {
-    parts(el, props, move || vec![which])
+    parts(el, props, &[], move || vec![which])
 }
 
 /// `parts` with the column's own classes after the parts', which are the
@@ -114,6 +152,7 @@ fn column_parts<E: Element>(
     dt: &Dt,
     def: Memo<Option<usize>>,
     row: Option<Memo<Option<usize>>>,
+    states: &'static [DataTablePart],
     list: impl Fn() -> Vec<DataTablePart> + Clone + 'static,
 ) -> E {
     let props = dt.props;
@@ -165,7 +204,7 @@ fn column_parts<E: Element>(
             (a, b) => a.or(b),
         }
     });
-    el.app_class(move || {
+    let el = el.app_class(move || {
         let own = extra.get();
         props.classes.with(|c| {
             let list = list();
@@ -178,8 +217,9 @@ fn column_parts<E: Element>(
             }
             (!joined.is_empty()).then(|| SharedString::from(joined.join(" ")))
         })
-    })
-    .inline_style(move || {
+    });
+    let typed = props.styles.with_untracked(|s| s.any_typed(states));
+    state_part_style(el, typed, move || {
         props.styles.with(|s| {
             if s.is_empty() {
                 return Style::default();
@@ -365,7 +405,7 @@ fn range_drag(dt: Dt, hit_view: ElementRef) -> impl Fn(&TouchEvent) + Clone {
 }
 
 fn hit_layer(dt: Dt, lead: Lead) -> impl IntoElement {
-    let hit_view = element_ref();
+    let hit_view = dt.hit;
     let drag = range_drag(dt.clone(), hit_view);
     let props = dt.props;
     let (scroll_dt, hscroll_dt, strip_dt) = (dt.clone(), dt.clone(), dt.clone());
@@ -1245,6 +1285,11 @@ fn body_row(
         let hover = dt.hover;
         computed(move || row.get().is_some() && hover.get() == row.get())
     };
+    // What `renderCell` may read of the row: hashed once for its cells.
+    let row_hash = custom.then(|| {
+        let dt = dt.clone();
+        computed(move || row.get().map_or(0, |row| dt.row_hash(row)))
+    });
     let (press_dt, menu_dt, class_dt) = (dt.clone(), dt.clone(), dt.clone());
     let el = parts_with(
         view()
@@ -1287,6 +1332,7 @@ fn body_row(
                 ..AccessibilityState::default()
             }),
         props,
+        ROW_PARTS,
         list,
         move || class_dt.row_class(row.get()?),
     );
@@ -1313,7 +1359,7 @@ fn body_row(
                         computed(move || Some(def)),
                         which,
                         w,
-                        custom,
+                        row_hash,
                     )
                 },
             )),
@@ -1331,7 +1377,7 @@ fn body_row(
                         (display < st.columns.len()).then(|| st.columns.def(display))
                     })
                 };
-                cell(dt.clone(), row, def, which, w, custom)
+                cell(dt.clone(), row, def, which, w, row_hash)
             },
         )),
     }
@@ -1349,6 +1395,7 @@ fn row_number(dt: Dt, row: Memo<Option<usize>>) -> impl IntoElement {
             .items_center()
             .justify_center(),
         props,
+        ROW_HEADER_PARTS,
         move || {
             let mut list = vec![DataTablePart::RowHeader];
             if row.get().is_some_and(|row| {
@@ -1388,14 +1435,17 @@ fn next_cell_key() -> u64 {
     })
 }
 
+/// A cell of `row`: drawn by `renderCell` when it is given the hash of the
+/// row's fields (`body_row`), else its text.
 fn cell(
     dt: Dt,
     row: Memo<Option<usize>>,
     def: Memo<Option<usize>>,
     which: Region,
     w: Windows,
-    custom: bool,
+    row_hash: Option<Memo<u64>>,
 ) -> impl IntoElement {
+    let custom = row_hash.is_some();
     let props = dt.props;
     let align = {
         let dt = dt.clone();
@@ -1512,15 +1562,18 @@ fn cell(
         &col_dt,
         def,
         Some(row),
+        CELL_PARTS,
         list,
     );
-    if custom {
+    if let Some(row_hash) = row_hash {
         // The cell holds what the app draws itself: no view of the
         // render's own between them.
         let render_dt = dt.clone();
         // One key per cell view, not per row: a view showing another row
         // as the table scrolls keeps JS's holder, the app's function
-        // renders the new row into it.
+        // renders the new row into it. A row whose fields change renders
+        // again though its cell's text stays: the app's function reads its
+        // row past that text.
         let key: SharedString = format!("cell:{}", next_cell_key()).into();
         Renderer::render_into(el, move || {
             let render = props.render_cell.get()?;
@@ -1541,7 +1594,7 @@ fn cell(
                 text: render_dt.cell_text(row, def),
                 ..value
             };
-            Some((render, key.clone(), value))
+            Some((render, key.clone(), value, row_hash.get()))
         })
         .into_element()
     } else {
@@ -2017,6 +2070,7 @@ fn title(dt: Dt, def: usize, which: Region, w: Windows, custom: bool) -> impl In
         &col_dt,
         computed(move || Some(def)),
         None,
+        TITLE_PARTS,
         list,
     );
     let _ = &st_dt;

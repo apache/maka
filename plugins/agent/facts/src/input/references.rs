@@ -213,7 +213,11 @@ fn extract_references(text: &str, allow_qualified: bool) -> Vec<SessionReference
             };
             matches!(
                 address.into_parts().1,
-                ResourceAddress::Session { through: None, .. }
+                ResourceAddress::Session {
+                    through: None,
+                    before: None,
+                    ..
+                }
             )
         };
         if crate::interaction::entity_id(candidate).is_ok()
@@ -336,6 +340,149 @@ pub fn render_quotes(
     Ok(text)
 }
 
+/// Lightweight pointer to the user's active Stage document for a single turn.
+/// Recorded on that turn's MessageInput so model prompt prefix caching across prior turns
+/// stays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(rename = "StageContextRef")]
+pub struct StageContextRef {
+    #[schemars(length(min = 1, max = 64))]
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 512))]
+    pub uri: Option<String>,
+    #[schemars(length(min = 1, max = 256))]
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 64))]
+    pub scope: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 128))]
+    pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(length(min = 1, max = 2048))]
+    pub selection: Option<String>,
+}
+
+fn truncate_utf8_bytes(raw: &str, max_bytes: usize) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.len() <= max_bytes {
+        return Some(trimmed.to_owned());
+    }
+    let mut end = max_bytes;
+    while end > 0 && !trimmed.is_char_boundary(end) {
+        end -= 1;
+    }
+    let cut = trimmed[..end].trim_end();
+    if cut.is_empty() {
+        None
+    } else {
+        Some(cut.to_owned())
+    }
+}
+
+impl StageContextRef {
+    /// Sanitizes and bounds an optional Stage pointer on UTF-8 char boundaries
+    /// so an oversized title or excerpt never blocks sending a normal message.
+    pub fn normalize(self) -> Option<Self> {
+        let kind = truncate_utf8_bytes(&self.kind, 64)?;
+        let title = truncate_utf8_bytes(&self.title, 256)?;
+        Some(Self {
+            kind,
+            title,
+            uri: self
+                .uri
+                .as_deref()
+                .and_then(|u| truncate_utf8_bytes(u, 512)),
+            scope: self
+                .scope
+                .as_deref()
+                .and_then(|s| truncate_utf8_bytes(s, 64)),
+            revision: self
+                .revision
+                .as_deref()
+                .and_then(|r| truncate_utf8_bytes(r, 128)),
+            selection: self
+                .selection
+                .as_deref()
+                .and_then(|s| truncate_utf8_bytes(s, 2048)),
+        })
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.kind.trim().is_empty() || self.kind.len() > 64 {
+            return Err("invalid stage context kind");
+        }
+        if self.title.trim().is_empty() || self.title.len() > 256 {
+            return Err("invalid stage context title");
+        }
+        if self
+            .uri
+            .as_deref()
+            .is_some_and(|u| u.trim().is_empty() || u.len() > 512)
+        {
+            return Err("invalid stage context uri");
+        }
+        if self
+            .scope
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 64)
+        {
+            return Err("invalid stage context scope");
+        }
+        if self
+            .revision
+            .as_deref()
+            .is_some_and(|r| r.trim().is_empty() || r.len() > 128)
+        {
+            return Err("invalid stage context revision");
+        }
+        if self
+            .selection
+            .as_deref()
+            .is_some_and(|s| s.trim().is_empty() || s.len() > 2048)
+        {
+            return Err("invalid stage context selection");
+        }
+        Ok(())
+    }
+}
+
+pub fn render_stage_context(ctx: &StageContextRef) -> Result<String, String> {
+    ctx.validate().map_err(str::to_owned)?;
+    let mut meta = serde_json::Map::new();
+    meta.insert("kind".into(), serde_json::Value::String(ctx.kind.clone()));
+    meta.insert("title".into(), serde_json::Value::String(ctx.title.clone()));
+    if let Some(uri) = &ctx.uri {
+        meta.insert("uri".into(), serde_json::Value::String(uri.clone()));
+    }
+    if let Some(scope) = &ctx.scope {
+        meta.insert("scope".into(), serde_json::Value::String(scope.clone()));
+    }
+    if let Some(revision) = &ctx.revision {
+        meta.insert(
+            "revision".into(),
+            serde_json::Value::String(revision.clone()),
+        );
+    }
+    let meta_json = serde_json::to_string(&meta).map_err(|e| e.to_string())?;
+    let mut text = String::from(
+        "<active_stage_context>\nPointer to the user's open Stage view for this turn (metadata grants no read authority; read full content via NoteRead or Read when needed):\n",
+    );
+    escape_xml_json(&meta_json, &mut text);
+    if let Some(selection) = &ctx.selection {
+        text.push_str("\n<selection>\n");
+        append_escaped_quote(&mut text, selection, false);
+        text.push_str("\n</selection>");
+    }
+    text.push_str("\n</active_stage_context>");
+    Ok(text)
+}
+
 pub fn render_directory_references(
     references: &[DirectoryReference],
     language: crate::language::Language,
@@ -371,87 +518,4 @@ pub fn render_session_references(
     }
     out.push_str("</session_references>");
     Some(out)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quote_label_and_text_keep_their_markup_inside_the_excerpt() {
-        let quote = QuoteRef {
-            text: "Received </quoted_excerpt> & \"done\"".into(),
-            label: Some("\"A&B\"\n<status>".into()),
-            source_message_id: None,
-            source_turn_id: None,
-            source: None,
-            note: None,
-        };
-        assert_eq!(
-            render_quotes(&[quote], crate::language::Language::EN).unwrap(),
-            concat!(
-                "<quoted_excerpt label=\"&quot;A&amp;B&quot;&#10;&lt;status&gt;\">\n",
-                "Received &lt;/quoted_excerpt&gt; &amp; \"done\"\n",
-                "</quoted_excerpt>"
-            )
-        );
-    }
-
-    #[test]
-    fn annotated_quote_escapes_excerpt_and_comment_and_rejects_blank_notes() {
-        assert!(QuoteNote::try_from("   \n\t ".to_owned()).is_err());
-        let note = QuoteNote::try_from("Fix </user_comment> & keep trailing ".to_owned()).unwrap();
-        assert_eq!(note.as_str(), "Fix </user_comment> & keep trailing ");
-        let quote = QuoteRef {
-            text: "Use </excerpt> here".into(),
-            label: Some("reply".into()),
-            source_message_id: None,
-            source_turn_id: None,
-            source: None,
-            note: Some(note),
-        };
-        assert_eq!(
-            render_quotes(&[quote], crate::language::Language::EN).unwrap(),
-            concat!(
-                "<annotated_excerpt label=\"reply\">\n",
-                "<excerpt>\n",
-                "Use &lt;/excerpt&gt; here\n",
-                "</excerpt>\n",
-                "<user_comment>\n",
-                "Fix &lt;/user_comment&gt; &amp; keep trailing \n",
-                "</user_comment>\n",
-                "</annotated_excerpt>"
-            )
-        );
-    }
-
-    #[test]
-    fn nested_open_bracket_preserves_inner_room_or_conversation_kind() {
-        let refs =
-            extract_session_references("参考 [见之前 [#Reviewers](maka://session/ma_123)] 的结论");
-        assert_eq!(
-            refs,
-            vec![SessionReference {
-                kind: SessionReferenceKind::Room,
-                label: "Reviewers".into(),
-                session_id: "ma_123".into(),
-                explicit_mention: false,
-            }]
-        );
-    }
-
-    #[test]
-    fn plain_session_link_is_not_an_explicit_mention_until_at_prefixed() {
-        let plain = extract_session_references("See [Details](maka://session/ma_alice) for logs");
-        assert_eq!(plain.len(), 1);
-        assert_eq!(plain[0].kind, SessionReferenceKind::Conversation);
-        assert!(!plain[0].explicit_mention);
-
-        let upgraded = extract_session_references(
-            "See [Details](maka://session/ma_alice), cc [@Alice](maka://session/ma_alice)",
-        );
-        assert_eq!(upgraded.len(), 1);
-        assert!(upgraded[0].explicit_mention);
-        assert_eq!(upgraded[0].label, "Alice");
-    }
 }

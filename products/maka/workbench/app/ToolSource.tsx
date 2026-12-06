@@ -21,18 +21,19 @@ import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/inde
 import { createText, UiError, errorText } from './text';
 import { tr } from './locale';
 import { cleanup, Clipboard, computed, inputAction, platform, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { AgentHistorySourceRead } from '../../../../packages/plugin-sdk/src/index.js';
 import { sameValue } from '../../../../plugins/shared/value';
 import type { Host } from './host';
 import { messageBytes } from './history';
 import { Icon } from './Icon';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
   controlStyle,
   quietFocusStyle,
+  stateLayer,
   textTooltip,
 } from './ui';
 
@@ -152,7 +153,7 @@ export function ToolFieldDivider() {
     <If when={platform.idiom !== 'terminal'}>
       <View
         accessibilityElementsHidden
-        style={[{ height: 1, backgroundColor: C.line }, { pointerEvents: 'none' }]}
+        style={[{ height: 1, backgroundColor: C.lineSoft }, { pointerEvents: 'none' }]}
       />
     </If>
   );
@@ -199,7 +200,7 @@ export function ToolCopyButton(props: { text(): string; label: string; source: T
           tooltip={textTooltip(() => (copied() ? tr('Copied') : props.label))}
           onPress={action()}
           style={{ ...controlStyle(), width: 32, paddingHorizontal: 8, alignItems: 'center' }}
-          hoverStyle={{ backgroundColor: C.cardRaised }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
           activeStyle={{ opacity: 0.72 }}
           focusStyle={quietFocusStyle()}
         >
@@ -248,8 +249,7 @@ export function OriginalToolSource(props: { source: ToolSource; label: string; t
         <Button
           disabled={!source.error()}
           style={controlStyle()}
-          hoverStyle={{ backgroundColor: C.cardRaised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          focusStyle={quietFocusStyle()}
           onPress={inputAction(source.read, {
             sessionId: source.original.sessionId,
             key: source.original.key,

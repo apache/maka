@@ -534,3 +534,38 @@ fn focusing_the_ref_of_a_disabled_input_leaves_it_unfocused() {
     assert!(app.shows("Value none"));
     assert!(!app.shows("Events focus"));
 }
+
+/// A number field the app describes by its help line.
+#[component]
+fn DescribedAmount() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            number_input()
+                .test_id("amount")
+                .accessibility_label("Amount")
+                .accessibility_described_by(help),
+        )
+        .child(text("Whole dollars only.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_field() {
+    let config = EngineConfig {
+        viewport: Size::new(px(400.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedAmount>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:spinbutton[Amount]"),
+        Ok(Some(screen.id("text:Whole dollars only.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:spinbutton[Amount]"),
+        Ok(Some("Whole dollars only.".to_owned()))
+    );
+    // The field takes the focus: the box around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:amount"), Ok(None));
+}

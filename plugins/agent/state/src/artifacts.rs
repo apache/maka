@@ -151,6 +151,81 @@ impl Upload {
     pub fn artifact(&self) -> &Artifact {
         &self.artifact
     }
+    /// Prepare hashing and registration JSON off the SQLite thread so the upload
+    /// can commit atomically inside another Statement (e.g. cross-Root delivery).
+    pub fn prepare_statement(self) -> Result<PreparedUpload, StoreError> {
+        use maka_event_log::writeback::Statement;
+        let prepared = session::Write::upload(self).prepare()?;
+        Ok(PreparedUpload(prepared))
+    }
+}
+
+#[derive(Clone)]
+pub struct PreparedUpload(session::Write);
+
+impl PreparedUpload {
+    pub fn artifact(&self) -> &Artifact {
+        match &self.0 {
+            session::Write::PreparedMaterial { registration, .. } => &registration.record.artifact,
+            _ => unreachable!("PreparedUpload always wraps PreparedMaterial"),
+        }
+    }
+    pub fn digest(&self) -> &str {
+        match &self.0 {
+            session::Write::PreparedMaterial { registration, .. } => {
+                &registration.record.payload.digest
+            }
+            _ => unreachable!("PreparedUpload always wraps PreparedMaterial"),
+        }
+    }
+    /// Clone this prepared upload for another target Session (e.g. a local Room mention),
+    /// reusing the verified payload ContentRef and Arc<Vec<u8>> without re-copying or re-hashing.
+    pub fn clone_for_session(
+        &self,
+        target_session: String,
+        created_at: u64,
+    ) -> Result<Self, StoreError> {
+        let session::Write::PreparedMaterial { registration, .. } = &self.0 else {
+            unreachable!("PreparedUpload always wraps PreparedMaterial");
+        };
+        let digest = &registration.record.payload.digest;
+        let name = &registration.record.artifact.name;
+        let dedup_key = serde_json::to_vec(&(digest, name))?;
+        let logical_id = format!(
+            "cross_root_{}",
+            &maka_agent_facts::artifact::content_digest(&dedup_key)[7..39]
+        );
+        let mut artifact = registration.record.artifact.clone();
+        artifact.id = maka_agent_facts::artifact::upload_artifact_id(&target_session, &logical_id);
+        artifact.session_id = target_session.clone();
+        artifact.turn_id = format!("upload_{logical_id}");
+        artifact.created_at = created_at;
+        Ok(Self(self.0.clone_prepared_for_session(
+            target_session,
+            logical_id,
+            artifact,
+        )?))
+    }
+}
+
+impl maka_event_log::writeback::Statement for PreparedUpload {
+    type Value = PublishedArtifact;
+    type Output = PublishedArtifact;
+    fn retain(&self) -> Vec<Arc<dyn Send + Sync>> {
+        vec![Arc::new(self.clone())]
+    }
+    fn execute(
+        &self,
+        c: &rusqlite::Connection,
+    ) -> Result<maka_event_log::writeback::Prepared<Self::Value>, StoreError> {
+        self.0.execute(c)
+    }
+    fn committed(value: Self::Value) -> Self::Output {
+        value
+    }
+    fn isolated_rejection(error: &StoreError) -> bool {
+        session::Write::isolated_rejection(error)
+    }
 }
 /// Session-owned derived material such as an inspected workspace patch. The
 /// native producer supplies its exact immutable provenance, not a live grant.

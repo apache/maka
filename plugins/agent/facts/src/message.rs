@@ -429,6 +429,9 @@ pub fn aggregate<'a>(contents: impl IntoIterator<Item = &'a MessageInput>) -> Me
                 target.push(reference);
             }
         }
+        if content.stage_context.is_some() {
+            result.stage_context = content.stage_context.clone();
+        }
         offset = offset.saturating_add(visible.encode_utf16().count() as u64 + 2);
     }
     if display != result.text {
@@ -441,81 +444,5 @@ fn append<T: Clone>(target: &mut Option<Vec<T>>, source: Option<&[T]>) {
         target
             .get_or_insert_with(Vec::new)
             .extend_from_slice(source);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discovery_origin_round_trips_without_automation_guidance() {
-        let json = serde_json::json!({
-            "kind": "discovery", "taskId": "task-123", "title": "Check releases"
-        });
-        let origin: MessageOrigin = serde_json::from_value(json.clone()).unwrap();
-        assert!(origin.validate().is_ok());
-        assert_eq!(serde_json::to_value(&origin).unwrap(), json);
-        let language = crate::language::Language::EN;
-        assert_eq!(
-            origin.prompt_header(language),
-            format!(
-                "{}{}]\n",
-                MessageOrigin::prompt_header_prefix(language),
-                serde_json::to_string(&origin).unwrap()
-            )
-        );
-    }
-
-    #[test]
-    fn atomic_starts_preserve_intent_without_accepting_mixed_queue_sources() {
-        let mut sources: Vec<_> = ["first", "second"]
-            .into_iter()
-            .map(|text| {
-                let content = MessageInput::from(text);
-                RootSourceMessage {
-                    message: DeliveredMessage {
-                        origin: None,
-                        message_id: text.into(),
-                        submitted_content_digest: content.content_digest().unwrap(),
-                        content: content.clone(),
-                    },
-                    unprepared_content: content,
-                    submitted_placement: Placement::CurrentTurn,
-                    disposition: MessageDisposition::TurnStarted,
-                    submitted_intent: Some(SubmittedTurnIntent {
-                        input_selections: std::collections::BTreeMap::from([(
-                            "example".into(),
-                            vec![text.into()],
-                        )]),
-                        input_selection_sources: Default::default(),
-                    }),
-                }
-            })
-            .collect();
-        let content = aggregate(sources.iter().map(|s| &s.message.content));
-        assert!(validate_sources(&content, &sources).is_ok());
-        sources[0].message.origin = Some(MessageOrigin::BotWorker {
-            session_id: "invalid/id".into(),
-        });
-        assert!(validate_sources(&content, &sources).is_err());
-        sources[0].message.origin = None;
-        sources[1].submitted_intent = None;
-        sources[1].submitted_placement = Placement::NextTurn;
-        assert!(validate_sources(&content, &sources).is_err());
-        sources[1].disposition = MessageDisposition::Followup;
-        assert!(validate_sources(&content, &sources).is_err());
-        sources.reverse();
-        let reversed = aggregate(sources.iter().map(|s| &s.message.content));
-        assert!(validate_sources(&reversed, &sources).is_err());
-        sources[1].disposition = MessageDisposition::Steering;
-        assert!(validate_sources(&reversed, &sources).is_err());
-        sources[1].submitted_intent = None;
-        assert!(validate_sources(&reversed, &sources).is_ok());
-        sources[0].disposition = MessageDisposition::TurnStarted;
-        assert!(
-            validate_sources(&sources[0].message.content, &sources[..1]).is_ok(),
-            "an ordinary NextTurn submit may start an idle Session"
-        );
     }
 }

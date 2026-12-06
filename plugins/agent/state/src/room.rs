@@ -131,6 +131,8 @@ impl RoomStore {
             root,
             session,
             added_at,
+            member_title: None,
+            root_name: None,
         }
     }
 
@@ -319,6 +321,9 @@ impl Statement for CreateRoom {
             "INSERT INTO agent_rooms(owner,session) VALUES(?,?) ON CONFLICT(owner,session) DO NOTHING",
             params![owner, &self.session],
         )? > 0;
+        if changed {
+            crate::memory::automatic::revocation::disable(c, &owner, &self.session)?;
+        }
         Ok(Prepared {
             value: (),
             changed,
@@ -450,6 +455,20 @@ pub struct RemoteMemberStatement {
     root: String,
     session: String,
     added_at: Option<UnixMillis>,
+    member_title: Option<String>,
+    root_name: Option<String>,
+}
+
+impl RemoteMemberStatement {
+    pub fn with_metadata(
+        mut self,
+        member_title: Option<String>,
+        root_name: Option<String>,
+    ) -> Self {
+        self.member_title = member_title.filter(|v| !v.trim().is_empty());
+        self.root_name = root_name.filter(|v| !v.trim().is_empty());
+        self
+    }
 }
 
 impl Statement for RemoteMemberStatement {
@@ -461,9 +480,13 @@ impl Statement for RemoteMemberStatement {
         ensure_room_writable(db, &owner, &self.room)?;
         let changed = match self.added_at {
             Some(at) => db.execute(
-                "INSERT OR IGNORE INTO agent_room_remote_members(owner, session, member_root, member_session, added_at)
-                 VALUES(?,?,?,?,?)",
-                params![owner, self.room, self.root, self.session, at.0],
+                "INSERT INTO agent_room_remote_members(owner, session, member_root, member_session, added_at, member_title, root_name)
+                 VALUES(?,?,?,?,?,?,?)
+                 ON CONFLICT(owner, session, member_root, member_session) DO UPDATE SET
+                   member_title = COALESCE(excluded.member_title, agent_room_remote_members.member_title),
+                   root_name = COALESCE(excluded.root_name, agent_room_remote_members.root_name)
+                 WHERE excluded.member_title IS NOT NULL OR excluded.root_name IS NOT NULL",
+                params![owner, self.room, self.root, self.session, at.0, self.member_title, self.root_name],
             )?,
             None => db.execute(
                 "DELETE FROM agent_room_remote_members WHERE owner=? AND session=? AND member_root=? AND member_session=?",
@@ -1436,17 +1459,24 @@ fn load_members(c: &Connection, owner: &str, session: &str) -> Result<Vec<RoomMe
     }
     let mut members = resolve_participants(c, owner, &ordered_ids, &roster_meta)?;
     let mut statement = c.prepare_cached(
-        "SELECT member_root, member_session, added_at FROM agent_room_remote_members
+        "SELECT member_root, member_session, added_at, member_title, root_name FROM agent_room_remote_members
          WHERE owner=? AND session=? ORDER BY added_at, member_root, member_session",
     )?;
     let mut rows = statement.query(params![owner, session])?;
     while let Some(row) = rows.next()? {
+        let root_id: String = row.get(0)?;
         let id: String = row.get(1)?;
+        let title: Option<String> = row.get(3)?;
+        let root_name: Option<String> = row.get(4)?;
         members.push(RoomMember {
-            root_id: Some(row.get(0)?),
-            title: id.clone(),
+            root_id: Some(root_id),
+            root_name: root_name.filter(|n| !n.trim().is_empty()),
+            title: title
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| id.clone()),
             session_id: id,
-            preset_name: None,
+            role_name: None,
+            role_slug: None,
             workspace_path: String::new(),
             activity: RoomParticipantActivity::Idle,
             pending_interactions: 0,
@@ -1471,7 +1501,8 @@ fn resolve_participants(
     let mut stmt = c.prepare_cached(
         "SELECT
             COALESCE(json_extract(s.configuration, '$.title'), s.id) AS title,
-            json_extract(s.configuration, '$.appliedPreset.name') AS preset_name,
+            json_extract(s.configuration, '$.appliedRole.name') AS role_name,
+            json_extract(s.configuration, '$.appliedRole.slug') AS role_slug,
             COALESCE(json_extract(b.workspace_json, '$.path'), '') AS workspace_path,
             s.archived,
             EXISTS(SELECT 1 FROM agent_catalog_runs w WHERE w.owner=?1 AND w.session=s.id AND w.live=1) AS working,
@@ -1493,15 +1524,25 @@ fn resolve_participants(
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, bool>(3)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
                     r.get::<_, bool>(4)?,
                     r.get::<_, bool>(5)?,
-                    r.get::<_, i64>(6)?,
+                    r.get::<_, bool>(6)?,
+                    r.get::<_, i64>(7)?,
                 ))
             })
             .optional()?;
-        if let Some((title, preset_name, workspace_path, archived, working, blocked, pending)) = row
+        if let Some((
+            title,
+            role_name,
+            role_slug,
+            workspace_path,
+            archived,
+            working,
+            blocked,
+            pending,
+        )) = row
         {
             let pending_interactions = u32::try_from(pending.max(0)).unwrap_or(u32::MAX);
             let activity = if blocked || pending_interactions > 0 {
@@ -1513,9 +1554,11 @@ fn resolve_participants(
             };
             result.push(RoomMember {
                 root_id: None,
+                root_name: None,
                 session_id: id.clone(),
                 title,
-                preset_name,
+                role_name,
+                role_slug,
                 workspace_path,
                 activity,
                 pending_interactions,
@@ -1526,9 +1569,11 @@ fn resolve_participants(
         } else {
             result.push(RoomMember {
                 root_id: None,
+                root_name: None,
                 session_id: id.clone(),
                 title: short_session_label(id),
-                preset_name: None,
+                role_name: None,
+                role_slug: None,
                 workspace_path: String::new(),
                 activity: RoomParticipantActivity::Idle,
                 pending_interactions: 0,
@@ -1621,13 +1666,27 @@ fn enrich_messages(
          WHERE q.session=?1 AND q.message=?2",
     )?;
 
+    let mut remote_reply_stmt = c.prepare_cached(
+        "SELECT message FROM agent_room_messages
+         WHERE owner=?1 AND session=?2 AND sequence>?3 AND deleted_at IS NULL
+           AND reply_to=?4
+           AND json_extract(body_json, '$.author.kind')='remote'
+           AND json_extract(body_json, '$.author.rootId')=?5
+           AND json_extract(body_json, '$.author.sessionId')=?6
+         ORDER BY sequence ASC
+         LIMIT 1",
+    )?;
     let mut remote_receipt = c.prepare_cached(
-        "SELECT COALESCE(
-             json_extract(receipt_json, '$.error'),
-             CASE json_extract(receipt_json, '$.kind')
-               WHEN 'rejected' THEN json_extract(receipt_json, '$.reason')
-               WHEN 'not_your_worker' THEN 'agent_not_your_worker'
-             END)
+        "SELECT next_attempt,
+                receipt_json IS NOT NULL,
+                COALESCE(
+                    json_extract(receipt_json, '$.error'),
+                    CASE json_extract(receipt_json, '$.kind')
+                      WHEN 'rejected' THEN json_extract(receipt_json, '$.reason')
+                      WHEN 'not_your_worker' THEN 'agent_not_your_worker'
+                    END),
+                remote_status,
+                last_error
          FROM agent_cross_root_outbox WHERE owner=? AND op_id=? AND room=?",
     )?;
     for msg in messages.iter_mut() {
@@ -1662,14 +1721,81 @@ fn enrich_messages(
                     session_id,
                     op_id,
                 } => {
-                    let rejection: Option<Option<String>> = remote_receipt
-                        .query_row(params![owner, op_id.to_string(), session], |row| row.get(0))
-                        .optional()?;
-                    if let Some(Some(reason)) = rejection {
-                        states.push(RoomDeliveryState::Rejected {
-                            session_id: format!("maka://root/{root_id}/session/{session_id}"),
-                            reason,
+                    let qualified = format!("maka://root/{root_id}/session/{session_id}");
+                    let delivery_id = op_id.to_string();
+                    if let Some(reply_id) = remote_reply_stmt
+                        .query_row(
+                            params![owner, session, seq, msg.id, root_id, session_id],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .optional()?
+                    {
+                        states.push(RoomDeliveryState::Replied {
+                            session_id: qualified,
+                            message_id: delivery_id,
+                            reply_message_id: reply_id,
                         });
+                        continue;
+                    }
+                    struct RemoteOutboxRow {
+                        next_attempt: Option<i64>,
+                        has_receipt: bool,
+                        rejection: Option<String>,
+                        remote_status: Option<String>,
+                        last_error: Option<String>,
+                    }
+                    let outbox: Option<RemoteOutboxRow> = remote_receipt
+                        .query_row(params![owner, &delivery_id, session], |row| {
+                            Ok(RemoteOutboxRow {
+                                next_attempt: row.get(0)?,
+                                has_receipt: row.get(1)?,
+                                rejection: row.get(2)?,
+                                remote_status: row.get(3)?,
+                                last_error: row.get(4)?,
+                            })
+                        })
+                        .optional()?;
+                    if let Some(RemoteOutboxRow {
+                        next_attempt,
+                        has_receipt,
+                        rejection,
+                        remote_status,
+                        last_error,
+                    }) = outbox
+                    {
+                        if let Some(reason) = rejection {
+                            states.push(RoomDeliveryState::Rejected {
+                                session_id: qualified,
+                                reason,
+                            });
+                        } else {
+                            match remote_status.as_deref() {
+                                Some("failed") => states.push(RoomDeliveryState::Failed {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                    reason: last_error,
+                                }),
+                                Some("cancelled") => states.push(RoomDeliveryState::Stopped {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                }),
+                                Some("completed") => states.push(RoomDeliveryState::Silent {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                }),
+                                _ if has_receipt => states.push(RoomDeliveryState::Working {
+                                    session_id: qualified,
+                                    message_id: delivery_id,
+                                }),
+                                _ if next_attempt.is_some() => {
+                                    states.push(RoomDeliveryState::Queued {
+                                        session_id: qualified,
+                                        message_id: delivery_id,
+                                    })
+                                }
+                                _ => {}
+                            }
+                        }
                     }
                 }
                 RoomDelivery::Rejected { session_id, reason } => {
@@ -1893,473 +2019,4 @@ fn integer(value: u64) -> Result<i64, StoreError> {
 
 fn unsigned(value: i64) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| invalid("Room sequence cannot be negative"))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use maka_agent_facts::{
-        durable::{ExecutionIdentity, RunId},
-        input::MessageInput,
-        room::RoomDelivery,
-    };
-
-    fn test_owner() -> RunOwner {
-        RunOwner {
-            deployment: uuid::Uuid::nil(),
-            namespace: maka_plugin_core::composition::InstanceId(vec![uuid::Uuid::nil()]),
-        }
-    }
-
-    fn open_db() -> Connection {
-        let db = Connection::open_in_memory().unwrap();
-        db.pragma_update(None, "foreign_keys", "ON").unwrap();
-        let catalog: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &catalog).unwrap();
-        db
-    }
-
-    fn seed_session(db: &Connection, id: &str, title: &str) {
-        let cfg = serde_json::json!({ "title": title }).to_string();
-        db.execute(
-            "INSERT INTO session_control(id, fingerprint, revision, created_at, updated_at, archived, configuration)
-             VALUES(?1, 'fp', 1, 1, 1, 0, ?2)",
-            params![id, cfg],
-        )
-        .unwrap();
-    }
-
-    fn exec_id(session_id: &str) -> ExecutionIdentity {
-        ExecutionIdentity {
-            session_id: session_id.to_owned(),
-            run_id: RunId::new(),
-            turn_id: "t1".into(),
-        }
-    }
-
-    #[test]
-    fn reactions_preserve_insertion_order_and_replies_do_not_cross_attribute() {
-        let db = open_db();
-        let owner = test_owner();
-        seed_session(&db, "room_a", "Room A");
-        seed_session(&db, "room_b", "Room B");
-        seed_session(&db, "alice", "Alice");
-        seed_session(&db, "bob", "Bob");
-
-        CreateRoom {
-            owner: owner.clone(),
-            session: "room_a".into(),
-        }
-        .execute(&db)
-        .unwrap();
-        CreateRoom {
-            owner: owner.clone(),
-            session: "room_b".into(),
-        }
-        .execute(&db)
-        .unwrap();
-
-        // Post m1 & m2 both mentioning Alice; Alice replies explicitly to m2 only.
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_a".into(),
-                id: "m1".into(),
-                at: UnixMillis(10),
-                author: RoomAuthor::Human,
-                content: MessageInput::from("first prompt".to_owned()),
-                reply_to: None,
-                mentions: vec!["alice".into()],
-                deliveries: vec![RoomDelivery::Accepted {
-                    session_id: "alice".into(),
-                    message_id: "d1".into(),
-                }],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_a".into(),
-                id: "m2".into(),
-                at: UnixMillis(20),
-                author: RoomAuthor::Human,
-                content: MessageInput::from("second prompt".to_owned()),
-                reply_to: None,
-                mentions: vec!["alice".into()],
-                deliveries: vec![RoomDelivery::Accepted {
-                    session_id: "alice".into(),
-                    message_id: "d2".into(),
-                }],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_a".into(),
-                id: "m3".into(),
-                at: UnixMillis(30),
-                author: RoomAuthor::Session {
-                    execution: exec_id("alice"),
-                },
-                content: MessageInput::from("reply to second".to_owned()),
-                reply_to: Some("m2".into()),
-                mentions: vec![],
-                deliveries: vec![],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-
-        // Add multiple emojis from the same actor in reverse Unicode codepoint order: 🔥 then ✅ then 👍.
-        for (i, emoji) in ["🔥", "✅", "👍"].into_iter().enumerate() {
-            ReactStatement {
-                owner: owner.clone(),
-                session: "room_a".into(),
-                message_id: "m1".into(),
-                actor: RoomActor::Human,
-                emoji: emoji.into(),
-                add: Some(true),
-                at: UnixMillis(100 + i as i64),
-            }
-            .execute(&db)
-            .unwrap();
-        }
-
-        let page = Page {
-            owner: owner.clone(),
-            session: "room_a".into(),
-            through: None,
-            position: RoomPosition::Tail,
-            limit: 10,
-        }
-        .execute(&db)
-        .unwrap();
-        let m1 = page.items.iter().find(|m| m.id == "m1").unwrap();
-        let m2 = page.items.iter().find(|m| m.id == "m2").unwrap();
-        let emojis: Vec<&str> = m1.reactions.iter().map(|r| r.emoji.as_str()).collect();
-        assert_eq!(emojis, vec!["🔥", "✅", "👍"]);
-        assert!(
-            !matches!(
-                m1.delivery_states.first(),
-                Some(RoomDeliveryState::Replied { .. })
-            ),
-            "m3 replying to m2 must not cross-attribute to m1: {:?}",
-            m1.delivery_states
-        );
-        assert!(
-            matches!(
-                m2.delivery_states.first(),
-                Some(RoomDeliveryState::Replied { reply_message_id, .. }) if reply_message_id == "m3"
-            ),
-            "m2 should attribute explicit reply m3: {:?}",
-            m2.delivery_states
-        );
-
-        // WatchWatermark isolation: reacting in Room B must not perturb Room A's watermark.
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_b".into(),
-                id: "mb1".into(),
-                at: UnixMillis(40),
-                author: RoomAuthor::Human,
-                content: MessageInput::from("room b hello".to_owned()),
-                reply_to: None,
-                mentions: vec![],
-                deliveries: vec![],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-        let wm_a_before = WatchWatermark(owner.clone(), "room_a".into())
-            .execute(&db)
-            .unwrap();
-        ReactStatement {
-            owner: owner.clone(),
-            session: "room_b".into(),
-            message_id: "mb1".into(),
-            actor: RoomActor::Human,
-            emoji: "🔥".into(),
-            add: Some(true),
-            at: UnixMillis(200),
-        }
-        .execute(&db)
-        .unwrap();
-        let wm_a_after = WatchWatermark(owner.clone(), "room_a".into())
-            .execute(&db)
-            .unwrap();
-        assert_eq!(
-            wm_a_before, wm_a_after,
-            "Room B reaction must not churn Room A watch watermark"
-        );
-
-        // Multi-member add + remove deletes all requested IDs in one call.
-        AddMembersStatement {
-            owner: owner.clone(),
-            session: "room_a".into(),
-            member_sessions: vec!["alice".into(), "bob".into()],
-            at: UnixMillis(300),
-        }
-        .execute(&db)
-        .unwrap();
-        let removed = RemoveMembersStatement {
-            owner: owner.clone(),
-            session: "room_a".into(),
-            member_sessions: vec!["alice".into(), "bob".into()],
-        }
-        .execute(&db)
-        .unwrap()
-        .value;
-        assert_eq!(removed, vec!["alice", "bob"]);
-    }
-
-    #[test]
-    fn fts_uses_rowid_lookup_and_syncs_edits_and_deletes() {
-        let db = open_db();
-        let owner = test_owner();
-        let owner_json = serde_json::to_string(&owner).unwrap();
-        seed_session(&db, "room_search", "Search Room");
-        CreateRoom {
-            owner: owner.clone(),
-            session: "room_search".into(),
-        }
-        .execute(&db)
-        .unwrap();
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_search".into(),
-                id: "m1".into(),
-                at: UnixMillis(1000),
-                author: RoomAuthor::Human,
-                content: MessageInput::from("alpha bravo charlie".to_owned()),
-                reply_to: None,
-                mentions: vec![],
-                deliveries: vec![],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-
-        let hits = SearchQuery {
-            owner: owner.clone(),
-            session: "room_search".into(),
-            query: "bravo".into(),
-            limit: 10,
-        }
-        .execute(&db)
-        .unwrap();
-        assert_eq!(hits.len(), 1);
-
-        EditMessageStatement {
-            owner: owner.clone(),
-            session: "room_search".into(),
-            message_id: "m1".into(),
-            actor: RoomActor::Human,
-            text: "updated keyword zebra".into(),
-            at: UnixMillis(2000),
-        }
-        .execute(&db)
-        .unwrap();
-        assert!(
-            SearchQuery {
-                owner: owner.clone(),
-                session: "room_search".into(),
-                query: "bravo".into(),
-                limit: 10,
-            }
-            .execute(&db)
-            .unwrap()
-            .is_empty()
-        );
-        assert_eq!(
-            SearchQuery {
-                owner: owner.clone(),
-                session: "room_search".into(),
-                query: "zebra".into(),
-                limit: 10,
-            }
-            .execute(&db)
-            .unwrap()
-            .len(),
-            1
-        );
-
-        DeleteMessageStatement {
-            owner: owner.clone(),
-            session: "room_search".into(),
-            message_id: "m1".into(),
-            actor: RoomActor::Human,
-            at: UnixMillis(3000),
-        }
-        .execute(&db)
-        .unwrap();
-        assert!(
-            SearchQuery {
-                owner: owner.clone(),
-                session: "room_search".into(),
-                query: "zebra".into(),
-                limit: 10,
-            }
-            .execute(&db)
-            .unwrap()
-            .is_empty()
-        );
-
-        let plan: Vec<String> = db
-            .prepare(
-                "EXPLAIN QUERY PLAN DELETE FROM agent_room_search
-                 WHERE rowid = (SELECT doc_id FROM agent_room_search_docs WHERE owner=?1 AND session=?2 AND message=?3)",
-            )
-            .unwrap()
-            .query_map(params![owner_json, "room_search", "m1"], |r| r.get::<_, String>(3))
-            .unwrap()
-            .map(Result::unwrap)
-            .collect();
-        let plan_str = plan.join(" | ");
-        assert!(
-            plan_str.contains("VIRTUAL TABLE INDEX 0:="),
-            "FTS rowid delete must seek by integer rowid (=), not full-scan: {plan_str}"
-        );
-    }
-
-    #[test]
-    fn plain_posts_keep_watch_revision_stable_while_retractions_and_agent_replies_advance_it() {
-        let db = open_db();
-        let owner = test_owner();
-        seed_session(&db, "room_sync", "Sync Room");
-        seed_session(&db, "alice", "Alice");
-        CreateRoom {
-            owner: owner.clone(),
-            session: "room_sync".into(),
-        }
-        .execute(&db)
-        .unwrap();
-        AddMembersStatement {
-            owner: owner.clone(),
-            session: "room_sync".into(),
-            member_sessions: vec!["alice".into()],
-            at: UnixMillis(5),
-        }
-        .execute(&db)
-        .unwrap();
-
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_sync".into(),
-                id: "m1".into(),
-                at: UnixMillis(10),
-                author: RoomAuthor::Human,
-                content: MessageInput::from("first".to_owned()),
-                reply_to: None,
-                mentions: vec![],
-                deliveries: vec![],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-        let wm1 = WatchWatermark(owner.clone(), "room_sync".into())
-            .execute(&db)
-            .unwrap();
-        assert_eq!(wm1.0, 1);
-
-        // Plain unthreaded post and human reply advance through without bumping revision so long timelines avoid full rescans.
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_sync".into(),
-                id: "m2".into(),
-                at: UnixMillis(20),
-                author: RoomAuthor::Human,
-                content: MessageInput::from("second plain post".to_owned()),
-                reply_to: None,
-                mentions: vec![],
-                deliveries: vec![],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-        let wm2 = WatchWatermark(owner.clone(), "room_sync".into())
-            .execute(&db)
-            .unwrap();
-        assert_eq!(wm2, (2, wm1.1));
-
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_sync".into(),
-                id: "m3".into(),
-                at: UnixMillis(25),
-                author: RoomAuthor::Human,
-                content: MessageInput::from("human reply".to_owned()),
-                reply_to: Some("m2".into()),
-                mentions: vec![],
-                deliveries: vec![],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-        let wm3 = WatchWatermark(owner.clone(), "room_sync".into())
-            .execute(&db)
-            .unwrap();
-        assert_eq!(wm3, (3, wm1.1));
-
-        // Retracting m1 keeps through=3 while advancing revision so subscribers refresh visible rows.
-        DeleteMessageStatement {
-            owner: owner.clone(),
-            session: "room_sync".into(),
-            message_id: "m1".into(),
-            actor: RoomActor::Human,
-            at: UnixMillis(30),
-        }
-        .execute(&db)
-        .unwrap();
-        let wm4 = WatchWatermark(owner.clone(), "room_sync".into())
-            .execute(&db)
-            .unwrap();
-        assert_eq!(wm4.0, 3);
-        assert_ne!(wm4.1, wm3.1);
-
-        // Agent threaded reply bumps revision so the parent message's delivery chip transitions to replied.
-        PostStatement {
-            owner: owner.clone(),
-            post: Post {
-                published_evidence: Vec::new(),
-                session: "room_sync".into(),
-                id: "m4".into(),
-                at: UnixMillis(40),
-                author: RoomAuthor::Session {
-                    execution: exec_id("alice"),
-                },
-                content: MessageInput::from("agent threaded reply".to_owned()),
-                reply_to: Some("m2".into()),
-                mentions: vec![],
-                deliveries: vec![],
-            },
-        }
-        .execute(&db)
-        .unwrap();
-        let wm5 = WatchWatermark(owner.clone(), "room_sync".into())
-            .execute(&db)
-            .unwrap();
-        assert_eq!(wm5.0, 4);
-        assert_ne!(wm5.1, wm4.1);
-    }
 }

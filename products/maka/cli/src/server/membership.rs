@@ -20,12 +20,16 @@
 use maka_event_log::root::RootOwner;
 use maka_host_runtime::{
     HostError,
-    application::host::remote_access::{JoinServer, JoinedServer, ServerTrust},
+    application::host::remote_access::{
+        ExternalServerStatus, JoinServer, JoinedServer, ServerTrust,
+    },
 };
 use maka_remote_pairing::{DeviceIdentity, HOST_IDENTITY_FILE, RelayEndpoint};
 use maka_remote_transport::{
     Relay, TlsTrust,
-    maka_server::{HostJoined, MakaServer, MakaServerClient, RegisteredRootId, ServerPeerId},
+    maka_server::{
+        DeviceJoinRequest, HostJoined, MakaServer, MakaServerClient, RegisteredRootId, ServerPeerId,
+    },
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -56,6 +60,13 @@ pub(crate) struct Membership {
     /// Built-in Maka Server self-membership lives in memory only; never overwrite external maka-server.json.
     #[serde(skip)]
     pub(crate) ephemeral: bool,
+    /// Optional loopback/bound socket override for custom-PEM DNS hostnames so TLS SNI + SAN
+    /// and leaf-pin verification succeed against the local listener without external DNS.
+    #[serde(skip)]
+    pub(crate) local_override: Option<std::net::SocketAddr>,
+    /// Stable state key for config_sync adoption tracking (distinguishes different built-in state dirs).
+    #[serde(skip)]
+    pub(crate) config_sync_key: Option<String>,
 }
 
 impl Membership {
@@ -69,10 +80,11 @@ impl Membership {
     }
 
     pub(crate) fn client(&self) -> Result<MakaServerClient, HostError> {
-        MakaServerClient::new_with_insecure_http(
+        MakaServerClient::new_with_local_override(
             &self.server_url,
             tls_trust(&self.trust),
             self.allow_insecure_http,
+            self.local_override,
         )
     }
 
@@ -92,7 +104,7 @@ impl Membership {
         Ok(())
     }
 
-    pub(crate) fn receipt(&self) -> JoinedServer {
+    pub(crate) fn receipt_with_device_token(&self, device_token: Option<String>) -> JoinedServer {
         JoinedServer {
             root_id: self.root_id.clone(),
             peer_id: self.peer_id.clone(),
@@ -100,7 +112,38 @@ impl Membership {
             relay_urls: self.relay_urls.clone(),
             mirror_enabled: !self.no_mirror,
             config_sync_enabled: !self.no_config_sync,
+            device_token,
         }
+    }
+
+    pub(crate) fn external_status(&self) -> ExternalServerStatus {
+        let cert_sha256 = match &self.trust {
+            ServerTrust::LeafSha256(pin) => Some(hex::encode(pin)),
+            _ => None,
+        };
+        ExternalServerStatus {
+            server_url: self.server_url.clone(),
+            mirror_enabled: !self.no_mirror,
+            config_sync_enabled: !self.no_config_sync,
+            cert_sha256,
+        }
+    }
+
+    pub(crate) async fn remove(owner: Arc<RootOwner>) -> Result<(), HostError> {
+        tokio::task::spawn_blocking(move || -> io::Result<()> {
+            owner.validate_current()?;
+            let dir = owner.canonical_path();
+            match std::fs::remove_file(dir.join(FILE)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error),
+            }
+            #[cfg(unix)]
+            std::fs::File::open(dir)?.sync_all()?;
+            Ok(())
+        })
+        .await??;
+        Ok(())
     }
 
     pub(crate) fn relays(&self) -> Result<Vec<Relay>, HostError> {
@@ -187,17 +230,17 @@ pub(super) fn root_name(path: &Path) -> String {
 
 pub(super) async fn join(owner: RootOwner, request: JoinServer) -> Result<JoinedServer, HostError> {
     let identity = identity(&owner).await?;
-    let membership = enroll(&owner, &identity, request).await?;
+    let (membership, device_token) = enroll(&owner, &identity, request).await?;
     membership.persist(owner).await?;
     membership.disable_mirror_if_requested().await?;
-    Ok(membership.receipt())
+    Ok(membership.receipt_with_device_token(device_token))
 }
 
 pub(crate) async fn enroll(
     owner: &RootOwner,
     identity: &DeviceIdentity,
     request: JoinServer,
-) -> Result<Membership, HostError> {
+) -> Result<(Membership, Option<String>), HostError> {
     let client = MakaServerClient::new_with_insecure_http(
         &request.server_url,
         tls_trust(&request.trust),
@@ -214,9 +257,21 @@ pub(crate) async fn enroll(
     let name = request
         .name
         .unwrap_or_else(|| root_name(owner.canonical_path()));
-    let joined = client
-        .join_host(&request.invite, identity, root_id.clone(), name)
+    let companion_device = request.companion_device.map(|dev| DeviceJoinRequest {
+        peer_id: dev.peer_id,
+        display_name: dev.display_name,
+        proof: dev.proof,
+    });
+    let mut joined = client
+        .join_host_with_device(
+            &request.invite,
+            identity,
+            root_id.clone(),
+            name,
+            companion_device,
+        )
         .await?;
+    let device_token = joined.device.take().map(|d| d.device_token);
     let mut membership = Membership::from_enrollment(
         root_id,
         peer_id.try_into()?,
@@ -228,7 +283,7 @@ pub(crate) async fn enroll(
     membership.no_config_sync = request.no_config_sync;
     membership.allow_insecure_http = request.allow_insecure_http;
     membership.relays()?;
-    Ok(membership)
+    Ok((membership, device_token))
 }
 
 pub(super) fn tls_trust(trust: &ServerTrust) -> TlsTrust {
@@ -269,23 +324,38 @@ pub(super) async fn join_local(
     membership.persist(owner).await
 }
 
+pub(crate) struct BuiltinLocalEnrollment {
+    pub(crate) server_url: String,
+    pub(crate) local_override: Option<std::net::SocketAddr>,
+    pub(crate) config_sync_key: String,
+    pub(crate) trust: ServerTrust,
+    pub(crate) allow_insecure_http: bool,
+    pub(crate) no_mirror: bool,
+}
+
 pub(crate) async fn enroll_builtin_local(
     owner: &RootOwner,
     identity: &DeviceIdentity,
     server: &MakaServer,
-    server_url: &str,
-    trust: ServerTrust,
-    allow_insecure_http: bool,
+    options: BuiltinLocalEnrollment,
 ) -> Result<Membership, HostError> {
     let root_id: RegisteredRootId = owner.root_id().parse()?;
     let peer_id = identity.public_key().to_string();
     let joined = server
         .join_local_host(identity, root_id.clone(), root_name(owner.canonical_path()))
         .await?;
-    let mut membership =
-        Membership::from_enrollment(root_id, peer_id.try_into()?, server_url, trust, joined);
-    membership.allow_insecure_http = allow_insecure_http;
+    let mut membership = Membership::from_enrollment(
+        root_id,
+        peer_id.try_into()?,
+        &options.server_url,
+        options.trust,
+        joined,
+    );
+    membership.allow_insecure_http = options.allow_insecure_http;
+    membership.no_mirror = options.no_mirror;
     membership.ephemeral = true;
+    membership.local_override = options.local_override;
+    membership.config_sync_key = Some(options.config_sync_key);
     membership.relays()?;
     Ok(membership)
 }
@@ -310,6 +380,8 @@ impl Membership {
             allow_insecure_http: false,
             trust,
             ephemeral: false,
+            local_override: None,
+            config_sync_key: None,
         }
     }
 }

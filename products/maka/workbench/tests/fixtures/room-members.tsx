@@ -68,7 +68,8 @@ function Fixture() {
     openAgent: async () => true,
   };
   const host = {
-    query: async () => [],
+    query: async (_: string, method: string) =>
+      method === 'roles' ? { revision: 0, roles: [], writableLocations: [] } : [],
     control: async (method: string, input: Input<'agent', 'roomManage'>) => {
       await events.call('fixture.roomManage', { method, input });
       const action = input.action;

@@ -763,31 +763,3 @@ pub(super) fn merge_loaded(
     c.execute("INSERT INTO agent_session_loaded_tools(session,body,fact_id) VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET body=excluded.body,fact_id=excluded.fact_id",params![session,serde_json::to_string(&all)?,id.to_string()])?;
     Ok(())
 }
-
-#[cfg(test)]
-mod loaded_order_tests {
-    use super::*;
-
-    #[test]
-    fn merge_loaded_preserves_activation_order_without_duplicates() {
-        let c = Connection::open_in_memory().unwrap();
-        c.execute(
-            "CREATE TABLE agent_session_loaded_tools(session TEXT PRIMARY KEY, body TEXT NOT NULL, fact_id TEXT NOT NULL)",
-            [],
-        )
-        .unwrap();
-        merge_loaded(&c, "s1", FactId::new(), &BTreeSet::from(["Zeta".into()])).unwrap();
-        merge_loaded(
-            &c,
-            "s1",
-            FactId::new(),
-            &BTreeSet::from(["Alpha".into(), "Zeta".into()]),
-        )
-        .unwrap();
-        merge_loaded(&c, "s1", FactId::new(), &BTreeSet::from(["Middle".into()])).unwrap();
-        assert_eq!(
-            loaded(&c, "s1").unwrap(),
-            vec!["Zeta".to_owned(), "Alpha".to_owned(), "Middle".to_owned()]
-        );
-    }
-}

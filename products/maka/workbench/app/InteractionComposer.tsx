@@ -19,7 +19,7 @@
 
 import { sameHistoryRow } from './history';
 import { createPendingRecovery } from './pendingRecovery';
-import { actionFocusStyle, lineWidth, radius, textTooltip, fontWeights } from './ui';
+import { actionFocusStyle, Button, lineWidth, radius, textTooltip, fontWeights } from './ui';
 import {
   createText,
   UiError,
@@ -33,10 +33,11 @@ import { cleanup, effect, inputAction, platform, signal, Scroll, Text, View } fr
 import { Input } from 'nsh/base';
 import type { ViewRef } from 'nsh';
 import { useHost } from './host';
+import { hasOpenModalSurface } from './ModalDialog';
 import type { RootClient } from './rootClient';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
-import { Button } from 'nsh/base';
+
 import type {
   InteractionAnswer,
   AgentInteractionRespond,
@@ -59,6 +60,8 @@ import {
   controlStyle,
   inputBorderRadius,
   inputTextStyle,
+  layered,
+  sheetStyle,
   shortcut,
 } from './ui';
 import { ChoiceIndicator } from './ChoiceIndicator';
@@ -115,13 +118,13 @@ export function InteractionAction(props: {
         gap: 8,
         backgroundColor: primaryFill()
           ? C.action
-          : props.selected || (props.primary && props.disabled)
-            ? C.cardRaised
+          : props.selected
+            ? layered(C.card, 'selected')
             : C.card,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.cardRaised }}
-      focusStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
-      disabledStyle={controlDisabledStyle}
+      surface={props.primary ? 'action' : 'filled'}
+      fill={C.card}
+      focusVisibleStyle={props.primary ? actionFocusStyle() : cardFocusStyle()}
     >
       <If when={props.kind}>
         <ChoiceIndicator kind="radio" checked={!!props.selected} disabled={props.disabled} />
@@ -697,24 +700,22 @@ export function InteractionComposer({
       sourceJSON: sourceIdentity(),
       requestJSON: responseIdentity(),
     });
-  let unbindKeys = () => {};
-  cleanup(() => unbindKeys());
-  const attach = (node: ViewRef) => {
-    unbindKeys();
-    const bindings = [
-      keymap.bind('mod+enter', submit, { when: 'always', within: node }),
-      keymap.bind('mod+r', () => void refresh(), { when: 'always', within: node }),
-      keymap.bind('d', deny, { when: 'notEditing', within: node }),
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    cleanup(keymap.bind('mod+enter', submit, { when: 'always' }));
+    cleanup(keymap.bind('mod+r', () => void refresh(), { when: 'always' }));
+    cleanup(keymap.bind('d', deny, { when: 'notEditing' }));
+    cleanup(
       keymap.bind(
         'escape',
         () => {
           if (alive) focusComposer();
         },
-        { when: 'always', within: node },
+        { when: 'always' },
       ),
-    ];
-    unbindKeys = () => bindings.forEach((remove) => remove());
-  };
+    );
+  });
   // Start once after construction, without tracking refresh's loading guards
   // as effect dependencies (which would create a request loop).
   effect(() => {
@@ -739,7 +740,9 @@ export function InteractionComposer({
   };
   return (
     <View
-      ref={attach}
+      focusable
+      onFocusIn={() => focused.set(true)}
+      onFocusOut={() => focused.set(false)}
       accessibilityLabel={tr('Pending request')}
       style={{
         minHeight: 0,
@@ -751,10 +754,7 @@ export function InteractionComposer({
         style={{
           minHeight: 0,
           flexShrink: 1,
-          backgroundColor: C.card,
-          borderRadius: radius(16),
-          borderWidth: lineWidth(),
-          borderColor: C.line,
+          ...sheetStyle(16),
         }}
       >
         <View
@@ -765,7 +765,7 @@ export function InteractionComposer({
             paddingHorizontal: 16,
             paddingVertical: 12,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             flexShrink: 0,
           }}
         >
@@ -981,11 +981,12 @@ export function InteractionComposer({
                                 gap: 12,
                                 backgroundColor:
                                   answers()[index()]?.value === option().label
-                                    ? C.cardRaised
+                                    ? layered(C.card, 'selected')
                                     : C.card,
                               }}
-                              hoverStyle={{ backgroundColor: C.cardRaised }}
-                              focusStyle={cardFocusStyle()}
+                              surface="filled"
+                              fill={C.card}
+                              focusVisibleStyle={cardFocusStyle()}
                               disabledStyle={controlDisabledStyle}
                             >
                               {/* As tall as the label's line, so the mark centres on it. */}
@@ -1168,7 +1169,7 @@ export function InteractionComposer({
             gap: 8,
             padding: 12,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             flexShrink: 0,
           }}
         >

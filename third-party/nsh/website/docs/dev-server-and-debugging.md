@@ -110,12 +110,28 @@ installs the app's host.
 > video in its directory outside hidden directories. Its sources and configuration (`nsh.json`, `.env`) stay on your
 > computer. The WebSocket takes the development hosts and the dev server's own web page.
 
+## Reloading on your terms
+
+A save does not interrupt the app you are using. The first build runs as it comes; after that the host keeps each new
+build and shows a small **Update ready · Reload** button at the top of the window. Click it, or press Cmd+R (Ctrl+R on
+Linux and Windows), to apply the latest build: a hot update when it applies to what the app runs (below), the whole
+bundle otherwise. Several saves before you reload make one prompt with the latest build, so you can keep typing in a
+form while you, or an agent, edit the code. A build error still shows the [error overlay](#the-error-overlay) at once, and
+the app keeps running the last build that worked.
+
+Test sessions apply each build at once: `nsh test` runs its own, and a host `nsh test --attach` drives applies the build
+that waits before each step. The desktop hosts (macOS, Linux, Windows and the GPUI backend) ask first; iOS, Android, the web and the terminal
+host still apply each build as it comes.
+
 ## Rust edits
 
-Rust is compiled: a change to an app's crate, or to a crate it depends on by path, builds the app again, and `nsh run`
-restarts it with the new code. The app's state starts afresh; keep what must survive a restart in
-[storage](../modules/nsh.md#storage). A build error is printed in the terminal, and the next save that compiles runs
-again. In an app with TSX and Rust, TSX edits stay hot updates (below) and Rust edits restart the app.
+Rust is compiled: a change to an app's crate, or to a crate it depends on by path, builds the app again. While a host
+that asks before reloading is connected, `nsh run` builds the new code while the running app stays open and usable, then
+the host shows the same **Update ready · Reload** prompt; reloading starts the app again with the new code. A build
+error is printed in the terminal and shown in the app, which keeps running; the next save that compiles offers the
+reload. Without such a host, `nsh run` restarts the app as soon as the code changed. The app's state starts afresh
+after a restart; keep what must survive one in [storage](../modules/nsh.md#storage). In an app with TSX and Rust, TSX
+edits stay hot updates (below).
 
 ## Hot module replacement
 

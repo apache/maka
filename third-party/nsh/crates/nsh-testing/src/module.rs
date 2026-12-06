@@ -959,10 +959,6 @@ pub enum Platform {
     Web,
 }
 
-/// The platform a headless app is opened as.
-#[deprecated(note = "use `Platform`, which has the desktops too")]
-pub type MobilePlatform = Platform;
-
 /// A dialog the app showed (`AlertDialog.show`, an action sheet).
 #[derive(Debug, Clone, PartialEq, JsObject)]
 pub struct Dialog {
@@ -1048,6 +1044,35 @@ impl From<&nsh_core::picker::Pick> for PickRequest {
                     .collect(),
                 max_size: Some(request.size_limit() as f64),
             },
+        }
+    }
+}
+
+/// The work the app's core did since it started (`app.workCounts()`):
+/// counts the app and the test's steps alone decide, the same on every
+/// machine and run. Each only grows; a test compares two readings.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct WorkCounts {
+    /// Ops the app's code sent the core.
+    pub ops: f64,
+    /// Commits that changed what the platform shows.
+    pub commits: f64,
+    /// Mount items those commits sent the platform.
+    pub mount_items: f64,
+    /// Views laid out anew: layouts not taken from a cache.
+    pub layouts: f64,
+    /// Texts measured anew: measurements not taken from a cache.
+    pub text_measures: f64,
+}
+
+impl From<nsh_core::WorkCounts> for WorkCounts {
+    fn from(counts: nsh_core::WorkCounts) -> Self {
+        WorkCounts {
+            ops: counts.ops as f64,
+            commits: counts.commits as f64,
+            mount_items: counts.mount_items as f64,
+            layouts: counts.layouts as f64,
+            text_measures: counts.text_measures as f64,
         }
     }
 }
@@ -1210,6 +1235,108 @@ impl DragOptions {
     fn resolve(options: Option<Self>) -> Result<crate::DragOptions, JsError> {
         crate::DragOptions::from_ms(options.and_then(|options| options.hold))
             .map_err(JsError::Range)
+    }
+}
+
+/// A finger of [`App::touch`] and its actions, one per tick: W3C
+/// WebDriver's touch pointer input source.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchPointer {
+    /// The touch's `identifier` while the finger is down; later `touch`
+    /// steps name the finger by it.
+    pub id: u32,
+    /// What it does, the first in the first tick. A finger with fewer
+    /// actions rests in the ticks after its last.
+    pub actions: Vec<TouchAction>,
+}
+
+/// What a finger does in a tick ([`TouchPointer::actions`]).
+#[derive(Debug, Clone, PartialEq, JsObject)]
+#[prop(exact)]
+pub struct TouchAction {
+    /// `"down"` on `target`, `"move"` to `position`, `"up"`, `"cancel"`
+    /// (the system cancels the touch) or `"pause"`.
+    #[prop(rename = "type")]
+    pub kind: TouchActionType,
+    /// What a `"down"` lands on (a selector).
+    pub target: Option<String>,
+    /// Where a `"down"` lands in `target` (its middle when omitted), or
+    /// where a `"move"` goes in the view the finger went down on: points
+    /// from the view's top left corner.
+    pub position: Option<Point<Points>>,
+    /// How long a `"pause"` makes its tick last, in milliseconds (a display
+    /// frame at least).
+    pub duration: Option<f64>,
+}
+
+/// A [`TouchAction`]'s `type`: W3C WebDriver's `pointerDown`,
+/// `pointerMove`, `pointerUp`, `pointerCancel` and `pause`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum TouchActionType {
+    /// The finger goes down.
+    #[default]
+    Down,
+    /// The finger moves.
+    Move,
+    /// The finger lifts.
+    Up,
+    /// The system cancels the finger's touch.
+    Cancel,
+    /// The finger does nothing this tick.
+    Pause,
+}
+
+impl TouchPointer {
+    /// The pointer `self` describes; an action with a field its type does
+    /// not take, or without one it needs, is a `TypeError`.
+    fn resolve(self) -> Result<crate::TouchPointer, JsError> {
+        let id = self.id;
+        let actions = self
+            .actions
+            .into_iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let wrong = |what: &str| {
+                    JsError::Type(format!(
+                        "touch pointer {id}, action {}: a `{}` {what}",
+                        i + 1,
+                        a.kind.js_name()
+                    ))
+                };
+                let action = match a.kind {
+                    TouchActionType::Down => crate::TouchAction::Down {
+                        target: a.target.clone().ok_or_else(|| wrong("needs a `target`"))?,
+                        position: a.position,
+                    },
+                    TouchActionType::Move => crate::TouchAction::Move {
+                        position: a.position.ok_or_else(|| wrong("needs a `position`"))?,
+                    },
+                    TouchActionType::Up => crate::TouchAction::Up,
+                    TouchActionType::Cancel => crate::TouchAction::Cancel,
+                    TouchActionType::Pause => crate::TouchAction::Pause {
+                        duration: a
+                            .duration
+                            .map(duration)
+                            .transpose()
+                            .map_err(JsError::Range)?,
+                    },
+                };
+                if a.target.is_some() && a.kind != TouchActionType::Down {
+                    return Err(wrong("takes no `target`"));
+                }
+                if a.position.is_some()
+                    && !matches!(a.kind, TouchActionType::Down | TouchActionType::Move)
+                {
+                    return Err(wrong("takes no `position`"));
+                }
+                if a.duration.is_some() && a.kind != TouchActionType::Pause {
+                    return Err(wrong("takes no `duration`"));
+                }
+                Ok(action)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(crate::TouchPointer::new(id, actions))
     }
 }
 
@@ -1421,8 +1548,8 @@ impl WaitOptions {
     }
 }
 
-impl From<&nsh_core::Dialog> for Dialog {
-    fn from(dialog: &nsh_core::Dialog) -> Self {
+impl From<&nsh_core::AlertDialogRequest> for Dialog {
+    fn from(dialog: &nsh_core::AlertDialogRequest) -> Self {
         Dialog {
             title: dialog.title.clone(),
             message: dialog.message.clone(),
@@ -2014,6 +2141,25 @@ impl Clock {
         let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
         app.as_mut().ok_or(CLOSED)?.set_system_time(time.0)
     }
+
+    /// Pauses the clock, as Playwright's `clock.pauseAt` does at the
+    /// current time: from now on only `runFor`, `fastForward` and gestures
+    /// (by the time they take) move it. The other steps run what is due
+    /// now and leave the clock where it is; a frame the app asks for waits
+    /// for the next move, and native animations keep their values. Waits
+    /// (`wait`, `waitFor`, `waitUntil`) wait in real time only and reject
+    /// at their timeout. Headless only for now.
+    pub fn pause(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.pause_clock()
+    }
+
+    /// Resumes the clock after `pause()`: steps and waits move it
+    /// again while the app animates.
+    pub fn resume(&self) -> Result<(), String> {
+        let mut app = self.steps.app.lock().unwrap_or_else(|e| e.into_inner());
+        app.as_mut().ok_or(CLOSED)?.resume_clock()
+    }
 }
 
 /// A window of an app (`app.window(id)`), on a desktop: what the platform
@@ -2123,8 +2269,8 @@ impl App {
     /// `options.position` in it when given: points from its top left
     /// corner, so a press can land on a part another view does not cover
     /// (a sheet's backdrop around its panel). On iOS, a header button of
-    /// `ios.headerRightItems` is pressed too, by `id:<key>` or its label:
-    /// it presses it, or opens its menu.
+    /// `ios.headerLeftItems` / `ios.headerRightItems` is pressed too, by
+    /// `id:<key>` or its label: it presses it, or opens its menu.
     pub async fn press(
         this: Instance<Self>,
         selector: String,
@@ -2209,9 +2355,31 @@ impl App {
         step(&this, move |app| app.drop_files(&selector, uris)).await
     }
 
-    /// Lifts the finger `dragAndHold` left down, where it is.
+    /// Lifts the finger `dragAndHold` left down, where it is, at rest as a
+    /// finger held still: the time the steps between let pass (a `wait`)
+    /// passed for it, so its touch's `timestamp` comes that much after its
+    /// last move, and the gesture ends with no speed.
     pub async fn drop(this: Instance<Self>) -> Result<(), JsError> {
         step(&this, move |app| app.drop_held()).await
+    }
+
+    /// Several fingers at once, as W3C WebDriver's Actions drive touch
+    /// pointers: each pointer is a finger with an action per tick, and a
+    /// tick runs the n-th action of every finger, then a display frame (or
+    /// its longest `pause`) passes. The views listening to touches hear
+    /// them (`onTouch*`, the responder's `onResponder*`, `PanResponder`),
+    /// `pointerType` `"touch"`, with each finger's `id` as its
+    /// `identifier`. Fingers stay down across steps until they lift or are
+    /// cancelled, and the time between steps (a `wait`) passes for them:
+    /// their touches' `timestamp` counts it. Native presses, pans and
+    /// scroll views do not take these touches (`press` and `drag` drive
+    /// those). Headless only for now.
+    pub async fn touch(this: Instance<Self>, pointers: Vec<TouchPointer>) -> Result<(), JsError> {
+        let pointers = pointers
+            .into_iter()
+            .map(TouchPointer::resolve)
+            .collect::<Result<Vec<_>, _>>()?;
+        step(&this, move |app| app.touch(&pointers)).await
     }
 
     /// The mouse's secondary button over the middle of what `selector`
@@ -2310,7 +2478,8 @@ impl App {
     /// no selector says
     /// (`app.storage().note === "Milk"`). On a manual clock it moves the
     /// clock as `waitFor` does, a display frame between two looks, by the
-    /// timeout at most, and rejects as `waitFor` does.
+    /// timeout at most, and rejects as `waitFor` does; on a paused one
+    /// (`clock.pause()`) it waits in real time only.
     pub async fn wait_until(
         this: Instance<Self>,
         condition: Callback<(), bool>,
@@ -2347,7 +2516,7 @@ impl App {
                 ))
                 .with_code(failure::TIMED_OUT));
             }
-            if let (Some(moved), Some(clock_left)) = (&mut moved, clock_left)
+            if let Some(clock_left) = clock_left
                 && !clock_left.is_zero()
             {
                 let by = serve(
@@ -2357,7 +2526,9 @@ impl App {
                 .await
                 .and_then(|framed| framed)
                 .map_err(step_error)?;
-                *moved += by;
+                // A paused clock (`clock.pause()`) does not move: the wait
+                // goes on in real time only.
+                moved = (!by.is_zero()).then(|| moved.unwrap_or_default() + by);
                 continue;
             }
             let wait = left.min(Duration::from_millis(50));
@@ -2373,7 +2544,9 @@ impl App {
 
     /// Holds a finger on what `selector` names (or the nearest view around
     /// it that hears long presses or presses) for its `delayLongPress`
-    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`.
+    /// (500 ms): `onPressDown`, `onLongPress`, `onPressUp`. The finger's
+    /// touches' `timestamp` count the hold: it lifts that long after it
+    /// went down.
     pub async fn long_press(this: Instance<Self>, selector: String) -> Result<(), JsError> {
         step(&this, move |app| app.long_press(&selector)).await
     }
@@ -2528,6 +2701,18 @@ impl App {
         Ok(std::mem::take(
             &mut *answer.lock().unwrap_or_else(|e| e.into_inner()),
         ))
+    }
+
+    /// The work the app's core did since the app opened, every step
+    /// taken so far included: ops applied, commits and their mount items,
+    /// views laid out and texts measured anew. They depend on the app and
+    /// the steps alone, so a test holds a change to them, where a timing
+    /// would vary with the machine:
+    /// `const before = app.workCounts(); await app.press("id:more");`
+    /// `expect(app.workCounts().textMeasures - before.textMeasures).toBe(1)`.
+    /// Headless runs only.
+    pub fn work_counts(&self) -> Result<WorkCounts, JsError> {
+        self.with(|app| Ok(app.work_counts()?.into()))
     }
 
     /// What the app asked of the speaker (`Sound`, `AudioPlayer`), in

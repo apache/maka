@@ -101,6 +101,8 @@ async fn git_identity(common_dir: &Path) -> Result<Option<String>, HostError> {
         .arg(common_dir.join("config"))
         .args(["--get-regexp", "^remote\\..*\\.url$"])
         .kill_on_drop(true);
+    #[cfg(windows)]
+    command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     let result = tokio::time::timeout(Duration::from_secs(3), command.output()).await??;
     match result.status.code() {
         Some(0) => {}

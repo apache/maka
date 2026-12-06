@@ -35,7 +35,7 @@ use serde::Deserialize;
 use std::collections::BTreeSet;
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod invariants;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum WorkKey {

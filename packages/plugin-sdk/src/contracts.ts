@@ -33,6 +33,12 @@ export const contracts: {
     transport: 'remote';
     interface: Extract<Contract['interface'], { kind: 'service' }>;
   };
+  toolProvider: Contract & {
+    name: 'maka.agent.ToolProvider';
+    version: 1;
+    transport: 'remote';
+    interface: Extract<Contract['interface'], { kind: 'service' }>;
+  };
   questions: Contract & {
     name: 'maka.interactions.Questions';
     version: 1;
@@ -105,6 +111,12 @@ export const contracts: {
     transport: 'remote';
     interface: Extract<Contract['interface'], { kind: 'service' }>;
   };
+  notes: Contract & {
+    name: 'maka.notes.Notes';
+    version: 1;
+    transport: 'remote';
+    interface: Extract<Contract['interface'], { kind: 'service' }>;
+  };
   workspaceWeb: Contract & {
     name: 'maka.workspace.Web';
     version: 1;
@@ -172,6 +184,16 @@ export const contracts: {
                 items: {
                   type: 'string',
                 },
+              },
+              appliedRole: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AppliedRole',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
               },
               acceptExternalWritersRisk: {
                 type: 'boolean',
@@ -405,6 +427,95 @@ export const contracts: {
                 description: "Runtime-native effort, not a Host model's closed reasoning enum.",
                 type: 'string',
               },
+              AppliedRole: {
+                description:
+                  'Immutable role snapshot frozen when a session is created from a Role.',
+                type: 'object',
+                properties: {
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  location: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleLocation',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
+                    type: ['string', 'null'],
+                  },
+                  backendSourceName: {
+                    type: ['string', 'null'],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                },
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
             },
           },
           output: {
@@ -437,10 +548,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -559,6 +670,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -586,69 +709,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -869,100 +1115,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -1080,6 +1232,792 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
+            },
+          },
+          resources: {},
+        },
+        agentRole: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoleToolInput',
+            description:
+              'Lean agent-facing tool input for reading or managing file-driven Agent Roles.',
+            type: 'object',
+            properties: {
+              action: {
+                $ref: '#/$defs/AgentRoleToolAction',
+              },
+              slug: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              location: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              expectedDigest: {
+                type: ['string', 'null'],
+              },
+              renameFrom: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              name: {
+                type: ['string', 'null'],
+              },
+              description: {
+                type: 'string',
+                default: '',
+              },
+              instruction: {
+                type: 'string',
+                default: '',
+              },
+              backend: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleBackend',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              permissions: {
+                $ref: '#/$defs/RolePermissions',
+                default: 'inherit',
+              },
+              workspaceMode: {
+                $ref: '#/$defs/RoleWorkspace',
+                default: 'same',
+              },
+              skills: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              enabled: {
+                type: 'boolean',
+                default: true,
+              },
+            },
+            additionalProperties: false,
+            required: ['action'],
+            $defs: {
+              AgentRoleToolAction: {
+                type: 'string',
+                enum: ['list', 'read', 'save', 'delete'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentRoleToolOutput',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'listed',
+                  },
+                  roles: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoleSummary',
+                    },
+                  },
+                  writableLocations: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/RoleLocation',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'roles', 'writableLocations'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'read',
+                  },
+                  role: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleDetail',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'result',
+                  },
+                  result: {
+                    $ref: '#/$defs/RoleResult',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'result'],
+              },
+            ],
+            $defs: {
+              RoleSummary: {
+                type: 'object',
+                properties: {
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  scope: {
+                    $ref: '#/$defs/RoleScope',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackend',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendDisplay: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackendDisplay',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  availability: {
+                    $ref: '#/$defs/RoleAvailability',
+                  },
+                  overridden: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'slug',
+                  'location',
+                  'scope',
+                  'path',
+                  'name',
+                  'description',
+                  'enabled',
+                  'permissions',
+                  'workspace',
+                  'availability',
+                ],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RoleScope: {
+                type: 'string',
+                enum: ['project', 'user'],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RoleBackendDisplay: {
+                description:
+                  "Human-readable resolution of a role's optional backend for UIs and prompts.",
+                type: 'object',
+                properties: {
+                  label: {
+                    type: 'string',
+                  },
+                  sourceName: {
+                    type: 'string',
+                  },
+                  thinkingLevel: {
+                    type: ['string', 'null'],
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['label', 'sourceName'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+              RoleAvailability: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'available',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'backendUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'thinkingLevelUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalidFile',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message'],
+                  },
+                ],
+              },
+              RoleDetail: {
+                type: 'object',
+                properties: {
+                  summary: {
+                    $ref: '#/$defs/RoleSummary',
+                  },
+                  instruction: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['summary', 'instruction', 'digest'],
+              },
+              RoleResult: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'saved',
+                      },
+                      role: {
+                        $ref: '#/$defs/RoleDetail',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'role'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deleted',
+                      },
+                      slug: {
+                        $ref: '#/$defs/RoleSlug',
+                      },
+                      location: {
+                        $ref: '#/$defs/RoleLocation',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'slug', 'location'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'notFound',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'conflict',
+                      },
+                      actualDigest: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'actualDigest'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'slugConflict',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalidInput',
+                      },
+                      field: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'field'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'locationUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'permissionDenied',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'backendUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'thinkingLevelUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
               },
             },
           },
@@ -1717,6 +2655,382 @@ export const contracts: {
           },
           resources: {},
         },
+        automaticMemory: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AutomaticMemoryRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              beforeSequence: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AutomaticMemoryStatus',
+            type: 'object',
+            properties: {
+              enabled: {
+                type: 'boolean',
+              },
+              epoch: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              settledThrough: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              pendingThrough: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              receipts: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AutomaticMemoryReceipt',
+                },
+              },
+              nextBeforeSequence: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['enabled', 'epoch', 'settledThrough', 'receipts'],
+            $defs: {
+              AutomaticMemoryReceipt: {
+                type: 'object',
+                properties: {
+                  afterSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  throughSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  outcome: {
+                    $ref: '#/$defs/AutomaticMemoryOutcome',
+                  },
+                  result: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/MemoryBatchResult',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  operationId: {
+                    type: ['string', 'null'],
+                    format: 'uuid',
+                  },
+                  attempts: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['afterSequence', 'throughSequence', 'outcome', 'attempts'],
+              },
+              AutomaticMemoryOutcome: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'saved',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'empty',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'skipped',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'failed',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              MemoryBatchResult: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'committed',
+                      },
+                      results: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/MemoryResult',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'results'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'retryable',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              MemoryResult: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'created',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'revised',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unresolved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'retryable',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'evidence_added',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suppressed',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'saved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deleted',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'conflict',
+                      },
+                      actual: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'actual'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'not_found',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalid_state',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         botOutbox: {
           mode: 'query',
           input: {
@@ -2152,10 +3466,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -2274,6 +3588,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -2301,69 +3627,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -2584,100 +4033,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -2795,6 +4150,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -3859,10 +5218,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -3981,6 +5340,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -4008,69 +5379,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -4291,100 +5785,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -4503,15 +5903,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -4607,12 +6010,11 @@ export const contracts: {
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -8845,10 +10247,28 @@ export const contracts: {
                 $ref: '#/$defs/AgentSessionKind',
                 default: 'agent',
               },
-              presetId: {
-                description: 'Apply a preset at creation; mutually exclusive with backend.',
-                type: ['string', 'null'],
-                format: 'uuid',
+              role: {
+                description: 'Apply a file-driven Agent Role by slug at creation.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              roleLocation: {
+                description:
+                  'Optional explicit location disambiguating project vs user role with the same slug.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
               },
               backend: {
                 description: 'Initial next-turn preference; admission resolves it again.',
@@ -8899,6 +10319,19 @@ export const contracts: {
               AgentSessionKind: {
                 type: 'string',
                 enum: ['agent', 'room'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
               },
               AgentBackendPreference: {
                 description:
@@ -9116,10 +10549,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -9238,6 +10671,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -9265,69 +10710,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -9548,100 +11116,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -9760,15 +11234,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -9779,256 +11256,6 @@ export const contracts: {
                   'history_unavailable',
                   'closed',
                 ],
-              },
-            },
-          },
-          resources: {},
-        },
-        createPreset: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetCreate',
-            type: 'object',
-            properties: {
-              name: {
-                type: 'string',
-              },
-              description: {
-                type: 'string',
-              },
-              instruction: {
-                type: 'string',
-                default: '',
-              },
-              model: {
-                $ref: '#/$defs/ModelSelection',
-              },
-              thinkingLevel: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/ThinkingLevel',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-              enabled: {
-                type: 'boolean',
-                default: true,
-              },
-            },
-            additionalProperties: false,
-            required: ['name', 'description', 'model'],
-            $defs: {
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-              ThinkingLevel: {
-                type: 'string',
-                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetResult',
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'saved',
-                  },
-                  preset: {
-                    $ref: '#/$defs/Preset',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'preset'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'deleted',
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'id'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'notFound',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'conflict',
-                  },
-                  actual: {
-                    $ref: '#/$defs/PresetRevision',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'actual'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'nameConflict',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'invalidInput',
-                  },
-                  field: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'field'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'modelUnavailable',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'thinkingLevelUnavailable',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-            ],
-            $defs: {
-              Preset: {
-                type: 'object',
-                properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
-                  },
-                  name: {
-                    type: 'string',
-                  },
-                  description: {
-                    type: 'string',
-                  },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ThinkingLevel',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  enabled: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'id',
-                  'revision',
-                  'name',
-                  'description',
-                  'instruction',
-                  'model',
-                  'enabled',
-                ],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-              ThinkingLevel: {
-                type: 'string',
-                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
               },
             },
           },
@@ -10157,35 +11384,129 @@ export const contracts: {
           },
           resources: {},
         },
-        deletePreset: {
+        deleteRole: {
           mode: 'mutation',
           input: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetDelete',
+            title: 'RoleDelete',
             type: 'object',
             properties: {
-              id: {
-                type: 'string',
-                format: 'uuid',
+              slug: {
+                $ref: '#/$defs/RoleSlug',
               },
-              expectedRevision: {
-                $ref: '#/$defs/PresetRevision',
+              location: {
+                $ref: '#/$defs/RoleLocation',
+              },
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              workspace: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkspaceSelection',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              expectedDigest: {
+                type: ['string', 'null'],
               },
             },
             additionalProperties: false,
-            required: ['id', 'expectedRevision'],
+            required: ['slug', 'location'],
             $defs: {
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentWorkspaceSelection: {
+                oneOf: [
+                  {
+                    description: 'A Git worktree of the directory at `path`, managed by the Host.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'isolated_git',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    description: 'A registered Project at one of its locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
+                  {
+                    description:
+                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'directory',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
               },
             },
           },
           output: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetResult',
+            title: 'RoleResult',
             oneOf: [
               {
                 type: 'object',
@@ -10194,12 +11515,12 @@ export const contracts: {
                     type: 'string',
                     const: 'saved',
                   },
-                  preset: {
-                    $ref: '#/$defs/Preset',
+                  role: {
+                    $ref: '#/$defs/RoleDetail',
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'preset'],
+                required: ['kind', 'role'],
               },
               {
                 type: 'object',
@@ -10208,13 +11529,15 @@ export const contracts: {
                     type: 'string',
                     const: 'deleted',
                   },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'id'],
+                required: ['kind', 'slug', 'location'],
               },
               {
                 type: 'object',
@@ -10234,19 +11557,19 @@ export const contracts: {
                     type: 'string',
                     const: 'conflict',
                   },
-                  actual: {
-                    $ref: '#/$defs/PresetRevision',
+                  actualDigest: {
+                    type: 'string',
                   },
                 },
                 additionalProperties: false,
-                required: ['kind', 'actual'],
+                required: ['kind', 'actualDigest'],
               },
               {
                 type: 'object',
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'nameConflict',
+                    const: 'slugConflict',
                   },
                 },
                 required: ['kind'],
@@ -10271,7 +11594,29 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
-                    const: 'modelUnavailable',
+                    const: 'locationUnavailable',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'permissionDenied',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'backendUnavailable',
                   },
                 },
                 required: ['kind'],
@@ -10290,15 +11635,36 @@ export const contracts: {
               },
             ],
             $defs: {
-              Preset: {
+              RoleDetail: {
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
+                  summary: {
+                    $ref: '#/$defs/RoleSummary',
                   },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  instruction: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['summary', 'instruction', 'digest'],
+              },
+              RoleSummary: {
+                type: 'object',
+                properties: {
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  scope: {
+                    $ref: '#/$defs/RoleScope',
+                  },
+                  path: {
+                    type: 'string',
                   },
                   name: {
                     type: 'string',
@@ -10306,65 +11672,335 @@ export const contracts: {
                   description: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
+                  enabled: {
+                    type: 'boolean',
                   },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  backend: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleBackend',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                  enabled: {
+                  backendDisplay: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackendDisplay',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  availability: {
+                    $ref: '#/$defs/RoleAvailability',
+                  },
+                  overridden: {
                     type: 'boolean',
+                    default: false,
                   },
                 },
                 additionalProperties: false,
                 required: [
-                  'id',
-                  'revision',
+                  'slug',
+                  'location',
+                  'scope',
+                  'path',
                   'name',
                   'description',
-                  'instruction',
-                  'model',
                   'enabled',
+                  'permissions',
+                  'workspace',
+                  'availability',
                 ],
               },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
+              RoleSlug: {
                 description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RoleScope: {
+                type: 'string',
+                enum: ['project', 'user'],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RoleBackendDisplay: {
+                description:
+                  "Human-readable resolution of a role's optional backend for UIs and prompts.",
+                type: 'object',
+                properties: {
+                  label: {
+                    type: 'string',
+                  },
+                  sourceName: {
+                    type: 'string',
+                  },
+                  thinkingLevel: {
+                    type: ['string', 'null'],
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['label', 'sourceName'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+              RoleAvailability: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'available',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'backendUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'thinkingLevelUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalidFile',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message'],
+                  },
+                ],
               },
             },
           },
@@ -10449,6 +12085,12 @@ export const contracts: {
                           },
                         ],
                       },
+                      attachments: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/CrossRootAttachment',
+                        },
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'input'],
@@ -10479,6 +12121,25 @@ export const contracts: {
                         type: 'array',
                         items: {
                           $ref: '#/$defs/AgentPublishedRoomEvidence',
+                        },
+                      },
+                      contextEnvelope: {
+                        type: ['string', 'null'],
+                      },
+                      delivery: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/AgentSendDelivery',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                      attachments: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/CrossRootAttachment',
                         },
                       },
                     },
@@ -10515,6 +12176,9 @@ export const contracts: {
                       },
                       status: {
                         $ref: '#/$defs/CompletionStatus',
+                      },
+                      error: {
+                        type: ['string', 'null'],
                       },
                     },
                     additionalProperties: false,
@@ -10579,10 +12243,25 @@ export const contracts: {
                     ],
                     default: null,
                   },
-                  presetId: {
-                    type: ['string', 'null'],
-                    format: 'uuid',
-                    default: null,
+                  role: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleSlug',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  roleLocation: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleLocation',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                   backend: {
                     anyOf: [
@@ -10709,6 +12388,19 @@ export const contracts: {
                     required: ['kind', 'projectId', 'path'],
                   },
                 ],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
               },
               AgentBackendPreference: {
                 description:
@@ -10957,6 +12649,38 @@ export const contracts: {
                 additionalProperties: false,
                 required: ['sessionId', 'turnId', 'runId'],
               },
+              CrossRootAttachment: {
+                description:
+                  'Metadata manifest for a binary attachment streamed alongside a cross-Root\nSend or Wake call. Only this manifest (never raw bytes) is persisted in the\noutbox and hashed into `request_digest`.',
+                type: 'object',
+                properties: {
+                  key: {
+                    description: 'Attachment stream key in the Host transport `Attachments` map.',
+                    type: 'string',
+                  },
+                  sourceArtifactId: {
+                    description:
+                      'Source Session artifact ID on the originating Root (used when streaming on dispatch).',
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['key', 'sourceArtifactId', 'name', 'mimeType', 'bytes', 'digest'],
+              },
               AgentRoomAuthor: {
                 oneOf: [
                   {
@@ -11069,7 +12793,15 @@ export const contracts: {
             $schema: 'https://json-schema.org/draft/2020-12/schema',
             title: 'AnyValue',
           },
-          resources: {},
+          resources: {
+            attachments: {
+              type: {
+                name: 'maka.bytes',
+                version: 1,
+              },
+              optional: true,
+            },
+          },
         },
         diagnostics: {
           mode: 'query',
@@ -14198,10 +15930,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -14320,6 +16052,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -14347,69 +16091,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -14630,100 +16497,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -14842,15 +16615,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -15015,10 +16791,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -15137,6 +16913,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -15164,69 +16952,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -15447,100 +17358,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -15658,6 +17475,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -18984,13 +20805,19 @@ export const contracts: {
                   rootId: {
                     type: ['string', 'null'],
                   },
+                  rootName: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
                   title: {
                     type: 'string',
                   },
-                  presetName: {
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
                     type: ['string', 'null'],
                   },
                   workspacePath: {
@@ -19990,6 +21817,11 @@ export const contracts: {
                   },
                   firstToolUseId: {
                     description: "The first step's tool, when it is one.",
+                    type: ['string', 'null'],
+                  },
+                  lastToolPresentation: {
+                    description:
+                      "Presentation key of the group's latest shown tool call, when that tool has one.",
                     type: ['string', 'null'],
                   },
                   thoughts: {
@@ -23323,10 +25155,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -23445,6 +25277,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -23472,69 +25316,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -23755,100 +25722,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -23966,6 +25839,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -24557,10 +26434,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -24679,6 +26556,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -24706,69 +26595,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -24989,100 +27001,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -25200,6 +27118,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -26843,10 +28765,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -26965,6 +28887,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -26992,69 +28926,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -27275,100 +29332,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -27486,6 +29449,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
             },
           },
@@ -27617,6 +29584,350 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['directoryIdentity', 'after'],
+              },
+            },
+          },
+          resources: {},
+        },
+        listRootSessions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionListInput',
+            type: 'object',
+            properties: {
+              rootId: {
+                description:
+                  'Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.',
+                type: ['string', 'null'],
+              },
+              kind: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentSessionKind',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
+              scope: {
+                $ref: '#/$defs/AgentSessionToolScope',
+                default: 'all',
+              },
+              parentSessionId: {
+                description:
+                  'Optional parent Session ID when scope is "children"; defaults to your own Session.',
+                type: ['string', 'null'],
+                default: null,
+              },
+              query: {
+                description: 'Case-insensitive substring matched against title or workspace path.',
+                type: ['string', 'null'],
+                default: null,
+              },
+              workspacePath: {
+                type: ['string', 'null'],
+                default: null,
+              },
+              activity: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentSessionActivity',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
+              limit: {
+                type: ['integer', 'null'],
+                format: 'uint',
+                minimum: 1,
+                maximum: 100,
+                default: null,
+              },
+              cursor: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
+              },
+              AgentSessionToolScope: {
+                oneOf: [
+                  {
+                    type: 'string',
+                    enum: ['all', 'archived'],
+                  },
+                  {
+                    description:
+                      'Direct workers created by parentSessionId (defaults to your own Session when omitted).',
+                    type: 'string',
+                    const: 'children',
+                  },
+                ],
+              },
+              AgentSessionActivity: {
+                type: 'string',
+                enum: ['idle', 'working', 'waiting'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentSessionListOutput',
+            type: 'object',
+            properties: {
+              sessions: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentSessionSummary',
+                },
+              },
+              nextCursor: {
+                type: ['string', 'null'],
+              },
+              peers: {
+                description:
+                  'Other computers enrolled on the same Maka Server (returned on local listings).',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentRemotePeerSummary',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['sessions'],
+            $defs: {
+              AgentSessionSummary: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  kind: {
+                    $ref: '#/$defs/AgentSessionKind',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  activity: {
+                    $ref: '#/$defs/AgentSessionActivity',
+                  },
+                  workspacePath: {
+                    type: 'string',
+                  },
+                  worktreeDirectory: {
+                    type: ['string', 'null'],
+                  },
+                  parentSessionId: {
+                    type: ['string', 'null'],
+                  },
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
+                    type: ['string', 'null'],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/AgentWorkspacePermissions',
+                  },
+                  labels: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                    maximum: 9007199254740991,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'kind',
+                  'title',
+                  'activity',
+                  'workspacePath',
+                  'permissions',
+                  'pinned',
+                  'archived',
+                  'revision',
+                  'updatedAt',
+                ],
+              },
+              AgentSessionKind: {
+                type: 'string',
+                enum: ['agent', 'room'],
+              },
+              AgentSessionActivity: {
+                type: 'string',
+                enum: ['idle', 'working', 'waiting'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              AgentWorkspacePermissions: {
+                type: 'object',
+                properties: {
+                  access: {
+                    $ref: '#/$defs/AgentWorkspaceAccess',
+                  },
+                  requestPermissions: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['access', 'requestPermissions'],
+              },
+              AgentWorkspaceAccess: {
+                description:
+                  'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
+                type: 'string',
+                enum: ['read_only', 'workspace_write', 'danger_full_access'],
+              },
+              AgentRemotePeerSummary: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  online: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['rootId', 'name', 'online'],
               },
             },
           },
@@ -29328,13 +31639,19 @@ export const contracts: {
                   rootId: {
                     type: ['string', 'null'],
                   },
+                  rootName: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
                   title: {
                     type: 'string',
                   },
-                  presetName: {
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
                     type: ['string', 'null'],
                   },
                   workspacePath: {
@@ -30334,6 +32651,11 @@ export const contracts: {
                   },
                   firstToolUseId: {
                     description: "The first step's tool, when it is one.",
+                    type: ['string', 'null'],
+                  },
+                  lastToolPresentation: {
+                    description:
+                      "Presentation key of the group's latest shown tool call, when that tool has one.",
                     type: ['string', 'null'],
                   },
                   thoughts: {
@@ -32609,10 +34931,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -32731,6 +35053,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -32758,69 +35092,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -33041,100 +35498,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -33253,15 +35616,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -34576,10 +36942,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -34698,6 +37064,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -34725,69 +37103,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -35008,100 +37509,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -35220,15 +37627,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -35953,10 +38363,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -36075,6 +38485,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -36102,69 +38524,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -36385,100 +38930,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -36596,6 +39047,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentCompactionProgress: {
                 type: 'object',
@@ -37357,318 +39812,6 @@ export const contracts: {
                       'Display to users: pause editors, terminals and other writers for the entire\ncapture. Hash verification is not a point-in-time consistency guarantee.',
                     type: 'string',
                     const: 'external_writers_not_fenced',
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        preset: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetRead',
-            type: 'object',
-            properties: {
-              id: {
-                type: 'string',
-                format: 'uuid',
-              },
-            },
-            additionalProperties: false,
-            required: ['id'],
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'Nullable_PresetDetail',
-            anyOf: [
-              {
-                $ref: '#/$defs/PresetDetail',
-              },
-              {
-                type: 'null',
-              },
-            ],
-            $defs: {
-              PresetDetail: {
-                type: 'object',
-                properties: {
-                  preset: {
-                    $ref: '#/$defs/Preset',
-                  },
-                  availability: {
-                    $ref: '#/$defs/PresetAvailability',
-                  },
-                },
-                additionalProperties: false,
-                required: ['preset', 'availability'],
-              },
-              Preset: {
-                type: 'object',
-                properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
-                  },
-                  name: {
-                    type: 'string',
-                  },
-                  description: {
-                    type: 'string',
-                  },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ThinkingLevel',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  enabled: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'id',
-                  'revision',
-                  'name',
-                  'description',
-                  'instruction',
-                  'model',
-                  'enabled',
-                ],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-              ThinkingLevel: {
-                type: 'string',
-                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-              },
-              PresetAvailability: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'available',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'disabled',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'modelUnavailable',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'thinkingLevelUnavailable',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                ],
-              },
-            },
-          },
-          resources: {},
-        },
-        presets: {
-          mode: 'query',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetsRead',
-            type: 'object',
-            additionalProperties: false,
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'Array_of_PresetSummary',
-            type: 'array',
-            items: {
-              $ref: '#/$defs/PresetSummary',
-            },
-            $defs: {
-              PresetSummary: {
-                type: 'object',
-                properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
-                  },
-                  name: {
-                    type: 'string',
-                  },
-                  description: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ThinkingLevel',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  enabled: {
-                    type: 'boolean',
-                  },
-                  availability: {
-                    $ref: '#/$defs/PresetAvailability',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'id',
-                  'revision',
-                  'name',
-                  'description',
-                  'model',
-                  'enabled',
-                  'availability',
-                ],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-              ThinkingLevel: {
-                type: 'string',
-                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-              },
-              PresetAvailability: {
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'available',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'disabled',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'modelUnavailable',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'thinkingLevelUnavailable',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
                   },
                 ],
               },
@@ -39101,6 +41244,11 @@ export const contracts: {
                 maxLength: 71,
                 pattern: '^sha256:[a-f0-9]{64}$',
               },
+              imageOnly: {
+                description:
+                  'When true (e.g. inline Markdown image rendering), stop after sniffing the\nheader if the file is not a supported image instead of buffering and streaming text.',
+                type: 'boolean',
+              },
             },
             additionalProperties: false,
             required: ['sessionId', 'path'],
@@ -40097,10 +42245,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -40219,6 +42367,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -40246,69 +42406,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -40425,100 +42708,6 @@ export const contracts: {
                     required: ['kind', 'position'],
                   },
                 ],
-              },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
               },
               AgentDataSource: {
                 description:
@@ -40637,6 +42826,10 @@ export const contracts: {
               AgentSessionActivity: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
+              },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
               },
               AgentRecallPassage: {
                 type: 'object',
@@ -41595,6 +43788,21 @@ export const contracts: {
           },
           resources: {},
         },
+        requestMemoryExtraction: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RequestMemoryExtraction',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'boolean',
+            type: 'boolean',
+          },
+          resources: {},
+        },
         requestSystemPermission: {
           mode: 'mutation',
           input: {
@@ -41799,6 +44007,61 @@ export const contracts: {
                 required: ['bytesBase64'],
               },
             },
+          },
+          resources: {},
+        },
+        resolveRevealTarget: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentWorkspaceFileReveal',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              path: {
+                $ref: '#/$defs/FileReadPath',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'path'],
+            $defs: {
+              FileReadPath: {
+                description:
+                  'A file selected for reading. Only workspace paths are accepted by editing APIs.',
+                anyOf: [
+                  {
+                    $ref: '#/$defs/WorkspacePath',
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      absolute: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['absolute'],
+                  },
+                ],
+              },
+              WorkspacePath: {
+                type: 'object',
+                properties: {
+                  bytesBase64: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['bytesBase64'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'string',
+            type: 'string',
           },
           resources: {},
         },
@@ -43847,6 +46110,991 @@ export const contracts: {
           },
           resources: {},
         },
+        role: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RoleRead',
+            type: 'object',
+            properties: {
+              slug: {
+                $ref: '#/$defs/RoleSlug',
+              },
+              location: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              workspace: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkspaceSelection',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            additionalProperties: false,
+            required: ['slug'],
+            $defs: {
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentWorkspaceSelection: {
+                oneOf: [
+                  {
+                    description: 'A Git worktree of the directory at `path`, managed by the Host.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'isolated_git',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    description: 'A registered Project at one of its locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
+                  {
+                    description:
+                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'directory',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'Nullable_RoleDetail',
+            anyOf: [
+              {
+                $ref: '#/$defs/RoleDetail',
+              },
+              {
+                type: 'null',
+              },
+            ],
+            $defs: {
+              RoleDetail: {
+                type: 'object',
+                properties: {
+                  summary: {
+                    $ref: '#/$defs/RoleSummary',
+                  },
+                  instruction: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['summary', 'instruction', 'digest'],
+              },
+              RoleSummary: {
+                type: 'object',
+                properties: {
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  scope: {
+                    $ref: '#/$defs/RoleScope',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackend',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendDisplay: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackendDisplay',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  availability: {
+                    $ref: '#/$defs/RoleAvailability',
+                  },
+                  overridden: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'slug',
+                  'location',
+                  'scope',
+                  'path',
+                  'name',
+                  'description',
+                  'enabled',
+                  'permissions',
+                  'workspace',
+                  'availability',
+                ],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RoleScope: {
+                type: 'string',
+                enum: ['project', 'user'],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RoleBackendDisplay: {
+                description:
+                  "Human-readable resolution of a role's optional backend for UIs and prompts.",
+                type: 'object',
+                properties: {
+                  label: {
+                    type: 'string',
+                  },
+                  sourceName: {
+                    type: 'string',
+                  },
+                  thinkingLevel: {
+                    type: ['string', 'null'],
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['label', 'sourceName'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+              RoleAvailability: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'available',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'backendUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'thinkingLevelUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalidFile',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message'],
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        roles: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RolesRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              workspace: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkspaceSelection',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              AgentWorkspaceSelection: {
+                oneOf: [
+                  {
+                    description: 'A Git worktree of the directory at `path`, managed by the Host.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'isolated_git',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    description: 'A registered Project at one of its locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
+                  {
+                    description:
+                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'directory',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RolesView',
+            type: 'object',
+            properties: {
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              roles: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/RoleSummary',
+                },
+              },
+              writableLocations: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/RoleLocation',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['revision', 'roles', 'writableLocations'],
+            $defs: {
+              RoleSummary: {
+                type: 'object',
+                properties: {
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  scope: {
+                    $ref: '#/$defs/RoleScope',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackend',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendDisplay: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackendDisplay',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  availability: {
+                    $ref: '#/$defs/RoleAvailability',
+                  },
+                  overridden: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'slug',
+                  'location',
+                  'scope',
+                  'path',
+                  'name',
+                  'description',
+                  'enabled',
+                  'permissions',
+                  'workspace',
+                  'availability',
+                ],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RoleScope: {
+                type: 'string',
+                enum: ['project', 'user'],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RoleBackendDisplay: {
+                description:
+                  "Human-readable resolution of a role's optional backend for UIs and prompts.",
+                type: 'object',
+                properties: {
+                  label: {
+                    type: 'string',
+                  },
+                  sourceName: {
+                    type: 'string',
+                  },
+                  thinkingLevel: {
+                    type: ['string', 'null'],
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['label', 'sourceName'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+              RoleAvailability: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'available',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'backendUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'thinkingLevelUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalidFile',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message'],
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         roomManage: {
           mode: 'mutation',
           input: {
@@ -43927,6 +47175,14 @@ export const contracts: {
                       },
                       sessionId: {
                         type: 'string',
+                      },
+                      memberTitle: {
+                        type: ['string', 'null'],
+                        default: null,
+                      },
+                      rootName: {
+                        type: ['string', 'null'],
+                        default: null,
                       },
                     },
                     additionalProperties: false,
@@ -45215,13 +48471,19 @@ export const contracts: {
                   rootId: {
                     type: ['string', 'null'],
                   },
+                  rootName: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
                   title: {
                     type: 'string',
                   },
-                  presetName: {
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
                     type: ['string', 'null'],
                   },
                   workspacePath: {
@@ -45901,6 +49163,788 @@ export const contracts: {
             },
           },
         },
+        saveRole: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RoleSave',
+            type: 'object',
+            properties: {
+              slug: {
+                $ref: '#/$defs/RoleSlug',
+              },
+              location: {
+                $ref: '#/$defs/RoleLocation',
+              },
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              workspace: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkspaceSelection',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              expectedDigest: {
+                type: ['string', 'null'],
+              },
+              renameFrom: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              name: {
+                type: 'string',
+              },
+              description: {
+                type: 'string',
+                default: '',
+              },
+              instruction: {
+                type: 'string',
+                default: '',
+              },
+              backend: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleBackend',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              permissions: {
+                $ref: '#/$defs/RolePermissions',
+                default: 'inherit',
+              },
+              workspaceMode: {
+                $ref: '#/$defs/RoleWorkspace',
+                default: 'same',
+              },
+              skills: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              enabled: {
+                type: 'boolean',
+                default: true,
+              },
+            },
+            additionalProperties: false,
+            required: ['slug', 'location', 'name'],
+            $defs: {
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentWorkspaceSelection: {
+                oneOf: [
+                  {
+                    description: 'A Git worktree of the directory at `path`, managed by the Host.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'isolated_git',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    description: 'A registered Project at one of its locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
+                  {
+                    description:
+                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'directory',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RoleResult',
+            oneOf: [
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'saved',
+                  },
+                  role: {
+                    $ref: '#/$defs/RoleDetail',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'role'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'deleted',
+                  },
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'slug', 'location'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'notFound',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                  actualDigest: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'actualDigest'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'slugConflict',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'invalidInput',
+                  },
+                  field: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'field'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'locationUnavailable',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'permissionDenied',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'backendUnavailable',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'thinkingLevelUnavailable',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            $defs: {
+              RoleDetail: {
+                type: 'object',
+                properties: {
+                  summary: {
+                    $ref: '#/$defs/RoleSummary',
+                  },
+                  instruction: {
+                    type: 'string',
+                  },
+                  digest: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['summary', 'instruction', 'digest'],
+              },
+              RoleSummary: {
+                type: 'object',
+                properties: {
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  scope: {
+                    $ref: '#/$defs/RoleScope',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackend',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendDisplay: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackendDisplay',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  availability: {
+                    $ref: '#/$defs/RoleAvailability',
+                  },
+                  overridden: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'slug',
+                  'location',
+                  'scope',
+                  'path',
+                  'name',
+                  'description',
+                  'enabled',
+                  'permissions',
+                  'workspace',
+                  'availability',
+                ],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RoleScope: {
+                type: 'string',
+                enum: ['project', 'user'],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RoleBackendDisplay: {
+                description:
+                  "Human-readable resolution of a role's optional backend for UIs and prompts.",
+                type: 'object',
+                properties: {
+                  label: {
+                    type: 'string',
+                  },
+                  sourceName: {
+                    type: 'string',
+                  },
+                  thinkingLevel: {
+                    type: ['string', 'null'],
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['label', 'sourceName'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+              RoleAvailability: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'available',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'backendUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'thinkingLevelUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalidFile',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message'],
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         schedule: {
           mode: 'mutation',
           input: {
@@ -46067,6 +50111,23 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'taskId', 'revision'],
+              },
+              {
+                description:
+                  'Atomically remove all completed or expired non-discovery automations with no pending fire.',
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'clear_finished',
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind'],
               },
             ],
             $defs: {
@@ -46588,6 +50649,27 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'cleared',
+                  },
+                  count: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'count', 'revision'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'conflict',
                   },
                   actual: {
@@ -46645,6 +50727,44 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'preview_schedule',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/Schedule',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  count: {
+                    type: ['integer', 'null'],
+                    format: 'uint8',
+                    minimum: 0,
+                    maximum: 255,
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'schedule', 'timezone'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'session_count',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'discovery',
                   },
                   sessionId: {
@@ -46676,6 +50796,10 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'uint64',
                     minimum: 0,
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                    default: null,
                   },
                 },
                 additionalProperties: false,
@@ -47017,6 +51141,116 @@ export const contracts: {
                   'other',
                 ],
               },
+              Schedule: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      source: {
+                        type: 'string',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                        default: 60,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'source', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression', 'startAt'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
+              },
             },
           },
           output: {
@@ -47061,6 +51295,53 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'schedule_preview',
+                  },
+                  nextFires: {
+                    type: 'array',
+                    items: {
+                      type: 'integer',
+                      format: 'int64',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'nextFires'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'session_count',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  hasError: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'revision', 'active', 'paused', 'hasError'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'page',
                   },
                   revision: {
@@ -47076,6 +51357,16 @@ export const contracts: {
                   },
                   nextCursor: {
                     type: ['string', 'null'],
+                  },
+                  counts: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentScheduleCounts',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,
@@ -47153,6 +51444,21 @@ export const contracts: {
                   sessionId: {
                     type: 'string',
                   },
+                  sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  workspacePath: {
+                    type: 'string',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/AgentScheduleSummary',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  startsNewSession: {
+                    type: 'boolean',
+                  },
                   script: {
                     type: 'boolean',
                   },
@@ -47170,6 +51476,33 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'int64',
                   },
+                  lastFireAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  lastOutcome: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Outcome',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  fireCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
                   pendingFire: {
                     type: ['string', 'null'],
                   },
@@ -47178,11 +51511,158 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
-                required: ['id', 'revision', 'title', 'sessionId', 'script', 'approved', 'status'],
+                required: [
+                  'id',
+                  'revision',
+                  'title',
+                  'sessionId',
+                  'workspacePath',
+                  'schedule',
+                  'timezone',
+                  'startsNewSession',
+                  'script',
+                  'approved',
+                  'status',
+                  'fireCount',
+                  'createdAt',
+                  'updatedAt',
+                ],
+              },
+              AgentScheduleSummary: {
+                description:
+                  'Compact schedule projection for list summaries (omits script source bodies).',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'cadence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
               },
               Status: {
                 type: 'string',
                 enum: ['active', 'paused', 'completed', 'expired'],
+              },
+              Outcome: {
+                type: 'string',
+                enum: ['ok', 'failed', 'blocked'],
+              },
+              AgentScheduleCounts: {
+                type: 'object',
+                properties: {
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  finished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  clearableFinished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  total: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['active', 'paused', 'finished', 'clearableFinished', 'total'],
               },
               AgentScheduledDetail: {
                 type: 'object',
@@ -47439,14 +51919,6 @@ export const contracts: {
                     required: ['kind', 'expression', 'startAt'],
                   },
                 ],
-              },
-              IntervalCadence: {
-                type: 'string',
-                enum: ['fixed', 'after_completion'],
-              },
-              Recurrence: {
-                type: 'string',
-                enum: ['daily', 'weekly', 'monthly'],
               },
               AgentScheduledEffect: {
                 oneOf: [
@@ -47824,10 +52296,6 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'at', 'outcome', 'message'],
-              },
-              Outcome: {
-                type: 'string',
-                enum: ['ok', 'failed', 'blocked'],
               },
               RunId: {
                 type: 'string',
@@ -48416,10 +52884,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -48538,6 +53006,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -48565,69 +53045,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -48848,100 +53451,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -49060,15 +53569,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -49209,6 +53721,19 @@ export const contracts: {
                 maxItems: 16,
                 default: [],
               },
+              stageContext: {
+                description:
+                  "Silent per-turn pointer to the user's currently open Stage document (prefix-cache safe).",
+                anyOf: [
+                  {
+                    $ref: '#/$defs/StageContextRef',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+                default: null,
+              },
               delivery: {
                 description:
                   'Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).\nPass queue to wait until the current turn finishes before delivering.',
@@ -49338,6 +53863,45 @@ export const contracts: {
               QuoteNote: {
                 description: 'Non-empty user comment attached to a quoted excerpt.',
                 type: 'string',
+              },
+              StageContextRef: {
+                description:
+                  "Lightweight pointer to the user's active Stage document for a single turn.\nRecorded on that turn's MessageInput so model prompt prefix caching across prior turns\nstays 100% intact and UI chat bubbles stay uncluttered. Metadata grants no read authority.",
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: 64,
+                  },
+                  uri: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 512,
+                  },
+                  title: {
+                    type: 'string',
+                    minLength: 1,
+                    maxLength: 256,
+                  },
+                  scope: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 64,
+                  },
+                  revision: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 128,
+                  },
+                  selection: {
+                    type: ['string', 'null'],
+                    minLength: 1,
+                    maxLength: 2048,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'title'],
               },
               AgentSendDelivery: {
                 oneOf: [
@@ -50568,10 +55132,25 @@ export const contracts: {
                 ],
                 default: null,
               },
-              presetId: {
-                type: ['string', 'null'],
-                format: 'uuid',
-                default: null,
+              role: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+              roleLocation: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
               },
               backend: {
                 anyOf: [
@@ -50698,6 +55277,19 @@ export const contracts: {
                     required: ['kind', 'projectId', 'path'],
                   },
                 ],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
               },
               AgentBackendPreference: {
                 description:
@@ -50902,10 +55494,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -51024,6 +55616,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -51051,69 +55655,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -51334,100 +56061,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -51546,15 +56179,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -51577,6 +56213,11 @@ export const contracts: {
             title: 'AgentSessionListInput',
             type: 'object',
             properties: {
+              rootId: {
+                description:
+                  'Optional peer Root ID (64-char hex) to list non-private Sessions on another computer.',
+                type: ['string', 'null'],
+              },
               kind: {
                 anyOf: [
                   {
@@ -51670,6 +56311,14 @@ export const contracts: {
               nextCursor: {
                 type: ['string', 'null'],
               },
+              peers: {
+                description:
+                  'Other computers enrolled on the same Maka Server (returned on local listings).',
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentRemotePeerSummary',
+                },
+              },
             },
             additionalProperties: false,
             required: ['sessions'],
@@ -51698,7 +56347,10 @@ export const contracts: {
                   parentSessionId: {
                     type: ['string', 'null'],
                   },
-                  presetName: {
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
                     type: ['string', 'null'],
                   },
                   backend: {
@@ -51877,6 +56529,22 @@ export const contracts: {
                   'Session sandbox policy. Full access disables isolation and permits Computer Use\nwithout additional application, browser or audio consent.',
                 type: 'string',
                 enum: ['read_only', 'workspace_write', 'danger_full_access'],
+              },
+              AgentRemotePeerSummary: {
+                type: 'object',
+                properties: {
+                  rootId: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  online: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['rootId', 'name', 'online'],
               },
             },
           },
@@ -52419,7 +57087,10 @@ export const contracts: {
                   parentSessionId: {
                     type: ['string', 'null'],
                   },
-                  presetName: {
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
                     type: ['string', 'null'],
                   },
                   backend: {
@@ -53933,12 +58604,11 @@ export const contracts: {
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -54442,7 +59112,10 @@ export const contracts: {
                   parentSessionId: {
                     type: ['string', 'null'],
                   },
-                  presetName: {
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
                     type: ['string', 'null'],
                   },
                   backend: {
@@ -54635,6 +59308,11 @@ export const contracts: {
                     type: 'boolean',
                   },
                   error: {
+                    type: ['string', 'null'],
+                  },
+                  replyPreview: {
+                    description:
+                      "Single-line preview of the latest completed Run's final assistant reply.",
                     type: ['string', 'null'],
                   },
                   blockers: {
@@ -56056,13 +60734,19 @@ export const contracts: {
                   rootId: {
                     type: ['string', 'null'],
                   },
+                  rootName: {
+                    type: ['string', 'null'],
+                  },
                   sessionId: {
                     type: 'string',
                   },
                   title: {
                     type: 'string',
                   },
-                  presetName: {
+                  roleName: {
+                    type: ['string', 'null'],
+                  },
+                  roleSlug: {
                     type: ['string', 'null'],
                   },
                   workspacePath: {
@@ -56182,6 +60866,9 @@ export const contracts: {
                     format: 'uint64',
                     minimum: 0,
                     maximum: 9007199254740991,
+                  },
+                  sourceCitation: {
+                    type: 'boolean',
                   },
                   text: {
                     type: 'string',
@@ -57320,6 +62007,380 @@ export const contracts: {
           },
           resources: {},
         },
+        setAutomaticMemory: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SetAutomaticMemory',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              enabled: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'enabled'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AutomaticMemoryStatus',
+            type: 'object',
+            properties: {
+              enabled: {
+                type: 'boolean',
+              },
+              epoch: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              settledThrough: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              pendingThrough: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+              receipts: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AutomaticMemoryReceipt',
+                },
+              },
+              nextBeforeSequence: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['enabled', 'epoch', 'settledThrough', 'receipts'],
+            $defs: {
+              AutomaticMemoryReceipt: {
+                type: 'object',
+                properties: {
+                  afterSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  throughSequence: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  outcome: {
+                    $ref: '#/$defs/AutomaticMemoryOutcome',
+                  },
+                  result: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/MemoryBatchResult',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  operationId: {
+                    type: ['string', 'null'],
+                    format: 'uuid',
+                  },
+                  attempts: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['afterSequence', 'throughSequence', 'outcome', 'attempts'],
+              },
+              AutomaticMemoryOutcome: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'saved',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'empty',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'skipped',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'failed',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              MemoryBatchResult: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'committed',
+                      },
+                      results: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/MemoryResult',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'results'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'retryable',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                ],
+              },
+              MemoryResult: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'created',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'revised',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'unresolved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'retryable',
+                      },
+                      reason: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'reason'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'evidence_added',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'suppressed',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'saved',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'deleted',
+                      },
+                      id: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      revision: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'id', 'revision'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'conflict',
+                      },
+                      actual: {
+                        type: 'integer',
+                        format: 'uint64',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'actual'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'not_found',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalid_state',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         setCompactionPrompt: {
           mode: 'mutation',
           input: {
@@ -57409,10 +62470,10 @@ export const contracts: {
                   kind: {
                     $ref: '#/$defs/AgentSessionKind',
                   },
-                  appliedPreset: {
+                  appliedRole: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/AppliedPreset',
+                        $ref: '#/$defs/AppliedRole',
                       },
                       {
                         type: 'null',
@@ -57531,6 +62592,18 @@ export const contracts: {
                   activity: {
                     $ref: '#/$defs/AgentSessionActivity',
                   },
+                  lastRunTerminal: {
+                    description:
+                      'Terminal outcome of the latest settled Run when the session is idle.',
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Terminal',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
                 },
                 additionalProperties: false,
                 required: [
@@ -57558,69 +62631,192 @@ export const contracts: {
                 type: 'string',
                 enum: ['agent', 'room'],
               },
-              AppliedPreset: {
+              AppliedRole: {
                 description:
-                  'Immutable execution configuration captured when a session is created.',
+                  'Immutable role snapshot frozen when a session is created from a Role.',
                 type: 'object',
                 properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
                   },
                   name: {
                     type: 'string',
                   },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
+                  location: {
                     anyOf: [
                       {
-                        $ref: '#/$defs/ThinkingLevel',
+                        $ref: '#/$defs/RoleLocation',
                       },
                       {
                         type: 'null',
                       },
                     ],
                   },
-                },
-                additionalProperties: false,
-                required: ['id', 'revision', 'name', 'instruction', 'model'],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
+                  description: {
+                    type: 'string',
+                    default: '',
+                  },
+                  instruction: {
+                    type: 'string',
+                    default: '',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendLabel: {
                     type: ['string', 'null'],
                   },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
+                  backendSourceName: {
+                    type: ['string', 'null'],
                   },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                    default: 'inherit',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                    default: 'same',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
                   },
                 },
-                required: ['connectionId', 'modelId'],
+                additionalProperties: false,
+                required: ['slug', 'name'],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
               },
               ThinkingLevel: {
                 type: 'string',
                 enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
               },
               AgentSessionBranch: {
                 description:
@@ -57841,100 +63037,6 @@ export const contracts: {
                 type: 'string',
                 format: 'uuid',
               },
-              AgentBackendPreference: {
-                description:
-                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'model',
-                      },
-                      connectionId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      modelId: {
-                        type: 'string',
-                        minLength: 1,
-                      },
-                      serviceTier: {
-                        type: ['string', 'null'],
-                      },
-                      thinkingLevel: {
-                        anyOf: [
-                          {
-                            $ref: '#/$defs/ThinkingLevel',
-                          },
-                          {
-                            type: 'null',
-                          },
-                        ],
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'connectionId', 'modelId'],
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'executor',
-                      },
-                      selection: {
-                        $ref: '#/$defs/AgentExecutorSelection',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'selection'],
-                  },
-                ],
-              },
-              AgentExecutorSelection: {
-                type: 'object',
-                properties: {
-                  executor: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  settings: {
-                    $ref: '#/$defs/ExecutorSettings',
-                  },
-                },
-                additionalProperties: false,
-                required: ['executor', 'settings'],
-              },
-              ExecutorSettings: {
-                description:
-                  'Executor-owned model selection, independent of Host model connections.',
-                type: 'object',
-                properties: {
-                  model: {
-                    type: ['string', 'null'],
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ExecutorEffort',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  runtime: {
-                    type: ['string', 'null'],
-                  },
-                },
-                additionalProperties: false,
-              },
-              ExecutorEffort: {
-                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
-                type: 'string',
-              },
               AgentDataSource: {
                 description:
                   'Stable business-data origin, independent of package or activation revisions.',
@@ -58053,15 +63155,18 @@ export const contracts: {
                 type: 'string',
                 enum: ['idle', 'working', 'waiting'],
               },
+              Terminal: {
+                type: 'string',
+                enum: ['completed', 'failed', 'cancelled'],
+              },
               AgentRejection: {
                 type: 'string',
                 enum: [
-                  'preset_not_found',
-                  'preset_disabled',
-                  'preset_conflict',
-                  'preset_model_unavailable',
-                  'preset_thinking_level_unavailable',
-                  'preset_backend_conflict',
+                  'role_not_found',
+                  'role_disabled',
+                  'role_invalid',
+                  'role_backend_unavailable',
+                  'role_thinking_level_unavailable',
                   'permission_change_requires_user',
                   'title_invalid',
                   'labels_invalid',
@@ -60063,6 +65168,58 @@ export const contracts: {
           },
           resources: {},
         },
+        testScheduleScript: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentScheduleScriptTest',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: 'string',
+              },
+              source: {
+                type: 'string',
+              },
+              taskId: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['sessionId', 'source'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentScheduleScriptTestResult',
+            type: 'object',
+            properties: {
+              ok: {
+                type: 'boolean',
+              },
+              triggered: {
+                type: ['boolean', 'null'],
+              },
+              stdout: {
+                type: 'string',
+              },
+              stderr: {
+                type: 'string',
+              },
+              error: {
+                type: ['string', 'null'],
+              },
+              durationMs: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['ok', 'stdout', 'stderr', 'durationMs'],
+          },
+          resources: {},
+        },
         toolImage: {
           mode: 'query',
           input: {
@@ -60507,304 +65664,6 @@ export const contracts: {
                 additionalProperties: false,
               },
             ],
-          },
-          resources: {},
-        },
-        updatePreset: {
-          mode: 'mutation',
-          input: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetUpdate',
-            type: 'object',
-            properties: {
-              id: {
-                type: 'string',
-                format: 'uuid',
-              },
-              expectedRevision: {
-                $ref: '#/$defs/PresetRevision',
-              },
-              name: {
-                type: ['string', 'null'],
-              },
-              description: {
-                type: ['string', 'null'],
-              },
-              instruction: {
-                type: ['string', 'null'],
-              },
-              model: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-              thinkingLevel: {
-                anyOf: [
-                  {
-                    $ref: '#/$defs/PresetThinkingChange',
-                  },
-                  {
-                    type: 'null',
-                  },
-                ],
-              },
-              enabled: {
-                type: ['boolean', 'null'],
-              },
-            },
-            additionalProperties: false,
-            required: ['id', 'expectedRevision'],
-            $defs: {
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-              PresetThinkingChange: {
-                description: 'Omission preserves the setting; Default explicitly clears it.',
-                oneOf: [
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'default',
-                      },
-                    },
-                    required: ['kind'],
-                    additionalProperties: false,
-                  },
-                  {
-                    type: 'object',
-                    properties: {
-                      kind: {
-                        type: 'string',
-                        const: 'set',
-                      },
-                      value: {
-                        $ref: '#/$defs/ThinkingLevel',
-                      },
-                    },
-                    additionalProperties: false,
-                    required: ['kind', 'value'],
-                  },
-                ],
-              },
-              ThinkingLevel: {
-                type: 'string',
-                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-              },
-            },
-          },
-          output: {
-            $schema: 'https://json-schema.org/draft/2020-12/schema',
-            title: 'PresetResult',
-            oneOf: [
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'saved',
-                  },
-                  preset: {
-                    $ref: '#/$defs/Preset',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'preset'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'deleted',
-                  },
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'id'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'notFound',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'conflict',
-                  },
-                  actual: {
-                    $ref: '#/$defs/PresetRevision',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'actual'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'nameConflict',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'invalidInput',
-                  },
-                  field: {
-                    type: 'string',
-                  },
-                },
-                additionalProperties: false,
-                required: ['kind', 'field'],
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'modelUnavailable',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-              {
-                type: 'object',
-                properties: {
-                  kind: {
-                    type: 'string',
-                    const: 'thinkingLevelUnavailable',
-                  },
-                },
-                required: ['kind'],
-                additionalProperties: false,
-              },
-            ],
-            $defs: {
-              Preset: {
-                type: 'object',
-                properties: {
-                  id: {
-                    type: 'string',
-                    format: 'uuid',
-                  },
-                  revision: {
-                    $ref: '#/$defs/PresetRevision',
-                  },
-                  name: {
-                    type: 'string',
-                  },
-                  description: {
-                    type: 'string',
-                  },
-                  instruction: {
-                    type: 'string',
-                  },
-                  model: {
-                    $ref: '#/$defs/ModelSelection',
-                  },
-                  thinkingLevel: {
-                    anyOf: [
-                      {
-                        $ref: '#/$defs/ThinkingLevel',
-                      },
-                      {
-                        type: 'null',
-                      },
-                    ],
-                  },
-                  enabled: {
-                    type: 'boolean',
-                  },
-                },
-                additionalProperties: false,
-                required: [
-                  'id',
-                  'revision',
-                  'name',
-                  'description',
-                  'instruction',
-                  'model',
-                  'enabled',
-                ],
-              },
-              PresetRevision: {
-                type: 'integer',
-                format: 'uint64',
-                minimum: 1,
-                maximum: 9007199254740991,
-              },
-              ModelSelection: {
-                description:
-                  'Selected model and optional service tier, resolved from the connection at admission.',
-                type: 'object',
-                properties: {
-                  serviceTier: {
-                    type: ['string', 'null'],
-                  },
-                  connectionId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                  modelId: {
-                    type: 'string',
-                    minLength: 1,
-                  },
-                },
-                required: ['connectionId', 'modelId'],
-              },
-              ThinkingLevel: {
-                type: 'string',
-                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
-              },
-            },
           },
           resources: {},
         },
@@ -62999,6 +67858,484 @@ export const contracts: {
           },
           resources: {},
         },
+        watchRoles: {
+          mode: 'subscription',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RolesRead',
+            type: 'object',
+            properties: {
+              sessionId: {
+                type: ['string', 'null'],
+              },
+              workspace: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/AgentWorkspaceSelection',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              AgentWorkspaceSelection: {
+                oneOf: [
+                  {
+                    description: 'A Git worktree of the directory at `path`, managed by the Host.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'isolated_git',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    description: 'A registered Project at one of its locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'project',
+                      },
+                      projectId: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'projectId', 'path'],
+                  },
+                  {
+                    description:
+                      'The directory at `path`: absolute, `~` standing for the home directory,\nwithin the configured workspace locations.',
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'directory',
+                      },
+                      path: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'path'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'session',
+                      },
+                      sessionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionId'],
+                  },
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'RolesView',
+            type: 'object',
+            properties: {
+              revision: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              roles: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/RoleSummary',
+                },
+              },
+              writableLocations: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/RoleLocation',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['revision', 'roles', 'writableLocations'],
+            $defs: {
+              RoleSummary: {
+                type: 'object',
+                properties: {
+                  slug: {
+                    $ref: '#/$defs/RoleSlug',
+                  },
+                  location: {
+                    $ref: '#/$defs/RoleLocation',
+                  },
+                  scope: {
+                    $ref: '#/$defs/RoleScope',
+                  },
+                  path: {
+                    type: 'string',
+                  },
+                  name: {
+                    type: 'string',
+                  },
+                  description: {
+                    type: 'string',
+                  },
+                  enabled: {
+                    type: 'boolean',
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackend',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  backendDisplay: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/RoleBackendDisplay',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  permissions: {
+                    $ref: '#/$defs/RolePermissions',
+                  },
+                  workspace: {
+                    $ref: '#/$defs/RoleWorkspace',
+                  },
+                  skills: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                    default: [],
+                  },
+                  availability: {
+                    $ref: '#/$defs/RoleAvailability',
+                  },
+                  overridden: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'slug',
+                  'location',
+                  'scope',
+                  'path',
+                  'name',
+                  'description',
+                  'enabled',
+                  'permissions',
+                  'workspace',
+                  'availability',
+                ],
+              },
+              RoleSlug: {
+                description:
+                  'Lowercase ASCII role slug matching `<slug>.md` inside an agents directory.',
+                type: 'string',
+                minLength: 1,
+                maxLength: 64,
+              },
+              RoleLocation: {
+                description:
+                  'Standard user/project role directories ordered from highest to lowest precedence.',
+                type: 'string',
+                enum: ['project:maka', 'project:agents', 'user:maka', 'user:agents'],
+              },
+              RoleScope: {
+                type: 'string',
+                enum: ['project', 'user'],
+              },
+              RoleBackend: {
+                description:
+                  'Optional execution target declared in a role file.\nSupports both native models (portable connection slug or ID) and external executors.',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connection: {
+                        description:
+                          'Connection slug (preferred for portability) or connection ID.',
+                        type: 'string',
+                      },
+                      modelId: {
+                        type: 'string',
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connection', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              ThinkingLevel: {
+                type: 'string',
+                enum: ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+              },
+              AgentExecutorSelection: {
+                type: 'object',
+                properties: {
+                  executor: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  settings: {
+                    $ref: '#/$defs/ExecutorSettings',
+                  },
+                },
+                additionalProperties: false,
+                required: ['executor', 'settings'],
+              },
+              ExecutorSettings: {
+                description:
+                  'Executor-owned model selection, independent of Host model connections.',
+                type: 'object',
+                properties: {
+                  model: {
+                    type: ['string', 'null'],
+                  },
+                  thinkingLevel: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/ExecutorEffort',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  runtime: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+              },
+              ExecutorEffort: {
+                description: "Runtime-native effort, not a Host model's closed reasoning enum.",
+                type: 'string',
+              },
+              RoleBackendDisplay: {
+                description:
+                  "Human-readable resolution of a role's optional backend for UIs and prompts.",
+                type: 'object',
+                properties: {
+                  label: {
+                    type: 'string',
+                  },
+                  sourceName: {
+                    type: 'string',
+                  },
+                  thinkingLevel: {
+                    type: ['string', 'null'],
+                  },
+                  serviceTier: {
+                    type: ['string', 'null'],
+                  },
+                  backend: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentBackendPreference',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                },
+                additionalProperties: false,
+                required: ['label', 'sourceName'],
+              },
+              AgentBackendPreference: {
+                description:
+                  "The next turn's choice, independent of an already admitted execution.\nModel revisions are resolved afresh; preferences never grant execution authority.",
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'model',
+                      },
+                      connectionId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      modelId: {
+                        type: 'string',
+                        minLength: 1,
+                      },
+                      serviceTier: {
+                        type: ['string', 'null'],
+                      },
+                      thinkingLevel: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/ThinkingLevel',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'connectionId', 'modelId'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'executor',
+                      },
+                      selection: {
+                        $ref: '#/$defs/AgentExecutorSelection',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'selection'],
+                  },
+                ],
+              },
+              RolePermissions: {
+                description:
+                  'Safe declarative workspace access bound for a role.\nRole files can narrow permissions but can never escalate beyond the caller/Host ceiling.',
+                type: 'string',
+                enum: ['inherit', 'read_only', 'workspace_write'],
+              },
+              RoleWorkspace: {
+                description:
+                  'Default workspace isolation strategy when creating a session from this role.',
+                type: 'string',
+                enum: ['same', 'worktree'],
+              },
+              RoleAvailability: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'available',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'disabled',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'backendUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'thinkingLevelUnavailable',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'invalidFile',
+                      },
+                      message: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'message'],
+                  },
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
         watchSchedules: {
           mode: 'subscription',
           input: {
@@ -63021,6 +68358,44 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['kind', 'effect'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'preview_schedule',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/Schedule',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  count: {
+                    type: ['integer', 'null'],
+                    format: 'uint8',
+                    minimum: 0,
+                    maximum: 255,
+                    default: null,
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'schedule', 'timezone'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'session_count',
+                  },
+                  sessionId: {
+                    type: 'string',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'sessionId'],
               },
               {
                 type: 'object',
@@ -63058,6 +68433,10 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'uint64',
                     minimum: 0,
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                    default: null,
                   },
                 },
                 additionalProperties: false,
@@ -63399,6 +68778,116 @@ export const contracts: {
                   'other',
                 ],
               },
+              Schedule: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      source: {
+                        type: 'string',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                        default: 60,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'source', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'startAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                      startAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression', 'startAt'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
+              },
             },
           },
           output: {
@@ -63443,6 +68932,53 @@ export const contracts: {
                 properties: {
                   kind: {
                     type: 'string',
+                    const: 'schedule_preview',
+                  },
+                  nextFires: {
+                    type: 'array',
+                    items: {
+                      type: 'integer',
+                      format: 'int64',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'nextFires'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'session_count',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  hasError: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: ['kind', 'revision', 'active', 'paused', 'hasError'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
                     const: 'page',
                   },
                   revision: {
@@ -63458,6 +68994,16 @@ export const contracts: {
                   },
                   nextCursor: {
                     type: ['string', 'null'],
+                  },
+                  counts: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/AgentScheduleCounts',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
                   },
                 },
                 additionalProperties: false,
@@ -63535,6 +69081,21 @@ export const contracts: {
                   sessionId: {
                     type: 'string',
                   },
+                  sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  workspacePath: {
+                    type: 'string',
+                  },
+                  schedule: {
+                    $ref: '#/$defs/AgentScheduleSummary',
+                  },
+                  timezone: {
+                    type: 'string',
+                  },
+                  startsNewSession: {
+                    type: 'boolean',
+                  },
                   script: {
                     type: 'boolean',
                   },
@@ -63552,6 +69113,33 @@ export const contracts: {
                     type: ['integer', 'null'],
                     format: 'int64',
                   },
+                  lastFireAt: {
+                    type: ['integer', 'null'],
+                    format: 'int64',
+                  },
+                  lastOutcome: {
+                    anyOf: [
+                      {
+                        $ref: '#/$defs/Outcome',
+                      },
+                      {
+                        type: 'null',
+                      },
+                    ],
+                  },
+                  fireCount: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  createdAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'int64',
+                  },
                   pendingFire: {
                     type: ['string', 'null'],
                   },
@@ -63560,11 +69148,158 @@ export const contracts: {
                   },
                 },
                 additionalProperties: false,
-                required: ['id', 'revision', 'title', 'sessionId', 'script', 'approved', 'status'],
+                required: [
+                  'id',
+                  'revision',
+                  'title',
+                  'sessionId',
+                  'workspacePath',
+                  'schedule',
+                  'timezone',
+                  'startsNewSession',
+                  'script',
+                  'approved',
+                  'status',
+                  'fireCount',
+                  'createdAt',
+                  'updatedAt',
+                ],
+              },
+              AgentScheduleSummary: {
+                description:
+                  'Compact schedule projection for list summaries (omits script source bodies).',
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'once',
+                      },
+                      runAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'runAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'interval',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      cadence: {
+                        $ref: '#/$defs/IntervalCadence',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds', 'cadence'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'calendar',
+                      },
+                      recurrence: {
+                        $ref: '#/$defs/Recurrence',
+                      },
+                      anchorAt: {
+                        type: 'integer',
+                        format: 'int64',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'recurrence', 'anchorAt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'cron',
+                      },
+                      expression: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'expression'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'script',
+                      },
+                      everySeconds: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'everySeconds'],
+                  },
+                ],
+              },
+              IntervalCadence: {
+                type: 'string',
+                enum: ['fixed', 'after_completion'],
+              },
+              Recurrence: {
+                type: 'string',
+                enum: ['daily', 'weekly', 'monthly'],
               },
               Status: {
                 type: 'string',
                 enum: ['active', 'paused', 'completed', 'expired'],
+              },
+              Outcome: {
+                type: 'string',
+                enum: ['ok', 'failed', 'blocked'],
+              },
+              AgentScheduleCounts: {
+                type: 'object',
+                properties: {
+                  active: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  paused: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  finished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  clearableFinished: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                  total: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['active', 'paused', 'finished', 'clearableFinished', 'total'],
               },
               AgentScheduledDetail: {
                 type: 'object',
@@ -63821,14 +69556,6 @@ export const contracts: {
                     required: ['kind', 'expression', 'startAt'],
                   },
                 ],
-              },
-              IntervalCadence: {
-                type: 'string',
-                enum: ['fixed', 'after_completion'],
-              },
-              Recurrence: {
-                type: 'string',
-                enum: ['daily', 'weekly', 'monthly'],
               },
               AgentScheduledEffect: {
                 oneOf: [
@@ -64206,10 +69933,6 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'at', 'outcome', 'message'],
-              },
-              Outcome: {
-                type: 'string',
-                enum: ['ok', 'failed', 'blocked'],
               },
               RunId: {
                 type: 'string',
@@ -66299,6 +72022,103 @@ export const contracts: {
                     required: ['kind', 'diagnostic'],
                   },
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+      },
+    },
+  },
+  toolProvider: {
+    name: 'maka.agent.ToolProvider',
+    version: 1,
+    transport: 'remote',
+    interface: {
+      kind: 'service',
+      methods: {
+        callTool: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderCallInput',
+            type: 'object',
+            properties: {
+              name: {
+                type: 'string',
+                minLength: 1,
+              },
+              arguments: true,
+              sessionId: {
+                type: 'string',
+                minLength: 1,
+              },
+              workspacePath: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            additionalProperties: false,
+            required: ['name', 'arguments', 'sessionId'],
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderCallOutput',
+            type: 'object',
+            properties: {
+              content: true,
+              isError: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+            required: ['content'],
+          },
+          resources: {},
+        },
+        listTools: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderListInput',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'AgentToolProviderListOutput',
+            type: 'object',
+            properties: {
+              tools: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/AgentToolProviderTool',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['tools'],
+            $defs: {
+              AgentToolProviderTool: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  description: {
+                    type: 'string',
+                    minLength: 1,
+                  },
+                  inputSchema: true,
+                  nestable: {
+                    type: 'boolean',
+                    default: true,
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'description', 'inputSchema'],
               },
             },
           },
@@ -79616,6 +85436,858 @@ export const contracts: {
           },
           resources: {},
         },
+        storageArchivedSessions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageArchivedSessionsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageArchivedSessionsOutput',
+            type: 'object',
+            properties: {
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageArchivedSessionRef',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['items'],
+            $defs: {
+              SettingsStorageArchivedSessionRef: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['sessionId', 'revision'],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageCheckpoints: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCheckpointsRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCheckpointsPage',
+            type: 'object',
+            properties: {
+              sharedStorage: {
+                type: 'boolean',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              orphanBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              orphanObjectCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              orphanSessionCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              activeOperationCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              sessions: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageCheckpointSessionItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'sharedStorage',
+              'totalBytes',
+              'orphanBytes',
+              'orphanObjectCount',
+              'orphanSessionCount',
+              'activeOperationCount',
+              'sessions',
+            ],
+            $defs: {
+              SettingsStorageCheckpointSessionItem: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  sessionTitle: {
+                    type: 'string',
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  checkpointCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  referencedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reclaimableBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  latestModifiedAtMs: {
+                    type: ['integer', 'null'],
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  active: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sessionId',
+                  'sessionTitle',
+                  'archived',
+                  'checkpointCount',
+                  'referencedBytes',
+                  'reclaimableBytes',
+                  'latestModifiedAtMs',
+                  'active',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageCleanup: {
+          mode: 'mutation',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCleanupInput',
+            type: 'object',
+            properties: {
+              action: {
+                $ref: '#/$defs/SettingsStorageCleanupAction',
+              },
+            },
+            additionalProperties: false,
+            required: ['action'],
+            $defs: {
+              SettingsStorageCleanupAction: {
+                oneOf: [
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'compact_database',
+                      },
+                    },
+                    required: ['kind'],
+                    additionalProperties: false,
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'reclaim_safe',
+                      },
+                      targets: {
+                        type: 'array',
+                        items: {
+                          $ref: '#/$defs/SettingsStorageSafeTarget',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'targets'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remove_worktrees',
+                      },
+                      ids: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      allowDirtyIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                        default: [],
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'ids'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'purge_checkpoints',
+                      },
+                      sessionIds: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'sessionIds'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
+                        const: 'remove_orphan_plugin_dir',
+                      },
+                      dirName: {
+                        type: 'string',
+                      },
+                    },
+                    additionalProperties: false,
+                    required: ['kind', 'dirName'],
+                  },
+                ],
+              },
+              SettingsStorageSafeTarget: {
+                type: 'string',
+                enum: [
+                  'database',
+                  'updates_cache',
+                  'orphan_checkpoints',
+                  'clean_worktrees',
+                  'orphan_plugin_data',
+                ],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageCleanupResult',
+            type: 'object',
+            properties: {
+              reclaimedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              removedItems: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              skippedItems: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            additionalProperties: false,
+            required: ['reclaimedBytes', 'removedItems', 'skippedItems'],
+          },
+          resources: {},
+        },
+        storageOverview: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageOverviewRead',
+            type: 'object',
+            properties: {
+              waitForDbstat: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageOverview',
+            type: 'object',
+            properties: {
+              stateRootPath: {
+                type: 'string',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              reclaimableSafeBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              categories: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageCategory',
+                },
+              },
+              details: {
+                $ref: '#/$defs/SettingsStorageOverviewDetails',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'stateRootPath',
+              'totalBytes',
+              'reclaimableSafeBytes',
+              'categories',
+              'details',
+            ],
+            $defs: {
+              SettingsStorageCategory: {
+                type: 'object',
+                properties: {
+                  id: {
+                    $ref: '#/$defs/SettingsStorageCategoryId',
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reclaimableBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  itemCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  secondaryCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  warning: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'bytes',
+                  'reclaimableBytes',
+                  'itemCount',
+                  'secondaryCount',
+                  'warning',
+                ],
+              },
+              SettingsStorageCategoryId: {
+                type: 'string',
+                enum: [
+                  'conversations',
+                  'worktrees',
+                  'checkpoints',
+                  'search_memory',
+                  'plugins',
+                  'system',
+                ],
+              },
+              SettingsStorageOverviewDetails: {
+                type: 'object',
+                properties: {
+                  artifactBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  importedSnapshotBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  sharedContentBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  searchIndexBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  memoryBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  memoryEntryCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  databaseBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  databaseWalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  databaseFreelistBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  pendingContentReleases: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  dbstatAvailable: {
+                    type: 'boolean',
+                  },
+                  dbstatPending: {
+                    type: 'boolean',
+                  },
+                  configBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  clientStateBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatesCacheBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatesCacheFiles: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointOrphanBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointOrphanObjects: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointOrphanSessions: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  checkpointActiveOperations: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  worktreeOrphanCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  plugins: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/SettingsStoragePluginItem',
+                    },
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'artifactBytes',
+                  'importedSnapshotBytes',
+                  'sharedContentBytes',
+                  'searchIndexBytes',
+                  'memoryBytes',
+                  'memoryEntryCount',
+                  'databaseBytes',
+                  'databaseWalBytes',
+                  'databaseFreelistBytes',
+                  'pendingContentReleases',
+                  'dbstatAvailable',
+                  'dbstatPending',
+                  'configBytes',
+                  'clientStateBytes',
+                  'updatesCacheBytes',
+                  'updatesCacheFiles',
+                  'checkpointOrphanBytes',
+                  'checkpointOrphanObjects',
+                  'checkpointOrphanSessions',
+                  'checkpointActiveOperations',
+                  'worktreeOrphanCount',
+                  'plugins',
+                ],
+              },
+              SettingsStoragePluginItem: {
+                type: 'object',
+                properties: {
+                  packageId: {
+                    type: 'string',
+                  },
+                  installed: {
+                    type: 'boolean',
+                  },
+                  active: {
+                    type: 'boolean',
+                  },
+                  versions: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  packageBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  kvBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  dirBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  totalBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  orphaned: {
+                    type: 'boolean',
+                  },
+                  dirName: {
+                    type: ['string', 'null'],
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'packageId',
+                  'installed',
+                  'active',
+                  'versions',
+                  'packageBytes',
+                  'kvBytes',
+                  'dirBytes',
+                  'totalBytes',
+                  'orphaned',
+                  'dirName',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageSessions: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageSessionsRead',
+            type: 'object',
+            properties: {
+              filter: {
+                $ref: '#/$defs/SettingsStorageSessionFilter',
+              },
+              query: {
+                type: 'string',
+                default: '',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+                default: 0,
+              },
+              limit: {
+                type: 'integer',
+                format: 'uint',
+                minimum: 0,
+                default: 0,
+              },
+            },
+            additionalProperties: false,
+            $defs: {
+              SettingsStorageSessionFilter: {
+                type: 'string',
+                enum: ['all', 'archived', 'media', 'imported'],
+              },
+            },
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageSessionsPage',
+            type: 'object',
+            properties: {
+              totalCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              filteredCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              archivedCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              archivedReclaimableBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageSessionItem',
+                },
+              },
+              hasMore: {
+                type: 'boolean',
+              },
+            },
+            additionalProperties: false,
+            required: [
+              'totalCount',
+              'filteredCount',
+              'archivedCount',
+              'archivedReclaimableBytes',
+              'items',
+              'hasMore',
+            ],
+            $defs: {
+              SettingsStorageSessionItem: {
+                type: 'object',
+                properties: {
+                  sessionId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  kind: {
+                    type: 'string',
+                  },
+                  workspacePath: {
+                    type: ['string', 'null'],
+                  },
+                  archived: {
+                    type: 'boolean',
+                  },
+                  pinned: {
+                    type: 'boolean',
+                  },
+                  working: {
+                    type: 'boolean',
+                  },
+                  imported: {
+                    type: 'boolean',
+                  },
+                  updatedAtMs: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  artifactCount: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  artifactBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  referencedBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  reclaimableBytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'sessionId',
+                  'revision',
+                  'title',
+                  'kind',
+                  'workspacePath',
+                  'archived',
+                  'pinned',
+                  'working',
+                  'imported',
+                  'updatedAtMs',
+                  'artifactCount',
+                  'artifactBytes',
+                  'referencedBytes',
+                  'reclaimableBytes',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        storageWorktrees: {
+          mode: 'query',
+          input: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageWorktreesRead',
+            type: 'object',
+            additionalProperties: false,
+          },
+          output: {
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            title: 'SettingsStorageWorktreesPage',
+            type: 'object',
+            properties: {
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              cleanReclaimableBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              items: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/SettingsStorageWorktreeItem',
+                },
+              },
+            },
+            additionalProperties: false,
+            required: ['totalBytes', 'cleanReclaimableBytes', 'items'],
+            $defs: {
+              SettingsStorageWorktreeItem: {
+                type: 'object',
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  sessionId: {
+                    type: ['string', 'null'],
+                  },
+                  sessionTitle: {
+                    type: ['string', 'null'],
+                  },
+                  sourcePath: {
+                    type: ['string', 'null'],
+                  },
+                  branch: {
+                    type: ['string', 'null'],
+                  },
+                  bytes: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  status: {
+                    $ref: '#/$defs/SettingsStorageWorktreeStatus',
+                  },
+                  gitState: {
+                    $ref: '#/$defs/SettingsStorageWorktreeGitState',
+                  },
+                  dirty: {
+                    type: 'boolean',
+                  },
+                  locked: {
+                    type: 'boolean',
+                  },
+                  removable: {
+                    type: 'boolean',
+                  },
+                },
+                additionalProperties: false,
+                required: [
+                  'id',
+                  'sessionId',
+                  'sessionTitle',
+                  'sourcePath',
+                  'branch',
+                  'bytes',
+                  'status',
+                  'gitState',
+                  'dirty',
+                  'locked',
+                  'removable',
+                ],
+              },
+              SettingsStorageWorktreeStatus: {
+                type: 'string',
+                enum: ['working', 'idle', 'orphan', 'retired'],
+              },
+              SettingsStorageWorktreeGitState: {
+                type: 'string',
+                enum: ['clean', 'dirty', 'unknown'],
+              },
+            },
+          },
+          resources: {},
+        },
         transcribeDictation: {
           mode: 'query',
           input: {
@@ -81876,6 +88548,33 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
+                        const: 'memory_extraction',
+                      },
+                      execution: {
+                        $ref: '#/$defs/ExecutionIdentity',
+                      },
+                      operation: {
+                        type: 'string',
+                        format: 'uuid',
+                      },
+                      claim_attempt: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                      attempt: {
+                        type: 'integer',
+                        format: 'uint32',
+                        minimum: 0,
+                      },
+                    },
+                    required: ['kind', 'execution', 'operation', 'claim_attempt', 'attempt'],
+                  },
+                  {
+                    type: 'object',
+                    properties: {
+                      kind: {
+                        type: 'string',
                         const: 'agent',
                       },
                       execution: {
@@ -83588,6 +90287,17 @@ export const contracts: {
                       package: {
                         $ref: '#/$defs/PackageRef',
                       },
+                      usePackage: {
+                        anyOf: [
+                          {
+                            $ref: '#/$defs/PackageUse',
+                          },
+                          {
+                            type: 'null',
+                          },
+                        ],
+                        default: null,
+                      },
                     },
                     additionalProperties: false,
                     required: ['kind', 'package'],
@@ -83606,6 +90316,10 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageUse: {
+                type: 'string',
+                enum: ['host', 'ui', 'composition'],
               },
             },
           },
@@ -84820,6 +91534,14 @@ export const contracts: {
                   package: {
                     $ref: '#/$defs/PackageRef',
                   },
+                  entries: {
+                    $ref: '#/$defs/PackageEntries',
+                    default: {
+                      host: false,
+                      ui: false,
+                      composition: false,
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['source', 'package'],
@@ -84855,6 +91577,24 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageEntries: {
+                type: 'object',
+                properties: {
+                  host: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  ui: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  composition: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               ManagementRejection: {
                 type: 'string',
@@ -84968,6 +91708,14 @@ export const contracts: {
                   package: {
                     $ref: '#/$defs/PackageRef',
                   },
+                  entries: {
+                    $ref: '#/$defs/PackageEntries',
+                    default: {
+                      host: false,
+                      ui: false,
+                      composition: false,
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['source', 'package'],
@@ -85003,6 +91751,24 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageEntries: {
+                type: 'object',
+                properties: {
+                  host: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  ui: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  composition: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               ManagementRejection: {
                 type: 'string',
@@ -85109,6 +91875,14 @@ export const contracts: {
                   package: {
                     $ref: '#/$defs/PackageRef',
                   },
+                  entries: {
+                    $ref: '#/$defs/PackageEntries',
+                    default: {
+                      host: false,
+                      ui: false,
+                      composition: false,
+                    },
+                  },
                 },
                 additionalProperties: false,
                 required: ['source', 'package'],
@@ -85144,6 +91918,24 @@ export const contracts: {
                 },
                 additionalProperties: false,
                 required: ['id', 'revision'],
+              },
+              PackageEntries: {
+                type: 'object',
+                properties: {
+                  host: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  ui: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                  composition: {
+                    type: 'boolean',
+                    default: false,
+                  },
+                },
+                additionalProperties: false,
               },
               ManagementRejection: {
                 type: 'string',
@@ -85576,6 +92368,13 @@ export const contracts: {
                   $ref: '#/$defs/ManagedImport',
                 },
               },
+              exports: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/ManagedExport',
+                },
+                default: [],
+              },
             },
             additionalProperties: false,
             required: ['source', 'package', 'path', 'fields', 'imports'],
@@ -85739,12 +92538,17 @@ export const contracts: {
                   contract: {
                     type: 'string',
                   },
+                  version: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
                   cardinality: {
                     $ref: '#/$defs/Cardinality',
                   },
                 },
                 additionalProperties: false,
-                required: ['name', 'contract', 'cardinality'],
+                required: ['name', 'contract', 'version', 'cardinality'],
               },
               Cardinality: {
                 oneOf: [
@@ -85792,6 +92596,24 @@ export const contracts: {
                     required: ['kind', 'min', 'max'],
                   },
                 ],
+              },
+              ManagedExport: {
+                type: 'object',
+                properties: {
+                  name: {
+                    type: 'string',
+                  },
+                  contract: {
+                    type: 'string',
+                  },
+                  version: {
+                    type: 'integer',
+                    format: 'uint32',
+                    minimum: 0,
+                  },
+                },
+                additionalProperties: false,
+                required: ['name', 'contract', 'version'],
               },
             },
           },
@@ -87074,10 +93896,40 @@ export const contracts: {
                     properties: {
                       kind: {
                         type: 'string',
-                        const: 'panel',
+                        const: 'stage',
                       },
                       title: {
                         $ref: '#/$defs/UiText',
+                      },
+                      icon: {
+                        type: ['string', 'null'],
+                      },
+                      shortcut: {
+                        type: ['string', 'null'],
+                      },
+                      order: {
+                        type: ['integer', 'null'],
+                        format: 'int32',
+                      },
+                      singleton: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      launchpad: {
+                        type: 'boolean',
+                        default: false,
+                      },
+                      schemes: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
+                      },
+                      extensions: {
+                        type: 'array',
+                        items: {
+                          type: 'string',
+                        },
                       },
                     },
                     additionalProperties: false,
@@ -87998,6 +94850,13 @@ export const contracts: {
               enabled: {
                 type: 'boolean',
               },
+              related: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/InstanceId',
+                },
+                default: [],
+              },
             },
             additionalProperties: false,
             required: ['expectedRevision', 'instance', 'enabled'],
@@ -88589,6 +95448,1372 @@ export const contracts: {
                     required: ['kind', 'diagnostic'],
                   },
                 ],
+              },
+            },
+          },
+          resources: {},
+        },
+      },
+    },
+  },
+  notes: {
+    name: 'maka.notes.Notes',
+    version: 1,
+    transport: 'remote',
+    interface: {
+      kind: 'service',
+      methods: {
+        abortAssetUpload: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+            },
+            required: ['uploadId'],
+            title: 'NotesAbortAssetUploadInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              aborted: {
+                type: 'boolean',
+              },
+            },
+            required: ['aborted'],
+            title: 'NotesAbortAssetUploadOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        appendAssetChunk: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              dataBase64: {
+                type: ['string', 'null'],
+                description:
+                  'Optional base64 payload for JS/Web callers; native clients attach raw bytes in the `chunk` resource.',
+                default: null,
+              },
+            },
+            required: ['uploadId', 'offset'],
+            title: 'NotesAppendAssetChunkInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+              receivedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['uploadId', 'receivedBytes'],
+            title: 'NotesAppendAssetChunkOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {
+            chunk: {
+              type: {
+                name: 'maka.bytes',
+                version: 1,
+              },
+              optional: true,
+            },
+          },
+        },
+        beginAssetUpload: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              mimeType: {
+                type: 'string',
+              },
+              filename: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            required: ['mimeType'],
+            title: 'NotesBeginAssetUploadInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+              maxChunkBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['uploadId', 'maxChunkBytes'],
+            title: 'NotesBeginAssetUploadOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        create: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: ['string', 'null'],
+                default: null,
+              },
+              title: {
+                type: ['string', 'null'],
+                default: null,
+              },
+              content: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            title: 'NotesCreateInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              note: {
+                $ref: '#/$defs/NoteDocument',
+              },
+            },
+            required: ['note'],
+            title: 'NotesCreateOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        createFolder: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+            },
+            required: ['path'],
+            title: 'NotesCreateFolderInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+            },
+            required: ['path'],
+            title: 'NotesCreateFolderOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        delete: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            required: ['id'],
+            title: 'NotesDeleteInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              deleted: {
+                type: 'boolean',
+              },
+            },
+            required: ['deleted'],
+            title: 'NotesDeleteOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        deleteAssets: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              ids: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              unreferencedOnly: {
+                type: 'boolean',
+                default: false,
+              },
+            },
+            title: 'NotesDeleteAssetsInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              deletedIds: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+              },
+              reclaimedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['deletedIds', 'reclaimedBytes'],
+            title: 'NotesDeleteAssetsOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        deleteFolder: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+              },
+            },
+            required: ['path'],
+            title: 'NotesDeleteFolderInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              deleted: {
+                type: 'boolean',
+              },
+            },
+            required: ['deleted'],
+            title: 'NotesDeleteFolderOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        edit: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              content: {
+                type: 'string',
+              },
+              expectedRevision: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            required: ['id', 'content'],
+            title: 'NotesEditInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'updated',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'note'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                  current: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'current'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            title: 'NotesEditOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        finishAssetUpload: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              uploadId: {
+                type: 'string',
+              },
+            },
+            required: ['uploadId'],
+            title: 'NotesFinishAssetUploadInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              byteLength: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              playbackUrl: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['id', 'uri', 'mimeType', 'byteLength'],
+            title: 'NotesStoreAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        importAsset: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              path: {
+                type: 'string',
+                description: 'Local file path or file:// URI dropped by the user into a note.',
+              },
+            },
+            required: ['path'],
+            title: 'NotesImportAssetInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              byteLength: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              playbackUrl: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['id', 'uri', 'mimeType', 'byteLength'],
+            title: 'NotesStoreAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        list: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              query: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            title: 'NotesListInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              notes: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NoteSummary',
+                },
+              },
+              folders: {
+                type: 'array',
+                items: {
+                  type: 'string',
+                },
+                default: [],
+              },
+              rootId: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['notes'],
+            title: 'NotesListOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteSummary: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  status: {
+                    type: 'string',
+                  },
+                  tags: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  priority: {
+                    type: ['string', 'null'],
+                  },
+                  links: {
+                    type: 'array',
+                    items: {
+                      type: 'string',
+                    },
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: [
+                  'id',
+                  'title',
+                  'uri',
+                  'status',
+                  'tags',
+                  'links',
+                  'revision',
+                  'updatedAt',
+                ],
+              },
+            },
+          },
+          resources: {},
+        },
+        listAssets: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            title: 'NotesListAssetsInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              assets: {
+                type: 'array',
+                items: {
+                  $ref: '#/$defs/NotesAssetInfo',
+                },
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              unreferencedBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              unreferencedCount: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+            },
+            required: ['assets', 'totalBytes', 'unreferencedBytes', 'unreferencedCount'],
+            title: 'NotesListAssetsOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesAssetInfo: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  byteLength: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  referencedBy: {
+                    type: 'array',
+                    items: {
+                      $ref: '#/$defs/NotesAssetRef',
+                    },
+                  },
+                },
+                required: ['id', 'uri', 'mimeType', 'byteLength', 'updatedAt', 'referencedBy'],
+              },
+              NotesAssetRef: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'title'],
+              },
+            },
+          },
+          resources: {},
+        },
+        moveNote: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              targetId: {
+                type: 'string',
+              },
+            },
+            required: ['id', 'targetId'],
+            title: 'NotesMoveInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              note: {
+                $ref: '#/$defs/NoteDocument',
+              },
+            },
+            required: ['note'],
+            title: 'NotesMoveOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        patch: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              oldString: {
+                type: 'string',
+              },
+              newString: {
+                type: 'string',
+              },
+              replaceAll: {
+                type: 'boolean',
+                default: false,
+              },
+              expectedRevision: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            required: ['id', 'oldString', 'newString'],
+            title: 'NotesPatchInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'updated',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'note'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                  current: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'current'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            title: 'NotesEditOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        read: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            required: ['id'],
+            title: 'NotesReadInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              note: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            title: 'NotesReadOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
+              },
+            },
+          },
+          resources: {},
+        },
+        readAsset: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            required: ['id'],
+            title: 'NotesReadAssetInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              asset: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/NoteAsset',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            title: 'NotesReadAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteAsset: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  dataBase64: {
+                    type: 'string',
+                  },
+                  byteLength: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'uri', 'mimeType', 'dataBase64', 'byteLength'],
+              },
+            },
+          },
+          resources: {},
+        },
+        readAssetChunk: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              length: {
+                type: ['integer', 'null'],
+                format: 'uint64',
+                minimum: 0,
+                default: null,
+              },
+            },
+            required: ['id', 'offset'],
+            title: 'NotesReadAssetChunkInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              totalBytes: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              offset: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              dataBase64: {
+                type: 'string',
+              },
+              eof: {
+                type: 'boolean',
+              },
+            },
+            required: ['id', 'mimeType', 'totalBytes', 'offset', 'dataBase64', 'eof'],
+            title: 'NotesReadAssetChunkOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        resolveAsset: {
+          mode: 'query',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+            },
+            required: ['id'],
+            title: 'NotesResolveAssetInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              asset: {
+                anyOf: [
+                  {
+                    $ref: '#/$defs/NotesResolvedAsset',
+                  },
+                  {
+                    type: 'null',
+                  },
+                ],
+              },
+            },
+            title: 'NotesResolveAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesResolvedAsset: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  mimeType: {
+                    type: 'string',
+                  },
+                  byteLength: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                  playbackUrl: {
+                    type: 'string',
+                  },
+                },
+                required: ['id', 'uri', 'mimeType', 'byteLength', 'playbackUrl'],
+              },
+            },
+          },
+          resources: {},
+        },
+        storeAsset: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              mimeType: {
+                type: 'string',
+              },
+              dataBase64: {
+                type: 'string',
+              },
+              filename: {
+                type: ['string', 'null'],
+                default: null,
+              },
+            },
+            required: ['mimeType', 'dataBase64'],
+            title: 'NotesStoreAssetInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              id: {
+                type: 'string',
+              },
+              uri: {
+                type: 'string',
+              },
+              mimeType: {
+                type: 'string',
+              },
+              byteLength: {
+                type: 'integer',
+                format: 'uint64',
+                minimum: 0,
+              },
+              playbackUrl: {
+                type: ['string', 'null'],
+              },
+            },
+            required: ['id', 'uri', 'mimeType', 'byteLength'],
+            title: 'NotesStoreAssetOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        watch: {
+          mode: 'subscription',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            title: 'NotesWatchInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'changed',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'id', 'revision'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'deleted',
+                  },
+                  id: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'id'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'moved',
+                  },
+                  fromId: {
+                    type: 'string',
+                  },
+                  toId: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                },
+                required: ['kind', 'fromId', 'toId', 'revision'],
+              },
+            ],
+            title: 'NotesWatchEvent',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+          },
+          resources: {},
+        },
+        write: {
+          mode: 'mutation',
+          input: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              action: {
+                $ref: '#/$defs/NotesWriteAction',
+                default: 'write',
+              },
+              id: {
+                type: ['string', 'null'],
+              },
+              title: {
+                type: ['string', 'null'],
+              },
+              content: {
+                type: ['string', 'null'],
+              },
+              oldString: {
+                type: ['string', 'null'],
+              },
+              newString: {
+                type: ['string', 'null'],
+              },
+              replaceAll: {
+                type: 'boolean',
+                default: false,
+              },
+              targetId: {
+                type: ['string', 'null'],
+              },
+              expectedRevision: {
+                type: ['string', 'null'],
+              },
+            },
+            title: 'NotesWriteInput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NotesWriteAction: {
+                type: 'string',
+                enum: ['write', 'patch', 'move'],
+              },
+            },
+          },
+          output: {
+            oneOf: [
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'created',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'note'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'updated',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'note'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'patched',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'note'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'moved',
+                  },
+                  note: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'note'],
+              },
+              {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'conflict',
+                  },
+                  current: {
+                    $ref: '#/$defs/NoteDocument',
+                  },
+                },
+                required: ['kind', 'current'],
+              },
+              {
+                type: 'object',
+                properties: {
+                  kind: {
+                    type: 'string',
+                    const: 'not_found',
+                  },
+                },
+                required: ['kind'],
+                additionalProperties: false,
+              },
+            ],
+            title: 'NotesWriteOutput',
+            $schema: 'https://json-schema.org/draft/2020-12/schema',
+            $defs: {
+              NoteDocument: {
+                type: 'object',
+                additionalProperties: false,
+                properties: {
+                  id: {
+                    type: 'string',
+                  },
+                  title: {
+                    type: 'string',
+                  },
+                  uri: {
+                    type: 'string',
+                  },
+                  content: {
+                    type: 'string',
+                  },
+                  revision: {
+                    type: 'string',
+                  },
+                  updatedAt: {
+                    type: 'integer',
+                    format: 'uint64',
+                    minimum: 0,
+                  },
+                },
+                required: ['id', 'title', 'uri', 'content', 'revision', 'updatedAt'],
               },
             },
           },
@@ -91026,7 +99251,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },
@@ -91393,7 +99618,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },
@@ -91496,7 +99721,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },
@@ -91567,7 +99792,7 @@ export const contracts: {
               },
               DecisionsProtocol: {
                 type: 'string',
-                enum: ['jev', 'openai_decisions'],
+                enum: ['jev', 'openai_decisions', 'gemini_decisions'],
               },
             },
           },

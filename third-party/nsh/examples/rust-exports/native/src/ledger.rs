@@ -1,5 +1,6 @@
 //! A module: functions of the three kinds, `Ledger.format(..)`,
-//! `Ledger.copy(..)`, `Ledger.fetchRate()`.
+//! `Ledger.copy(..)`, `Ledger.fetchRate()`, and state Rust owns that TS
+//! reads, `Ledger.copies()`.
 
 use std::time::Duration;
 
@@ -33,8 +34,20 @@ impl Ledger {
     /// TS's.
     pub fn copy(text: String, cx: &mut ModuleCx) -> u32 {
         let count = text.chars().count() as u32;
-        drop(cx.set_clipboard(text));
+        drop(cx.set_clipboard_text(text));
+        global::<Copies>().update(|copies| copies.count += 1);
         count
+    }
+
+    /// How many times `copy` ran, read by calling it: JSX that reads it
+    /// updates when it changes.
+    // A `Signal` (or `Memo`) returned from a function with `cx` (or an
+    // `async` one) is `Accessor<T>` in TS, `() => Copies`, which TS's
+    // reactive graph tracks. Rust stays its only writer: TS has no `set`,
+    // and changes it through functions like `copy`. `global::<T>()` is the
+    // app-wide one of its type, the same `Signal` at every call.
+    pub fn copies(_cx: &mut ModuleCx) -> Signal<Copies> {
+        global::<Copies>()
     }
 
     /// Today's interest rate, from a (pretend) round trip of 300 ms.
@@ -44,6 +57,13 @@ impl Ledger {
         timer(Duration::from_millis(300)).await;
         0.05
     }
+}
+
+/// What `Ledger.copies()` reads.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+pub struct Copies {
+    /// Copies made since the app started.
+    pub count: u32,
 }
 
 /// `amount` as money, rounded to cents, with thousands separators.

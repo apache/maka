@@ -71,10 +71,12 @@ thread_local! {
     };
 }
 
-pub(super) fn clear_thread_cache() {
+/// Releases all pooled offscreen device contexts.
+pub(crate) fn clear() {
     let _ = POOL.try_with(|p| {
         let mut p = p.borrow_mut();
         p.free.clear();
+        p.free.shrink_to_fit();
         p.generation = 0;
     });
 }

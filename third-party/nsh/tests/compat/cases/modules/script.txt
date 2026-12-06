@@ -177,14 +177,19 @@ expect Running package: none
 expect Shell: none build none, packages false
 expect NSH version: semver
 expect Update: null
+expect Runtime update: null
 expect Check: null
 expect Download: rejected
 expect Restart: rejected
 expect Install on quit: rejected
 expect Prompt: resolved
+expect Download update: rejected
+expect Install and restart: rejected
 covers [nsh/updater] checkForPackage
 covers [nsh/updater] checkForUpdate
 covers [nsh/updater] downloadPackage
+covers [nsh/updater] downloadUpdate
+covers [nsh/updater] installAndRestart
 covers [nsh/updater] installOnQuit
 covers [nsh/updater] promptForUpdate
 covers [nsh/updater] restartToPackage
@@ -217,6 +222,10 @@ covers [nsh/desktop] currentWindow
 covers [nsh/desktop] windows
 covers [nsh/desktop] focusedWindow
 covers [nsh/desktop] Menu
+expect Global shortcut: false
+expect Snap margin: TypeError
+covers [nsh/desktop] GlobalShortcut
+covers [nsh] setSnapToWindowMargin
 covers [nsh/desktop] Application
 # mod-device
 tap id:case-mod-device
@@ -314,6 +323,7 @@ frame id:tab-bar 0 784 390 60
 style id:tab-bar accentColor #34c759ff
 covers [nsh/mobile] isAvailable
 covers [nsh/mobile] TabBar
+covers [nsh/mobile] Icon
 covers [styles] accentColor
 # mod-haptics
 tap id:case-mod-haptics
@@ -386,3 +396,8 @@ tap id:case-mod-perf-stats
 expect Fps: none
 expect Memory: none
 covers [nsh] perfStats
+# mod-input-modality
+tap id:case-mod-input-modality
+# One of its values, whichever input the script's taps report.
+expect Known: true
+covers [nsh] inputModality

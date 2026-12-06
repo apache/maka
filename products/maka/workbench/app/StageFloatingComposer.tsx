@@ -18,7 +18,7 @@
  */
 
 import { effect, signal, Text, View, windowSize, type JSX } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { hasComposerContent } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { DraftQuotes } from '../../../../plugins/agent/composer/ui/DraftQuotes';
 import type { ComposerSession } from '../../../../packages/plugin-sdk/src/workbench-views.js';
@@ -26,18 +26,18 @@ import { Icon } from './Icon';
 import { tr } from './locale';
 import { toast } from './toastStore';
 import {
-  actionFocusStyle,
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
-  controlDisabledStyle,
   controlStyle,
   floatingElevation,
   lineWidth,
+  PILL,
   quietActiveStyle,
-  quietFocusStyle,
   quietHoverStyle,
   radius,
+  stateLayer,
   textTooltip,
   fontWeights,
 } from './ui';
@@ -99,7 +99,7 @@ export function StageFloatingComposer(props: {
         borderRadius: radius(16),
         backgroundColor: C.floating,
         borderWidth: lineWidth(),
-        borderColor: C.line,
+        borderColor: C.lineSoft,
         boxShadow: floatingElevation(),
         overflow: 'hidden',
       }}
@@ -132,8 +132,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name={minimized() ? 'up' : 'minus'} size={14} color={C.muted} />
         </Button>
@@ -158,7 +156,6 @@ export function StageFloatingComposer(props: {
           }}
           hoverStyle={quietHoverStyle()}
           activeStyle={quietActiveStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon
             name={running() ? 'statusRecorded' : 'conversation'}
@@ -195,8 +192,6 @@ export function StageFloatingComposer(props: {
             paddingVertical: 0,
             alignItems: 'center',
           }}
-          hoverStyle={quietHoverStyle()}
-          focusStyle={quietFocusStyle()}
         >
           <Icon name="minimize" size={14} color={C.muted} />
         </Button>
@@ -210,7 +205,7 @@ export function StageFloatingComposer(props: {
             minHeight: 0,
             flexShrink: 1,
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             paddingHorizontal: 8,
             paddingVertical: 4,
             backgroundColor: C.panel,
@@ -235,7 +230,7 @@ export function StageFloatingComposer(props: {
         <View
           style={{
             borderTopWidth: 1,
-            borderTopColor: C.line,
+            borderTopColor: C.lineSoft,
             paddingHorizontal: 12,
             paddingVertical: 8,
             flexDirection: 'row',
@@ -250,12 +245,10 @@ export function StageFloatingComposer(props: {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
             }}
-            hoverStyle={{ backgroundColor: C.floatingRaised }}
-            focusStyle={quietFocusStyle()}
           >
             <Icon name="plus" size={15} color={C.muted} />
           </Button>
@@ -303,14 +296,12 @@ export function StageFloatingComposer(props: {
             style={{
               width: 28,
               height: 28,
-              borderRadius: 14,
+              borderRadius: radius(PILL),
               alignItems: 'center',
               justifyContent: 'center',
-              backgroundColor: running() || canSend() ? C.action : C.raised,
+              backgroundColor: running() || canSend() ? C.action : stateLayer('hover'),
             }}
-            hoverStyle={{ backgroundColor: running() || canSend() ? C.actionHover : C.raised }}
-            focusStyle={actionFocusStyle()}
-            disabledStyle={controlDisabledStyle}
+            surface={running() || canSend() ? 'action' : 'quiet'}
           >
             <Icon
               name={running() ? 'stop' : 'send'}

@@ -31,11 +31,11 @@ import type { HistoryRowAddress, QuoteRef } from '../../../../packages/plugin-sd
 import { MessageCopy } from './MessageCopy';
 import { MessageQuote } from './MessageQuote';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
-import { Button } from 'nsh/base';
 import type { MessageMenu } from './messageMenu';
 import type { MessageSelection } from './messageSelection';
 import { ExecutorTokenCounts, TurnUsage } from './TurnUsage';
 import {
+  Button,
   C,
   controlDisabledStyle,
   controlStyle,
@@ -250,6 +250,7 @@ export function FinalActions(props: {
           <IconButton
             label={askLabel()}
             icon="ask"
+            focusable={props.selection?.current()?.trim() ? false : undefined}
             {...(props.selection
               ? props.selection.bindPress(askBeside)
               : { onPress: () => askBeside(null) })}

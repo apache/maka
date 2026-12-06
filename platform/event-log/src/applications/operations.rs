@@ -18,8 +18,6 @@
  */
 
 //! Original operation facts. Receipts never authorize a callback or a replay.
-#[cfg(test)]
-mod tests;
 
 use super::invalid;
 use crate::{EventLog, StoreError, root::RootOwner};

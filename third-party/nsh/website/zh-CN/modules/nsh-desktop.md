@@ -34,7 +34,7 @@ use nsh_core::{
 };
 ```
 
-在 AppKit 和 Win32 后端中，NSH 创建的菜单及未指定标签的角色菜单项会跟随 `nsh/i18n` 选择的语言，运行时切换语言也会更新。内置菜单翻译支持英语、日语、简体中文和繁体中文，其他语言回退为英语；菜单项显式指定的 `label` 始终优先。
+在 AppKit 和 Win32 后端中，NSH 创建的菜单及未指定标签的角色菜单项会跟随 `nsh/i18n` 选择的语言，运行时切换语言也会更新。内置菜单翻译支持英语、日语、简体中文、繁体中文、韩语、西班牙语、法语、德语、葡萄牙语、俄语和意大利语，其他语言回退为英语；菜单项显式指定的 `label` 始终优先。
 
 ## isAvailable
 
@@ -197,7 +197,7 @@ let Some(doc) = open_window(
 | 分组 | 属性 | 说明 |
 |---|---|---|
 | 窗口外框 | `title` | 显示在标题栏、任务栏、窗口切换器中，也提供给辅助技术。浏览器中没有窗口：页面的标题来自 [`Head`](./nsh-web.md#head)，显示在标签页上。 |
-| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置。 |
+| | `titleBar` | `{ style: "default" \| "hidden"; height?; controlsOffset? }`：系统标题栏，或应用自己的标题栏（[见下](#自定义标题栏)）。`controlsOffset`（`{ x, y }`）设置隐藏标题栏中 macOS 红绿灯的位置；在 Windows（标题按钮固定在右上角）和 Linux（GTK 按桌面的按钮布局摆放）上不生效。 |
 | | `frame` | `"default"`，或 `"none"`：没有标题栏和边框，由应用绘制全部内容。 |
 | 尺寸 | `minSize`、`maxSize` | 用户能调整到的最小和最大内容尺寸，`{ width, height }`，单位为点；`null` 清除。 |
 | | `aspectRatio` | 用户调整大小时内容保持的比例：宽除以高（`16 / 9`），用户拖动边或角时视频、画布始终铺满窗口。`null` 清除。只限制用户的调整：`setBounds`、`sizeToContent` 和最大化不受它约束；设置后窗口保持当前尺寸，直到用户调整。Windows 和 macOS 支持（GPUI 应用只有 macOS）；Linux 暂不支持（[见下文](#宽高比)）。 |
@@ -475,7 +475,7 @@ macOS 的 Dock/访达重新打开，或 Windows/Linux 上的再次启动，会�
 总会退出。最后一个 listener 停止后，「退出」项和快捷键恢复立即退出。默认情况下，系统结束应用（用户注销、关机）时会先执行清理，再退出。
 它适用于 macOS、Windows 和 Linux 的独立应用；拥有窗口的 GPUI 应用以 `CloseRequest::Quit` 收到这个请求。
 
-macOS 独立应用可以把系统退出请求纳入同一个确认流程：
+macOS、Windows 和 Linux 独立应用可以把系统退出请求纳入同一个确认流程：
 
 ```tsx
 Application.setQuitRequestOptions({ system: true });
@@ -494,6 +494,15 @@ Rust 调用方可以用 `QuitRequestOptions::default().system(true)` 构造选�
 `system: true` 让注销、重新启动和关机等待应用的答复。`quit()` 会先运行应用的清理，再由 AppKit 结束进程。
 Rust 宿主把这类清理放在 `on_app_quit` 中，而不是 `run_app` 返回之后。`cancelQuitRequest()` 会取消系统请求，
 让应用继续运行。未答复的系统请求会在 110 秒后取消，早于 AppKit 的注销超时。移除最后一个 listener 或更改选项也会取消待处理的请求。
+
+在 Windows 上，应用会立即答复系统，并在决定期间让会话保持打开。Windows 会把它列为阻止会话结束的应用，`quit()` 让应用退出后
+会话随即结束。`cancelQuitRequest()` 让应用继续运行，用户仍可在该界面直接结束会话，此时应用会像以往一样退出。安装程序关闭应用
+（Restart Manager）和强制关机始终直接退出，不会询问。
+
+在 Linux 上，只有会话结束前会先询问应用的会话管理器才会发出这个请求：GNOME 会话管理器，或 Flatpak、Snap 沙箱中的 XDG 桌面门户
+Inhibit。此时应用在决定期间持有注销抑制，会话管理器会把它列为阻止会话结束的应用。`quit()` 释放抑制并退出应用；
+`cancelQuitRequest()` 让应用继续运行，并保留抑制直到应用的某个窗口重新获得焦点，从而拒绝这次注销。没有会话管理器时（多数平铺
+合成器），会话结束前不会询问：应用和以前一样执行清理后退出，systemd 用 SIGTERM 结束它时也是如此。
 
 `mainWindowClose` 保留给嵌入宿主；窗口模型 v2 的独立应用没有可见主窗口，因此它不会触发。
 确认尚未答复时，重复的退出请求共用该确认。如果此时收到系统退出请求，同一个答复也会批准或取消系统请求。
@@ -677,7 +686,7 @@ Windows 登录项能容纳的长度（260 个字符）时为 `ENAMETOOLONG`，�
 
 ## 自定义标题栏
 
-隐藏标题栏（`titleBar: { style: "hidden" }`）后，应用绘制自己的标题栏，并指定哪些部分可以拖动窗口：Rust 用 `.window_drag(true)`，TSX 用 `desktop={{ windowDrag: true }}`。第一个窗口的 `titleBar` 写在 nsh.json 的 [`window`](#应用宿主与第一个窗口) 中，第一帧就会带上它；每个 `<Window>` 也把它作为 prop 接受。
+隐藏标题栏（`titleBar: { style: "hidden" }`）后，应用绘制自己的标题栏，并指定哪些部分可以拖动窗口：Rust 用 `.window_drag(true)`，TSX 用 `desktop={{ windowDrag: true }}`。只有这些视图能拖动窗口：声明的每个 `<Window>` 都需要它们，Windows 和 Linux 上的主窗口也一样。第一个窗口的 `titleBar` 写在 nsh.json 的 [`window`](#应用宿主与第一个窗口) 中，第一帧就会带上它；每个 `<Window>` 也把它作为 prop 接受。
 
 ```tsx tabs
 import { Text, View } from "nsh";
@@ -873,6 +882,7 @@ fn App() -> impl IntoElement {
 const Menu: {
   setApplicationMenu(items: MenuItem[] | null): void;
   setMenuBar(mode: "shown" | "autoHide"): void;
+  perform(role: MenuRole): void;
   popup(items: MenuItem[], at?: Point): Promise<void>;
 };
 ```
@@ -881,11 +891,33 @@ const Menu: {
 |---|---|
 | `setApplicationMenu(items)` | 设置应用菜单：每个顶层项是一个子菜单（`File`、`Edit`……）。在 macOS 上是菜单栏，第一个菜单是应用菜单（AppKit 以应用名作为标题）。在 Windows 上是每个普通窗口的菜单栏（对话框、面板、弹出窗口和浮层窗口没有），窗口隐藏标题栏或处于全屏时不显示；`close` 等窗口角色作用于使用了其菜单或快捷键的那个窗口。窗口模型 v2 尚未在 Linux 上显示它：菜单发往应用宿主，因此请绘制应用自己的控件（用 `⋯` 按钮打开 `Menu.popup`），并用 `keymap` 绑定它们的快捷键。`null` 恢复平台默认菜单。 |
 | `setMenuBar(mode)` | 在 GPUI 应用的 Windows 和 Linux 上，窗口把应用菜单绘制成应用上方的菜单栏：`"shown"`（默认）始终显示；`"autoHide"` 在单独按下并松开 Alt 后显示，再次单独按 Alt 时隐藏，与 Windows 和 GNOME 应用一致。两种模式下 F10 和 Alt 加菜单首字母都会打开菜单，菜单打开期间菜单栏显示。macOS 的菜单栏是系统的。Rust：`set_menu_bar(mode)`。 |
+| `perform(role)` | 像应用菜单中该角色的菜单项一样执行 `role`：`"copy"`、`"paste"` 等编辑角色作用于获得焦点的输入框，窗口角色作用于当前窗口，`"quit"` 与退出菜单项一样先询问。用于应用自己绘制的菜单。适用于独立运行的桌面应用，其他环境不执行任何操作。Rust：`perform_menu_role(role)`。 |
 | `popup(items, at?)` | 显示右键菜单，左上角在 `at`（窗口坐标，单位为点：`onContextMenu` 的 `e.pagePosition`），省略时在指针处。菜单关闭时（无论是否选中了菜单项）返回的 Promise 会 resolve：打开它的按钮可以在此之前一直保持按下样式。 |
 
 在 Rust 中，`set_application_menu(items)` 接受 `Vec<MenuItem>`（`None` 恢复平台默认菜单），`popup_menu(items)`（在指针处）和 `popup_menu_at(items, at)` 返回一个 `Answer<()>`，菜单关闭时得到结果（可以不 await）。菜单项的处理函数在设置菜单的 owner 下运行，只在该 owner 存活期间有效。
 
 再次调用 `setApplicationMenu` 即可修改菜单。放在 `effect` 里时，它会跟随读取的 signal：依赖应用状态的勾选或可用状态始终保持最新。
+
+### 标准菜单
+
+每个应用菜单都会补上平台的标准菜单，应用只需列出自己的菜单：macOS 上，最前面是应用菜单（关于、隐藏、隐藏其他、全部显示、退出），应用第一个菜单之后是编辑菜单，最后是窗口菜单（最小化、缩放、全屏、关闭）；Windows 和 Linux 上，第一个菜单之后是编辑菜单，第一个菜单末尾是退出。编辑角色把撤销、重做、剪切、复制、粘贴和全选交给获得焦点的文本框，补上的菜单项由平台按应用语言显示标签。菜单已有的部分保持不变：任意位置有编辑角色就不再添加编辑菜单，第一个菜单含关于或隐藏就作为应用菜单，有窗口角色就作为窗口菜单。在 macOS 上，其他菜单中的 `quit` 角色（跨平台 File 菜单里的退出）会移到应用菜单。不调用 `setApplicationMenu` 时，macOS 显示标准菜单栏，Windows 和 Linux 不显示菜单栏。
+
+### 标题栏中的菜单栏
+
+在 Windows 和 Linux 上自己绘制标题栏的应用，可以用 `nsh/base` 的 `MenuBar` 显示同一份菜单：它绘制 `setApplicationMenu` 设置的菜单，并补上前面所说的标准菜单，选中菜单项时与平台菜单的行为一致。在 macOS 上它不绘制任何内容，因为菜单在系统菜单栏中。它没有自带外观，各部分用 class 设置样式。
+
+```tsx
+import { MenuBar } from "nsh/base";
+
+<MenuBar
+  titleClass="h-7 justify-center rounded-md px-2.5 text-[13px] hover:bg-accent aria-expanded:bg-accent"
+  popupClass="min-w-[220px] rounded-lg border border-border bg-popover p-1 shadow-lg"
+  itemClass="h-[26px] gap-2 rounded-md px-2 text-[13px] hover:bg-accent focus:bg-accent disabled:opacity-50"
+  checkClass="w-3.5"
+  shortcutClass="text-xs text-muted-foreground"
+  separatorClass="mx-1 my-1 h-px bg-border"
+/>
+```
 
 ### 菜单项
 
@@ -958,30 +990,20 @@ Role：
 
 ```tsx tabs
 import { effect, signal } from "nsh";
-import { platform } from "nsh";
 import { Menu } from "nsh/desktop";
 
-const mac = platform.os === "macos";
 const wrap = signal(true);
 
+// The app's own menus only: NSH adds the app menu, Edit and Window on
+// macOS, and Edit and Exit on Windows and Linux.
 effect(() => {
   Menu.setApplicationMenu([
-    mac && {
-      label: "My App",
-      submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { role: "quit" }],
-    },
     {
       label: "File",
       submenu: [
         { label: "New", shortcut: "mod+n", onSelect: () => createDocument() },
         { label: "Open…", shortcut: "mod+o", onSelect: () => openDocument() },
-        !mac && { type: "separator" },
-        !mac && { role: "quit", label: "Exit" },
       ],
-    },
-    {
-      label: "Edit",
-      submenu: [{ role: "undo" }, { role: "redo" }, { type: "separator" }, { role: "cut" }, { role: "copy" }, { role: "paste" }],
     },
     {
       label: "View",
@@ -998,50 +1020,25 @@ effect(() => {
 use nsh_core::{
     desktop::MenuRole,
     element::desktop::{MenuItem, set_application_menu},
-    platform::Os,
     prelude::*,
 };
 
 #[component]
 fn AppMenu() -> impl IntoElement {
-    let mac = os() == Os::MacOs;
     let wrap = signal(true);
     effect(move || {
-        let mut menus = Vec::new();
-        if mac {
-            menus.push(MenuItem::submenu("My App", [
-                MenuItem::role(MenuRole::About),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Hide),
-                MenuItem::role(MenuRole::HideOthers),
-                MenuItem::separator(),
-                MenuItem::role(MenuRole::Quit),
-            ]));
-        }
-        let mut file = vec![
-            MenuItem::new("New").shortcut("mod+n").on_select(create_document),
-            MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
-        ];
-        if !mac {
-            file.push(MenuItem::separator());
-            file.push(MenuItem::role(MenuRole::Quit).label("Exit"));
-        }
-        menus.push(MenuItem::submenu("File", file));
-        menus.push(MenuItem::submenu("Edit", [
-            MenuItem::role(MenuRole::Undo),
-            MenuItem::role(MenuRole::Redo),
-            MenuItem::separator(),
-            MenuItem::role(MenuRole::Cut),
-            MenuItem::role(MenuRole::Copy),
-            MenuItem::role(MenuRole::Paste),
-        ]));
-        menus.push(MenuItem::submenu("View", [
-            MenuItem::new("Word Wrap")
-                .checked(wrap.get())
-                .on_select(move || wrap.update(|w| *w = !*w)),
-            MenuItem::role(MenuRole::ToggleFullScreen),
-        ]));
-        set_application_menu(menus);
+        set_application_menu(vec![
+            MenuItem::submenu("File", [
+                MenuItem::new("New").shortcut("mod+n").on_select(create_document),
+                MenuItem::new("Open…").shortcut("mod+o").on_select(open_document),
+            ]),
+            MenuItem::submenu("View", [
+                MenuItem::new("Word Wrap")
+                    .checked(wrap.get())
+                    .on_select(move || wrap.update(|w| *w = !*w)),
+                MenuItem::role(MenuRole::ToggleFullScreen),
+            ]),
+        ]);
     });
     view()
 }

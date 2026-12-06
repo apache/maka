@@ -19,11 +19,19 @@
 
 //! Script execution domains supplied by the product. Host admission, receipts,
 //! attachment authority and actual cleanup stay with the original Host owner.
-use super::{Handler, Result};
+use super::{Handler, NativeServices, Result};
+use crate::storage::Storage;
 use futures_util::future::BoxFuture;
 use maka_plugin_core::{package::EntryDeclaration, runtime::Published};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc};
+
+/// Instance-scoped Host context passed into script activation so plugins can
+/// run background tasks, subscriptions, and clean shutdown loops.
+pub struct HostInstanceContext {
+    pub services: NativeServices,
+    pub state: Result<Storage>,
+}
 
 pub type Exports = BTreeMap<String, Published<Arc<dyn Handler>>>;
 pub trait Factory: Send + Sync + 'static {
@@ -41,6 +49,7 @@ pub trait Module: Send + Sync + 'static {
         &self,
         entry: Arc<EntryDeclaration>,
         configuration: Value,
+        instance: HostInstanceContext,
     ) -> BoxFuture<'static, Result<Exports>>;
     fn close(&self) -> BoxFuture<'static, Result<()>>;
 }

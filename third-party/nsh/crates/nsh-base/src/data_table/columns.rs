@@ -30,6 +30,8 @@ pub(crate) struct Spec {
     pub(crate) fixed: ColumnFixed,
     /// Its share of the room the columns leave free (0: none).
     pub(crate) grow: f32,
+    /// It takes no place in the layout.
+    pub(crate) hidden: bool,
 }
 
 /// The zone of a column with `fixed`, in display order.
@@ -57,10 +59,13 @@ pub(crate) struct Columns {
     fitted: Vec<bool>,
     /// The width the columns are shown in, which those that grow fill.
     room: f64,
-    /// Definition indexes in display order.
+    /// Every definition index in model order (the fixed ones moved to their
+    /// ends), hidden ones included: the order a hidden column comes back to.
+    all: Vec<usize>,
+    /// The visible definition indexes in display order.
     order: Vec<usize>,
-    /// Display indexes by definition index.
-    shown: Vec<usize>,
+    /// Display indexes by definition index; `None` for a hidden column.
+    shown: Vec<Option<usize>>,
     /// Where each display index starts (and the total at the end), in the
     /// whole table's coordinates: `starts.len() == len + 1`.
     starts: Vec<f64>,
@@ -76,10 +81,8 @@ impl Columns {
     pub(crate) fn new(specs: Vec<Spec>) -> Columns {
         let widths: Vec<f32> = specs.iter().map(|s| clamp(s, s.width)).collect();
         let n = specs.len();
-        let mut order: Vec<usize> = (0..specs.len()).collect();
-        crate::sort::sort_by_key(&mut order, |&i| zone(specs[i].fixed));
-        let count = |f| specs.iter().filter(|s| s.fixed == f).count();
-        let (fixed, end) = (count(ColumnFixed::Left), count(ColumnFixed::Right));
+        let mut all: Vec<usize> = (0..specs.len()).collect();
+        crate::sort::sort_by_key(&mut all, |&i| zone(specs[i].fixed));
         let mut columns = Columns {
             specs,
             bases: widths.clone(),
@@ -87,11 +90,12 @@ impl Columns {
             settled: vec![false; n],
             fitted: vec![false; n],
             room: 0.0,
-            order,
+            all,
+            order: Vec::new(),
             shown: Vec::new(),
             starts: Vec::new(),
-            fixed,
-            end,
+            fixed: 0,
+            end: 0,
         };
         columns.reindex();
         columns.rebuild(0);
@@ -120,14 +124,19 @@ impl Columns {
                 }
             }
         }
-        // The order the user moved columns to, among those still there.
+        // The order the user moved columns to, among those still there: by
+        // every definition, so a hidden column comes back where it was.
+        let mut place = vec![usize::MAX; self.all.len()];
+        for (at, &def) in self.all.iter().enumerate() {
+            place[def] = at;
+        }
         let mut position = vec![usize::MAX; next.specs.len()];
         for (new, at) in position.iter_mut().enumerate() {
-            if let Some(old) = old_of(new).filter(|&old| old < self.shown.len()) {
-                *at = self.shown[old];
+            if let Some(old) = old_of(new).filter(|&old| old < place.len()) {
+                *at = place[old];
             }
         }
-        crate::sort::sort_by_key(&mut next.order, |&n| {
+        crate::sort::sort_by_key(&mut next.all, |&n| {
             (zone(next.specs[n].fixed), position[n], n)
         });
         next.reindex();
@@ -137,10 +146,30 @@ impl Columns {
     }
 
     fn reindex(&mut self) {
-        self.shown.resize(self.order.len(), 0);
+        self.order.clear();
+        self.order.extend(
+            self.all
+                .iter()
+                .copied()
+                .filter(|&def| !self.specs[def].hidden),
+        );
+        self.shown.clear();
+        self.shown.resize(self.specs.len(), None);
         for (display, &def) in self.order.iter().enumerate() {
-            self.shown[def] = display;
+            self.shown[def] = Some(display);
         }
+        let fixed = self
+            .order
+            .iter()
+            .filter(|&&def| self.specs[def].fixed == ColumnFixed::Left)
+            .count();
+        let end = self
+            .order
+            .iter()
+            .filter(|&&def| self.specs[def].fixed == ColumnFixed::Right)
+            .count();
+        self.fixed = fixed;
+        self.end = end;
     }
 
     fn rebuild(&mut self, from: usize) {
@@ -179,9 +208,9 @@ impl Columns {
         self.order[display]
     }
 
-    /// Where definition `def` is shown.
+    /// Where definition `def` is shown; `None` for a hidden column.
     pub(crate) fn display_of(&self, def: usize) -> Option<usize> {
-        self.shown.get(def).copied()
+        self.shown.get(def).copied().flatten()
     }
 
     /// The definition indexes in display order.
@@ -347,10 +376,16 @@ impl Columns {
     /// columns fill the room exactly.
     fn grow(&mut self) {
         self.widths.clone_from(&self.bases);
-        let total: f64 = self.bases.iter().map(|&w| w as f64).sum();
+        let total: f64 = self
+            .bases
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| !self.specs[i].hidden)
+            .map(|(_, &w)| w as f64)
+            .sum();
         let mut free = (self.room - total).floor();
         let mut growing: Vec<usize> = (0..self.specs.len())
-            .filter(|&i| self.specs[i].grow > 0.0 && !self.settled[i])
+            .filter(|&i| !self.specs[i].hidden && self.specs[i].grow > 0.0 && !self.settled[i])
             .collect();
         while free >= 1.0 && !growing.is_empty() {
             let weight: f64 = growing.iter().map(|&i| self.specs[i].grow as f64).sum();
@@ -412,8 +447,17 @@ impl Columns {
         if !self.zone_of(from).contains(&to) {
             return false;
         }
-        let def = self.order.remove(from);
-        self.order.insert(to, def);
+        let def = self.order[from];
+        let target = self.order[to];
+        let Some(at) = self.all.iter().position(|&d| d == def) else {
+            return false;
+        };
+        self.all.remove(at);
+        let Some(target_at) = self.all.iter().position(|&d| d == target) else {
+            return false;
+        };
+        let insert = if to < from { target_at } else { target_at + 1 };
+        self.all.insert(insert, def);
         self.reindex();
         self.rebuild(from.min(to));
         true
@@ -436,6 +480,7 @@ mod tests {
             max: 400.0,
             fixed: fixed.into(),
             grow: 0.0,
+            hidden: false,
         }
     }
 
@@ -678,6 +723,45 @@ mod tests {
             Some,
         );
         assert_eq!(changed.width(0), 200.0);
+    }
+
+    #[test]
+    fn a_hidden_column_keeps_its_place_and_width() {
+        let mut specs = vec![spec(10.0, false), spec(20.0, false), spec(30.0, false)];
+        let mut c = Columns::new(specs.clone());
+        c.set_width(1, 55.0);
+        specs[1].hidden = true;
+        let hidden = c.updated(specs.clone(), Some);
+        assert_eq!(hidden.order(), [0, 2]);
+        assert_eq!(hidden.display_of(1), None);
+        assert_eq!(hidden.width(1), 55.0, "a hidden column keeps its width");
+        assert_eq!(hidden.total(), 50.0, "and takes no room");
+        specs[1].hidden = false;
+        let shown = hidden.updated(specs, Some);
+        assert_eq!(shown.order(), [0, 1, 2], "it comes back where it was");
+        assert_eq!(shown.width(1), 55.0);
+        assert_eq!(shown.display_of(1), Some(1));
+    }
+
+    #[test]
+    fn a_hidden_fixed_column_leaves_no_width() {
+        let mut specs = vec![spec(60.0, true), spec(100.0, false)];
+        specs[0].hidden = true;
+        let c = Columns::new(specs);
+        assert_eq!(c.order(), [1]);
+        assert_eq!(c.fixed_len(), 0);
+        assert_eq!(c.fixed_width(), 0.0);
+        assert_eq!(c.total(), 100.0);
+    }
+
+    #[test]
+    fn hidden_columns_do_not_take_the_room_growing_columns_fill() {
+        let mut specs = vec![growing(100.0, 1.0), growing(100.0, 1.0)];
+        specs[0].hidden = true;
+        let mut c = Columns::new(specs);
+        c.set_room(300.0);
+        assert_eq!(c.widths(), [100.0, 300.0]);
+        assert_eq!(c.total(), 300.0);
     }
 
     #[test]

@@ -55,7 +55,6 @@ export interface ConversationShell {
   openSession(sessionId: string | null): Promise<boolean>;
   openSettings(model?: ModelSelection, page?: string): void;
   sidebarShown(): boolean;
-  sidebarHover?(inside: boolean): void;
   sidebarDocked(): boolean;
   previewDocked(): boolean;
   showSidebar(): void;
@@ -94,12 +93,22 @@ export interface SideQuestionRequest {
   discard(sessionId: string): Promise<void>;
 }
 
+/** Active workspace's sidebar visibility and toggle controls for the global chrome bar. */
+export interface SidebarControl {
+  /** True when the sidebar is currently shown (docked or as a floating drawer). */
+  shown(): boolean;
+  /** Toggles the sidebar (docks/collapses when room allows, else toggles the floating drawer). */
+  toggle(): void;
+}
+
 export interface ConversationSessionHandle {
   title(): string | null;
   kind(sessionId: string): Promise<AgentSessionKind>;
   leave(): Promise<boolean>;
   /** Finds or creates the Maka Bot conversation and returns its id. */
   openBot(): Promise<string>;
+  /** Sidebar controls for the global top chrome bar. */
+  sidebar?: SidebarControl;
   /** Floating mini-conversation and composer overlaid when the workspace stage is fullscreen. */
   floatingComposer?(): unknown;
   /** Adds text to the end of the selected conversation's draft and focuses it. */
@@ -161,6 +170,8 @@ export interface QuickItem {
   readonly recommendedAt?: number | undefined;
   /** Counts its uses for ranking and recommendations; private results leave it unset. */
   readonly remembered?: boolean | undefined;
+  /** Omit the submitted query from launcher input history. */
+  readonly privateQuery?: boolean | undefined;
   run(): void;
 }
 
@@ -206,7 +217,15 @@ export interface QuickTextEditor {
   error(): string | undefined;
 }
 
+export interface QuickPanelInput {
+  back(): void;
+}
+
 export interface QuickToolInput {
+  /** Open this tool's contributed settings inside the launcher. */
+  openSettings(): void;
+  /** Open a panel contributed by the same instance. */
+  openPanel(viewId: string): void;
   openSystemPermissions(): void;
   editText(editor: QuickTextEditor): void;
   enter(entryId: string, query: string): void;
@@ -230,9 +249,6 @@ export interface ConversationNavigationInput<Element = unknown> {
   readonly shell: ConversationShell;
   openRooms?: (() => void) | undefined;
   openComputers?: (() => void) | undefined;
-  pinSidebar?: (() => void) | undefined;
-  suppressSidebarHover?: (() => void) | undefined;
-  holdSidebarHover?: ((active: boolean) => void) | undefined;
   /** Reserved generic type parameter kept for source compatibility with older callers. */
   readonly _element?: Element;
 }
@@ -287,6 +303,8 @@ export interface RoomWorkspaceHandle {
   title(): string;
   open(sessionId: string): Promise<boolean>;
   flush(): Promise<void>;
+  /** Sidebar controls for the global top chrome bar. */
+  sidebar?: SidebarControl;
   /** Agent conversation currently inspected beside the room, if any. */
   agentPane?(): {
     sessionId(): string | null;
@@ -318,6 +336,7 @@ export const roomWorkspaceView = defineUiViewContract<RoomWorkspaceInput>(
   'maka.conversations.rooms',
 );
 
+export const quickPanelView = defineUiViewContract<QuickPanelInput>('maka.quick-launcher.panel');
 export const quickToolView = defineUiViewContract<QuickToolInput>('maka.quick-launcher.tool');
 /** The workbench's settings page of every quick tool, which holds the tools' own pages. */
 export const quickToolsSettings = 'quickTools';
@@ -337,6 +356,17 @@ export interface SettingsViewInput {
 }
 
 export const settingsViewContract = defineUiViewContract<SettingsViewInput>('maka.settings');
+
+export interface StoragePluginViewInput {
+  readonly packageId: string;
+  /** Refresh Storage Settings totals after plugin-side cleanup. */
+  refreshOverview(): Promise<void>;
+  /** Open a Stage URI (for example `note://...`) from the plugin storage manager. */
+  openStageUri?(uri: string): boolean;
+}
+
+export const storagePluginView =
+  defineUiViewContract<StoragePluginViewInput>('maka.storage.plugin');
 
 export interface SettingsPageAction {
   label: string;

@@ -4,10 +4,12 @@
 //! pastes as blocks, a node view renders an atom, undo takes typing
 //! back, and lists' items show their markers.
 
+mod accessibility;
 mod code_highlight;
 mod commands;
 mod composition;
 mod content_size;
+mod edit_cost;
 mod extensions;
 mod layout_hits;
 mod marks_clipboard_history;
@@ -19,6 +21,7 @@ mod tables;
 mod tiptap;
 mod touch;
 mod typing;
+mod typing_cost;
 mod view_features;
 
 use std::{sync::Arc, time::Duration};
@@ -878,4 +881,224 @@ fn typed_node_and_mark_styles_reach_their_text_the_later_winning() {
     assert_eq!(color("id:editor >> text:Sub"), blue);
     assert_eq!(color("id:editor >> text:@Alice"), blue);
     assert_eq!(color("id:tag >> text:/^Tag/"), blue);
+}
+
+/// An editor whose one typed part style (`StyleRefinement`, as a Rust app
+/// types it), red, `set` puts on a part the editor adds to a block as its
+/// state changes. `Select` puts a node selection on the paragraph `first`,
+/// `Level 2` makes the heading level 2.
+fn typed_state_node(
+    props: HarnessProps,
+    set: impl FnOnce(&mut nsh_base::rich_editor::view::RichEditorStyles, nsh_core::element::Style),
+) -> impl IntoElement {
+    use nsh_core::element::StyleRefinement;
+
+    let mut styles = nsh_base::rich_editor::view::RichEditorStyles::default();
+    set(
+        &mut styles,
+        StyleRefinement::default().text_color(rgb(0xff0000)).into(),
+    );
+    let session = props.session.clone().expect("a session");
+    let (select, level) = (session.clone(), session.clone());
+    view()
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(600.0))
+                .h(px(400.0))
+                .child(rich_editor().editor(session).styles(styles).size_full()),
+        )
+        .child(text("Select").on_press(move || {
+            let state = select.state();
+            let mut tr = state.tr();
+            tr.set_selection(NodeSelection::create(state.doc(), 6));
+            select.dispatch(tr).unwrap();
+        }))
+        .child(text("Level 2").on_press(move || {
+            let state = level.state();
+            let mut attrs = state.doc().child(0).attrs().clone();
+            attrs.insert("level".into(), json!(2));
+            let mut tr = state.tr();
+            tr.set_node_markup(0, None, Some(attrs), None).unwrap();
+            level.dispatch(tr).unwrap();
+        }))
+        .child(text("Ready"))
+}
+
+/// `focusedNode` typed.
+#[component]
+fn TypedFocusedNode(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.focused_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// `selectedNode` typed.
+#[component]
+fn TypedSelectedNode(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.selected_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// The node style `heading[level=2]` typed, over a heading made at level 1.
+#[component]
+fn TypedLevel2(props: HarnessProps) -> impl IntoElement {
+    typed_state_node(props, |s, red| {
+        s.nodes = Some(nsh_base::rich_editor::view::PartStyles(
+            [("heading[level=2]".to_owned(), red)].into(),
+        ))
+    })
+}
+
+/// A heading `Head` (0..6) and paragraphs `first` (6..13) and `second`.
+fn start_state_node<C: Component<Props = HarnessProps>>() -> Headless {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "heading", "attrs": {"level": 1}, "content": [{"type": "text", "text": "Head"}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": "first"}]},
+        {"type": "paragraph", "content": [{"type": "text", "text": "second"}]},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(move || HarnessProps {
+            session: Some(session(doc.clone())),
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+const RED: nsh_core::Color = nsh_core::Color(0xff00_00ff);
+
+fn text_color(app: &Headless, selector: &str) -> nsh_core::Color {
+    app.screen().span_style(selector).unwrap().color
+}
+
+#[test]
+fn a_typed_focused_node_style_applies_when_the_block_is_focused() {
+    let mut app = start_state_node::<TypedFocusedNode>();
+    assert_ne!(text_color(&app, "id:editor >> text:second"), RED);
+    app.press_at("text:second", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_eq!(text_color(&app, "id:editor >> text:second"), RED);
+    assert_ne!(text_color(&app, "id:editor >> text:first"), RED);
+}
+
+#[test]
+fn a_typed_selected_node_style_applies_when_a_node_selection_holds_the_block() {
+    let mut app = start_state_node::<TypedSelectedNode>();
+    assert_ne!(text_color(&app, "id:editor >> text:first"), RED);
+    app.press("text:Select").unwrap();
+    assert_eq!(text_color(&app, "id:editor >> text:first"), RED);
+    assert_ne!(text_color(&app, "id:editor >> text:second"), RED);
+}
+
+#[test]
+fn a_typed_node_style_applies_when_a_block_takes_its_attribute() {
+    let mut app = start_state_node::<TypedLevel2>();
+    assert_ne!(text_color(&app, "id:editor >> text:Head"), RED);
+    app.press("text:Level 2").unwrap();
+    assert_eq!(text_color(&app, "id:editor >> text:Head"), RED);
+}
+
+/// An editor whose state part `set` puts red in, as a TSX app's style
+/// does (declarations), over a `stock` block that [`StockCard`] renders as
+/// a node view. `Select` puts a node selection on it.
+fn stock_state_node(
+    props: HarnessProps,
+    set: impl FnOnce(&mut nsh_base::rich_editor::view::RichEditorStyles, nsh_core::element::Style),
+) -> impl IntoElement {
+    let mut styles = nsh_base::rich_editor::view::RichEditorStyles::default();
+    set(
+        &mut styles,
+        nsh_core::element::Style::default().with(
+            nsh_core::StyleKey::Color,
+            nsh_core::PropertyValue::Color(Some(rgb(0xff0000).into())),
+        ),
+    );
+    let session = props.session.clone().expect("a session");
+    let select = session.clone();
+    view()
+        .child(
+            view()
+                .test_id("editor")
+                .w(px(600.0))
+                .h(px(400.0))
+                .child(rich_editor().editor(session).styles(styles).size_full()),
+        )
+        .child(text("Select").on_press(move || {
+            let state = select.state();
+            let mut tr = state.tr();
+            tr.set_selection(NodeSelection::create(state.doc(), 7));
+            select.dispatch(tr).unwrap();
+        }))
+        .child(text("Ready"))
+}
+
+/// `selectedNode` over the `stock` block.
+#[component]
+fn SelectedStockNode(props: HarnessProps) -> impl IntoElement {
+    stock_state_node(props, |s, red| {
+        s.selected_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// `focusedNode` over the `stock` block.
+#[component]
+fn FocusedStockNode(props: HarnessProps) -> impl IntoElement {
+    stock_state_node(props, |s, red| {
+        s.focused_node = Some(nsh_base::text_view::PartStyle(red))
+    })
+}
+
+/// A paragraph `first` (0..7) and a `stock` block (7..8).
+fn start_stock_node<C: Component<Props = HarnessProps>>() -> Headless {
+    let doc = json!({"type": "doc", "content": [
+        {"type": "paragraph", "content": [{"type": "text", "text": "first"}]},
+        {"type": "stock", "attrs": {"symbol": "AAPL"}},
+    ]});
+    let mut config = EngineConfig {
+        viewport: Size::new(px(800.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<C>(move || HarnessProps {
+            session: Some(session(doc.clone())),
+        }))
+    };
+    config.environment.os = Os::Linux;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).expect("the engine starts");
+    see(&mut app, "Ready");
+    app
+}
+
+/// A block a node view renders takes `selectedNode` while a node selection
+/// holds it, as a block of text does, and leaves it with the selection.
+#[test]
+fn a_node_views_block_takes_the_selected_node_part() {
+    let mut app = start_stock_node::<SelectedStockNode>();
+    let stock = "id:editor >> text:Stock AAPL";
+    assert_ne!(text_color(&app, stock), RED);
+    app.press("text:Select").unwrap();
+    assert_eq!(text_color(&app, stock), RED);
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
+}
+
+/// A block a node view renders takes `focusedNode` while a selection in
+/// the focused editor covers it, and leaves it with the selection.
+#[test]
+fn a_node_views_block_takes_the_focused_node_part() {
+    let mut app = start_stock_node::<FocusedStockNode>();
+    let stock = "id:editor >> text:Stock AAPL";
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
+    app.press_key("ctrl+a").unwrap();
+    assert_eq!(text_color(&app, stock), RED);
+    app.press_at("text:first", Point::new(px(1.0), px(1.0)))
+        .unwrap();
+    assert_ne!(text_color(&app, stock), RED);
 }

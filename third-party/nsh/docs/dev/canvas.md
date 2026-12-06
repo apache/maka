@@ -91,7 +91,8 @@ damage and redraws it over the kept back buffer (`docs/dev/windows.md` "Partial 
 canvas into tiled textures (`canvas.rs` `Raster`) and
 replays only the damaged area; Linux and macOS (`canvas.rs` `Prefix`) also keep what is painted before the first
 animated operation, for long drawings; canvases macOS repaints often are replayed by Core Animation on its threads (`canvas.rs` `Cadence`)
-(`docs/dev/macos.md`). macOS can split a small source-over animated suffix of a shorter drawing into its own
+(`docs/dev/macos.md`). A long drawing panned (and zoomed) as a whole by animated values is composited from tiles rasterized off the main
+thread on macOS (`nsh_core::canvas::tiles`, `docs/dev/macos.md`): its pan and zoom replay nothing. macOS can split a small source-over animated suffix of a shorter drawing into its own
 content layer, retaining the preceding picture between drawing changes. `DamageScan::painted_after` bounds all
 suffix paints in the preceding state; unsupported or large suffixes keep the whole-canvas path. Unsplit canvases on
 macOS also size their content layer to the 32-point-tile-aligned bounds from `DamageScan::painted_after` (and omit the

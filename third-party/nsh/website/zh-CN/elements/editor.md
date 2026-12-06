@@ -358,6 +358,64 @@ const kinds: Record<string, EditorToken> = { keyword: "keyword", function: "titl
 />
 ```
 
+<a id="blocks"></a>
+
+## 块
+
+`blocks` 在两行之间留出一块空间，放应用自己的内容，由 `renderBlock` 渲染：Markdown 笔记应用在 `![](…)` 源码那一行下面显示图片，代码评审在所评论的行下面显示评论，检查工具在问题所在行下面显示问题。块指定它的 `line`（从 0 开始），位于这一行的上方或下方（`placement`，默认 `below`；Rust 中用 `EditorBlock::above(id, line, height)` 或 `EditorBlock::below(id, line, height)`；软换行的行，块在它第一个显示行的上方或最后一个显示行的下方），高 `height` 点。内容填满这块空间，宽度与文本区相同；放不下的部分被裁掉。`id` 让内容得以保留：块进入视野时渲染，块留在视野中且不变时保留，离开视野时释放，所以有很多图片的长文档只创建屏幕上的那些。没有 `renderBlock` 时，块是一块空白。
+
+块不是文本。光标上下移动时越过它，选区和复制不包含它，它旁边的行号槽是空的。有 `renderBlock` 时，在块上面的按下、拖动和指针都属于它的内容，光标留在原处。空白的块（没有 `renderBlock`）把它们交给文本：在它上面按下或拖动，落在它旁边那一行上，按指针的横向位置定位（在一行上方的块落在这一行的第一个显示行，下方的块落在最后一个显示行）。在块上面滚动滚轮或滑动手指会滚动文本。编辑器的高度、滚动到某一行或光标处、拖动选择时的自动滚动，以及 Page Up / Page Down 翻过的一页，都计入它的高度。
+
+编辑文本时，块跟着它的行移动，直到应用传入新的块：在一行的任一端输入换行，块仍留在这一行的文本旁；上方新增的行把块往下推；一行被删掉时，它的块留在原处，靠在接替它位置的那一行旁边。折叠会隐藏被折叠的行的块，以及折叠首行下方的块。在终端中，块占整行。
+
+```tsx
+// Markdown 笔记中的图片，各自显示在它的源码行下面。
+const images = computed(() => {
+  const seen = new Map<string, number>();
+  return note()
+    .split("\n")
+    .flatMap((line, i) => {
+      const src = /^!\[[^\]]*\]\((.+)\)$/.exec(line.trim())?.[1];
+      if (!src) return [];
+      const n = seen.get(src) ?? 0;
+      seen.set(src, n + 1);
+      // 以图片而不是行号作键：在它上方输入时，内容保留。
+      return [{ id: `${src}#${n}`, line: i, src }];
+    });
+});
+
+<Editor
+  value={note()}
+  onChange={({ value }) => note.set(value)}
+  softWrap
+  blocks={images().map((image) => ({ id: image.id, line: image.line, height: 180 }))}
+  renderBlock={(block) => (
+    <Image src={images().find((image) => image.id === block.id)?.src ?? ""} class="flex-1 my-2 object-contain" />
+  )}
+  class="flex-1"
+/>
+```
+
+Rust 中：
+
+```rust
+use nsh_base::{editor, editor::EditorBlock};
+use nsh_core::prelude::*;
+
+// 第 0 行上方一张卡片，第 4 行下方留出图片的空间。
+fn note() -> impl IntoElement {
+    editor()
+        .default_value("# Trip\n\nDay one\n\n![](beach.jpg)\n")
+        .soft_wrap(true)
+        .blocks(vec![
+            EditorBlock::above("summary", 0, px(48.0)),
+            EditorBlock::below("beach.jpg#0", 4, px(180.0)),
+        ])
+        .render_block(|block: &EditorBlock| view().flex_1().child(text(block.id.clone())))
+        .flex_1()
+}
+```
+
 <a id="folding"></a>
 
 ## 折叠
@@ -425,6 +483,7 @@ const breakpoints = signal<number[]>([]);
 - 继续输入时列表就地过滤：查询按顺序、不区分大小写地匹配每一项的 `filterText`（否则是它的标签），以查询开头的项在前，其次是最紧凑的匹配，再按 `sortText` 排序。匹配的字母会突出显示。传入 `incomplete: true`（`presentCompletions(id, items, true)`）时，编辑器随着继续输入再次请求。
 - 上下方向键（以及 Control+P / Control+N）在列表中移动，Page Up 和 Page Down 按页移动，Enter 和 Tab 接受，Escape 关闭。指针标记一项，点击（触摸屏上轻点）接受它。选中项的 `documentation` 显示在列表旁边。
 - 接受时，用该项的 `insertText`（否则是它的标签）替换它的 `range`（否则是查询），作为撤销一次撤回的一步，在光标处以及前面文本相同的其他每个光标处进行，并报告 `onCompletionAccept({ item })`。
+- 种类为 `"snippet"` 的项在主光标处插入一段 LSP 代码片段：`$n` 和 `${n}` 是空占位符，`${n:default}` 是带文本的占位符，`${n|one,two|}` 是选择（插入第一段文本），`${VAR:default}` 是变量（`$VAR` 和 `${VAR}` 不插入内容），`$0` 是最后一个位置，`\$`、`\}` 和 `\\` 是转义。嵌套的占位符插入它的默认文本。第一个占位符会被选中，Tab 和 Shift+Tab 在各位置之间移动，编号相同的占位符会一起选中、一起编辑。`$0`（没有时为代码片段的末尾）是最后一个位置；Escape 或在占位符之外编辑会结束这次移动。只有 `"snippet"` 项会被展开，其他项按原样插入文本。
 - 光标离开单词、输入空格或其他标点、编辑器失去焦点，以及光标滚出视野时，列表关闭。
 
 在没有列表显示时停止输入一段时间（`inlineCompletionDelay`，默认 300 毫秒），会请求行内补全：`onInlineCompletionRequest({ id, offset, position })`。`presentInlineCompletion(id, text)` 以淡色在光标处显示 `text`，Tab 插入它，Escape、编辑或移动清除它。
@@ -693,7 +752,7 @@ let editor!: EditorRef;
 | `deprecatedText` | `deprecated` 诊断的文本 | 删除线 |
 | `whitespace` | 空格和制表符的标记（`showWhitespaces`） | `·` 和 `→`，`muted-foreground` 的 60 % |
 | `ruler` | `rulers` 的线 | 1 点宽的 `border` 线 |
-| `selectionHandle` | 触摸选区两端手柄的圆点 | 10pt 的 `primary` 圆点 |
+| `selectionHandle` | 触摸选区两端手柄的圆点 | 10pt 的 `primary` 圆点；在 iOS 上圆点连着一条沿该端所在行的 2pt 竖线，颜色与圆点相同 |
 | `selectionHandleStart`、`selectionHandleEnd` | 起点的圆点（在其行上方）和终点的圆点（在其行下方），在 `selectionHandle` 之后 | |
 | `completionMenu` | 补全列表的框 | `popover`、1pt 的 `border`、圆角、阴影 |
 | `completionItem` | 列表的每一项 | 一行的高度，8pt 的内边距 |
@@ -737,6 +796,8 @@ let editor!: EditorRef;
 | `diagnostics` | `.diagnostics(..)` | `EditorDiagnostic[]` | `[]` | 要标记的问题（[诊断](#diagnostics)）。 |
 | `decorations` | `.decorations(..)` | `EditorDecoration[]` | `[]` | 应用设置样式或显示为标签的范围（[装饰](#decorations)）。 |
 | `gutterDecorationsWidth` | `.gutter_decorations_width(..)` | `number` | `3` | 行号槽中装饰标记条的宽度，单位为点。 |
+| `blocks` | `.blocks(..)` | `EditorBlock[]` | `[]` | 行与行之间放应用内容的空间（[块](#blocks)）。 |
+| `renderBlock` | `.render_block(..)` | `(block: EditorBlock) => JSX.Element` | | 视野中的块的内容。 |
 | `classes` | `.classes(..)` | `EditorClasses` | `{}` | 按部件的 Tailwind 类。 |
 | `styles` | `.styles(..)` | `EditorStyles` | `{}` | 按部件的内联样式，优先于类。 |
 | `accessibilityLabel` | `.accessibility_label(..)` | `string` | | 读屏软件对编辑器的称呼。 |

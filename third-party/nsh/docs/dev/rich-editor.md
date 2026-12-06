@@ -162,7 +162,9 @@ Long documents (`render.rs`, `doc_blocks`): past 300 top-level blocks the view m
 1.5 viewports of the visible part, in steps of 16, plus the ones the selection is in when they are near, between two
 spacers whose heights come from the blocks' last measured frames (the measured average where a block was never
 mounted). Shorter documents mount every block as before. Positions in unmounted blocks have no geometry until scrolling
-(or scrolling to the caret, which edits do) mounts them.
+(or scrolling to the caret, which edits do) mounts them. The window is computed again when the document, the selection,
+the scroll offset or the viewport changes, or a top-level block's frame does (`doc_frames_rev`); the frames of the blocks
+inside them (a table's cells) and texts' lines, which change far more often, leave it standing.
 
 Geometry (`geometry.rs`): maps document positions to laid-out coordinates and back by querying each textblock's
 `TextGeometry` (`Text::on_text_layout`, which translates UTF-16 offsets across synthetic span-padding spacers
@@ -189,7 +191,11 @@ instead (`sink_context`, 128 bytes at most), as UIKit's keyboard repeats a held 
 over text it sees before the input's caret; on macOS to the last 8 bytes of it (whole characters), what input methods
 that put a space between Chinese and Latin text read before the caret, and no more: the sink is a point wide, so each
 character it holds is a line of it, and the candidates open where its text ends. The platform's text stays while it still ends with that text: setting it
-again would stop the held Delete. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
+again would stop the held Delete. Since the sink holds text, a deletion in it can read the same on either side of the
+caret ("hello" to "helo"): iOS says where it deletes (`onKeyPress`'s `start` and `end`, from
+`shouldChangeTextInRange:`), and that deletion is taken as Backspaces at the editor's caret (`exact_deletion`) rather
+than read from the texts; one away from the caret (the platform's caret and the editor's parted) is made at the caret
+too, and the sink set again. Typed text goes to plugins' `handle_text_input` (input rules), else is inserted with the stored
 marks (origin `Input`). While an input method composes, its text shows in the line at the caret with the block's
 typography, and the document waits; the caret is drawn after it, as a native text view draws it after its marked
 text, while the sink (where the candidates open) stays at its start. The commit is one transaction tagged with the composition's id (`composition`
@@ -250,7 +256,8 @@ textblock; a long press selects the word under the finger, or places the caret w
 (a space, past a line's end), and arms a sweep: the content claims the touches as the finger moves
 (`claim_touches(on_move)`, kept from the scroll views) and extends the selection by whole words from the pressed one.
 The range a gesture made is the touch selection; while it is the selection and the editor has the focus, a handle
-(a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's) stands at
+(a 32-point wide hit area holding the `selectionHandle` knob, above the start's line and below the end's, and, but on
+Android, a 2-point stem of the knob's color along the line) stands at
 each end and moves that end as a finger drags it, scrolling the end into view. Anything else that changes the
 selection drops it (`Rv::touch_follow`, from `take_state`). The system's edit menu opens on the sink
 (`ElementRef::open_edit_menu`, `Command::OpenEditMenu`: `UIEditMenuInteraction` on iOS, a floating `ActionMode`

@@ -187,23 +187,35 @@ host_element! {
     /// made by `nsh_base::nav_stack`:
     /// UINavigationController on iOS (swipe back, native header), a stack
     /// with a toolbar and predictive back on Android. Its children are its
-    /// [`Screen`]s, bottom to top.
-    Stack
+    /// [`NavPage`]s, bottom to top.
+    NavStack
 }
 
 host_element! {
-    /// One page of a [`Stack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
+    /// One page of a [`NavStack`] (`<screen>`, TS: `NavPage` of `nsh/base`),
     /// made by `nsh_base::nav_page`: its header options and its content (its
     /// children).
-    Screen
+    NavPage
 }
 
 host_element! {
     /// A dialog (`<modal>`, TS: `Dialog` of `nsh/base`), made by
     /// `nsh_base::dialog`: presented while it is in the view, over everything
     /// else; its children are its content.
-    Modal
+    Dialog
 }
+
+/// The old name of [`NavStack`].
+#[deprecated(since = "0.9.0", note = "renamed to `NavStack`")]
+pub type Stack = NavStack;
+
+/// The old name of [`NavPage`].
+#[deprecated(since = "0.9.0", note = "renamed to `NavPage`")]
+pub type Screen = NavPage;
+
+/// The old name of [`Dialog`].
+#[deprecated(since = "0.9.0", note = "renamed to `Dialog`")]
+pub type Modal = Dialog;
 
 host_element! {
     /// A bar over the keyboard (`<inputaccessory>`, TS: `InputAccessoryView`
@@ -263,9 +275,9 @@ impl ParentElement for Overlay {}
 impl ParentElement for ShaderView {}
 impl ParentElement for GpuView {}
 impl ParentElement for Scroll {}
-impl ParentElement for Stack {}
-impl ParentElement for Screen {}
-impl ParentElement for Modal {}
+impl ParentElement for NavStack {}
+impl ParentElement for NavPage {}
+impl ParentElement for Dialog {}
 
 /// Only iOS shows input accessories (`InputAccessoryView` in `nsh/ios`
 /// checks the same): elsewhere the bar keeps no content and takes no room.
@@ -318,8 +330,8 @@ pub fn scroll() -> Scroll {
 ///
 /// The core's part of `nsh_base::nav_stack`, which apps use.
 #[doc(hidden)]
-pub fn stack() -> Stack {
-    Stack(ElNode::new(Tag::Stack))
+pub fn stack() -> NavStack {
+    NavStack(ElNode::new(Tag::Stack))
 }
 
 /// A screen of a [`stack`]. What it shows reads its insets below the
@@ -327,11 +339,11 @@ pub fn stack() -> Stack {
 ///
 /// The core's part of `nsh_base::nav_page`, which apps use.
 #[doc(hidden)]
-pub fn screen() -> Screen {
+pub fn screen() -> NavPage {
     let mut node = ElNode::new(Tag::Screen);
     // Its insets come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Screen(node)
+    NavPage(node)
 }
 
 /// A modal presenting its children. Put it in the view to present it (in
@@ -339,11 +351,11 @@ pub fn screen() -> Screen {
 ///
 /// The core's part of `nsh_base::dialog`, which apps use.
 #[doc(hidden)]
-pub fn modal() -> Modal {
+pub fn modal() -> Dialog {
     let mut node = ElNode::new(Tag::Modal);
     // Its insets (`Scope::insets` inside it) come with this event.
     node.handlers.push((EventKind::Insets, Listener::noop()));
-    Modal(node)
+    Dialog(node)
 }
 
 /// A bar shown over the keyboard of the inputs whose
@@ -462,7 +474,7 @@ fn svg_drawing(
                 uri: src.uri.as_str().into(),
                 size: None,
                 scales: crate::ImageScales::NONE,
-                data: None,
+                data: src.data,
             }
             .inline();
             let Some(location) = context.locate(&source) else {
@@ -656,6 +668,14 @@ impl ShaderView {
     /// and its pictures reach (`maxSampleOffset`).
     pub fn max_sample_offset(self, offset: Points) -> Self {
         self.set(Prop::MaxSampleOffset(offset))
+    }
+
+    /// The fraction of the device's pixels per point a `shader_view`'s
+    /// frames are rendered at (above 0, at most 1; 1 by default), stretched
+    /// over the box (`renderScale`): a soft background at half the pixels
+    /// costs the GPU about a quarter. Effects and transitions ignore it.
+    pub fn render_scale(self, scale: impl IntoReactive<f32>) -> Self {
+        self.bind_prop(scale, Prop::ShaderRenderScale)
     }
 
     /// A transition's value: when it changes, the transition runs (not for
@@ -996,7 +1016,7 @@ impl Scroll {
 
 impl super::Scrollable for Scroll {}
 
-impl Screen {
+impl NavPage {
     fn header_item(mut self, slot: HeaderSlot, key: &'static str, item: impl IntoElement) -> Self {
         let mut node = ElNode::new(Tag::HeaderItem);
         node.key = Some(key.into());
@@ -1023,6 +1043,15 @@ impl Screen {
     pub fn hides_bottom_bar_when_pushed(self, hides: impl IntoReactive<bool>) -> Self {
         self.bind_prop(hides, |v| {
             Prop::Screen(ScreenProp::HidesBottomBarWhenPushed(v))
+        })
+    }
+
+    /// The opaque background in the window's color under the page's content
+    /// (the desktops; on by default). Off, what is under the stack shows
+    /// through the page (TS: `contentBackground`).
+    pub fn content_background(self, content_background: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(content_background, |v| {
+            Prop::Screen(ScreenProp::ContentBackground(v))
         })
     }
 
@@ -1178,6 +1207,29 @@ impl Screen {
         self.bind_prop(items, |items| {
             Prop::Screen(ScreenProp::HeaderRightItems(super::header::register(items)))
         })
+    }
+
+    /// The leading header buttons are UIKit's own (`ios={{ headerLeftItems
+    /// }}`), after the back button when one shows: as
+    /// [`Self::header_right_items`], a non-empty list wins over
+    /// [`Self::header_left_system_item`] / [`Self::header_left_symbol`] and
+    /// leaves the `header_left` view out of the iOS bar.
+    pub fn header_left_items(
+        self,
+        items: impl IntoReactive<Vec<super::header::HeaderItem>>,
+    ) -> Self {
+        self.bind_prop(items, |items| {
+            Prop::Screen(ScreenProp::HeaderLeftItems(super::header::register(items)))
+        })
+    }
+
+    /// The page zooms in from, and back into, the shared element `key`
+    /// showing on the pages below it (`ios={{ zoomTransition }}`: UIKit's
+    /// `preferredTransition = .zoom`, iOS 18+, with its swipe back and
+    /// pinch following the finger). Elsewhere, on older iOS or with no
+    /// such view showing, the page moves with its animation.
+    pub fn ios_zoom_transition(self, key: impl IntoReactive<Option<Arc<str>>>) -> Self {
+        self.bind_prop(key, |k| Prop::Screen(ScreenProp::ZoomTransition(k)))
     }
 
     /// Whether the back button shows (default true).
@@ -1351,6 +1403,34 @@ impl Overlay {
         self.bind_prop(anchor, |a| Prop::Overlay(OverlayProp::Anchor(a)))
     }
 
+    /// Internal (components): places it against `target` when set and mounted,
+    /// otherwise against what `trigger` draws ([`OverlayAnchor::Content`]),
+    /// and treats only `trigger` (not an external `target`) as inside for
+    /// `onPressOutside`.
+    #[doc(hidden)]
+    pub fn anchor_or_trigger(
+        self,
+        target: impl IntoReactive<Option<super::ElementTarget>>,
+        trigger: &super::ElementRef,
+    ) -> Self {
+        let target = target.into_reactive();
+        let fallback = *trigger;
+        let trigger = *trigger;
+        self.bind_prop(
+            move || match target.get().and_then(|t| t.node()) {
+                Some(id) => OverlayAnchor::Node(id),
+                None => fallback
+                    .node()
+                    .map_or(OverlayAnchor::None, OverlayAnchor::Content),
+            },
+            |a| Prop::Overlay(OverlayProp::Anchor(a)),
+        )
+        .bind_prop(
+            move || Some(trigger.node()),
+            |t| Prop::Overlay(OverlayProp::Trigger(t)),
+        )
+    }
+
     /// The side of the anchor it goes on (default below).
     pub fn placement(self, placement: impl IntoReactive<Placement>) -> Self {
         self.bind_prop(placement, |p| Prop::Overlay(OverlayProp::Placement(p)))
@@ -1382,9 +1462,18 @@ impl Overlay {
         )
     }
 
+    /// Internal (components): [`Self::on_press_outside`] leaves it open
+    /// (a `Popover` with `closeOnPressOutside={false}`), so a secondary
+    /// click outside it still opens the menu it asks for.
+    #[doc(hidden)]
+    pub fn stays_open_on_press_outside(self, stays: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(stays, |s| Prop::Overlay(OverlayProp::StaysOpen(s)))
+    }
+
     /// Escape or the Android back button, while it is the top overlay
     /// listening (it takes them from those below, the pages and
-    /// [`super::on_back_press`]).
+    /// [`super::on_back_press`]). A dialog shown above it takes them first:
+    /// it hears them once no dialog is above.
     pub fn on_cancel<M>(self, listener: impl IntoListener<(), M>) -> Self {
         self.listen(EventKind::Cancel, listener.into_listener(), events::unit)
     }
@@ -1393,7 +1482,8 @@ impl Overlay {
     /// anchor (its parent without one) for `delay`, until the pointer
     /// leaves or presses the anchor, on the desktops only, and while the
     /// keyboard focus is on the anchor (or in it, outside an overlay), in
-    /// every idiom, until the focus leaves; Escape hides it. It is placed
+    /// every idiom, until the focus leaves. It binds no key: Escape does
+    /// with it shown what it does without it. It is placed
     /// against the anchor and should not take the pointer
     /// ([`super::Styled::pointer_events`] none). [`Self::hint_open`] decides
     /// instead of the pointer.
@@ -1420,9 +1510,9 @@ impl Overlay {
         )
     }
 
-    /// The pointer left or pressed a hint's anchor, the focus left it,
-    /// Escape was pressed or the hint left the view, after it asked to
-    /// show: it asks to hide, with why.
+    /// The pointer left or pressed a hint's anchor, the focus left it or
+    /// the hint left the view, after it asked to show: it asks to hide,
+    /// with why.
     pub fn on_hint_hide<M>(self, listener: impl IntoListener<HintReason, M>) -> Self {
         self.listen(
             EventKind::Dismiss,
@@ -1442,7 +1532,7 @@ impl Overlay {
     }
 }
 
-impl Modal {
+impl Dialog {
     /// How it comes in (default: slides up).
     pub fn animation(self, animation: impl IntoReactive<ModalAnimation>) -> Self {
         self.bind_prop(animation, |animation: ModalAnimation| {
@@ -1511,6 +1601,15 @@ impl Modal {
     /// Swiping a sheet down closes it natively (default true).
     pub fn close_on_swipe(self, close: impl IntoReactive<bool>) -> Self {
         self.bind_prop(close, |v: bool| Prop::Modal(ModalProp::CloseOnSwipe(v)))
+    }
+
+    /// Opening it gives the keyboard focus to its first control (default
+    /// true; desktops and the web, TS: `autoFocus`). With `false` no
+    /// control in it has the focus until Tab moves it in, so a Return or
+    /// Space the user was pressing confirms nothing; Tab still goes round
+    /// inside it, and closing gives the focus back as before.
+    pub fn auto_focus(self, focus: impl IntoReactive<bool>) -> Self {
+        self.bind_prop(focus, |v: bool| Prop::Modal(ModalProp::AutoFocus(v)))
     }
 
     /// The heights an iOS sheet ([`ModalPresentation::PageSheet`] /
@@ -1588,7 +1687,7 @@ impl Modal {
     }
 }
 
-/// An orientation of the screen ([`Modal::supported_orientations`]).
+/// An orientation of the screen ([`Dialog::supported_orientations`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Orientation {
     /// Upright.
@@ -1715,12 +1814,13 @@ impl WebView {
     }
 
     /// Serves the page the URLs of `scheme` (`"app-image"` for
-    /// `<img src="app-image:1">`) from the app: `handler` answers each
+    /// `<img src="app-image://img/1">`, the form every platform passes on as
+    /// written) from the app: `handler` answers each
     /// request with bytes and a MIME type
     /// ([`WebResourceRequest::respond`](crate::web_resource::WebResourceRequest::respond)),
     /// now or later and from any thread, and the web engine loads them as
     /// it loads any subresource, with no `data:` URL or script in between
-    /// (iOS and macOS, Linux). The platform calls `handler` on its main
+    /// (iOS and macOS, Linux, Windows). The platform calls `handler` on its main
     /// thread, so it returns at once and leaves slow work to a thread of
     /// its own. Several schemes are several calls; one called again
     /// replaces its handler. `scheme` is a letter followed by letters,

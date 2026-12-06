@@ -21,7 +21,7 @@ NSH 应用用元素和组件描述界面，可以用 TSX，也可以用 Rust。T
 | `image(src)` | `<Image>` | 图片视图（本地资源和 URL） | [Image](../elements/image.md) |
 | `scroll()` | `<Scroll>` | `UIScrollView` / `ScrollView` | [Scroll](../elements/scroll.md) |
 | `input()` | `<Input>` | `UITextField` / `UITextView` / `EditText` | [Input](../elements/input.md) |
-| `virtual_list(count, row)` | `<List>` | 虚拟化、可复用单元格的列表 | [List](../elements/list.md) |
+| `list(count, row)` | `<List>` | 虚拟化、可复用单元格的列表 | [List](../elements/list.md) |
 | `canvas(..)`、`web_view(url)`、`video(url)` | `<Canvas>`、`<WebView>`、`<Video>` | 绘图、网页、视频播放器 | [元素](../elements/index.md) |
 | `nsh_base::dialog()` | 来自 `nsh/base` 的 `<Dialog>` | 弹出层 | [元素](../elements/index.md) |
 | `when(..)`、`each(..)` | `<If>`、`<Each>` | 控制流，本身不产生视图 | [控制流](../elements/control-flow.md) |
@@ -31,7 +31,7 @@ import { Image, mount, Text, View } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*;   // view, text, image, scroll, input, virtual_list, ..., when, each
+use nsh_core::prelude::*;   // view, text, image, scroll, input, list, ..., when, each
 ```
 
 在 Rust 中，样式是与 Tailwind 工具类同名的带类型方法（`.px_4()`、`.rounded_lg()`、`.bg(..)`），监听器也是方法（`.on_press(..)`）；仅限某个平台的设置有各自的方法。在 TSX 中，props 保留 camelCase 命名（`onPress`、`allowFontScaling`、`backgroundColor`）；每个元素都接受 `style`、`class` / `classList`（[Tailwind](./tailwind.md)）、`ref`、触摸处理函数、无障碍属性和 `testID`，仅限某个平台的 props 放在 `ios={{…}}`、`android={{…}}`、`macos={{…}}`、`windows={{…}}`、`desktop={{…}}` 或 `web={{…}}` 中，只有当前平台的对象会被发送：
@@ -311,7 +311,7 @@ each(todos, |todo| todo.id, |todo, index| {
 
 在闭包中做出的选择（Rust 中的 `dynamic(move || if busy.get() { … } else { … })`，TSX 中的三元表达式或 `&&`）在它读取的任何内容变化时都会重新构建分支。分支包含较多元素时，优先使用 `when` / `<If>`。
 
-长列表或无限列表请使用 [`List`](./lists.md)（Rust 中是 `virtual_list`）：它只为屏幕上的行创建视图并复用它们。详见[控制流](../elements/control-flow.md)。
+长列表或无限列表请使用 [`List`](./lists.md)（Rust 中是 `list`）：它只为屏幕上的行创建视图并复用它们。详见[控制流](../elements/control-flow.md)。
 
 ## ref
 

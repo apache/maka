@@ -86,8 +86,10 @@ nsh component remove gpui
 | `gpui` | [GPUI](./gpui.md) 开发宿主（`--target gpui`） | 所有平台，各自构建 |
 | `tui` | 终端开发宿主（`--target tui`） | 所有平台，各自构建 |
 | `windows-linker` | 链接器：让 TSX 应用的可执行文件只包含它导入的 `nsh/base` 部件（`nsh package --target windows`） | Windows x86_64 |
+| `macos-linker` | macOS 上的同一链接器（`nsh package --target macos`） | macOS arm64 |
+| `linux-linker` | 链接器：让 TSX 应用的可执行文件只包含它导入的 `nsh/base` 部件（`nsh package --target linux`） | Linux x86_64 |
 
-组件总是来自与 CLI 相同的构建。`nsh update` 会从更新到的发布版重新安装已安装的组件。nightly 构建的组件每晚都会替换，因此较早一晚的 nightly `nsh` 会提示先运行 `nsh update`。
+组件总是来自与 CLI 相同的构建。`nsh upgrade` 会从更新到的发布版重新安装已安装的组件。nightly 构建的组件每晚都会替换，因此较早一晚的 nightly `nsh` 会提示先运行 `nsh upgrade`。
 
 ## 用 Rust 编写的应用
 
@@ -177,13 +179,24 @@ $env:NSH_VERSION = 'nightly'; irm https://nsh.dev/install.ps1 | iex
 
 ## 更新
 
-`nsh update` 把已安装的 `nsh` 更新到所在渠道的最新构建：正式版更新到最新正式版，nightly 版更新到最新 nightly。指定渠道即切换过去，与 `rustup update nightly` 一致：`nsh update nightly` 切换到 `main` 的 nightly 构建，`nsh update stable` 回到最新正式版。
+`nsh upgrade` 把已安装的 `nsh` 更新到所在渠道的最新构建：正式版更新到最新正式版，nightly 版更新到最新 nightly。指定渠道即切换过去，与 `rustup update nightly` 一致：`nsh upgrade nightly` 切换到 `main` 的 nightly 构建，`nsh upgrade stable` 回到最新正式版。
 
 ```sh
-nsh update
+nsh upgrade
 ```
 
-它下载和安装脚本相同的压缩包，校验 SHA-256，替换整个发行包目录，并重新安装之前已安装的组件。Homebrew、Scoop 和 mise 安装的 `nsh` 由它们自己更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。
+它下载和安装脚本相同的压缩包，校验 SHA-256，替换整个发行包目录，并重新安装之前已安装的组件。NSH home（默认 `~/.nsh`，即同一目录）里的内容会保留：已安装的 nshm（`nshms`）、它们共享的构建（`builds`）和 `--source` 的源码（`source`）。重新运行安装脚本同样会保留它们。Homebrew、Scoop 和 mise 安装的 `nsh` 由它们自己更新（`brew upgrade nsh`、`scoop update nsh`、`mise upgrade`）。
+
+### 在 macOS 上从 0.7.x 更新
+
+在 macOS 上，0.7.1 和 0.7.2 的 `nsh update` 会把新版本放到 `~/nsh`，而不是 `~/.nsh`（[#4002](https://github.com/longbridge/nsh/issues/4002)）。之后会提示找不到 `nsh`，因为 `~/.local/bin/nsh` 仍然指向 `~/.nsh`。更新用的是旧版 `nsh` 的更新程序，新版本无法避免这个问题。把发行包移回原处即可；`~/.nsh` 已存在或 `~/nsh` 里没有 `nsh` 时，这条命令不做任何事：
+
+```sh
+[ ! -e ~/.nsh ] && [ -x ~/nsh/bin/nsh ] && ~/nsh/bin/nsh --version && mv ~/nsh ~/.nsh
+nsh --version
+```
+
+然后再运行一次 `nsh update`（0.8 里这条命令更新 `nsh` 本身，相当于现在的 `nsh upgrade`），它会补装更新时没能重新安装的组件。原来在 `~/.nsh/nshms` 里的 nshm，会在各应用下一次构建（`nsh run`、`nsh package`）时按 `nsh.lock` 锁定的版本重新安装。
 
 ## 从源码构建
 

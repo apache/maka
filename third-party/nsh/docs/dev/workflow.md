@@ -82,8 +82,8 @@ and caches the dependencies' builds (`~/.cargo/targets/shared-deps`) with the re
 `main` and restored by pull requests. It builds without incremental state or debug info and ignores the toolchain
 file's mobile targets (`RUSTUP_TOOLCHAIN=stable`) except in the release. Files a crate reads from outside its
 directory (`include_bytes!`, test fixtures) go into its workflows' `files` in `paths.py`. Some checks run on
-self-hosted runners (a job's `runs-on` says where); the jobs that hold write tokens or build what users download run
-only on GitHub's runners (`docs/dev/tooling.md` "Runners").
+self-hosted runners (a job's `runs-on` says where); so do the release and the crates' publication, with GitHub's
+runners as their fallback (`docs/dev/tooling.md` "Runners").
 
 ## Parallel agents
 

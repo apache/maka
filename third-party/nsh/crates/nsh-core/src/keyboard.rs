@@ -27,6 +27,12 @@ use crate::{
 
 /// A key that went down or came up on the focused view (`on_key_down` /
 /// `on_key_up`), as GPUI's `KeyDownEvent`.
+///
+/// Not every key down gets its up: a release that happens while another
+/// window has the focus (another app's, the system's, or a menu the app
+/// opened) never comes. When `lifecycle()` leaves `Active`, the view loses
+/// the focus, or the app opens a menu or an alert while a key is held,
+/// treat the keys held as released.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct KeyEvent {

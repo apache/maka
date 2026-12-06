@@ -896,3 +896,102 @@ fn the_generated_js_event_passes_the_table_menu() {
         assert!(declarations.contains(wanted), "{wanted}\n{declarations}");
     }
 }
+
+/// An editor 800 high over a long document.
+#[component]
+fn LongTables(props: HarnessProps) -> impl IntoElement {
+    let session = props.session.clone().expect("a session");
+    view().w(px(1000.0)).h(px(800.0)).child(
+        rich_editor()
+            .test_id("long-editor")
+            .editor(session)
+            .size_full(),
+    )
+}
+
+/// Twenty groups of fifteen paragraphs and a table (320 top-level blocks,
+/// past the count from which a document mounts only the blocks near the
+/// viewport), its tables `fullWidth`.
+fn long_tables_app() -> Headless {
+    let mut content = Vec::new();
+    for g in 0..20 {
+        for p in 0..15 {
+            content.push(json!({"type": "paragraph", "content": [{"type": "text", "text": format!("p{g}.{p}")}]}));
+        }
+        let rows: Vec<Vec<String>> = (0..4)
+            .map(|r| (0..4).map(|c| format!("c{g}.{r}.{c}")).collect())
+            .collect();
+        let rows: Vec<Vec<&str>> = rows
+            .iter()
+            .map(|r| r.iter().map(String::as_str).collect())
+            .collect();
+        let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
+        content.push(table(&rows));
+    }
+    let session = session_with_kit(
+        Value::Array(content),
+        kit::table_kit().configure(json!({"table": {"fullWidth": true}})),
+    );
+    let config = EngineConfig {
+        viewport: Size::new(px(1280.0), px(900.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root_with::<LongTables>(move || {
+            HarnessProps {
+                session: Some(session.clone()),
+            }
+        }))
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("text:p0.0").unwrap();
+    app
+}
+
+/// The height of the editor's content: the tallest scroll view's (the
+/// others are its tables' own).
+fn long_content_height(app: &Headless) -> f32 {
+    app.screen()
+        .layout_nodes()
+        .into_iter()
+        .filter_map(|n| n.scroll.and_then(|s| s.content_size))
+        .map(|c| c.height.0)
+        .fold(0.0, f32::max)
+}
+
+/// Once its first blocks are laid out, a long document's height counts the
+/// blocks not mounted at their measured pitch: scrolling a little and back
+/// leaves it as it was (the scroll bar does not jump on the first scroll).
+/// Exact because every 16 blocks (the window's step) are alike: fifteen
+/// paragraphs and a table, so the measured average is every group's.
+#[test]
+fn a_long_document_is_as_high_before_it_scrolls_as_after() {
+    let mut app = long_tables_app();
+    app.wait(Duration::from_millis(200)).unwrap();
+    let opened = long_content_height(&app);
+    app.wheel("id:long-editor", point(px(0.0), px(100.0)))
+        .unwrap();
+    app.wheel("id:long-editor", point(px(0.0), px(-100.0)))
+        .unwrap();
+    app.wait(Duration::from_millis(200)).unwrap();
+    assert_eq!(long_content_height(&app), opened);
+}
+
+/// Scrolled to its end, a long document of tables shows its last blocks and
+/// lets its first ones go: the window, no longer computed again for its
+/// tables' cells, still follows the scroll.
+#[test]
+fn a_long_document_of_tables_mounts_the_blocks_scrolled_to() {
+    let mut app = long_tables_app();
+    assert!(
+        app.screen().layout("text:c19.3.3").unwrap().is_none(),
+        "the last table waits until it is near"
+    );
+    for _ in 0..40 {
+        if app.screen().layout("text:c19.3.3").unwrap().is_some() {
+            break;
+        }
+        app.wheel("id:long-editor", point(px(0.0), px(2_000.0)))
+            .unwrap();
+    }
+    app.wait_for("text:c19.3.3").unwrap();
+    app.wait_for_gone("text:p0.0", Duration::from_secs(5))
+        .unwrap();
+}

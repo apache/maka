@@ -449,13 +449,14 @@ impl NativeCallAccess for BoundCall {
         &'a self,
         session_id: &'a str,
         through: Option<u64>,
+        before: Option<&'a str>,
         context: &'a Context,
     ) -> BoxFuture<'a, Result<(String, Option<u64>), ToolError>> {
         Box::pin(async move {
             self.current().await?;
             let owner = self.access.owner().map_err(ToolError::Failed)?;
             owner
-                .render_session_markdown(session_id, through, context.scope())
+                .render_session_markdown(session_id, through, before, None, context.scope())
                 .await
                 .map_err(ToolError::Failed)
         })
@@ -1114,30 +1115,4 @@ impl ComputerAccess for BoundCall {
             )))
         })
     }
-}
-
-// State-only fixture: Host dispatch validation has separate boundary tests.
-#[cfg(test)]
-pub(in crate::owner) async fn preview_fixture(
-    access: Arc<RunAccess>,
-    call: ToolCallContext,
-    original: RecoveryRef,
-) -> Result<Arc<dyn ComputerAccess>, ToolError> {
-    let target = access.target_for_context(&call).await?;
-    let bound = Arc::new(BoundCall {
-        access,
-        call,
-        target,
-        tool: "cua_repl".into(),
-        file_approval_base: None,
-        cancellation: CancellationToken::new(),
-        host_original: Default::default(),
-    });
-    let basis = bound.current().await?.permission_basis();
-    assert!(
-        bound.retain_preview(&basis).await.is_err(),
-        "Unbound input minted preview"
-    );
-    bound.host_original.set(original).unwrap();
-    Ok(bound)
 }

@@ -122,8 +122,8 @@ A span with a press handler is a link: a press on its characters goes to the spa
 A span takes its hover styles (`hoverStyle`, `hover:`, `.hover(..)`) while the mouse is over its characters, and a
 link its press styles (`activeStyle`, `active:`, `.active(..)`) while a press on it is in; the other runs of the
 paragraph keep their look. Over a span inside a link, the link is the one hovered: style the link.
-In a terminal each link is also a stop of the keyboard focus: Tab reaches the links of a paragraph in turn, and Return
-presses the focused one.
+In a terminal and in a browser each link is also a stop of the keyboard focus: Tab reaches the links of a paragraph in
+turn, and Return presses the focused one.
 
 ```tsx tabs
 <Text style={{ fontSize: 15 }} onPress={() => log("the sentence")}>

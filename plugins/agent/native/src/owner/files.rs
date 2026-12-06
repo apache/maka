@@ -183,21 +183,62 @@ impl Owner {
         .await
     }
 
+    pub async fn resolve_reveal_target(
+        &self,
+        input: WorkspaceFileReveal,
+        scope: &Scope,
+    ) -> Result<String, String> {
+        require_user_file_client(&scope.identity)?;
+        let (original, directory) = self.file_directory(&input.session_id, None, scope).await?;
+        let sandbox = self
+            .capture_sandbox(&original, scope.sandbox_floor())
+            .await?;
+        let selected = worktrees::blocking(scope, &self.stop, move |cancel| {
+            let policy = reveal_policy(&sandbox)?;
+            let target = match &input.path {
+                FileReadPath::Workspace(path) => {
+                    directory.reveal_target(path, policy.as_ref(), &cancel)
+                }
+                FileReadPath::External { absolute } => {
+                    Directory::reveal_external_target(Path::new(absolute))
+                }
+            };
+            target
+                .map_err(|e| {
+                    if e.kind() == io::ErrorKind::NotFound {
+                        "agent_reveal_missing".to_owned()
+                    } else {
+                        file_failure(e)
+                    }
+                })?
+                .into_os_string()
+                .into_string()
+                .map_err(|_| "agent_files_invalid_path".to_owned())
+        })
+        .await?;
+        self.check_file_session(&input.session_id, &original, scope)
+            .await?;
+        Ok(selected)
+    }
+
     pub async fn resolve_file_link(
         &self,
         input: FileLinkRead,
         scope: &Scope,
     ) -> Result<FileReadPath, String> {
+        require_user_file_client(&scope.identity)?;
         let (original, directory) = self.file_directory(&input.session_id, None, scope).await?;
         let sandbox = self
             .capture_sandbox(&original, scope.sandbox_floor())
             .await?;
+        let home = self.home.clone();
         let selected = worktrees::blocking(scope, &self.stop, move |_| {
+            require_local_preview_workspace(&sandbox)?;
             let bytes = STANDARD
                 .decode(&input.path_bytes)
                 .map_err(|_| "agent_files_invalid_path")?;
             directory
-                .resolve_link(bytes, read_policy(&sandbox)?.as_ref())
+                .resolve_link(bytes, home.as_deref())
                 .map_err(file_failure)
         })
         .await?;
@@ -212,6 +253,7 @@ impl Owner {
         context: Context,
     ) -> Result<Value, String> {
         let scope = context.scope().clone();
+        require_user_file_client(&scope.identity)?;
         self.resource_work(&scope, move |owner, scope| {
             Box::pin(async move {
                 let (original, directory) = owner
@@ -221,18 +263,27 @@ impl Owner {
                     .capture_sandbox(&original, scope.sandbox_floor())
                     .await?;
                 let capture = worktrees::blocking(&scope, &owner.stop, move |cancel| {
-                    let policy = read_policy(&sandbox)?;
                     let version = input.expected_version.as_deref();
                     match &input.path {
                         FileReadPath::Workspace(path) => {
-                            directory.read_permitted_file(path, version, policy.as_ref(), &cancel)
+                            let policy = read_policy(&sandbox)?;
+                            directory.read_permitted_file(
+                                path,
+                                version,
+                                policy.as_ref(),
+                                input.image_only,
+                                &cancel,
+                            )
                         }
-                        FileReadPath::External { absolute } => directory.read_external_image(
-                            Path::new(absolute),
-                            policy.as_ref(),
-                            version,
-                            &cancel,
-                        ),
+                        FileReadPath::External { absolute } => {
+                            require_local_preview_workspace(&sandbox)?;
+                            Directory::read_external_file(
+                                Path::new(absolute),
+                                version,
+                                input.image_only,
+                                &cancel,
+                            )
+                        }
                     }
                     .map_err(file_failure)
                 })
@@ -807,6 +858,32 @@ fn next_file_scan(elapsed: std::time::Duration) -> tokio::time::Instant {
     // consuming a core continuously; native hints remain active between scans.
     let pause = std::time::Duration::from_secs(1).max(elapsed.saturating_mul(9));
     tokio::time::Instant::now() + pause
+}
+
+fn require_user_file_client(identity: &maka_capabilities::call::Identity) -> Result<(), String> {
+    use maka_capabilities::call::Identity;
+    match identity {
+        // User-facing Workbench/Web clients reach the Host via Native or Remote transport.
+        // Agent/background runs must use their sandboxed tools, never UI preview RPCs.
+        Identity::Native | Identity::Remote { .. } => Ok(()),
+        _ => Err("Only a user client may access file previews or reveal targets.".into()),
+    }
+}
+
+fn require_local_preview_workspace(sandbox: &maka_sandbox::Sandbox) -> Result<(), String> {
+    if matches!(sandbox, maka_sandbox::Sandbox::External { .. }) {
+        return Err("File preview requires a local workspace.".into());
+    }
+    Ok(())
+}
+
+fn reveal_policy(
+    sandbox: &maka_sandbox::Sandbox,
+) -> Result<Option<maka_sandbox::filesystem::Compiled>, String> {
+    if matches!(sandbox, maka_sandbox::Sandbox::External { .. }) {
+        return Err("Revealing a file in the file manager requires a local workspace.".into());
+    }
+    read_policy(sandbox)
 }
 
 fn read_policy(

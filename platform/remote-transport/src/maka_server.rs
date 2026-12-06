@@ -23,7 +23,7 @@ mod directory;
 mod mirror;
 mod wire;
 
-pub use client::{ApiError, MakaServerClient};
+pub use client::{ApiError, MakaServerClient, device_join_request};
 pub use wire::*;
 
 use crate::{
@@ -43,7 +43,7 @@ use std::{
     net::SocketAddr,
     num::{NonZeroU32, NonZeroUsize},
     path::PathBuf,
-    sync::Arc,
+    sync::{Arc, Weak},
     time::Duration,
 };
 use tokio::{
@@ -143,9 +143,26 @@ pub struct ServerReady {
     pub web_url: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct MakaServerInviter {
+    // Weak reference ensures holding an inviter handle never prevents MakaServer::shutdown
+    // from dropping its Api/Store senders and closing the directory worker channel.
+    api: Weak<api::Api>,
+}
+
+impl MakaServerInviter {
+    pub async fn create_invite(&self, request: InviteRequest) -> Result<Invite> {
+        let api = self
+            .api
+            .upgrade()
+            .ok_or_else(|| "Maka Server is not running".to_owned())?;
+        Ok(api.invite(None, request).await?)
+    }
+}
+
 pub struct MakaServer {
     relay: RelayServer,
-    api: api::Api,
+    api: Arc<api::Api>,
     tasks: JoinSet<Result<()>>,
     directory_worker: tokio::task::JoinHandle<Result<()>>,
     stop: CancellationToken,
@@ -233,67 +250,15 @@ impl MakaServer {
         let api_url = url_at(api_addr, api_advertise, api_https_addr.is_some())?;
         let server_url =
             client::origin_with_policy(api_url.as_str(), options.allow_insecure_http)?.to_string();
-        let mut web_origins = options.web_origins;
-        if options.web_ui.is_some() {
-            let mut push_origin = |origin: String| {
-                if !web_origins.contains(&origin) {
-                    web_origins.push(origin);
-                }
-            };
-            let is_loopback_adv = |adv: Option<&str>| {
-                adv.is_none_or(|host| matches!(host, "localhost" | "127.0.0.1" | "::1" | "[::1]"))
-            };
-            let api_https = api_https_addr.is_some();
-            push_origin(api_url.origin().ascii_serialization());
-            if (api_addr.ip().is_loopback() && is_loopback_adv(api_advertise))
-                || api_addr.ip().is_unspecified()
-            {
-                push_origin(
-                    url_at(api_addr, Some("localhost"), api_https)?
-                        .origin()
-                        .ascii_serialization(),
-                );
-                push_origin(
-                    url_at(api_addr, Some("127.0.0.1"), api_https)?
-                        .origin()
-                        .ascii_serialization(),
-                );
-            }
-            if let Some(http_addr) = api_http_addr {
-                let http_adv = options
-                    .advertise_host
-                    .as_deref()
-                    .filter(|_| options.allow_insecure_http);
-                push_origin(
-                    url_at(http_addr, http_adv, false)?
-                        .origin()
-                        .ascii_serialization(),
-                );
-                if (http_addr.ip().is_loopback() && is_loopback_adv(http_adv))
-                    || http_addr.ip().is_unspecified()
-                {
-                    push_origin(
-                        url_at(http_addr, Some("localhost"), false)?
-                            .origin()
-                            .ascii_serialization(),
-                    );
-                    push_origin(
-                        url_at(http_addr, Some("127.0.0.1"), false)?
-                            .origin()
-                            .ascii_serialization(),
-                    );
-                }
-            }
-        }
-        let web = if web_origins.is_empty() {
-            None
-        } else {
+        let web = if options.web_ui.is_some() || !options.web_origins.is_empty() {
             Some(Arc::new(api::web::Gateway::new(
-                web_origins,
+                options.web_origins,
                 options.web_limits,
                 api_connections,
                 stop.clone(),
             )?))
+        } else {
+            None
         };
         let cert_sha256 = tls.map(|tls| hex::encode(tls.cert_sha256()));
         let pin = cert_sha256.as_ref().filter(|_| options.publish_pin);
@@ -331,6 +296,8 @@ impl MakaServer {
             .await??;
             let (store, worker, admin_token) =
                 directory::Store::open(&state_dir, options.admin_token).await?;
+            // Replay any crash-interrupted directory->mirror storage mutations before serving traffic.
+            store.mirror.replay_pending_ops(&store).await?;
             Ok::<_, Box<dyn std::error::Error + Send + Sync>>((
                 relay_urls,
                 store,
@@ -370,7 +337,72 @@ impl MakaServer {
             });
             send
         });
-        let api = api::Api {
+        {
+            // Periodically enforce server-side retention policy and reclaim large freelists.
+            let sweep_store = store.clone();
+            let sweep_stop = stop.clone();
+            tasks.spawn(async move {
+                const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
+                const AUTO_COMPACT_MIN_BYTES: u64 = 4 * 1024 * 1024;
+                loop {
+                    tokio::select! {
+                        () = sweep_stop.cancelled() => return Ok(()),
+                        () = tokio::time::sleep(SWEEP_INTERVAL) => {}
+                    }
+                    if let Err(error) = sweep_store.mirror.replay_pending_ops(&sweep_store).await {
+                        tracing::warn!(%error, "mirror pending ops replay failed during sweep");
+                    }
+                    let _ = sweep_store
+                        .mirror
+                        .with_directory_and_connection(
+                            &sweep_store,
+                            |db, now| {
+                                let policy = directory::storage::get_global_policy(db)?;
+                                let excluded = directory::storage::list_excluded_pairs(db)?;
+                                Ok((policy, excluded, now))
+                            },
+                            |db, path, (policy, excluded, now)| {
+                                if policy.retention_days.is_none()
+                                    && !policy.exclude_archived
+                                    && excluded.is_empty()
+                                {
+                                    return Ok(());
+                                }
+                                let mut removed_total = 0u64;
+                                {
+                                    let tx = db.transaction()?;
+                                    let (pruned_sessions, _) = mirror::storage::prune_by_policy(
+                                        &tx,
+                                        policy.retention_days,
+                                        policy.exclude_archived,
+                                        now,
+                                    )?;
+                                    removed_total = removed_total.saturating_add(pruned_sessions);
+                                    for (root_id, session_id) in &excluded {
+                                        let (removed, _, _) = mirror::storage::delete_session(
+                                            &tx, root_id, session_id,
+                                        )?;
+                                        removed_total = removed_total.saturating_add(removed);
+                                    }
+                                    tx.commit()?;
+                                }
+                                if removed_total > 0 {
+                                    let (active, reclaimable) = mirror::storage::page_metrics(db)?;
+                                    let total = active.saturating_add(reclaimable);
+                                    if reclaimable >= AUTO_COMPACT_MIN_BYTES
+                                        && reclaimable.saturating_mul(4) >= total
+                                    {
+                                        let _ = mirror::storage::best_effort_compact(db, path);
+                                    }
+                                }
+                                Ok(())
+                            },
+                        )
+                        .await;
+                }
+            });
+        }
+        let api = Arc::new(api::Api {
             limits: options.limits,
             store,
             notifications,
@@ -381,10 +413,10 @@ impl MakaServer {
                 relay_urls,
                 relay_auth_token: options.relay_auth_token,
             }),
-        };
+        });
         if let Some(listener) = http {
             let allow_web_http = options.web_ui.is_some() || options.allow_insecure_http;
-            let router = api::router(api.clone(), allow_web_http, options.web_ui);
+            let router = api::router((*api).clone(), allow_web_http, options.web_ui);
             tasks.spawn(serve(
                 listener,
                 None,
@@ -395,7 +427,7 @@ impl MakaServer {
             ));
         }
         if let Some(listener) = https {
-            let router = api::router(api.clone(), true, options.web_ui);
+            let router = api::router((*api).clone(), true, options.web_ui);
             tasks.spawn(serve(
                 listener,
                 api_tls,
@@ -415,6 +447,14 @@ impl MakaServer {
             },
             ready,
         ))
+    }
+
+    /// Cloneable in-process handle for minting invitations on the owned server
+    /// without exposing the admin token over the network.
+    pub fn inviter(&self) -> MakaServerInviter {
+        MakaServerInviter {
+            api: Arc::downgrade(&self.api),
+        }
     }
 
     /// Bootstrap the optional co-located Host from the process that owns the server.
@@ -482,7 +522,12 @@ fn url_at(address: SocketAddr, advertise_host: Option<&str>, https: bool) -> Res
     let scheme = if https { "https" } else { "http" };
     let mut url = Url::parse(&format!("{scheme}://{address}/"))?;
     if let Some(host) = advertise_host {
-        url.set_host(Some(host))?;
+        if let Ok(ip) = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>() {
+            url.set_ip_host(ip)
+                .map_err(|()| "invalid advertise IP host")?;
+        } else {
+            url.set_host(Some(host))?;
+        }
     }
     if url.host().is_none() || (advertise_host.is_none() && address.ip().is_unspecified()) {
         return Err("a wildcard listener requires a public hostname or IP".into());

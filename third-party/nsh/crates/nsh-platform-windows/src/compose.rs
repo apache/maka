@@ -110,10 +110,14 @@ impl Placement {
     }
 }
 
+/// Unique monotonic identifier for each [`Composition`] device instance.
+static NEXT_COMPOSITION_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 /// The DirectComposition tree of one surface's window. Made with its first
 /// web view or composed component, gone with the last (each [`Portal`],
 /// and each composed component's item, holds it).
 pub(crate) struct Composition {
+    id: u64,
     device: IDCompositionDesktopDevice,
     /// The window, and the target on it: in its lower slot, or in its
     /// upper one while it shows backdrops ([`Composition::backdrops_placed`]).
@@ -133,6 +137,8 @@ pub(crate) struct Composition {
     /// could not be made in this window (it is not tried again).
     backdrops: RefCell<Option<crate::backdrop::Backdrops>>,
     backdrops_failed: Cell<bool>,
+    #[cfg(test)]
+    release_count: Cell<u32>,
 }
 
 /// What nsh draws above a web view: a composition swap chain the size of
@@ -147,6 +153,10 @@ struct Layer {
     size: (u32, u32),
     /// The device generation `swap` was made in.
     generation: u64,
+    /// Monotonic count of swap chains allocated for this layer, for tests
+    /// verifying re-allocation without depending on COM heap address reuse.
+    #[cfg(test)]
+    swap_allocs: u64,
 }
 
 impl Composition {
@@ -162,6 +172,7 @@ impl Composition {
             target.SetRoot(&root)?;
             device.Commit()?;
             Ok(Rc::new(Composition {
+                id: NEXT_COMPOSITION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                 device,
                 hwnd,
                 target: RefCell::new(target),
@@ -172,6 +183,8 @@ impl Composition {
                 base: RefCell::default(),
                 backdrops: RefCell::default(),
                 backdrops_failed: Cell::new(false),
+                #[cfg(test)]
+                release_count: Cell::new(0),
             }))
         }
     }
@@ -196,6 +209,8 @@ impl Composition {
                 scale: 0.0,
                 size: (0, 0),
                 generation: 0,
+                #[cfg(test)]
+                swap_allocs: 0,
             });
         }
         let layer = &mut layers[index];
@@ -211,6 +226,10 @@ impl Composition {
             layer.swap = Some(swap);
             layer.size = size;
             layer.generation = gfx::generation();
+            #[cfg(test)]
+            {
+                layer.swap_allocs += 1;
+            }
         }
         let Some(swap) = layer.swap.clone() else {
             unreachable!("made above")
@@ -266,16 +285,25 @@ impl Composition {
         Ok(())
     }
 
+    /// Monotonic identifier unique to this DirectComposition instance.
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+
     /// Stacks the web views' visuals (bottom to top) with the layers drawn
     /// this frame: `layers[i]` is how many web views are below layer `i`.
+    /// Entries that are `None` (an item not yet bound to this window) keep
+    /// their index for layer ordering without inserting a foreign visual.
     /// Commits the frame's changes (the visuals' placements too).
-    pub(crate) fn arrange(&self, portals: &[IDCompositionVisual2], layers: &[usize]) {
+    pub(crate) fn arrange(&self, portals: &[Option<IDCompositionVisual2>], layers: &[usize]) {
         let order: Vec<IDCompositionVisual2> = {
             let made = self.layers.borrow();
             let mut out = Vec::with_capacity(portals.len() + layers.len());
             let mut next = 0;
             for (i, portal) in portals.iter().enumerate() {
-                out.push(portal.clone());
+                if let Some(portal) = portal {
+                    out.push(portal.clone());
+                }
                 while next < layers.len() && layers[next] <= i + 1 {
                     if let Some(l) = made.get(next) {
                         out.push(l.visual.clone());
@@ -455,6 +483,70 @@ impl Composition {
             layer.swap = None;
             // SAFETY: a plain call on a live visual.
             let _ = unsafe { layer.visual.SetContent(None) };
+        }
+    }
+
+    /// Detaches the base swap chain and drops layer swap chains (e.g. while a
+    /// window is hidden or minimized) so DWM and DXGI release their back
+    /// buffers until the window paints again.
+    pub(crate) fn release_surfaces(&self) {
+        #[cfg(test)]
+        self.release_count.set(self.release_count.get() + 1);
+        let mut changed = false;
+        if let Some(base) = self.base.borrow().as_ref() {
+            // SAFETY: a plain call on a live visual.
+            let _ = unsafe { base.SetContent(None) };
+            changed = true;
+        }
+        for layer in self.layers.borrow_mut().iter_mut() {
+            let had_target = layer.target.take().is_some();
+            let had_swap = layer.swap.take().is_some();
+            if had_target || had_swap {
+                // SAFETY: a plain call on a live visual.
+                let _ = unsafe { layer.visual.SetContent(None) };
+                changed = true;
+            }
+        }
+        if changed {
+            // SAFETY: a plain call on the live device.
+            let _ = unsafe { self.device.Commit() };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn release_count_for_test(&self) -> u32 {
+        self.release_count.get()
+    }
+
+    /// Returns `(has_target, swap_alloc_id)` for overlay `layer` `index`.
+    #[cfg(test)]
+    pub(crate) fn layer_state_for_test(&self, index: usize) -> Option<(bool, Option<u64>)> {
+        let layers = self.layers.borrow();
+        let layer = layers.get(index)?;
+        Some((
+            layer.target.is_some(),
+            layer.swap.as_ref().map(|_| layer.swap_allocs),
+        ))
+    }
+
+    /// Waits for DWM to process committed DirectComposition updates.
+    #[cfg(test)]
+    pub(crate) fn wait_for_commit_for_test(&self) {
+        // SAFETY: plain call on the live DirectComposition device.
+        let _ = unsafe { self.device.WaitForCommitCompletion() };
+    }
+
+    /// Detaches overlay layer `index`'s visual without dropping its swap chain
+    /// (for negative-control pixel verification of detached composition visuals).
+    #[cfg(test)]
+    pub(crate) fn detach_layer_visual_for_test(&self, index: usize) {
+        let layers = self.layers.borrow();
+        if let Some(layer) = layers.get(index) {
+            // SAFETY: plain calls on the live visual and device.
+            unsafe {
+                let _ = layer.visual.SetContent(None);
+                let _ = self.device.Commit();
+            }
         }
     }
 }
@@ -780,5 +872,39 @@ mod tests {
         };
         let b = p.bounds();
         assert_eq!((b.left, b.top, b.right, b.bottom), (10, 21, 110, 71));
+    }
+
+    #[test]
+    fn release_surfaces_drops_both_layer_target_and_swap_and_restores() {
+        let Ok(gfx) = crate::gfx::get() else {
+            return;
+        };
+        let (app, c) = see_through();
+        let target = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
+        drop(target);
+        {
+            let layers = c.layers.borrow();
+            assert_eq!(layers.len(), 1);
+            assert!(layers[0].target.is_some());
+            assert!(layers[0].swap.is_some());
+        }
+        // Single release must drop BOTH target and swap (no short-circuiting
+        // `||`) so the next `layer_target` creates a fresh swap chain and
+        // reattaches it via `SetContent`.
+        c.release_surfaces();
+        {
+            let layers = c.layers.borrow();
+            assert!(layers[0].target.is_none());
+            assert!(layers[0].swap.is_none());
+        }
+        let restored = c.layer_target(&gfx, 0, (64, 64), 1.0).unwrap();
+        drop(restored);
+        {
+            let layers = c.layers.borrow();
+            assert!(layers[0].target.is_some());
+            assert!(layers[0].swap.is_some());
+        }
+        // SAFETY: the test's own window.
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(app.hwnd()) };
     }
 }

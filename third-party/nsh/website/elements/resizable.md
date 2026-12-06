@@ -90,7 +90,8 @@ out (`onResize` on the group), and each panel whose size changed reports its own
 a drag moved keep the user's sizes until the app passes a new `size`; the app keeps them beyond the group's life by
 passing the reported sizes back as `size`, so a layout it restores from [storage](../modules/nsh.md#storage) opens at
 the sizes the user left. Only drags and screen readers' steps report: a window resized or a panel shown or hidden
-reports nothing.
+reports nothing on its own (if a main-axis resize interrupts an active drag, the drag ends and reports its last
+applied sizes).
 
 When the group grows or shrinks (the window is resized), the panels with a size keep it and the panels without one
 take the difference. When the group is too small for the sizes, the panels shrink, `fixed` ones (a sidebar, an

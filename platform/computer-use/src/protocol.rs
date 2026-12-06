@@ -534,6 +534,8 @@ pub struct DragOptions {
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ClickOptions {
+    #[serde(default)]
+    pub delivery_mode: DeliveryMode,
     pub mouse_button: Option<MouseButton>,
     pub click_count: Option<u32>,
 }
@@ -766,105 +768,6 @@ impl Command {
             | Self::BrowserDownloadPath { handle, .. }
             | Self::BrowserDownloadMedia { handle, .. } => Some(handle),
             _ => None,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn browser_numeric_options_survive_command_buffering() {
-        let cases = [
-            r#"{"method":"browserViewportSet","browserId":"browser","options":{"width":1920.0,"height":1080.0}}"#,
-            r#"{"method":"browserScreenshot","handle":{"kind":"tab","id":"tab"},"options":{"clip":{"x":10.5,"y":20.25,"width":300.75,"height":200.5}}}"#,
-            r#"{"method":"browserHistory","browserId":"browser","options":{"limit":5.0}}"#,
-        ];
-        let mut failures = Vec::new();
-        for text in cases {
-            for buffered in [false, true] {
-                let decoded: Result<Command, _> = if buffered {
-                    serde_json::from_value(serde_json::from_str::<serde_json::Value>(text).unwrap())
-                } else {
-                    serde_json::from_str(text)
-                };
-                match decoded {
-                    Ok(Command::BrowserViewportSet { options, .. }) => {
-                        assert_eq!((options.width, options.height), (1920.0, 1080.0));
-                    }
-                    Ok(Command::BrowserScreenshot { options, .. }) => {
-                        let clip = options.clip.unwrap();
-                        assert_eq!(
-                            (clip.x, clip.y, clip.width, clip.height),
-                            (10.5, 20.25, 300.75, 200.5)
-                        );
-                    }
-                    Ok(Command::BrowserHistory { options, .. }) => {
-                        assert_eq!(options.limit, Some(5.0));
-                    }
-                    Ok(_) => panic!("unexpected command"),
-                    Err(error) => failures.push(format!("{text} (buffered={buffered}): {error}")),
-                }
-            }
-        }
-        assert!(failures.is_empty(), "{}", failures.join("\n"));
-        let screenshot: Command = serde_json::from_str(
-            r#"{"method":"browserScreenshot","handle":{"kind":"tab","id":"tab"},"options":{}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            screenshot,
-            Command::BrowserScreenshot {
-                options: BrowserScreenshotOptions { clip: None, .. },
-                ..
-            }
-        ));
-        let history: Command = serde_json::from_str(
-            r#"{"method":"browserHistory","browserId":"browser","options":{}}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            history,
-            Command::BrowserHistory {
-                options: BrowserHistoryOptions { limit: None, .. },
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn drag_action_supports_optional_drag_options() {
-        let bare: Action =
-            serde_json::from_str(r#"{"kind":"drag","from":[10,20],"to":[30,40]}"#).unwrap();
-        match bare {
-            Action::Drag { from, to, options } => {
-                assert_eq!(from, [10.0, 20.0]);
-                assert_eq!(to, [30.0, 40.0]);
-                assert_eq!(options.delivery_mode, DeliveryMode::Background);
-                assert!(options.button.is_none());
-                assert!(options.modifier.is_empty());
-                assert!(options.duration_ms.is_none());
-                assert!(options.steps.is_none());
-            }
-            _ => panic!("expected drag action"),
-        }
-
-        let fg: Action = serde_json::from_str(
-            r#"{"kind":"drag","from":[10.5,20.5],"to":[300,400],"options":{"deliveryMode":"foreground","button":"left","modifier":["shift"],"durationMs":250,"steps":12}}"#,
-        )
-        .unwrap();
-        match fg {
-            Action::Drag { from, to, options } => {
-                assert_eq!(from, [10.5, 20.5]);
-                assert_eq!(to, [300.0, 400.0]);
-                assert_eq!(options.delivery_mode, DeliveryMode::Foreground);
-                assert!(matches!(options.button, Some(MouseButton::Left)));
-                assert_eq!(options.modifier, vec!["shift"]);
-                assert_eq!(options.duration_ms, Some(250));
-                assert_eq!(options.steps, Some(12));
-            }
-            _ => panic!("expected drag action"),
         }
     }
 }

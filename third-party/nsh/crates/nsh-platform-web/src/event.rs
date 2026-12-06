@@ -165,6 +165,11 @@ pub(crate) fn payload(kind: EventKind, value: serde_json::Value) -> Option<Event
         // (`nsh.js`'s `audioEvent`; durations and positions in seconds).
         EventKind::Audio => audio_payload(&value),
         EventKind::Host => EventPayload::Json(value),
+        // `{ name, data }`: what a registered component's `emit` sent.
+        EventKind::NativeEvent => EventPayload::Native {
+            name: text("name").into(),
+            data: value.get("data").cloned().unwrap_or_default(),
+        },
         _ => match &value {
             // Every field goes through: a key the page sends is one the
             // event declares (`onOpenUrl`'s `opened`, `onRequestClose`'s

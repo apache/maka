@@ -113,11 +113,14 @@ function atLeastDaysBetween(later, earlier, days) {
  * Issues use their creation or latest non-bot comment as activity and are
  * exempt while assigned. Pull requests use only their latest commit. Both are
  * exempt when pinned, and grace starts at this workflow's latest warning.
+ * Reopening a stale item after its latest warning removes `stale` so it gets
+ * a fresh grace window instead of being closed immediately on the next sweep.
  *
  * @param {{
  *   kind: 'issue' | 'pull_request',
  *   createdAt: string,
  *   lastCommitAt?: string,
+ *   lastReopenedAt?: string,
  *   labels?: string[],
  *   assigneeCount?: number,
  *   comments?: Array<{createdAt: string, body?: string, author?: {__typename?: string, login?: string}}>,
@@ -144,6 +147,8 @@ export function planLifecycle(item, now = new Date()) {
 
   const activityAt = item.kind === 'issue' ? issueActivityAt(item) : pullRequestActivityAt(item);
   const warningAt = latestWarningAt(item);
+  const reopenedAt =
+    item.lastReopenedAt === undefined ? undefined : time(item.lastReopenedAt, 'lastReopenedAt');
 
   if (isStale) {
     if (warningAt === undefined) {
@@ -152,6 +157,10 @@ export function planLifecycle(item, now = new Date()) {
 
     if (activityAt > warningAt) {
       return { action: 'unstale', reason: 'qualifying activity after warning' };
+    }
+
+    if (reopenedAt !== undefined && reopenedAt > warningAt) {
+      return { action: 'unstale', reason: 'reopened after warning' };
     }
 
     if (atLeastDaysBetween(nowAt, warningAt, policy.graceDays)) {

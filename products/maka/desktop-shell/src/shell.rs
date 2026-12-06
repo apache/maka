@@ -35,6 +35,14 @@ pub(crate) struct Requests {
     pub(crate) exits: tokio::sync::mpsc::UnboundedReceiver<()>,
     pub(crate) folders: tokio::sync::mpsc::UnboundedReceiver<HostCall>,
     pub(crate) text_sizes: tokio::sync::mpsc::UnboundedReceiver<f32>,
+    pub(crate) font_weights: tokio::sync::mpsc::UnboundedReceiver<i16>,
+}
+
+pub(crate) fn parse_font_weight_offset(data: &JsonValue) -> Option<i16> {
+    data["offset"]
+        .as_i64()
+        .filter(|offset| (-200..=200).contains(offset))
+        .map(|offset| offset as i16)
 }
 
 /// What the window gives each workbench it loads, beside its Host.
@@ -47,8 +55,11 @@ pub(crate) struct Shell {
     /// Asks for a folder with the system's dialog.
     folder: tokio::sync::mpsc::UnboundedSender<HostCall>,
     text_size: tokio::sync::mpsc::UnboundedSender<f32>,
+    font_weight: tokio::sync::mpsc::UnboundedSender<i16>,
     /// The loaded workbench's host channel for shell events.
     pub(crate) events: Arc<Mutex<Option<HostChannel>>>,
+    #[cfg(windows)]
+    pub(crate) launcher_ctrl: Arc<std::sync::atomic::AtomicBool>,
     updater: Option<Arc<crate::updater::Controller>>,
 }
 
@@ -57,18 +68,23 @@ impl Shell {
         let (exit, exits) = tokio::sync::mpsc::unbounded_channel();
         let (folder, folders) = tokio::sync::mpsc::unbounded_channel();
         let (text_size, text_sizes) = tokio::sync::mpsc::unbounded_channel();
+        let (font_weight, font_weights) = tokio::sync::mpsc::unbounded_channel();
         let shell = Self {
             foreground,
             exit,
             folder,
             text_size,
+            font_weight,
             events: Arc::default(),
+            #[cfg(windows)]
+            launcher_ctrl: Arc::default(),
             updater: None,
         };
         let requests = Requests {
             exits,
             folders,
             text_sizes,
+            font_weights,
         };
         (shell, requests)
     }
@@ -123,6 +139,20 @@ impl Shell {
                 _ => call.reject("expected a finite positive text scale"),
             },
         );
+        let font_weight = self.font_weight.clone();
+        config.host.handle(
+            "appearance.fontWeight",
+            move |call| match parse_font_weight_offset(call.data()) {
+                Some(offset) => {
+                    if font_weight.send(offset).is_ok() {
+                        call.resolve(JsonValue::Null);
+                    } else {
+                        call.reject("the window is closing");
+                    }
+                }
+                None => call.reject("expected an integer font weight offset in -200..=200"),
+            },
+        );
         #[cfg(target_os = "macos")]
         config
             .host
@@ -138,6 +168,16 @@ impl Shell {
                 objc2_app_kit::NSEvent::modifierFlags_class(),
             )));
         });
+        #[cfg(windows)]
+        let held = self.launcher_ctrl.clone();
+        #[cfg(windows)]
+        config
+            .host
+            .handle("quickLauncher.commandHeld", move |call| {
+                call.resolve(JsonValue::Bool(
+                    held.load(std::sync::atomic::Ordering::Acquire),
+                ));
+            });
         #[cfg(windows)]
         config
             .host
@@ -184,7 +224,46 @@ impl Shell {
                     });
                 });
         }
+        let host_runtime = config.runtime.clone().or_else(|| {
+            self.updater
+                .as_ref()
+                .map(|updater| updater.runtime().clone())
+        });
+        crate::status_items::register(&config.host, host_runtime.clone());
+        crate::system_metrics::register(&config.host, host_runtime);
         *self.events.lock().unwrap_or_else(|e| e.into_inner()) = Some(config.host.clone());
         config
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_font_weight_offset;
+    use serde_json::json;
+
+    #[test]
+    fn parse_font_weight_offset_validates_integer_bounds() {
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": -200 })),
+            Some(-200)
+        );
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": -100 })),
+            Some(-100)
+        );
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": 0 })), Some(0));
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": 100 })),
+            Some(100)
+        );
+        assert_eq!(
+            parse_font_weight_offset(&json!({ "offset": 200 })),
+            Some(200)
+        );
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": -201 })), None);
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": 201 })), None);
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": 100.5 })), None);
+        assert_eq!(parse_font_weight_offset(&json!({ "offset": "100" })), None);
+        assert_eq!(parse_font_weight_offset(&json!({})), None);
     }
 }

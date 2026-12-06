@@ -39,6 +39,7 @@ use tokio::sync::mpsc;
 
 mod config;
 mod mirror;
+mod storage;
 pub(super) mod web;
 
 #[derive(Clone)]
@@ -137,7 +138,8 @@ pub(super) fn router(api: Api, https: bool, web_ui: Option<&'static [WebAsset]>)
         .route("/api/v1/hosts/offline", post(offline))
         .layer(DefaultBodyLimit::max(64 * 1024))
         .merge(mirror::router())
-        .merge(config::router());
+        .merge(config::router())
+        .merge(storage::router());
     let mount_web = https || web_ui.is_some();
     match api.web.as_ref().filter(|_| mount_web) {
         Some(gateway) => web::router(router, gateway.clone(), web_ui).with_state(api),
@@ -274,19 +276,59 @@ async fn revoke_host(
 ) -> ApiResult<Json<Revoked>> {
     let token = TokenHash::new(bearer(&headers)?);
     let web = api.web;
+    let purge_mirror = request.purge_mirror;
+    let root_for_mirror = request.root_id.clone();
+    // Single lock order (mirror permit -> directory tx -> mirror op): finishes any previously
+    // admitted mirror write, enforces Admin authority BEFORE side effects when purge_mirror=true,
+    // and purges mirror rows atomically without TOCTOU races.
     let revoked = api
         .store
-        .transaction(move |db, now| {
-            let root = request.root_id.clone();
-            let revoked = directory::revoke_host(db, token, request, now)?;
-            if let Some(gateway) = web {
-                gateway.disconnect_host(&root);
-            }
-            Ok(revoked)
-        })
+        .mirror
+        .with_directory_outbox_and_connection(
+            &api.store,
+            move |db, now| {
+                if purge_mirror {
+                    directory::storage::require_admin(db, token)?;
+                }
+                let root = request.root_id.clone();
+                let revoked = directory::revoke_host(db, token, request, now)?;
+                if let Some(gateway) = web {
+                    gateway.disconnect_host(&root);
+                }
+                let op_ids = if purge_mirror {
+                    directory::storage::clear_host_policy_and_exclusions(db, root.as_str())?;
+                    vec![directory::storage::enqueue_pending_op(
+                        db,
+                        directory::storage::PendingMirrorOpKind::DeleteRoot,
+                        Some(root.as_str()),
+                        None,
+                        now,
+                    )?]
+                } else {
+                    Vec::new()
+                };
+                Ok((revoked, op_ids))
+            },
+            move |db, path, revoked, op_ids| {
+                if !purge_mirror {
+                    return Ok(revoked);
+                }
+                let (removed_roots, removed_sessions, _) = {
+                    let tx = db.transaction()?;
+                    for &op_id in op_ids {
+                        let _ = super::mirror::storage::claim_pending_op(&tx, op_id)?;
+                    }
+                    let purged = super::mirror::storage::purge_root(&tx, root_for_mirror.as_str())?;
+                    tx.commit()?;
+                    purged
+                };
+                if removed_roots > 0 || removed_sessions > 0 {
+                    let _ = super::mirror::storage::best_effort_compact(db, path);
+                }
+                Ok(revoked)
+            },
+        )
         .await?;
-    // Finish any previously admitted mirror write before acknowledging revocation.
-    api.store.mirror.transaction(|_| Ok(())).await?;
     Ok(Json(revoked))
 }
 
@@ -364,13 +406,25 @@ impl Api {
     async fn join_host_inner(
         &self,
         invite: &str,
-        request: HostJoinRequest,
+        mut request: HostJoinRequest,
         allow_rejoin_revoked: bool,
     ) -> ApiResult<HostJoined> {
         let host_token = Enrollment::Host(&request.root_id)
             .token(&request.peer_id, invite, &request.proof)
             .map_err(|_| Error::Unauthorized)?;
         let member = TokenHash::new(&host_token);
+        let companion = match request.device.take() {
+            Some(dev) => {
+                let dev_token = Enrollment::Device
+                    .token(&dev.peer_id, invite, &dev.proof)
+                    .map_err(|_| Error::Unauthorized)?;
+                let dev_hash = TokenHash::new(&dev_token);
+                Some((dev, dev_hash, dev_token))
+            }
+            None => None,
+        };
+        let dev_token_out = companion.as_ref().map(|(_, _, t)| t.clone());
+        let companion_for_db = companion.map(|(dev, hash, _)| (dev, hash));
         let invite = TokenHash::new(invite);
         let public = self.public.clone();
         let directory = self
@@ -378,20 +432,28 @@ impl Api {
             .transaction(move |db, now| {
                 directory::join_host(
                     db,
-                    request,
-                    invite,
-                    member,
-                    &public.relay_urls,
-                    now,
-                    allow_rejoin_revoked,
+                    directory::HostJoinParams {
+                        request,
+                        invite,
+                        member,
+                        companion: companion_for_db,
+                        relays: &public.relay_urls,
+                        now,
+                        allow_rejoin_revoked,
+                    },
                 )?;
                 directory::snapshot(db, None, now, public.relay_auth_token.clone())
             })
             .await?;
+        let device = dev_token_out.map(|device_token| DeviceJoined {
+            device_token,
+            directory: directory.clone(),
+        });
         Ok(HostJoined {
             host_token,
             directory,
             relay_urls: self.public.relay_urls.clone(),
+            device,
         })
     }
 }

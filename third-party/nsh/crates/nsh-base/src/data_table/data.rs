@@ -9,12 +9,15 @@
 //! [`DataTableRows::numbers`], [`DataTableRows::bools`]), as the core's
 //! `Rows::from_columns` does.
 
-use std::sync::Arc;
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+};
 
 use nsh_core::element::{
     JsHost, JsIn, JsKind, JsOwned, JsPrimitive, JsValue, PropError, SharedString, TsTypes,
 };
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 /// What a cell holds.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -57,6 +60,24 @@ impl Cell {
             Cell::Number(n) => out.push_str(&format_number(*n)),
             Cell::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Cell::Text(s) => out.push_str(s),
+        }
+    }
+
+    /// Writes one field of a tab-separated cell range.
+    pub(crate) fn write_tsv(&self, out: &mut String) {
+        if let Self::Text(text) = self
+            && text.contains(['\t', '\r', '\n', '"'])
+        {
+            out.push('"');
+            for ch in text.chars() {
+                out.push(ch);
+                if ch == '"' {
+                    out.push('"');
+                }
+            }
+            out.push('"');
+        } else {
+            self.write_to(out);
         }
     }
 }
@@ -159,6 +180,20 @@ impl DataTableRows {
         column.and_then(|c| c.get(row)).unwrap_or(&EMPTY)
     }
 
+    /// A hash of every field of `row` (0-based among the rows given): the
+    /// same while none of them changes.
+    pub(crate) fn row_hash(&self, row: usize) -> u64 {
+        let mut h = FxHasher::default();
+        for (key, &c) in &self.names {
+            key.hash(&mut h);
+            hash_cell(self.named[c].get(row), &mut h);
+        }
+        for column in &self.indexed {
+            hash_cell(column.get(row), &mut h);
+        }
+        h.finish()
+    }
+
     fn named_column(&mut self, key: &str) -> &mut Vec<Cell> {
         let at = match self.names.get(key) {
             Some(&at) => at,
@@ -215,6 +250,15 @@ impl PartialEq for DataTableRows {
             && self.named == other.named
             && self.indexed == other.indexed
             && self.names == other.names
+    }
+}
+
+fn hash_cell(cell: Option<&Cell>, h: &mut FxHasher) {
+    match cell {
+        None | Some(Cell::Empty) => 0u8.hash(h),
+        Some(Cell::Number(n)) => (1u8, n.to_bits()).hash(h),
+        Some(Cell::Bool(b)) => (2u8, b).hash(h),
+        Some(Cell::Text(s)) => (3u8, s).hash(h),
     }
 }
 
@@ -303,6 +347,20 @@ impl JsValue for DataTableRows {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rows_hash_follows_every_field_of_it_alone() {
+        let rows = |b: &str| {
+            DataTableRows::from_objects(vec![
+                vec![("a", Cell::Text("1".into())), ("b", Cell::Text(b.into()))],
+                vec![("a", Cell::Text("2".into())), ("b", Cell::Text("z".into()))],
+            ])
+        };
+        let (x, y) = (rows("x"), rows("y"));
+        assert_eq!(x.row_hash(0), rows("x").row_hash(0));
+        assert_ne!(x.row_hash(0), y.row_hash(0));
+        assert_eq!(x.row_hash(1), y.row_hash(1));
+    }
 
     #[test]
     fn numbers_print_like_js() {

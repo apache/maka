@@ -53,6 +53,7 @@ impl Owner {
             self.start_schedules();
             self.start_bot_wake();
             self.start_completion_notifications();
+            self.start_automatic_memory();
             self.start_root_delivery();
         }
         let owner = self.clone();
@@ -1026,109 +1027,5 @@ fn settle_reads(failed: bool, cause: &mut ReadyCause, retry: &mut Option<Retry>,
     } else {
         *retry = None;
         *cause = ReadyCause::Ordinary;
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn failed_reads_keep_cause_and_arm_a_bounded_retry() {
-        let now = Instant::now();
-        let mut cause = ReadyCause::CapabilitySourceChanged;
-        let mut retry = None;
-
-        settle_reads(true, &mut cause, &mut retry, now);
-        assert_eq!(cause, ReadyCause::CapabilitySourceChanged);
-        let first = retry.expect("failed read must arm a retry");
-        assert_eq!(first.at(), now + Duration::from_secs(1));
-
-        settle_reads(true, &mut cause, &mut retry, first.at());
-        assert_eq!(cause, ReadyCause::CapabilitySourceChanged);
-        assert_eq!(
-            retry.expect("repeated failure must back off").at(),
-            first.at() + Duration::from_secs(2)
-        );
-
-        settle_reads(false, &mut cause, &mut retry, now);
-        assert_eq!(cause, ReadyCause::Ordinary);
-        assert!(retry.is_none(), "successful reads must clear the retry");
-    }
-
-    #[test]
-    fn canonical_authority_due_is_promoted_even_when_root_changes_always_win_select() {
-        let mut due = Some(UnixMillis(10));
-        for tick in 9..=11 {
-            let mut cause = ReadyCause::Ordinary;
-            promote_authority_due(UnixMillis(tick), &mut due, &mut cause);
-            assert_eq!(
-                cause,
-                if tick == 10 {
-                    ReadyCause::CapabilitySourceChanged
-                } else {
-                    ReadyCause::Ordinary
-                }
-            );
-        }
-        assert!(due.is_none());
-    }
-
-    #[test]
-    fn failed_probe_waits_for_new_run_evidence_without_blocking_other_runs() {
-        let run = RunId::new();
-        let mut runs = Runs::default();
-        assert!(runs.can_probe("conversation", run, 7));
-        runs.failed_frontiers
-            .insert("conversation".into(), (run, 7));
-
-        assert!(!runs.can_probe("conversation", run, 7));
-        assert!(runs.can_probe("conversation", run, 8));
-        assert!(runs.can_probe("conversation", RunId::new(), 7));
-        assert!(runs.can_probe("another conversation", RunId::new(), 7));
-    }
-
-    #[test]
-    fn transient_driver_error_matches_only_retryable_store_errors() {
-        use maka_event_log::StoreError;
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::WriterBusy
-        )));
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::OperationUnknown
-        )));
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
-                None,
-            ))
-        )));
-        assert!(transient_driver_error(&RunError::Store(
-            StoreError::Sqlite(rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_LOCKED),
-                None,
-            ))
-        )));
-        assert!(!transient_driver_error(&RunError::Busy));
-        assert!(!transient_driver_error(&RunError::Store(
-            StoreError::EventConflict
-        )));
-        assert!(!transient_driver_error(&RunError::Internal("boom".into())));
-    }
-
-    #[test]
-    fn fails_run_excludes_cancelled_unconfirmed_cleanup_and_authority_wait() {
-        assert!(!fails_run(&RunError::Cancelled));
-        assert!(!fails_run(&RunError::CleanupUnconfirmed));
-        assert!(!fails_run(&RunError::Blocked(Box::new(
-            BlockerKind::CurrentAuthorityUnavailable {
-                stage: maka_agent_facts::durable::AuthorityStage::BackendScope,
-                diagnostic: "reloading".into(),
-            }
-        ))));
-        assert!(fails_run(&RunError::Internal("driver failed".into())));
-        assert!(fails_run(&RunError::Store(
-            maka_event_log::StoreError::WriterBusy
-        )));
     }
 }

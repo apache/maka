@@ -1,7 +1,7 @@
 import path from "./path.js";
 import * as buffer from "./buffer.js";
 const { Buffer } = buffer;
-const bytes = (value, encoding) => typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(value);
+const bytes = (value, encoding) => typeof value === "string" ? Buffer.from(value, encoding) : Buffer.from(new Uint8Array(value.buffer ?? value, value.byteOffset ?? 0, value.byteLength));
 export function createStandard(invoke, live) {
   const nativeCrypto = globalThis.crypto;
   const finalizers = new FinalizationRegistry(id => { if (live()) invoke(905, [id]); });
@@ -25,14 +25,23 @@ export function createStandard(invoke, live) {
   const randomFillSync = (target, offset = 0, count = target.byteLength - offset) => {
     size(offset); size(count);
     if (offset + count > target.byteLength) throw new RangeError("random fill exceeds buffer");
-    const view = new Uint8Array(target.buffer, target.byteOffset + offset, count);
+    const view = new Uint8Array(target.buffer ?? target, (target.byteOffset ?? 0) + offset, count);
     for (let at = 0; at < view.length; at += 65536) nativeCrypto.getRandomValues(view.subarray(at, at + 65536));
     return target;
   };
   const callback = (fn, cb) => { if (typeof cb !== "function") throw new TypeError("callback is not a function"); queueMicrotask(() => { if (!live()) return; let result; try { result = fn(); } catch (error) { cb(error); return; } cb(null, result); }); };
+  const randomUUID = () => {
+    if (typeof nativeCrypto.randomUUID === "function") return nativeCrypto.randomUUID();
+    const b = new Uint8Array(16);
+    nativeCrypto.getRandomValues(b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    const h = Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+  };
   const crypto = {
     createHash: name => hash(name), createHmac: (name, key) => hash(name, bytes(key)),
-    randomUUID: () => nativeCrypto.randomUUID(),
+    randomUUID,
     getRandomValues: target => nativeCrypto.getRandomValues(target),
     randomBytes(n, cb) { const result = () => randomFillSync(Buffer.alloc(size(n))); if (cb !== undefined) return callback(result, cb); return result(); },
     randomFillSync,

@@ -193,7 +193,7 @@ NSH is designed for software written with AI, whole apps as much as generated sc
 
 - **One app model for every platform.** A model learns one way to write UI, and the result runs on phones, desktops and the web; NSH adapts the interaction per platform, so nothing is generated six times.
 - **TSX, with Rust where it pays.** TSX for apps, screens, plugins and UI generated per request; Rust for performance-critical modules the TSX imports, or for whole apps — on one engine.
-- **A precise, generated contract.** Every element, prop, style key and module has TypeScript declarations generated from the Rust sources (`.nsh/types`), and Rust APIs are typed, so generated code is checked by a compiler. These docs are served as plain text for models ([`llms.txt`](/llms.txt), [`llms-full.txt`](/llms-full.txt)), and `npx skills add longbridge/nsh` installs the Coding and Design Guides as skills for coding agents.
+- **A precise, generated contract.** Every element, prop, style key and module has TypeScript declarations generated from the Rust sources (`.nsh/types`), and Rust APIs are typed, so generated code is checked by a compiler. These docs are served as plain text for models ([`llms.txt`](/llms.txt), [`llms-full.txt`](/llms-full.txt)), and `npx skills add longbridge/nsh` installs the Coding and Design Guides as skills for coding agents. In Claude or ChatGPT, the [NSH MCP server](./mcp.md) turns a request into a live NSH preview in the chat.
 - **One command line for the whole loop.** An agent creates the app, builds it, runs it on a target, runs its tests, reads the result, fixes and packages it, all through `nsh`. `nsh test` runs headless, without a device, and reports errors and the views produced; the compiler also runs in-process (`nsh_bundler::compile_module`) and in the browser ([Playground](/playground)).
 - **Safe to run when it is not trusted.** Generated code delivered at run time is untrusted code: it arrives signed, runs in a VM with limits and reaches only the capabilities the host grants.
 
@@ -231,6 +231,7 @@ For whole apps, NSH sits among cross-platform frameworks such as React Native, F
 
 - [Installation](./installation.md) and [Getting started](./getting-started.md): get `nsh`, write a first app and run it on each platform.
 - [nshm](./nshm.md): extend a TSX app with Rust components, modules and classes, its own or published ones.
+- [nshpkg](./nshpkg.md): a JS/TSX module built into one file that an installed app can load to replace its module or add features (Rust ships only with app builds); see OTA updates for updating apps with it.
 - [Building with Rust](./rust.md): apps written in Rust from start to end.
 - [Platforms](./platforms.md): what runs where, and how to run, package and embed on each platform.
 - [JSX and components](./jsx-and-components.md) and [Reactivity](./reactivity.md): the two ideas everything else builds on, in TSX and Rust.

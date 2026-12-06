@@ -1,0 +1,683 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { splitFrontmatter } from './ui/markdownCodec.ts';
+import { createDraftVault, createNotesDocSession, docKeyOf } from './ui/noteSession.ts';
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeFakeEditor(options = {}) {
+  let body = '';
+  let highlights = null;
+  return {
+    get body() {
+      return body;
+    },
+    get highlights() {
+      return highlights;
+    },
+    setBody(next) {
+      body = next;
+    },
+    async loadMarkdown(fullMarkdown, isValid) {
+      if (options.beforeLoad) await options.beforeLoad(fullMarkdown);
+      if (!isValid()) return { applied: false, frontmatter: '', docJson: '' };
+      const { frontmatter, body: nextBody } = splitFrontmatter(fullMarkdown);
+      body = nextBody;
+      return { applied: true, frontmatter, docJson: JSON.stringify({ body }) };
+    },
+    clear() {
+      body = '';
+      highlights = null;
+    },
+    getDocNode() {
+      return {
+        type: 'doc',
+        content: body ? [{ type: 'paragraph', content: [{ type: 'text', text: body }] }] : [],
+      };
+    },
+    getDocJson() {
+      return JSON.stringify({ body });
+    },
+    serializeBody() {
+      return body;
+    },
+    paintHighlights(diff) {
+      highlights = diff;
+    },
+  };
+}
+
+function makeHarness(overrides = {}) {
+  const vault = overrides.vault ?? createDraftVault();
+  const personal = new Map(
+    overrides.personal ?? [
+      ['a', { id: 'a', content: '# Note A', revision: 'rA1' }],
+      ['c', { id: 'c', content: '# Note C', revision: 'rC1' }],
+      ['b', { id: 'b', content: '# Note B', revision: 'rB1' }],
+    ],
+  );
+  const workspace = new Map(overrides.workspace ?? []);
+  const wsWatchers = new Map();
+  const savedCalls = [];
+  const snapshots = [];
+
+  const editor = overrides.editor ?? makeFakeEditor();
+
+  const backend = {
+    vault: () => vault,
+    async readPersonal(id) {
+      if (overrides.readPersonal) return overrides.readPersonal(id, personal);
+      return personal.get(id) ?? null;
+    },
+    async createPersonal(title, content) {
+      const id = `created-${personal.size + 1}`;
+      const doc = { id, content, revision: `r-${id}-1` };
+      personal.set(id, doc);
+      return doc;
+    },
+    async savePersonal(id, content, expectedRevision) {
+      savedCalls.push({ kind: 'personal', id, content, expectedRevision });
+      if (overrides.savePersonal) return overrides.savePersonal(id, content, expectedRevision);
+      const cur = personal.get(id);
+      if (!cur) return { kind: 'not_found' };
+      if (cur.revision !== expectedRevision) {
+        return { kind: 'conflict', externalText: cur.content, externalVersion: cur.revision };
+      }
+      const nextRev = `${cur.revision}+1`;
+      personal.set(id, { id, content, revision: nextRev });
+      return { kind: 'saved', version: nextRev, diskText: content };
+    },
+    async deletePersonal(id) {
+      if (overrides.deletePersonal) return overrides.deletePersonal(id, personal);
+      personal.delete(id);
+    },
+    firstPersonalId() {
+      return [...personal.keys()][0];
+    },
+    async readWorkspace(target) {
+      if (overrides.readWorkspace) return overrides.readWorkspace(target, workspace);
+      const entry = workspace.get(target.title);
+      if (!entry) return { kind: 'absent' };
+      return { kind: 'text', text: entry.text, version: entry.version };
+    },
+    async saveWorkspace(target, content, expectedVersion) {
+      savedCalls.push({ kind: 'workspace', title: target.title, content, expectedVersion });
+      if (overrides.saveWorkspace) return overrides.saveWorkspace(target, content, expectedVersion);
+      const entry = workspace.get(target.title);
+      if (!entry) return { kind: 'not_found' };
+      if (entry.version !== expectedVersion) {
+        return { kind: 'conflict', externalText: entry.text, externalVersion: entry.version };
+      }
+      const nextVersion = `${entry.version}+1`;
+      workspace.set(target.title, { text: content, version: nextVersion });
+      return { kind: 'saved', version: nextVersion, diskText: content };
+    },
+    watchWorkspace(target, isActive, onExternal) {
+      const listeners = wsWatchers.get(target.title) ?? new Set();
+      const fn = (text, version) => {
+        if (isActive()) onExternal(text, version);
+      };
+      listeners.add(fn);
+      wsWatchers.set(target.title, listeners);
+      return () => listeners.delete(fn);
+    },
+  };
+
+  const session = createNotesDocSession({
+    backend,
+    editor,
+    onChange: (snap) => snapshots.push(snap),
+    autosaveDelayMs: 60_000,
+  });
+
+  return {
+    vault,
+    personal,
+    workspace,
+    wsWatchers,
+    savedCalls,
+    snapshots,
+    editor,
+    session,
+    emitWorkspaceExternal(title, text, version) {
+      workspace.set(title, { text, version });
+      for (const fn of wsWatchers.get(title) ?? []) fn(text, version);
+    },
+  };
+}
+
+test('unresolved conflict blocks switching docs and late save conflict cannot resurrect discarded draft', async () => {
+  const saveGate = deferred();
+  const h = makeHarness({
+    savePersonal: async () => saveGate.promise,
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Local A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+
+  const inflightSave = h.session.flushSave();
+  h.personal.set('a', { id: 'a', content: '# External A', revision: 'rA2' });
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(h.session.current?.save.kind, 'conflict');
+
+  const switched = await h.session.openPersonal('b');
+  assert.equal(switched, false);
+  assert.equal(h.session.current?.target.kind, 'personal');
+  assert.equal(h.session.current?.target.id, 'a');
+
+  h.session.resolveConflict(true);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.save.kind, 'clean');
+  assert.equal(await h.session.openPersonal('b'), true);
+
+  saveGate.resolve({ kind: 'conflict', externalText: '# External A', externalVersion: 'rA2' });
+  await inflightSave;
+  assert.equal(h.vault.get('personal:a'), undefined);
+});
+
+test('tab unmount preserves draft across remount, mid-load unmount never clobbers it, and newer save supersedes it', async () => {
+  const vault = createDraftVault();
+  const personal = new Map([['daily', { id: 'daily', content: '# Disk', revision: 'r1' }]]);
+
+  const h1 = makeHarness({
+    vault,
+    personal,
+    savePersonal: async () => ({
+      kind: 'conflict',
+      externalText: '# Agent Edit',
+      externalVersion: 'r2',
+    }),
+  });
+  await h1.session.openPersonal('daily');
+  h1.editor.setBody('# Local Draft');
+  h1.session.markEditorUpdated(h1.editor.getDocJson());
+  await h1.session.flushSave();
+  assert.equal(h1.session.current?.save.kind, 'conflict');
+  h1.session.dispose('notes-tab-1', undefined);
+
+  assert.equal(vault.get('personal:daily')?.markdown, '# Local Draft');
+  assert.equal(vault.getTab('notes-tab-1')?.target.kind, 'personal');
+
+  const hydrateGate = deferred();
+  const slowEditor = makeFakeEditor({
+    beforeLoad: async () => hydrateGate.promise,
+  });
+  const h2 = makeHarness({ vault, personal, editor: slowEditor });
+  const openPromise = h2.session.openPersonal('daily');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h2.session.loading, true);
+  h2.session.dispose('notes-tab-1', undefined);
+  hydrateGate.resolve();
+  await openPromise;
+
+  assert.equal(vault.get('personal:daily')?.markdown, '# Local Draft');
+  assert.equal(vault.get('personal:daily')?.hasConflict, true);
+
+  personal.set('daily', { id: 'daily', content: '# Agent Edit', revision: 'r2' });
+  const h3 = makeHarness({ vault, personal });
+  await h3.session.openPersonal('daily');
+  assert.equal(h3.editor.body, '# Local Draft');
+  assert.equal(h3.session.current?.save.kind, 'conflict');
+
+  h3.editor.setBody('# Local Draft v2');
+  h3.session.markEditorUpdated(h3.editor.getDocJson());
+  h3.session.resolveConflict(false);
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(h3.session.current?.save.kind, 'clean');
+  assert.equal(vault.get('personal:daily'), undefined);
+  assert.equal(h3.personal.get('daily')?.content, '# Local Draft v2');
+});
+
+test('stale save conflict reply A cannot overwrite newer draft B in vault', async () => {
+  const saveAGate = deferred();
+  const vault = createDraftVault();
+  const h = makeHarness({
+    vault,
+    savePersonal: async () => saveAGate.promise,
+  });
+
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Edit A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const saveA = h.session.flushSave();
+
+  h.editor.setBody('# Edit B');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  h.session.dispose('tab-1', undefined);
+
+  saveAGate.resolve({ kind: 'conflict', externalText: '# Disk', externalVersion: 'rA2' });
+  await saveA;
+
+  assert.equal(vault.get('personal:a')?.markdown, '# Edit B');
+});
+
+test('failed open of B keeps workspace A identity, revision, and watch intact; slow A watch cannot overwrite committed B', async () => {
+  const targetA = {
+    sessionId: 's1',
+    path: { bytesBase64: 'YS5tZA==' },
+    parent: null,
+    title: 'a.md',
+  };
+  let failReadB = true;
+  let blockHydrateA = null;
+
+  const editor = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md.includes('Watch A Slow') && blockHydrateA) {
+        await blockHydrateA.promise;
+      }
+    },
+  });
+
+  const h = makeHarness({
+    editor,
+    workspace: [['a.md', { text: '# Workspace A', version: 'vA1' }]],
+    readPersonal: async (id, map) => {
+      if (id === 'b' && failReadB) throw new Error('network_failed');
+      return map.get(id) ?? null;
+    },
+  });
+
+  await h.session.openWorkspace(targetA);
+  assert.equal(h.session.current?.target.kind, 'workspace');
+
+  assert.equal(await h.session.openPersonal('b'), false);
+  assert.equal(h.session.current?.target.kind, 'workspace');
+  assert.equal(h.session.openError, 'network_failed');
+
+  h.emitWorkspaceExternal('a.md', '# Workspace A Updated', 'vA2');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# Workspace A Updated');
+  assert.equal(h.session.current?.version, 'vA2');
+
+  failReadB = false;
+  blockHydrateA = deferred();
+  h.emitWorkspaceExternal('a.md', '# Watch A Slow', 'vA3');
+  await new Promise((r) => setTimeout(r, 0));
+
+  assert.equal(await h.session.openPersonal('b'), true);
+  assert.equal(h.session.current?.target.kind, 'personal');
+  assert.equal(h.session.current?.target.id, 'b');
+  assert.equal(h.editor.body, '# Note B');
+
+  blockHydrateA.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# Note B');
+  assert.equal(h.session.current?.target.id, 'b');
+});
+
+test('delete A while B is opening does not cancel B; delete A after B failed opens fallback C cleanly', async () => {
+  const deleteGate1 = deferred();
+  const readBGate = deferred();
+  const h1 = makeHarness({
+    deletePersonal: async (id, map) => {
+      await deleteGate1.promise;
+      map.delete(id);
+    },
+    readPersonal: async (id, map) => {
+      if (id === 'b') await readBGate.promise;
+      return map.get(id) ?? null;
+    },
+  });
+  await h1.session.openPersonal('a');
+  const del1 = h1.session.deleteCurrentPersonal();
+  const openB1 = h1.session.openPersonal('b');
+  deleteGate1.resolve();
+  await del1;
+  assert.equal(h1.session.current, null);
+  assert.equal(h1.editor.body, '');
+  assert.equal(h1.session.loading, true);
+
+  readBGate.resolve();
+  assert.equal(await openB1, true);
+  assert.equal(h1.session.current?.target.id, 'b');
+  assert.equal(h1.editor.body, '# Note B');
+
+  const deleteGate2 = deferred();
+  const h2 = makeHarness({
+    deletePersonal: async (id, map) => {
+      await deleteGate2.promise;
+      map.delete(id);
+    },
+    readPersonal: async (id, map) => {
+      if (id === 'b') throw new Error('b_missing');
+      return map.get(id) ?? null;
+    },
+  });
+  await h2.session.openPersonal('a');
+  const del2 = h2.session.deleteCurrentPersonal();
+  assert.equal(await h2.session.openPersonal('b'), false);
+  deleteGate2.resolve();
+  await del2;
+  assert.equal(h2.session.current?.target.id, 'c');
+  assert.equal(h2.editor.body, '# Note C');
+});
+
+test('separate draft vaults strictly isolate identical note ids across Roots', async () => {
+  const vaultRootA = createDraftVault();
+  const vaultRootB = createDraftVault();
+
+  // Root A has an unsaved edit whose unmount save fails (e.g. offline/conflict) before switching to Root B.
+  const hA = makeHarness({
+    vault: vaultRootA,
+    personal: [['daily', { id: 'daily', content: '# Root A Disk', revision: 'rA1' }]],
+    savePersonal: async () => {
+      throw new Error('root_a_offline');
+    },
+  });
+  await hA.session.openPersonal('daily');
+  hA.editor.setBody('# Root A Draft');
+  hA.session.markEditorUpdated(hA.editor.getDocJson());
+  hA.session.dispose('tab-1', undefined);
+  await new Promise((r) => setTimeout(r, 0));
+
+  const hB = makeHarness({
+    vault: vaultRootB,
+    personal: [['daily', { id: 'daily', content: '# Root B Disk', revision: 'rB1' }]],
+  });
+  await hB.session.openPersonal('daily');
+  assert.equal(hB.editor.body, '# Root B Disk');
+  assert.equal(hB.session.current?.save.kind, 'clean');
+
+  const hAReturn = makeHarness({
+    vault: vaultRootA,
+    personal: [['daily', { id: 'daily', content: '# Root A Disk', revision: 'rA1' }]],
+  });
+  await hAReturn.session.openPersonal('daily');
+  assert.equal(hAReturn.editor.body, '# Root A Draft');
+  assert.equal(hAReturn.session.current?.save.kind, 'dirty');
+});
+
+test('opening an explicit deleted note id fails honestly without creating an Untitled note', async () => {
+  const vault = createDraftVault();
+  vault.save('personal:gone', {
+    editVersion: vault.nextVersion(),
+    markdown: '# Stale draft',
+    baseVersion: 'r1',
+    hasConflict: false,
+    error: null,
+  });
+  const h = makeHarness({ vault });
+  const beforeCount = h.personal.size;
+
+  const ok = await h.session.openPersonal('gone');
+  assert.equal(ok, false);
+  assert.equal(h.session.current, null);
+  assert.equal(h.session.openError, 'This note no longer exists.');
+  assert.equal(h.personal.size, beforeCount);
+  assert.equal(vault.get('personal:gone'), undefined);
+});
+
+test('watch Deleted event detaches the open note cleanly, clears its draft, and reports deletion', async () => {
+  const vault = createDraftVault();
+  const h = makeHarness({ vault });
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Local edits on A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  vault.save('personal:a', {
+    editVersion: vault.nextVersion(),
+    markdown: '# Local edits on A',
+    baseVersion: 'rA1',
+    hasConflict: false,
+    error: null,
+  });
+
+  h.session.handlePersonalWatchDeleted('a');
+  assert.equal(h.session.current, null);
+  assert.equal(h.editor.body, '');
+  assert.equal(h.session.openError, 'This note was deleted.');
+  assert.equal(vault.get('personal:a'), undefined);
+});
+
+test('external update keeps old revision until hydrated so concurrent typing conflicts instead of overwriting', async () => {
+  const hydrateGate = deferred();
+  const editor = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# External r2') await hydrateGate.promise;
+    },
+  });
+  const h = makeHarness({ editor });
+  await h.session.openPersonal('a');
+
+  // External r2 arrives and starts hydrating slowly.
+  h.personal.set('a', { id: 'a', content: '# External r2', revision: 'rA2' });
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+
+  // Before r2 renders, user types on r1 and triggers save — must send rA1 (conflict), NOT rA2!
+  h.editor.setBody('# Local on r1');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  const saved = await h.session.flushSave();
+  assert.equal(saved, false);
+  assert.equal(h.savedCalls.at(-1)?.expectedRevision, 'rA1');
+  assert.equal(h.personal.get('a')?.content, '# External r2');
+  assert.equal(h.session.current?.save.kind, 'conflict');
+
+  hydrateGate.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# Local on r1');
+  assert.equal(h.session.current?.save.kind, 'conflict');
+});
+
+test('watch Deleted cancels an in-flight open of that note; watch echo before save RPC still allows switching', async () => {
+  // Part 1: B deleted while B is hydrating -> opening B is cancelled, A stays active.
+  const hydrateB = deferred();
+  const editor1 = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# Note B') await hydrateB.promise;
+    },
+  });
+  const h1 = makeHarness({ editor: editor1 });
+  await h1.session.openPersonal('a');
+  const openB = h1.session.openPersonal('b');
+  await new Promise((r) => setTimeout(r, 0));
+  h1.personal.delete('b');
+  h1.session.handlePersonalWatchDeleted('b');
+  hydrateB.resolve();
+  assert.equal(await openB, false);
+  assert.equal(h1.session.current?.target.id, 'a');
+  assert.equal(h1.session.openError, 'This note was deleted.');
+
+  // Part 2: Watch Changed echoes before editNote RPC resolves -> openPersonal('b') still succeeds!
+  const rpcGate = deferred();
+  const h2 = makeHarness({
+    savePersonal: async (id, content) => {
+      h2.personal.set(id, { id, content, revision: 'rA2' });
+      // Host broadcasts watch event BEFORE returning RPC reply.
+      h2.session.handlePersonalWatchChanged(id, 'rA2');
+      await rpcGate.promise;
+      return { kind: 'saved', version: 'rA2', diskText: content };
+    },
+  });
+  await h2.session.openPersonal('a');
+  h2.editor.setBody('# Edited A');
+  h2.session.markEditorUpdated(h2.editor.getDocJson());
+  const switchToB = h2.session.openPersonal('b');
+  await new Promise((r) => setTimeout(r, 0));
+  rpcGate.resolve();
+  assert.equal(await switchToB, true);
+  assert.equal(h2.session.current?.target.id, 'b');
+});
+
+test('undoing back to pre-save text while save RPC + watch echo are in flight preserves the undo', async () => {
+  const saveGate = deferred();
+  const h = makeHarness({
+    savePersonal: async (id, content) => {
+      h.personal.set(id, { id, content, revision: 'rA2' });
+      await saveGate.promise;
+      return { kind: 'saved', version: 'rA2', diskText: content };
+    },
+  });
+  await h.session.openPersonal('a');
+  h.editor.setBody('# Edited A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+
+  const switchToB = h.session.openPersonal('b');
+  // User undoes back to '# Note A' while save of '# Edited A' is in flight.
+  h.editor.setBody('# Note A');
+  h.session.markEditorUpdated(h.editor.getDocJson());
+  assert.equal(h.session.current?.save.kind, 'dirty');
+
+  // Watch echo for '# Edited A' arrives BEFORE RPC resolves: must NOT overwrite the user's undo!
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# Note A');
+
+  saveGate.resolve();
+  assert.equal(await switchToB, false);
+  assert.equal(h.session.current?.target.id, 'a');
+  assert.equal(h.session.current?.save.kind, 'dirty');
+  assert.equal(h.editor.body, '# Note A');
+  h.session.dispose();
+});
+
+test('out-of-order external updates (slow r2 then fast r3 or revert back to r1) drop stale r2', async () => {
+  const gateR2 = deferred();
+  const editor = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# External r2') await gateR2.promise;
+    },
+  });
+  const h = makeHarness({ editor });
+  await h.session.openPersonal('a');
+
+  // Case 1: r2 slow, then Host reverts back to r1 (same SHA-256 revision rA1) -> cancels r2!
+  h.personal.set('a', { id: 'a', content: '# External r2', revision: 'rA2' });
+  h.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+
+  h.personal.set('a', { id: 'a', content: '# Note A', revision: 'rA1' });
+  h.session.handlePersonalWatchChanged('a', 'rA1');
+  gateR2.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.editor.body, '# Note A');
+  assert.equal(h.session.current?.version, 'rA1');
+
+  // Case 2: slow r2 then fast r3 -> r3 wins and stale r2 is dropped!
+  const gateR2b = deferred();
+  const editor2 = makeFakeEditor({
+    beforeLoad: async (md) => {
+      if (md === '# External r2') await gateR2b.promise;
+    },
+  });
+  const h2 = makeHarness({ editor: editor2 });
+  await h2.session.openPersonal('a');
+  h2.personal.set('a', { id: 'a', content: '# External r2', revision: 'rA2' });
+  h2.session.handlePersonalWatchChanged('a', 'rA2');
+  await new Promise((r) => setTimeout(r, 0));
+  h2.personal.set('a', { id: 'a', content: '# External r3', revision: 'rA3' });
+  h2.session.handlePersonalWatchChanged('a', 'rA3');
+  await new Promise((r) => setTimeout(r, 0));
+  gateR2b.resolve();
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h2.editor.body, '# External r3');
+  assert.equal(h2.session.current?.version, 'rA3');
+});
+
+test('DraftVault migration forwards exact pre-move save clear without affecting reused note IDs', () => {
+  const vault = createDraftVault();
+  const keyA = docKeyOf({ kind: 'personal', id: 'a' });
+  const keyArchA = docKeyOf({ kind: 'personal', id: 'archive/a' });
+
+  // 1. Late save reply for the exact pre-move editVersion clears the migrated draft at archive/a.
+  const v1 = vault.nextVersion();
+  vault.save(keyA, {
+    target: { kind: 'personal', id: 'a' },
+    text: '# Saved before move',
+    baseVersion: 'r1',
+    editVersion: v1,
+    saveKind: 'dirty',
+    error: null,
+  });
+  vault.migratePersonalId('a', 'archive/a');
+  assert.equal(vault.get(keyArchA)?.text, '# Saved before move');
+  vault.clear(keyA, v1);
+  assert.equal(vault.get(keyArchA), undefined);
+
+  // 2. Reusing old ID "a" for a new note with a newer editVersion must NOT clear archive/a's draft.
+  const v2 = vault.nextVersion();
+  vault.save(keyA, {
+    target: { kind: 'personal', id: 'a' },
+    text: '# Conflicted draft on A',
+    baseVersion: 'r2',
+    editVersion: v2,
+    saveKind: 'conflict',
+    error: null,
+  });
+  vault.migratePersonalId('a', 'archive/a');
+  assert.equal(vault.get(keyArchA)?.text, '# Conflicted draft on A');
+
+  const vNewA = vault.nextVersion();
+  vault.clear(keyA, vNewA);
+  assert.equal(vault.get(keyArchA)?.text, '# Conflicted draft on A');
+});
+
+test('applyFrontmatterMarkdown cancels in-flight exitRawMarkdown handoff and conflict blocks exitRawMarkdown', async () => {
+  const exitGate = deferred();
+  let gateArmed = false;
+  const editor = makeFakeEditor({
+    beforeLoad: async () => {
+      if (gateArmed) await exitGate.promise;
+    },
+  });
+  const h = makeHarness({ editor });
+  await h.session.openPersonal('a');
+
+  // 1. Entering raw mode, starting exitRawMarkdown, and updating frontmatter mid-handoff
+  // must cancel the stale loadMarkdown result so new frontmatter is never overwritten.
+  h.session.enterRawMarkdown();
+  gateArmed = true;
+  const exitPromise = h.session.exitRawMarkdown();
+  await new Promise((r) => setTimeout(r, 0));
+
+  h.session.applyFrontmatterMarkdown('---\nstatus: done\n---\n# Note A');
+  await new Promise((r) => setTimeout(r, 0));
+  exitGate.resolve();
+  assert.equal(await exitPromise, false);
+  assert.ok(h.session.current?.frontmatter.includes('status: done'));
+  assert.ok(h.session.current?.rawDraft?.includes('status: done'));
+  gateArmed = false;
+  assert.equal(await h.session.exitRawMarkdown(), true);
+
+  // 2. While in conflict during source mode, exitRawMarkdown must return false and preserve rawDraft.
+  h.session.enterRawMarkdown();
+  h.session.setRawMarkdown('---\nstatus: done\n---\n# Raw local edit');
+  h.personal.set('a', { id: 'a', content: '# External change', revision: 'rConflict' });
+  h.session.handlePersonalWatchChanged('a', 'rConflict');
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(h.session.current?.save.kind, 'conflict');
+  assert.equal(await h.session.exitRawMarkdown(), false);
+  assert.equal(h.session.current?.rawDraft, '---\nstatus: done\n---\n# Raw local edit');
+  h.session.dispose();
+});

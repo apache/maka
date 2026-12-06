@@ -146,7 +146,7 @@ async function fixture() {
     const dom = createDom(invoke, values, api, () => live, () => {});
     const components = createComponents(invoke, values, api, dom);
     const close = () => { if (live) { wasm.nsh_browser_dispose(); live = false; values.dispose(); } };
-    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
+    return { api, values, invoke, dom, components, mouseEvents: () => values.result(wasm.nsh_browser_test_mouse_events()), newSignal: () => values.result(wasm.nsh_browser_test_new_signal()), fileDropEvents: () => values.result(wasm.nsh_browser_test_file_drop_events()), touchEvents: () => values.result(wasm.nsh_browser_test_touch_events()), videoLoadEvent: () => values.result(wasm.nsh_browser_test_video_load_event()), modules: () => createModules(invoke, values, () => live, () => {}, components.make), close,
       restart() { close(); return start(); } };
   };
   return start();
@@ -186,6 +186,25 @@ test("contexts and untracked reads keep their owner across callbacks", { skip: !
   });
   assert.equal(read(), "provided");
   assert.equal(Context(), "default");
+  dispose();
+  close();
+});
+
+test("providers reach functions among their children: nested, alone and wrapped", { skip: !path }, async () => {
+  const { api, close } = await fixture();
+  const Group = api.context("none");
+  const read = value => typeof value === "function" ? read(value()) : Array.isArray(value) ? value.flatMap(read) : [value];
+  const item = id => () => `${id}:${Group()}`;
+  let dispose, nested, alone, wrapped;
+  api.root(stop => {
+    dispose = stop;
+    nested = Group.Provider({ value: "A", get children() { return [item("a0"), () => ["x", "y"].map(id => item(`a-${id}`))]; } });
+    alone = Group.Provider({ value: "B", get children() { return () => ["x", "y"].map(id => item(`b-${id}`)); } });
+    wrapped = Group.Provider({ value: "C", get children() { return [[item("c0"), [item("c-x")]]]; } });
+  });
+  assert.deepEqual(read(nested), ["a0:A", "a-x:A", "a-y:A"]);
+  assert.deepEqual(read(alone), ["b-x:B", "b-y:B"]);
+  assert.deepEqual(read(wrapped), ["c0:C", "c-x:C"]);
   dispose();
   close();
 });
@@ -381,6 +400,36 @@ test("a Rust stop function runs once and goes with its owner", { skip: !path }, 
   f.close();
 });
 
+test("a value Rust mirrors to JS reads, tracks and follows its writer", { skip: !path }, async () => {
+  const f = await fixture();
+  const [read, write] = f.newSignal();
+  const seen = [];
+  let dispose;
+  f.api.root(stop => { dispose = stop; f.api.effect(() => seen.push(read())); });
+  assert.deepEqual(seen, [1]);
+  assert.equal(write(2), true);
+  assert.equal(read(), 2);
+  assert.deepEqual(seen, [1, 2]);
+  dispose();
+  f.close();
+  assert.equal(write(3), false);
+});
+
+test("a Rust value's writer keeps nothing alive and says false once JS let the accessor go", { skip: !path || !global.gc }, async () => {
+  const f = await fixture();
+  let write;
+  // Only the writer leaves this scope.
+  (() => {
+    const [read, writer] = f.newSignal();
+    write = writer;
+    assert.equal(write(2), true);
+    assert.equal(read(), 2);
+  })();
+  for (let i = 0; i < 20; i++) { await new Promise(resolve => setTimeout(resolve, 5)); global.gc(); }
+  assert.equal(write(3), false);
+  f.close();
+});
+
 test("active memo payloads survive accessor collection until their owner is disposed", { skip: !path || !global.gc }, async () => {
   const { api, close } = await fixture();
   let dispose, payload;
@@ -434,6 +483,68 @@ test("canvas records paths and gradients through the shared Rust decoder", { ski
   assert.equal(hit,true);assert.equal(context.lineWidth,1);assert.equal(context.canvas.width,20);
   assert.ok(context instanceof canvas.CanvasRenderingContext2D);
   assert.equal(context.isPointInPath(new canvas.Path2D("M0 0L10 0L10 10Z"),7,3),true);
+  dispose();f.close();
+});
+
+// #3725: a canvas redrawn every frame read each recorded number through a
+// value slot of its own, and every slot used up its generations in about
+// 4,000 reads: the value table grew for as long as the canvas drew.
+test("a canvas redrawn many times reads its recording without using up value slots", { skip: !path }, async () => {
+  const f = await fixture();
+  const canvas = createCanvas(f.invoke,f.api,f.dom,()=>!f.values.closed,()=>{});
+  const tick = f.api.signal(0);
+  let node,dispose,draws=0;
+  f.api.root(stop=>{dispose=stop;node=canvas.Canvas({draw(cx){
+    const t=tick();draws++;
+    for(let i=0;i<200;i++){cx.fillStyle=i%2?"#ff0000":"#0000ff";cx.fillRect(i,t,1,1);}
+    const path=new canvas.Path2D();path.rect(0,0,10,10);cx.stroke(path);
+  }});});
+  f.dom.event(f.values.nodeIds.get(node),"onLayout",{bounds:{origin:{x:0,y:0},size:{width:20,height:20}}});
+  const used = () => f.values.slots.reduce((sum,slot)=>sum+(slot?.generation??0),0);
+  const before = { used: used(), slots: f.values.slots.length };
+  const frames = 100;
+  for(let t=1;t<=frames;t++)tick.set(t);
+  assert.equal(draws,frames+1);
+  // About 1,400 values a frame: read one by one, 140,000 slot uses and
+  // dozens of retired slots. Read at once, the path (an object) and a few
+  // calls' arguments a frame.
+  assert.ok(used()-before.used < frames*20, `slot uses: ${used()-before.used}`);
+  assert.ok(f.values.slots.length-before.slots < 4, `slots: ${before.slots} -> ${f.values.slots.length}`);
+  dispose();f.close();
+});
+
+// #3725: every signal update and redraw still puts a few values in slots
+// (a call's arguments and result), and the same few slots are reused: one
+// used up its 4,096 generations every few seconds and was retired for good,
+// so the table grew until it ran out of ids. Generations now start over.
+test("a canvas redrawn for long reuses its value slots once their generations are used up", { skip: !path }, async () => {
+  const f = await fixture();
+  const canvas = createCanvas(f.invoke,f.api,f.dom,()=>!f.values.closed,()=>{});
+  const tick = f.api.signal(0);
+  let node,dispose;
+  f.api.root(stop=>{dispose=stop;node=canvas.Canvas({draw(cx){cx.fillRect(0,tick(),1,1);}});});
+  f.dom.event(f.values.nodeIds.get(node),"onLayout",{bounds:{origin:{x:0,y:0},size:{width:20,height:20}}});
+  f.values.collect(f.values.trace);
+  const slots = f.values.slots.length;
+  const generations = () => f.values.slots.map(slot=>slot?.generation??0);
+  // Slots neither held nor free to reuse: retired.
+  const retired = () => {
+    const free = new Set([...f.values.freeSlots,...f.values.resting]);
+    return f.values.slots.filter((slot,i)=>i>=4&&!slot.refs&&!free.has(i)).length;
+  };
+  // A slot rests at most once between two accountings, so the generations
+  // each moved, modulo 4,096, count the slot's uses.
+  let used = 0, t = 0;
+  for (let round = 0; round < 40; round++) {
+    const before = generations();
+    for (let frame = 0; frame < 60; frame++) tick.set(++t);
+    used += generations().reduce((sum,generation,i)=>sum+((generation-(before[i]??0))&4095),0);
+    // As the page does at most every 100 ms, outside every call into Wasm.
+    f.values.collect(f.values.trace);
+  }
+  assert.ok(used > 3*4096, `slot uses: ${used}`);
+  assert.equal(retired(), 0);
+  assert.ok(f.values.slots.length - slots < 4, `slots: ${slots} -> ${f.values.slots.length}`);
   dispose();f.close();
 });
 
@@ -1056,6 +1167,54 @@ test("what a component's children read runs them alone, never the expression tha
   seq.set(1); seq.set(2);
   assert.equal(made, 2);
   assert.equal(runs, 6);
+  dispose(); close();
+});
+
+test("nested dynamic arrays isolate sibling memos and prevent effect-driven remount loops", { skip: !path }, async () => {
+  const { api, dom, close } = await fixture();
+  let mounts = 0, siblingRuns = 0, dispose;
+  let trigger = null;
+  let cached = null;
+  const UsageWidget = () => {
+    mounts++;
+    const obs = api.signal(null);
+    api.effect(() => {
+      if (cached !== null && mounts < 5) obs.set(cached);
+      trigger = value => { cached = value; obs.set(value); };
+    });
+    return dom.rt.cond(() => obs() !== null, () => dom.rt.text(`ok:${obs()}`));
+  };
+  const slots = api.signal(["other", "usage"]);
+  api.root(stop => {
+    dispose = stop;
+    const parent = dom.rt.element("view");
+    dom.rt.insert(parent, [
+      dom.rt.cond(() => false, () => dom.rt.element("view")),
+      dom.rt.cond(() => true, () => [
+        dom.rt.element("view"),
+        dom.rt.cond(() => true, () =>
+          dom.rt.each(slots, item => item() === "usage"
+            ? dom.rt.cond(() => true, () => () => dom.rt.component(UsageWidget, {}))
+            : dom.rt.element("view"), item => item),
+        ),
+        dom.rt.cond(() => false, () => dom.rt.element("view"), () => () => { siblingRuns++; return dom.rt.element("view"); }),
+      ]),
+    ]);
+  });
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("ready");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  trigger("updated");
+  assert.equal(mounts, 1);
+  assert.equal(siblingRuns, 1);
+  slots.set(["usage"]);
+  const mountsAfterResize = mounts;
+  trigger(null);
+  trigger("single-slot");
+  assert.equal(mounts, mountsAfterResize);
+  assert.equal(siblingRuns, 1);
   dispose(); close();
 });
 

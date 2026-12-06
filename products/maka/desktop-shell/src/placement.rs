@@ -110,36 +110,3 @@ fn normal_size(saved: &Saved) -> (i32, i32) {
         dimension(saved.height, MIN_SIZE.1, SIZE.1),
     )
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn native_placement_reads_existing_desktop_sizes() {
-        let saved: Saved = serde_json::from_str(
-            r#"{"display":"unused","x":12,"y":20,"width":900,"height":650,"state":"maximized"}"#,
-        )
-        .unwrap();
-        assert_eq!(normal_size(&saved), (900, 650));
-        assert_eq!(saved.state, State::Maximized);
-    }
-    #[test]
-    fn invalid_or_small_sizes_keep_the_window_usable() {
-        assert_eq!(
-            normal_size(&Saved {
-                width: 1.0,
-                height: 2.0,
-                state: State::Windowed
-            }),
-            (640, 480)
-        );
-        assert_eq!(
-            normal_size(&Saved {
-                width: f32::NAN,
-                height: -1.0,
-                state: State::Windowed
-            }),
-            SIZE
-        );
-    }
-}

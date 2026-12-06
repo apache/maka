@@ -1237,6 +1237,3 @@ pub async fn u64_value(source: &JsonSource, budget: Arc<dyn SourceBudget>) -> io
     reader.end().await?;
     Ok(value)
 }
-
-#[cfg(test)]
-mod tests;

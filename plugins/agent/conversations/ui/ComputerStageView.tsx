@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, effect, signal, untracked, View } from 'nsh';
-import { currentWindow } from 'nsh/desktop';
+import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { LiveImage } from 'maka/host';
 import { ComputerStage } from './ComputerStage';
 import {
@@ -102,8 +102,9 @@ export function ComputerStageView(props: {
   viewport: { width: number; height: number };
   report(reason: unknown): void;
 }) {
-  const parent = currentWindow();
+  const parent = desktopAvailable ? currentWindow() : null;
   const visible = computed(() => {
+    if (!parent) return props.visible();
     const state = parent.state();
     return props.visible() && state !== null && state.visible && !state.minimized;
   });
@@ -153,7 +154,7 @@ export function ComputerStageView(props: {
                     }}
                     frameError={(id) => failures().get(id) ?? live.errors().get(id)}
                     onPresent={(target) => {
-                      if (!live.canPresent(target)) return;
+                      if (!parent || !live.canPresent(target)) return;
                       const state = parent.state();
                       const content = state?.contentBounds;
                       const area = !state?.nativeContentBounds

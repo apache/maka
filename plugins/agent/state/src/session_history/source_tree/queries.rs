@@ -45,7 +45,6 @@ pub(crate) const TRANSCRIPT_CELL_SQL: &str = " AND (h.kind <> 'cell' OR (h.tool_
             JOIN contents b ON b.id=f.body_content_id WHERE f.sequence=h.sequence)
             IN ('child_rejected','child_result_recorded','local_child_returned','child_observed'))))";
 
-// Activity openings hidden by the folded scan must also count in the summary.
 const ACTIVITY_ORIGIN_SQL: &str = "coalesce(json_extract(d.origin_json,'$.kind'),'') IN
     ('session','session_completion','automation','bot_worker','discovery_report','discovery')";
 

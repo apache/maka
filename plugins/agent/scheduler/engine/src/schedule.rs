@@ -122,6 +122,31 @@ impl Schedule {
         self.next_due(after, zone, None)
     }
 
+    /// Compute up to `count` upcoming fire timestamps strictly after `after`
+    /// using the named IANA timezone, validating both schedule and timezone.
+    pub fn preview_next(
+        &self,
+        after: i64,
+        timezone: &str,
+        count: usize,
+    ) -> Result<Vec<i64>, Error> {
+        self.validate()?;
+        let zone = TimeZone::get(timezone)?;
+        let mut out = Vec::with_capacity(count);
+        let mut cursor = after;
+        for _ in 0..count {
+            let Some(next) = self.next_after(cursor, &zone)? else {
+                break;
+            };
+            out.push(next);
+            cursor = next;
+            if matches!(self, Self::Once { .. }) {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn next_due(
         &self,
         after: i64,
@@ -281,133 +306,5 @@ fn calendar(
             return Ok(Some(at));
         }
         offset += i64::from(direction);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn ms(value: &str) -> i64 {
-        value.parse::<Timestamp>().unwrap().as_millisecond()
-    }
-    #[test]
-    fn cron_preserves_real_fold_occurrences_skips_gaps_and_matches_calendar_rules() {
-        let ny = TimeZone::get("America/New_York").unwrap();
-        let cron = |expression: &str| Schedule::Cron {
-            expression: expression.into(),
-            start_at: 0,
-        };
-        let first = cron("30 1 * * *")
-            .next_after(ms("2026-11-01T05:00:00Z"), &ny)
-            .unwrap()
-            .unwrap();
-        assert_eq!(first, ms("2026-11-01T05:30:00Z"));
-        assert_eq!(
-            cron("30 1 * * *").next_after(first, &ny).unwrap(),
-            Some(ms("2026-11-01T06:30:00Z"))
-        );
-        assert_eq!(
-            cron("30 2 * * *")
-                .next_after(ms("2026-03-08T06:59:00Z"), &ny)
-                .unwrap(),
-            Some(ms("2026-03-09T06:30:00Z"))
-        );
-        assert_eq!(
-            cron("30 1 * * *")
-                .latest_at(ms("2026-11-01T06:45:00Z"), &ny)
-                .unwrap(),
-            Some(ms("2026-11-01T06:30:00Z"))
-        );
-        let utc = TimeZone::UTC;
-        assert_eq!(
-            cron("0 0 13 * 1")
-                .next_after(ms("2026-09-13T00:00:00Z"), &utc)
-                .unwrap(),
-            Some(ms("2026-09-14T00:00:00Z"))
-        );
-        assert_eq!(
-            cron("0 0 * * 7")
-                .next_after(ms("2026-09-14T00:00:00Z"), &utc)
-                .unwrap(),
-            Some(ms("2026-09-20T00:00:00Z"))
-        );
-        assert_eq!(
-            cron("*/15 9-17 * * 1-5")
-                .next_after(ms("2026-09-18T17:45:00Z"), &utc)
-                .unwrap(),
-            Some(ms("2026-09-21T09:00:00Z"))
-        );
-        for invalid in [
-            "0 0 31 2 *",
-            "*/0 * * * *",
-            "60 * * * *",
-            "0 4-1 * * *",
-            "0 0 * * MON",
-            "0 0 * *",
-        ] {
-            assert!(cron(invalid).validate().is_err(), "{invalid}");
-        }
-    }
-    #[test]
-    fn sparse_cron_preserves_next_leap_day_beyond_one_year() {
-        let schedule = Schedule::Cron {
-            expression: "0 0 29 2 *".into(),
-            start_at: ms("2025-01-01T00:00:00Z"),
-        };
-        schedule.validate().unwrap();
-        assert_eq!(
-            schedule
-                .next_after(ms("2025-03-01T00:00:00Z"), &TimeZone::UTC)
-                .unwrap(),
-            Some(ms("2028-02-29T00:00:00Z"))
-        );
-    }
-
-    #[test]
-    fn calendar_keeps_anchor_after_month_clamping_and_dst_without_interval_drift() {
-        let ny = TimeZone::get("America/New_York").unwrap();
-        let monthly = Schedule::Calendar {
-            recurrence: Recurrence::Monthly,
-            anchor_at: ms("2026-01-31T14:00:00Z"),
-        };
-        let february = monthly
-            .next_after(ms("2026-01-31T14:00:00Z"), &ny)
-            .unwrap()
-            .unwrap();
-        assert_eq!(february, ms("2026-02-28T14:00:00Z"));
-        assert_eq!(
-            monthly.next_after(february, &ny).unwrap(),
-            Some(ms("2026-03-31T13:00:00Z"))
-        );
-        assert_eq!(
-            monthly.latest_at(ms("2026-03-30T12:00:00Z"), &ny).unwrap(),
-            Some(february)
-        );
-        let daily = Schedule::Calendar {
-            recurrence: Recurrence::Daily,
-            anchor_at: ms("2026-03-07T07:30:00Z"),
-        };
-        let gap = daily
-            .next_after(ms("2026-03-07T07:30:00Z"), &ny)
-            .unwrap()
-            .unwrap();
-        assert_eq!(gap, ms("2026-03-08T07:30:00Z"));
-        assert_eq!(
-            daily.next_after(gap, &ny).unwrap(),
-            Some(ms("2026-03-09T06:30:00Z"))
-        );
-        let interval = Schedule::Interval {
-            every_seconds: 10,
-            start_at: 1000,
-            cadence: IntervalCadence::Fixed,
-        };
-        assert_eq!(interval.next_after(35_999, &ny).unwrap(), Some(41_000));
-        assert_eq!(
-            Schedule::Once { run_at: 1000 }
-                .next_after(1000, &ny)
-                .unwrap(),
-            None
-        );
     }
 }

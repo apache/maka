@@ -71,7 +71,7 @@ impl Component for Picker {
         let (items, render) = (props.items, props.render_item);
         view().max_h(px(300.0)).child(
             scroll().flex_shrink(1.0).min_h(px(0.0)).child(
-                virtual_list(
+                list(
                     move || items.with(Vec::len),
                     move |at| {
                         view().child(dynamic(move || -> Option<Rendered> {

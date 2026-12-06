@@ -255,7 +255,7 @@ See [Accessibility](../docs/accessibility.md) for labels, roles and announcement
 | Return | Chooses the highlighted item (`onSelect`). |
 | Escape | Clears the query; with an empty query, reports `onCancel`. |
 | Home, End | Without a search field: the first or the last item (in the field they move its caret). |
-| Space, letters, digits | Without a search field: Space chooses, letters and digits highlight by typeahead. |
+| Space, letters, digits | Without a search field: Space chooses, letters and digits highlight by typeahead; while letters are being typed, Space goes on them. |
 
 ## Platform notes
 

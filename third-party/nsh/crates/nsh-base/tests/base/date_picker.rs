@@ -54,6 +54,8 @@ struct HarnessProps {
     /// Descriptions without a class of their own (`presetDescriptionClass`),
     /// in the text styles of their button's.
     plain_description: bool,
+    /// The clear button and Delete / Backspace on the trigger clear.
+    cleanable: bool,
 }
 
 fn props() -> HarnessProps {
@@ -66,6 +68,7 @@ fn props() -> HarnessProps {
         apply: false,
         refuse_press_outside: false,
         plain_description: false,
+        cleanable: true,
     }
 }
 
@@ -113,7 +116,7 @@ fn Harness(props: HarnessProps) -> impl IntoElement {
     let mut el = date_picker()
         .range(props.range)
         .accessibility_label("Due")
-        .cleanable(true)
+        .cleanable(props.cleanable)
         .clear_button(text("Clear"))
         .clear_button_accessibility_label("Clear the date")
         .time_label(text("Time"))
@@ -831,6 +834,29 @@ fn the_clear_button_and_delete_clear_the_value() {
 }
 
 #[test]
+fn without_cleanable_delete_and_backspace_keep_the_value() {
+    let mut app = start(HarnessProps {
+        cleanable: false,
+        ..props()
+    });
+    app.open();
+    app.press("label:2026-10-14").unwrap();
+    app.closed();
+    assert!(!app.shows("Clear"), "no clear button");
+    app.press_key("tab").unwrap();
+    let before = app.log();
+    app.press_key("delete").unwrap();
+    app.press_key("backspace").unwrap();
+    app.settle();
+    assert_eq!(
+        app.log(),
+        before,
+        "the keys cleared a value that is not cleanable"
+    );
+    assert!(before.contains("2026-10-14"), "{before}");
+}
+
+#[test]
 fn return_opens_on_the_days_and_escape_closes() {
     let mut app = start(props());
     app.press_key("tab").unwrap();
@@ -1120,4 +1146,40 @@ fn a_terminals_date_picker_shows_its_clear_and_arrow_at_its_band_s_end() {
         3.0 * 8.0,
         "× three Cells before ▾\n{bounds}"
     );
+}
+
+/// A date picker the app describes by its help line.
+#[component]
+fn DescribedDate() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            date_picker()
+                .test_id("deadline")
+                .accessibility_label("Deadline")
+                .accessibility_described_by(help)
+                .trigger(view().w(px(112.0)).child(text("Pick a day"))),
+        )
+        .child(text("Any weekday.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_trigger() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedDate>())
+    };
+    let mut app = Headless::start(config).unwrap();
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("role:combobox[Deadline]"),
+        Ok(Some(screen.id("text:Any weekday.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("role:combobox[Deadline]"),
+        Ok(Some("Any weekday.".to_owned()))
+    );
+    // The trigger takes the focus: the picker around it is not described.
+    assert_eq!(screen.accessibility_described_by("id:deadline"), Ok(None));
 }

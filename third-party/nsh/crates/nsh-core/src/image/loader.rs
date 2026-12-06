@@ -10,7 +10,9 @@
 //! - **Dedup**: one read per source key in flight; later requests wait on it.
 //! - **Pools**: reads and downloads ([`DOWNLOADS`] at once, [`PER_HOST`] to
 //!   one host) apart from decodes ([`decoders`]), so a slow network never
-//!   holds a decode. Both take the highest [`Priority`] first.
+//!   holds a decode. Both take the highest [`Priority`] first; the read queue
+//!   is bounded ([`MAX_QUEUED`]), and a full one turns away its lowest
+//!   priority.
 //! - **Cancellation**: dropping a [`Ticket`] stops waiting; a load nobody
 //!   waits for any more is dropped from its queue, or stops between two
 //!   chunks of its download.
@@ -28,7 +30,7 @@
 //!   size, an SVG parsed again or `Image.getSize` reads nothing again. An
 //!   entry over a quarter of it is not kept.
 //!
-//! [`super::Images`] adds the decoded images (L4, [`super::MemoryCache`]) on top.
+//! [`Images`] adds the decoded images (L4, [`super::memory`]) on top.
 //!
 //! Callbacks run on the pools' threads: a backend hands their results to
 //! its main thread.
@@ -53,7 +55,10 @@ pub const DOWNLOADS: usize = 6;
 /// Downloads to one host at once.
 pub const PER_HOST: usize = 4;
 
-/// The largest HTTP response body read.
+/// Reads waiting at most: past it, the lowest priority is turned away.
+pub const MAX_QUEUED: usize = 512;
+
+/// The largest response or file read.
 pub const MAX_BYTES: u64 = 64 << 20;
 
 /// How long a request may take, start to end.
@@ -82,18 +87,9 @@ pub fn decoders() -> usize {
     cores.saturating_sub(1).clamp(1, 4)
 }
 
-/// Where a surface's bundled (`asset:/…`) files are.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub enum AssetBase {
-    /// Served over HTTP (the dev server): `http://host:port/assets/`.
-    Http(String),
-    /// A directory on disk.
-    Directory(PathBuf),
-    /// Directories on disk, looked in in order: a file is the first
-    /// directory's that has it (the app's own files, then an embedding
-    /// app's, say).
-    Directories(Vec<PathBuf>),
-}
+/// Of every target ([in `image`](super::AssetBase)); its files are read
+/// here.
+pub use super::AssetBase;
 
 impl AssetBase {
     /// The file of `path` (relative, `/`-separated) on disk: in the first
@@ -127,28 +123,28 @@ impl AssetBase {
         dirs.iter()
             .any(|dir| path.starts_with(crate::access::lexical(dir)))
     }
-}
 
-type AssetReader = dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync;
-
-/// Reads an `asset:/…` URI for [`Context::read_asset`]: blocking.
-/// Clones share its identity; a new reader has its own cache entries.
-#[derive(Clone)]
-pub struct ReadAsset {
-    id: u64,
-    read: Arc<AssetReader>,
-}
-
-impl ReadAsset {
-    /// Creates a reader with its own cache identity.
-    pub fn new(read: impl Fn(&str) -> Result<Vec<u8>, String> + Send + Sync + 'static) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self {
-            id: NEXT.fetch_add(1, Ordering::Relaxed),
-            read: Arc::new(read),
-        }
+    /// Whether `file`, a path [`file`](Self::file) gave, is one of the
+    /// files of its directories with the links of both resolved: a link
+    /// inside the directories that leads out of them is not (a directory
+    /// reached through a link still holds its own). `false` over HTTP, and
+    /// for what cannot be resolved.
+    pub(crate) fn confines(&self, file: &std::path::Path) -> bool {
+        let dirs = match self {
+            AssetBase::Http(_) => return false,
+            AssetBase::Directory(dir) => std::slice::from_ref(dir),
+            AssetBase::Directories(dirs) => dirs.as_slice(),
+        };
+        let Ok(file) = crate::access::canonicalize(file) else {
+            return false;
+        };
+        dirs.iter()
+            .any(|dir| crate::access::canonicalize(dir).is_ok_and(|dir| file.starts_with(dir)))
     }
 }
+
+/// Reads an `asset:/…` URI (the engine's [`Context::read_asset`]): blocking.
+pub type ReadAsset = Arc<dyn Fn(&str) -> Result<Vec<u8>, String> + Send + Sync>;
 
 /// What a surface's loads go through.
 #[derive(Clone, Default)]
@@ -313,9 +309,9 @@ impl Location {
             Location::Url(url) => url.clone(),
             Location::File(path) => format!("file://{}", path.display()),
             Location::Data(uri) => uri.clone(),
-            Location::Memory(uri, _) => format!("inline:{uri}"),
+            Location::Memory(uri, _) => uri.to_string(),
             // An engine's reader resolves for that engine's app alone.
-            Location::Asset(uri, read) => format!("{uri}#{}", read.id),
+            Location::Asset(uri, read) => format!("{uri}#{:p}", Arc::as_ptr(read)),
         }
     }
 
@@ -597,6 +593,11 @@ impl Loader {
             job.waiters.push(waiter);
             job.reprioritize();
         } else {
+            let Some(turned_away) = self.make_room(&mut reads, priority) else {
+                drop(reads);
+                (waiter.done)(Err("too many images are loading".into()));
+                return Ticket::done();
+            };
             let seq = self.seq.fetch_add(1, Ordering::Relaxed);
             reads.jobs.insert(
                 key.clone(),
@@ -612,11 +613,33 @@ impl Loader {
                 },
             );
             drop(reads);
+            for waiter in turned_away {
+                (waiter.done)(Err("too many images are loading".into()));
+            }
             self.ready.notify_all();
             return self.read_ticket(key, id);
         }
         drop(reads);
         self.read_ticket(key, id)
+    }
+
+    /// Makes room in the queue for a read of `priority`: turns away the
+    /// newest waiting read of a lower priority when it is full. `None`: the
+    /// new read is the one turned away.
+    fn make_room(&self, reads: &mut Reads, priority: Priority) -> Option<Vec<ReadWaiter>> {
+        let queued = reads.jobs.values().filter(|j| !j.running).count();
+        if queued < MAX_QUEUED {
+            return Some(Vec::new());
+        }
+        let lowest = reads
+            .jobs
+            .iter()
+            .filter(|(_, j)| !j.running && j.priority < priority)
+            .min_by_key(|(_, j)| (j.priority, Reverse(j.seq)))
+            .map(|(k, _)| k.clone())?;
+        let job = reads.jobs.remove(&lowest)?;
+        job.cancelled.store(true, Ordering::Relaxed);
+        Some(job.waiters)
     }
 
     fn read_ticket(&'static self, key: String, id: u64) -> Ticket {
@@ -870,7 +893,7 @@ fn read(
         }
         Location::Data(uri) => super::decode_data_uri(uri).map(|(_, bytes)| bytes.into()),
         Location::Memory(_, data) => Ok(data.clone()),
-        Location::Asset(uri, read) => (read.read)(uri).map(ImageData::from),
+        Location::Asset(uri, read) => read(uri).map(ImageData::from),
         Location::Url(url) => {
             fetch(url, context, cancelled, progress).map_err(|e| format!("{url}: {e}"))
         }
@@ -894,13 +917,18 @@ fn read_file(
     files: &crate::access::MediaFiles,
 ) -> Result<ImageData, String> {
     use std::io::Read;
-    let mut file = match files.open(path) {
+    let file = match files.open(path) {
         Some(file) => file,
         None => std::fs::File::open(path),
     }
     .map_err(|e| e.to_string())?;
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_BYTES {
+        return Err(format!("larger than {MAX_BYTES} bytes"));
+    }
     Ok(bytes.into())
 }
 

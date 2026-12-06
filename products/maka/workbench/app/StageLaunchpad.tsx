@@ -18,8 +18,17 @@
  */
 
 import { cleanup, computed, effect, Scroll, signal, Text, View } from 'nsh';
-import { Button, Input } from 'nsh/base';
-import type { AgentFileEntry, WorkspacePath } from '../../../../packages/plugin-sdk/src/index.js';
+import { Input } from 'nsh/base';
+import type {
+  AgentFileEntry,
+  StageRoute,
+  StageSearchItem,
+  UiContributionRef,
+  UiRuntime,
+  WorkspacePath,
+} from '../../../../packages/plugin-sdk/src/index.js';
+import type { JSX } from 'nsh';
+import { displayText } from './locale';
 import type { WorkspacePullRequestTarget } from '../../../../packages/plugin-sdk/src/workspace-view.js';
 import { useHost } from './host';
 import { Icon } from './Icon';
@@ -34,12 +43,15 @@ import {
   type ReviewStore,
 } from './reviewState';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
-  quietActiveStyle,
+  layered,
   quietFocusStyle,
   radius,
+  sheetStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -58,6 +70,10 @@ export function StageLaunchpad(props: {
   openFiles(): void;
   openFile(target: WorkspaceFileTarget): void;
   openPullRequest(target: Omit<WorkspacePullRequestTarget, 'sessionId'>): void;
+  runtime?: UiRuntime<JSX.Element> | null;
+  directory?: () => string | undefined;
+  openPluginStage?(contribution: UiContributionRef, options?: { freshTab?: boolean }): void;
+  openStageRoute?(route: StageRoute): void;
 }) {
   const host = useHost();
   const query = signal('');
@@ -66,6 +82,7 @@ export function StageLaunchpad(props: {
   const githubRepo = signal<GitHubRepoRef | null>(null);
   const pulls = signal<GitHubPullSummary[]>([]);
   const fileResults = signal<AgentFileEntry[]>([]);
+  const stageResults = signal<readonly StageSearchItem[]>([]);
   let searchInput: { focus(): void } | null = null;
   let alive = true;
   let searchSeq = 0;
@@ -122,7 +139,25 @@ export function StageLaunchpad(props: {
     const seq = ++searchSeq;
     if (!q || /^#?\d+$/.test(q)) {
       fileResults.set([]);
+      stageResults.set([]);
       return;
+    }
+    const rt = props.runtime;
+    if (rt) {
+      const stages = rt.stages();
+      const workspaceDirectory = props.directory?.();
+      void Promise.all(
+        stages.map((item) =>
+          rt
+            .searchStage(item, q, { sessionId: sid, workspaceDirectory })
+            .catch(() => [] as readonly StageSearchItem[]),
+        ),
+      ).then((batches) => {
+        if (!alive || seq !== searchSeq) return;
+        stageResults.set(batches.flat().slice(0, 8));
+      });
+    } else {
+      stageResults.set([]);
     }
     void (async () => {
       let sub: Awaited<ReturnType<typeof host.subscribe>> | null = null;
@@ -203,6 +238,11 @@ export function StageLaunchpad(props: {
       props.openChanges(firstWt.isCurrent ? null : firstWt.path);
       return;
     }
+    const firstStage = stageResults()[0];
+    if (firstStage && props.openStageRoute) {
+      props.openStageRoute(firstStage.route);
+      return;
+    }
     const firstFile = fileResults()[0];
     if (firstFile) {
       openFileEntry(firstFile.path);
@@ -221,32 +261,83 @@ export function StageLaunchpad(props: {
 
   const worktrees = (): readonly GitWorktreeEntry[] => revisions()?.worktrees ?? [];
 
-  const newCards = () => [
-    {
-      id: 'terminal',
-      icon: 'terminal' as const,
-      label: tr('Terminal'),
-      action: props.openTerminals,
-    },
-    {
-      id: 'agent-terminals',
-      icon: 'app' as const,
-      label: tr('Agent terminals'),
-      action: props.openAgentTerminals,
-    },
-    {
-      id: 'changes',
-      icon: 'diff' as const,
-      label: tr('Changes'),
-      action: () => props.openChanges(),
-    },
-    {
-      id: 'files',
-      icon: 'folder' as const,
-      label: tr('Files'),
-      action: props.openFiles,
-    },
-  ];
+  const resolveStageCardIcon = (name?: string | null): Parameters<typeof Icon>[0]['name'] => {
+    switch (name) {
+      case 'note':
+      case 'book':
+      case 'file':
+      case 'folder':
+      case 'diff':
+      case 'terminal':
+      case 'code':
+      case 'markdown':
+      case 'image':
+      case 'globe':
+      case 'app':
+      case 'pullRequest':
+      case 'search':
+      case 'edit':
+        return name;
+      default:
+        return 'app';
+    }
+  };
+
+  const newCards = () => {
+    const declared = (props.runtime?.stages() ?? [])
+      .filter((item) => item.declaration.kind === 'stage' && item.declaration.launchpad)
+      .slice()
+      .sort((a, b) => {
+        const ao = a.declaration.kind === 'stage' ? (a.declaration.order ?? 100) : 100;
+        const bo = b.declaration.kind === 'stage' ? (b.declaration.order ?? 100) : 100;
+        return ao - bo;
+      });
+    if (declared.length > 0) {
+      return declared.map((item) => {
+        const label =
+          item.instance.package?.id === 'maka.agent.workspace-files' && item.id === 'terminals'
+            ? tr('Terminal')
+            : item.instance.package?.id === 'maka.agent.workspace-files' &&
+                item.id === 'agent-terminals'
+              ? tr('Agent terminals')
+              : item.declaration.kind === 'stage'
+                ? displayText(item.declaration.title)
+                : item.id;
+        return {
+          id: `stage:${item.key}`,
+          icon: resolveStageCardIcon(
+            item.declaration.kind === 'stage' ? item.declaration.icon : null,
+          ),
+          label,
+          action: () =>
+            props.openPluginStage?.(item, {
+              freshTab: item.declaration.kind === 'stage' && !item.declaration.singleton,
+            }),
+        };
+      });
+    }
+    return [
+      {
+        id: 'terminal',
+        icon: 'terminal' as const,
+        label: tr('Terminal'),
+        action: props.openTerminals,
+      },
+      {
+        id: 'agent-terminals',
+        icon: 'app' as const,
+        label: tr('Agent terminals'),
+        action: props.openAgentTerminals,
+      },
+      {
+        id: 'changes',
+        icon: 'diff' as const,
+        label: tr('Changes'),
+        action: () => props.openChanges(),
+      },
+      { id: 'files', icon: 'folder' as const, label: tr('Files'), action: props.openFiles },
+    ];
+  };
 
   const hasSuggestions = () => pulls().length > 0 || worktrees().length > 1;
 
@@ -320,7 +411,6 @@ export function StageLaunchpad(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
                 <Icon name="close" size={12} color={C.muted} />
@@ -332,7 +422,8 @@ export function StageLaunchpad(props: {
           <If
             when={
               query().trim().length > 0 &&
-              (parsedPrNumber() !== null ||
+              (stageResults().length > 0 ||
+                parsedPrNumber() !== null ||
                 matchingPulls().length > 0 ||
                 matchingWorktrees().length > 0 ||
                 fileResults().length > 0)
@@ -340,12 +431,49 @@ export function StageLaunchpad(props: {
           >
             <View
               style={{
-                borderRadius: radius(12),
-                backgroundColor: C.card,
+                ...sheetStyle(12),
                 padding: 4,
                 gap: 2,
               }}
             >
+              <Each of={stageResults()} key={(item) => `stage-q:${item.id}`}>
+                {(item) => (
+                  <Button
+                    accessibilityLabel={item().title}
+                    onPress={() => props.openStageRoute?.(item().route)}
+                    style={{
+                      minHeight: 32,
+                      paddingHorizontal: 8,
+                      borderRadius: radius(8),
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      gap: 8,
+                    }}
+                    focusStyle={quietFocusStyle()}
+                  >
+                    <Icon name={resolveStageCardIcon(item().icon)} size={14} color={C.accentText} />
+                    <Text
+                      style={[
+                        { ...captionTextStyle, color: C.text, flex: 1, minWidth: 0 },
+                        { numberOfLines: 1 },
+                      ]}
+                    >
+                      {item().title}
+                    </Text>
+                    <If when={Boolean(item().detail)}>
+                      <Text
+                        style={[
+                          { ...menuDetailTextStyle, color: C.muted, maxWidth: 180 },
+                          { numberOfLines: 1 },
+                        ]}
+                      >
+                        {item().detail!}
+                      </Text>
+                    </If>
+                  </Button>
+                )}
+              </Each>
+
               <If
                 when={
                   parsedPrNumber() !== null &&
@@ -369,7 +497,6 @@ export function StageLaunchpad(props: {
                     alignItems: 'center',
                     gap: 8,
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="pullRequest" size={14} color={C.accentText} />
@@ -399,7 +526,6 @@ export function StageLaunchpad(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon
@@ -436,7 +562,6 @@ export function StageLaunchpad(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
                     focusStyle={quietFocusStyle()}
                   >
                     <Icon name="gitBranch" size={14} color={C.secondary} />
@@ -478,7 +603,6 @@ export function StageLaunchpad(props: {
                         alignItems: 'center',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="file" size={14} color={C.muted} />
@@ -526,13 +650,12 @@ export function StageLaunchpad(props: {
                     flexGrow: 1,
                     height: 76,
                     padding: 12,
-                    borderRadius: radius(12),
-                    backgroundColor: C.card,
+                    ...sheetStyle(12),
                     justifyContent: 'space-between',
                     alignItems: 'flex-start',
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
-                  activeStyle={quietActiveStyle()}
+                  hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
+                  activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name={card().icon} size={16} color={C.secondary} />
@@ -570,14 +693,13 @@ export function StageLaunchpad(props: {
                       flexGrow: 1,
                       minHeight: 76,
                       padding: 12,
-                      borderRadius: radius(12),
-                      backgroundColor: C.card,
+                      ...sheetStyle(12),
                       justifyContent: 'space-between',
                       alignItems: 'flex-start',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
-                    activeStyle={quietActiveStyle()}
+                    hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
+                    activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                     focusStyle={quietFocusStyle()}
                   >
                     <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
@@ -616,14 +738,13 @@ export function StageLaunchpad(props: {
                         flexGrow: 1,
                         minHeight: 76,
                         padding: 12,
-                        borderRadius: radius(12),
-                        backgroundColor: C.card,
+                        ...sheetStyle(12),
                         justifyContent: 'space-between',
                         alignItems: 'flex-start',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      activeStyle={quietActiveStyle()}
+                      hoverStyle={{ backgroundColor: layered(C.sheet, 'hover') }}
+                      activeStyle={{ backgroundColor: layered(C.sheet, 'press') }}
                       focusStyle={quietFocusStyle()}
                     >
                       <View

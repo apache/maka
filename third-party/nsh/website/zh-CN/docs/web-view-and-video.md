@@ -306,8 +306,8 @@ web_view("https://example.com")
 ### 应用提供的资源
 
 页面可以从应用自己的 URL scheme 加载应用持有的字节（内存或磁盘中的图片、邮件的附件）。`url_scheme` 指定 scheme
-和应答其请求的 Rust 函数；页面像引用其他 URL 一样引用它的 URL（`<img src="app-image:42">`、
-`fetch("app-image:42")`），网页引擎像加载任何子资源一样加载它们：字节原样传给页面，不经过页面的脚本。几十 MB
+和应答其请求的 Rust 函数；页面像引用其他 URL 一样引用它的 URL（`<img src="app-image://img/42">`、
+`fetch("app-image://img/42")`），网页引擎像加载任何子资源一样加载它们：字节原样传给页面，不经过页面的脚本。几十 MB
 的图片也能以读文件的速度加载。
 
 ```rust
@@ -335,7 +335,19 @@ web_view_html(html, None).url_scheme("app-image", serve).flex_1()
 
 scheme 以字母开头，后接字母、数字、`+`、`-` 或 `.`，且不能是 Web 或系统的 scheme（`http`、`https`、`file`、
 `data`、`blob`、`about` 等）。多个 scheme 就调用多次。与 `incognito` 一样，scheme 在创建网页视图时读取。iOS、
-macOS 和 Linux 提供它们（WebKit 的 `WKURLSchemeHandler` 和 `webkit_web_context_register_uri_scheme`）。
+macOS、Linux 和 Windows 提供它们（WebKit 的 `WKURLSchemeHandler`、`webkit_web_context_register_uri_scheme` 和
+WebView2 的自定义 scheme 注册）。
+
+URL 请写成 `scheme://host/path` 的形式（`app-image://img/42`）：所有平台都把这种 URL 原样交给处理函数。Windows
+像读取 `https` URL 一样读取 scheme 的 URL，页面才能 `fetch` 它们；因此在 Windows 上 `app-image:42` 到达处理函数时是
+`app-image://42/`，第一段成为主机名并转为小写。
+
+在 Windows 上，WebView2 在应用最先创建网页视图时为应用的所有网页视图一次性注册 scheme：同一页面上的网页视图一起
+注册各自的 scheme，之后创建的网页视图带来的新 scheme 不会被注册，日志中会有警告：页面仍能把它的 URL 当作图片
+加载，但不能 `fetch` 它，也不能用 `XMLHttpRequest` 读取它。提供多个 scheme 的应用应把它们交给最先显示的网页视图。在那里，失败的请求应答 HTTP 404（图片的 `error` 事件；`fetch` 得到一个 `ok` 为 false 的响应）；
+从 HTML 加载且没有 base URL 的页面可以加载该 scheme 的图片，但不能 `fetch` 它，也不能用 `XMLHttpRequest`
+读取它，因为 WebView2 不放行来自该页面不透明来源、带 `Origin` 头的请求；页面的脚本需要读取 scheme 时，请给页面
+一个 base URL。
 
 ### 已登录的页面：请求头
 
@@ -396,7 +408,7 @@ fn search(web: &ElementRef) {
 
 可信输入带有用户激活（它可以打开窗口、写入剪贴板、打开系统的文件面板，或按下页面的确认按钮），所以它是一项单独的能力：应用需要在 `nsh.json` 的 `capabilities` 中声明 `"webview": { "input": true }`（见 [`webview`](./sandbox-and-capabilities.md#webview)），没有声明任何能力的应用也一样，否则核心会丢弃这次调用。
 
-和点击一样，`sendInput` 会把键盘焦点交给网页视图，应用自己的 `Input` 随之失去焦点。页面按自己的节奏处理输入：点击的事件在下一次调用开始时可能仍在途中，所以点击后先等它生效（大约一帧）再输入。目前由 macOS 投递这些输入，其他平台暂时忽略。
+和点击一样，`sendInput` 会把键盘焦点交给网页视图，应用自己的 `Input` 随之失去焦点。页面按自己的节奏处理输入：点击的事件在下一次调用开始时可能仍在途中，所以点击后先等它生效（大约一帧）再输入。目前由 macOS 和 Windows 投递这些输入。Windows 上点击走 WebView2 自身的鼠标输入，文本和按键走浏览器的按键通道，`KeyboardEvent.code` 按美式键盘布局命名（美式键盘打不出的字符为空）。Linux（WebKitGTK 无法在不移动系统指针的前提下给页面可信输入）、iOS 和 Android 暂时忽略。
 
 在提供依赖它的功能之前，先确认它在当前环境下可用：`web_input_available()`（`WebView.inputAvailable()`）只有在平台会投递输入、并且应用拥有 `webview.input` 授权时才得到 `true`；在忽略这个调用的平台上，或者应用没有这项授权时，结果都是 `false`。
 

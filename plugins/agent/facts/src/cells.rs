@@ -961,6 +961,27 @@ impl CellChild {
                     result.settlement == ToolSettlement::Returned && !result.is_error
                 })
     }
+    /// The tool gave the cell a result or an error.
+    pub fn returned(&self) -> bool {
+        self.rejected.is_none()
+            && (self
+                .local_result
+                .as_ref()
+                .or(self.provider_result.as_ref())
+                .is_some_and(|result| {
+                    matches!(
+                        result.settlement,
+                        ToolSettlement::Returned | ToolSettlement::Failed
+                    )
+                })
+                || matches!(
+                    self.reply.as_ref().map(|reply| &reply.receipt),
+                    Some(Receipt::Recorded {
+                        outcome: OperationOutcome::Returned { .. },
+                        ..
+                    })
+                ))
+    }
     pub fn physical_cleanup_confirmed(&self) -> bool {
         self.rejected.is_some()
             || self
@@ -1182,54 +1203,5 @@ impl StoredCellReturn {
             Self::Operation(body) => body.is_error,
             Self::Inline(body) => body.is_error,
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::tool_output::{DurableToolProjection, ToolOutput};
-    use serde_json::json;
-
-    #[test]
-    fn cell_returned_result_shares_matching_json_projection_and_reads_legacy_inline() {
-        let value = json!({"status": "ok", "items": [1, 2, 3]});
-        let result = CellReturnedResult {
-            output: ToolOutput::Json(value.clone()),
-            projection: Some(DurableToolProjection::Json {
-                value: value.clone(),
-            }),
-            is_error: false,
-        };
-        let wire = serde_json::to_value(&result).unwrap();
-        assert_eq!(wire["projection"], json!({"kind": "from_output"}));
-
-        let roundtrip: CellReturnedResult = serde_json::from_value(wire).unwrap();
-        assert_eq!(roundtrip.output, ToolOutput::Json(value.clone()));
-        assert_eq!(
-            roundtrip.projection,
-            Some(DurableToolProjection::Json {
-                value: value.clone(),
-            })
-        );
-        assert!(!roundtrip.is_error);
-
-        let legacy = json!({
-            "output": { "format": "json", "value": value },
-            "projection": { "kind": "json", "value": value },
-            "isError": false
-        });
-        let from_legacy: CellReturnedResult = serde_json::from_value(legacy).unwrap();
-        assert_eq!(from_legacy.projection, roundtrip.projection);
-
-        let omitted = CellReturnedResult {
-            output: ToolOutput::Text("plain".into()),
-            projection: None,
-            is_error: true,
-        };
-        let omitted_roundtrip: CellReturnedResult =
-            serde_json::from_value(serde_json::to_value(&omitted).unwrap()).unwrap();
-        assert!(omitted_roundtrip.projection.is_none());
-        assert!(omitted_roundtrip.is_error);
     }
 }

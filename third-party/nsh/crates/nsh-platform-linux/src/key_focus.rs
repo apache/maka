@@ -51,6 +51,11 @@ thread_local! {
     static TYPE_INTO: RefCell<Option<gtk::Widget>> = const { RefCell::new(None) };
 }
 
+/// Whether a Tab key is moving the focus right now.
+pub(crate) fn tabbing() -> bool {
+    TABBING.get()
+}
+
 /// Lets a view take part in the Tab GTK is moving the focus for
 /// (`GtkWidget::focus`): only stops do, only then.
 pub(crate) fn offer(view: &NshView) {
@@ -66,6 +71,19 @@ pub(crate) fn offer(view: &NshView) {
 /// the focus directly and is not affected.
 pub(crate) fn skips_subtree(view: &NshView) -> bool {
     view.state().props.accessibility.state.disabled
+}
+
+/// Whether `view` turns away a focus traversal GTK starts by itself: with
+/// no Tab behind it and nothing focused in the window, it is the focus GTK
+/// hands to the first focusable widget as the window maps, which would
+/// land on the first text field (its caret blinking and the window
+/// redrawing for it) though no input asked for `autoFocus`.
+pub(crate) fn refuses_traversal(view: &NshView) -> bool {
+    !TABBING.get()
+        && view
+            .root()
+            .and_downcast::<gtk::Window>()
+            .is_some_and(|window| GtkWindowExt::focus(&window).is_none())
 }
 
 /// After [`offer`]: a stop Tab passed over goes back to unfocusable.
@@ -118,14 +136,12 @@ pub(crate) fn focus(view: &NshView) {
 }
 
 /// `blur()` on a view that is not an input, when it has the focus.
-pub(crate) fn blur(view: &NshView) -> bool {
-    if !view.is_focus() {
-        return false;
-    }
-    if let Some(root) = view.root() {
+pub(crate) fn blur(view: &NshView) {
+    if view.is_focus()
+        && let Some(root) = view.root()
+    {
         root.set_focus(None::<&gtk::Widget>);
     }
-    true
 }
 
 /// Follows the focus of the surface's window, and takes the keys of a
@@ -443,6 +459,9 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -462,6 +481,11 @@ pub(crate) fn press(
         if event.is_some_and(|event| crate::keymap::claims(surface, event)) {
             return false;
         }
+        // A key no binding takes may be typed text one takes (a list's
+        // typeahead).
+        if event.is_some_and(|event| crate::keymap::typed(surface, event, repeat)) {
+            return true;
+        }
         if menu_shortcut() {
             return true;
         }
@@ -474,6 +498,9 @@ pub(crate) fn press(
     if let Some(event) = event {
         match crate::keymap::raw(surface, event, repeat) {
             crate::keymap::RawFire::Consumed => return true,
+            crate::keymap::RawFire::None if crate::keymap::typed(surface, event, repeat) => {
+                return true;
+            }
             crate::keymap::RawFire::None | crate::keymap::RawFire::Passed => {}
         }
     }
@@ -1471,7 +1498,7 @@ mod tests {
             assert!(!plain.is_focus());
             focus(&first);
             assert!(first.is_focus());
-            assert!(blur(&first));
+            blur(&first);
             assert!(!first.is_focus());
             window.destroy();
         });
@@ -1533,6 +1560,64 @@ mod tests {
             );
             window.destroy();
         });
+    }
+
+    /// A window that maps with a field (2) and no `autoFocus` focuses
+    /// nothing: GTK's own first focus would put a blinking caret there.
+    /// With `autoFocus` on a second field (3), that one has the focus.
+    #[test]
+    fn a_window_maps_without_focusing_a_field_on_its_own() {
+        for auto_focus in [false, true] {
+            run(move || {
+                let surface = surface();
+                let mut items = Vec::new();
+                for (id, y) in [(2, 0.0), (3, 40.0)] {
+                    items.extend([
+                        MountItem::Create {
+                            id,
+                            kind: ViewKind::Input,
+                        },
+                        MountItem::Insert {
+                            parent: ROOT_ID,
+                            child: id,
+                            before: None,
+                        },
+                        MountItem::Frame {
+                            id,
+                            frame: frame(0.0, y, 100.0, 30.0),
+                        },
+                    ]);
+                }
+                items.push(MountItem::Input {
+                    id: 2,
+                    config: Box::default(),
+                });
+                items.push(MountItem::Input {
+                    id: 3,
+                    config: Box::new(nsh_core::InputConfig {
+                        auto_focus,
+                        ..Default::default()
+                    }),
+                });
+                apply(&surface, &items);
+                let window = show(&surface);
+                let first = view(&surface, 2);
+                let second = view(&surface, 3);
+                assert!(wait_until(|| first.is_mapped() && second.is_mapped()));
+                // Let GTK's first focus, were it to run, settle.
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(200);
+                wait_until(|| std::time::Instant::now() >= until);
+                let focus = GtkWindowExt::focus(&window);
+                let in_first = focus.as_ref().is_some_and(|f| f.is_ancestor(&first));
+                let in_second = focus.as_ref().is_some_and(|f| f.is_ancestor(&second));
+                window.destroy();
+                assert!(
+                    !in_first,
+                    "auto_focus={auto_focus}: the first field took the focus"
+                );
+                assert_eq!(in_second, auto_focus, "focus={focus:?}");
+            });
+        }
     }
 
     /// `captureKeys="text"` (#2933): a panel (2) holding a stop (3) and a

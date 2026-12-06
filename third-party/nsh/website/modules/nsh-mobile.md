@@ -54,7 +54,7 @@ is `true` while [`AppSettings.available()`](#appsettings) is `false`.
 
 A tab bar switches between the top-level sections of an app: records and stats, inbox and settings. `TabBar` is the
 system's own bar, so it looks and behaves as the system's apps do: `UITabBar` on iOS and iPadOS (Liquid Glass and its
-selection on iOS 26), Material 3's navigation bar on Android, in the system's colors, light and dark. The app gives the
+selection on iOS 26), Material 3 Expressive's navigation bar on Android, light and dark. The app gives the
 tabs (`items`), says which one is selected (`selectedIndex`), hears the user's choice (`onChange`), places the bar with
 its `class` and `style`, and shows the selected section's content itself. For tabs inside a page, and on every
 platform, use `nsh/base`'s [Tabs](../elements/tabs.md).
@@ -135,7 +135,7 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 | `items` | `.items(..)` | `TabBarItem[]` | `[]` | The tabs, in order. |
 | `selectedIndex` | `.selected_index(..)` | `number` | `0` | The selected tab, by index; an index past the tabs selects none. |
 | `hidden` | `.hidden(..)` | `boolean` | `false` | iOS and Android: hides the bar without a transition. The app owns this value across pushes and pops; on iOS it shows when both this prop and the visible stack’s `hidesBottomBarWhenPushed` request are false. Out of sight, it takes no touches. |
-| `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Where the bar is: its position and size. Its look is the system's, with the selected tab in the theme's `primary`. |
+| `class`, `style` | style methods | `string`, `StyleProp<ViewStyle>` | none | Where the bar is: its position and size. Its look is the system's, with the selected tab in the theme's `primary`. On Android a background color (`bg-*`, `backgroundColor`) is the bar's color: give it the color of the page shown, and it changes with it. |
 | `testID` | `.test_id(..)` | `string` | none | Finds the bar in tests and `nsh test --trace`. |
 
 #### TabBarItem
@@ -143,8 +143,37 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 | Field | Rust | Type | Description |
 |---|---|---|---|
 | `title` | `TabBarItem::new(title)` | `string` | The tab's title, which screen readers say. |
-| `icon` | `.icon(name)` | `string` | The tab's icon, by the platform's name for it: an [SF Symbol](https://developer.apple.com/sf-symbols/) on iOS (`"house"`), a drawable of the app on Android (`android/res/drawable/home.xml` next to `nsh.json` is `"home"`, `"android:ic_menu_search"` the system's). `nsh package --target android` compiles `android/res/` into the APK, laid out as a Gradle module's `src/main/res/` (vector drawables, PNGs per density); the `nsh run` development host has only the system's. `platform.select` picks one per platform. |
+| `icon` | `.icon(name)`, `.icon(TabIcon::svg(markup))` | `string \| TabIcon` | The tab's icon. A string is the platform's name for it: an [SF Symbol](https://developer.apple.com/sf-symbols/) on iOS (`"house"`), a drawable of the app on Android (`android/res/drawable/home.xml` next to `nsh.json` is `"home"`, `"android:ic_menu_search"` the system's). `nsh package --target android` compiles `android/res/` into the APK, laid out as a Gradle module's `src/main/res/` (vector drawables, PNGs per density); the `nsh run` development host has only the system's. `platform.select` picks one per platform. `<Icon svg={markup} />` is an SVG document, the same on both platforms (see below); `<Icon symbol="house" />` is the same as `"house"`. |
 | `badge` | `.badge(text)` | `string` | The tab's badge: a text such as `"3"` or `"New"`, or `""` for a badge with no text; left out (the default), none. In the system's badge look; screen readers say it with the tab's title: its text, or for `""` the system's words for a badge with no text (VoiceOver's; on Android the system's "New notification", in the device's language). |
+
+`Icon` describes a tab's icon: a platform symbol (`symbol`) or an SVG document (`svg`). The bar fits an SVG into its icon slot at the display scale (24 pt on iOS, 24 dp on Android) and tints it through its alpha for the tab's selection and appearance, as it does symbols. `Icon` takes no size or color: the bar decides both. It is only a tab's icon and renders nothing elsewhere.
+
+Pass both `svg` and `symbol` to show the named icon while the SVG loads or if it cannot be drawn. Rust uses `TabIcon::svg_with_fallback(markup, symbol)`.
+
+```tsx
+import { Icon, TabBar } from "nsh/mobile";
+
+const library =
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><path d="M4 4h4v16H4zM10 4h4v16h-4zM16 4h4v16h-4z"/></svg>';
+
+<TabBar items={[
+  { title: "Library", icon: <Icon svg={library} /> },
+  { title: "Search", icon: "magnifyingglass" },
+]} />
+```
+
+In Rust, `TabIcon::svg(include_str!("library.svg"))` is an SVG icon, and a name (`.icon("house")`, or `TabIcon::symbol("house")`) a symbol:
+
+```rust
+use nsh_core::mobile::{TabBarItem, TabIcon};
+
+let items = vec![
+    TabBarItem::new("Library").icon(TabIcon::svg(include_str!("library.svg"))),
+    TabBarItem::new("Search").icon("magnifyingglass"),
+];
+```
+
+The bar keeps the drawn SVG icons while the tabs change, so a new badge or title does not draw them again.
 
 ### Events
 
@@ -155,13 +184,19 @@ In Rust, `tab_bar()` makes one, with a setter per prop (`.items(..)`, `.selected
 ### Platform notes
 
 - **iOS and Mac Catalyst**: `UITabBar`, with the system's appearance for the iOS version: the floating Liquid Glass
-  bar and its selection on iOS 26. Icons are SF Symbols. The theme's `primary` is the bar's `tintColor`, the selected
+  bar and its selection on iOS 26. The theme's `primary` is the bar's `tintColor`, the selected
   tab's color; the other tabs keep the system's. A badge is the item's `badgeValue`: a text in full, `""` the
-  system's badge with no text, as large as a one-digit one.
-- **Android**: Material 3's navigation bar, made of the platform's views: an icon in its active indicator over each
-  label, a ripple on press, the system's dynamic colors on Android 12 and later and Material's baseline colors before,
-  light or dark as the app's appearance. At the bottom of the window it reaches under the navigation bar, taller by
-  its inset, as Material's does. Icons are drawables of the app (tinted by the bar). The selected tab's icon and label
+  system's badge with no text, as large as a one-digit one. The bar keeps the system's material; a background color
+  on the element is drawn behind it, as any element's, so a color meant for Android's bar goes under `android:`
+  (`android:bg-…`).
+- **Android**: Material 3 Expressive's short navigation bar (64 dp, taller when a larger text size needs it), made
+  of the platform's views: an icon in its active indicator over each label, a ripple on press, light or dark as the
+  app's appearance. The bar's color is the element's background color (`class`, `style`), which an app sets to the
+  color of the page shown: it changes at once when the page does, light and dark. Without one it is the theme's
+  `background`, then the system's dynamic colors on Android 12 and later and Material's baseline colors before. The
+  bar is always opaque: a translucent color is blended over the one it replaces, and a transparent theme
+  `background` leaves the system's. At the bottom of the window it reaches under the navigation bar, taller by its inset, as Material's does, and the navigation bar shows the tab bar's color
+  with three-button navigation as with gestures. The bar tints both SVGs and drawables using their alpha. The selected tab's icon and label
   take the theme's `primary`, over an active indicator of it at 12% opacity; the other tabs keep the system's. A badge
   is Material 3's: `""` the small badge (a dot) at the icon's corner, a text the large badge from the icon's middle,
   in its error colors, ending in an ellipsis past the active indicator. The large badge holds a short text, a count

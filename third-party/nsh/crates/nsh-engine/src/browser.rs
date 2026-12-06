@@ -106,6 +106,11 @@ pub trait Host {
     fn has_posted(&self) -> bool;
     /// Update the device environment.
     fn set_environment(&self, environment: &Environment);
+    /// Update what the user last gave the surface input with
+    /// (`inputModality()`). A host without that accessor ignores it.
+    fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        let _ = modality;
+    }
     /// Update design tokens.
     fn set_tokens(&self, tokens: Arc<Tokens>);
     /// Update the theme.
@@ -342,6 +347,9 @@ impl Script {
     pub(crate) fn set_fps_enabled(&self, _: bool) {}
     /// Nor its stats: `perfStats()` stays null.
     pub(crate) fn set_perf_stats(&self, _: Option<&nsh_core::platform::PerfStats>) {}
+    pub(crate) fn set_input_modality(&self, modality: nsh_core::platform::InputModality) {
+        self.0.set_input_modality(modality);
+    }
     pub(crate) fn set_tokens(&self, value: Arc<Tokens>) {
         self.0.set_tokens(value);
     }

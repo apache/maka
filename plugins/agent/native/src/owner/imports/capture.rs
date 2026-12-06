@@ -125,6 +125,7 @@ impl Capture {
                         quotes: None,
                         directory_references: None,
                         inline_references: None,
+                        stage_context: None,
                     },
                     media: vec![],
                 },

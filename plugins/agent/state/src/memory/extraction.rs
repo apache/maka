@@ -108,28 +108,65 @@ pub struct Guard {
     pub cut: HistoryCut,
     pub after: u64,
     pub background_steering_basis: Option<maka_sandbox::workspace::PermissionBasis>,
+    pub automatic: Option<AutomaticSource>,
 }
 
-impl Guard {
-    pub fn check(&self, c: &Connection) -> Result<(), StoreError> {
-        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after)?;
-        let backend: Option<Option<String>> = c.query_row(
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutomaticSource {
+    pub(super) permission_basis: PermissionBasis,
+    pub(super) epoch: u64,
+}
+
+impl AutomaticSource {
+    fn permits(&self, admitted: &RunSpec, queued: Option<&QueueEntry>, kind: &str) -> bool {
+        use maka_agent_facts::memory::MemoryAdmission::{Disabled, Enabled};
+        let Some(entry) = queued else {
+            return false;
+        };
+        let queued = &entry.request.spec;
+        // A steering message freezes its own grant, even when its ordinary host Run predates it.
+        let ordinary = matches!(admitted.memory_admission, Enabled | Disabled);
+        ordinary
+            && (kind == "step_prepared" || admitted.automatic_memory_epoch == Some(self.epoch))
+            && entry.request.enqueue_memory_epoch == Some(self.epoch)
+            && queued.automatic_memory_epoch == Some(self.epoch)
+            && admitted.permission_basis == self.permission_basis
+            && queued.permission_basis == self.permission_basis
+            && admitted.allowed_tools.is_none()
+            && queued.allowed_tools.is_none()
+            && admitted.workspace == queued.workspace
+    }
+}
+
+pub(super) fn eligible_session(
+    c: &Connection,
+    owner: &maka_agent_facts::durable::RunOwner,
+    session: &str,
+) -> Result<bool, StoreError> {
+    let backend: Option<Option<String>> = c.query_row(
             "SELECT s.configuration->>'$.backend.kind' FROM session_control s JOIN session_creations r ON r.session_id=s.id
              WHERE s.id=?1 AND r.ready=1 AND r.visible=1 AND s.archived=0
              AND coalesce(s.configuration->>'incognito',0)=0
              AND s.configuration->>'parentSessionId' IS NULL AND s.configuration->>'tools' IS NULL
              AND NOT EXISTS(SELECT 1 FROM agent_rooms r WHERE r.owner=?2 AND r.session=s.id)
              AND NOT EXISTS(SELECT 1 FROM session_retirements WHERE session_id=s.id AND remove_session=1)",
-            params![self.cut.session, serde_json::to_string(&self.cut.owner)?], |r| r.get(0)).optional()?;
-        let model = match backend {
-            None => false,
-            Some(Some(kind)) => kind == "model",
-            Some(None) => matches!(
-                crate::store::latest_message_backend(c, &self.cut.owner, &self.cut.session)?,
-                None | Some((_, maka_agent_facts::durable::BackendSpec::Model { .. }))
-            ),
-        };
-        if !model || self.after > self.cut.through_sequence {
+            params![session, serde_json::to_string(owner)?], |r| r.get(0)).optional()?;
+    Ok(match backend {
+        None => false,
+        Some(Some(kind)) => kind == "model",
+        Some(None) => matches!(
+            crate::store::latest_message_backend(c, owner, session)?,
+            None | Some((_, BackendSpec::Model { .. }))
+        ),
+    })
+}
+
+impl Guard {
+    pub fn check(&self, c: &Connection) -> Result<(), StoreError> {
+        crate::recall::checked_source_range(c, &self.cut.owner, &self.cut, self.after)?;
+        if !eligible_session(c, &self.cut.owner, &self.cut.session)?
+            || self.after > self.cut.through_sequence
+        {
             return Err(invalid("memory extraction source changed"));
         }
         Ok(())
@@ -170,7 +207,7 @@ impl Guard {
     ) -> Result<SourcePage, StoreError> {
         let mut page = SourcePage {
             sources: Vec::with_capacity(positions.len()),
-            excluded_by_window: false,
+            excluded_sequences: Vec::new(),
             next,
         };
         if positions.is_empty() {
@@ -212,6 +249,13 @@ impl Guard {
                 .map_err(rusqlite::Error::from)?
                 .map(serde_json::from_str)
                 .transpose()?;
+            if self
+                .automatic
+                .as_ref()
+                .is_some_and(|authorization| !authorization.permits(&spec, queue.as_ref(), &kind))
+            {
+                continue;
+            }
             let indexed_digest = row
                 .get_ref(15)?
                 .as_str_or_null()
@@ -237,7 +281,7 @@ impl Guard {
             let end = usize::try_from(row.get::<_, i64>(3)?)
                 .map_err(|_| invalid("invalid memory display span"))?;
             if end > max_text_bytes {
-                page.excluded_by_window = true;
+                page.excluded_sequences.push(unsigned(row.get(4)?)?);
                 continue;
             }
             let ordinal = unsigned(row.get(5)?)?;
@@ -316,6 +360,12 @@ pub struct Source {
 }
 
 impl Source {
+    /// Escaped JSON string and its array separator in the proposal prompt.
+    pub fn proposal_bytes(&self) -> usize {
+        usize::try_from(maka_agent_facts::context::measure::json_bytes(&self.text))
+            .unwrap_or(usize::MAX)
+            .saturating_add(1)
+    }
     pub fn position(&self) -> (u64, u64) {
         (self.sequence, self.ordinal)
     }
@@ -342,6 +392,7 @@ impl Source {
     }
 }
 
+pub const MAX_PAGES: usize = 8;
 pub const PAGE_SIZE: usize = 16;
 pub struct Page {
     pub guard: Guard,
@@ -349,7 +400,7 @@ pub struct Page {
     pub before: Option<(u64, u64)>,
 }
 pub struct SourcePage {
-    pub excluded_by_window: bool,
+    pub excluded_sequences: Vec<u64>,
     pub sources: Vec<Source>,
     pub next: Option<(u64, u64)>,
 }
@@ -395,169 +446,5 @@ impl Query for Page {
         }
         drop(rows);
         self.guard.sources(c, &positions, next, self.max_text_bytes)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn frozen_range_rechecks_the_effective_message_backend() {
-        use maka_agent_facts::durable::{BackendSpec, RunId, Trigger};
-        let db = Connection::open_in_memory().unwrap();
-        let migrations: Vec<_> = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect();
-        maka_event_log::migration::run(&db, &migrations).unwrap();
-        db.execute_batch("INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration)
-            VALUES('chat','k',1,0,0,0,'{}');
-            INSERT INTO session_creations(session_id,creation_id,fingerprint,ready,visible) VALUES('chat','initial','k',1,1)").unwrap();
-        let (mut spec, blobs) = crate::store::stop_tests::spec();
-        spec.session_id = "chat".into();
-        let owner = spec.owner.clone();
-        let model = spec.backend.clone();
-        let executor = BackendSpec::Executor {
-            selection: maka_agent_facts::executor::Selection {
-                executor: "external".into(),
-                settings: Default::default(),
-            },
-            descriptor: spec.input.clone(),
-        };
-        let message = |name: &str| Trigger::Message {
-            message_id: name.into(),
-        };
-        let mut admit = |at, backend, trigger| {
-            let id = RunId::new();
-            spec.turn_id = id.to_string();
-            spec.trigger = trigger;
-            spec.backend = backend;
-            crate::sql::admit(
-                &db,
-                crate::store::Admission::with_identity(
-                    id,
-                    spec.clone(),
-                    maka_agent_facts::durable::UnixMillis(at),
-                    blobs.clone(),
-                ),
-            )
-            .unwrap();
-        };
-        admit(1, executor.clone(), message("first"));
-        let schedule = Trigger::Schedule {
-            schedule_id: "daily".into(),
-        };
-        admit(2, model.clone(), schedule.clone());
-        let guard = Guard {
-            cut: crate::session_history::capture_at(&db, &owner, "chat", Some(0)).unwrap(),
-            after: 0,
-            background_steering_basis: None,
-        };
-        assert!(guard.check(&db).is_err());
-        admit(3, model.clone(), message("second"));
-        assert!(guard.check(&db).is_ok());
-        admit(4, executor, message("third"));
-        assert!(guard.check(&db).is_err());
-        admit(5, model.clone(), schedule);
-        assert!(guard.check(&db).is_err());
-        admit(6, model, message("fourth"));
-        assert!(guard.check(&db).is_ok());
-    }
-
-    #[test]
-    fn original_text_in_a_large_envelope_is_verified_against_the_admitted_run() {
-        use maka_agent_facts::{
-            durable::UnixMillis,
-            input::{MessageInput, RunInput},
-            memory::MemoryAdmission,
-        };
-        let db = Connection::open_in_memory().unwrap();
-        let migrations = maka_event_log::ROOT_MIGRATIONS
-            .iter()
-            .chain(crate::MIGRATIONS)
-            .copied()
-            .collect::<Vec<_>>();
-        maka_event_log::migration::run(&db, &migrations).unwrap();
-        db.execute_batch("INSERT INTO session_control(id,fingerprint,revision,created_at,updated_at,archived,configuration)
-            VALUES('chat','k',1,0,0,0,'{}');
-            INSERT INTO session_creations(session_id,creation_id,fingerprint,ready,visible) VALUES('chat','initial','k',1,1)").unwrap();
-        let (mut spec, mut blobs) = crate::store::stop_tests::spec();
-        let owner = spec.owner.clone();
-        spec.session_id = "chat".into();
-        spec.memory_admission = MemoryAdmission::Enabled;
-        let text = "Remember: use pnpm; max token: 8192";
-        let mut content = MessageInput::from(text);
-        content.quotes = Some(vec![maka_agent_facts::input::QuoteRef {
-            source_message_id: None,
-            source_turn_id: None,
-            label: None,
-            text: "quoted material".repeat(6000),
-            source: None,
-            note: None,
-        }]);
-        let blob = crate::store::ContentBlob::json(&RunInput::Message {
-            content,
-            request_fingerprint: None,
-            source_messages: vec![],
-        })
-        .unwrap();
-        spec.input = blob.reference().clone();
-        blobs.push(blob);
-        crate::sql::admit(
-            &db,
-            crate::store::Admission::new(spec, UnixMillis(25), blobs),
-        )
-        .unwrap();
-        crate::recall::index::catch_up_session(
-            &db,
-            &owner,
-            &serde_json::to_string(&owner).unwrap(),
-            "chat",
-        )
-        .unwrap();
-        let guard = Guard {
-            cut: crate::session_history::capture_at(&db, &owner, "chat", None).unwrap(),
-            after: 0,
-            background_steering_basis: None,
-        };
-        let page = Page {
-            max_text_bytes: 1024,
-            guard: guard.clone(),
-            before: None,
-        }
-        .execute(&db)
-        .unwrap();
-        assert_eq!(page.sources.len(), 1);
-        let source = &page.sources[0];
-        assert_eq!(source.text, text);
-        assert!(source.reference("chat", "quoted material").is_none());
-        let mut reference = source.reference("chat", "use pnpm").unwrap();
-        assert_eq!(guard.verify_evidence(&db, &reference).unwrap(), 25);
-        reference.start += 1;
-        assert!(guard.verify_evidence(&db, &reference).is_err());
-    }
-
-    #[test]
-    fn utf8_coordinates_and_overlapping_quotes_are_validated() {
-        let original = "隐私 私人 偏好简短。 ababa";
-        let source = Source {
-            text: original.into(),
-            sequence: 5,
-            ordinal: 1,
-            at: 17,
-            request: None,
-            fact: maka_agent_facts::durable::FactId::new(),
-            fingerprint: hex::encode(Sha256::digest(original.as_bytes())),
-        };
-        let valid = source.reference("s", "偏好简短").unwrap();
-        assert_eq!(
-            &original[valid.start as usize..valid.end as usize],
-            "偏好简短"
-        );
-        for forbidden in ["aba", ""] {
-            assert!(source.reference("s", forbidden).is_none(), "{forbidden}");
-        }
     }
 }

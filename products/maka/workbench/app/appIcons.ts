@@ -25,11 +25,18 @@ type Choices = { light: string; dark?: string };
 const key = 'appearance-app-icons';
 const defaults: Choices = { light: 'sky' };
 export const supportsAppIcon =
-  platform.os === 'macos' && platform.desktop && platform.idiom !== 'terminal';
+  (platform.os === 'macos' || platform.os === 'windows') &&
+  platform.desktop &&
+  platform.idiom !== 'terminal';
+// Only platforms that render the top chrome bar display `appIcons.preview()`.
+// Avoid scanning/encoding every icon on macOS startup when nothing reads the preview.
+const syncsPreview = supportsAppIcon && platform.os !== 'macos';
 
 function createAppIcons() {
   const choices = signal<Choices>(defaults);
   const problem = signal('');
+  const preview = signal<string | null>(null);
+  const previews = new Map<string, string>();
   let restored = false;
   let mode: IconMode = 'light';
   let applied: string | undefined;
@@ -39,6 +46,19 @@ function createAppIcons() {
     tail = task.catch((error) => problem.set(String(error)));
     return task;
   };
+  async function syncPreview(id: string) {
+    if (!syncsPreview || typeof host.listAppIcons !== 'function') return;
+    if (!previews.has(id)) {
+      try {
+        const list = await host.listAppIcons();
+        previews.clear();
+        for (const item of list) previews.set(item.id, item.preview);
+      } catch {
+        return;
+      }
+    }
+    preview.set(previews.get(id) ?? null);
+  }
   async function restore() {
     if (restored) return;
     const saved = await Storage.getItem(key);
@@ -60,16 +80,21 @@ function createAppIcons() {
   }
   async function apply(value: Choices) {
     const id = value[mode] ?? value.light;
-    if (applied === id) return;
+    if (applied === id) {
+      if (preview() === null) await syncPreview(id);
+      return;
+    }
     try {
       await host.applyAppIcon({ id });
       applied = id;
+      await syncPreview(id);
     } catch (error) {
       if (!id.startsWith('custom:') || id === defaults.light) throw error;
       if (applied !== defaults.light) {
         await host.applyAppIcon({ id: defaults.light });
         applied = defaults.light;
       }
+      await syncPreview(defaults.light);
     }
   }
   async function save(next: Choices) {
@@ -86,6 +111,7 @@ function createAppIcons() {
   return {
     choices,
     problem,
+    preview,
     follow(next: IconMode) {
       mode = next;
       run(async () => {
@@ -117,6 +143,7 @@ function createAppIcons() {
           await save(current.dark === id ? { light } : { ...current, light });
         }
         await host.removeAppIcon({ id });
+        previews.delete(id);
         problem.set('');
       });
     },

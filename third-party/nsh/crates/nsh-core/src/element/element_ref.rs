@@ -46,18 +46,7 @@ pub struct ElementRef(Kept<Target>);
 pub(crate) struct Target {
     /// The node, 0 while none carries it.
     node: Cell<NodeId>,
-    scoped_keys: Cell<u32>,
     executor: Weak<Executor>,
-}
-
-impl Target {
-    fn notify_keys(&self) {
-        if self.scoped_keys.get() > 0
-            && let Some(executor) = self.executor.upgrade()
-        {
-            executor.keys.borrow_mut().changed = true;
-        }
-    }
 }
 
 /// What the element carrying a ref holds, to tell the ref where it is.
@@ -65,33 +54,14 @@ impl Target {
 pub(crate) struct RefTarget(Rc<Target>);
 
 impl RefTarget {
-    pub(crate) fn node(&self) -> Option<NodeId> {
-        Some(self.0.node.get()).filter(|&n| n != 0)
-    }
-
-    pub(crate) fn watch_keys(&self) {
-        self.0
-            .scoped_keys
-            .set(self.0.scoped_keys.get().saturating_add(1));
-    }
-
-    pub(crate) fn unwatch_keys(&self) {
-        self.0
-            .scoped_keys
-            .set(self.0.scoped_keys.get().saturating_sub(1));
-    }
-
     pub(crate) fn attach(&self, node: NodeId) {
-        if self.0.node.replace(node) != node {
-            self.0.notify_keys();
-        }
+        self.0.node.set(node);
     }
 
     /// Forgets `node` when it is the one carrying the ref.
     pub(crate) fn detach(&self, node: NodeId) {
         if self.0.node.get() == node {
             self.0.node.set(0);
-            self.0.notify_keys();
         }
     }
 }
@@ -128,7 +98,6 @@ impl FollowTarget {
     pub(crate) fn of_node(node: NodeId) -> Self {
         Self(RefTarget(Rc::new(Target {
             node: Cell::new(node),
-            scoped_keys: Cell::new(0),
             executor: Weak::new(),
         })))
     }
@@ -237,7 +206,6 @@ impl ElementRef {
     pub(crate) fn new(executor: &Rc<Executor>) -> Self {
         Self(Kept::new(Rc::new(Target {
             node: Cell::new(0),
-            scoped_keys: Cell::new(0),
             executor: Rc::downgrade(executor),
         })))
     }
@@ -296,7 +264,34 @@ impl ElementRef {
     #[doc(hidden)]
     pub fn focus_back(&self, from: ElementRef) {
         let from = from.node();
-        self.reach(|to, executor| executor.act(Action::FocusBack { to, from }));
+        self.reach(|to, executor| {
+            executor.act(Action::FocusBack {
+                to,
+                from,
+                past: None,
+            })
+        });
+    }
+
+    /// [`Self::focus_back`], to the stop that comes after the element in
+    /// the Tab order (`forward`) or before it instead, as a Tab or
+    /// Shift+Tab pressed on it would move the focus: a menu Tab closes
+    /// moves the focus on from its trigger in that one press (WAI-ARIA's
+    /// menu button). The stops are those of the element's window (or the
+    /// dialog it is in), in the app's tree order, past `from` and wrapping
+    /// around at the ends; with no other stop, the element itself. On
+    /// every platform, whether its own toolkit or the core orders Tab:
+    /// the key itself stops at the popup, whose window may be the key one.
+    #[doc(hidden)]
+    pub fn focus_past(&self, from: ElementRef, forward: bool) {
+        let from = from.node();
+        self.reach(|to, executor| {
+            executor.act(Action::FocusBack {
+                to,
+                from,
+                past: Some(forward),
+            })
+        });
     }
 
     /// A popup that gives the keyboard focus back to the element
@@ -429,9 +424,9 @@ impl ElementRef {
         self.send(Command::ScrollToIndex {
             index,
             animated,
-            automatic: false,
             view_position,
             view_offset,
+            automatic: false,
         });
     }
 
@@ -536,6 +531,16 @@ impl ElementRef {
     /// Jumps a video to `seconds`.
     pub fn seek(&self, seconds: f64) {
         self.send(Command::Seek(seconds));
+    }
+
+    /// Captures a PNG frame from a video (decodes at `time` seconds on
+    /// macOS/iOS/Web, or captures the currently decoded frame on
+    /// Windows/Linux/Android). Replies with [`EventKind::FrameCapture`].
+    pub fn capture_frame(&self, request: impl Into<String>, time: Option<f64>) {
+        self.send(Command::CaptureFrame {
+            request: request.into(),
+            time,
+        });
     }
 
     /// Calls command `name` of a native component with `args`.

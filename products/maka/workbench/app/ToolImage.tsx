@@ -23,12 +23,20 @@ import type {
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
 import type { ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import type { HistoryTool, HistoryOrder } from '../../../../packages/plugin-sdk/src/index.js';
 import { ImageThumbnail } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
 import { tr } from './locale';
-import { C, captionTextStyle, textTooltip } from './ui';
+import {
+  Button,
+  C,
+  captionTextStyle,
+  PILL,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  textTooltip,
+} from './ui';
 import { activityTitle } from './toolActivityPresentation';
 import type { ImagePreview } from './ImageThumbnail';
 export type { ImagePreview } from './ImageThumbnail';
@@ -234,9 +242,13 @@ export function ToolImageStrip(props: {
           accessibilityLabel={tr('Show all {count} images', { count: String(count()) })}
           tooltip={textTooltip(() => tr('Show all {count} images', { count: String(count()) }))}
           onPress={() => void open()}
-          style={{ height: 24, paddingHorizontal: 4, justifyContent: 'center', borderRadius: 4 }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          style={{
+            height: 24,
+            paddingHorizontal: 4,
+            justifyContent: 'center',
+            borderRadius: radius(PILL),
+          }}
+          focusStyle={quietFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.muted }}>{`+${hidden()}`}</Text>
         </Button>

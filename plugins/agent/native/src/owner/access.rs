@@ -19,8 +19,6 @@
 
 //! Live authority for one actual driver and accepted Root work scope.
 mod computer;
-#[cfg(test)]
-pub(super) use computer::preview_fixture;
 mod model;
 
 use super::*;
@@ -283,6 +281,11 @@ impl RunAccess {
             .store
             .checkpoint_execution()
             .map(|execution| execution.grant().permissions.sandbox.clone());
+        let private_path_protection = self
+            .owner()
+            .map_err(ToolError::Failed)?
+            .private_path_protection
+            .clone();
         let approved = if file_approvals {
             self.spec.filesystem_approval_ceiling.clone()
         } else {
@@ -321,6 +324,15 @@ impl RunAccess {
                     .map_err(|error| error.to_string())?;
                 approval = approval
                     .map(|sandbox| sandbox.intersect(&execution))
+                    .transpose()
+                    .map_err(|error| error.to_string())?;
+            }
+            if !matches!(base, Sandbox::Disabled) {
+                base = base
+                    .intersect(&private_path_protection)
+                    .map_err(|error| error.to_string())?;
+                approval = approval
+                    .map(|sandbox| sandbox.intersect(&private_path_protection))
                     .transpose()
                     .map_err(|error| error.to_string())?;
             }
@@ -500,6 +512,13 @@ impl RunAccess {
             || current.workspace.path != self.spec.workspace
         {
             return Err(ToolError::Failed("Run workspace binding changed".into()));
+        }
+        // Any non-external-CLI Run (native model or service executor) on an auto-promoted
+        // external session stays within the pre-external native access bound.
+        if !is_external_backend_spec(&self.spec.backend)
+            && let Some(native_access) = current.native_access_before_external
+        {
+            current.permissions.access = native_access;
         }
         // Access mode is current configuration; actual effects enforce the Scope's sandbox floor.
         current.tools = intersect_tools(current.tools, self.spec.allowed_tools.clone());

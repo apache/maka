@@ -3,6 +3,7 @@ package com.longbridge.nsh;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ContentResolver;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.pm.ProviderInfo;
@@ -95,11 +96,12 @@ final class ShareReceiver {
         });
     }
 
+    /** The authorities of the app's own providers; null when they cannot be listed. */
     @SuppressWarnings("deprecation")
-    private static Set<String> ownAuthorities(Activity activity) {
+    static Set<String> ownAuthorities(Context context) {
         try {
-            ProviderInfo[] providers = activity.getPackageManager()
-                    .getPackageInfo(activity.getPackageName(), PackageManager.GET_PROVIDERS).providers;
+            ProviderInfo[] providers = context.getPackageManager()
+                    .getPackageInfo(context.getPackageName(), PackageManager.GET_PROVIDERS).providers;
             Set<String> authorities = new HashSet<>();
             if (providers != null) {
                 for (ProviderInfo provider : providers) {
@@ -112,7 +114,11 @@ final class ShareReceiver {
         }
     }
 
-    private static boolean canRead(Activity activity, Uri uri, Set<String> ownAuthorities) {
+    /**
+     * Whether {@code uri}, handed over by another app, names a content it granted: never the app's own provider,
+     * whose files that app could not otherwise reach, nor a {@code file:} path.
+     */
+    static boolean canRead(Context context, Uri uri, Set<String> ownAuthorities) {
         if (!"content".equals(uri.getScheme())) return false;
         String authority = uri.getAuthority();
         if (authority == null) return false;
@@ -122,7 +128,7 @@ final class ShareReceiver {
         if (ownAuthorities.contains(authority)) return false;
         try {
             int uid = android.os.Process.myUid();
-            return activity.checkUriPermission(uri, android.os.Process.myPid(), uid,
+            return context.checkUriPermission(uri, android.os.Process.myPid(), uid,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION) == PackageManager.PERMISSION_GRANTED;
         } catch (RuntimeException e) {
             return false;

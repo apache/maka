@@ -759,7 +759,10 @@ impl Browsers {
             }
         }
         if let Err(error) = self.append_handoff_candidate(&mut browsers).await {
-            errors.push(error.to_string());
+            let message = error.to_string();
+            if !errors.contains(&message) {
+                errors.push(message);
+            }
         }
         (browsers, errors)
     }
@@ -930,7 +933,9 @@ impl Browsers {
                         Err(error) => retain_inventory_error(&mut failure, error),
                     }
                 }
-                self.append_handoff_candidate(&mut browsers).await?;
+                if let Err(error) = self.append_handoff_candidate(&mut browsers).await {
+                    retain_inventory_error(&mut failure, error);
+                }
                 if browsers.is_empty() {
                     if let Some(error) = failure {
                         return Err(error);

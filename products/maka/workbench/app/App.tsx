@@ -23,6 +23,7 @@ import {
   computed,
   createAnimatedValue,
   effect,
+  Image,
   keymap,
   platform,
   reduceMotion,
@@ -41,7 +42,6 @@ import type {
   QuoteRef,
 } from '../../../../packages/plugin-sdk/src/index.js';
 import { SideAskCard, SideCardFrame } from './SideQuestionCard';
-import { Button } from 'nsh/base';
 import type { UiModule, UiRootProps } from '../../../../packages/plugin-sdk/src/workbench.js';
 import type {
   ModelSelection,
@@ -62,8 +62,9 @@ import {
   type ConversationSessionHandle,
   type ConversationPreviewHandle,
 } from '../../../../packages/plugin-sdk/src/workbench-views.js';
-import { currentWindow } from 'nsh/desktop';
+import { currentWindow, isAvailable as desktopAvailable } from 'nsh/desktop';
 import { QuickLauncher } from './QuickLauncher';
+import { appIcons } from './appIcons';
 import { appUpdater } from './appUpdater';
 import {
   createQuickTools,
@@ -71,39 +72,56 @@ import {
   QuickToolsSettings,
   type QuickTools,
 } from './QuickTools';
-import { ownTitleBar, routeRootCreation, windowTitle } from './chrome';
+import logo from './assets/maka.png';
+import {
+  controlsLeft,
+  controlsRight,
+  createTopChromeSidebar,
+  ownTitleBar,
+  routeRootCreation,
+  TOP_CHROME_HEIGHT,
+  topChromeBar,
+  topChromeEdgePadding,
+  windowDrag,
+  windowTitle,
+} from './chrome';
 import {
   createPreviewDialog,
-  createSidebarHover,
   Workbench,
   canDockBrowser,
   canDockPreview,
+  isCompactViewport,
   sideCardWidth,
   sidePaneRoom,
 } from './Workbench';
-import { createWorkbenchPlugins, type PanelRoute } from './plugins/context';
 import { createPaneSessionCoordinator } from './sessionLifecycle';
-import { PluginPanel } from './plugins/PluginPanel';
 import { Toaster } from './Feedback';
 import { ConversationSkeleton, SidebarListSkeleton } from './Loading';
 import { currentLocale, tr, type MessageKey } from './locale';
 import { toast } from './toastStore';
 import {
+  Button,
   durations,
   bodyTextStyle,
   C,
-  controlFocusStyle,
   controlHoverStyle,
   controlStyle,
+  ink,
+  PILL,
+  quietActiveStyle,
+  quietFocusStyle,
   radius,
+  raisedControlStyle,
+  SidebarToggle,
   fontSizes,
+  fontWeights,
 } from './ui';
 import { createHost, HostProvider, uiHost, type Output } from './host';
 import { InteractionAction } from './InteractionComposer';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances } from './plugins/RuntimeView';
-import { MakaServerDialog, MirrorBrowser } from './MirrorBrowser';
+import { MirrorBrowser } from './MirrorBrowser';
 import { ConnectComputer, RootEmptyState, RootSidebar } from './RootSidebar';
 import { WorkspacePicker } from './WorkspacePicker';
 import { createRootCatalog } from './rootCatalog';
@@ -111,6 +129,7 @@ import {
   connectRoot,
   listRoots,
   mutateRoot,
+  notifyNetworkChange,
   pendingRootWrites,
   refreshDirectory,
   rootClient,
@@ -140,7 +159,6 @@ type SavedRoot = {
   sideSessionIds?: string[];
   sidebarExpanded: boolean;
   settings: { model?: ModelSelection; page?: string } | null;
-  panel: PanelRoute | null;
 };
 
 type Selection = { rootId: string; sessionId: string | null; kind: AgentSessionKind };
@@ -171,10 +189,9 @@ function App(
   );
   const selected = computed(() => (selection().kind === 'agent' ? selection().sessionId : null));
   const rootId = computed(() => selection().rootId);
-  const isLocal = () => rootId() === localRootId;
-  const showComputers = signal(saved?.showComputers ?? !isLocal());
+  const isLocal = () => platform.os !== 'web' && rootId() === localRootId;
+  const showComputers = signal(saved?.showComputers ?? (!isLocal() || platform.os === 'web'));
   const computersDialog = signal(false);
-  const serverDialog = signal(false);
   const serverSearch = signal(false);
   const roots = signal<RootInfo[]>([]);
   const appHost = createHost(uiHost);
@@ -185,6 +202,38 @@ function App(
     return current.sessionId === null ? null : { ...current, sessionId: current.sessionId };
   };
   const scopedUi = signal<{ rootId: string; runtime: typeof runtime } | null>(null);
+  const mountedRemote = signal<{ rootId: string; admission: string } | null>(null);
+  effect(() => {
+    if (isLocal()) {
+      if (untracked(mountedRemote) !== null) mountedRemote.set(null);
+      return;
+    }
+    const cur = currentRoot();
+    if (cur?.connected) {
+      const admission = cur.admission ?? cur.rootId;
+      const prev = untracked(mountedRemote);
+      if (!prev || prev.rootId !== cur.rootId || prev.admission !== admission) {
+        mountedRemote.set({ rootId: cur.rootId, admission });
+      }
+      return;
+    }
+    if (cur?.state === 'reconnecting') {
+      const prev = untracked(mountedRemote);
+      if (prev && prev.rootId === cur.rootId) {
+        return;
+      }
+    }
+    if (untracked(mountedRemote) !== null) mountedRemote.set(null);
+  });
+  const currentReconnectingLive = () => {
+    const cur = currentRoot();
+    return (
+      !isLocal() &&
+      !cur?.connected &&
+      cur?.state === 'reconnecting' &&
+      mountedRemote()?.rootId === cur.rootId
+    );
+  };
   const viewRuntime = () =>
     isLocal() ? runtime : scopedUi()?.rootId === rootId() ? scopedUi()!.runtime : null;
   const attachScopedUi = (id: string, active: typeof runtime) => {
@@ -224,7 +273,19 @@ function App(
     const root = target();
     return root !== undefined && creates.get(root.rootId, 'create') !== undefined;
   };
-  const sidebarExpanded = signal(saved?.sidebarExpanded ?? true);
+  const sidebarExpanded = signal(
+    isCompactViewport()
+      ? selection().kind === 'agent' && selected() === null
+      : (saved?.sidebarExpanded ?? true),
+  );
+  let wasCompact = isCompactViewport();
+  effect(() => {
+    const compactNow = isCompactViewport();
+    if (compactNow && !wasCompact && untracked(sidebarExpanded)) {
+      sidebarExpanded.set(false);
+    }
+    wasCompact = compactNow;
+  });
   const workspaceMode = computed(() =>
     selection().kind === 'room' ? ('rooms' as const) : ('conversations' as const),
   );
@@ -320,6 +381,21 @@ function App(
     if (live.size !== loads.size) writeLoads.set(live);
     const previous = roots();
     if (JSON.stringify(previous) !== JSON.stringify(found)) roots.set(found);
+    if (found.length > 0 && !found.some((root) => root.kind === 'local')) {
+      if (!untracked(showComputers)) showComputers.set(true);
+      const current = untracked(selection);
+      if (current.rootId === localRootId) {
+        const requested = (
+          nativeHost as { preferredRootId?: () => string | null }
+        ).preferredRootId?.();
+        const preferred =
+          (requested ? found.find((root) => root.rootId === requested) : undefined) ??
+          found.find((root) => root.connected) ??
+          found[0]!;
+        setSelection({ rootId: preferred.rootId, sessionId: null, kind: 'agent' });
+        chooseTarget(preferred.rootId);
+      }
+    }
     for (const root of found) {
       if (root.connected) void loadRootWrites(root, navigation);
     }
@@ -370,20 +446,61 @@ function App(
     persistSelection(next);
   };
   let directoryRefresh: Promise<void> | undefined;
-  const discover = () =>
-    (directoryRefresh ??= Promise.resolve()
+  const discover = () => {
+    // Reflect any local Fleet disconnect/reconnecting transitions immediately without waiting
+    // behind network directory/dial I/O.
+    void refreshRoots().catch(reportRoots);
+    return (directoryRefresh ??= Promise.resolve()
       .then(refreshDirectory)
       .catch(reportRoots)
       .then(refreshRoots)
       .finally(() => {
         directoryRefresh = undefined;
       }));
+  };
+  const onSelectRoot = (
+    nativeHost as {
+      onSelectRoot?: (listener: (rootId: string) => void) => () => void;
+    }
+  ).onSelectRoot;
+  if (onSelectRoot) {
+    cleanup(
+      onSelectRoot((targetRoot) => {
+        if (!alive || !targetRoot) return;
+        chooseTarget(targetRoot);
+        const generation = ++navigationGeneration;
+        void switchSelection(
+          { rootId: targetRoot, sessionId: null, kind: 'agent' },
+          () => alive && !blocked() && navigationGeneration === generation,
+        );
+      }),
+    );
+  }
   const checkConnections = () => void discover().catch(reportRoots);
-  const hasOfflineRemote = () => roots().some((root) => root.kind === 'remote' && !root.connected);
+  const hasRemote = () => roots().some((root) => root.kind === 'remote');
+  const hasReconnectingRemote = computed(() =>
+    roots().some(
+      (root) => root.kind === 'remote' && !root.connected && root.state === 'reconnecting',
+    ),
+  );
+  const directoryPollMs = computed(() =>
+    roots().some((root) => root.kind === 'remote' && !root.connected) ? 5_000 : 15_000,
+  );
   effect(() => {
-    const interval = hasOfflineRemote() ? 5_000 : 15_000;
-    const timer = setInterval(checkConnections, interval);
+    const timer = setInterval(checkConnections, directoryPollMs());
     cleanup(() => clearInterval(timer));
+  });
+  effect(() => {
+    if (!hasReconnectingRemote()) return;
+    // Pure in-memory listRoots poll during the 4s grace window so recovery or expiry updates UI promptly.
+    const timer = setInterval(() => void refreshRoots().catch(reportRoots), 500);
+    cleanup(() => clearInterval(timer));
+  });
+  effect(() => {
+    if (isLocal()) return;
+    if (viewRuntime()?.updateError() != null) {
+      void refreshRoots().catch(reportRoots);
+    }
   });
   const rootCatalog = createRootCatalog(
     () => showComputers() && workspaceMode() === 'conversations' && !settingsOpened(),
@@ -391,30 +508,26 @@ function App(
     checkConnections,
   );
   checkConnections();
-  const mainWindow = currentWindow();
-  let wasFocused = Boolean(mainWindow.state()?.focused);
-  effect(() => {
-    const focused = Boolean(mainWindow.state()?.focused);
-    if (focused && !wasFocused && (showComputers() || hasOfflineRemote())) {
-      checkConnections();
-    }
-    wasFocused = focused;
-  });
-  const plugins = createWorkbenchPlugins(viewRuntime, {
-    sessionId: selected,
-    showPanel() {
-      navigationGeneration++;
-      settingsOpened.set(false);
-      preview()?.close();
-    },
-    restorePanel: saved?.panel,
-  });
+  const mainWindow = desktopAvailable ? currentWindow() : null;
+  if (mainWindow) {
+    let wasFocused = Boolean(mainWindow.state()?.focused);
+    effect(() => {
+      const focused = Boolean(mainWindow.state()?.focused);
+      if (focused && !wasFocused) {
+        if (hasRemote()) {
+          void Promise.resolve()
+            .then(notifyNetworkChange)
+            .catch(reportRoots)
+            .then(refreshRoots)
+            .catch(reportRoots);
+        } else if (showComputers()) {
+          checkConnections();
+        }
+      }
+      wasFocused = focused;
+    });
+  }
   const blocked = () => runtime.reloading();
-  effect(() => {
-    if (!preview()?.shown()) return;
-    const panel = plugins.panel();
-    if (panel) plugins.closePanel(panel.instance);
-  });
   // A side question's card beside the selected conversation: first where it is
   // asked, then its conversation. One at a time; it stays with that conversation.
   type SideCard = {
@@ -426,25 +539,22 @@ function App(
   const sideCard = signal<SideCard | null>(null);
   const sideCardBudget = () =>
     workspaceMode() === 'conversations' && sideCard() !== null ? sideCardWidth() : 0;
-  const previewShown = () => plugins.panel() !== null || (preview()?.shown() ?? false);
+  const previewShown = () => preview()?.shown() ?? false;
   const previewFullscreen = () =>
     platform.idiom !== 'terminal' &&
-    plugins.panel() === null &&
     canDockPreview(sideCardBudget()) &&
     (preview()?.shown() ?? false) &&
     (preview()?.fullscreen?.() ?? false);
   const closePreview = () => {
-    const panel = plugins.panel();
-    if (panel) plugins.closePanel(panel.instance);
-    else preview()?.close();
+    preview()?.close();
   };
   const previewDialog = createPreviewDialog({
     shown: previewShown,
     suppressed: () =>
       settingsOpened() ||
       workspaceMode() !== 'conversations' ||
-      (plugins.panel() === null && (preview()?.modalSuppressed() ?? false)),
-    focused: () => plugins.panel() !== null || (preview()?.focused() ?? false),
+      (preview()?.modalSuppressed() ?? false),
+    focused: () => preview()?.focused() ?? false,
     cardWidth: sideCardBudget,
     close: closePreview,
   });
@@ -935,7 +1045,7 @@ function App(
   };
   const showSession = async (id: string) => {
     if (!(await openSession(id))) return false;
-    mainWindow.focus();
+    mainWindow?.focus();
     return true;
   };
   const connectionDetails = signal(false);
@@ -996,10 +1106,7 @@ function App(
   const shell: ConversationShell = {
     roomDirectory,
     sessionId: selected,
-    visible: () =>
-      workspaceMode() === 'conversations' &&
-      !settingsOpened() &&
-      !(plugins.panel() && !canDockPreview(sideCardBudget())),
+    visible: () => workspaceMode() === 'conversations' && !settingsOpened(),
     paneVisible: conversationPaneVisible,
     blocked,
     connectionLost: () =>
@@ -1018,7 +1125,6 @@ function App(
       });
     },
     sidebarShown: sidebarExpanded,
-    sidebarHover: (inside) => sidebarHover.hover(inside),
     sidebarDocked: () => canDockBrowser(previewShown(), sideCardBudget()),
     previewDocked: () =>
       sideCardBudget() > 0 ||
@@ -1034,6 +1140,7 @@ function App(
       if (!settingsOpened() || blocked()) return false;
       navigationGeneration++;
       settingsOpened.set(false);
+      void discover();
       return true;
     },
     get openBeside() {
@@ -1055,9 +1162,25 @@ function App(
     sessionRemoved,
     sessionChanged,
   };
-  const sidebarHover = createSidebarHover(
-    () => !sidebarExpanded() && conversationPaneVisible() && !blocked(),
-  );
+  const conversationSidebarDocked = () =>
+    sidebarExpanded() && canDockBrowser(previewShown(), sideCardBudget());
+  const topChromeSidebar = createTopChromeSidebar({
+    mode: workspaceMode,
+    blocked,
+    rooms: () => roomWorkspace()?.sidebar ?? null,
+    conversations: () => session()?.sidebar ?? null,
+    computersDrawer: () =>
+      showComputers() && !canDockBrowser(previewShown(), sideCardBudget())
+        ? {
+            shown: computersDialog,
+            toggle: () => computersDialog.set(!computersDialog()),
+          }
+        : null,
+    fallback: {
+      shown: conversationSidebarDocked,
+      toggle: () => sidebarExpanded.set(!sidebarExpanded()),
+    },
+  });
   const switchWorkspace = (mode: 'conversations' | 'rooms') => {
     if (mode === workspaceMode()) {
       settingsOpened.set(false);
@@ -1081,9 +1204,9 @@ function App(
       accessibilityLabel={tr('Workspace mode')}
       style={{
         flexDirection: 'row',
-        backgroundColor: C.background,
+        backgroundColor: platform.idiom === 'terminal' ? C.background : ink(0.055),
         padding: 3,
-        borderRadius: radius(10),
+        borderRadius: radius(PILL),
       }}
     >
       <Each of={['conversations', 'rooms'] as const} key={(mode) => mode}>
@@ -1098,11 +1221,13 @@ function App(
               height: 30,
               alignItems: 'center',
               justifyContent: 'center',
-              borderRadius: radius(8),
-              backgroundColor: workspaceMode() === mode() ? C.card : 'transparent',
+              ...(workspaceMode() === mode()
+                ? raisedControlStyle()
+                : { backgroundColor: 'transparent' }),
+              borderRadius: radius(PILL),
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            surface={workspaceMode() === mode() ? 'bare' : 'quiet'}
+            focusStyle={quietFocusStyle()}
           >
             <Text
               style={{
@@ -1177,7 +1302,7 @@ function App(
         void closeLauncher().then((closed) => {
           if (!closed) return;
           shell.openSettings(model, page);
-          mainWindow.focus();
+          mainWindow?.focus();
         });
       },
       dismissRoute: () => false,
@@ -1243,17 +1368,58 @@ function App(
     showComputers() &&
     selected() === null &&
     (!isLocal() || (target() !== undefined && target()!.rootId !== localRootId));
-  const emptyRootView = () => (
-    <RootEmptyState
-      root={target() ?? currentRoot()}
-      checkout={checkout()}
-      creating={targetCreating()}
-      retryCreation={retryCreation()}
-      newConversation={newScoped}
-      openRooms={openRemoteRooms}
-    />
+  const fallbackSidebarVisible = () =>
+    conversationSidebarDocked() || (isCompactViewport() && sidebarExpanded()) || computersDialog();
+  const toggleFallbackSidebar = () => {
+    if (blocked()) return;
+    if (canDockBrowser(previewShown(), sideCardBudget()) || isCompactViewport()) {
+      sidebarExpanded.set(!sidebarExpanded());
+    } else {
+      computersDialog.set(!computersDialog());
+    }
+  };
+  const withFallbackHeader = (content: JSX.Element, title?: string) => (
+    <View style={{ flex: 1, minHeight: 0 }}>
+      <If when={!conversationSidebarDocked() && !topChromeBar}>
+        <View
+          style={{
+            flexDirection: 'row',
+            alignItems: 'center',
+            gap: 8,
+            height: 44,
+            paddingHorizontal: 8,
+            flexShrink: 0,
+          }}
+        >
+          <SidebarToggle expanded={fallbackSidebarVisible()} toggle={toggleFallbackSidebar} />
+          <If when={Boolean(title)}>
+            <Text
+              style={[
+                { color: C.text, flex: 1, minWidth: 0, fontWeight: fontWeights.semibold },
+                { numberOfLines: 1, textOverflow: 'ellipsis' },
+              ]}
+            >
+              {title}
+            </Text>
+          </If>
+        </View>
+      </If>
+      <View style={{ flex: 1, minHeight: 0 }}>{content}</View>
+    </View>
   );
-  const fleetSidebar = (temporary?: boolean, dialog?: boolean) => (
+  const emptyRootView = () =>
+    withFallbackHeader(
+      <RootEmptyState
+        root={target() ?? currentRoot()}
+        checkout={checkout()}
+        creating={targetCreating()}
+        retryCreation={retryCreation()}
+        newConversation={newScoped}
+        openRooms={openRemoteRooms}
+      />,
+      (target() ?? currentRoot())?.name,
+    );
+  const fleetSidebar = (dialog?: boolean) => (
     <RootSidebar
       roots={roots}
       catalog={rootCatalog}
@@ -1264,23 +1430,36 @@ function App(
       choose={selectComputer}
       open={(ref) => {
         computersDialog.set(false);
+        if (isCompactViewport()) sidebarExpanded.set(false);
         void openScoped(ref);
       }}
       newConversation={() => {
         computersDialog.set(false);
+        if (isCompactViewport()) sidebarExpanded.set(false);
         newScoped();
       }}
       creating={targetCreating}
       retryCreation={retryCreation}
       configureServer={() => {
         computersDialog.set(false);
-        serverDialog.set(true);
+        const webHost = nativeHost as { openServerConsole?: () => boolean };
+        if (webHost.openServerConsole?.()) return;
+        shell.openSettings(undefined, 'remote-access');
       }}
       searchServer={() => {
         computersDialog.set(false);
         serverSearch.set(true);
       }}
       openRooms={openRemoteRooms}
+      onSessionRemoved={(ref) => {
+        if (selection().rootId === ref.rootId && selection().sessionId === ref.sessionId) {
+          const generation = ++navigationGeneration;
+          void switchSelection(
+            { rootId: ref.rootId, sessionId: null, kind: 'agent' },
+            () => alive && !blocked() && navigationGeneration === generation,
+          );
+        }
+      }}
       offline={(root) => {
         computersDialog.set(false);
         chooseTarget(root.rootId);
@@ -1300,8 +1479,6 @@ function App(
       }}
       toggle={shell.hideSidebar}
       dialog={dialog}
-      pin={temporary ? shell.showSidebar : undefined}
-      suppressHover={sidebarHover.suppressUntilExit}
     />
   );
   cleanup(
@@ -1314,7 +1491,6 @@ function App(
         sideSessionIds: besides(),
         sidebarExpanded: sidebarExpanded(),
         settings: settingsOpened() ? { model: settingsModel(), page: settingsPage() } : null,
-        panel: plugins.panelRoute(),
       };
     }),
   );
@@ -1326,12 +1502,48 @@ function App(
         backgroundColor: platform.idiom === 'terminal' ? C.background : C.chrome,
       }}
     >
+      <If when={topChromeBar}>
+        <View
+          testID="top-chrome-bar"
+          desktop={windowDrag}
+          style={{
+            height: TOP_CHROME_HEIGHT,
+            flexShrink: 0,
+            flexDirection: 'row',
+            alignItems: 'center',
+            paddingLeft: topChromeEdgePadding(controlsLeft(true)),
+            paddingRight: topChromeEdgePadding(controlsRight(true)),
+            gap: 8,
+            backgroundColor: C.chrome,
+          }}
+        >
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <Image
+              src={appIcons.preview() ?? logo}
+              style={[{ width: 18, height: 18 }, { objectFit: 'contain' }]}
+            />
+            <Text
+              style={{
+                fontSize: fontSizes.caption,
+                fontWeight: fontWeights.semibold,
+                color: C.text,
+              }}
+            >
+              Maka
+            </Text>
+          </View>
+          <If when={!settingsOpened()}>
+            <SidebarToggle expanded={topChromeSidebar.shown()} toggle={topChromeSidebar.toggle} />
+          </If>
+          <View style={{ flex: 1, minWidth: 0 }} />
+        </View>
+      </If>
       <If when={ownTitleBar}>
         <QuickLauncher
           quick={props.quick}
           openSystemPermissions={() => {
             shell.openSettings(undefined, 'system-permissions');
-            mainWindow.focus();
+            mainWindow?.focus();
           }}
           currentSession={() => (isLocal() ? selected() : null)}
           showQuestion={async (id) => {
@@ -1350,7 +1562,7 @@ function App(
       <WorkspaceSurface visible={() => !settingsOpened() && workspaceMode() === 'conversations'}>
         <Workbench
           expanded={sidebarExpanded}
-          sidebarHover={sidebarHover}
+          closeDrawer={() => sidebarExpanded.set(false)}
           previewShown={previewShown}
           previewFullscreen={previewFullscreen}
           togglePreviewFullscreen={() => {
@@ -1362,7 +1574,7 @@ function App(
           closePreview={closePreview}
           sides={sides}
           card={() => (workspaceMode() === 'conversations' ? sideCard() : null)}
-          navigation={(temporary) => (
+          navigation={() => (
             <If
               when={showComputers()}
               else={runtime.renderView(
@@ -1372,42 +1584,57 @@ function App(
                   shell,
                   openRooms: () => void switchWorkspace('rooms'),
                   openComputers,
-                  suppressSidebarHover: sidebarHover.suppressUntilExit,
-                  holdSidebarHover: temporary ? sidebarHover.hold : undefined,
-                  pinSidebar: temporary ? shell.showSidebar : undefined,
                 },
                 { loading: () => <SidebarListSkeleton /> },
               )}
             >
-              {fleetSidebar(temporary)}
+              {fleetSidebar()}
             </If>
           )}
-          preview={(docked) =>
-            plugins.panel() !== null ? (
-              <PluginPanel docked={docked} controller={plugins} />
-            ) : (
-              <If when={viewRuntime()?.ready()}>
-                {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
-                  shell,
-                  surface: 'pane' as const,
-                  docked,
-                  attach(handle) {
-                    if (preview() !== handle) preview.set(handle);
-                  },
-                })}
-              </If>
-            )
-          }
+          preview={(docked) => (
+            <If when={viewRuntime()?.ready()}>
+              {viewRuntime()?.renderView(configuration.preview, conversationPreviewView, {
+                shell,
+                surface: 'pane' as const,
+                docked,
+                attach(handle) {
+                  if (preview() !== handle) preview.set(handle);
+                },
+              })}
+            </If>
+          )}
         >
+          <If when={currentReconnectingLive()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                backgroundColor: C.raised,
+                borderBottomWidth: 1,
+                borderBottomColor: C.lineSoft,
+              }}
+            >
+              <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                {tr('Reconnecting…')}
+              </Text>
+            </View>
+          </If>
           <If
-            when={!isLocal() && !currentRoot()?.connected}
+            when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
             else={
               <If
                 when={showEmptyRoot()}
                 else={
                   <If
                     when={viewRuntime()?.ready()}
-                    else={selected() !== null ? <ConversationSkeleton /> : emptyRootView()}
+                    else={
+                      selected() !== null
+                        ? withFallbackHeader(<ConversationSkeleton />)
+                        : emptyRootView()
+                    }
                   >
                     {viewRuntime()?.renderView(
                       configuration.session,
@@ -1416,7 +1643,7 @@ function App(
                         shell,
                         attach: session.set,
                       },
-                      { loading: () => <ConversationSkeleton /> },
+                      { loading: () => withFallbackHeader(<ConversationSkeleton />) },
                     )}
                   </If>
                 }
@@ -1425,15 +1652,18 @@ function App(
               </If>
             }
           >
-            <MirrorBrowser
-              root={currentRoot()}
-              selection={scopedSelection}
-              open={openScoped}
-              local={() => void showLocal()}
-            />
+            {withFallbackHeader(
+              <MirrorBrowser
+                root={currentRoot()}
+                selection={scopedSelection}
+                open={openScoped}
+                local={() => void showLocal()}
+              />,
+              currentRoot()?.name,
+            )}
           </If>
         </Workbench>
-        <If when={!shell.sidebarDocked()}>
+        <If when={!shell.sidebarDocked() && !isCompactViewport() && platform.os !== 'web'}>
           <View style={{ alignItems: 'flex-end', paddingHorizontal: 8, paddingBottom: 4 }}>
             <InteractionAction label={tr('All computers')} onPress={openComputers} />
           </View>
@@ -1441,8 +1671,26 @@ function App(
       </WorkspaceSurface>
       <If when={workspaceMode() === 'rooms'}>
         <WorkspaceSurface visible={() => !settingsOpened()}>
+          <If when={currentReconnectingLive()}>
+            <View
+              style={{
+                flexDirection: 'row',
+                alignItems: 'center',
+                justifyContent: 'center',
+                paddingHorizontal: 12,
+                paddingVertical: 6,
+                backgroundColor: C.raised,
+                borderBottomWidth: 1,
+                borderBottomColor: C.lineSoft,
+              }}
+            >
+              <Text style={{ fontSize: fontSizes.small, color: C.warning }}>
+                {tr('Reconnecting…')}
+              </Text>
+            </View>
+          </If>
           <If
-            when={!isLocal() && !currentRoot()?.connected}
+            when={!isLocal() && !currentRoot()?.connected && !currentReconnectingLive()}
             else={
               <If when={viewRuntime()?.ready()} else={<ConversationSkeleton />}>
                 {(() => {
@@ -1501,6 +1749,7 @@ function App(
                 if (!alive || blocked()) return;
                 navigationGeneration++;
                 settingsOpened.set(false);
+                void discover();
               },
               get model() {
                 return settingsModel();
@@ -1533,8 +1782,8 @@ function App(
             onPress={() => connectionDetails.set(!connectionDetails())}
             style={controlStyle()}
             hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
-            activeStyle={{ backgroundColor: C.pressed }}
+            focusStyle={quietFocusStyle()}
+            activeStyle={quietActiveStyle()}
           >
             <Text style={{ ...bodyTextStyle, color: C.secondary }}>{tr('Details')}</Text>
           </Button>
@@ -1543,8 +1792,8 @@ function App(
             onPress={runtime.retryUpdates}
             style={controlStyle()}
             hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
-            activeStyle={{ backgroundColor: C.pressed }}
+            focusStyle={quietFocusStyle()}
+            activeStyle={quietActiveStyle()}
           >
             <Text style={{ ...bodyTextStyle, color: C.accentText }}>{tr('Retry')}</Text>
           </Button>
@@ -1567,10 +1816,10 @@ function App(
         )}
       </If>
       <Each
-        of={!isLocal() && currentRoot()?.connected ? [currentRoot()!] : []}
-        key={(root) => root.admission ?? root.rootId}
+        of={mountedRemote() ? [mountedRemote()!] : []}
+        key={(item) => `${item.rootId}:${item.admission}`}
       >
-        {(root) => <ScopedUi rootId={root().rootId} attach={attachScopedUi} report={reportRoots} />}
+        {(item) => <ScopedUi rootId={item().rootId} attach={attachScopedUi} report={reportRoots} />}
       </Each>
       <If when={connection()}>
         <ConnectComputer
@@ -1591,15 +1840,7 @@ function App(
           }}
         />
       </If>
-      <If when={serverDialog()}>
-        <MakaServerDialog
-          close={() => serverDialog.set(false)}
-          joined={async () => {
-            await discover();
-            showComputers.set(true);
-          }}
-        />
-      </If>
+
       <If when={serverSearch()}>
         <ModalDialog size="form" height={600} onCancel={() => serverSearch.set(false)}>
           <DialogHeader title={tr('Search across computers')} />
@@ -1621,7 +1862,7 @@ function App(
       <If when={computersDialog()}>
         <ModalDialog size="form" height={560} onCancel={() => computersDialog.set(false)}>
           <DialogHeader title={tr('All computers')} />
-          {fleetSidebar(false, true)}
+          {fleetSidebar(true)}
           <DialogFooter>
             <InteractionAction label={tr('Close')} onPress={() => computersDialog.set(false)} />
           </DialogFooter>
@@ -1711,6 +1952,7 @@ function WorkspaceSurface(props: { visible(): boolean; children: JSX.Element }) 
     <View
       style={{
         flex: 1,
+        flexDirection: 'column',
         minHeight: 0,
         display: props.visible() ? 'flex' : 'none',
         opacity,

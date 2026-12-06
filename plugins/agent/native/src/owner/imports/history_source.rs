@@ -97,6 +97,7 @@ impl Owner {
             allowed_tools: configuration.tools.clone(),
             mcp_revision: None,
             compaction_prompt: None,
+            automatic_memory_epoch: None,
             memory_admission: maka_agent_facts::memory::MemoryAdmission::Excluded,
             memory_projection: None,
             system_prompt: system.reference().clone(),

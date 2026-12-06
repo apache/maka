@@ -133,6 +133,11 @@ thread_local! {
     static CLOAK_HOOK: Cell<Option<HWINEVENTHOOK>> = const { Cell::new(None) };
 }
 
+#[cfg(test)]
+pub(crate) fn notify_cloak_event_for_test(hwnd: HWND) {
+    handle_cloak_event(hwnd);
+}
+
 /// Whether the user can see the screen, as this thread knows it.
 pub(crate) fn screen_seen() -> bool {
     SCREEN.with(Cell::get).seen()
@@ -303,6 +308,18 @@ pub(crate) fn cloaked(root: HWND) -> bool {
     read.is_ok() && (cloaked & DWM_CLOAKED_SHELL) != 0
 }
 
+fn handle_cloak_event(hwnd: HWND) {
+    for surface in Surface::all() {
+        let own = surface.hwnd();
+        // SAFETY: a plain call on a window handle.
+        if (!own.is_invalid() && unsafe { GetAncestor(own, GA_ROOT) } == hwnd)
+            || crate::app_window::hwnds(&surface).contains(&hwnd)
+        {
+            crate::system::lifecycle_changed(&surface);
+        }
+    }
+}
+
 /// A window of this process was cloaked or uncloaked: the surfaces whose
 /// root window it is work out their state again.
 unsafe extern "system" fn cloak_event(
@@ -317,15 +334,7 @@ unsafe extern "system" fn cloak_event(
     if hwnd.is_invalid() || object != OBJID_WINDOW.0 || child != CHILDID_SELF as i32 {
         return;
     }
-    for surface in Surface::all() {
-        let own = surface.hwnd();
-        // SAFETY: a plain call on a window handle.
-        if (!own.is_invalid() && unsafe { GetAncestor(own, GA_ROOT) } == hwnd)
-            || crate::app_window::hwnds(&surface).contains(&hwnd)
-        {
-            crate::system::lifecycle_changed(&surface);
-        }
-    }
+    handle_cloak_event(hwnd);
 }
 
 #[cfg(test)]

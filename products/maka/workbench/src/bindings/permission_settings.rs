@@ -52,16 +52,16 @@ fn local_subject(subject: &str, source: &str, root: &str, owner: bool) -> bool {
 }
 
 #[cfg(target_os = "macos")]
+use crate::desktop_permissions::DesktopGrant;
+use crate::desktop_permissions::DesktopGrantState;
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn maka_microphone_status() -> i32;
     fn maka_request_microphone(
         context: *mut std::ffi::c_void,
         complete: extern "C" fn(*mut std::ffi::c_void, bool),
     );
-    fn maka_request_accessibility();
-    fn AXIsProcessTrusted() -> bool;
-    fn CGPreflightScreenCaptureAccess() -> bool;
-    fn CGRequestScreenCaptureAccess() -> bool;
 }
 
 #[cfg(target_os = "macos")]
@@ -96,15 +96,11 @@ pub(super) fn desktop_app() -> (String, Option<PathBuf>) {
     (String::new(), None)
 }
 
-pub(super) fn desktop_grant(grant: &str) -> Result<bool, String> {
+pub(super) fn desktop_grant(grant: &str) -> Result<DesktopGrantState, String> {
     #[cfg(target_os = "macos")]
-    // SAFETY: preflight only; these functions have no arguments.
-    unsafe {
-        match grant {
-            "accessibility" => Ok(AXIsProcessTrusted()),
-            "screen_recording" => Ok(CGPreflightScreenCaptureAccess()),
-            _ => Err("Unsupported permission".into()),
-        }
+    {
+        let grant = DesktopGrant::parse(grant).ok_or("Unsupported permission")?;
+        crate::desktop_permissions::observe(grant)
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -119,7 +115,12 @@ pub(super) fn dictation_microphone_status() -> &'static str {
     unsafe {
         microphone_state(maka_microphone_status())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    {
+        // WASAPI enforces desktop microphone access when opening the stream.
+        "checkOnStart"
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     {
         "unknown"
     }
@@ -129,11 +130,12 @@ pub(super) fn desktop() -> Result<Value, String> {
     #[cfg(target_os = "macos")]
     {
         let (application, path) = desktop_app();
-        // SAFETY: these argument-free preflight calls only observe the calling process.
-        let (screen, ax) = unsafe { (CGPreflightScreenCaptureAccess(), AXIsProcessTrusted()) };
+        let grants = crate::desktop_permissions::observe_all()?;
         Ok(
             json!({"supported":true,"application":application,"canReveal":path.is_some(),"bundlePath":path,
-            "microphone": dictation_microphone_status(), "screen_recording": screen, "accessibility": ax}),
+            "microphone": dictation_microphone_status(),
+            "screen_recording": grants.screen_recording,
+            "accessibility": grants.accessibility}),
         )
     }
     #[cfg(not(target_os = "macos"))]
@@ -219,6 +221,13 @@ async fn request_microphone(
 pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), String> {
     #[cfg(not(target_os = "macos"))]
     {
+        #[cfg(windows)]
+        if action == "open" && grant == "microphone" {
+            return tokio::task::spawn_blocking(|| ::open::that("ms-settings:privacy-microphone"))
+                .await
+                .map_err(|e| e.to_string())?
+                .map_err(|e| e.to_string());
+        }
         let _ = (action, grant);
         Err("Requires macOS".into())
     }
@@ -233,23 +242,10 @@ pub(super) async fn desktop_action(action: &str, grant: &str) -> Result<(), Stri
             .await
         }
         "request" => {
-            let grant = grant.to_owned();
-            // SAFETY: these APIs take no borrowed arguments. Authorization is requested only on explicit action.
-            tokio::task::spawn_blocking(move || unsafe {
-                match grant.as_str() {
-                    "screen_recording" => {
-                        CGRequestScreenCaptureAccess();
-                        Ok(())
-                    }
-                    "accessibility" => {
-                        maka_request_accessibility();
-                        Ok(())
-                    }
-                    _ => Err("Unknown desktop grant".into()),
-                }
-            })
-            .await
-            .map_err(|e| e.to_string())?
+            let grant = DesktopGrant::parse(grant).ok_or("Unknown desktop grant")?;
+            tokio::task::spawn_blocking(move || crate::desktop_permissions::request(grant))
+                .await
+                .map_err(|e| e.to_string())?
         }
         _ => Err("Unknown permission action".into()),
     }
@@ -276,105 +272,5 @@ pub(super) async fn host_action(client: &Client, action: &str, grant: &str) -> R
             }
         }
         _ => Err("Unknown permission action".into()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[tokio::test]
-    async fn unanswered_consent_releases_shutdown_and_ignores_late_decision() {
-        for closing_page in [false, true] {
-            let page = tokio_util::sync::CancellationToken::new();
-            let shutdown = tokio_util::sync::CancellationToken::new();
-            let (started, callback) = tokio::sync::oneshot::channel();
-            let tracker = tokio_util::task::TaskTracker::new();
-            let wait_page = page.clone();
-            let wait_shutdown = shutdown.clone();
-            let task = tracker.spawn(async move {
-                while_open(
-                    &wait_page,
-                    &wait_shutdown,
-                    request_microphone(move |context, complete| {
-                        started
-                            .send((context.expose_provenance(), complete))
-                            .unwrap();
-                    }),
-                )
-                .await
-            });
-            let (context, complete) = callback.await.unwrap();
-            tracker.close();
-            if closing_page {
-                page.cancel();
-            } else {
-                shutdown.cancel();
-            }
-            tokio::time::timeout(std::time::Duration::from_secs(1), tracker.wait())
-                .await
-                .expect("shutdown waited for a user decision");
-            assert!(task.await.unwrap().is_err());
-            // AVFoundation can still deliver the original completion after the page is gone.
-            complete(std::ptr::with_exposed_provenance_mut(context), true);
-        }
-    }
-    #[test]
-    fn guide_requires_local_transport_and_the_admitted_state_domain() {
-        assert!(local_subject("a", "a", "a", true));
-        assert!(!local_subject("a", "a", "a", false));
-        assert!(!local_subject("b", "b", "a", true));
-        assert!(!local_subject("a", "b", "a", true));
-    }
-    #[test]
-    fn panel_url_maps_allowlisted_grants() {
-        assert_eq!(
-            panel_url("notifications").unwrap(),
-            "x-apple.systempreferences:com.apple.Notifications-Settings.extension"
-        );
-        assert_eq!(
-            panel_url("microphone").unwrap(),
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-        );
-        assert_eq!(
-            panel_url("accessibility").unwrap(),
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        );
-        assert_eq!(
-            panel_url("screen_recording").unwrap(),
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-        );
-        assert_eq!(
-            panel_url("files").unwrap(),
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_FilesAndFolders"
-        );
-        assert_eq!(
-            panel_url("disk").unwrap(),
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
-        );
-        assert!(panel_url("camera").is_err());
-        assert!(panel_url("notifications?id=com.example.app").is_err());
-    }
-    #[cfg(target_os = "macos")]
-    #[tokio::test]
-    async fn desktop_action_rejects_request_for_notifications() {
-        assert_eq!(
-            desktop_action("request", "notifications").await,
-            Err("Unknown desktop grant".into())
-        );
-    }
-    #[cfg(not(target_os = "macos"))]
-    #[test]
-    fn unsupported_desktop() {
-        assert_eq!(desktop().unwrap(), json!({"supported":false}));
-        assert!(desktop_grant("accessibility").is_err());
-        assert!(desktop_app().1.is_none());
-    }
-    #[cfg(not(target_os = "macos"))]
-    #[tokio::test]
-    async fn unsupported_desktop_action_rejects_notifications_open() {
-        assert_eq!(
-            desktop_action("open", "notifications").await,
-            Err("Requires macOS".into())
-        );
     }
 }

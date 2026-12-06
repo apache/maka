@@ -173,7 +173,7 @@ Security Policy applies to the script. `injectJavaScript(script)` runs a script
 without waiting for it.
 
 `WebView.evaluateAvailable()` resolves whether this platform evaluates scripts
-in web views: iOS, Android and macOS do. A failure rejects with an `Error`
+in web views: iOS, Android, macOS, Windows (WebView2) and Linux (WebKitGTK) do. A failure rejects with an `Error`
 carrying one of these codes; wrong arguments reject with a `TypeError` or
 `RangeError`.
 

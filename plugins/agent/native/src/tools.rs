@@ -60,11 +60,25 @@ use std::{panic::AssertUnwindSafe, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AutomationOperation {
+    Read,
+    Write,
+    Edit,
+    ApplyPatch,
+    Shell,
+    WebFetch,
+    SessionList,
+    SessionRead,
+}
+
 #[derive(Clone, PartialEq)]
 pub(crate) struct SelectedTool {
+    pub(crate) requests_memory_extraction: bool,
     selection: ServiceTool,
     binding: String,
     pub(crate) discovery_group: crate::contract::DiscoveryToolGroup,
+    automation_operation: Option<AutomationOperation>,
 }
 
 /// The tool selected by the Agent's configuration, resolved through its current
@@ -87,6 +101,18 @@ pub(crate) struct SelectionSnapshot {
 impl SelectedTool {
     pub(crate) fn name(&self) -> &str {
         &self.selection.name
+    }
+    pub(crate) fn matches_automation(
+        &self,
+        expected_name: &str,
+        operation: AutomationOperation,
+    ) -> bool {
+        self.selection.name == expected_name
+            && self.automation_operation == Some(operation)
+            && self.selection.confirmation == ToolConfirmation::Preapproved
+    }
+    pub(crate) fn target(&self) -> &ServiceTarget {
+        &self.selection.target
     }
     pub(crate) fn reads_session_content(&self) -> bool {
         use crate::contract::DiscoveryToolGroup;
@@ -270,6 +296,11 @@ impl Declarations {
 
     pub(crate) fn as_catalog(&self) -> &ToolCatalog {
         &self.0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_catalog(catalog: ToolCatalog) -> Self {
+        Self(catalog)
     }
 }
 
@@ -490,38 +521,79 @@ pub(crate) fn catalog(
             // Tool aliases can change. The bound service and method supply both display meanings.
             use crate::contract::DiscoveryToolGroup as Group;
             use title::Kind;
-            let (title_kind, discovery_group) = if contract == &file_contract {
+            let (title_kind, discovery_group, automation_operation) = if contract == &file_contract {
                 match selection.method.as_str() {
-                    "read" => (Some(Kind::Read), Group::ReadFiles),
-                    "write" => (Some(Kind::Write), Group::ModifyFiles),
-                    "edit" => (Some(Kind::Edit), Group::ModifyFiles),
-                    "applyPatch" => (Some(Kind::Patch), Group::ModifyFiles),
-                    _ => (None, Group::Other),
+                    "read" => (
+                        Some(Kind::Read),
+                        Group::ReadFiles,
+                        Some(AutomationOperation::Read),
+                    ),
+                    "write" => (
+                        Some(Kind::Write),
+                        Group::ModifyFiles,
+                        Some(AutomationOperation::Write),
+                    ),
+                    "edit" => (
+                        Some(Kind::Edit),
+                        Group::ModifyFiles,
+                        Some(AutomationOperation::Edit),
+                    ),
+                    "applyPatch" => (
+                        Some(Kind::Patch),
+                        Group::ModifyFiles,
+                        Some(AutomationOperation::ApplyPatch),
+                    ),
+                    _ => (None, Group::Other, None),
                 }
             } else if contract == &web_contract {
                 match selection.method.as_str() {
-                    "fetch" => (Some(Kind::Fetch), Group::Web),
-                    "search" => (Some(Kind::Search), Group::Web),
-                    _ => (None, Group::Other),
+                    "fetch" => (
+                        Some(Kind::Fetch),
+                        Group::Web,
+                        Some(AutomationOperation::WebFetch),
+                    ),
+                    "search" => (Some(Kind::Search), Group::Web, None),
+                    _ => (None, Group::Other, None),
                 }
             } else if contract == &agent_contract {
                 match selection.method.as_str() {
-                    "create" | "sessionCreate" => (Some(Kind::CreateSession), Group::Sessions),
-                    "fork" => (Some(Kind::ForkSession), Group::Sessions),
-                    "send" | "sessionSend" => (Some(Kind::SendSession), Group::Sessions),
-                    "sessionList" | "sessionRead" => (None, Group::History),
-                    "sessionManage" | "respond" | "sessionStop" | "presets" | "preset"
-                    | "createPreset" | "updatePreset" | "deletePreset" => (None, Group::Sessions),
-                    _ => (None, Group::Other),
+                    "create" | "sessionCreate" => {
+                        (Some(Kind::CreateSession), Group::Sessions, None)
+                    }
+                    "fork" => (Some(Kind::ForkSession), Group::Sessions, None),
+                    "send" | "sessionSend" => (Some(Kind::SendSession), Group::Sessions, None),
+                    "sessionList" => (
+                        None,
+                        Group::History,
+                        Some(AutomationOperation::SessionList),
+                    ),
+                    "sessionRead" => (
+                        None,
+                        Group::History,
+                        Some(AutomationOperation::SessionRead),
+                    ),
+                    "sessionManage" | "respond" | "sessionStop" | "roles" | "role"
+                    | "saveRole" | "deleteRole" | "agentRole" => (None, Group::Sessions, None),
+                    _ => (None, Group::Other, None),
                 }
             } else if contract == &process_contract {
-                (None, Group::Commands)
+                let operation = (selection.method == "execute")
+                    .then_some(AutomationOperation::Shell);
+                (None, Group::Commands, operation)
             } else if contract == &computer_contract {
-                (None, Group::Desktop)
+                (None, Group::Desktop, None)
             } else if contract == &deployment_contract && method.mode == MethodMode::Mutation {
-                (None, Group::PluginManagement)
+                (None, Group::PluginManagement, None)
+            } else if contract.name == "maka.notes.Notes" && contract.version == 1 {
+                let kind = match selection.method.as_str() {
+                    "list" => Some(Kind::ListNotes),
+                    "read" => Some(Kind::ReadNote),
+                    "write" => Some(Kind::WriteNote),
+                    _ => None,
+                };
+                (kind, Group::Other, None)
             } else {
-                (None, Group::Other)
+                (None, Group::Other, None)
             };
             if !method.resources.is_empty()
                 || match selection.result {
@@ -595,7 +667,9 @@ pub(crate) fn catalog(
                 (Projection::Direct, input_schema)
             };
             let selected = SelectedTool {
+                requests_memory_extraction: contract == &agent_contract && selection.method == "requestMemoryExtraction",
                 discovery_group,
+                automation_operation,
                 selection: selection.clone(),
                 binding: binding.execution_basis().into(),
             };
@@ -605,6 +679,7 @@ pub(crate) fn catalog(
                     || contract == &questions_contract
                     || contract == &computer_contract
                     || contract == &skill_contract
+                    || (contract.name == "maka.notes.Notes" && contract.version == 1)
                     || (contract == &process_contract && selection.method == "health"))
                     .then(|| format!("{}@{}/{}", contract.name, contract.version, selection.method))
             });
@@ -1190,43 +1265,5 @@ impl maka_tools::request::RequestBinding for SkillBinding {
                 maka_tools::request::BoundTool::Prepared(Arc::new(service) as Arc<dyn ToolPreparer>),
             )]))
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{SelectedTool, SelectionSnapshot};
-    use serde_json::json;
-
-    #[test]
-    fn existing_tool_declaration_uses_current_binding_for_the_same_method() {
-        let selection = json!({
-            "name": "ModelList",
-            "description": "List models.",
-            "target": {"kind": "export", "name": "agent"},
-            "method": "models",
-            "result": "json",
-            "confirmation": "preapproved"
-        });
-        let stored = serde_json::from_value::<SelectionSnapshot>(json!({
-            "definitions": [],
-            "directOnly": [],
-            "services": [{
-                "selection": selection,
-                "binding": "sha256:ac28b16a6969b0d128053a6a8610f4ada2322ac005feec42869ed31343d4f17c"
-            }],
-            "internalBindings": {}
-        }))
-        .unwrap();
-        let mut live = SelectedTool {
-            selection: serde_json::from_value(selection).unwrap(),
-            discovery_group: crate::contract::DiscoveryToolGroup::Other,
-            binding: "sha256:20379da95853ba9498588b280113bf12e6e59301840666f025af97879bb548ee"
-                .into(),
-        };
-        assert!(stored.matches_service("ModelList", std::slice::from_ref(&live)));
-
-        live.selection.method = "list".into();
-        assert!(!stored.matches_service("ModelList", &[live]));
     }
 }

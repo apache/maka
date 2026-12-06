@@ -814,7 +814,8 @@ export async function createHostSession(params: {
   kind: 'agent' | 'room';
   workspace: AgentWorkspaceSelection;
   automaticTitle: boolean;
-  presetId?: string;
+  role?: string | null;
+  roleLocation?: ServiceMethods['agent']['create']['input']['roleLocation'];
   backend?: AgentBackendPreference | null;
 }): Promise<ScopedSession> {
   const res = await hostMutate<ServiceMethods['agent']['create']['output']>(
@@ -823,7 +824,8 @@ export async function createHostSession(params: {
     {
       incognito: false,
       kind: params.kind,
-      presetId: params.presetId ?? null,
+      role: params.role ?? null,
+      roleLocation: params.roleLocation ?? null,
       backend: params.kind === 'room' ? null : (params.backend ?? null),
       automaticTitle: params.kind === 'room' ? false : params.automaticTitle,
       tools: null,

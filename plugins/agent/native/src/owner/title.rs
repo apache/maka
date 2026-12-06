@@ -510,6 +510,8 @@ impl Owner {
                                 source: AuxiliarySource::SessionTitle {
                                     execution: execution.clone(),
                                 },
+                                authorize_send: None,
+                                final_answer_only: false,
                                 binding: source.accepted.binding.clone(),
                                 purpose: maka_agent_facts::context::ModelPurpose::Main,
                                 execution: auxiliary::Execution::Work {

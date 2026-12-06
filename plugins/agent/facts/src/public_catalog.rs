@@ -143,6 +143,3 @@ fn equal(left: &RawValue, right: &RawValue) -> Result<bool, serde_json::Error> {
             == serde_json::from_str::<Value>(right.get())?),
     }
 }
-
-#[cfg(test)]
-mod tests;

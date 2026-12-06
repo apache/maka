@@ -47,6 +47,7 @@ mod planned;
 mod query;
 pub(crate) use index::{
     fact_message, has_unknown_effects, index_batch, index_fact, index_run, run_status,
+    sets_message_backend,
 };
 pub use planned::PlannedCatalog;
 pub(crate) use planned::SourceSummary;
@@ -58,6 +59,7 @@ pub struct Filter {
     pub needs_you_only: bool,
     pub room: Option<bool>,
     pub side: SideQuestions,
+    pub exclude_incognito: bool,
 }
 /// Which sessions a read keeps with respect to side questions.
 #[derive(Clone, Debug, Serialize)]
@@ -245,6 +247,7 @@ impl SessionCatalog {
                     needs_you_only: false,
                     room: None,
                     side: SideQuestions::Any,
+                    exclude_incognito: false,
                 },
                 1,
             )

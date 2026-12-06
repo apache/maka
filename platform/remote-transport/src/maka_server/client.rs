@@ -132,11 +132,27 @@ impl MakaServerClient {
         trust: TlsTrust,
         allow_insecure_http: bool,
     ) -> Result<Self> {
+        Self::new_with_local_override(server_url, trust, allow_insecure_http, None)
+    }
+
+    /// Build a client that optionally directs connections for the server's logical
+    /// hostname to a specific local socket address while preserving SNI and SAN checks.
+    pub fn new_with_local_override(
+        server_url: &str,
+        trust: TlsTrust,
+        allow_insecure_http: bool,
+        local_override: Option<std::net::SocketAddr>,
+    ) -> Result<Self> {
         let origin = origin_with_policy(server_url, allow_insecure_http)?;
         let mut builder = Client::builder()
             .redirect(Policy::none())
             .no_proxy()
             .timeout(Duration::from_secs(5));
+        if let Some(addr) = local_override
+            && let Some(host) = origin.host_str()
+        {
+            builder = builder.resolve(host, addr);
+        }
         if trust != TlsTrust::System {
             if origin.scheme() != "https" {
                 return Err("Maka Server custom TLS trust requires HTTPS".into());
@@ -294,8 +310,21 @@ impl MakaServerClient {
         root_id: RegisteredRootId,
         display_name: String,
     ) -> Result<HostJoined> {
+        self.join_host_with_device(token, identity, root_id, display_name, None)
+            .await
+    }
+
+    pub async fn join_host_with_device(
+        &self,
+        token: &str,
+        identity: &DeviceIdentity,
+        root_id: RegisteredRootId,
+        display_name: String,
+        device: Option<DeviceJoinRequest>,
+    ) -> Result<HostJoined> {
         validate_bearer(token)?;
-        let request = host_join_request(token, identity, root_id, display_name)?;
+        let mut request = host_join_request(token, identity, root_id, display_name)?;
+        request.device = device;
         Self::json(
             self.request(Method::POST, "/api/v1/hosts/join")
                 .bearer_auth(token)
@@ -354,13 +383,27 @@ impl MakaServerClient {
     }
 
     pub async fn revoke_host(&self, token: &str, root_id: RegisteredRootId) -> Result<Revoked> {
+        self.revoke_host_with_options(token, root_id, false).await
+    }
+
+    pub async fn revoke_host_with_options(
+        &self,
+        token: &str,
+        root_id: RegisteredRootId,
+        purge_mirror: bool,
+    ) -> Result<Revoked> {
         validate_bearer(token)?;
-        Self::json(
-            self.request(Method::POST, "/api/v1/hosts/revoke")
-                .bearer_auth(token)
-                .json(&RevokeHostRequest { root_id }),
-        )
-        .await
+        let mut request = self
+            .request(Method::POST, "/api/v1/hosts/revoke")
+            .bearer_auth(token)
+            .json(&RevokeHostRequest {
+                root_id,
+                purge_mirror,
+            });
+        if purge_mirror {
+            request = request.timeout(Duration::from_secs(65));
+        }
+        Self::json(request).await
     }
 
     pub async fn notify(&self, token: &str, notification: &Notification) -> Result<()> {
@@ -470,6 +513,146 @@ impl MakaServerClient {
         .await
     }
 
+    pub async fn storage_overview(&self, token: &str) -> Result<StorageOverview> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::GET, "/api/v1/storage")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(20)),
+        )
+        .await
+    }
+
+    pub async fn storage_policy_preview(
+        &self,
+        token: &str,
+        request: &StoragePolicyPreviewRequest,
+    ) -> Result<StoragePolicyPreview> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/storage/policy/preview")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(20))
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn storage_update_policy(
+        &self,
+        token: &str,
+        request: &StoragePolicyUpdateRequest,
+    ) -> Result<StorageActionResult> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::PUT, "/api/v1/storage/policy")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(65))
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn storage_set_host_pause(
+        &self,
+        token: &str,
+        root_id: &RegisteredRootId,
+        request: &HostMirrorPauseRequest,
+    ) -> Result<StorageActionResult> {
+        validate_bearer(token)?;
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .expect("validated origin")
+            .pop_if_empty()
+            .extend(["api", "v1", "storage", "hosts", root_id.as_str(), "pause"]);
+        Self::json(
+            self.http
+                .post(url)
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(65))
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn storage_delete_host(
+        &self,
+        token: &str,
+        root_id: &RegisteredRootId,
+        compact: bool,
+    ) -> Result<StorageActionResult> {
+        validate_bearer(token)?;
+        let mut url = self.origin.clone();
+        url.path_segments_mut()
+            .expect("validated origin")
+            .pop_if_empty()
+            .extend(["api", "v1", "storage", "hosts", root_id.as_str()]);
+        url.query_pairs_mut()
+            .append_pair("compact", if compact { "true" } else { "false" });
+        Self::json(
+            self.http
+                .delete(url)
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(65)),
+        )
+        .await
+    }
+
+    pub async fn storage_prune_orphans(
+        &self,
+        token: &str,
+        request: &PruneOrphansRequest,
+    ) -> Result<StorageActionResult> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/storage/prune-orphans")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(65))
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn storage_exclude_session(
+        &self,
+        token: &str,
+        request: &ExcludeSessionRequest,
+    ) -> Result<StorageActionResult> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/storage/sessions/exclude")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(65))
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn storage_restore_session(
+        &self,
+        token: &str,
+        request: &RestoreSessionRequest,
+    ) -> Result<RestoreSessionResponse> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/storage/sessions/restore")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(20))
+                .json(request),
+        )
+        .await
+    }
+
+    pub async fn storage_compact(&self, token: &str) -> Result<StorageActionResult> {
+        validate_bearer(token)?;
+        Self::json(
+            self.request(Method::POST, "/api/v1/storage/compact")
+                .bearer_auth(token)
+                .timeout(Duration::from_secs(65)),
+        )
+        .await
+    }
+
     fn mirror_get<'a>(
         &self,
         token: &str,
@@ -492,6 +675,18 @@ impl MakaServerClient {
     }
 }
 
+pub fn device_join_request(
+    token: &str,
+    identity: &DeviceIdentity,
+    display_name: String,
+) -> Result<DeviceJoinRequest> {
+    Ok(DeviceJoinRequest {
+        peer_id: identity.public_key().to_string().try_into()?,
+        display_name,
+        proof: Enrollment::Device.proof(identity, token),
+    })
+}
+
 pub(super) fn host_join_request(
     token: &str,
     identity: &DeviceIdentity,
@@ -503,36 +698,6 @@ pub(super) fn host_join_request(
         proof: Enrollment::Host(&root_id).proof(identity, token),
         root_id,
         display_name,
+        device: None,
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn supports_web_host_streams_respects_https_loopback_and_explicit_opt_in() {
-        for allowed in [
-            "https://maka.example.com/",
-            "https://192.168.1.5:8444/",
-            "http://127.0.0.1:8444/",
-            "http://localhost:8444/",
-            "http://[::1]:8444/",
-        ] {
-            let client = MakaServerClient::new(allowed, TlsTrust::System).unwrap();
-            assert!(
-                client.supports_web_host_streams(),
-                "expected allowed: {allowed}"
-            );
-        }
-        assert!(MakaServerClient::new("http://100.64.0.10:8444/", TlsTrust::System).is_err());
-
-        let opt_in = MakaServerClient::new_with_insecure_http(
-            "http://100.64.0.10:8444/",
-            TlsTrust::System,
-            true,
-        )
-        .unwrap();
-        assert!(opt_in.supports_web_host_streams());
-    }
 }

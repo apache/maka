@@ -17,8 +17,18 @@
  * under the License.
  */
 
-import { cleanup, inputAction, keymap, List, signal, Text, windowSize, type ListRef } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import {
+  cleanup,
+  effect,
+  inputAction,
+  keymap,
+  List,
+  signal,
+  Text,
+  windowSize,
+  type ListRef,
+} from 'nsh';
+import { Input } from 'nsh/base';
 import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import type { CatalogModelReference } from '../../../../packages/plugin-sdk/src/generated/runtime';
 import type { ModelAction, ModelSettingsOwner } from './settings';
@@ -27,14 +37,15 @@ import { tr } from './locale';
 import { errorText, renderText } from './text';
 import { SettingsButton, SettingsRow } from './SettingsPage';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
-  controlFocusStyle,
-  controlHoverStyle,
   controlStyle,
+  layered,
   lineWidth,
+  quietFocusStyle,
   radius,
 } from './ui';
 
@@ -109,10 +120,15 @@ function CatalogModelPicker(props: {
   let alive = true;
   let generation = 0;
   let list: ListRef | undefined;
-  let removeKeys = () => {};
+  const searchFocused = signal(false);
+  effect(() => {
+    if (!searchFocused()) return;
+    cleanup(keymap.bind('up', () => move(-1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('down', () => move(1), { when: 'always', repeat: true }));
+    cleanup(keymap.bind('escape', props.close, { when: 'always' }));
+  });
   cleanup(() => {
     alive = false;
-    removeKeys();
   });
   const search = async (text: string, more = false) => {
     if (more && (loading() || !after())) return;
@@ -178,15 +194,8 @@ function CatalogModelPicker(props: {
           ...captionTextStyle,
         }}
         focusStyle={{ borderColor: C.accent }}
-        ref={(node) => {
-          removeKeys();
-          const keys = [
-            keymap.bind('up', () => move(-1), { within: node, when: 'always', repeat: true }),
-            keymap.bind('down', () => move(1), { within: node, when: 'always', repeat: true }),
-            keymap.bind('escape', props.close, { within: node, when: 'always' }),
-          ];
-          removeKeys = () => keys.forEach((remove) => remove());
-        }}
+        onFocus={() => searchFocused.set(true)}
+        onBlur={() => searchFocused.set(false)}
       />
       <List
         each={models()}
@@ -215,11 +224,12 @@ function CatalogModelPicker(props: {
               height: 64,
               gap: 4,
               justifyContent: 'center',
-              backgroundColor: selected() === index() ? C.raised : C.surface,
+              borderRadius: radius(8),
+              backgroundColor: selected() === index() ? layered(C.surface, 'hover') : C.surface,
             }}
-            hoverStyle={controlHoverStyle()}
-            activeStyle={{ backgroundColor: C.pressed }}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={{ backgroundColor: layered(C.surface, 'hover') }}
+            activeStyle={{ backgroundColor: layered(C.surface, 'press') }}
+            focusStyle={quietFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
             <Text

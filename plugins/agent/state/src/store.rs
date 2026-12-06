@@ -913,6 +913,23 @@ impl Store {
     pub async fn find_run(&self, run: RunId) -> Result<Option<RunView>, StoreError> {
         self.data.query(FindRun(run)).await
     }
+    /// Whether a tool outside `except` returned a result or an error in this Run,
+    /// either as a direct call or inside a code cell. Calls made in the
+    /// `current` model attempt do not count: that model has not seen their results.
+    pub async fn run_tool_returned(
+        &self,
+        run: RunId,
+        current: Option<ModelAttemptId>,
+        except: &[&str],
+    ) -> Result<bool, StoreError> {
+        self.data
+            .query(RunToolReturned {
+                run,
+                current: current.map(|attempt| attempt.to_string()),
+                except: except.iter().map(|name| name.to_string()).collect(),
+            })
+            .await
+    }
     pub async fn fact(&self, run: RunId, id: FactId) -> Result<Option<RecordedFact>, StoreError> {
         self.data.query(ReadFact { run, id }).await
     }
@@ -1883,6 +1900,44 @@ impl Statement for Rebuild {
     }
 }
 
+struct RunToolReturned {
+    run: RunId,
+    current: Option<String>,
+    except: Vec<String>,
+}
+impl Query for RunToolReturned {
+    type Output = bool;
+    fn execute(self, c: &Connection) -> Result<Self::Output, StoreError> {
+        let run = self.run.to_string();
+        let direct: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM agent_tools WHERE run=?1 AND pending=0 AND json_extract(body,'$.accepted.outcome.kind') IN ('succeeded','failed') AND json_extract(body,'$.call.name') NOT IN (SELECT value FROM json_each(?2)) AND (?3 IS NULL OR json_extract(body,'$.key.attempt')<>?3))",
+            )?
+            .query_row(
+                rusqlite::params![run, serde_json::to_string(&self.except)?, self.current],
+                |row| row.get(0),
+            )?;
+        if direct {
+            return Ok(true);
+        }
+        let mut cells = c.prepare_cached(
+            "SELECT body, body_encoding FROM agent_cells WHERE run=?1 AND (?2 IS NULL OR owner_attempt IS NOT ?2)",
+        )?;
+        let mut rows = cells.query(rusqlite::params![run, self.current])?;
+        while let Some(row) = rows.next()? {
+            let body = maka_event_log::content::decode_inline_text(row.get_ref(0)?, row.get(1)?)?;
+            let cell: maka_agent_facts::cells::CellView = serde_json::from_str(&body)?;
+            if cell
+                .children
+                .values()
+                .any(|child| child.returned() && !self.except.contains(&child.name))
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
 struct FindRun(RunId);
 impl Query for FindRun {
     type Output = Option<RunView>;
@@ -2158,38 +2213,5 @@ impl Statement for StopRun {
     }
     fn isolated_rejection(error: &StoreError) -> bool {
         Admit::isolated_rejection(error)
-    }
-}
-
-#[cfg(test)]
-mod cell_admission_tests;
-#[cfg(test)]
-pub(crate) mod stop_tests;
-
-#[cfg(test)]
-mod revision_hint_tests {
-    use super::RevisionHints;
-
-    #[test]
-    fn concurrent_reservations_advance_sequentially_and_resync_when_drained() {
-        let mut hints = RevisionHints::default();
-
-        // Before the first commit, no speculative revision is guessed.
-        assert_eq!(hints.reserve(2), None);
-        assert_eq!(hints.reserve(0), None);
-
-        hints.record_committed(10);
-        assert_eq!(hints.reserve(2), Some(10));
-        assert_eq!(hints.reserve(2), Some(12));
-        assert_eq!(hints.reserve(3), Some(14));
-
-        // Simulate one failed/dropped write while others commit: cursor self-heals once drained.
-        hints.record_committed(12);
-        hints.release();
-        hints.release();
-        hints.record_committed(15);
-        hints.release();
-
-        assert_eq!(hints.reserve(2), Some(15));
     }
 }

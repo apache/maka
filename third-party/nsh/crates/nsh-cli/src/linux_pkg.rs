@@ -269,7 +269,7 @@ fn deb_bytes(meta: &Meta<'_>, arch: &str, files: &[Entry]) -> anyhow::Result<Vec
     let md5sums: String = files
         .iter()
         .filter_map(|f| match &f.kind {
-            Kind::File(data) => Some(format!("{:x}  {}\n", Md5::digest(data), f.path)),
+            Kind::File(data) => Some(format!("{}  {}\n", crate::hex(&Md5::digest(data)), f.path)),
             _ => None,
         })
         .collect();
@@ -587,7 +587,7 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
                 owned
                     .iter()
                     .map(|f| match &f.kind {
-                        Kind::File(data) => format!("{:x}", Sha256::digest(data)),
+                        Kind::File(data) => crate::hex(&Sha256::digest(data)),
                         _ => String::new(),
                     })
                     .collect(),
@@ -651,7 +651,7 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
         (5011, Value::Int32(vec![8])),
         (
             5092,
-            Value::Strings(vec![format!("{:x}", Sha256::digest(&payload))]),
+            Value::Strings(vec![crate::hex(&Sha256::digest(&payload))]),
         ),
         (5093, Value::Int32(vec![8])),
     ];
@@ -665,7 +665,7 @@ fn rpm_bytes(meta: &Meta<'_>, arch: &str, id: &str, all: &[Entry]) -> anyhow::Re
     let signature = rpm_header(
         62,
         vec![
-            (273, Value::String(format!("{:x}", Sha256::digest(&header)))),
+            (273, Value::String(crate::hex(&Sha256::digest(&header)))),
             (1000, Value::Int32(vec![signed.len() as u32])),
             (1004, Value::Bin(Md5::digest(&signed).to_vec())),
             (1007, Value::Int32(vec![payload_raw.len() as u32])),
@@ -875,12 +875,12 @@ mod tests {
         let sha = get_sig_string(&sig, sig_data, 273);
         assert_eq!(
             sha,
-            format!("{:x}", Sha256::digest(&bytes[header_at..header_end]))
+            crate::hex(&Sha256::digest(&bytes[header_at..header_end]))
         );
         let payload = &bytes[header_end..];
         assert_eq!(
             string_at(data, get(5092)[2]),
-            format!("{:x}", Sha256::digest(payload))
+            crate::hex(&Sha256::digest(payload))
         );
 
         // Only the app's own directories are listed: not /usr or /usr/bin.

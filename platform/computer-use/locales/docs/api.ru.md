@@ -23,7 +23,7 @@ Code Mode не требуется. Переменные и привязанны�
   Записи окон содержат `pid` и `bindable`. Выбирайте окно с `bindable: true`.
   Недоступная привязка содержит `bindingError`. Привязываемые записи macOS также содержат
   `applicationId` и `appPath`. При привязке проверяются согласие для приложения и его актуальная идентичность.
-- `const app = await cua.getApp("Name / bundle ID / app path")` или `getApp({windowId})`.
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` или `getApp({windowId}, {emit?})`.
   macOS запускает отсутствующее приложение. В Windows getApp выбирает уже открытое окно;
   используйте `await cua.computer.launch_app({app: appId})` с ID из cua.listApps(),
   затем обновите перечень и выберите нужное окно.
@@ -134,7 +134,7 @@ JavaScript `Math.round`; округлённые значения должны п
 указатель. Для нативного ввода текста предпочитайте `typeText` или `setValue`; `paste` в macOS предпочитает фоновую доставку и прибегает к вставке на переднем плане только при
 необходимости. Нативные меню могут активировать своё окно. Некоторые координатные маршруты могут
 перемещать системный указатель; метаданные доставки сообщают фактический маршрут. Нативные вызовы
-`app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` и
+`app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows), `app.pressKey(key, {deliveryMode:"foreground"})`, `app.typeText(text, {deliveryMode:"foreground"})` и
 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` явно
 запрашивают маршрут переднего плана, когда это необходимо (перетаскивание заголовка, изменение размера
 окна или перетаскивание за его пределы); по умолчанию используется `"background"`. Не повторяйте неподтверждённый ввод

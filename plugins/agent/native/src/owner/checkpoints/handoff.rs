@@ -393,11 +393,19 @@ impl Owner {
                     .prepare_creation_workspace(&owner.prefix, move |_| workspace, None, &writer)
                     .await
                     .map_err(diagnostic)?;
+                let inherited_role: Option<maka_agent_api::role::AppliedRole> = source
+                    .manifest()
+                    .await
+                    .map_err(diagnostic)?
+                    .applied_role
+                    .map(serde_json::from_value)
+                    .transpose()
+                    .map_err(|_| "agent_checkpoint_role_invalid")?;
                 let configuration = StoredSessionConfiguration {
                     incognito: false,
                     parent_session_id: None,
                     backend: Some(input.backend),
-                    applied_preset: None,
+                    applied_role: input.applied_role.or(inherited_role),
                     compaction_prompt: None,
                     collaboration_mode: CollaborationMode::Agent,
                     tools: Some(input.tools),
@@ -407,6 +415,7 @@ impl Owner {
                     labels: vec![],
                     workspace: candidate.reference(),
                     permissions: input.permissions,
+                    native_access_before_external: None,
                     boundary_revision: 0,
                 };
                 let resolved = configuration

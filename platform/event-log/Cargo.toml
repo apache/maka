@@ -39,6 +39,7 @@ schemars.workspace = true
 uuid.workspace = true
 rusqlite = { workspace = true, features = ["functions", "blob", "hooks"] }
 async-channel = "2.5.0"
+base64 = "0.23.1"
 url = "2"
 futures-util.workspace = true
 serde_json.workspace = true
@@ -50,6 +51,7 @@ tempfile.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 tokio = { workspace = true, features = ["process"] }
 zstd = { workspace = true, features = ["zdict_builder"] }
 
@@ -71,3 +73,7 @@ path = "tests/checkpoint_repository.rs"
 [[test]]
 name = "checkpoint_execution"
 path = "tests/checkpoint_execution.rs"
+
+[[test]]
+name = "content_invariants"
+path = "tests/content_invariants.rs"

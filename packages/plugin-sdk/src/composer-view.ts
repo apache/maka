@@ -120,6 +120,7 @@ export interface ComposerAttachmentTarget {
 export interface ComposerPaste {
   uris: string[];
   files: { name: string; mime: string; data: Uint8Array }[];
+  tooLarge?: { name: string }[];
 }
 
 /**
@@ -232,6 +233,7 @@ export interface ComposerCompletionSource {
     backend: AgentBackendPreference;
   }): Promise<ServiceMethods['agent']['skillCandidates']['output']>;
   sessions(query: string): Promise<AgentSession[]>;
+  roles?(query: string): Promise<ServiceMethods['agent']['roles']['output']['roles']>;
   pathLabel(path: WorkspacePath): string;
 }
 
@@ -374,6 +376,8 @@ export interface ComposerViewInput<Element = unknown> {
   readonly workspacePicker?: Element;
   /** Optional product-owned usage limits indicator rendered in the composer toolbar. */
   readonly usageLimits?: Element;
+  /** Optional product-owned Agent Role selector rendered in the composer toolbar. */
+  readonly role?: Element;
   settings(): void;
   /** The Host has no model connection: a desktop start pane asks for one first. */
   needsConnection?(): boolean;

@@ -336,8 +336,12 @@ pub struct Create {
     /// Rooms receive messages without running a model. Their mentions address Agent sessions.
     #[serde(default)]
     pub kind: SessionKind,
-    /// Apply a preset at creation; mutually exclusive with backend.
-    pub preset_id: Option<crate::preset::PresetId>,
+    /// Apply a file-driven Agent Role by slug at creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<crate::role::RoleSlug>,
+    /// Optional explicit location disambiguating project vs user role with the same slug.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_location: Option<crate::role::RoleLocation>,
     /// Initial next-turn preference; admission resolves it again.
     pub backend: Option<BackendPreference>,
     /// Treat title as a placeholder for one title derived from the first user message.
@@ -685,12 +689,11 @@ pub struct SelectBackend {
 #[serde(rename_all = "snake_case")]
 #[schemars(rename = "AgentRejection")]
 pub enum Rejection {
-    PresetNotFound,
-    PresetDisabled,
-    PresetConflict,
-    PresetModelUnavailable,
-    PresetThinkingLevelUnavailable,
-    PresetBackendConflict,
+    RoleNotFound,
+    RoleDisabled,
+    RoleInvalid,
+    RoleBackendUnavailable,
+    RoleThinkingLevelUnavailable,
     PermissionChangeRequiresUser,
     TitleInvalid,
     LabelsInvalid,
@@ -786,6 +789,9 @@ pub struct Send {
     #[serde(default)]
     #[schemars(length(max = 16))]
     pub quotes: Vec<maka_agent_facts::input::QuoteRef>,
+    /// Silent per-turn pointer to the user's currently open Stage document (prefix-cache safe).
+    #[serde(default)]
+    pub stage_context: Option<maka_agent_facts::input::StageContextRef>,
     /// Defaults to steer (injects cleanly at the next step boundary without aborting in-flight tools).
     /// Pass queue to wait until the current turn finishes before delivering.
     #[serde(default)]
@@ -907,7 +913,7 @@ pub struct Session {
     pub incognito: bool,
     pub kind: SessionKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub applied_preset: Option<crate::preset::AppliedPreset>,
+    pub applied_role: Option<crate::role::AppliedRole>,
     /// Session that initiated creation, independent of fork ancestry and task ownership.
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub parent_session_id: Option<String>,
@@ -945,6 +951,9 @@ pub struct Session {
     #[schemars(with = "maka_plugin_core::wire_schema::RequiredNullable<String>")]
     pub tail_message_id: Option<String>,
     pub activity: SessionActivity,
+    /// Terminal outcome of the latest settled Run when the session is idle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_terminal: Option<maka_agent_facts::durable::Terminal>,
 }
 #[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -2033,6 +2042,10 @@ pub enum RoomManageAction {
     AddRemoteMember {
         root_id: String,
         session_id: String,
+        #[serde(default)]
+        member_title: Option<String>,
+        #[serde(default)]
+        root_name: Option<String>,
     },
     RemoveRemoteMember {
         root_id: String,
@@ -2365,7 +2378,7 @@ pub struct ToolNames {
     pub names: Vec<String>,
 }
 pub fn contract() -> Contract {
-    use crate::preset::*;
+    use crate::role::*;
     fn method<I: JsonSchema, O: JsonSchema>(mode: MethodMode) -> Method {
         Method {
             progress: None,
@@ -2385,8 +2398,9 @@ pub fn contract() -> Contract {
         transport: Transport::Remote,
         interface: Interface::Service {
             methods: BTreeMap::from([
-                ("presets".into(), method::<PresetsRead, Vec<PresetSummary>>(MethodMode::Query)),
-                ("preset".into(), method::<PresetRead, Option<PresetDetail>>(MethodMode::Query)),
+                ("roles".into(), method::<RolesRead, RolesView>(MethodMode::Query)),
+                ("watchRoles".into(), method::<RolesRead, RolesView>(MethodMode::Subscription)),
+                ("role".into(), method::<RoleRead, Option<RoleDetail>>(MethodMode::Query)),
                 ("loadedMemories".into(), method::<LoadedMemoriesRead, Vec<LoadedMemory>>(MethodMode::Query)),
                 ("memorySource".into(), method::<MemorySourceSelection, MemoryEvidenceReference>(MethodMode::Query)),
                 ("memoryEvidence".into(), method::<MemoryEvidenceRead, MemoryEvidencePage>(MethodMode::Query)),
@@ -2396,11 +2410,14 @@ pub fn contract() -> Contract {
                 ("memory".into(), method::<MemoryRead, Option<MemoryRecord>>(MethodMode::Query)),
                 ("changeMemory".into(), method::<MemoryChange, MemoryResult>(MethodMode::Mutation)),
                 ("reconcileMemories".into(), method::<ReconcileMemories, MemoryBatchResult>(MethodMode::Mutation)),
+                ("setAutomaticMemory".into(), method::<SetAutomaticMemory, AutomaticMemoryStatus>(MethodMode::Mutation)),
+                ("automaticMemory".into(), method::<AutomaticMemoryRead, AutomaticMemoryStatus>(MethodMode::Query)),
+                ("requestMemoryExtraction".into(), method::<RequestMemoryExtraction, bool>(MethodMode::Mutation)),
                 ("rememberConversation".into(), method::<RememberConversation, MemoryBatchResult>(MethodMode::Mutation)),
                 ("extractMemories".into(), method::<ExtractMemories, MemoryBatchResult>(MethodMode::Mutation)),
-                ("createPreset".into(), method::<PresetCreate, PresetResult>(MethodMode::Mutation)),
-                ("updatePreset".into(), method::<PresetUpdate, PresetResult>(MethodMode::Mutation)),
-                ("deletePreset".into(), method::<PresetDelete, PresetResult>(MethodMode::Mutation)),
+                ("saveRole".into(), method::<RoleSave, RoleResult>(MethodMode::Mutation)),
+                ("deleteRole".into(), method::<RoleDelete, RoleResult>(MethodMode::Mutation)),
+                ("agentRole".into(), method::<AgentRoleToolInput, AgentRoleToolOutput>(MethodMode::Mutation)),
                 ("sessionMcp".into(), method::<SessionMcp, SessionMcpAttached>(MethodMode::Subscription)),
                 ("projectMcp".into(), method::<McpRead, McpView>(MethodMode::Query)),
                 ("trustProjectMcp".into(), method::<McpTrust, McpTrustResult>(MethodMode::Mutation)),
@@ -2492,6 +2509,10 @@ pub fn contract() -> Contract {
                 (
                     "schedule".into(),
                     method::<ScheduleChange, ScheduleResult>(MethodMode::Mutation),
+                ),
+                (
+                    "testScheduleScript".into(),
+                    method::<ScheduleScriptTest, ScheduleScriptTestResult>(MethodMode::Mutation),
                 ),
                 (
                     "list".into(),
@@ -2660,6 +2681,10 @@ pub fn contract() -> Contract {
                         )]),
                         ..method::<SaveFile, SaveFileResult>(MethodMode::Mutation)
                     },
+                ),
+                (
+                    "resolveRevealTarget".into(),
+                    method::<WorkspaceFileReveal, String>(MethodMode::Query),
                 ),
                 (
                     "resolveFileLink".into(),
@@ -2925,8 +2950,20 @@ pub fn contract() -> Contract {
                     method::<maka_agent_facts::read::ReadInput, cross_root::ReadOutput>(MethodMode::Query),
                 ),
                 (
+                    cross_root::LIST.into(),
+                    method::<SessionListInput, SessionListOutput>(MethodMode::Query),
+                ),
+                (
                     cross_root::DELIVER.into(),
-                    method::<cross_root::DeliveryRequest, serde_json::Value>(MethodMode::Mutation),
+                    Method {
+                        resources: BTreeMap::from([(
+                            "attachments".into(),
+                            maka_plugin_core::contract::binary_resource_type().optional(),
+                        )]),
+                        ..method::<cross_root::DeliveryRequest, serde_json::Value>(
+                            MethodMode::Mutation,
+                        )
+                    },
                 ),
                 (
                     "sessionManage".into(),

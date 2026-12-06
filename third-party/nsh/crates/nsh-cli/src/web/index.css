@@ -15,5 +15,9 @@ html, body { margin: 0; height: 100%; overflow: hidden; }
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes appear { from { opacity: 0; } }
 #status.failed { pointer-events: auto; }
+#status button { font: inherit; color: inherit; background: rgba(128,128,128,.12); border: 1px solid rgba(128,128,128,.4);
+  border-radius: 8px; padding: 6px 16px; cursor: pointer; }
+#status button:hover { background: rgba(128,128,128,.2); }
+#status button:active { background: rgba(128,128,128,.28); }
 #status pre { margin: 0; max-width: 640px; max-height: 50vh; overflow: auto; text-align: left; white-space: pre-wrap;
   font: 12px/1.5 ui-monospace, Menlo, Consolas, monospace; opacity: .7; -webkit-user-select: text; user-select: text; }

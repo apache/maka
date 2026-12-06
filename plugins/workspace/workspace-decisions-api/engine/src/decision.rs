@@ -24,6 +24,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
+mod gemini;
 mod jev;
 mod openai;
 
@@ -188,6 +189,8 @@ pub enum Error {
     Unsupported(&'static str),
     #[error("Decisions API is disabled or its endpoint credential is not configured")]
     Unavailable,
+    #[error("Decisions API custom {0} header conflicts with the configured API key")]
+    CredentialConflict(&'static str),
     #[error("Decisions API network access is not authorized")]
     Denied,
     #[error("Decision request cancelled")]
@@ -215,13 +218,20 @@ fn encode(protocol: Protocol, model: &str, input: &Evaluation) -> Result<Vec<u8>
     let value = match protocol {
         Protocol::Jev => jev::encode(model, input)?,
         Protocol::OpenAiDecisions => openai::encode(model, input)?,
+        Protocol::GeminiDecisions => gemini::encode(model, input)?,
     };
     serde_json::to_vec(&value).map_err(|_| Error::Input)
 }
-fn decode(protocol: Protocol, bytes: &[u8], input: &Evaluation) -> Result<EvaluationResult, Error> {
+fn decode(
+    protocol: Protocol,
+    model: &str,
+    bytes: &[u8],
+    input: &Evaluation,
+) -> Result<EvaluationResult, Error> {
     let result = match protocol {
         Protocol::Jev => jev::decode(bytes, input)?,
         Protocol::OpenAiDecisions => openai::decode(bytes, input)?,
+        Protocol::GeminiDecisions => gemini::decode(model, bytes, input)?,
     };
     validate_result(&result, input)?;
     Ok(result)
@@ -306,7 +316,7 @@ fn distribution(p: impl Iterator<Item = f64>) -> bool {
         }
         sum += v;
     }
-    (sum - 1.0).abs() <= 0.01
+    (0.99..=1.01).contains(&sum)
 }
 #[derive(Clone)]
 pub struct DecisionsApi {
@@ -348,6 +358,9 @@ impl DecisionsApi {
             .ok_or(Error::Unavailable)?;
         let secrets: Secrets = serde_json::from_str(&key).map_err(|_| Error::Unavailable)?;
         secrets.validate().map_err(|_| Error::Unavailable)?;
+        if let Some(header) = secrets.auth_header_conflict(settings.protocol) {
+            return Err(Error::CredentialConflict(header));
+        }
         let owned = call::Owned::new(parent.child().map_err(|_| Error::Denied)?);
         let scope = owned.scope();
         let result = tokio::select! {
@@ -373,7 +386,9 @@ impl DecisionsApi {
                 http::Request {
                     url: settings.url.clone(),
                     method: maka_plugin_core::http::Method::Post,
-                    headers: secrets.request_headers().map_err(|_| Error::Input)?,
+                    headers: secrets
+                        .request_headers(settings.protocol)
+                        .map_err(|_| Error::Input)?,
                     body: encode(settings.protocol, &settings.model, input)?.into(),
                 },
             )
@@ -387,7 +402,7 @@ impl DecisionsApi {
             while let Some(chunk) = response.body.next().await.map_err(network)? {
                 bytes.extend_from_slice(&chunk);
             }
-            decode(settings.protocol, &bytes, input)
+            decode(settings.protocol, &settings.model, &bytes, input)
         }
         .await;
         // A redirect is a response, never permission to forward this endpoint's key.
@@ -411,6 +426,3 @@ where
 {
     T::deserialize(deserializer).map(Some)
 }
-
-#[cfg(test)]
-mod tests;

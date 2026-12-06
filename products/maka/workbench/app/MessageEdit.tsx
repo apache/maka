@@ -22,7 +22,7 @@ import { tr } from './locale';
 import { toast } from './toastStore';
 import { cleanup, computed, effect, inputAction, keymap, signal, Text, untracked, View } from 'nsh';
 import type { Signal } from 'nsh';
-import { Button, Input } from 'nsh/base';
+import { Input } from 'nsh/base';
 import { useHost } from './host';
 import {
   canRegenerateFromText,
@@ -33,9 +33,11 @@ import {
 } from './history';
 import { readOriginal, type OriginalMessage } from './MessageCopy';
 import type { MessageMenu } from './messageMenu';
+import { hasOpenModalSurface } from './ModalDialog';
 import { forkTitle, type SessionAction } from './sessionLifecycle';
 import { Icon } from './Icon';
 import {
+  Button,
   bodyTextStyle,
   C,
   captionTextStyle,
@@ -304,22 +306,23 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
       if (props.state() === sending) props.state.set({ ...sending, sending: false });
     }
   };
-  let unbind = () => {};
-  cleanup(() => unbind());
+  const focused = signal(false);
+  effect(() => {
+    if (!focused() || hasOpenModalSurface()) return;
+    return keymap.bind(
+      'escape',
+      () => {
+        if (!composing()) cancel();
+      },
+      { when: 'always' },
+    );
+  });
   return (
     <If when={edit()}>
       {(current) => (
         <View
-          ref={(node) => {
-            unbind();
-            unbind = keymap.bind(
-              'escape',
-              () => {
-                if (!composing()) cancel();
-              },
-              { when: 'always', within: node },
-            );
-          }}
+          onFocusIn={() => focused.set(true)}
+          onFocusOut={() => focused.set(false)}
           style={{ alignSelf: 'flex-end', width: '78%', minWidth: 0, gap: 8 }}
         >
           <View
@@ -327,7 +330,7 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               paddingHorizontal: 16,
               paddingVertical: 12,
               borderRadius: radius(20),
-              backgroundColor: C.card,
+              backgroundColor: C.sheet,
               borderWidth: lineWidth(),
               borderColor: C.accent,
             }}
@@ -392,7 +395,6 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               disabled={current().sending}
               onPress={inputAction(cancel, null)}
               style={controlStyle()}
-              hoverStyle={controlHoverStyle()}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -403,7 +405,6 @@ export function MessageEditor(props: EditProps & { state: Signal<InlineEdit | nu
               disabled={!sendable()}
               onPress={inputAction(send, target())}
               style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
-              hoverStyle={controlHoverStyle()}
               focusStyle={controlFocusStyle()}
               disabledStyle={controlDisabledStyle}
             >
@@ -503,7 +504,6 @@ export function TurnRetry(props: {
           disabled={pending()}
           onPress={inputAction(retry, target())}
           style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 4 }}
-          hoverStyle={controlHoverStyle()}
           focusStyle={controlFocusStyle()}
           disabledStyle={controlDisabledStyle}
         >

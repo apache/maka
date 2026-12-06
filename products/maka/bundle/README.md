@@ -52,7 +52,7 @@ maka application build-ui --entry ui/index.tsx --output ui-build
 maka application compose --configuration installation.json --output product-source
 ```
 
-`compose` emits `host.json`, `endpoints.json`, `native-grants.json`, resolved `installation.json` keys, and `.maka-plugin` archives into a fresh directory. Keep the emitted `keys` and `hostDeployment` when re-composing an existing installation so state stays attached to its original owners. Commit and serve an explicit deployment with `maka host init`, `maka application commit`, and `maka application serve` (`--help` lists required flags).
+`compose` emits `host.json`, `endpoints.json`, resolved `installation.json` keys, and `.maka-plugin` archives into a fresh directory. Keep the emitted `keys` and `hostDeployment` when re-composing an existing installation so state stays attached to its original owners. Commit and serve an explicit deployment with `maka host init`, `maka application commit`, and `maka application serve` (`--help` lists required flags).
 
 ## Verification
 

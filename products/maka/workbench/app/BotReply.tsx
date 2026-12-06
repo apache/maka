@@ -18,7 +18,7 @@
  */
 
 import { cleanup, computed, platform, signal, Text, View } from 'nsh';
-import { Button, ContextMenu, MenuItem, TextView } from 'nsh/base';
+import { ContextMenu, MenuItem, TextView } from 'nsh/base';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from './codeBlockLook';
 import { MarkdownImageView } from './MarkdownImage';
 import { MermaidView } from './MermaidView';
@@ -38,12 +38,15 @@ import type { BindTextViewToc } from './turnToc';
 import { reportClipboardError, writeClipboardText } from './MessageCopy';
 import { createMessageSelection } from './messageSelection';
 import {
+  Button,
   C,
   captionTextStyle,
   chatBodyTextStyle,
   floatingStyle,
   menuRowHoverStyle,
   menuRowStyle,
+  quietFocusStyle,
+  stateLayer,
 } from './ui';
 
 /** Messages the Bot sent with `SendUser`, shown as its reply in the Chat view. */
@@ -406,8 +409,7 @@ export function BotWaiting(props: {
         <Button
           accessibilityLabel={toggleLabel()}
           style={{ alignSelf: 'flex-start' }}
-          hoverStyle={{ backgroundColor: C.raised }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          focusStyle={quietFocusStyle()}
           onPress={() => expanded.set(!expanded())}
         >
           <Text style={{ ...captionTextStyle, color: C.secondary }}>{toggleLabel()}</Text>

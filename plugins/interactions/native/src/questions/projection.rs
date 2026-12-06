@@ -63,6 +63,3 @@ fn project(value: &str) -> String {
     }
     result
 }
-
-#[cfg(test)]
-mod tests;

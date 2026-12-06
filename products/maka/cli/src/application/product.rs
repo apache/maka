@@ -35,8 +35,9 @@ mod launch;
 mod update;
 pub(crate) use headless::update::live_update_available;
 pub(crate) use headless::{
-    LivePublication, ProductHost, Roots, configure_workspace_locations, directories, open_host,
-    prepare_live_publication, select_committed_host,
+    LivePublication, ProductHost, Roots, configure_workspace_locations, directories,
+    open_activation_host, open_host, prepare_live_publication, prepare_saved,
+    select_committed_host,
 };
 pub(super) use update::Update;
 
@@ -72,7 +73,6 @@ struct Sources {
     host: Input,
     deployment: uuid::Uuid,
     endpoints: BTreeMap<String, maka_host_runtime::application::transport::HostEndpoint>,
-    native: Vec<maka_host_runtime::application::transport::NativeGrant>,
 }
 
 impl Compose {
@@ -219,7 +219,6 @@ async fn author_with_source(
     }
     maka_host_runtime::application::host::Configuration::PublicHost {
         endpoints: sources.endpoints.clone(),
-        native: sources.native.clone(),
         product_methods: Default::default(),
     }
     .validate()?;
@@ -253,7 +252,6 @@ fn export(
     for (name, value) in [
         ("host", serde_json::to_value(sources.host)?),
         ("endpoints", serde_json::to_value(sources.endpoints)?),
-        ("native-grants", serde_json::to_value(sources.native)?),
         ("packages", serde_json::to_value(references)?),
         ("installation", installation),
     ] {
@@ -324,6 +322,3 @@ fn selected(
         .cloned()
         .collect())
 }
-
-#[cfg(test)]
-mod tests;

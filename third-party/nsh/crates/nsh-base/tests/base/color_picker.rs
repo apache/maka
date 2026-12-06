@@ -510,3 +510,39 @@ fn colors_the_app_sets_back_late_keep_the_channels_set_since() {
     app.submit("label:Lightness").unwrap();
     app.wait_for("text:Ends oklch(70% 0.188 259.8)").unwrap();
 }
+
+/// A picker's field the app describes by its help line.
+#[component]
+fn DescribedColorField() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            color_picker().child(
+                color_field()
+                    .accessibility_label("Color")
+                    .accessibility_described_by(help)
+                    .w(px(200.0))
+                    .h(px(30.0)),
+            ),
+        )
+        .child(text("Hex, RGB or HSL.").element_ref(&help))
+}
+
+#[test]
+fn a_fields_help_line_is_read_on_the_field() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedColorField>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("label:Color"),
+        Ok(Some(screen.id("text:Hex, RGB or HSL.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("label:Color"),
+        Ok(Some("Hex, RGB or HSL.".to_owned()))
+    );
+}

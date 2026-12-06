@@ -551,8 +551,11 @@ pub(crate) fn dispatch(cx: *mut JsContext, touch: &TouchEvent) -> Result<(), JsV
     let lifted = matches!(phase, TouchPhase::End | TouchPhase::Cancel);
     let mut gesture = t.gesture.get();
     match phase {
-        // The gesture starts with the first finger.
-        TouchPhase::Start if touch.points.len() == 1 => gesture = PanGesture::begin(touch),
+        // The gesture starts with the first fingers: no other was down
+        // (two landing together come in one event).
+        TouchPhase::Start if touch.points.iter().all(|p| p.changed) => {
+            gesture = PanGesture::begin(touch)
+        }
         TouchPhase::Start | TouchPhase::Move => gesture.update(touch),
         TouchPhase::End | TouchPhase::Cancel => {}
     }

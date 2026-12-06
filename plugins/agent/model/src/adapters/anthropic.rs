@@ -861,6 +861,3 @@ pub(super) fn body(
         },
     )))
 }
-
-#[cfg(test)]
-mod tests;

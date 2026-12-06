@@ -32,7 +32,9 @@ import {
   floatingStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  quietFocusStyle,
   radius,
+  stateLayer,
   textTooltip,
 } from './ui';
 
@@ -106,8 +108,8 @@ export function RecentWorkspaces(props: {
                   flexShrink: 1,
                 }
           }
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          focusVisibleStyle={quietFocusStyle()}
         >
           <Icon name="folder" size={composerToolbarIconSize} color={C.muted} />
           <If when={!iconOnly()}>
@@ -132,7 +134,7 @@ export function RecentWorkspaces(props: {
         </View>
       }
       itemStyle={{ padding: 0 }}
-      itemClass={`rounded-lg focus:bg-[${C.floatingRaised}]`}
+      itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
       renderGroup={() => <View style={menuSeparatorStyle()} />}
       renderItem={(item) => (
         <View

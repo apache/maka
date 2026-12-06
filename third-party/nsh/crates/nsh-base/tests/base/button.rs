@@ -1,7 +1,9 @@
 //! `Button`: `hitSlop` widens where presses count past its bounds, as a
 //! view's does: the platforms get it on the button's pressable view, it
 //! follows a binding, and a button without one gets none. The mouse over
-//! it reaches the view that placed it, as over any component.
+//! it reaches the view that placed it, as over any component. `expanded`
+//! and `hasPopup` reach screen readers, as a menu trigger's or a
+//! disclosure's, and follow signals.
 
 use std::sync::{Arc, Mutex};
 
@@ -143,4 +145,59 @@ fn the_view_placing_it_hears_the_mouse_come_move_and_leave() {
     app.hover("text:B").unwrap();
     app.wait_for("text:log:A enter 8.5,8.5;A move 8.5;A leave;B enter 8.5,25.5;B move 8.5")
         .unwrap();
+}
+
+/// A menu's trigger whose popup the app shows itself, a disclosure, and a
+/// button that opens nothing.
+#[component]
+fn Openers() -> impl IntoElement {
+    let open = signal(false);
+    let shown = signal(false);
+    view()
+        .child(
+            button()
+                .has_popup(true)
+                .expanded(move || Some(open.get()))
+                .on_press(move || open.update(|o| *o = !*o))
+                .child(text("Actions")),
+        )
+        .child(
+            button()
+                .expanded(move || Some(shown.get()))
+                .on_press(move || shown.update(|s| *s = !*s))
+                .child(text("Details")),
+        )
+        .child(button().child(text("Plain")))
+}
+
+#[test]
+fn expanded_and_has_popup_reach_screen_readers_and_follow_signals() {
+    let (mut app, _) = start::<Openers>();
+    let state = |app: &Headless, name: &str| {
+        app.screen()
+            .accessibility_state(&format!("role:button[{name}]"))
+            .unwrap()
+    };
+    let trigger = state(&app, "Actions");
+    assert_eq!(trigger.expanded, Some(false));
+    assert!(trigger.has_popup, "a menu's trigger opens a popup");
+    let disclosure = state(&app, "Details");
+    assert_eq!(disclosure.expanded, Some(false));
+    assert!(
+        !disclosure.has_popup,
+        "a disclosure shows its content in place"
+    );
+    // A button that opens nothing says neither.
+    let plain = state(&app, "Plain");
+    assert_eq!(plain.expanded, None);
+    assert!(!plain.has_popup);
+
+    app.press("text:Actions").unwrap();
+    assert_eq!(state(&app, "Actions").expanded, Some(true));
+    assert!(state(&app, "Actions").has_popup);
+    assert_eq!(state(&app, "Details").expanded, Some(false));
+    app.press("text:Details").unwrap();
+    assert_eq!(state(&app, "Details").expanded, Some(true));
+    app.press("text:Actions").unwrap();
+    assert_eq!(state(&app, "Actions").expanded, Some(false));
 }

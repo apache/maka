@@ -6,7 +6,7 @@ export function createDom(invoke, values, reactive, live, wake) {
   const handlers = new WeakMap(), owners = new WeakMap(), heldProps = new WeakMap();
   let touches, measure, hot, platform, base;
   const prototype = Object.create(null);
-  for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "sendInput", "load", "seek"]) {
+  for (const name of ["focus", "blur", "clearSelection", "selectAll", "scrollTo", "zoomTo", "scrollToIndex", "scrollToEnd", "reveal", "reload", "goBack", "goForward", "stopLoading", "injectJavaScript", "postMessage", "insertText", "sendInput", "load", "seek", "captureFrame"]) {
     prototype[name] = function (argument) { const id = values.nodeIds.get(this); if (id === undefined) throw new TypeError("nsh: not a node"); return call(314, [id, name, argument]); };
   }
   // A page's web view is an iframe whose document the app may not read:
@@ -98,10 +98,14 @@ export function createDom(invoke, values, reactive, live, wake) {
     for (const key of Object.keys(next)) set(key, next[key]);
   };
   const dynamic = (value, depth = 0) => typeof value === "function" || (depth < 64 && Array.isArray(value) && value.some(item => dynamic(item, depth + 1)));
-  const itemMemo = fn => reactive.computed(() => { const value = fn(); return typeof value === "function" ? itemMemo(value) : value; });
-  const memoize = items => items.length > 1 && items.some(item => typeof item === "function")
-    ? items.map(item => typeof item === "function" ? itemMemo(item) : item)
-    : items;
+  const memoize = (value, depth = 0) => {
+    if (typeof value === "function") return itemMemo(value);
+    if (depth < 64 && Array.isArray(value) && dynamic(value, depth)) {
+      return value.map(item => memoize(item, depth + 1));
+    }
+    return value;
+  };
+  const itemMemo = fn => reactive.computed(() => memoize(fn()));
   // As QuickJS's insert (Solid's insertExpression): a returned function gets
   // an effect of its own and each function of an array a memo of its own;
   // tracked by the outer effect, what they read would make the components again.

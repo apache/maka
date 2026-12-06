@@ -1,0 +1,1367 @@
+/*
+ * Licensed to the Apache Software Foundation (ASF) under one
+ * or more contributor license agreements.  See the NOTICE file
+ * distributed with this work for additional information
+ * regarding copyright ownership.  The ASF licenses this file
+ * to you under the Apache License, Version 2.0 (the
+ * "License"); you may not use this file except in compliance
+ * with the License.  You may obtain a copy of the License at
+ *
+ *     http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing,
+ * software distributed under the License is distributed on an
+ * "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+ * KIND, either express or implied.  See the License for the
+ * specific language governing permissions and limitations
+ * under the License.
+ */
+
+import {
+  cleanup,
+  computed,
+  effect,
+  signal,
+  untracked,
+  type JSX,
+  type Signal,
+  type ViewRef,
+} from 'nsh';
+import type {
+  QuoteRef,
+  ResourceUpdate,
+  StageActiveContext,
+  StageOpenOptions,
+  StagePromptFile,
+  StageRoute,
+  StageTabMeta,
+  UiContributionRef,
+  UiRuntime,
+  UiText,
+  WorkspacePath,
+} from '../../../../../packages/plugin-sdk/src/index.js';
+import type {
+  WorkspaceFocusTarget,
+  WorkspacePullRequestTarget,
+  WorkspaceSourceItem,
+} from '../../../../../packages/plugin-sdk/src/workspace-view.js';
+import {
+  createCurrentDiff,
+  currentDiffTargetKey,
+  type CurrentDiffModel,
+  type CurrentDiffTarget,
+} from '../currentDiffState';
+import { createCurrentFile, type CurrentFileModel, type FileCodeNavigation } from '../CurrentFile';
+import type { DiffReviewBridge } from '../CurrentDiff';
+import type { Host } from '../host';
+import type { ImagePreview } from '../ImageThumbnail';
+import type { ViewerImage } from '../ImageViewer';
+import { tr } from '../locale';
+import {
+  type CodeDefinitionResult as AgentCodeDefinitionResult,
+  type CodeHoverResult as AgentCodeHoverResult,
+  type CodeLocation as AgentCodeLocation,
+  type CodeReferencesResult as AgentCodeReferencesResult,
+  createReviewStore,
+  formatPrKey,
+  type GitHubReplyCommentResult,
+  parentPathOf,
+  type ReviewNote,
+} from '../reviewState';
+import { settingsValue } from '../settingsOperations';
+import { completed, createTerminals, type TerminalModel, terminalRunning } from '../terminalState';
+import { errorText, UiError } from '../text';
+import {
+  createWorkspaceFiles,
+  externalBasename,
+  filePathKey,
+  isWorkspacePath,
+  type WorkspaceFileAnchor,
+  type WorkspaceFileTarget,
+} from '../workspaceFileState';
+
+export type ResourceSection = 'launchpad' | 'files' | 'changes' | 'terminals' | 'agent-terminals';
+
+export type StageSectionTab = 'launchpad' | 'files' | 'changes' | 'terminals';
+
+export type ResourceTab = {
+  instance: number;
+  identity: string;
+  sessionId: string;
+  title: string;
+} & (
+  | { kind: 'file'; model: CurrentFileModel }
+  | { kind: 'diff'; model: CurrentDiffModel }
+  | { kind: 'image'; image: Pick<ImagePreview, 'uri'> }
+  | { kind: 'terminal'; model: TerminalModel }
+  | {
+      kind: 'pr';
+      repo?: { host: string; owner: string; repo: string };
+      number: number;
+    }
+  | {
+      kind: 'stage';
+      contribution: UiContributionRef;
+      tabKey: string;
+      params: Signal<unknown>;
+      meta: Signal<StageTabMeta>;
+      activeContext: Signal<StageActiveContext | null>;
+    }
+);
+
+export type StageOverlayEntry = {
+  id: number;
+  render: (close: () => void) => JSX.Element;
+};
+
+type ImageViewerState = { tab: ResourceTab; image: ViewerImage; close(): void };
+
+type NavStep =
+  | { kind: 'section'; section: 'launchpad' | 'files' | 'changes' }
+  | { kind: 'file'; target: WorkspaceFileTarget; rawSource?: boolean }
+  | { kind: 'diff'; target: CurrentDiffTarget }
+  | { kind: 'pr'; target: WorkspacePullRequestTarget }
+  | { kind: 'stage'; route: StageRoute };
+
+const isMarkdownPath = (title: string): boolean => /\.(md|markdown|mdx)$/i.test(title.trim());
+
+const resolveUiText = (text: UiText, locale?: string): string =>
+  (locale && text.translations?.[locale]) || text.fallback;
+
+// Window presentation state only. All resource authority remains in the
+// original Host selector; no session, draft or backend data is duplicated here.
+export function createResources(
+  host: Host,
+  options: {
+    runtime?: UiRuntime<JSX.Element> | null;
+    sessions(): readonly string[];
+    blocked(): boolean;
+    directory(sessionId: string): string | undefined;
+    prompt?(
+      sessionId: string,
+      input: {
+        text?: string;
+        quotes?: QuoteRef[];
+        files?: readonly StagePromptFile[];
+        mode: 'insert' | 'send';
+      },
+    ): boolean;
+    canPrompt?(): boolean;
+    report(reason: unknown): void;
+  },
+) {
+  const shown = signal(false);
+  const fullscreen = signal(false);
+  const openSections = signal<StageSectionTab[]>([]);
+  const tabs = signal<ResourceTab[]>([]);
+  const parked = new Map<string, ResourceTab[]>();
+  const active = signal<number | ResourceSection>('launchpad');
+  const focusRequest = signal(false);
+  const instance = signal(0);
+  const imageViewer = signal<ImageViewerState | null>(null);
+  const overlays = signal<readonly StageOverlayEntry[]>([]);
+  let nextOverlayId = 0;
+  const reviewStore = createReviewStore();
+  const navStack = signal<NavStep[]>([]);
+  const navIndex = signal(-1);
+  let navigatingHistory = false;
+  let anchorNonce = 0;
+  let nextInstance = 0;
+  const session = signal<string | null>(null);
+  let pendingPreview: { sessionId: string } | null = null;
+  let alive = true;
+  let root: ViewRef | undefined;
+  const focused = signal(false);
+  const lastTerminal = new Map<string, string>();
+  const headers = new Map<string, WorkspaceFocusTarget>();
+  let opener: (() => boolean) | undefined;
+
+  const dispose = (tab: ResourceTab) => {
+    if (tab.kind !== 'image' && tab.kind !== 'pr' && tab.kind !== 'stage') tab.model.dispose();
+  };
+
+  const ensureSectionTab = (section: StageSectionTab) => {
+    if (!openSections().includes(section)) {
+      openSections.set([...openSections(), section]);
+    }
+  };
+
+  const resetHistory = () => {
+    navStack.set([]);
+    navIndex.set(-1);
+  };
+
+  const recordStep = (step: NavStep) => {
+    if (navigatingHistory) return;
+    const stack = navStack().slice(0, navIndex() + 1);
+    const last = stack.at(-1);
+    if (
+      last &&
+      last.kind === step.kind &&
+      ((last.kind === 'section' && step.kind === 'section' && last.section === step.section) ||
+        (last.kind === 'pr' && step.kind === 'pr' && last.target.number === step.target.number) ||
+        (last.kind === 'file' &&
+          step.kind === 'file' &&
+          last.target.sessionId === step.target.sessionId &&
+          filePathKey(last.target.path) === filePathKey(step.target.path) &&
+          last.target.anchor?.line === step.target.anchor?.line) ||
+        (last.kind === 'diff' &&
+          step.kind === 'diff' &&
+          last.target.area === step.target.area &&
+          last.target.path.bytesBase64 === step.target.path.bytesBase64) ||
+        (last.kind === 'stage' &&
+          step.kind === 'stage' &&
+          last.route.tabKey === step.route.tabKey &&
+          last.route.target.id === step.route.target.id &&
+          last.route.target.path.join('/') === step.route.target.path.join('/')))
+    ) {
+      return;
+    }
+    const next = [...stack, step].slice(-32);
+    navStack.set(next);
+    navIndex.set(next.length - 1);
+  };
+
+  const adopt = (selected: string | null) => {
+    pendingPreview = null;
+    if (selected !== session()) {
+      imageViewer.set(null);
+      overlays.set([]);
+      fullscreen.set(false);
+      openSections.set([]);
+      const drafts = tabs().filter(
+        (tab) => tab.kind === 'file' && (tab.model.dirty() || tab.model.saving()),
+      );
+      for (const tab of tabs()) {
+        if (tab.kind === 'file' && drafts.includes(tab)) {
+          tab.model.suspend();
+        } else dispose(tab);
+      }
+      if (session() && drafts.length) parked.set(session()!, drafts);
+      tabs.set(selected ? (parked.get(selected) ?? []) : []);
+      if (selected) parked.delete(selected);
+      resetHistory();
+      shown.set(false);
+      active.set('launchpad');
+      focusRequest.set(false);
+      instance.set(instance() + 1);
+      session.set(selected);
+      opener = undefined;
+    }
+  };
+
+  effect(() => {
+    const sessions = options.sessions();
+    untracked(() => {
+      if (session() !== null && !sessions.includes(session()!)) adopt(null);
+      if (pendingPreview && !sessions.includes(pendingPreview.sessionId)) pendingPreview = null;
+      for (const id of headers.keys()) if (!sessions.includes(id)) headers.delete(id);
+      for (const id of lastTerminal.keys()) if (!sessions.includes(id)) lastTerminal.delete(id);
+      for (const [id, drafts] of parked)
+        if (!sessions.includes(id)) {
+          drafts.forEach(dispose);
+          parked.delete(id);
+        }
+      reviewStore.pruneSessions(sessions);
+    });
+  });
+
+  const admits = (sessionId: string) =>
+    alive && !options.blocked() && options.sessions().includes(sessionId);
+
+  const reveal = () => {
+    if (!shown()) {
+      instance.set(instance() + 1);
+      focusRequest.set(true);
+    }
+    shown.set(true);
+  };
+
+  const select = (target: { sessionId: string; instance: number }) => {
+    if (
+      !admits(target.sessionId) ||
+      !tabs().some((tab) => tab.instance === target.instance && tab.sessionId === target.sessionId)
+    )
+      return;
+    pendingPreview = null;
+    imageViewer.set(null);
+    active.set(target.instance);
+    const chosen = tabs().find((t) => t.instance === target.instance);
+    if (chosen?.kind === 'file') {
+      recordStep({ kind: 'file', target: chosen.model.target });
+    } else if (chosen?.kind === 'diff') {
+      recordStep({ kind: 'diff', target: chosen.model.target });
+    } else if (chosen?.kind === 'pr') {
+      recordStep({
+        kind: 'pr',
+        target: {
+          sessionId: chosen.sessionId,
+          ...(chosen.repo ? { repo: chosen.repo } : {}),
+          number: chosen.number,
+          title: chosen.title,
+        },
+      });
+    }
+    reveal();
+  };
+
+  const openPullRequest = (target: WorkspacePullRequestTarget) => {
+    if (!admits(target.sessionId)) return;
+    const repoKey = target.repo
+      ? `${target.repo.host.toLowerCase()}/${target.repo.owner}/${target.repo.repo}`
+      : 'default';
+    const identity = `pr:${repoKey}#${target.number}`;
+    const initialTitle = target.title
+      ? `#${target.number} ${target.title}`
+      : `PR #${target.number}`;
+    open(target.sessionId, identity, (instance) => ({
+      kind: 'pr',
+      instance,
+      identity,
+      sessionId: target.sessionId,
+      title: initialTitle,
+      ...(target.repo ? { repo: target.repo } : {}),
+      number: target.number,
+    }));
+    recordStep({ kind: 'pr', target });
+    opener = headerOpener(target.sessionId);
+  };
+
+  const updateTabTitle = (instanceId: number, nextTitle: string) => {
+    const current = tabs();
+    const found = current.find((t) => t.instance === instanceId);
+    if (!found || found.title === nextTitle) return;
+    tabs.set(current.map((t) => (t.instance === instanceId ? { ...t, title: nextTitle } : t)));
+  };
+
+  const open = (sessionId: string, identity: string, build: (instance: number) => ResourceTab) => {
+    if (!admits(sessionId)) return undefined;
+    adopt(sessionId);
+    imageViewer.set(null);
+    let tab = tabs().find((candidate) => candidate.identity === identity);
+    if (!tab) {
+      tab = build(++nextInstance);
+      tabs.set([...tabs(), tab]);
+    }
+    active.set(tab.instance);
+    reveal();
+    focusRequest.set(true);
+    return tab;
+  };
+
+  const resolveSessionForStage = (requested?: string | null): string | null => {
+    if (requested && admits(requested)) return requested;
+    const current = session();
+    if (current && admits(current)) return current;
+    const available = options.sessions()[0] ?? null;
+    return available && admits(available) ? available : null;
+  };
+
+  const openPluginStage = (
+    contribution: UiContributionRef,
+    stageOptions?: StageOpenOptions,
+  ): boolean => {
+    if (contribution.declaration.kind !== 'stage') return false;
+    const targetSession = resolveSessionForStage(stageOptions?.sessionId);
+    if (!targetSession) return false;
+    if (contribution.instance.package?.id === 'maka.agent.workspace-files') {
+      if (contribution.id === 'terminals') {
+        inventory({ sessionId: targetSession, kind: 'terminals' });
+        return true;
+      }
+      if (contribution.id === 'agent-terminals') {
+        inventory({ sessionId: targetSession, kind: 'agent-terminals' });
+        return true;
+      }
+      if (contribution.id === 'changes') {
+        openChanges({ sessionId: targetSession });
+        return true;
+      }
+      if (contribution.id === 'files') {
+        openFiles({ sessionId: targetSession });
+        return true;
+      }
+    }
+    const singleton = Boolean(contribution.declaration.singleton);
+    const tabKey = singleton ? contribution.id : (stageOptions?.tabKey ?? contribution.id);
+    const identity = JSON.stringify(['stage', contribution.instance.path, contribution.id, tabKey]);
+    const defaultMeta: StageTabMeta = {
+      title: resolveUiText(contribution.declaration.title, options.runtime?.locale()),
+      ...(contribution.declaration.icon ? { icon: contribution.declaration.icon } : {}),
+    };
+    const existing = tabs().find((candidate) => candidate.identity === identity);
+    const tab = open(targetSession, identity, (instance) => ({
+      kind: 'stage',
+      instance,
+      identity,
+      sessionId: targetSession,
+      title: defaultMeta.title,
+      contribution,
+      tabKey,
+      params: signal<unknown>(stageOptions?.params),
+      meta: signal<StageTabMeta>(defaultMeta),
+      activeContext: signal<StageActiveContext | null>(null),
+    }));
+    if (existing?.kind === 'stage' && stageOptions?.params !== undefined) {
+      existing.params.set(stageOptions.params);
+    }
+    if (!tab) return false;
+    recordStep({
+      kind: 'stage',
+      route: {
+        target: { path: [...contribution.instance.path], id: contribution.id },
+        tabKey,
+        params: stageOptions?.params,
+      },
+    });
+    return true;
+  };
+
+  const openStageRoute = (route: StageRoute, sessionId?: string | null): boolean => {
+    const rt = options.runtime;
+    if (!rt) return false;
+    const match = rt
+      .stages()
+      .find(
+        (item) =>
+          item.id === route.target.id &&
+          item.instance.path.length === route.target.path.length &&
+          item.instance.path.every((seg, idx) => seg === route.target.path[idx]),
+      );
+    if (!match) return false;
+    return openPluginStage(match, { tabKey: route.tabKey, params: route.params, sessionId });
+  };
+
+  const openStageUri = (uri: string, sessionId?: string | null): boolean => {
+    const rt = options.runtime;
+    if (!rt) return false;
+    const match = /^([a-zA-Z][a-zA-Z0-9+.-]*):/.exec(uri);
+    if (!match) return false;
+    const contribution = rt.stageForScheme(match[1].toLowerCase());
+    if (!contribution || contribution.declaration.kind !== 'stage') return false;
+    const tabKey = contribution.declaration.singleton ? contribution.id : uri;
+    return openPluginStage(contribution, { tabKey, params: { uri }, sessionId });
+  };
+
+  const openFileRaw = (
+    target: WorkspaceFileTarget,
+    restoreFocus?: () => boolean,
+    displaySession = target.sessionId,
+  ) => {
+    if (!admits(displaySession)) return;
+    const stampedAnchor: WorkspaceFileAnchor | undefined = target.anchor
+      ? { ...target.anchor, nonce: ++anchorNonce }
+      : undefined;
+    const enriched: WorkspaceFileTarget = stampedAnchor
+      ? { ...target, anchor: stampedAnchor }
+      : target;
+    const identity = JSON.stringify(['file', target.sessionId, filePathKey(target.path)]);
+    const tab = open(displaySession, identity, (instance) => ({
+      kind: 'file',
+      instance,
+      identity,
+      sessionId: displaySession,
+      title: target.title,
+      model: createCurrentFile(host, enriched),
+    }));
+    if (tab?.kind === 'file' && stampedAnchor) {
+      tab.model.setAnchor?.(stampedAnchor);
+    }
+    recordStep({ kind: 'file', target: enriched, rawSource: true });
+    if (restoreFocus) {
+      const fallback = headerOpener(displaySession);
+      opener = () => restoreFocus() || fallback();
+    }
+  };
+
+  const openFile = (
+    target: WorkspaceFileTarget,
+    restoreFocus?: () => boolean,
+    displaySession = target.sessionId,
+  ) => {
+    if (!admits(displaySession)) return;
+    // Dispatch workspace files to any registered Stage claiming their file extension
+    // (unless an explicit line anchor jump was requested for code review).
+    const stageForExt = !target.anchor
+      ? options.runtime?.stageForExtension?.(target.title)
+      : undefined;
+    if (stageForExt) {
+      const tabKey = 'file-stage:' + target.sessionId + ':' + filePathKey(target.path);
+      if (
+        openPluginStage(stageForExt, {
+          tabKey,
+          params: { kind: 'file', fileTarget: target },
+          sessionId: displaySession,
+        })
+      ) {
+        if (restoreFocus) {
+          const fallback = headerOpener(displaySession);
+          opener = () => restoreFocus() || fallback();
+        }
+        return;
+      }
+    }
+    openFileRaw(target, restoreFocus, displaySession);
+  };
+
+  const openDiff = (target: CurrentDiffTarget, restoreFocus?: () => boolean) => {
+    if (!admits(target.sessionId)) return;
+    const stampedAnchor = target.anchor ? { ...target.anchor, nonce: ++anchorNonce } : undefined;
+    const enriched: CurrentDiffTarget = stampedAnchor
+      ? { ...target, anchor: stampedAnchor }
+      : target;
+    const identity = `diff:${currentDiffTargetKey(enriched)}`;
+    const tab = open(target.sessionId, identity, (instance) => ({
+      kind: 'diff',
+      instance,
+      identity,
+      sessionId: target.sessionId,
+      title: `${target.title} (${tr('Review')})`,
+      model: createCurrentDiff(host, enriched),
+    }));
+    if (tab?.kind === 'diff' && stampedAnchor) {
+      tab.model.setAnchor?.(stampedAnchor);
+    }
+    recordStep({ kind: 'diff', target: enriched });
+    if (restoreFocus) {
+      const fallback = headerOpener(target.sessionId);
+      opener = () => restoreFocus() || fallback();
+    }
+  };
+
+  const headerOpener = (sessionId: string) => {
+    const original = headers.get(sessionId);
+    return () => {
+      if (
+        !alive ||
+        !options.sessions().includes(sessionId) ||
+        !original ||
+        headers.get(sessionId) !== original
+      )
+        return false;
+      original.focus();
+      return true;
+    };
+  };
+
+  const showImage = (sessionId: string, uri: string, restoreFocus?: () => boolean) => {
+    if (!admits(sessionId)) return;
+    open(sessionId, uri, (instance) => ({
+      kind: 'image',
+      instance,
+      identity: uri,
+      sessionId,
+      get title() {
+        return tr('Original image');
+      },
+      image: { uri },
+    }));
+    const fallback = headerOpener(sessionId);
+    opener = () => restoreFocus?.() || fallback();
+  };
+  const openImage = (image: ImagePreview) =>
+    showImage(image.source.read.sessionId, image.uri, image.restoreFocus);
+  const openLink = async (
+    sessionId: string,
+    target: string,
+    restoreFocus: () => boolean,
+    sourceSessionId = sessionId,
+  ) => {
+    if (!admits(sessionId)) return;
+    if (openStageUri(target, sessionId)) {
+      const fallback = headerOpener(sessionId);
+      opener = () => restoreFocus() || fallback();
+      return;
+    }
+    const request = { sessionId };
+    pendingPreview = request;
+    try {
+      const link = await host.openLink(target, sourceSessionId);
+      if (link && pendingPreview === request && admits(sessionId)) {
+        if ('uri' in link) {
+          showImage(sessionId, link.uri, restoreFocus);
+          return;
+        }
+        const anchor: WorkspaceFileAnchor | undefined =
+          typeof link.line === 'number'
+            ? {
+                line: link.line,
+                ...(typeof link.endLine === 'number' ? { endLine: link.endLine } : {}),
+                ...(typeof link.column === 'number' ? { column: link.column } : {}),
+              }
+            : undefined;
+        openFile(
+          {
+            sessionId: sourceSessionId,
+            path: link.path,
+            parent: isWorkspacePath(link.path) ? parentPathOf(link.path) : null,
+            title: isWorkspacePath(link.path)
+              ? host.pathLabel(link.path)
+              : externalBasename(link.path.absolute),
+            ...(anchor ? { anchor } : {}),
+          },
+          restoreFocus,
+          sessionId,
+        );
+      }
+    } catch (reason) {
+      if (admits(sessionId))
+        options.report(
+          new UiError('Could not open link: {reason}', {
+            reason: errorText(reason, 'The link could not be opened'),
+          }),
+        );
+    } finally {
+      if (pendingPreview === request) pendingPreview = null;
+    }
+  };
+
+  const inventory = (target: { sessionId: string; kind: ResourceSection }) => {
+    if (!admits(target.sessionId)) return;
+    adopt(target.sessionId);
+    imageViewer.set(null);
+    const stageSection: StageSectionTab =
+      target.kind === 'agent-terminals' ? 'terminals' : target.kind;
+    ensureSectionTab(stageSection);
+    active.set(target.kind);
+    if (target.kind === 'launchpad' || target.kind === 'files' || target.kind === 'changes') {
+      recordStep({ kind: 'section', section: target.kind });
+    }
+    reveal();
+  };
+
+  const applyNavStep = (sessionId: string, step: NavStep) => {
+    navigatingHistory = true;
+    try {
+      if (step.kind === 'section') {
+        inventory({ sessionId, kind: step.section });
+      } else if (step.kind === 'file') {
+        if (step.rawSource) openFileRaw(step.target, undefined, sessionId);
+        else openFile(step.target, undefined, sessionId);
+      } else if (step.kind === 'diff') {
+        openDiff(step.target);
+      } else if (step.kind === 'pr') {
+        openPullRequest(step.target);
+      } else if (step.kind === 'stage') {
+        openStageRoute(step.route, sessionId);
+      }
+    } finally {
+      navigatingHistory = false;
+    }
+  };
+
+  const canGoBack = computed(() => navIndex() > 0);
+  const canGoForward = computed(() => navIndex() >= 0 && navIndex() + 1 < navStack().length);
+
+  const goBack = () => {
+    const sid = session();
+    if (!sid || !canGoBack()) return;
+    const nextIdx = navIndex() - 1;
+    const step = navStack()[nextIdx];
+    if (!step) return;
+    navIndex.set(nextIdx);
+    applyNavStep(sid, step);
+  };
+
+  const goForward = () => {
+    const sid = session();
+    if (!sid || !canGoForward()) return;
+    const nextIdx = navIndex() + 1;
+    const step = navStack()[nextIdx];
+    if (!step) return;
+    navIndex.set(nextIdx);
+    applyNavStep(sid, step);
+  };
+
+  const hide = () => {
+    pendingPreview = null;
+    imageViewer.set(null);
+    overlays.set([]);
+    fullscreen.set(false);
+    shown.set(false);
+    focusRequest.set(false);
+  };
+
+  const openOverlay = (render: (close: () => void) => JSX.Element): (() => void) => {
+    const id = ++nextOverlayId;
+    const dismiss = () => {
+      overlays.set(overlays().filter((entry) => entry.id !== id));
+    };
+    overlays.set([...overlays(), { id, render }]);
+    return dismiss;
+  };
+
+  const activeStageContext = computed<StageActiveContext | null>(() => {
+    if (!shown()) return null;
+    const current = activeTab();
+    if (current?.kind === 'stage') return current.activeContext();
+    return null;
+  });
+
+  effect(() => {
+    const rt = options.runtime;
+    if (!rt) return;
+    cleanup(
+      rt.handleStages((contribution, stageOptions) => {
+        openPluginStage(contribution, stageOptions);
+      }),
+    );
+  });
+
+  const pickFallbackActive = () => {
+    const nonTerm = tabs().filter((t) => t.kind !== 'terminal');
+    if (nonTerm.length > 0) return nonTerm.at(-1)!.instance;
+    const secs = openSections();
+    if (secs.length > 0) return secs.at(-1)!;
+    return null;
+  };
+
+  const closeTab = async (target: { sessionId: string; instance: number }) => {
+    if (!admits(target.sessionId)) return;
+    const tab = tabs().find((tab) => tab.instance === target.instance);
+    if (!tab) return;
+    if (tab.kind === 'file' && (tab.model.dirty() || tab.model.saving())) {
+      const saved = await tab.model.save();
+      if (!tabs().includes(tab)) return;
+      if (!saved || tab.model.dirty()) {
+        active.set(tab.instance);
+        return;
+      }
+    }
+    if (imageViewer()?.tab === tab) imageViewer.set(null);
+    dispose(tab);
+    tabs.set(tabs().filter((candidate) => candidate !== tab));
+    if (active() === tab.instance) {
+      if (tab.kind === 'terminal') {
+        ensureSectionTab('terminals');
+        active.set(tab.model.agentOwned() ? 'agent-terminals' : 'terminals');
+        focusRequest.set(true);
+        return;
+      }
+      const fallback = pickFallbackActive();
+      if (fallback !== null) {
+        active.set(fallback);
+        focusRequest.set(true);
+      } else {
+        hide();
+        opener?.();
+      }
+    }
+  };
+
+  const closeSection = (target: { sessionId: string; section: StageSectionTab }) => {
+    if (!admits(target.sessionId)) return;
+    const nextSecs = openSections().filter((s) => s !== target.section);
+    openSections.set(nextSecs);
+    if (target.section === 'terminals') {
+      const termTabs = tabs().filter((t) => t.kind === 'terminal');
+      for (const t of termTabs) dispose(t);
+      tabs.set(tabs().filter((t) => t.kind !== 'terminal'));
+    }
+    const cur = active();
+    const wasActive =
+      cur === target.section ||
+      (target.section === 'terminals' && (cur === 'agent-terminals' || activeTerminal() !== null));
+    if (wasActive) {
+      const fallback = pickFallbackActive();
+      if (fallback !== null) {
+        active.set(fallback);
+        focusRequest.set(true);
+      } else {
+        hide();
+        opener?.();
+      }
+    }
+  };
+
+  const close = (target: { sessionId: string; instance: number }) => {
+    if (!admits(target.sessionId) || target.instance !== instance()) return;
+    hide();
+    opener?.();
+  };
+
+  const openLaunchpad = (target: { sessionId: string }) => {
+    if (admits(target.sessionId)) {
+      inventory({ sessionId: target.sessionId, kind: 'launchpad' });
+      opener = headerOpener(target.sessionId);
+      focusRequest.set(true);
+    }
+  };
+
+  const toggleStage = (target: { sessionId: string }) => {
+    if (!admits(target.sessionId)) return;
+    if (shown() && session() === target.sessionId) {
+      hide();
+      opener?.();
+      return;
+    }
+    adopt(target.sessionId);
+    if (openSections().length === 0 && tabs().filter((t) => t.kind !== 'terminal').length === 0) {
+      ensureSectionTab('launchpad');
+      active.set('launchpad');
+    }
+    opener = headerOpener(target.sessionId);
+    reveal();
+  };
+
+  const openFiles = (target: { sessionId: string }) => {
+    if (admits(target.sessionId)) {
+      inventory({ ...target, kind: 'files' });
+      opener = headerOpener(target.sessionId);
+      focusRequest.set(true);
+    }
+  };
+
+  const openChanges = (target: { sessionId: string; worktreePath?: string | null }) => {
+    if (admits(target.sessionId)) {
+      if (target.worktreePath !== undefined) {
+        reviewStore.setActiveWorktree(target.sessionId, target.worktreePath);
+      }
+      inventory({ sessionId: target.sessionId, kind: 'changes' });
+      opener = headerOpener(target.sessionId);
+      focusRequest.set(true);
+    }
+  };
+
+  const navigateToLocation = (sessionId: string, loc: AgentCodeLocation) => {
+    openFile({
+      sessionId,
+      path: loc.path,
+      parent: parentPathOf(loc.path),
+      title: host.pathLabel(loc.path),
+      anchor: {
+        line: loc.range.start.line,
+        endLine: loc.range.end.line,
+        column: loc.range.start.column,
+      },
+    });
+  };
+
+  const jumpToNote = (note: ReviewNote) => {
+    if (note.diffTarget) {
+      openDiff({
+        ...note.diffTarget,
+        anchor: {
+          side: note.side,
+          line: note.startLine,
+          endLine: note.endLine,
+        },
+      });
+    } else if (note.area) {
+      openDiff({
+        sessionId: note.sessionId,
+        area: note.area,
+        path: note.path,
+        title: note.pathLabel,
+        anchor: {
+          side: note.side,
+          line: note.startLine,
+          endLine: note.endLine,
+        },
+      });
+    } else {
+      openFile({
+        sessionId: note.sessionId,
+        path: note.path,
+        parent: parentPathOf(note.path),
+        title: note.pathLabel,
+        anchor: {
+          line: note.startLine,
+          endLine: note.endLine,
+        },
+      });
+    }
+  };
+
+  const canPrompt = () => (options.canPrompt ? options.canPrompt() : Boolean(options.prompt));
+
+  const deliverPrompt = (
+    sessionId: string,
+    payload: string | { text?: string; quotes?: QuoteRef[]; files?: readonly StagePromptFile[] },
+    mode: 'insert' | 'send',
+  ): boolean => {
+    if (!options.prompt) return false;
+    return options.prompt(
+      sessionId,
+      typeof payload === 'string' ? { text: payload, mode } : { ...payload, mode },
+    );
+  };
+
+  const runDefinitionLookup = async (
+    sessionId: string,
+    path: WorkspacePath,
+    position: { line: number; column: number },
+    symbol?: string,
+  ) => {
+    reviewStore.setStatusMessage(
+      sessionId,
+      symbol ? tr('Looking up {symbol}…', { symbol }) : tr('Looking up symbol…'),
+    );
+    try {
+      const res: AgentCodeDefinitionResult = await host.query('agent', 'codeDefinition', {
+        sessionId,
+        path,
+        position,
+        ...(symbol ? { symbol } : {}),
+      });
+      if (!res.symbol) {
+        reviewStore.setStatusMessage(sessionId, tr('No symbol found at cursor.'));
+        return;
+      }
+      if (res.locations.length === 0) {
+        reviewStore.setStatusMessage(
+          sessionId,
+          tr('No definition found for {symbol}.', { symbol: res.symbol }),
+        );
+        return;
+      }
+      reviewStore.setStatusMessage(sessionId, '');
+      if (res.locations.length === 1) {
+        navigateToLocation(sessionId, res.locations[0]);
+      } else {
+        reviewStore.setSymbolBatch(sessionId, {
+          kind: 'definitions',
+          symbol: res.symbol,
+          backend: res.backend,
+          locations: res.locations,
+          truncated: false,
+          activeIndex: 0,
+        });
+        navigateToLocation(sessionId, res.locations[0]);
+      }
+    } catch (reason) {
+      reviewStore.setStatusMessage(sessionId, '');
+      options.report(reason);
+    }
+  };
+
+  const runReferencesLookup = async (
+    sessionId: string,
+    path: WorkspacePath,
+    position: { line: number; column: number },
+    symbol?: string,
+  ) => {
+    reviewStore.setStatusMessage(
+      sessionId,
+      symbol ? tr('Looking up {symbol}…', { symbol }) : tr('Looking up symbol…'),
+    );
+    try {
+      const res: AgentCodeReferencesResult = await host.query('agent', 'codeReferences', {
+        sessionId,
+        path,
+        position,
+        ...(symbol ? { symbol } : {}),
+        includeDeclaration: true,
+      });
+      if (!res.symbol) {
+        reviewStore.setStatusMessage(sessionId, tr('No symbol found at cursor.'));
+        return;
+      }
+      if (res.locations.length === 0) {
+        reviewStore.setStatusMessage(
+          sessionId,
+          tr('No references found for {symbol}.', { symbol: res.symbol }),
+        );
+        return;
+      }
+      reviewStore.setStatusMessage(sessionId, '');
+      reviewStore.setSymbolBatch(sessionId, {
+        kind: 'references',
+        symbol: res.symbol,
+        backend: res.backend,
+        locations: res.locations,
+        truncated: res.truncated,
+        activeIndex: -1,
+      });
+    } catch (reason) {
+      reviewStore.setStatusMessage(sessionId, '');
+      options.report(reason);
+    }
+  };
+
+  const fileNavigation = (target: WorkspaceFileTarget): FileCodeNavigation | undefined => {
+    if (!isWorkspacePath(target.path)) return undefined;
+    const workspacePath = target.path;
+    return {
+      store: reviewStore,
+      get canPrompt() {
+        return canPrompt();
+      },
+      deliverPrompt: (text, mode) => deliverPrompt(target.sessionId, text, mode),
+      async checkDefinition(position) {
+        try {
+          return await host.query('agent', 'codeDefinition', {
+            sessionId: target.sessionId,
+            path: workspacePath,
+            position,
+            hoverOnly: true,
+          });
+        } catch {
+          return null;
+        }
+      },
+      goToDefinition: (position) => runDefinitionLookup(target.sessionId, workspacePath, position),
+      findReferences: (position) => runReferencesLookup(target.sessionId, workspacePath, position),
+      async hover(position): Promise<AgentCodeHoverResult | null> {
+        try {
+          return await host.query('agent', 'codeHover', {
+            sessionId: target.sessionId,
+            path: workspacePath,
+            position,
+          });
+        } catch {
+          return null;
+        }
+      },
+    };
+  };
+
+  const diffReview = (target: CurrentDiffTarget): DiffReviewBridge => ({
+    store: reviewStore,
+    get canPrompt() {
+      return canPrompt();
+    },
+    deliverPrompt: (text, mode) => deliverPrompt(target.sessionId, text, mode),
+    openDiff: (next) => openDiff(next),
+    async replyPrThread(repo, prNumber, threadId, body) {
+      try {
+        const { reply } = await host.control('githubReplyComment', {
+          sessionId: target.sessionId,
+          repo,
+          number: prNumber,
+          commentId: threadId,
+          body,
+        });
+        const result = settingsValue(reply) as GitHubReplyCommentResult;
+        if (result.kind === 'replied') {
+          reviewStore.appendPrThreadReply(
+            target.sessionId,
+            formatPrKey(repo, prNumber),
+            threadId,
+            result.comment,
+          );
+          return null;
+        }
+        return result.message;
+      } catch (err) {
+        return err instanceof Error ? err.message : tr('Failed to post GitHub reply.');
+      }
+    },
+    openFileAt(line) {
+      openFile({
+        sessionId: target.sessionId,
+        path: target.path,
+        parent: parentPathOf(target.path),
+        title: target.title,
+        anchor: { line },
+      });
+    },
+    lookupSymbol(kind, symbol, line) {
+      if (kind === 'definition') {
+        return runDefinitionLookup(target.sessionId, target.path, { line, column: 0 }, symbol);
+      }
+      return runReferencesLookup(target.sessionId, target.path, { line, column: 0 }, symbol);
+    },
+    openLocation(loc) {
+      navigateToLocation(target.sessionId, loc);
+    },
+  });
+
+  const openImageViewer = (
+    target: { sessionId: string; instance: number; image: ViewerImage },
+    restoreFocus: () => boolean,
+  ) => {
+    if (!admits(target.sessionId) || active() !== target.instance) return;
+    const tab = tabs().find(
+      (tab) => tab.instance === target.instance && tab.sessionId === target.sessionId,
+    );
+    if (!tab || (tab.kind !== 'image' && tab.kind !== 'file')) return;
+    if (tab.kind === 'image' && tab.image.uri !== target.image.uri) return;
+    const state: ImageViewerState = {
+      tab,
+      image: target.image,
+      close() {
+        if (!alive || imageViewer() !== state || session() !== tab.sessionId) return;
+        imageViewer.set(null);
+        if (!restoreFocus()) focusRequest.set(true);
+      },
+    };
+    imageViewer.set(state);
+  };
+
+  const activeTab = () => tabs().find((tab) => tab.instance === active());
+  const activeTerminal = () => {
+    const tab = activeTab();
+    return tab?.kind === 'terminal' ? tab.model : null;
+  };
+  const terminalSection = () => {
+    const model = activeTerminal();
+    if (model) return model.agentOwned() ? 'agent-terminals' : 'terminals';
+    const value = active();
+    return value === 'terminals' || value === 'agent-terminals' ? value : null;
+  };
+  const terminals = createTerminals(host, {
+    sessionId: session,
+    active: () => shown() && terminalSection() !== null,
+    open(entry: ResourceUpdate, model: TerminalModel) {
+      const agent = entry.initiator === 'agent';
+      const identity = `terminal:${entry.result.ref}`;
+      if (agent) {
+        const previous = tabs().find(
+          (tab) => tab.kind === 'terminal' && tab.model.agentOwned() && tab.identity !== identity,
+        );
+        if (previous) closeTab(previous);
+      } else {
+        lastTerminal.set(entry.sessionId, entry.result.ref);
+      }
+      ensureSectionTab('terminals');
+      open(entry.sessionId, identity, (instance) => ({
+        kind: 'terminal',
+        instance,
+        identity,
+        sessionId: entry.sessionId,
+        title: entry.result.cmd || tr('Terminal'),
+        model,
+      }));
+      if (!agent) {
+        focusRequest.set(false);
+        model.focusRequested.set(true);
+      }
+    },
+  });
+  const personalTerminals = computed(() =>
+    terminals.entries().filter((row) => {
+      const entry = row.value();
+      return entry.initiator === 'user' && entry.result.mode === 'pty' && terminalRunning(entry);
+    }),
+  );
+  const agentTerminals = computed(() =>
+    terminals
+      .entries()
+      .filter((row) => row.value().initiator === 'agent')
+      .toReversed(),
+  );
+  const showTerminal = (entry: ResourceUpdate) => {
+    if (admits(entry.sessionId)) terminals.open(entry);
+  };
+  effect(() => {
+    const closedShells = tabs().filter(
+      (tab) =>
+        tab.kind === 'terminal' && !tab.model.agentOwned() && !terminalRunning(tab.model.entry()),
+    );
+    const section = shown() && terminalSection();
+    const shells = section === 'terminals' ? personalTerminals() : [];
+    untracked(() => {
+      for (const shell of closedShells) closeTab(shell);
+      if (section !== 'terminals' || activeTerminal()) return;
+      const id = session();
+      if (!id) return;
+      const previous = lastTerminal.get(id);
+      const next = shells.find((row) => row.value().result.ref === previous) ?? shells.at(-1);
+      if (next && next.value().sessionId === id) showTerminal(next.value());
+    });
+  });
+  const openAgentTerminal = async (
+    target: { sessionId: string; ref: string },
+    restoreFocus: () => boolean,
+  ) => {
+    if (!admits(target.sessionId)) return;
+    const request = { sessionId: target.sessionId };
+    pendingPreview = request;
+    try {
+      const entry = completed(await host.query('terminal', 'read', target));
+      if (pendingPreview !== request || !admits(target.sessionId)) return;
+      if (
+        entry.initiator !== 'agent' ||
+        entry.sessionId !== target.sessionId ||
+        entry.result.ref !== target.ref
+      )
+        throw new UiError('Agent terminal is unavailable.');
+      adopt(target.sessionId);
+      showTerminal(entry);
+      const fallback = headerOpener(target.sessionId);
+      opener = () => restoreFocus() || fallback();
+    } catch (reason) {
+      if (pendingPreview === request && admits(target.sessionId)) options.report(reason);
+    } finally {
+      if (pendingPreview === request) pendingPreview = null;
+    }
+  };
+  const files = createWorkspaceFiles(host, {
+    sessionId: session,
+    active: () => shown() && active() === 'files',
+    openFile,
+  });
+  effect(() => {
+    const visible = shown();
+    const selected = active();
+    const current = tabs();
+    untracked(() =>
+      current.forEach((tab) => {
+        if (tab.kind === 'file' || tab.kind === 'terminal') {
+          if (visible && selected === tab.instance) tab.model.activate();
+          else tab.model.suspend();
+        }
+      }),
+    );
+  });
+  cleanup(() => {
+    alive = false;
+    imageViewer.set(null);
+    tabs().forEach(dispose);
+    for (const drafts of parked.values()) drafts.forEach(dispose);
+  });
+  return {
+    shown,
+    fullscreen,
+    setFullscreen: (value: boolean) => {
+      if (shown()) fullscreen.set(value);
+      else fullscreen.set(false);
+    },
+    openSections,
+    tabs,
+    active,
+    files,
+    terminals,
+    terminalSection,
+    activeTerminal,
+    personalTerminals,
+    runningAgentTerminals: computed(() =>
+      agentTerminals().filter((row) => terminalRunning(row.value())),
+    ),
+    finishedAgentTerminals: computed(() =>
+      agentTerminals().filter((row) => !terminalRunning(row.value())),
+    ),
+    showTerminal,
+    openAgentTerminal,
+    directory: () => {
+      const id = session();
+      return id ? options.directory(id) : undefined;
+    },
+    inventory,
+    toggleStage,
+    openLaunchpad,
+    openPullRequest,
+    updateTabTitle,
+    activeWorktree: (sid: string) => reviewStore.activeWorktree(sid),
+    selectWorktree(target: { sessionId: string; worktreePath: string | null }) {
+      reviewStore.setActiveWorktree(target.sessionId, target.worktreePath);
+    },
+    sources(sid: string): readonly WorkspaceSourceItem[] {
+      if (session() !== sid) return [];
+      return tabs()
+        .filter(
+          (t): t is Exclude<ResourceTab, { kind: 'terminal' | 'stage' }> =>
+            t.kind !== 'terminal' && t.kind !== 'stage',
+        )
+        .map((t) => ({
+          id: String(t.instance),
+          title:
+            t.kind === 'pr' ? t.title : t.title.split(/[\\/]/).filter(Boolean).at(-1) || t.title,
+          detail: t.title,
+          kind: t.kind,
+          select: () => select({ sessionId: sid, instance: t.instance }),
+        }));
+    },
+    runtime: options.runtime ?? null,
+    stageContributions: () => options.runtime?.stages() ?? [],
+    openPluginStage,
+    openStageRoute,
+    openStageUri,
+    openOverlay,
+    overlays,
+    activeStageContext,
+    openFiles,
+    openChanges,
+    openFile,
+    openFileRaw,
+    openDiff,
+    openImage,
+    openLink,
+    openImageViewer,
+    imageViewer,
+    select,
+    closeTab,
+    closeSection,
+    hide,
+    close,
+    instance,
+    sessionId: session,
+    activeTab,
+    canGoBack,
+    canGoForward,
+    goBack,
+    goForward,
+    reviewStore,
+    canPrompt,
+    deliverPrompt,
+    navigateToLocation,
+    jumpToNote,
+    fileNavigation,
+    diffReview,
+    pathLabel: (path: WorkspaceFileTarget['path']) => host.pathLabel(path),
+    attach(node: ViewRef) {
+      root = node;
+    },
+    root: () => root,
+    focused,
+    setFocused: (value: boolean) => focused.set(value),
+    focusRequest,
+    focusHandled: () => focusRequest.set(false),
+    attachOpener(sessionId: string, node: WorkspaceFocusTarget) {
+      if (alive && options.sessions().includes(sessionId)) headers.set(sessionId, node);
+    },
+  };
+}
+/**
+ * Build a silent, prefix-cache-safe per-turn stageContext wire payload for agent.send.
+ * Recorded on that turn's MessageInput (never in system_prompt and never rendered as a visible
+ * quote bubble), so both Conversations and Rooms stay aware of the active Stage document with
+ * zero KV prefix invalidation and zero chat-stream noise.
+ */
+function truncateUtf8Bytes(raw: string | undefined, maxBytes: number): string | undefined {
+  const trimmed = raw?.trim();
+  if (!trimmed) return undefined;
+  let bytes = 0;
+  let end = 0;
+  for (const ch of trimmed) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const len = cp <= 0x7f ? 1 : cp <= 0x7ff ? 2 : cp <= 0xffff ? 3 : 4;
+    if (bytes + len > maxBytes) break;
+    bytes += len;
+    end += ch.length;
+  }
+  const cut = trimmed.slice(0, end).trimEnd();
+  return cut || undefined;
+}
+
+export function buildStageContextPayload(ctx: StageActiveContext | null | undefined):
+  | {
+      kind: string;
+      title: string;
+      uri?: string;
+      scope?: string;
+      revision?: string;
+      selection?: string;
+    }
+  | undefined {
+  if (!ctx) return undefined;
+  const kind = truncateUtf8Bytes(ctx.kind, 64);
+  const title = truncateUtf8Bytes(ctx.title, 256);
+  if (!kind || !title) return undefined;
+  const uri = truncateUtf8Bytes(ctx.uri, 512);
+  const scope = truncateUtf8Bytes(ctx.scope, 64);
+  const revision =
+    ctx.revision !== undefined ? truncateUtf8Bytes(String(ctx.revision), 128) : undefined;
+  const selection = truncateUtf8Bytes(ctx.selection, 2000);
+  return {
+    kind,
+    title,
+    ...(uri ? { uri } : {}),
+    ...(scope ? { scope } : {}),
+    ...(revision ? { revision } : {}),
+    ...(selection ? { selection } : {}),
+  };
+}
+
+export type Resources = ReturnType<typeof createResources>;

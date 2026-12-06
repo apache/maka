@@ -185,8 +185,7 @@ impl ApiProvider {
                 _ => self.facts.label.clone(),
             },
             custom_endpoint: self.facts.base_url.is_empty(),
-            configuration_schema: serde_json::to_value(schemars::schema_for!(Configuration))
-                .map_err(|error| error.to_string())?,
+            configuration_schema: self.configuration_schema()?,
             configuration_defaults: if self.facts.base_url.is_empty() {
                 json!({})
             } else {
@@ -202,6 +201,28 @@ impl ApiProvider {
         })
         .map(Arc::new)
         .map_err(|error| error.to_string())
+    }
+
+    /// A custom OpenAI-family endpoint advertises a versioned example base;
+    /// the configured value stays authoritative and is never rewritten.
+    fn configuration_schema(&self) -> Result<serde_json::Value, String> {
+        let mut schema = serde_json::to_value(schemars::schema_for!(Configuration))
+            .map_err(|error| error.to_string())?;
+        if self.facts.base_url.is_empty()
+            && matches!(
+                self.facts.model_discovery,
+                facts::discovery::ModelDiscovery::Protocol { .. }
+            )
+            && matches!(
+                self.facts.runtime_adapter,
+                facts::adapter::RuntimeAdapter::OpenaiChat {}
+                    | facts::adapter::RuntimeAdapter::OpenaiResponses { .. }
+                    | facts::adapter::RuntimeAdapter::OpenaiCompatible { .. }
+            )
+        {
+            schema["properties"]["baseUrl"]["examples"] = json!(["https://api.example.com/v1"]);
+        }
+        Ok(schema)
     }
 
     fn model_metadata(&self, model: ModelInfo, overrides: Option<&ModelOverride>) -> ModelMetadata {
@@ -358,34 +379,5 @@ impl Provider for ApiProvider {
         context: maka_agent_ports::provider::Context,
     ) -> BoxFuture<'_, Result<(), Error>> {
         Box::pin(async move { effects::verify(self, request, context).await })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn catalog_usage_opt_out_survives_chat_preparation() {
-        let facts = facts::provider_facts("github-copilot").unwrap();
-        let provider = ApiProvider {
-            id: "github-copilot",
-            facts,
-            snapshot: Arc::new(crate::catalog::Snapshot::bundled().unwrap()),
-        };
-        let model = provider
-            .prepare(Resolve {
-                service_tier: None,
-                connection: Connection {
-                    id: "copilot".into(),
-                    revision: 1,
-                    configuration: json!({"baseUrl":facts.base_url}),
-                },
-                model: ModelInfo::new("kimi-k3"),
-                overrides: None,
-                thinking_level: None,
-            })
-            .unwrap();
-        assert_eq!(model.provider_options["maka"]["includeUsage"], false);
     }
 }

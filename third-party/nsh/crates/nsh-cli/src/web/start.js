@@ -18,7 +18,8 @@
 // route of the app. Without it the URLs are relative to the page. Each is
 // resolved once: the app may move the address to another directory before
 // a chunk's fonts load. The head's script (`prefetch.js`) keyed its
-// requests the same way.
+// requests the same way. Its requests only start the downloads early: when
+// it did not run (its file failed to load), each file is requested here.
 const app = JSON.parse(document.getElementById("nsh-app").textContent);
 const url = (path) => new URL(path, document.baseURI).href;
 for (const key of ["wasm", "glue", "code", "host"]) if (app[key]) app[key] = url(app[key]);
@@ -26,23 +27,33 @@ for (const urls of [app.assets, app.data, app.chunks]) for (const key in urls) u
 for (const name in app.sides) app.sides[name].url = url(app.sides[name].url);
 const status = document.getElementById("status");
 const fonts = new Map();
+// The responses the head's script requested (its `fetches`), if it ran.
+const requested = typeof fetches === "undefined" ? new Map() : fetches;
 let player;
 
+// The page says why the app is not there and offers to load it again (a
+// file that failed to download often loads on a second try); the error
+// itself follows, for whoever reports it.
 function fail(title, detail) {
   status.hidden = false;
   status.className = "failed";
   status.setAttribute("role", "alert");
   const heading = document.createElement("strong");
   heading.textContent = title;
+  const reload = document.createElement("button");
+  reload.type = "button";
+  reload.textContent = "Reload";
+  reload.addEventListener("click", () => location.reload());
   const pre = document.createElement("pre");
   pre.textContent = detail;
-  status.replaceChildren(heading, pre);
+  status.replaceChildren(heading, reload, pre);
+  reload.focus();
 }
 
-// A response the head's script requested (`fetches`) is taken once.
+// A response the head's script requested is taken once.
 function take(url) {
-  const response = fetches.get(url) ?? fetch(url);
-  fetches.delete(url);
+  const response = requested.get(url) ?? fetch(url);
+  requested.delete(url);
   return response;
 }
 
@@ -53,11 +64,15 @@ async function get(url) {
 }
 
 const path = (uri) => uri.replace(/^asset:\/+/, "");
-// Each font once: before the app starts, or with the chunk that needs it.
+// Each font once, and again after a download fails: before the app starts,
+// or with the chunk that needs it.
 const loads = new Map();
 const loadFont = (font) => {
   if (!loads.has(font)) {
-    loads.set(font, get(app.assets[font]).then(async (r) => fonts.set(font, new Uint8Array(await r.arrayBuffer()))));
+    const load = get(app.assets[font]).then(async (r) => fonts.set(font, new Uint8Array(await r.arrayBuffer())));
+    loads.set(font, load);
+    // A failed download is forgotten, so the next call starts a new one.
+    load.catch(() => loads.get(font) === load && loads.delete(font));
   }
   return loads.get(font);
 };
@@ -74,7 +89,7 @@ try {
       data: app.data,
       sides: app.sides,
       // A side module the head's script requested (the entry's).
-      prefetched: (url) => (fetches.has(url) ? take(url) : undefined),
+      prefetched: (url) => (requested.has(url) ? take(url) : undefined),
       // nsh.json `web.history`; without it the player's default.
       history: app.history,
       // nsh.json `web.base`: what the app's relative URLs resolve against.

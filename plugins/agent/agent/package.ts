@@ -42,12 +42,17 @@ export default localizePackage({
         computer: { contract: sdk.contracts.workspaceComputer, cardinality: { kind: 'optional' } },
         web: { contract: sdk.contracts.workspaceWeb, cardinality: { kind: 'optional' } },
         skills: { contract: sdk.contracts.skillLibrary, cardinality: { kind: 'optional' } },
+        notes: { contract: sdk.contracts.notes, cardinality: { kind: 'optional' } },
         forms: { contract: sdk.contracts.forms, cardinality: { kind: 'optional' } },
         questions: { contract: sdk.contracts.questions, cardinality: { kind: 'optional' } },
         files: { contract: sdk.contracts.workspaceFiles, cardinality: { kind: 'optional' } },
         processes: {
           contract: sdk.contracts.workspaceProcesses,
           cardinality: { kind: 'optional' },
+        },
+        toolProviders: {
+          contract: sdk.contracts.toolProvider,
+          cardinality: { kind: 'many', min: 0, max: 32 },
         },
       },
     },

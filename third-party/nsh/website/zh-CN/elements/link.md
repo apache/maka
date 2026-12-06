@@ -75,8 +75,8 @@ import { Link } from "nsh/base";
 
 - 目的地显示为一行，在从右到左的应用里也按从左到右排列。URL 按解析后的样子显示：国际化域名显示为 ASCII 形式（`https://xn--mnchen-3ya.de`），冒充拉丁字母的其他文字字母会显示出本来面目；`user@` 之后的主机也照实显示，过长的 `user:password@` 会缩短，让主机始终可见。
 - 协议、主机和端口始终以完整宽度显示，IPv6 主机（`http://[2001:db8::1]:8080`）和很长的主机也一样。过长的路径和查询会把中间部分换成省略号，保留开头和结尾（`https://docs.example.com/guides/getting-…arch=arm64#verify`）；窗口窄到放不下这一行时，也只有路径和查询让位，同样省略中间。
-- 协议相对 URL（`//cdn.example.com/lib.js`）同样显示主机。应用自己的路径（`/settings`、`docs/intro`）或 `#anchor` 按原样显示，其中的控制字符、双向文字控制字符和不可见字符显示为百分号转义。禁用的链接不显示提示。
-- 链接的 `title` 显示在同一个提示里、目的地上方（`<Link href="https://nsh.dev/docs" title="The guide">`）。它是可选的：不设置时提示只显示目的地。它是所链接页面的名称；链接读出来的仍是其内容和 `accessibilityLabel`。
+- 协议相对 URL（`//cdn.example.com/lib.js`）同样显示主机。应用自己的路径（`/settings`、`docs/intro`）、Windows 路径（`C:/docs`）或 `#anchor` 按原样显示，其中的控制字符、双向文字控制字符和不可见字符显示为百分号转义；指向文件的路径会先解码其中的百分号转义（`/docs/My%20Docs/%E8%8D%89%E7%A8%BF.md` 显示为 `/docs/My Docs/草稿.md`；转义的 `/`、`\`、`?`、`#`、`:` 保持原样，路径之后的 `?query`、`#fragment` 也按原样显示），这样文件名可读，长路径被缩短时也是如此。禁用的链接不显示提示。
+- 链接的 `title` 显示在同一个提示里、目的地上方（`<Link href="https://nsh.dev/docs" title="The guide">`）。它是可选的：不设置时提示只显示目的地，没有 `href` 时也会单独显示标题。它是所链接页面的名称；链接读出来的仍是其内容和 `accessibilityLabel`。
 - 文字中的链接也一样显示：[TextView](./text-view.md) 文档里的链接会在目的地上方显示 Markdown 标题（`[docs](https://example.com "The guide")`）。
 - 应用给链接设置的 [`tooltip`](./tooltip.md) 是另一个独立的浮层，不是链接的标题。它默认显示在上方，目的地显示在下方，所以通常互不遮挡；但靠近窗口边缘时任何一个都可能翻到另一侧，这时两者可能重叠。
 

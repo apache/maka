@@ -257,18 +257,22 @@ export async function stageDesktopBundle(
       const desktop = join(signingFiles, 'desktop.plist');
       await writeFile(jit, jitEntitlementsPlist());
       await writeFile(desktop, jitEntitlementsPlist({ microphone: true }));
+      const identity = resolveCodesignIdentity();
       for (const extra of executables) {
         const target = join(contents, 'MacOS', basename(extra));
         await copyFile(extra, target, constants.COPYFILE_FICLONE);
         await chmod(target, 0o755);
         signMachO(target, `${app.id}.${basename(extra)}`, {
+          identity,
           entitlements: basename(extra) === 'maka' ? jit : undefined,
         });
       }
-      await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations);
+      await stageHostBundle(join(dirname(shell), 'maka-host-shell'), contents, localizations, {
+        identity,
+      });
       await chmod(stage, 0o755);
-      signBundle(stage, app.id, { entitlements: desktop });
-      if (developerId(process.env.MAKA_CODESIGN_IDENTITY)) {
+      signBundle(stage, app.id, { identity, entitlements: desktop });
+      if (developerId(identity)) {
         const signed = execFileSync(
           '/usr/bin/codesign',
           ['-d', '--entitlements', '-', '--xml', executable],
@@ -298,7 +302,7 @@ export async function stageDesktopBundle(
  * a complete bundle signature: the linker signature does not bind its plist
  * or seal its resources, and carries a build-derived identifier.
  */
-async function stageHostBundle(hostShell, contents, localizations) {
+async function stageHostBundle(hostShell, contents, localizations, { identity } = {}) {
   const metadata = await lstat(hostShell);
   if (!metadata.isFile() || metadata.size === 0) {
     throw new Error(`Host shell is not a regular file: ${hostShell}`);
@@ -324,7 +328,47 @@ async function stageHostBundle(hostShell, contents, localizations) {
   const executable = join(host, 'MacOS', 'maka-host-shell');
   await copyFile(hostShell, executable, constants.COPYFILE_FICLONE);
   await chmod(executable, 0o755);
-  signBundle(dirname(host), hostApp.id);
+  signBundle(dirname(host), hostApp.id, { identity });
+}
+
+export const LOCAL_DEV_CODESIGN_IDENTITY = 'Maka Local Dev';
+
+export function parseCodesignIdentity(output, name = LOCAL_DEV_CODESIGN_IDENTITY) {
+  const escaped = name.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
+  const pattern = new RegExp(
+    `^\\s*\\d+\\)\\s+([0-9A-Fa-f]{40})\\s+"${escaped}"(?:\\s+\\(([^)]*)\\))?\\s*$`,
+    'gmu',
+  );
+  let untrusted;
+  for (const match of String(output).matchAll(pattern)) {
+    const [, sha1, flags = ''] = match;
+    if (/EXPIRED|REVOKED/u.test(flags)) continue;
+    if (!flags) return sha1;
+    untrusted ??= sha1;
+  }
+  return untrusted ?? null;
+}
+
+// Ad-hoc signatures change with every build, so macOS forgets privacy grants;
+// prefer an explicit MAKA_CODESIGN_IDENTITY, then a local "Maka Local Dev"
+// certificate if installed, and fall back to ad-hoc ('-').
+export function resolveCodesignIdentity({
+  env = process.env,
+  platform = process.platform,
+  exec = execFileSync,
+} = {}) {
+  const configured = env.MAKA_CODESIGN_IDENTITY?.trim();
+  if (configured) return configured;
+  if (platform !== 'darwin') return '-';
+  try {
+    const output = exec('/usr/bin/security', ['find-identity', '-p', 'codesigning'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    return parseCodesignIdentity(output) ?? '-';
+  } catch {
+    return '-';
+  }
 }
 
 function jitEntitlementsPlist({ microphone = false } = {}) {
@@ -366,16 +410,14 @@ function codesignArgs(identity, id, { entitlements } = {}) {
 }
 
 function signMachO(binary, id, options = {}) {
-  const identity = process.env.MAKA_CODESIGN_IDENTITY || '-';
+  const identity = options.identity ?? resolveCodesignIdentity();
   execFileSync('/usr/bin/codesign', [...codesignArgs(identity, id, options), binary], {
     stdio: 'pipe',
   });
 }
 
-// Ad-hoc signatures change with every build, so macOS forgets privacy grants;
-// a stable local identity keeps them.
 function signBundle(bundle, id, options = {}) {
-  const identity = process.env.MAKA_CODESIGN_IDENTITY || '-';
+  const identity = options.identity ?? resolveCodesignIdentity();
   execFileSync('/usr/bin/codesign', [...codesignArgs(identity, id, options), bundle], {
     stdio: 'pipe',
   });

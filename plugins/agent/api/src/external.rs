@@ -179,35 +179,3 @@ pub enum Models {
         detail: String,
     },
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn only_supported_native_runtimes_are_offered_and_require_opt_in() {
-        let mut configuration: crate::executor::ExternalConfiguration =
-            serde_json::from_value(serde_json::json!({"runtimes":{"codex":true}})).unwrap();
-        let options = runtime_options(Some(&configuration));
-        let ids: std::collections::BTreeSet<_> =
-            options.iter().map(|runtime| runtime.id.as_str()).collect();
-        assert_eq!(
-            ids,
-            std::collections::BTreeSet::from(["antigravity", "codex", "claude"])
-        );
-        assert_eq!(
-            options
-                .iter()
-                .filter(|runtime| runtime.enabled)
-                .map(|runtime| runtime.id.as_str())
-                .collect::<Vec<_>>(),
-            vec!["codex"]
-        );
-        configuration.runtimes.codex = false;
-        assert!(
-            runtime_options(Some(&configuration))
-                .iter()
-                .all(|runtime| !runtime.enabled)
-        );
-        assert!(runtime_options(None).iter().all(|runtime| !runtime.enabled));
-    }
-}

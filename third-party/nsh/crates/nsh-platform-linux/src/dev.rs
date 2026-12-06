@@ -6,6 +6,11 @@
 //! GTK main thread with `MainContext::invoke`, which needs `Send` closures,
 //! so the session's state lives in a thread-local map and events find it
 //! by key (as the engine's batches find their surface).
+//!
+//! A build after the first does not interrupt the app: the client keeps it
+//! and the host shows a small "Update ready · Reload" button at the top
+//! center ([`DevEvent::UpdateReady`]); a click, or Ctrl+R, applies it
+//! ([`DevClient::reload`]).
 
 use std::{
     cell::RefCell,
@@ -104,6 +109,7 @@ impl Drop for DevSession {
 
 /// What a session shows and runs.
 struct DevUi {
+    key: u64,
     view: Weak<AppView>,
     /// Build the app runs (loaded, or reached by hot updates): the server
     /// run it came from and its number.
@@ -111,6 +117,10 @@ struct DevUi {
     /// The latest bundle with its server run and number, for reloads.
     latest: Option<(u64, u64, Bundle)>,
     status: Option<gtk::Label>,
+    /// The update prompt, while a build waits for the developer.
+    prompt: Option<gtk::Button>,
+    /// The session's client, which applies the build that waits.
+    client: std::sync::Weak<DevClient>,
     error: Option<gtk::Widget>,
     /// The window waits for the app's options to show: it shows when the
     /// first app comes, unless they say it starts hidden, or an error does
@@ -126,10 +136,13 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
     }
     let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
     let ui = Rc::new(RefCell::new(DevUi {
+        key,
         view: Rc::downgrade(view),
         running: None,
         latest: None,
         status: None,
+        prompt: None,
+        client: std::sync::Weak::new(),
         error: None,
         held: true,
     }));
@@ -158,20 +171,27 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         .filter_map(|set| set.specifier().map(str::to_owned))
         .collect();
     host.tests = true;
-    // It keeps no model in a development session (`nsh test --attach`).
-    host.attach = false;
-    // A test session (`nsh test --target linux`): the surface keeps the
-    // model the agent's steps see, from the first bundle on (idle sources
-    // keep their order, so it comes before the bundle).
+    host.attach = true;
+    host.reload_prompt = true;
+    // A test session (`nsh test --target linux`), or a development session
+    // `nsh test --attach` may drive: the surface keeps the model the agent's
+    // steps see, from the first bundle on (idle sources keep their order, so
+    // it comes before the bundle). Only a test changes how the app runs
+    // (`Surface::testing`).
     let key_of_surface = surface.key();
-    let tester = nsh_testing::agent::Tester::new(move |model| {
+    let keep_model = move |model, testing| {
         glib::MainContext::default().invoke(move || {
             if let Some(surface) = crate::surface::Surface::by_key(key_of_surface) {
-                surface.set_test_model(Some(model));
+                surface.set_test_model(Some(model), testing);
             }
         });
         Box::new(crate::agent::LinuxNative::new(key_of_surface))
-    });
+            as Box<dyn nsh_testing::agent::Native>
+    };
+    let tester = nsh_testing::agent::Tester::with_attach(
+        move |model| keep_model(model, true),
+        move |model| keep_model(model, false),
+    );
     let tests = tester.clone();
     let started = DevClient::start(url, host, move |event| {
         // Taken off the main thread: a step waits for what it does there.
@@ -196,6 +216,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
             let client = Arc::new(client);
             tester.set_client(&client);
             *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
+            ui.borrow_mut().client = Arc::downgrade(&client);
             *view.dev.borrow_mut() = Some(DevSession {
                 key,
                 _client: client,
@@ -267,6 +288,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             view.load(app);
         }
         DevEvent::Building => show_status(ui, "Building…"),
+        DevEvent::UpdateReady => {
+            hide_status(ui);
+            show_prompt(ui);
+        }
         DevEvent::BuildFailed(message) => {
             hide_status(ui);
             show_error(ui, "Build failed", &message, false)
@@ -336,6 +361,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             }
             let Some(view) = view else { return };
             log::info!("loading build {version}");
+            hide_prompt(ui);
             hide_error(ui);
             view.set_limits(limits);
             let app = App::Js(bundle);
@@ -372,6 +398,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 log::info!("updating to build {version}");
                 ui.borrow_mut().running = Some((session, version));
                 hide_status(ui);
+                hide_prompt(ui);
                 hide_error(ui);
             }
         }
@@ -419,13 +446,23 @@ fn reload_latest(ui: &Rc<RefCell<DevUi>>) {
     }
 }
 
-/// Ctrl+R in the window of `view` loads the latest build again: a global
+/// Ctrl+R in the window of `view` applies the build that waits
+/// ([`DevEvent::UpdateReady`]), or loads the latest build again: a global
 /// shortcut, which the window handles wherever its focus is, and which
 /// matches the key of the layout's Latin group under other layouts.
 fn install_reload_key(view: &AppView, key: u64) {
+    view.overlay().add_controller(reload_key(key));
+}
+
+/// The global Ctrl+R shortcut of the session `key`.
+fn reload_key(key: u64) -> gtk::ShortcutController {
     let action = gtk::CallbackAction::new(move |_, _| match session(key) {
         Some(ui) => {
-            reload_latest(&ui);
+            if ui.borrow().prompt.is_some() {
+                apply_update(&ui);
+            } else {
+                reload_latest(&ui);
+            }
             glib::Propagation::Stop
         }
         None => glib::Propagation::Proceed,
@@ -437,7 +474,21 @@ fn install_reload_key(view: &AppView, key: u64) {
     let controller = gtk::ShortcutController::new();
     controller.set_scope(gtk::ShortcutScope::Global);
     controller.add_shortcut(shortcut);
-    view.overlay().add_controller(controller);
+    controller
+}
+
+/// Where the dev overlays go: the content of the app's main `<Window>`
+/// when it opened one (the host view's own window then stays hidden), else
+/// the host view.
+fn content_overlay(view: &AppView) -> gtk::Overlay {
+    crate::window::main_content_overlay(view.surface()).unwrap_or_else(|| view.overlay().clone())
+}
+
+/// Takes a dev overlay out of the overlay it was put in.
+fn remove_overlay(widget: &impl IsA<gtk::Widget>) {
+    if let Some(overlay) = widget.parent().and_downcast::<gtk::Overlay>() {
+        overlay.remove_overlay(widget);
+    }
 }
 
 /// Styles of the status line and the error overlay, once per process.
@@ -453,6 +504,16 @@ fn install_css() {
     provider.load_from_string(
         ".nsh-dev-status { background: rgba(26, 26, 26, 0.85); color: white; font-size: 12px; \
          font-weight: 600; padding: 6px 14px; border-radius: 999px; }
+         .nsh-dev-prompt { background: #fafafa; color: rgba(0, 0, 0, 0.8); \
+         border: 1px solid rgba(0, 0, 0, 0.15); border-radius: 999px; \
+         box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); min-height: 0; padding: 3px 12px; \
+         font-size: 12px; font-weight: 600; }
+         .nsh-dev-prompt:hover { background: #ececec; }
+         .nsh-dev-prompt:active { background: #dedede; }
+         .nsh-dev-prompt.dark { background: #2e2e2e; color: white; \
+         border-color: rgba(255, 255, 255, 0.15); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.4); }
+         .nsh-dev-prompt.dark:hover { background: #3a3a3a; }
+         .nsh-dev-prompt.dark:active { background: #464646; }
          .nsh-dev-error { background: rgba(30, 31, 34, 0.98); color: white; }
          .nsh-dev-error label { color: white; }
          .nsh-dev-error .nsh-dev-title { font-size: 14px; font-weight: 700; color: #ff6b6b; }
@@ -491,14 +552,76 @@ fn show_status(ui: &RefCell<DevUi>, text: &str) {
     label.set_ellipsize(gtk::pango::EllipsizeMode::Middle);
     // Information only: the app below keeps its input.
     label.set_can_target(false);
-    view.overlay().add_overlay(&label);
+    content_overlay(&view).add_overlay(&label);
     ui.status = Some(label);
+}
+
+/// What the update prompt says.
+const PROMPT_TITLE: &str = "Update ready · Reload";
+
+/// Shows the update prompt at the top center, clear of the window's
+/// corners (its close button): a small pill in the theme's colors, with
+/// hover, pressed and focus states, its title as accessible label.
+fn show_prompt(ui: &RefCell<DevUi>) {
+    let mut state = ui.borrow_mut();
+    if state.prompt.is_some() {
+        return;
+    }
+    let Some(view) = state.view.upgrade() else {
+        return;
+    };
+    let content = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    let icon = gtk::Image::from_icon_name("view-refresh-symbolic");
+    icon.set_pixel_size(12);
+    content.append(&icon);
+    content.append(&gtk::Label::new(Some(PROMPT_TITLE)));
+    let button = gtk::Button::new();
+    button.set_child(Some(&content));
+    button.add_css_class("nsh-dev-prompt");
+    // Explicit colors: current GTK themes (4.24) leave `@theme_bg_color`
+    // undefined, which made the pill transparent with unreadable text.
+    if crate::system::system_dark() {
+        button.add_css_class("dark");
+    }
+    button.set_halign(gtk::Align::Center);
+    button.set_valign(gtk::Align::Start);
+    button.set_margin_top(10);
+    button.set_tooltip_text(Some("Apply the latest build (Ctrl+R)"));
+    button.update_property(&[gtk::accessible::Property::Label(PROMPT_TITLE)]);
+    let key = state.key;
+    button.connect_clicked(move |_| {
+        if let Some(ui) = session(key) {
+            apply_update(&ui);
+        }
+    });
+    // Ctrl+R on the pill too: the window-wide key of `install_reload_key`
+    // sits on the host view, not in an app `<Window>`.
+    button.add_controller(reload_key(key));
+    content_overlay(&view).add_overlay(&button);
+    state.prompt = Some(button);
+}
+
+fn hide_prompt(ui: &RefCell<DevUi>) {
+    let mut ui = ui.borrow_mut();
+    if let Some(button) = ui.prompt.take() {
+        remove_overlay(&button);
+    }
+}
+
+/// The developer chose to reload: the client applies the build that waits,
+/// or has the session start again after a change to the app's Rust code.
+fn apply_update(ui: &RefCell<DevUi>) {
+    let client = ui.borrow().client.upgrade();
+    hide_prompt(ui);
+    if let Some(client) = client {
+        client.reload();
+    }
 }
 
 fn hide_status(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
-    if let (Some(label), Some(view)) = (ui.status.take(), ui.view.upgrade()) {
-        view.overlay().remove_overlay(&label);
+    if let Some(label) = ui.status.take() {
+        remove_overlay(&label);
     }
 }
 
@@ -630,14 +753,14 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
     let layer = gtk::Overlay::new();
     layer.add_css_class("nsh-dev-error");
     layer.set_child(Some(&scroll));
-    view.overlay().add_overlay(&layer);
+    content_overlay(&view).add_overlay(&layer);
     ui.borrow_mut().error = Some(layer.upcast());
 }
 
 fn hide_error(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
-    if let (Some(error), Some(view)) = (ui.error.take(), ui.view.upgrade()) {
-        view.overlay().remove_overlay(&error);
+    if let Some(error) = ui.error.take() {
+        remove_overlay(&error);
     }
 }
 

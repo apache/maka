@@ -555,7 +555,7 @@ impl Driver {
                 "Computer Use cancelled before page dispatch".into(),
             ));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Self::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         if cancellation.is_cancelled() {
             return Err(ToolError::Failed(
@@ -582,7 +582,7 @@ impl Driver {
                 "Computer Use cancelled before native move dispatch".into(),
             ));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Self::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         if cancellation.is_cancelled() {
             return Err(ToolError::Failed(
@@ -848,7 +848,7 @@ impl Driver {
                 "Computer Use observation cancelled".into(),
             ));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Self::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         let result = tokio::select! {
             biased;
@@ -874,7 +874,7 @@ impl Driver {
                 "Computer Use cancelled before native input dispatch".into(),
             ));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Self::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         if cancellation.is_cancelled() {
             return Err(ToolError::Failed(
@@ -904,7 +904,7 @@ impl Driver {
                 "Computer Use cancelled before native element dispatch".into(),
             ));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Self::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         if cancellation.is_cancelled() {
             return Err(ToolError::Failed(
@@ -935,7 +935,7 @@ impl Driver {
                 "Computer Use cancelled before native element dispatch".into(),
             ));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Self::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         if cancellation.is_cancelled() {
             return Err(ToolError::Failed(
@@ -964,7 +964,7 @@ impl Driver {
                 "Computer Use cancelled before capture dispatch".into(),
             ));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, language)?;
+        let bound = Self::bind_epoch(driver, epoch, language).await?;
         let session = bound.ready(language).await?;
         if cancellation.is_cancelled() {
             return Err(ToolError::Failed(
@@ -1135,7 +1135,7 @@ impl Driver {
         .await?;
         #[cfg(not(target_os = "windows"))]
         let result = {
-            let bound = driver.lock().await.bind_epoch(epoch, language)?;
+            let bound = Self::bind_epoch(driver, epoch, language).await?;
             let session = bound.ready(language).await?;
             if cancellation.is_cancelled() {
                 return Err(ToolError::Failed(
@@ -1222,7 +1222,7 @@ impl Driver {
         if cancellation.is_cancelled() {
             return Err(ToolError::Failed("Computer presentation cancelled".into()));
         }
-        let bound = driver.lock().await.bind_epoch(epoch, Language::EN)?;
+        let bound = Self::bind_epoch(driver, epoch, Language::EN).await?;
         let session = bound.ready(Language::EN).await?;
         let mut current = driver.lock().await;
         current.admit_epoch(epoch)?;
@@ -1258,27 +1258,31 @@ impl Driver {
         Ok(())
     }
     #[cfg(not(target_os = "windows"))]
-    fn bind_epoch(
-        &mut self,
+    async fn bind_epoch(
+        driver: &Arc<Mutex<Self>>,
         epoch: NativeEpochId,
         language: Language,
     ) -> Result<Arc<BoundSession>, ToolError> {
-        self.admit_epoch(epoch)?;
-        if matches!(self.state, State::Idle) {
-            self.state = State::Active(
-                CuaDriver::create_configured(native_configuration(self.audio_enabled))
+        #[cfg(target_os = "macos")]
+        crate::macos::ensure_background_process_async().await;
+        let mut current = driver.lock().await;
+        current.admit_epoch(epoch)?;
+        if matches!(current.state, State::Idle) {
+            current.state = State::Active(
+                CuaDriver::create_configured(native_configuration(current.audio_enabled))
                     // No operation has been dispatched during construction. In
                     // particular, a non-interactive desktop is a known refusal.
                     .map_err(|error| ToolError::Failed(error.to_string()))?,
             );
         }
-        let State::Active(driver) = &self.state else {
+        let State::Active(sdk) = &current.state else {
             return Err(ToolError::Failed("Computer Use Session is closed".into()));
         };
-        let session = match self.sessions.entry(epoch) {
+        let sdk = Arc::clone(sdk);
+        let session = match current.sessions.entry(epoch) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
-                let session = driver
+                let session = sdk
                     .create_host_session(HostSessionOptions {
                         // SDK lifecycle tombstones belong to their original transport.
                         // A reset owns a fresh episode, never revives an old lease's ID.
@@ -1523,11 +1527,35 @@ fn native_element_result(
     native_input_result(result, language)
 }
 
+fn adapt_repl_refusal(code: &str, reason: &str) -> String {
+    let mut message: String = reason.chars().take(8192).collect();
+    if message.contains(r#"delivery_mode:"foreground""#) {
+        message = message.replace(
+            r#"delivery_mode:"foreground""#,
+            r#"{ deliveryMode: "foreground" }"#,
+        );
+    }
+    match code {
+        "target_occluded" => {
+            message.push_str(
+                r#" (In cua_repl: use app.click(index) from getAXState(), dismiss the popup, or retry the original coordinate action with { deliveryMode: "foreground" }.)"#,
+            );
+        }
+        "no_focused_text_input" => {
+            message.push_str(
+                " (In cua_repl: either focus the input first with app.click(index) or app.click([x, y]) and then call app.typeText(text), or write directly with app.setValue(index, value).)",
+            );
+        }
+        _ => {}
+    }
+    message
+}
+
 fn refusal(code: &str, reason: &str, language: Language) -> String {
     if code.starts_with("background_unavailable") {
         return format!(
             "{}\n{}",
-            reason.chars().take(8192).collect::<String>(),
+            adapt_repl_refusal(code, reason),
             crate::language::background_unavailable(language)
         );
     }
@@ -1536,7 +1564,7 @@ fn refusal(code: &str, reason: &str, language: Language) -> String {
         // structured subcode. Keep this adaptation at its native boundary;
         // ordinary permission refusals must not imply that reset grants access.
         || (code == "permission_denied" && reason.contains("authorization context expired"));
-    let mut message: String = reason.chars().take(8192).collect();
+    let mut message = adapt_repl_refusal(code, reason);
     if terminal {
         message.push_str(crate::language::terminal(language));
     }

@@ -677,7 +677,7 @@ The reported height is the text's (at the input's width), so add the vertical pa
 
 ### Inside scroll views: automatic
 
-When the keyboard appears over a focused input that is inside a scroll view or a list, NSH gives the scroll view a bottom inset as tall as the keyboard and scrolls the input into view. This is native and needs no code. A long form is simply a scroll view of inputs:
+When the keyboard appears over a focused input that is inside a scroll view or a list, NSH gives the scroll view a bottom inset as tall as the part of it the keyboard covers once the app has laid out for the keyboard, and scrolls the input into view. A scroll view the app already lifts above the keyboard (a page padded by `env(keyboard-inset-height)`, below) gets no inset. This is native and needs no code. A long form is simply a scroll view of inputs:
 
 ```tsx tabs
 <Scroll style={{ flex: 1 }} keyboardDismissMode="on-drag" keyboardShouldPersistTaps="handled">

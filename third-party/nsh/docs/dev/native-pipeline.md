@@ -4,9 +4,11 @@ An app is TSX importing NSH's modules. The bundler compiles each module with NSH
 them into one ES module holding only the app's code (split into chunks loaded on demand for the web: "Split bundles"): imports of NSH's modules stay imports, and `nsh-js` serves them
 natively. The reactive graph, the renderer and every API apps import are Rust; nothing of NSH is JS. Apps cannot
 import `solid-js` (the bundler refuses it, pointing to `nsh`'s `signal` / `computed` / `effect` / ...), nor a module named as
-NSH's that NSH does not have (`nsh/list`: the bundler refuses it, naming NSH's modules). It also refuses a named import a
-native module does not export, as the names `nsh-js` serves say (`native_module_exports`), when the code uses it as a
-value (types need no `type` keyword), with the place in the source and the closest export's name. Since those imports
+NSH's that NSH does not have (`nsh/list`: the bundler refuses it, naming NSH's modules). It also refuses a named import or a
+re-export (`export { … } from`) of a name a native module does not export, as the names `nsh-js` serves say
+(`native_module_exports`), in every module of the app: an import when the code uses it as a value (types need no `type`
+keyword), a re-export always (a type is re-exported with `export type`), with the place in the source and the closest
+export's name. Since those imports
 stay in the output, the bundle also says what the app uses of each native module (`Bundle::native_use`, `natives.rs`):
 the exports it imports by name across every chunk, the members it reads off a namespace import by names it spells
 (`base.EmojiPicker`, `base["Tabs"]`; resolved through Oxc's scopes, so a shadowing binding is another

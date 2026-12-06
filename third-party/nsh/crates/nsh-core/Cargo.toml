@@ -42,7 +42,7 @@ naga = { workspace = true, optional = true }
 # WOFF and WOFF2 fonts (`text::font_data`).
 wuff.workspace = true
 # Fonts' family names (`text::font_family`).
-ttf-parser.workspace = true
+skrifa.workspace = true
 
 [features]
 # SVG images for the native backends (`svg`: sniffing, sizes and rasters with
@@ -60,9 +60,12 @@ loader = ["dep:ureq"]
 shader = ["dep:naga"]
 # Shaders as GLSL ES 3.00 (`Shader::glsl_es`), for the web runtime's WebGL 2.
 glsl = ["shader", "naga/glsl-out"]
-# The text of declarations (documentation and TypeScript of the specs),
-# which only `.nsh/types` needs: `nsh` and the program describing an app's
-# UI sets turn it on; apps and the web runtime go without
+# What only the toolchain reads of a UI set. The text of declarations
+# (documentation and TypeScript of the specs) makes `.nsh/types`. The paths
+# of the files of `assets!()` (`AssetFile::source`) are what `nsh` serves
+# and copies; development builds keep them anyway, release builds only with
+# this feature. `nsh`, the program describing an app's UI sets and the
+# headless runner turn it on. Apps and the web runtime go without
 # (`element::DECLARATIONS`).
 declarations = []
 # The native WebSocket client (`websocket` on native hosts: tokio-tungstenite

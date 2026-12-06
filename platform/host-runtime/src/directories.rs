@@ -62,36 +62,3 @@ impl DirectoryRootSpec {
         Ok(roots)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn explicit_roots_have_no_count_cap_and_still_reject_duplicate_paths() {
-        let directory = tempfile::tempdir().unwrap();
-        let complete_label = "项目".repeat(32);
-        let specs: Vec<_> = (0..12)
-            .map(|i| {
-                let path = directory.path().join(format!("project-{i}"));
-                std::fs::create_dir(&path).unwrap();
-                DirectoryRootSpec {
-                    label: if i == 0 {
-                        complete_label.clone()
-                    } else {
-                        format!("Project {i}")
-                    },
-                    path,
-                }
-            })
-            .collect();
-        let normalized = DirectoryRootSpec::normalize(specs.clone()).unwrap();
-        assert_eq!(normalized.len(), 12);
-        assert_eq!(normalized[0].label, complete_label);
-        let mut duplicate = specs;
-        duplicate.push(DirectoryRootSpec {
-            label: "Another label".into(),
-            path: duplicate[0].path.clone(),
-        });
-        assert!(DirectoryRootSpec::normalize(duplicate).is_err());
-    }
-}

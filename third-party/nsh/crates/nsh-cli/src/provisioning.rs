@@ -1,7 +1,7 @@
-//! Provisioning profiles of iOS device packages (`nsh package --target ios
-//! --profile`): one for the app and one for each of its app extensions,
-//! each found by the bundle identifier it covers, and the entitlements a
-//! bundle is signed with under its profile.
+//! Provisioning profiles of iOS device packages and macOS packages (`nsh
+//! package --target ios|macos --profile`): on iOS one for the app and one
+//! for each of its app extensions, each found by the bundle identifier it
+//! covers, and the entitlements a bundle is signed with under its profile.
 
 use std::{
     cell::Cell,
@@ -13,16 +13,23 @@ use anyhow::{Context, bail};
 
 use crate::ui;
 
-/// A provisioning profile (`.mobileprovision`), read.
+/// A provisioning profile (iOS `.mobileprovision`, macOS
+/// `.provisionprofile`), read.
 #[derive(Debug)]
 pub(crate) struct Profile {
-    /// The file, which a bundle carries as `embedded.mobileprovision`.
+    /// The file, which a bundle carries as `embedded.mobileprovision` (iOS)
+    /// or `Contents/embedded.provisionprofile` (macOS).
     pub(crate) path: PathBuf,
     /// Its `application-identifier` (`TEAMID.com.example.app`, or a
     /// wildcard such as `TEAMID.*`).
     app_id: String,
     /// The entitlements it grants.
     entitlements: plist::Dictionary,
+    /// Whether it lists no devices and does not provision them all: an App
+    /// Store profile, the only kind the App Store and the Mac App Store take.
+    pub(crate) store: bool,
+    /// The platforms it is for (`iOS`, `OSX`), as its `Platform` lists them.
+    platforms: Vec<String>,
     /// Whether [`Profile::choose`] chose it for a bundle.
     used: Cell<bool>,
 }
@@ -39,9 +46,19 @@ impl Profile {
             bail!("cannot read provisioning profile {}", path.display());
         }
         let profile = plist::Value::from_reader_xml(output.stdout.as_slice())?;
-        let entitlements = profile
-            .as_dictionary()
-            .and_then(|d| d.get("Entitlements"))
+        let dictionary = profile.as_dictionary();
+        let key = |key: &str| dictionary.and_then(|d| d.get(key));
+        let devices = key("ProvisionedDevices").is_some()
+            || key("ProvisionsAllDevices").and_then(|v| v.as_boolean()) == Some(true);
+        let platforms = key("Platform")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_string().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let entitlements = key("Entitlements")
             .and_then(|v| v.as_dictionary())
             .cloned()
             .with_context(|| {
@@ -50,21 +67,38 @@ impl Profile {
                     path.display()
                 )
             })?;
-        Ok(Self::new(path.to_owned(), entitlements))
+        let mut profile = Self::new(path.to_owned(), entitlements);
+        profile.store = !devices;
+        profile.platforms = platforms;
+        Ok(profile)
     }
 
     fn new(path: PathBuf, entitlements: plist::Dictionary) -> Self {
-        let app_id = entitlements
-            .get("application-identifier")
-            .and_then(|v| v.as_string())
+        // iOS profiles name the app `application-identifier`, macOS ones
+        // `com.apple.application-identifier`.
+        let app_id = ["application-identifier", MACOS_APP_ID]
+            .iter()
+            .find_map(|key| entitlements.get(key).and_then(|v| v.as_string()))
             .unwrap_or_default()
             .to_owned();
         Profile {
             path,
             app_id,
             entitlements,
+            store: false,
+            platforms: Vec::new(),
             used: Cell::new(false),
         }
+    }
+
+    /// Whether it is for macOS (`Platform` lists `OSX`).
+    pub(crate) fn is_macos(&self) -> bool {
+        self.platforms.iter().any(|p| p == "OSX")
+    }
+
+    /// Whether it is for iOS (`Platform` lists `iOS`).
+    pub(crate) fn is_ios(&self) -> bool {
+        self.platforms.iter().any(|p| p == "iOS")
     }
 
     /// The profile of `profiles` for bundle id `id`: the one whose
@@ -146,6 +180,49 @@ impl Profile {
     }
 }
 
+impl Profile {
+    /// The entitlements macOS app `id` is signed with under this profile:
+    /// the app's own (`requested`, `nsh.json` `macos.entitlements`), the
+    /// ones only a profile grants ([`crate::apple::needs_profile`]) checked
+    /// against it, and the app's identity from it. Unlike on iOS, the rest
+    /// of what the profile grants (its wildcard keychain groups) is left
+    /// out, as Xcode does: the sandbox keys are the app's, not the
+    /// profile's.
+    pub(crate) fn macos_entitlements(
+        &self,
+        id: &str,
+        requested: plist::Dictionary,
+    ) -> anyhow::Result<plist::Dictionary> {
+        if !profile_allows(&self.app_id, id) {
+            bail!("the provisioning profile is for {}, not {id}", self.app_id);
+        }
+        let (checked, own): (plist::Dictionary, plist::Dictionary) = requested
+            .into_iter()
+            .partition(|(key, _)| crate::apple::needs_profile(key));
+        let mut granted = self.entitlements.clone();
+        crate::apple::grant(&mut granted, checked.clone(), "macos.entitlements")?;
+        let mut entitlements = own;
+        for key in checked.keys() {
+            if let Some(value) = granted.get(key) {
+                entitlements.insert(key.clone(), value.clone());
+            }
+        }
+        entitlements.insert(
+            MACOS_APP_ID.to_owned(),
+            plist::Value::String(signed_app_id(&self.app_id, id)),
+        );
+        if let Some(team) = self.entitlements.get(TEAM_ID) {
+            entitlements.insert(TEAM_ID.to_owned(), team.clone());
+        }
+        Ok(entitlements)
+    }
+}
+
+/// A macOS profile's key for the app's identifier.
+const MACOS_APP_ID: &str = "com.apple.application-identifier";
+/// A macOS profile's key for the team's identifier.
+const TEAM_ID: &str = "com.apple.developer.team-identifier";
+
 /// The profiles [`Profile::choose`] chose for no bundle.
 fn unused(profiles: &[Profile]) -> impl Iterator<Item = &Profile> {
     profiles.iter().filter(|p| !p.used.get())
@@ -194,6 +271,72 @@ mod tests {
         entitlements.insert("application-identifier".into(), app_id.into());
         entitlements.insert("aps-environment".into(), "production".into());
         Profile::new(file.into(), entitlements)
+    }
+
+    /// A Mac App Store profile as Apple writes one: the app's identity, the
+    /// team's keychain groups, and the capabilities enabled for the id.
+    fn macos_profile() -> Profile {
+        let mut entitlements = plist::Dictionary::new();
+        entitlements.insert(MACOS_APP_ID.into(), "TEAMID.ai.example.board".into());
+        entitlements.insert(TEAM_ID.into(), "TEAMID".into());
+        entitlements.insert(
+            "keychain-access-groups".into(),
+            plist::Value::Array(vec!["TEAMID.*".into()]),
+        );
+        entitlements.insert("com.apple.developer.associated-domains".into(), "*".into());
+        let mut profile = Profile::new("board.provisionprofile".into(), entitlements);
+        profile.store = true;
+        profile.platforms = vec!["OSX".into()];
+        profile
+    }
+
+    #[test]
+    fn macos_apps_are_signed_with_their_own_entitlements_and_the_profiles_identity() {
+        let profile = macos_profile();
+        assert!(profile.is_macos());
+        assert!(!profile.is_ios());
+        let mut requested = plist::Dictionary::new();
+        requested.insert("com.apple.security.app-sandbox".into(), true.into());
+        requested.insert(
+            "com.apple.developer.associated-domains".into(),
+            plist::Value::Array(vec!["applinks:example.com".into()]),
+        );
+        let signed = profile
+            .macos_entitlements("ai.example.board", requested)
+            .unwrap();
+        assert_eq!(
+            signed.get(MACOS_APP_ID).and_then(|v| v.as_string()),
+            Some("TEAMID.ai.example.board")
+        );
+        assert_eq!(
+            signed.get(TEAM_ID).and_then(|v| v.as_string()),
+            Some("TEAMID")
+        );
+        assert_eq!(
+            signed.get("com.apple.security.app-sandbox"),
+            Some(&plist::Value::Boolean(true))
+        );
+        assert_eq!(
+            signed.get("com.apple.developer.associated-domains"),
+            Some(&plist::Value::Array(vec!["applinks:example.com".into()]))
+        );
+        assert!(!signed.contains_key("keychain-access-groups"));
+    }
+
+    #[test]
+    fn macos_profiles_must_grant_what_only_a_profile_can() {
+        let profile = macos_profile();
+        let mut requested = plist::Dictionary::new();
+        requested.insert("com.apple.developer.icloud-services".into(), "*".into());
+        let error = profile
+            .macos_entitlements("ai.example.board", requested)
+            .unwrap_err();
+        assert!(error.to_string().contains("does not grant the entitlement"));
+        assert!(
+            profile
+                .macos_entitlements("ai.example.other", plist::Dictionary::new())
+                .is_err()
+        );
     }
 
     #[test]

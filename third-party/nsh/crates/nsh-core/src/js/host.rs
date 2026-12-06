@@ -122,7 +122,7 @@ pub fn element_bits(tag: crate::Tag) -> u32 {
             Tag::Video => on::VIDEO,
             Tag::InputAccessory => on::INPUT_ACCESSORY,
             Tag::View | Tag::GpuView => on::VIEW,
-            Tag::Shader => on::VIEW | on::SHADER,
+            Tag::Shader => on::VIEW | on::SHADER | on::FILL,
             Tag::ShaderEffect => on::VIEW | on::SHADER | on::EFFECT,
             Tag::ShaderTransition => on::VIEW | on::SHADER | on::TRANSITION,
             Tag::ScreenEffect => on::SHADER | on::EFFECT,
@@ -272,6 +272,9 @@ pub mod on {
     pub const EFFECT: u32 = 1 << 15;
     /// Shader transitions (`ShaderTransition`, `ScreenTransition`).
     pub const TRANSITION: u32 = 1 << 16;
+    /// `<Shader>` only (a shader that fills its box, not an effect or a
+    /// transition).
+    pub const FILL: u32 = 1 << 17;
     /// Set by the runtime itself, not part of the elements' types.
     pub const INTERNAL: u32 = 1 << 31;
 }
@@ -1045,8 +1048,8 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
     (
         EventKind::SelectionChange,
         on::VIEW,
-        "(e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds; anchor?: TextSelectionEndpoint; focus?: TextSelectionEndpoint; dragging?: boolean }) => void",
-        "The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. `anchor` (where the selection started) and `focus` (where it goes now, before `anchor` when the user selected backward) name the `List` item each end is in by its key, with the offset in that item's text, while something is selected and the end is in a list item. Only the outermost selectable view of an area reports it.",
+        "(e: { text: string; start?: number; bounds?: Bounds; pageBounds?: Bounds; anchor?: TextSelectionEndpoint; focus?: TextSelectionEndpoint; dragging: boolean }) => void",
+        "The selection across the texts of a `selectable` view changed: `text` is what a copy would give, empty once nothing is selected; `start` is where it starts in the view's whole text (UTF-16 units) when the platform knows it; `bounds` is the box around the selected text in the view and `pageBounds` in the root view it is in, as of the event (an `Overlay`'s `anchor`: a bar of actions on the selection), while something is selected and the platform knows them. `anchor` (where the selection started) and `focus` (where it goes now, before `anchor` when the user selected backward) name the `List` item each end is in by its key, with the offset in that item's text, while something is selected and the end is in a list item. `dragging` is `true` while a pointer or selection-handle drag is still extending the selection, then flips to `false` once the drag ends. Only the outermost selectable view of an area reports it.",
     ),
     (
         EventKind::Paste,
@@ -1076,7 +1079,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::KeyUp,
         on::ALL,
         "(e: KeyEvent) => void",
-        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases.",
+        "A hardware key came up on the focused view, with this transition's `defaultPrevented` decision; it bubbles as `onKeyDown` does. A window that loses the focus invents no releases, so not every key down gets its up: when `lifecycle()` leaves `active`, the view loses the focus, or the app opens a menu or an alert while a key is held, treat the keys held as released.",
     ),
     (
         EventKind::CompositionChange,
@@ -1116,6 +1119,12 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         "",
     ),
     (
+        EventKind::FrameCapture,
+        on::VIDEO,
+        "(e: { request: string; uri?: string; width?: number; height?: number; error?: string }) => void",
+        "A `captureFrame` request finished: `uri` holds a PNG `data:` URI when it succeeded, or `error` says why it failed.",
+    ),
+    (
         EventKind::PressOutside,
         on::OVERLAY,
         "(e: { pagePosition: Point }) => void",
@@ -1125,7 +1134,7 @@ pub const EVENTS: &[(EventKind, u32, &str, &str)] = &[
         EventKind::Cancel,
         on::OVERLAY,
         "() => void",
-        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). Closing is the app's.",
+        "Escape or the Android back button, while this is the top overlay listening to it (it takes the key from the overlays below, the pages and `BackHandler`). A `Dialog` shown above takes the key first: this hears it once no dialog is above. Closing is the app's.",
     ),
     (
         EventKind::DetentChange,
@@ -1210,6 +1219,7 @@ const GROUPS: &[(u32, &str, &str)] = &[
     (on::SHADER, "Shader", "shaders"),
     (on::EFFECT, "ShaderEffect", "shader effects"),
     (on::TRANSITION, "ShaderTransition", "shader transitions"),
+    (on::FILL, "ShaderFill", "`<Shader>`"),
     (on::INPUT_ACCESSORY, "InputAccessory", "input accessories"),
     (on::OVERLAY, "Overlay", "`<Overlay>`"),
 ];

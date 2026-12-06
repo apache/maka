@@ -10,10 +10,12 @@
 //!   field in the root's row, between the app's `prefix` (chips, an icon)
 //!   and `suffix`, with the clear button and the app's `triggerButton` (a
 //!   chevron) after it. Typing opens the list and filters it, Down and Up
-//!   open it, a press on the input or the trigger button opens and closes
-//!   it in every idiom (`gpui-component`'s trigger click); a tap that
-//!   focuses the input on a touch screen opens it once. With one value the input shows
-//!   its title, selected while it gets the focus, so typing replaces it.
+//!   open it, a press on the trigger button opens and closes it in every
+//!   idiom (`gpui-component`'s trigger click), and so does a press on the
+//!   input unless a typed query is showing (that press only places the
+//!   caret); a tap that focuses the input on a touch screen opens it once.
+//!   With one value the input shows its title, selected while it gets the
+//!   focus, so typing replaces it.
 //!   Tab or Shift+Tab while the list is open closes it with `"focus"`, and
 //!   the focus moves on as the key moves it (as `Select`'s). The list is as
 //!   wide as the root.
@@ -87,6 +89,10 @@ pub struct ComboboxProps {
     pub disabled: Prop<bool>,
     /// What screen readers call it: what the choice is about.
     pub accessibility_label: Prop<Option<SharedString>>,
+    /// The element whose text describes the field for screen readers (its
+    /// error or help line), read after its name each time it is focused, as
+    /// a view's `accessibilityDescribedBy`.
+    pub accessibility_described_by: Prop<Option<nsh_core::element::ElementTarget>>,
     /// Desktops: the side of the trigger the list goes on (default
     /// `"bottom"`); the other side when only that one has room.
     #[prop(default)]
@@ -432,7 +438,6 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
     });
     lb.bind_keys(move || open.get(), choose.clone());
     listbox::bind_typeahead(
-        When::Always,
         move || open.get() && !lb.searchable.get(),
         Rc::new(move |c| lb.type_ahead(c)),
     );
@@ -583,6 +588,7 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         .disabled(props.disabled)
         .role(AccessibilityRole::Combobox)
         .optional_label(props.accessibility_label)
+        .accessibility_described_by_target(props.accessibility_described_by)
         // The input keeps the keyboard focus while the list is open: the
         // highlighted row is its active descendant.
         .accessibility_active_descendant(move || if open.get() { lb.active_row() } else { None })
@@ -628,6 +634,14 @@ pub fn Combobox(props: ComboboxProps, cx: Scope<ComboboxEvent>) -> impl IntoElem
         // which every platform reports first).
         .on_press(move || {
             if focus_opened.replace(false) || props.disabled.get_untracked() {
+                return;
+            }
+            // With a query typed, a press only places the caret: closing
+            // would confirm and put the chosen title back over the query,
+            // which an editable combo box never drops for a click in its
+            // own field. The chevron, Escape, Tab, a choice and a press
+            // outside still close it.
+            if open.get_untracked() && typed.get_untracked() {
                 return;
             }
             opening.replace(Opening::Press);

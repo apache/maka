@@ -76,16 +76,20 @@ pub struct Health {
     pub relay_urls: Vec<RelayEndpoint>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostJoinRequest {
     pub root_id: RegisteredRootId,
     pub peer_id: ServerPeerId,
     pub display_name: String,
     pub proof: String,
+    /// Optional companion Desktop client enrolled atomically in the same transaction
+    /// using a distinct Ed25519 key pair while consuming the invite once.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceJoinRequest>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 /// The consumed invitation determines the enrolled role.
 pub struct DeviceJoinRequest {
@@ -131,6 +135,8 @@ pub struct HostJoined {
     pub host_token: String,
     pub directory: ServerDirectorySnapshot,
     pub relay_urls: Vec<RelayEndpoint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<DeviceJoined>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -181,6 +187,8 @@ pub struct RevokeDeviceRequest {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RevokeHostRequest {
     pub root_id: RegisteredRootId,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub purge_mirror: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -204,6 +212,9 @@ pub use mirror::*;
 mod config;
 pub(super) use config::MAX_CONFIG_REVISION;
 pub use config::*;
+
+mod storage;
+pub use storage::*;
 
 mod web;
 pub use web::*;

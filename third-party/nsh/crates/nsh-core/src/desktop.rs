@@ -117,9 +117,10 @@ impl ApplicationOptions {
     }
 }
 
-/// Additional sources of quit requests on standalone macOS apps. Both
-/// options default to false and require a quit request listener. Other
-/// platforms and embedded views keep their existing lifecycle.
+/// Additional sources of quit requests on standalone apps: `system` on
+/// macOS and Windows, `main_window_close` on macOS. Both options default to
+/// false and require a quit request listener. Other platforms and embedded
+/// views keep their existing lifecycle.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, JsObject)]
 #[non_exhaustive]
 pub struct QuitRequestOptions {
@@ -157,7 +158,10 @@ pub enum TitleBarStyle {
     Default,
     /// No system title bar: the app fills the window up to its top edge
     /// and draws its own title bar, which views with `windowDrag` make
-    /// draggable. The system's window controls stay (macOS's traffic
+    /// draggable. Mark the bar's background with `windowDrag`: that is the
+    /// only way to move the window on every platform and in every window
+    /// (on macOS the strip no view claims also drags the app's main window,
+    /// but not a window declared with `desktop::window()`). The system's window controls stay (macOS's traffic
     /// lights, Windows' caption buttons, GTK's window buttons) in the area
     /// the environment's `title_bar` reports.
     Hidden,
@@ -813,19 +817,51 @@ pub struct MenuLabels {
     pub delete: Option<String>,
 }
 
+/// NSH's translations of the menus it builds (`desktop/menu.json`).
+fn menu_texts() -> &'static crate::i18n::Translations {
+    static TEXTS: std::sync::OnceLock<crate::i18n::Translations> = std::sync::OnceLock::new();
+    TEXTS.get_or_init(|| {
+        crate::i18n::Translations::from_json(include_str!("desktop/menu.json"))
+            .expect("the built-in menu translations are valid")
+    })
+}
+
+/// Whether `label` titles an Edit menu in one of the languages NSH
+/// translates its menus to (`"Edit"`, `"编辑"`, `"&Edit"`), ignoring case
+/// and Windows mnemonics. AppKit finds the Edit menu it adds Dictation and
+/// Emoji & Symbols to by its title, too.
+fn is_edit_title(label: &str) -> bool {
+    let title = label.replace('&', "");
+    let title = title.trim();
+    if title.is_empty() {
+        return false;
+    }
+    let texts = menu_texts();
+    texts.locales().iter().any(|locale| {
+        ["Edit", "Windows Edit"].iter().any(|key| {
+            texts.lookup(locale, key).is_some_and(|edit| {
+                edit.replace('&', "").trim().to_lowercase() == title.to_lowercase()
+            })
+        })
+    })
+}
+
 impl MenuLabels {
     pub(crate) fn for_locale(locale: crate::platform::Locale, mac: bool) -> Self {
-        static TEXTS: std::sync::OnceLock<crate::i18n::Translations> = std::sync::OnceLock::new();
-        let texts = TEXTS.get_or_init(|| {
-            crate::i18n::Translations::from_json(include_str!("desktop/menu.json"))
-                .expect("the built-in menu translations are valid")
-        });
+        let texts = menu_texts();
         // Region-only Chinese tags select the traditional script there.
         let language = match locale.as_str() {
             "zh-TW" | "zh-HK" | "zh-MO" => "zh-Hant",
             language => language,
         };
         let text = |key: &str| texts.lookup(language, key).map(|text| text.into_owned());
+        let platform = |key: &str| {
+            if mac {
+                text(key)
+            } else {
+                text(&format!("Windows {key}")).or_else(|| text(key))
+            }
+        };
         Self {
             roles: MenuRole::ALL
                 .iter()
@@ -837,25 +873,47 @@ impl MenuLabels {
                         (MenuRole::ToggleFullScreen, true) => "Enter Full Screen",
                         _ => role.label(),
                     };
-                    let label = if mac {
-                        text(key)
-                    } else {
-                        text(&format!("Windows {key}")).or_else(|| text(key))
-                    };
-                    label.map(|label| (*role, label))
+                    platform(key).map(|label| (*role, label))
                 })
                 .collect(),
-            edit_menu: if mac {
-                text("Edit")
-            } else {
-                text("Windows Edit").or_else(|| text("Edit"))
-            },
-            window_menu: text("Window"),
-            delete: if mac {
-                text("Delete")
-            } else {
-                text("Windows Delete").or_else(|| text("Delete"))
-            },
+            edit_menu: platform("Edit"),
+            window_menu: platform("Window"),
+            delete: platform("Delete"),
+        }
+    }
+
+    /// The labels for a platform's language identifier (`zh-Hans`), which a
+    /// backend shows before the core sends the app's own
+    /// ([`DesktopCommand::SetMenuLabels`]). Engine plumbing, not app API.
+    #[doc(hidden)]
+    pub fn __for_language(identifier: &str, mac: bool) -> Option<Self> {
+        crate::platform::Locale::parse(identifier).map(|locale| Self::for_locale(locale, mac))
+    }
+
+    /// Titles the menus of `bar` ([`menu_bar`]) that have none: the
+    /// standard Edit and Window menus, in these labels' language.
+    #[doc(hidden)]
+    pub fn title_menus(&self, bar: &mut [MenuItem]) {
+        for item in bar {
+            if let MenuItem::Submenu { label, items, .. } = item
+                && label.is_empty()
+            {
+                let window = items.iter().any(|item| {
+                    matches!(
+                        item,
+                        MenuItem::Action(MenuAction {
+                            role: Some(MenuRole::Minimize | MenuRole::Zoom | MenuRole::Close),
+                            ..
+                        })
+                    )
+                });
+                *label = if window {
+                    self.window_menu.as_deref().unwrap_or("Window")
+                } else {
+                    self.edit_menu.as_deref().unwrap_or("Edit")
+                }
+                .to_owned();
+            }
         }
     }
 
@@ -1061,30 +1119,27 @@ impl MenuItem {
     }
 
     /// The index in `items` (a menu bar's top-level items) of its Window
-    /// menu: the first submenu holding a window role (`Minimize`, `Zoom`,
-    /// `ToggleFullScreen` or `Close`), at any depth. macOS lists the app's
-    /// open windows at its end.
+    /// menu: the first submenu holding a window role (`Minimize`, `Zoom` or
+    /// `Close`), at any depth; failing that, the first holding
+    /// `ToggleFullScreen`, which macOS menus usually put under View. macOS
+    /// lists the app's open windows at its end.
     #[doc(hidden)]
     pub fn window_menu(items: &[MenuItem]) -> Option<usize> {
-        fn has_window_role(items: &[MenuItem]) -> bool {
+        fn has_role(items: &[MenuItem], role: &impl Fn(MenuRole) -> bool) -> bool {
             items.iter().any(|item| match item {
-                MenuItem::Action(action) => matches!(
-                    action.role,
-                    Some(
-                        MenuRole::Minimize
-                            | MenuRole::Zoom
-                            | MenuRole::ToggleFullScreen
-                            | MenuRole::Close
-                    )
-                ),
-                MenuItem::Submenu { items, .. } => has_window_role(items),
+                MenuItem::Action(action) => action.role.is_some_and(role),
+                MenuItem::Submenu { items, .. } => has_role(items, role),
                 MenuItem::Separator => false,
             })
         }
-        items.iter().position(|item| match item {
-            MenuItem::Submenu { items, .. } => has_window_role(items),
-            _ => false,
-        })
+        let first = |role: &dyn Fn(MenuRole) -> bool| {
+            items.iter().position(|item| match item {
+                MenuItem::Submenu { items, .. } => has_role(items, &role),
+                _ => false,
+            })
+        };
+        first(&|r| matches!(r, MenuRole::Minimize | MenuRole::Zoom | MenuRole::Close))
+            .or_else(|| first(&|r| r == MenuRole::ToggleFullScreen))
     }
 
     /// Calls `f` with the icon of every item of `items`, submenus' too.
@@ -1140,6 +1195,220 @@ impl MenuItem {
     }
 }
 
+/// The menu bar a platform shows for the application menu `items` (its
+/// top-level menus): `items` completed with the
+/// platform's standard menus, so every app's menu bar has what the
+/// platform's users expect without the app building it per platform:
+///
+/// - macOS: the app menu first (About, Hide, Hide Others, Show All,
+///   Quit) unless the first menu already holds one of those roles but
+///   Quit;
+///   then the roles found in the app's other menus (a cross-platform
+///   File menu's Quit) move there. A Window menu (Minimize, Zoom, Full
+///   Screen, Close) ends the bar unless one exists
+///   ([`MenuItem::window_menu`]).
+/// - Windows and Linux: Quit (Exit) ends the first menu unless the
+///   menu has it somewhere.
+/// - Everywhere: an Edit menu (Undo, Redo, Cut, Copy, Paste, Select
+///   All) follows the app's first menu (its File menu) unless the menu
+///   holds an editing role or a top-level menu titled Edit (in any
+///   language NSH translates its menus to), so text fields answer the
+///   standard keys and the menu bar lists them. An app's own Edit menu
+///   without roles (an editor with its own undo and clipboard) replaces
+///   the standard one, as an app's menu does in AppKit and Electron: its
+///   items take their shortcuts; give them the editing roles to leave the
+///   keys to a focused text field.
+///
+/// An empty menu stays empty. The added items are roles (id 0): the
+/// platform labels them and carries them out. The added Edit and Window
+/// menus have no title: the platform gives them theirs in the app's
+/// language ([`MenuLabels::title_menus`]).
+#[doc(hidden)]
+pub fn menu_bar(items: &[MenuItem], mac: bool) -> Vec<MenuItem> {
+    use MenuRole as R;
+    const APP: &[MenuRole] = &[R::About, R::Hide, R::HideOthers, R::ShowAll, R::Quit];
+    const EDIT: &[MenuRole] = &[R::Undo, R::Redo, R::Cut, R::Copy, R::Paste, R::SelectAll];
+    fn has(items: &[MenuItem], roles: &[MenuRole]) -> bool {
+        items.iter().any(|item| match item {
+            MenuItem::Action(action) => action.role.is_some_and(|r| roles.contains(&r)),
+            MenuItem::Submenu { items, .. } => has(items, roles),
+            MenuItem::Separator => false,
+        })
+    }
+    /// `items` without the actions of `roles`, and without the
+    /// separators left leading, trailing or doubled.
+    fn without(items: &[MenuItem], roles: &[MenuRole]) -> Vec<MenuItem> {
+        let mut out: Vec<MenuItem> = Vec::new();
+        for item in items {
+            match item {
+                MenuItem::Action(a) if a.role.is_some_and(|r| roles.contains(&r)) => {}
+                MenuItem::Separator if matches!(out.last(), None | Some(MenuItem::Separator)) => {}
+                MenuItem::Submenu {
+                    label,
+                    enabled,
+                    items,
+                    icon,
+                    symbol,
+                    inline,
+                } => out.push(MenuItem::Submenu {
+                    label: label.clone(),
+                    enabled: *enabled,
+                    items: without(items, roles),
+                    icon: icon.clone(),
+                    symbol: symbol.clone(),
+                    inline: *inline,
+                }),
+                other => out.push(other.clone()),
+            }
+        }
+        while matches!(out.last(), Some(MenuItem::Separator)) {
+            out.pop();
+        }
+        out
+    }
+    let role = |role: MenuRole| {
+        MenuItem::Action(MenuAction {
+            id: 0,
+            label: String::new(),
+            shortcut: None,
+            enabled: true,
+            checked: None,
+            role: Some(role),
+            when: When::Always,
+            icon: None,
+            symbol: None,
+            destructive: false,
+        })
+    };
+    let menu = |label: &str, roles: &[Option<MenuRole>]| MenuItem::Submenu {
+        label: label.to_owned(),
+        enabled: true,
+        items: roles
+            .iter()
+            .map(|r| r.map_or(MenuItem::Separator, role))
+            .collect(),
+        icon: None,
+        symbol: None,
+        inline: false,
+    };
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut out = items.to_vec();
+    // The index of the app menu (macOS), which the Edit menu follows
+    // with the app's first menu.
+    let mut first = 0;
+    if mac {
+        // Quit alone does not make an app menu: a cross-platform File
+        // menu ends with it.
+        const MAC_ONLY: &[MenuRole] = &[R::About, R::Hide, R::HideOthers, R::ShowAll];
+        let leads =
+            matches!(out.first(), Some(MenuItem::Submenu { items, .. }) if has(items, MAC_ONLY));
+        if !leads {
+            // A menu left empty by the move (a File menu that held
+            // only Quit) goes.
+            out = without(&out, APP)
+                .into_iter()
+                .filter(|item| !matches!(item, MenuItem::Submenu { items, inline: false, .. } if items.is_empty()))
+                .collect();
+            // AppKit titles the first menu with the app's name.
+            out.insert(
+                0,
+                menu(
+                    "App",
+                    &[
+                        Some(R::About),
+                        None,
+                        Some(R::Hide),
+                        Some(R::HideOthers),
+                        Some(R::ShowAll),
+                        None,
+                        Some(R::Quit),
+                    ],
+                ),
+            );
+        }
+        first = 1;
+    } else if !has(&out, &[R::Quit])
+        && let Some(MenuItem::Submenu { items, .. }) = out
+            .iter_mut()
+            .find(|item| matches!(item, MenuItem::Submenu { inline: false, .. }))
+    {
+        if !items.is_empty() {
+            items.push(MenuItem::Separator);
+        }
+        items.push(role(R::Quit));
+    }
+    let titled_edit = out
+        .iter()
+        .any(|item| matches!(item, MenuItem::Submenu { label, inline: false, .. } if is_edit_title(label)));
+    if !has(&out, EDIT) && !titled_edit {
+        let at = if out.len() > first {
+            first + 1
+        } else {
+            out.len()
+        };
+        // Titled by the platform in the app's language
+        // ([`MenuLabels::title_menus`]).
+        let edit = "";
+        out.insert(
+            at,
+            menu(
+                edit,
+                &[
+                    Some(R::Undo),
+                    Some(R::Redo),
+                    None,
+                    Some(R::Cut),
+                    Some(R::Copy),
+                    Some(R::Paste),
+                    Some(R::SelectAll),
+                ],
+            ),
+        );
+    }
+    if mac && MenuItem::window_menu(&out).is_none() {
+        let window = "";
+        out.push(menu(
+            window,
+            &[
+                Some(R::Minimize),
+                Some(R::Zoom),
+                Some(R::ToggleFullScreen),
+                None,
+                Some(R::Close),
+            ],
+        ));
+    }
+    out
+}
+
+impl MenuRole {
+    /// The role named `name` as TS writes it (`"copy"`, `"selectAll"`,
+    /// `"toggleFullScreen"`, …).
+    #[doc(hidden)]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "about" => Self::About,
+            "hide" => Self::Hide,
+            "hideOthers" => Self::HideOthers,
+            "showAll" => Self::ShowAll,
+            "quit" => Self::Quit,
+            "undo" => Self::Undo,
+            "redo" => Self::Redo,
+            "cut" => Self::Cut,
+            "copy" => Self::Copy,
+            "paste" => Self::Paste,
+            "selectAll" => Self::SelectAll,
+            "minimize" => Self::Minimize,
+            "zoom" => Self::Zoom,
+            "toggleFullScreen" => Self::ToggleFullScreen,
+            "close" => Self::Close,
+            _ => return None,
+        })
+    }
+}
+
 /// A desktop command, on a window's root node (the root for the main
 /// window and what is the app's: menus, the tray, global shortcuts).
 #[derive(Debug, Clone, PartialEq)]
@@ -1176,15 +1445,18 @@ pub enum DesktopCommand {
     /// platform reports them on the root ([`WindowEvent::QuitRequest`])
     /// instead, and the app sends [`DesktopCommand::Quit`] when it is
     /// ready. The system ending the app quits either way by default;
-    /// macOS can include it with [`DesktopCommand::SetQuitRequestOptions`].
+    /// macOS and Windows can include it with
+    /// [`DesktopCommand::SetQuitRequestOptions`].
     /// Sent when it changes; `true` until the first. On the
     /// web, while it is `false`, the user leaving the page is the request.
     SetQuitOnRequest(bool),
-    /// Sets the additional macOS quit request sources. Both default to
-    /// false. Other platforms ignore this command.
+    /// Sets the additional quit request sources (macOS; `system` on
+    /// Windows and, with a session manager, Linux too). Both default to false. Other platforms ignore this
+    /// command.
     SetQuitRequestOptions(QuitRequestOptions),
-    /// Cancels a pending macOS quit request, including the system's
-    /// logout or shutdown. Nothing happens without a pending request.
+    /// Cancels a pending quit request on macOS, Windows and Linux, including the
+    /// system's logout or shutdown. Nothing happens without a pending
+    /// request.
     CancelQuitRequest,
     /// The application menu (macOS's menu bar, the window's menu bar on
     /// Windows and Linux; not shown there while the title bar is hidden,
@@ -1192,6 +1464,10 @@ pub enum DesktopCommand {
     SetMenu(Option<Arc<[MenuItem]>>),
     /// When the menu bar the window draws for the application menu shows.
     SetMenuBar(MenuBarMode),
+    /// Performs a menu role as the application menu's item of that role
+    /// does (`Menu.perform`): an edit role acts on the focused view, a
+    /// window role on the focused window. For menus the app draws itself.
+    PerformMenuRole(MenuRole),
     /// The core translated the labels of NSH's menus for the language
     /// the app shows. Native backends update their menus at once.
     SetMenuLabels(Box<MenuLabels>),
@@ -1325,6 +1601,137 @@ pub(crate) fn title_bar_height(height: Option<Points>) -> Option<Points> {
 
 #[cfg(test)]
 mod tests {
+    /// The bar's menus as (title, roles), a separator as `None`.
+    fn outline(items: &[super::MenuItem]) -> Vec<(String, Vec<Option<super::MenuRole>>)> {
+        use super::MenuItem;
+        items
+            .iter()
+            .filter_map(|item| match item {
+                MenuItem::Submenu { label, items, .. } => Some((
+                    label.clone(),
+                    items
+                        .iter()
+                        .map(|i| match i {
+                            MenuItem::Action(a) => a.role,
+                            _ => None,
+                        })
+                        .collect(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn titled(mut bar: Vec<super::MenuItem>, labels: &super::MenuLabels) -> Vec<super::MenuItem> {
+        labels.title_menus(&mut bar);
+        bar
+    }
+
+    fn file_menu() -> Vec<super::MenuItem> {
+        use super::{MenuAction, MenuItem, MenuRole, When};
+        let action = |label: &str, role| {
+            MenuItem::Action(MenuAction {
+                id: 1,
+                label: label.into(),
+                shortcut: None,
+                enabled: true,
+                checked: None,
+                role,
+                when: When::Always,
+                icon: None,
+                symbol: None,
+                destructive: false,
+            })
+        };
+        vec![MenuItem::Submenu {
+            label: "File".into(),
+            enabled: true,
+            items: vec![
+                action("New", None),
+                MenuItem::Separator,
+                action("Exit", Some(MenuRole::Quit)),
+            ],
+            icon: None,
+            symbol: None,
+            inline: false,
+        }]
+    }
+
+    #[test]
+    fn macos_completes_the_menu_with_the_app_edit_and_window_menus() {
+        use super::{MenuLabels, MenuRole as R};
+        let out = outline(&titled(
+            super::menu_bar(&file_menu(), true),
+            &MenuLabels::default(),
+        ));
+        let titles: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(titles, ["App", "File", "Edit", "Window"]);
+        assert!(out[0].1.contains(&Some(R::Quit)));
+        // The cross-platform Exit moved to the app menu, with its separator.
+        assert_eq!(out[1].1, [None]);
+        assert!(out[2].1.contains(&Some(R::Copy)));
+        assert!(out[3].1.contains(&Some(R::Minimize)));
+        // Complete already: nothing more.
+        let done = titled(super::menu_bar(&file_menu(), true), &MenuLabels::default());
+        assert_eq!(super::menu_bar(&done, true), done);
+    }
+
+    #[test]
+    fn windows_and_linux_add_the_edit_menu_and_exit() {
+        use super::{MenuItem, MenuLabels, MenuRole as R};
+        let labels = MenuLabels {
+            edit_menu: Some("编辑".into()),
+            ..MenuLabels::default()
+        };
+        let out = outline(&titled(super::menu_bar(&file_menu(), false), &labels));
+        let titles: Vec<&str> = out.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(titles, ["File", "编辑"]);
+        // The app's own Exit stays, once.
+        assert_eq!(out[0].1.iter().filter(|r| **r == Some(R::Quit)).count(), 1);
+        let mut bare = file_menu();
+        if let MenuItem::Submenu { items, .. } = &mut bare[0] {
+            items.truncate(1);
+        }
+        let out = outline(&titled(super::menu_bar(&bare, false), &labels));
+        assert_eq!(out[0].1.last(), Some(&Some(R::Quit)));
+        assert!(super::menu_bar(&[], false).is_empty());
+    }
+
+    #[test]
+    fn an_app_edit_menu_without_roles_replaces_the_standard_one() {
+        use super::{MenuItem, MenuLabels};
+        // An editor's own Edit menu: its own undo and copy, no roles.
+        let with_edit = |title: &str| {
+            let mut menu = file_menu();
+            let mut edit = menu[0].clone();
+            if let MenuItem::Submenu { label, items, .. } = &mut edit {
+                *label = title.into();
+                items.truncate(1);
+            }
+            menu.push(edit);
+            menu
+        };
+        for mac in [true, false] {
+            for title in ["Edit", "&Edit", "编辑", "Bearbeiten"] {
+                let out = outline(&titled(
+                    super::menu_bar(&with_edit(title), mac),
+                    &MenuLabels::default(),
+                ));
+                let edits = out
+                    .iter()
+                    .filter(|(t, _)| t == "Edit" || t == title)
+                    .count();
+                assert_eq!(edits, 1, "{title} on mac: {mac}");
+            }
+            // Another title is not an Edit menu.
+            let out = outline(&titled(
+                super::menu_bar(&with_edit("View"), mac),
+                &MenuLabels::default(),
+            ));
+            assert!(out.iter().any(|(t, _)| t == "Edit"), "mac: {mac}");
+        }
+    }
+
     #[test]
     fn the_application_block_reads_the_quit_mode() {
         let read = |json: &str| {
@@ -1375,7 +1782,7 @@ mod tests {
             ("pt-BR", "Copiar", "Sair"),
             ("ru-RU", "Копировать", "Выход"),
             ("it-IT", "Copia", "Esci"),
-            ("sv-SE", "Copy", "Quit"),
+            ("nl-NL", "Copy", "Quit"),
         ] {
             let locale = crate::platform::Locale::parse(locale).unwrap();
             let labels = MenuLabels::for_locale(locale, false);
@@ -1393,6 +1800,53 @@ mod tests {
             MenuLabels::for_locale(japanese, false).label(MenuRole::Paste),
             "貼り付け"
         );
+        // Platform-specific menu titles and action labels (macOS vs Windows).
+        let spanish = crate::platform::Locale::parse("es").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(spanish, true).edit_menu.as_deref(),
+            Some("Edición")
+        );
+        assert_eq!(
+            MenuLabels::for_locale(spanish, false).edit_menu.as_deref(),
+            Some("Editar")
+        );
+        let portuguese = crate::platform::Locale::parse("pt").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, true).label(MenuRole::Cut),
+            "Cortar"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, false).label(MenuRole::Cut),
+            "Recortar"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, true).delete.as_deref(),
+            Some("Apagar")
+        );
+        assert_eq!(
+            MenuLabels::for_locale(portuguese, false).delete.as_deref(),
+            Some("Excluir")
+        );
+        let russian = crate::platform::Locale::parse("ru").unwrap();
+        assert_eq!(
+            MenuLabels::for_locale(russian, true).label(MenuRole::Minimize),
+            "Убрать в Dock"
+        );
+        assert_eq!(
+            MenuLabels::for_locale(russian, false).label(MenuRole::Minimize),
+            "Свернуть"
+        );
+        for tag in ["ko", "es", "fr", "de", "pt", "ru", "it"] {
+            let locale = crate::platform::Locale::parse(tag).unwrap();
+            let mac = MenuLabels::for_locale(locale, true);
+            assert!(
+                mac.label(MenuRole::Quit).contains("%{app}"),
+                "{tag} mac Quit"
+            );
+            assert!(mac.edit_menu.is_some(), "{tag} edit_menu");
+            assert!(mac.window_menu.is_some(), "{tag} window_menu");
+            assert!(mac.delete.is_some(), "{tag} delete");
+        }
     }
 
     use super::*;
@@ -1435,6 +1889,19 @@ mod tests {
             MenuItem::window_menu(&[action(Some(MenuRole::Close))]),
             None
         );
+        // Full screen under an earlier View menu: Window is still the one with
+        // Minimize or Close.
+        let view_then_window = vec![
+            sub(vec![action(Some(MenuRole::Copy))]),
+            sub(vec![action(None), action(Some(MenuRole::ToggleFullScreen))]),
+            sub(vec![
+                action(Some(MenuRole::Minimize)),
+                action(Some(MenuRole::Close)),
+            ]),
+        ];
+        assert_eq!(MenuItem::window_menu(&view_then_window), Some(2));
+        // With no other window role, the menu holding full screen.
+        assert_eq!(MenuItem::window_menu(&view_then_window[..2]), Some(1));
     }
 
     #[test]

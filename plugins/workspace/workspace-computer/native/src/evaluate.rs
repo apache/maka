@@ -861,18 +861,50 @@ impl ToolExecutor for Bridge {
         })
     }
 }
-fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+fn format_partial_observations(outputs: Vec<CellOutput>) -> String {
+    const TOTAL_CAP: usize = 16 * 1024;
+    const ITEM_CAP: usize = 3 * 1024;
+    let texts: Vec<String> = outputs
+        .into_iter()
+        .filter_map(|output| match output {
+            CellOutput::Text { text } => Some(text),
+            _ => None,
+        })
+        .collect();
+    let total_bytes: usize = texts.iter().map(|t| t.len() + 1).sum();
+    let per_item_cap = if total_bytes > TOTAL_CAP {
+        ITEM_CAP
+    } else {
+        TOTAL_CAP
+    };
     let mut observations = String::new();
-    for output in context.take_output() {
-        if let CellOutput::Text { text } = output {
-            for c in text.chars().chain(std::iter::once('\n')) {
-                if observations.len() + c.len_utf8() > 16 * 1024 {
-                    break;
-                }
-                observations.push(c);
+    for text in texts {
+        if observations.len() >= TOTAL_CAP {
+            break;
+        }
+        let mut written = 0;
+        let mut truncated = false;
+        for c in text.chars() {
+            let len = c.len_utf8();
+            if written + len > per_item_cap || observations.len() + len > TOTAL_CAP {
+                truncated = true;
+                break;
             }
+            observations.push(c);
+            written += len;
+        }
+        if truncated && observations.len() + "…".len() <= TOTAL_CAP {
+            observations.push('…');
+        }
+        if observations.len() < TOTAL_CAP {
+            observations.push('\n');
         }
     }
+    observations
+}
+
+fn partial(error: ToolError, context: &CellContext, language: Language) -> ToolError {
+    let observations = format_partial_observations(context.take_output());
     let mut suffix = String::new();
     if !observations.is_empty() {
         suffix += maka_computer_use::language::partial_observations(language);

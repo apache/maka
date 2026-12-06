@@ -32,19 +32,39 @@ impl Owner {
         configuration: &ResolvedConfiguration,
         floor: &maka_sandbox::Sandbox,
     ) -> Result<maka_sandbox::Sandbox, String> {
+        self.requested_workspace_sandbox(
+            &configuration.workspace,
+            configuration.permissions.access,
+            floor,
+        )
+        .await
+    }
+    pub(super) async fn requested_workspace_sandbox(
+        &self,
+        workspace: &Workspace,
+        access: WorkspaceAccess,
+        floor: &maka_sandbox::Sandbox,
+    ) -> Result<maka_sandbox::Sandbox, String> {
         let root = self
             .store
             .owned_root()
             .map_err(|error| error.to_string())?
             .canonical_path()
             .to_path_buf();
-        let workspace = configuration.workspace.clone();
-        let access = configuration.permissions.access;
+        let workspace = workspace.clone();
         let (sandbox, _) =
             tokio::task::spawn_blocking(move || workspace::sandbox(&workspace, access, &root))
                 .await
                 .map_err(|error| error.to_string())??;
-        sandbox.intersect(floor).map_err(|error| error.to_string())
+        let sandbox = sandbox
+            .intersect(floor)
+            .map_err(|error| error.to_string())?;
+        if matches!(sandbox, maka_sandbox::Sandbox::Disabled) {
+            return Ok(sandbox);
+        }
+        sandbox
+            .intersect(&self.private_path_protection)
+            .map_err(|error| error.to_string())
     }
     pub(super) async fn capture_sandbox(
         &self,
@@ -52,12 +72,18 @@ impl Owner {
         floor: &maka_sandbox::Sandbox,
     ) -> Result<maka_sandbox::Sandbox, String> {
         let sandbox = self.requested_sandbox(configuration, floor).await?;
-        match self.store.checkpoint_execution() {
+        let sandbox = match self.store.checkpoint_execution() {
             Some(execution) => sandbox
                 .intersect(&execution.grant().permissions.sandbox)
-                .map_err(|error| error.to_string()),
-            None => Ok(sandbox),
+                .map_err(|error| error.to_string())?,
+            None => sandbox,
+        };
+        if matches!(sandbox, maka_sandbox::Sandbox::Disabled) {
+            return Ok(sandbox);
         }
+        sandbox
+            .intersect(&self.private_path_protection)
+            .map_err(|error| error.to_string())
     }
     pub(super) async fn freeze_request(
         &self,
@@ -146,6 +172,7 @@ impl Owner {
         let request = PreparedRequest {
             id: RequestId(key.into()),
             message_id: source.message.message_id,
+            enqueue_memory_epoch: spec.automatic_memory_epoch,
             spec,
             source: source_blob.reference().clone(),
             resources: resources.reference().clone(),
@@ -226,6 +253,13 @@ impl Owner {
         if recovery {
             configuration.permissions.access = WorkspaceAccess::ReadOnly;
             configuration.permissions.request_permissions = false;
+        } else if !basis
+            .executor
+            .as_ref()
+            .is_some_and(|executor| is_external_selection(&executor.selection))
+            && let Some(native_access) = configuration.native_access_before_external
+        {
+            configuration.permissions.access = native_access;
         }
         let permission_ceiling = maka_sandbox::Permissions {
             sandbox: self
@@ -337,6 +371,7 @@ impl Owner {
             .transpose()
             .map_err(|e| e.to_string())?;
         let spec = RunSpec {
+            automatic_memory_epoch: basis.automatic_memory_epoch,
             memory_admission: basis.memory_admission,
             memory_projection: memory.as_ref().map(|blob| blob.reference().clone()),
             schema_version: SCHEMA_VERSION,

@@ -17,10 +17,7 @@
  * under the License.
  */
 
-#![cfg(unix)]
-
-#[path = "support/host.rs"]
-mod host;
+use crate::host_support as host;
 
 #[path = "support/browser_stack.rs"]
 mod browser_stack;

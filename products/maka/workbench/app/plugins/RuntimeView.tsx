@@ -20,7 +20,7 @@
 import { ErrorBoundary, View, type JSX } from 'nsh';
 import { RegionEmptyError } from '../Feedback';
 import { LoadingState } from '../Loading';
-import { errorText, renderText } from '../text';
+import { errorText, renderText, UiError } from '../text';
 import type { Contribution, Plugins } from './registry';
 import type {
   UiContributionRef,
@@ -168,6 +168,15 @@ function RuntimeView(props: ViewProps) {
               },
             });
           }
+          if (implementation.kind === 'stage') {
+            const stageProps = props.input.stage;
+            if (!stageProps) throw new Error('Stage view props are missing.');
+            return implementation.render({
+              context,
+              runtime: plugins.runtime,
+              ...stageProps,
+            });
+          }
           return implementation.render({
             context,
             runtime: plugins.runtime,
@@ -187,7 +196,7 @@ function RuntimeView(props: ViewProps) {
 export function renderContribution(
   plugins: Plugins,
   reference: UiContributionRef,
-  input: UiContributionProps,
+  input: UiContributionProps<JSX.Element>,
 ) {
   return (
     <ContributionView
@@ -218,7 +227,7 @@ export function renderEmbeddedView(
 function ContributionView(props: {
   plugins: Plugins;
   contribution(): Contribution | undefined;
-  input: UiContributionProps;
+  input: UiContributionProps<JSX.Element>;
   options?: UiViewRenderOptions<JSX.Element>;
 }) {
   return (

@@ -322,6 +322,14 @@ brand("#e11d48");
 setTheme(null); // 恢复应用的主题
 ```
 
+## setSnapToWindowMargin
+
+```ts
+function setSnapToWindowMargin(points: number): void;
+```
+
+设置浮层与窗口边缘保持的距离：菜单及其子菜单、Popover、Tooltip、HoverCard 和 Popup 都在窗口安全区域减去这段距离的范围内放置、翻转和缩小，不会贴到窗口边缘。默认 8 点；设为 `0` 时可以贴边。浮层自己的 `margin` 属性优先。Rust：`set_snap_to_window_margin(px(points))`。
+
 ## appInfo
 
 ```ts
@@ -1195,6 +1203,31 @@ interface PerfStats {
 </If>
 ```
 
+### inputModality
+
+```ts
+const inputModality: Accessor<"keyboard" | "pointer" | null>;
+```
+
+用户最近一次用什么给应用输入：按下按键后为 `"keyboard"`（单独按修饰键不算），鼠标按键、笔或手指按下后为 `"pointer"`，还没有任何输入时为 `null`。[`focus-visible:`](../docs/tailwind.md) 跟随的就是它。每次输入都在生效之前报告，所以事件处理器读到的就是引起这个事件的输入：按压读到 `"pointer"`，按下聚焦控件的 Return 或 Space 读到 `"keyboard"`。响应式；用户在两者之间切换时变化。Rust：`input_modality() -> Option<InputModality>`。
+
+在手机和平板上，手指是 `"pointer"`，硬件键盘的按键是 `"keyboard"`。屏幕键盘的按键算不算由平台决定（Web 上每个 `keydown` 都算），所以依赖它的选择应来自按压和按键，而不是在屏幕键盘上打字。
+
+菜单因选中一项而关闭时，可以按用户来的方式交回焦点：键盘选的，交回打开它的按钮（WAI-ARIA 菜单按钮模式）；指针选的，交给用户正在用的输入框。
+
+```tsx
+import { inputModality, type InputRef, type ViewRef } from "nsh";
+
+let trigger: ViewRef | undefined;
+let field: InputRef | undefined;
+
+const choose = (item: string) => {
+  apply(item);
+  if (inputModality() === "keyboard") trigger?.focus();
+  else field?.focus();
+};
+```
+
 ### shadersAvailable
 
 ```ts
@@ -1561,14 +1594,14 @@ view()
 
 ## Clipboard
 
-剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard`、`clipboard_string` 等）；TSX 从 `nsh` 导入 `Clipboard`。
+剪贴板 API 读写系统剪贴板：各平台都能读写文本（iOS 上是 `UIPasteboard`，Android 上是 `ClipboardManager`，桌面上是 `NSPasteboard`、GDK 和 Win32 剪贴板，Web 上是 `navigator.clipboard`）；iOS、桌面和 Web 还能读写图片，桌面和 Mac Catalyst 还能读到在文件管理器里复制的文件。Rust 代码调用 `nsh_core::prelude` 中的函数（`set_clipboard_text`、`clipboard_text` 等）；TSX 从 `nsh` 导入 `Clipboard`。
 
 ```tsx tabs
 import { Clipboard } from "nsh";
 ```
 
 ```rust tabs
-use nsh_core::prelude::*; // set_clipboard、clipboard_string、clipboard_image……
+use nsh_core::prelude::*; // set_clipboard、clipboard_text、clipboard_image……
 use nsh_core::element::ClipboardImage;
 ```
 
@@ -1599,10 +1632,10 @@ interface ClipboardImage {
 
 | TS | Rust（`nsh_core::prelude`） |
 |---|---|
-| `await Clipboard.writeText(text)` | `set_clipboard(text).await -> ClipboardWrite` |
+| `await Clipboard.writeText(text)` | `set_clipboard_text(text).await -> ClipboardWrite` |
 | `await Clipboard.write({ text, html })` | `set_clipboard_item(item).await -> ClipboardWrite`（一个 `ClipboardItem`） |
-| `await Clipboard.readText()` | `clipboard_string().await -> String` |
-| `await Clipboard.hasText()` | `clipboard_has_string().await -> bool` |
+| `await Clipboard.readText()` | `clipboard_text().await -> String` |
+| `await Clipboard.hasText()` | `clipboard_has_text().await -> bool` |
 | `await Clipboard.writeImage(src)` | `set_clipboard_image(src)` |
 | `await Clipboard.readImage()` | `clipboard_image().await -> Option<ClipboardImage>` |
 | `await Clipboard.hasImage()` | `clipboard_has_image().await -> bool` |
@@ -1622,7 +1655,7 @@ iOS、桌面和 Web 上可以通过剪贴板传递图片。在 Android 上，剪
 writeText(text: string): Promise<ClipboardWrite>;
 ```
 
-把 `text` 放到剪贴板上，替换原有内容。Rust：`set_clipboard(text)`。
+把 `text` 放到剪贴板上，替换原有内容。Rust：`set_clipboard_text(text)`。
 
 结果表示这次写入的情况：系统剪贴板接收时为 `"written"`（Windows、macOS、Web），被拒绝时为 `"failed"`（剪贴板被其他应用占用、浏览器拒绝），平台无法确认时为 `"requested"`（iOS、Android、Linux、GPUI 宿主、终端）。NSH 不会读回剪贴板来确认。只在 `"written"` 时显示“已复制”，`"failed"` 时保留手动复制入口。Rust 中返回 `ClipboardWrite`；不关心结果时直接丢弃，写入照常进行。
 
@@ -1650,7 +1683,7 @@ fn copy_button(code: Signal<String>) -> impl IntoElement {
     view()
         .role(AccessibilityRole::Button)
         .on_press(move || {
-            set_clipboard(code.get());
+            set_clipboard_text(code.get());
             copied.set(true);
         })
         .child(text(move || if copied.get() { "已复制" } else { "复制" }))
@@ -1696,7 +1729,7 @@ set_clipboard_item(item);
 readText(): Promise<string>;
 ```
 
-返回剪贴板上的文本，没有文本时返回 `""`。Rust：`clipboard_string()`。在 iOS 上，读取剪贴板可能会显示系统的粘贴提示（“某应用从……粘贴”）；在 Android 10 及以上，只有前台应用才能读取。请在用户要求粘贴时再读取，而不是每进入一个页面就读。
+返回剪贴板上的文本，没有文本时返回 `""`。Rust：`clipboard_text()`。在 iOS 上，读取剪贴板可能会显示系统的粘贴提示（“某应用从……粘贴”）；在 Android 10 及以上，只有前台应用才能读取。请在用户要求粘贴时再读取，而不是每进入一个页面就读。
 
 ```tsx tabs
 const pasted = await Clipboard.readText();
@@ -1705,7 +1738,7 @@ if (pasted) code.set(pasted.trim());
 
 ```rust tabs
 spawn(async move {
-    let pasted = clipboard_string().await;
+    let pasted = clipboard_text().await;
     if !pasted.is_empty() {
         code.set(pasted.trim().to_string());
     }
@@ -1718,7 +1751,7 @@ spawn(async move {
 hasText(): Promise<boolean>;
 ```
 
-返回剪贴板上是否有文本，但不读取它：iOS 上不会出现粘贴提示。Rust：`clipboard_has_string()`。可以用它决定是否显示“粘贴”按钮。在 Web 上，浏览器只能通过读取来判断，因此可能会请求用户授权。
+返回剪贴板上是否有文本，但不读取它：iOS 上不会出现粘贴提示。Rust：`clipboard_has_text()`。可以用它决定是否显示“粘贴”按钮。在 Web 上，浏览器只能通过读取来判断，因此可能会请求用户授权。
 
 ```tsx tabs
 const canPaste = signal(false);
@@ -1727,7 +1760,7 @@ Clipboard.hasText().then((has) => canPaste.set(has));
 
 ```rust tabs
 let can_paste = signal(false);
-spawn(async move { can_paste.set(clipboard_has_string().await) });
+spawn(async move { can_paste.set(clipboard_has_text().await) });
 ```
 
 ### Clipboard.readImage
@@ -1815,7 +1848,7 @@ on_key_with("mod+v", KeyOptions { when: When::Always, ..KeyOptions::default() },
         if clipboard_has_image().await {
             paste().await;
         } else {
-            insert_text(&clipboard_string().await);
+            insert_text(&clipboard_text().await);
         }
     });
 });
@@ -2911,6 +2944,9 @@ const keymap: {
   bind(keystroke: string, handler: (e: { keystroke: string }) => void, options?: KeyBindingOptions): () => void;
   bind(bindings: Record<string, (e: { keystroke: string }) => void>, options?: KeyBindingOptions): () => void;
   label(keystroke: string): string;
+  bind(keystroke: string, action: string | null, options?: { context?: string }): void;
+  load(table: string | KeymapSection[]): void;
+  onAction(name: string, handler: (e: ActionEvent) => void): () => void;
 };
 
 interface KeyBindingOptions {
@@ -2933,6 +2969,39 @@ interface KeyBindingOptions {
 在 `<Window>` 内创建的绑定是窗口作用域：只有该窗口有焦点时才触发。在应用根创建的绑定是应用级；`scope: "app"` 明确表示这一点，而在应用根写 `scope: "window"` 会报错（没有可作用的窗口）。Rust 绑定与创建它的组件（所有者）同生命周期；处理函数收到的是你写下的按键组合。
 
 快捷键在 macOS、Windows、Linux 和浏览器中可用（浏览器自己的按键，比如 Ctrl+T 或 Cmd+W，不会传给页面），在接了硬件键盘的 iOS 和 Android 上也可用：iPad 的键盘、在 Mac 上运行的 iPad 应用、平板或 Chromebook 的键盘，以及模拟器的键盘。同一份代码在所有平台上运行；没有键盘时，不会有按键触发这些绑定。
+
+### Action 与 JSON keymap
+
+**Action** 是有名字的命令，写作 `namespace::Name`（`editor::Rename`、`menu::SelectNext`）。keymap 把按键映射到 Action，真正做事的代码只处理 Action，不关心按键。这样用户和应用改按键时不用动这段代码。
+
+```tsx
+import { keymap } from "nsh";
+
+keymap.load([
+  { bindings: { "mod+k": "workspace::Search" } },
+  { context: "Editor", bindings: { "mod+shift+r": "editor::Rename", "mod+]": ["editor::Indent", { levels: 1 }] } },
+]);
+keymap.onAction("workspace::Search", () => openSearch());
+keymap.onAction("editor::Indent", (e) => indent(e.args.levels));
+
+keymap.bind("mod+p", "workspace::Search");  // 改绑
+keymap.bind("mod+shift+r", null, { context: "Editor" }); // 解绑
+```
+
+| TS | Rust（`nsh_core::actions`） |
+|---|---|
+| `keymap.load(table)` | `ActionKeymap::load_json(json)` |
+| `keymap.bind(keystroke, action \| null, { context })` | `ActionKeymap::bind(keystroke, Some(Action::new(name)?) / None, context)` |
+| `keymap.onAction(name, handler)` | —（组件上的处理器随组件迁移一起提供） |
+
+- **按平台的默认表。** keymap 先装入当前平台的表（macOS、Windows、Linux；iOS 跟 macOS，Android 跟 Linux，浏览器跟它所在的系统）。例如重做在 macOS 是 `cmd+shift+z`，Windows 是 `ctrl+y`（也接受 `ctrl+shift+z`），Linux 是 `ctrl+shift+z`。Rust 用 `ActionKeymap::defaults(os, apple_keyboard)` 取得。[`defaults.matrix`](https://github.com/longbridge/nsh/blob/main/crates/nsh-core/src/actions/defaults.matrix) 把每个默认 action 在三个平台上的按键并排列出。
+- **内置上下文。** 默认表覆盖所有内置组件：`Editor`（及 `Editor && completing`）、`TextField`、`RichEditor`、`Slider`、`NumberInput`、`TimeField`、`Tabs`、`Select`、`Combobox`、`Listbox`、`Tree`、`DataTable`、`Calendar`、`EmojiPicker`、`Menu`、`MenuBar`、`CommandPalette`，以及 `Dialog`、`Popover`、`Sheet`、`Tooltip`（Escape 对应 `overlay::Dismiss`，可按上下文解绑）。各平台遵循自己的习惯：macOS 用 Command 与方向键组合（`cmd+left` 到行首，`ctrl+cmd+e` 重命名），不用功能键；Windows 和 Linux 用 `home`、`ctrl+home`、`f2`、`f12`。
+- **覆盖。** 表按顺序加载。后加载的、同一上下文里的同一按键会改绑它；值为 `null` 表示解绑。
+- **上下文。** 每节的 `context` 是一个谓词，从焦点元素开始向外逐个匹配它和祖先的 key context：名字（`Editor`）、`!`、`&&`、`||`、`key == value`、`key != value` 和括号。最内层有该按键绑定的上下文说了算，解绑也一样；没有 `context` 的绑定属于根，最后匹配。
+- **参数。** Action 可以写名字，也可以写 `[name, args]`；处理器收到 `{ action, args, keystroke }`。
+
+> [!NOTE]
+> 元素目前还不带 key context，所以运行时暂时只有根绑定（不写 `context`）会触发。带上下文的绑定已经可以加载、覆盖和解析（`ActionKeymap::resolve`），内置组件下一步迁移过去。
 
 ### keymap.bind
 

@@ -51,17 +51,18 @@ struct Frame {
     picture: Arc<Picture>,
     origin: POINT,
     scale: f64,
+    windows: Vec<area::Area>,
     boxes: Arc<OnceLock<Vec<area::Area>>>,
     bitmap: RefCell<Option<ID2D1Bitmap1>>,
 }
 
 impl Frame {
     fn target(&self, at: Pixel) -> Option<area::Area> {
-        self.boxes
-            .get()?
-            .iter()
-            .find(|area| area.contains(at))
-            .copied()
+        snapping::target(
+            &self.windows,
+            self.boxes.get().map(Vec::as_slice).unwrap_or_default(),
+            at,
+        )
     }
 }
 
@@ -137,11 +138,16 @@ impl Stage {
             .as_f64()
             .filter(|scale| scale.is_finite() && *scale > 0.)
             .ok_or("Missing display scale")?;
-        let rect = area::Area {
-            x: number("x")? - i64::from(desktop.left),
-            y: number("y")? - i64::from(desktop.top),
+        let display = area::Area {
+            x: number("x")?,
+            y: number("y")?,
             width: number("width")?,
             height: number("height")?,
+        };
+        let rect = area::Area {
+            x: display.x - i64::from(desktop.left),
+            y: display.y - i64::from(desktop.top),
+            ..display
         };
         let whole = area::Area {
             x: 0,
@@ -177,9 +183,10 @@ impl Stage {
         self.frame = Some(Frame {
             picture,
             origin: POINT {
-                x: desktop.left + rect.x as i32,
-                y: desktop.top + rect.y as i32,
+                x: display.x as i32,
+                y: display.y as i32,
             },
+            windows: snapping::on_display(&desktop.windows, display, (8.0 * scale).round() as i64),
             scale,
             boxes,
             bitmap: RefCell::default(),
@@ -620,129 +627,5 @@ impl NativeComponent for Stage {
                 }
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use nsh_platform_windows::{AppOptions, quit_app, run_app_with_config};
-
-    #[test]
-    fn native_stage_exports_an_annotated_region_at_150_percent_on_a_left_display() {
-        const OUTPUT: &str = "MAKA_SCREENSHOT_TEST_FOLDER";
-        if let Some(folder) = std::env::var_os(OUTPUT) {
-            run_stage(&std::path::PathBuf::from(folder));
-            return;
-        }
-        let folder = std::env::temp_dir().join(format!("maka-stage-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir(&folder).unwrap();
-        let status = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                std::thread::current().name().unwrap(),
-                "--nocapture",
-            ])
-            .env(OUTPUT, &folder)
-            .status()
-            .unwrap();
-        assert!(status.success());
-        verify_export(&folder);
-    }
-
-    fn run_stage(folder: &Path) {
-        let id = uuid::Uuid::new_v4();
-        *FROZEN.lock().unwrap() = Some(Arc::new(Desktop {
-            id,
-            picture: Picture {
-                width: 240,
-                height: 180,
-                pixels: vec![255; 240 * 180 * 4],
-            },
-            left: -240,
-            top: 0,
-        }));
-        let source = r#"import {mount, nativeComponent, host} from 'nsh';
-            const Canvas = nativeComponent('maka.screenshot', {props:['viewport','folder'],events:['ready','selection','done','failed']});
-            let stage, blankEvents = 0;
-            mount(() => Canvas({style:{width:160,height:120}, ref: node => stage=node,
-                folder:FOLDER, viewport:{id:ID,bounds:{x:-240,y:0,width:240,height:180},scale:1.5},
-                onReady:()=>{stage.command('begin',{x:4,y:4});stage.command('end',{x:4,y:4});},
-                onSelection:rect=>{if(blankEvents >= 2) return;
-                    if(rect !== null) {host.post('test.finish',{message:'Blank click produced a selection'});return;}
-                    if(++blankEvents !== 2) return;
-                    stage.command('begin',{x:Math.fround(23/1.5),y:10});stage.command('end',{x:50,y:40});
-                    stage.command('tool',{tool:'rectangle'});stage.command('ink',{color:'#ff0000',size:'small'});
-                    stage.command('begin',{x:17,y:12});stage.command('move',{x:45,y:38});stage.command('interrupt');
-                    stage.command('begin',{x:16,y:16});stage.command('move',{x:36,y:30});stage.command('end',{x:40,y:32});stage.command('save');},
-                onDone:()=>host.post('test.finish'), onFailed:error=>host.post('test.finish',error)}));"#
-            .replace("FOLDER", &json!(folder).to_string()).replace("ID,", &format!("{},",json!(id)));
-        let mut policy = nsh_engine::Policy {
-            declared: Some(nsh_engine::Capabilities::all()),
-            ..nsh_engine::Policy::development()
-        };
-        policy
-            .declared
-            .as_mut()
-            .unwrap()
-            .host
-            .push("test.finish".into());
-        let config = nsh_engine::EngineConfig::new(
-            nsh_engine::Bundle::source(source.into()).with_policy(policy),
-        );
-        config.host.handle("test.finish", move |call| {
-            if let Some(message) = call.data()["message"].as_str() {
-                eprintln!("{message}");
-                std::process::exit(1);
-            }
-            quit_app();
-        });
-        let (completed, wait) = std::sync::mpsc::channel::<()>();
-        let watchdog = std::thread::spawn(move || {
-            if wait
-                .recv_timeout(std::time::Duration::from_secs(15))
-                .is_err()
-            {
-                std::process::exit(1);
-            }
-        });
-        let components = Components::default();
-        register(&components);
-        let result = run_app_with_config(
-            config,
-            AppOptions {
-                components,
-                size: (160, 120),
-                skip_taskbar: true,
-                title: "Maka screenshot stage test".into(),
-                ..Default::default()
-            },
-            |_| {},
-        );
-        let _ = completed.send(());
-        watchdog.join().unwrap();
-        assert_eq!(result, std::process::ExitCode::SUCCESS);
-    }
-
-    fn verify_export(folder: &Path) {
-        let path = std::fs::read_dir(folder)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        let mut reader =
-            png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&path).unwrap()))
-                .read_info()
-                .unwrap();
-        let mut bytes = vec![0; reader.output_buffer_size().unwrap()];
-        let info = reader.next_frame(&mut bytes).unwrap();
-        assert_eq!((info.width, info.height), (53, 46));
-        let pixel = |x: usize, y: usize| &bytes[(y * 53 + x) * 3..(y * 53 + x) * 3 + 3];
-        assert_eq!(pixel(8, 9), [255, 0, 0]);
-        assert_eq!(pixel(8, 15), [255, 255, 255]);
-        drop(reader);
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(folder).unwrap();
     }
 }

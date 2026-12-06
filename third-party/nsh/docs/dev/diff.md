@@ -30,6 +30,10 @@ user-facing page is `website/elements/diff-view.md`; how each module works insid
   then `postprocess_lines`, git's indent heuristic: a hunk that could start at several places slides to the one that
   keeps whole blocks together (a function added after another starts at its own first line, not inside the one
   before). The hunks are in order and never touch: equal lines separate them.
+- **Whitespace.** With `ignoreWhitespace`, the line diff compares each line with its whitespace (ASCII spaces, tabs,
+  form feeds and `\r`) removed, keeping its line break: lines that differ only in whitespace are unchanged, while a
+  missing final line break still is a change. The lines show as they are, so a whitespace-only change reads as
+  context.
 - **Pairing.** Within a hunk, each deleted line is paired with the added line most like it, in order (`align`); lines
   not alike enough are paired in order as split views show them side by side, and the rest stand alone.
 - **Inline changes.** A pair's changed ranges (`DiffModel::inline`) come from a diff of its tokens: words for `word`
@@ -63,7 +67,8 @@ set (`language` is every file's). A patch's texts are excerpts, so reverting and
 `oldValue` / `newValue`.
 
 Files (`files.rs`): each file's texts are diffed on their own, then joined into the view's two texts, so the rows,
-cells and ref work as for one file. Indexes stay coherent this way:
+cells and ref work as for one file. `ignoreWhitespace` applies to each file's diff the same way: a hunk that changes
+only whitespace shows its header and lines with no change counted. Indexes stay coherent this way:
 
 - **Lines.** File `i`'s lines start at its `old_at` / `new_at` in the joined texts; each file's text ends with a line
   break there, so no two files share a line. Numbers restart with each file (one `numbers` entry per hunk of every

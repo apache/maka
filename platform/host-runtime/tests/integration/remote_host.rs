@@ -110,7 +110,6 @@ async fn logs_host_with_store() -> (tempfile::TempDir, Arc<Host>, Configuration,
         endpoints: serde_json::from_value(json!({
             "hostLogs":{"consumer":[consumer],"import":"hostLogs","grant":{"methods":["read","watch"],"recovery":false}}
         })).unwrap(),
-        native: Default::default(),
         product_methods: Default::default(),
     };
     store
@@ -1026,6 +1025,18 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
                 no_mirror: false,
                 no_config_sync: false,
                 allow_insecure_http: false,
+                companion_device: None,
+            },
+        ),
+        Request::LeaveServer,
+        Request::BuiltinServerInvite(
+            maka_host_runtime::application::host::remote_access::BuiltinServerInviteRequest {
+                role: maka_host_runtime::application::host::remote_access::BuiltinServerInviteRole::Device,
+                label: None,
+                ttl_secs: 60,
+                max_uses: 1,
+                control: false,
+                expected_instance_id: None,
             },
         ),
         Request::PreparePeerPairing(options(None, None)),
@@ -1158,4 +1169,163 @@ async fn local_pairing_invite_grants_only_the_redeeming_native_peer_and_can_be_r
     owner.close().await.unwrap();
     cancel.cancel();
     wait_for_server(server).await;
+}
+
+#[tokio::test]
+async fn status_queries_wait_for_remote_access_bootstrap_without_blocking_host_status() {
+    use maka_host_runtime::application::host::remote_access::{
+        BuiltinServerState, BuiltinServerStatus, ConnectionStatus, ExternalServerStatus,
+    };
+
+    let (dir, host, _) = logs_host().await;
+    let (socket, local) = local_listener(dir.path());
+    let epoch = host.epoch();
+    let control = host.remote_access_commands().unwrap();
+    let cancel = CancellationToken::new();
+    let server = tokio::spawn({
+        let host = host.clone();
+        let cancel = cancel.clone();
+        async move { host.serve_with_peers(local, None, None, cancel).await }
+    });
+
+    // Unrelated Host IPC must stay responsive while remote-access bootstrap is still running.
+    let host_status = Client::status(&socket, Some(epoch)).await.unwrap();
+    assert_eq!(host_status.root_id, host.root_id());
+
+    let mut builtin_query = tokio::spawn({
+        let socket = socket.clone();
+        async move { Client::builtin_server_status(&socket, epoch).await }
+    });
+    let mut remote_query = tokio::spawn({
+        let socket = socket.clone();
+        async move { Client::remote_access_status(&socket, epoch, None).await }
+    });
+
+    // Neither status query may race ahead of bootstrap and return default Stopped / Disabled.
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut builtin_query)
+            .await
+            .is_err(),
+        "builtin_server_status returned before remote-access bootstrap finished"
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), &mut remote_query)
+            .await
+            .is_err(),
+        "remote_access_status returned before remote-access bootstrap finished"
+    );
+
+    host.remote_access_reset(true, true);
+    host.set_external_server_status(Some(ExternalServerStatus {
+        server_url: "https://maka.example".into(),
+        cert_sha256: None,
+        mirror_enabled: true,
+        config_sync_enabled: true,
+    }));
+    host.set_builtin_server_status(BuiltinServerStatus {
+        state: BuiltinServerState::Running,
+        server_url: Some("https://127.0.0.1:3341".into()),
+        ..Default::default()
+    });
+    let _commands = control.into_commands();
+
+    let builtin = tokio::time::timeout(Duration::from_secs(5), builtin_query)
+        .await
+        .expect("builtin_server_status did not wake after bootstrap")
+        .unwrap()
+        .unwrap();
+    assert_eq!(builtin.state, BuiltinServerState::Running);
+    assert_eq!(
+        builtin.server_url.as_deref(),
+        Some("https://127.0.0.1:3341")
+    );
+
+    let remote = tokio::time::timeout(Duration::from_secs(5), remote_query)
+        .await
+        .expect("remote_access_status did not wake after bootstrap")
+        .unwrap()
+        .unwrap();
+    assert!(matches!(remote.status, ConnectionStatus::Starting));
+    assert_eq!(
+        remote
+            .external_server
+            .as_ref()
+            .map(|s| s.server_url.as_str()),
+        Some("https://maka.example")
+    );
+
+    // Subsequent status reads return immediately via the ready fast path.
+    let cached = Client::builtin_server_status(&socket, epoch).await.unwrap();
+    assert_eq!(cached.state, BuiltinServerState::Running);
+
+    cancel.cancel();
+    wait_for_server(server).await;
+}
+
+#[tokio::test]
+async fn status_queries_unblock_when_bootstrap_aborts_or_host_closes() {
+    // 1. Supervisor drops control before completing bootstrap: waiters fail cleanly.
+    {
+        let (dir, host, _) = logs_host().await;
+        let (socket, local) = local_listener(dir.path());
+        let epoch = host.epoch();
+        let control = host.remote_access_commands().unwrap();
+        let cancel = CancellationToken::new();
+        let server = tokio::spawn({
+            let host = host.clone();
+            let cancel = cancel.clone();
+            async move { host.serve_with_peers(local, None, None, cancel).await }
+        });
+
+        let mut query = tokio::spawn({
+            let socket = socket.clone();
+            async move { Client::builtin_server_status(&socket, epoch).await }
+        });
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), &mut query)
+                .await
+                .is_err()
+        );
+        drop(control);
+
+        let err = tokio::time::timeout(Duration::from_secs(5), query)
+            .await
+            .expect("query hung after bootstrap handle dropped")
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("stopping"), "{err}");
+
+        cancel.cancel();
+        wait_for_server(server).await;
+    }
+
+    // 2. Host shuts down while a status query is waiting on bootstrap: no shutdown deadlock.
+    {
+        let (dir, host, _) = logs_host().await;
+        let (_socket, local) = local_listener(dir.path());
+        let _control = host.remote_access_commands().unwrap();
+        let cancel = CancellationToken::new();
+        let server = tokio::spawn({
+            let host = host.clone();
+            let cancel = cancel.clone();
+            async move { host.serve_with_peers(local, None, None, cancel).await }
+        });
+
+        let query = host.builtin_server_status();
+        tokio::pin!(query);
+        assert!(
+            std::future::poll_fn(|cx| std::task::Poll::Ready(query.as_mut().poll(cx)))
+                .await
+                .is_pending(),
+            "builtin_server_status must wait until remote-access bootstrap completes"
+        );
+        cancel.cancel();
+
+        let err = tokio::time::timeout(Duration::from_secs(5), query)
+            .await
+            .expect("query hung during Host shutdown")
+            .unwrap_err();
+        assert!(err.contains("closing"), "{err}");
+        wait_for_server(server).await;
+    }
 }

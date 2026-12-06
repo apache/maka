@@ -728,7 +728,7 @@ pub(crate) fn publish(args: &Args) -> anyhow::Result<()> {
         }
         hasher.update(&buf[..n]);
     }
-    let sha256 = format!("{:x}", hasher.finalize());
+    let sha256 = crate::hex(&hasher.finalize());
     // The archive may have been built on another machine (CI): its executable,
     // not this host, says which processor Flathub builds it for.
     let arch = archive_arch(archive, &app.executable)?;

@@ -193,7 +193,7 @@ NSH 为用 AI 编写的软件而设计，完整的应用和生成的界面都是
 
 - **每个平台一套应用模型。** 模型只需学会一种编写界面的方式，结果就能运行在手机、桌面和 Web 上；NSH 按平台适配交互，不需要把同一个界面生成六遍。
 - **TSX，在值得的地方用 Rust。** 应用、界面、插件和按请求生成的界面用 TSX；TSX 导入的性能关键模块或完整应用用 Rust——运行在同一个引擎上。
-- **精确、自动生成的契约。** 每个元素、属性、样式键和模块都有从 Rust 源码生成的 TypeScript 声明（`.nsh/types`），Rust API 本身是类型化的，因此生成的代码都由编译器检查。这些文档也以纯文本形式提供给模型（[`llms.txt`](/llms.txt)、[`llms-full.txt`](/llms-full.txt)），`npx skills add longbridge/nsh` 则把编码指南和设计指南安装为编程智能体的技能。
+- **精确、自动生成的契约。** 每个元素、属性、样式键和模块都有从 Rust 源码生成的 TypeScript 声明（`.nsh/types`），Rust API 本身是类型化的，因此生成的代码都由编译器检查。这些文档也以纯文本形式提供给模型（[`llms.txt`](/llms.txt)、[`llms-full.txt`](/llms-full.txt)），`npx skills add longbridge/nsh` 则把编码指南和设计指南安装为编程智能体的技能。在 Claude 或 ChatGPT 里，[NSH MCP 服务器](./mcp.md)能把一句需求变成对话里可交互的 NSH 预览。
 - **一个命令行覆盖整个循环。** Agent 通过 `nsh` 创建应用、构建、在目标平台上运行、执行测试、读取结果、修复并打包。`nsh test` 无需设备、无界面地运行，并报告错误和生成的视图；编译器还能在进程内（`nsh_bundler::compile_module`）和浏览器里运行（[Playground](/playground)）。
 - **不可信也能安全运行。** 运行时下发的生成代码是不可信代码：它带着签名到达，运行在有限制的虚拟机里，只能使用宿主授予的能力。
 
@@ -231,6 +231,7 @@ NSH 为用 AI 编写的软件而设计，完整的应用和生成的界面都是
 
 - [安装](./installation.md)与[快速上手](./getting-started.md)：获取 `nsh`，编写第一个应用，并在各个平台上运行。
 - [nshm](./nshm.md)：用 Rust 组件、模块和类扩展 TSX 应用，可以是应用自己的，也可以是已发布的。
+- [nshpkg](./nshpkg.md)：把 JS/TSX 模块构建成的一个文件，已安装的应用加载它来替换原有模块或加上新功能（Rust 只随应用构建发布）；用它做更新见 OTA 更新。
 - [用 Rust 开发](./rust.md)：从头到尾用 Rust 编写的应用。
 - [平台](./platforms.md)：哪些平台能运行什么，以及如何在每个平台上运行、打包和嵌入。
 - [JSX 与组件](./jsx-and-components.md)和[响应式](./reactivity.md)：其他一切都建立在这两个概念之上，TSX 和 Rust 都是如此。

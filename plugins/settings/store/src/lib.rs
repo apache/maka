@@ -37,6 +37,7 @@ pub mod onboarding;
 pub mod plugin_authorization;
 mod plugin_credentials;
 mod policy;
+pub use policy::MemoryAuthority;
 pub mod pricing;
 pub mod projection;
 pub mod public_catalog;
@@ -45,7 +46,10 @@ mod vault;
 
 use maka_event_log::{StoreError, connection::OwnedConnection, root::RootOwner};
 use rusqlite::Connection;
-use std::sync::{Arc, Weak};
+use std::sync::{
+    Arc, Weak,
+    atomic::{AtomicU64, Ordering},
+};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
@@ -87,6 +91,7 @@ pub(crate) enum TransactionMode {
 pub struct ConfigurationStore {
     connection: OwnedConnection,
     owner: Weak<RootOwner>,
+    change_revision: Arc<AtomicU64>,
 }
 
 impl ConfigurationStore {
@@ -97,7 +102,12 @@ impl ConfigurationStore {
         Ok(Self {
             connection,
             owner: signal_owner,
+            change_revision: Arc::new(AtomicU64::new(0)),
         })
+    }
+
+    pub fn change_revision(&self) -> u64 {
+        self.change_revision.load(Ordering::Acquire)
     }
 
     pub(crate) async fn transaction<T: Send + 'static>(
@@ -106,6 +116,7 @@ impl ConfigurationStore {
         operation: impl FnOnce(&Connection) -> Result<T> + Send + 'static,
     ) -> Result<T> {
         let owner = self.owner.clone();
+        let change_revision = Arc::clone(&self.change_revision);
         self.connection
             .run(move |connection| {
                 let before = connection.total_changes();
@@ -123,10 +134,11 @@ impl ConfigurationStore {
                                 .commit()
                                 .map(|()| value)
                                 .map_err(|_| ConfigError::CommitUnknown);
-                            if connection.total_changes() != before
-                                && let Some(owner) = owner.upgrade()
-                            {
-                                owner.control_source_changed();
+                            if connection.total_changes() != before {
+                                change_revision.fetch_add(1, Ordering::Release);
+                                if let Some(owner) = owner.upgrade() {
+                                    owner.control_source_changed();
+                                }
                             }
                             Ok(result)
                         }

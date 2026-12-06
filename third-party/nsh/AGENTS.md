@@ -16,7 +16,9 @@ Rust owns the runtime, reactive graph, layout and renderer; QuickJS runs app cod
   An app's Rust UI set is linked into generated hosts, never into the CLI.
 - `crates/gpui/` is a separate workspace with its own dependencies and lockfile.
   Root workspace checks do not build it. Desktop standalone backends are AppKit,
-  Win32 and GTK; GPUI serves embedding. iOS uses UIKit, Android native views, web HTML.
+  Win32 and GTK; GPUI serves embedding only and does not follow them feature for
+  feature. Check [its scope](docs/dev/gpui.md#scope) before changing or reviewing
+  `crates/gpui`. iOS uses UIKit, Android native views, web HTML.
 - Check [CONTRIBUTING.md](CONTRIBUTING.md), especially scope and API design, before
   reviewing implementation. New directions require maintainer agreement first;
   app-specific functionality belongs in the app's Rust/native extension points.

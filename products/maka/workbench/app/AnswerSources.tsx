@@ -17,12 +17,14 @@
  * under the License.
  */
 
-import { Button } from 'nsh/base';
 import { cleanup, Text, View, type ViewRef } from 'nsh';
 import type { AnswerSource } from './answerCitations';
 import {
+  Button,
   C,
   captionTextStyle,
+  layered,
+  PILL,
   quietFocusStyle,
   quietHoverStyle,
   radius,
@@ -64,14 +66,14 @@ function SourceLink(props: { source(): AnswerSource; chip?: boolean; openLink: O
               verticalAlign: 'middle',
               alignSelf: 'flex-start',
               backgroundColor: C.raised,
-              borderRadius: 9,
+              borderRadius: radius(PILL),
               paddingHorizontal: 6,
               marginHorizontal: 2,
             }
           : { alignSelf: 'flex-start', maxWidth: '100%', paddingVertical: 2 }
       }
-      hoverStyle={quietHoverStyle()}
-      focusStyle={quietFocusStyle()}
+      surface={props.chip ? 'filled' : 'quiet'}
+      fill={C.raised}
     >
       <Text
         style={

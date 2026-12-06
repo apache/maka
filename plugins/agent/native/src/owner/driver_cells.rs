@@ -75,8 +75,6 @@ pub(super) struct RunCells {
     pub(super) coordinator: CodeCells,
     executor: CodeExecutor,
     closures: Arc<Mutex<BTreeMap<CellId, PendingVmPublication>>>,
-    #[cfg(test)]
-    before_vm_publication: Arc<Mutex<Option<CellFuture<'static, ()>>>>,
     publications: Arc<Mutex<BTreeMap<FactId, Arc<OriginalPublication>>>>,
     owned: Arc<Mutex<BTreeSet<CellId>>>,
     effects: Arc<Mutex<BTreeMap<(CellId, Uuid), EffectCustody>>>,
@@ -129,11 +127,6 @@ struct VmPublication {
     batch: Mutex<Option<(Vec<Change>, ContentBlob)>>,
 }
 impl RunCells {
-    #[cfg(test)]
-    pub(super) fn retain_vm_for_test(&self, cell: CellId) {
-        self.owned.lock().unwrap().insert(cell);
-    }
-
     pub(super) fn new(
         owner: Arc<Owner>,
         access: Arc<RunAccess>,
@@ -173,8 +166,6 @@ impl RunCells {
             coordinator,
             executor,
             closures: Arc::default(),
-            #[cfg(test)]
-            before_vm_publication: Arc::default(),
             publications: Arc::default(),
             owned: Arc::default(),
             effects: Arc::default(),
@@ -1259,13 +1250,6 @@ impl RunCells {
                 .as_ref()
                 .ok_or_else(|| persistence("Original VM publication was not prepared"))?
                 .clone();
-            #[cfg(test)]
-            {
-                let before = self.before_vm_publication.lock().unwrap().take();
-                if let Some(before) = before {
-                    before.await?;
-                }
-            }
             let committed = if replay {
                 self.state
                     .observe_at_head(run, head, changes.clone(), vec![blob])
@@ -1492,99 +1476,6 @@ impl OwnedCellWait {
         }))
     }
 }
-#[cfg(test)]
-impl RunCells {
-    pub(super) fn before_vm_publication_for_test(&self, before: CellFuture<'static, ()>) {
-        assert!(
-            self.before_vm_publication
-                .lock()
-                .unwrap()
-                .replace(before)
-                .is_none()
-        );
-    }
-
-    pub(super) async fn prepare_wait_read_failure(
-        self: &Arc<Self>,
-        parent: ToolCallContext,
-        input: &Value,
-        catalog: ToolCatalog,
-        cancellation: CancellationToken,
-    ) -> Result<
-        (
-            maka_agent_facts::tools::PreparedEffect,
-            super::driver::DispatchSource,
-        ),
-        ToolError,
-    > {
-        let port = NativeCellPort::new(self.clone(), parent).await?;
-        let observer = Arc::new(FailFirstCellRead {
-            port: port.clone(),
-            failed: std::sync::atomic::AtomicBool::new(false),
-        });
-        let effect = self
-            .coordinator
-            .prepare(
-                "wait",
-                input,
-                catalog,
-                observer,
-                cancellation,
-                CancellationToken::new(),
-            )
-            .map_err(|error| ToolError::Failed(error.to_string()))?;
-        Ok((
-            effect,
-            super::driver::DispatchSource::CellWait(OwnedCellWait { port }),
-        ))
-    }
-}
-
-#[cfg(test)]
-struct FailFirstCellRead {
-    port: Arc<NativeCellPort>,
-    failed: std::sync::atomic::AtomicBool,
-}
-
-#[cfg(test)]
-impl CellPersistence for FailFirstCellRead {
-    fn owner(&self) -> CellOwner {
-        self.port.owner()
-    }
-    fn now(&self) -> UnixMillis {
-        self.port.now()
-    }
-    fn append(&self, changes: Vec<CellChange>, contents: Vec<CellContent>) -> CellFuture<'_, ()> {
-        self.port.append(changes, contents)
-    }
-    fn read(&self, cell: CellId) -> CellFuture<'_, Option<CellView>> {
-        Box::pin(async move {
-            let original = self.port.read(cell).await?;
-            if !self.failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err(ToolError::Persistence(
-                    "native-wait-original-read-once".into(),
-                ));
-            }
-            Ok(original)
-        })
-    }
-    fn content(&self, cell: CellId, reference: ContentRef) -> CellFuture<'_, Vec<u8>> {
-        self.port.content(cell, reference)
-    }
-    fn invoke(
-        &self,
-        cell: CellId,
-        operation: Uuid,
-        name: String,
-        input: Value,
-        catalog: ToolCatalog,
-        cancellation: CancellationToken,
-    ) -> ToolFuture<ToolOutput> {
-        self.port
-            .invoke(cell, operation, name, input, catalog, cancellation)
-    }
-}
-
 impl NativeCellPort {
     async fn new(run: Arc<RunCells>, parent: ToolCallContext) -> Result<Arc<Self>, ToolError> {
         run.access.check_context(&parent).await?;
@@ -2465,8 +2356,8 @@ fn output(output: ToolOutput, is_error: bool) -> Result<ToolOutput, ToolError> {
     }
     Ok(output)
 }
-fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
-    use maka_plugin_core::operation::OperationOutcome;
+pub(super) fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
+    use maka_plugin_core::operation::{OperationOutcome, OperationResult};
     if !matches!(
         &reply.receipt,
         Receipt::Recorded {
@@ -2490,6 +2381,49 @@ fn operation_output(reply: OperationReply) -> Result<ToolOutput, ToolError> {
             message: "Original Cell child cleanup is not confirmed".into(),
             observation: Box::new(reply),
         });
+    }
+    if reply.reference.contract.name == maka_agent_api::tool_provider::CONTRACT_NAME
+        && reply.reference.contract.version == 1
+        && reply.reference.method == "callTool"
+    {
+        return match reply.receipt {
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Success { value },
+                    },
+                ..
+            } => {
+                let out: maka_agent_api::tool_provider::CallToolOutput =
+                    serde_json::from_value(value).map_err(|error| {
+                        ToolError::Failed(format!("invalid plugin tool output: {error}"))
+                    })?;
+                if out.is_error {
+                    let message = out
+                        .content
+                        .as_str()
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| out.content.to_string());
+                    Err(ToolError::Failed(message))
+                } else {
+                    Ok(ToolOutput::Json(out.content))
+                }
+            }
+            Receipt::Recorded {
+                outcome:
+                    OperationOutcome::Returned {
+                        result: OperationResult::Failure { diagnostic },
+                    },
+                ..
+            } => Err(ToolError::Failed(diagnostic)),
+            Receipt::Recorded {
+                outcome: OperationOutcome::NotExecuted { .. },
+                ..
+            } => Err(ToolError::Failed(
+                "plugin tool call was not executed".into(),
+            )),
+            _ => unreachable!("outcome verified above"),
+        };
     }
     Ok(ToolOutput::Operation(Box::new(reply)))
 }

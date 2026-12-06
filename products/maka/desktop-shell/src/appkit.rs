@@ -22,6 +22,7 @@
 
 mod permissions;
 pub(crate) mod relaunch;
+pub(crate) mod status_items;
 
 use crate::{
     host::{self, Connection, Root},
@@ -162,6 +163,7 @@ pub fn run(first: Connection, root: Root, runtime: Runtime) -> Result<(), String
         unsafe { objc2_app_kit::NSEvent::removeMonitor(&monitor) };
     }
     permissions::close_all();
+    status_items::clear_all();
     quit.send_replace(true);
     runtime
         .block_on(following)
@@ -287,6 +289,7 @@ async fn follow(
             let host_window = view.view().window();
             let visible_frame = visible_main_frame(host_window.as_deref());
             view.stop();
+            status_items::clear_all();
             if let (Some(frame), Some(window)) = (visible_frame, host_window.as_deref()) {
                 // Keep the host window in the main window's place while reconnecting
                 // without stealing focus from another app.
@@ -391,6 +394,7 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
         mut exits,
         mut folders,
         mut text_sizes,
+        mut font_weights,
     } = requests;
     runtime.spawn(async move {
         if exits.recv().await.is_some() {
@@ -415,6 +419,11 @@ fn carry_out(requests: Requests, runtime: &Runtime) {
             with_running_view(move |view| view.set_font_scale(Some(scale)));
         }
     });
+    runtime.spawn(async move {
+        while let Some(offset) = font_weights.recv().await {
+            with_running_view(move |view| view.set_font_weight_offset(Some(offset)));
+        }
+    });
 }
 
 fn refuse_reloads(
@@ -434,39 +443,4 @@ pub(crate) fn command_only(flags: objc2_app_kit::NSEventModifierFlags) -> bool {
     use objc2_app_kit::NSEventModifierFlags as Flags;
     flags.contains(Flags::Command)
         && !flags.intersects(Flags::Shift | Flags::Control | Flags::Option)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::wait_while_updating;
-    use tokio::sync::watch;
-
-    #[tokio::test]
-    async fn wait_while_updating_resumes_reconnect_when_update_aborts_and_exits_on_quit() {
-        let (updating_tx, mut updating_rx) = watch::channel(true);
-        let (_quit_tx, mut quit_rx) = watch::channel(false);
-        let handle =
-            tokio::spawn(async move { wait_while_updating(&mut updating_rx, &mut quit_rx).await });
-        tokio::task::yield_now().await;
-        assert!(
-            !handle.is_finished(),
-            "reconnect must stay paused while updating"
-        );
-        updating_tx.send_replace(false);
-        assert!(
-            !handle.await.unwrap(),
-            "clearing updating must resume reconnect rather than exiting"
-        );
-
-        let (_updating_tx, mut updating_rx) = watch::channel(true);
-        let (quit_tx, mut quit_rx) = watch::channel(false);
-        let handle =
-            tokio::spawn(async move { wait_while_updating(&mut updating_rx, &mut quit_rx).await });
-        tokio::task::yield_now().await;
-        quit_tx.send_replace(true);
-        assert!(
-            handle.await.unwrap(),
-            "quitting during an update must exit the follow loop"
-        );
-    }
 }

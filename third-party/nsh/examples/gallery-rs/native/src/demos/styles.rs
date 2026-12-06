@@ -896,7 +896,7 @@ fn right_to_left() -> Card {
             )
             .child(mono_note("Horizontal list", "List"))
             .child(
-                virtual_list(30, move |at| {
+                list(30, move |at| {
                     // A cell shows the row its position says (cells are
                     // recycled).
                     let label = move || SharedString::from((at.index() + 1).to_string());

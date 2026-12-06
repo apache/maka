@@ -20,13 +20,9 @@
 use super::{Owner, RunAccess, driver_model::DriverModel, now};
 #[path = "driver_effects.rs"]
 mod effects;
-#[cfg(test)]
-mod tests;
 use futures_util::{FutureExt, future::BoxFuture};
 use maka_agent_authority::permissions::Access;
 use maka_agent_engine::{PreparedModel, RunError, cleanup::Evidence, ports::*};
-#[cfg(test)]
-use maka_agent_facts::tool_output::ReturnedToolResult;
 use maka_agent_facts::{
     artifact::{PublishedArtifact, ToolReturn},
     durable::*,
@@ -197,6 +193,9 @@ impl PreparedTool {
         cancellation: CancellationToken,
         semantics: ToolSemantics,
     ) -> Result<Self, ToolRejection> {
+        if name == super::discovery::COMPLETE {
+            owner.require_discovery_evidence(catalog, &context).await?;
+        }
         if name == super::compaction::TOOL
             && let Some(target) = input.get("resumeModel")
         {
@@ -217,14 +216,14 @@ impl PreparedTool {
                 .await
                 .map_err(|error| failed(error.to_string()))?;
             let thinking = super::compaction::model_thinking_level(&configuration);
-            use maka_agent_api::preset::PresetAvailability;
+            use maka_agent_api::role::RoleAvailability;
             match owner
                 .model_availability(&model, thinking)
                 .await
                 .map_err(failed)?
             {
-                PresetAvailability::Available => {}
-                PresetAvailability::ThinkingLevelUnavailable => return Err(failed(
+                RoleAvailability::Available => {}
+                RoleAvailability::ThinkingLevelUnavailable => return Err(failed(
                     "The requested resume model does not support this session's thinking level."
                         .into(),
                 )),

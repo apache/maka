@@ -578,6 +578,23 @@ impl AppView {
         }
     }
 
+    /// A test hook, only with the `dev` feature: how many views the surface
+    /// tracks for hover and how many for native gestures, by node id. The
+    /// native checks read it to see what a deleted view leaves behind
+    /// (`tests/native/deleted_tracking.rs`).
+    #[cfg(feature = "dev")]
+    pub fn input_tracking(&self) -> (usize, usize) {
+        crate::input::tracked_counts(&self.surface)
+    }
+
+    /// A test hook, only with the `dev` feature: whether the surface's display
+    /// link is currently running (not paused). Used by native checks to verify
+    /// that idle hold periods stop ticking (`tests/native/scroll_indicator_hold.rs`).
+    #[cfg(feature = "dev")]
+    pub fn display_link_running(&self) -> bool {
+        self.surface.display_link_running()
+    }
+
     /// What the performance monitor measured, while it shows
     /// ([`AppView::set_fps_monitor`]): [`nsh_engine::perf::PerfMonitor::snapshot`]
     /// reads it.
@@ -606,6 +623,17 @@ impl AppView {
     pub fn set_font_scale(&self, scale: Option<f32>) {
         let mut host = self.surface.host_environment.get();
         host.font_scale = scale;
+        self.surface.host_environment.set(host);
+        crate::system::host_environment_changed(&self.surface);
+    }
+
+    /// The embedding app's text weight offset (-200..=200; 0 is the default):
+    /// every text and input is laid out again with each span's weight shifted
+    /// and clamped to 100..=900, at once and for every app loaded later.
+    /// `None` resets to the default (0).
+    pub fn set_font_weight_offset(&self, offset: Option<i16>) {
+        let mut host = self.surface.host_environment.get();
+        host.font_weight_offset = offset;
         self.surface.host_environment.set(host);
         crate::system::host_environment_changed(&self.surface);
     }
@@ -651,8 +679,6 @@ fn initial_environment() -> Environment {
         clipboard_write_result: true,
         canvas_render: true,
         file_requests: true,
-        native_focus_scopes: true,
-        fallback_key_bindings: true,
         notifications: true,
         audio: true,
         web_input: true,
@@ -718,13 +744,13 @@ fn show_launched(window: &NSWindow, surface: &Surface, background: bool) {
         // Shown without activating the app (it never is: its window is
         // never key, and the test agent's input goes to it directly).
         window.orderFrontRegardless();
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         // The window that would be key: its state says it has the
         // keyboard, which the test agent's keys go to.
         crate::window::became_key(surface, window);
     } else {
         window.makeKeyAndOrderFront(None);
-        window.makeFirstResponder(Some(surface.root.ns()));
+        crate::popup::make_first_responder(window, Some(surface.root.ns()));
         NSApplication::sharedApplication(surface.mtm).activate();
     }
     crate::box_none::shown(window);
@@ -963,18 +989,9 @@ define_class!(
                     .as_ref()
                     .map(|running| (running.window.clone(), running.view.surface().clone()))
             });
-            if let Some((window, surface)) = running {
+            if let Some((_window, surface)) = running {
                 // The app opens or focuses the window it wants: there is no
-                // privileged main window to show. Clear the native minimum
-                // before the listener can request `show()` / `focus()`; the
-                // Dock restore transaction begins after this callback.
-                if window.isMiniaturized() {
-                    crate::window_state::suspend_min_size(
-                        &surface,
-                        crate::window_state::Target::Main,
-                        &window,
-                    );
-                }
+                // privileged main window to show.
                 surface.event(
                     nsh_core::ROOT_ID,
                     nsh_core::EventKind::Window,
@@ -1543,7 +1560,9 @@ fn run_window(
     options.handoff |= nsh_platform_apple::handoff::declared();
     let mtm = MainThreadMarker::new().expect("run_app must be called on the main thread");
     let app = NSApplication::sharedApplication(mtm);
-    app.setActivationPolicy(activation_policy(&options));
+    let policy = activation_policy(&options);
+    app.setActivationPolicy(policy);
+    crate::window::set_activation_policy(policy);
     if let Some(icon) = &options.icon {
         set_app_icon(&app, icon);
     }

@@ -17,14 +17,16 @@
  * under the License.
  */
 import { Text, View, type ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import {
+  Button,
   actionFocusStyle,
   bodyTextStyle,
   C,
   captionTextStyle,
   controlDisabledStyle,
   controlStyle,
+  focusRingColor,
+  layered,
   lineWidth,
   fontWeights,
 } from './ui';
@@ -52,8 +54,11 @@ export function PermissionButton(props: {
         borderColor: C.line,
         backgroundColor: props.primary ? C.action : C.surface,
       }}
-      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : C.raised }}
-      activeStyle={{ backgroundColor: props.primary ? C.actionHover : C.raised, opacity: 0.8 }}
+      hoverStyle={{ backgroundColor: props.primary ? C.actionHover : layered(C.surface, 'hover') }}
+      activeStyle={{
+        backgroundColor: props.primary ? C.actionHover : layered(C.surface, 'press'),
+        opacity: 0.8,
+      }}
       focusStyle={
         props.primary
           ? actionFocusStyle()
@@ -61,7 +66,7 @@ export function PermissionButton(props: {
               outlineStyle: 'solid',
               outlineWidth: 2,
               outlineOffset: -2,
-              outlineColor: C.accent,
+              outlineColor: focusRingColor(),
               borderColor: C.accent,
             }
       }
@@ -90,7 +95,10 @@ export function PermissionRow(props: {
   busy: boolean;
 }) {
   return (
-    <View class="flex-row gap-3 py-4" style={{ borderBottomWidth: 1, borderBottomColor: C.line }}>
+    <View
+      class="flex-row gap-3 py-4"
+      style={{ borderBottomWidth: 1, borderBottomColor: C.lineSoft }}
+    >
       <View
         class="size-8 items-center justify-center rounded-lg"
         style={{ backgroundColor: props.ready ? C.added : C.surface }}

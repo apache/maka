@@ -117,7 +117,7 @@ fn start(
     fps: bool,
     release: bool,
 ) -> Result<SimulatorHost, String> {
-    let server = crate::test_host::serve(entry, options, release)?;
+    let server = crate::test_host::serve(entry, options, release, crate::run::Target::Ios)?;
     let url = format!("ws://{}{WS_PATH}", server.local_addr());
     let data = crate::test_host::fresh_data_dir()?;
     let data_arg = data.to_string_lossy().into_owned();

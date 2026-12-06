@@ -6,7 +6,7 @@
 // nothing else to install, a backend for each of eight platforms, one component
 // taking each device's form (live), retained views, UI delivered after release.
 // Every number is from website/docs/performance-report.md or web.md.
-import { BASE, REPO_URL, SITE_TITLE, SITE_URL, url, type Lang } from '../lib/site';
+import { BASE, REPO_URL, SITE_TITLE, X_URL, SITE_URL, url, type Lang } from '../lib/site';
 import { homeCopy } from '../lib/home';
 import { hasPlayer } from '../lib/demo.js';
 import HeroArches from './HeroArches.astro';
@@ -44,7 +44,7 @@ const jsonLd = JSON.stringify({
       isAccessibleForFree: true,
       offers: { '@type': 'Offer', price: '0', priceCurrency: 'USD' },
       publisher: { '@type': 'Organization', name: 'Longbridge', url: 'https://longbridge.com' },
-      sameAs: [REPO_URL],
+      sameAs: [REPO_URL, X_URL],
     },
     {
       '@type': 'SoftwareSourceCode',

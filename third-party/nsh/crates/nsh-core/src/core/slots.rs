@@ -582,6 +582,25 @@ impl<M: TextEngine> Core<M> {
         }
     }
 
+    /// Host `host`'s view made its root a component (another one than
+    /// `was`, the one it had): the node is now made under that component's
+    /// id ([`Core::base_of`]). A slot whose props the host took by its old
+    /// id (its view was made after the slot was placed, as a fill's is)
+    /// moves to the new one, so the component's handlers there are found
+    /// by it and its view's attributes combine with the slot's.
+    pub(super) fn follow_base(&mut self, host: NodeId, was: Option<NodeId>) {
+        if self.components.adopted.is_empty() {
+            return;
+        }
+        let holder = [Some(host), was]
+            .into_iter()
+            .flatten()
+            .find_map(|id| self.components.adopted.get(&id).copied());
+        if let Some(holder) = holder {
+            self.retarget_slot(holder, None);
+        }
+    }
+
     /// The component's part leaves `holder`'s target node: JS's own props
     /// and listeners come back to it (when it is still there). The record
     /// stays, on no node until it is given one.

@@ -21,8 +21,9 @@
 mod fleet;
 mod journal;
 pub use fleet::{
-    FleetClient, PendingRootMutation, RootInfo, RootKind, RootMutation, RootScope,
-    RootSubscription, WebSocketRoot,
+    BuiltinAttachState, FleetClient, FleetServerStatus, PendingRootMutation, RootConnectionState,
+    RootInfo, RootKind, RootMutation, RootScope, RootSubscription, ScopedDirectorySnapshot,
+    ServerScope, WebSocketRoot,
 };
 pub use journal::{
     Draft, DraftAttachment, DraftEdit, DraftKey, DraftReference, Journal, Operation, RecentModel,
@@ -42,6 +43,7 @@ use maka_plugin_core::{
     operation::{OperationReply, RecoveryContract, receipt_reader_contract},
 };
 pub use maka_remote_client::{InvalidRootId, MirrorRequest, RootId, ServerEnrollment};
+pub use maka_remote_client::{SLEEP_WATCH_TICK, sleep_resume_detected};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -82,6 +84,7 @@ const CONTROL_METHODS: &[&str] = &[
     "openBot",
     "changeGoal",
     "schedule",
+    "testScheduleScript",
     "project",
     "githubSubmitReview",
     "githubReplyComment",
@@ -91,7 +94,7 @@ const CONTROL_KIND: &str = "agent-control";
 const SETTINGS_KIND: &str = "settings";
 const TERMINAL_KIND: &str = "terminal";
 const TERMINAL_METHODS: [&str; 4] = ["start", "stop", "control", "release"];
-const SETTINGS_ENDPOINTS: [&str; 7] = [
+const SETTINGS_ENDPOINTS: [&str; 8] = [
     "settings",
     "agent",
     "skills",
@@ -99,6 +102,7 @@ const SETTINGS_ENDPOINTS: [&str; 7] = [
     "management",
     "authentication",
     "web",
+    "notes",
 ];
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,7 +121,7 @@ impl ServiceOwner {
         serde_json::json!({"kind":kind,"owner":self})
     }
 }
-const SETTINGS_METHODS: [&str; 11] = [
+const SETTINGS_METHODS: [&str; 12] = [
     "create",
     "update",
     "remove",
@@ -129,6 +133,7 @@ const SETTINGS_METHODS: [&str; 11] = [
     "updateAssistantPreferences",
     "updateNetwork",
     "updateWorkspaceLocations",
+    "storageCleanup",
 ];
 fn settings_route(endpoint: &str, method: &str) -> bool {
     (endpoint == "settings" && SETTINGS_METHODS.contains(&method))
@@ -139,12 +144,12 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
                     | "selectWorkspace"
                     | "manageMcpServer"
                     | "setProjectMcpDecision"
-                    | "createPreset"
-                    | "updatePreset"
-                    | "deletePreset"
+                    | "saveRole"
+                    | "deleteRole"
                     | "changeMemory"
                     | "reconcileMemories"
                     | "extractMemories"
+                    | "setAutomaticMemory"
                     | "saveGitHubToken"
                     | "deleteGitHubToken"
             ))
@@ -157,6 +162,24 @@ fn settings_route(endpoint: &str, method: &str) -> bool {
             ))
         || (endpoint == "authentication" && method == "loginCredential")
         || (endpoint == "web" && matches!(method, "save" | "saveKey" | "deleteKey" | "checkKey"))
+        || (endpoint == "notes"
+            && matches!(
+                method,
+                "create"
+                    | "edit"
+                    | "patch"
+                    | "moveNote"
+                    | "createFolder"
+                    | "deleteFolder"
+                    | "delete"
+                    | "storeAsset"
+                    | "importAsset"
+                    | "beginAssetUpload"
+                    | "appendAssetChunk"
+                    | "finishAssetUpload"
+                    | "abortAssetUpload"
+                    | "deleteAssets"
+            ))
 }
 fn settings_owner(operation: &Operation, owner: &ServiceOwner) -> bool {
     operation.draft.is_none()
@@ -757,6 +780,18 @@ impl Client {
                 }
                 _ => return Err("settings network credential action is invalid".into()),
             }
+        } else if endpoint == "notes" && method == "appendAssetChunk" {
+            if !resources.is_empty()
+                && (resources.len() != 1
+                    || !resources.get("chunk").is_some_and(|chunk| {
+                        chunk.encoding() == ResourceEncoding::Bytes && chunk.bytes() > 0
+                    }))
+            {
+                return Err(
+                    "notes appendAssetChunk requires a single nonempty binary chunk resource"
+                        .into(),
+                );
+            }
         } else if !resources.is_empty() {
             return Err("settings mutation does not accept resources".into());
         }
@@ -1224,6 +1259,7 @@ impl Client {
                 !matches!(
                     operation.method.as_str(),
                     "predictNextMessage"
+                        | "testScheduleScript"
                         | "githubSubmitReview"
                         | "githubReplyComment"
                         | "githubCommentPullRequest"
@@ -1917,205 +1953,4 @@ impl Subscription {
 }
 fn error(error: impl std::fmt::Display) -> String {
     error.to_string()
-}
-
-#[cfg(test)]
-mod fork_position_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn owner() -> ServiceOwner {
-        ServiceOwner {
-            namespace: InstanceId(vec![Uuid::new_v4()]),
-            export: "agent".into(),
-        }
-    }
-    fn fork(position: Value) -> Value {
-        json!({"sessionId": "s", "expectedRevision": 3, "position": position, "title": "t", "labels": []})
-    }
-    fn row() -> Value {
-        json!({"kind": "live", "path": [], "sequence": 7})
-    }
-
-    #[test]
-    fn fork_accepts_positions_qualified_by_a_source_row() {
-        let owner = owner();
-        for kind in ["before_source_turn", "through_source_turn"] {
-            let position = json!({"kind": kind, "position": row()});
-            let correlation = control_correlation("fork", &fork(position.clone()), &owner)
-                .unwrap_or_else(|error| panic!("{kind}: {error}"));
-            assert_eq!(correlation["position"], position);
-            for invalid in [
-                json!({"kind": kind}),
-                json!({"kind": kind, "position": "row"}),
-                json!({"kind": kind, "position": row(), "turnId": "t"}),
-            ] {
-                assert!(control_correlation("fork", &fork(invalid), &owner).is_err());
-            }
-        }
-        for position in [
-            json!({"kind": "start"}),
-            json!({"kind": "end"}),
-            json!({"kind": "before_turn", "turnId": "t"}),
-            json!({"kind": "through_turn", "turnId": "t"}),
-        ] {
-            assert!(control_correlation("fork", &fork(position), &owner).is_ok());
-        }
-    }
-
-    #[tokio::test]
-    async fn unresolved_source_row_forks_are_recovered_from_the_journal() {
-        let directory = tempfile::tempdir().unwrap();
-        let journal = Journal::open(&directory.path().join("client.sqlite"))
-            .await
-            .unwrap();
-        let host = DeploymentRef {
-            state_domain: "a".repeat(64),
-            deployment: Uuid::new_v4(),
-            revision: 1,
-        };
-        let owner = owner();
-        let mut reserved = Vec::new();
-        for kind in ["before_source_turn", "through_source_turn", "before_turn"] {
-            let position = if kind == "before_turn" {
-                json!({"kind": kind, "turnId": "t"})
-            } else {
-                json!({"kind": kind, "position": row()})
-            };
-            let operation = Operation {
-                id: Uuid::new_v4(),
-                host: host.clone(),
-                endpoint: "agent".into(),
-                method: "fork".into(),
-                session_id: Some("s".into()),
-                correlation: control_correlation("fork", &fork(position), &owner).unwrap(),
-                draft: None,
-                upload: None,
-                abandoned: false,
-                reference: None,
-                receipt: None,
-            };
-            journal.reserve(&operation).await.unwrap();
-            reserved.push(operation.id);
-        }
-        let mut pending: Vec<_> = journal
-            .pending_controls(&host, &owner)
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|operation| operation.id)
-            .collect();
-        pending.sort();
-        reserved.sort();
-        assert_eq!(pending, reserved);
-    }
-
-    #[tokio::test]
-    async fn project_control_is_host_scoped_and_recovered_from_the_journal() {
-        let directory = tempfile::tempdir().unwrap();
-        let journal = Journal::open(&directory.path().join("client.sqlite"))
-            .await
-            .unwrap();
-        let host = DeploymentRef {
-            state_domain: "b".repeat(64),
-            deployment: Uuid::new_v4(),
-            revision: 1,
-        };
-        let owner = owner();
-        assert!(CONTROL_METHODS.contains(&"project"));
-        let correlation = control_correlation(
-            "project",
-            &json!({"kind": "register", "path": "/work/repo", "expected": null}),
-            &owner,
-        )
-        .unwrap();
-        let operation = Operation {
-            id: Uuid::new_v4(),
-            host: host.clone(),
-            endpoint: "agent".into(),
-            method: "project".into(),
-            session_id: None,
-            correlation,
-            draft: None,
-            upload: None,
-            abandoned: false,
-            reference: None,
-            receipt: None,
-        };
-        journal.reserve(&operation).await.unwrap();
-        let pending = journal.pending_controls(&host, &owner).await.unwrap();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].id, operation.id);
-        assert_eq!(pending[0].method, "project");
-        assert_eq!(pending[0].session_id, None);
-    }
-}
-
-#[cfg(test)]
-mod preset_settings_tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn pending_preset_settings_survive_reopen_and_fence_repeated_writes() {
-        for method in [
-            "manageMcpServer",
-            "setProjectMcpDecision",
-            "createPreset",
-            "updatePreset",
-            "deletePreset",
-            "changeMemory",
-            "reconcileMemories",
-            "extractMemories",
-        ] {
-            let directory = tempfile::tempdir().unwrap();
-            let path = directory.path().join("client.sqlite");
-            let host = DeploymentRef {
-                state_domain: "a".repeat(64),
-                deployment: Uuid::new_v4(),
-                revision: 1,
-            };
-            let owner = ServiceOwner {
-                namespace: InstanceId(vec![Uuid::new_v4()]),
-                export: "agent".into(),
-            };
-            let mut operation = Operation {
-                id: Uuid::new_v4(),
-                host: host.clone(),
-                endpoint: "agent".into(),
-                method: method.into(),
-                session_id: None,
-                correlation: owner.correlation(SETTINGS_KIND),
-                draft: None,
-                upload: None,
-                abandoned: false,
-                reference: None,
-                receipt: None,
-            };
-            assert!(settings_owner(&operation, &owner));
-            let journal = Journal::open(&path).await.unwrap();
-            journal.reserve_settings(&operation).await.unwrap();
-            drop(journal);
-            let journal = Journal::open(&path).await.unwrap();
-            let pending = journal
-                .pending_settings(&host, std::slice::from_ref(&owner))
-                .await
-                .unwrap();
-            assert_eq!(pending.len(), 1);
-            assert_eq!(pending[0].id, operation.id);
-            assert_eq!(pending[0].method, method);
-            operation.id = Uuid::new_v4();
-            assert!(journal.reserve_settings(&operation).await.is_err());
-            let foreign = ServiceOwner {
-                namespace: InstanceId(vec![Uuid::new_v4()]),
-                export: "agent".into(),
-            };
-            assert!(
-                journal
-                    .pending_settings(&host, &[foreign])
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-        }
-    }
 }

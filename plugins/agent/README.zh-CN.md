@@ -38,7 +38,7 @@
 
 - **`Read("maka://session/<id>")`** — 直接把任意可读会话或 Room 渲染为精炼的 Markdown 对话摘要（跨页翻阅自动锚定同一 `through` 水位线），工具大输出按需通过 `maka://session/<id>/tool-results/<event-id>` 无损调阅。
 - **`SessionList` / `SessionRead`** — 检索会话，或单次读取会话元数据、当前/最近一次 `RunId` 状态、阻塞原因、待处理审批、排队消息与分页历史。
-- **`SessionCreate`** — 创建 Agent 会话或共享 Room（`kind: "room"`），支持 `forkFrom` 分支、托管 Git `worktree` 隔离或直接套用子 Agent 预设 `presetId`。
+- **`SessionCreate`** — 创建 Agent 会话或共享 Room（`kind: "room"`），支持 `forkFrom` 分支、托管 Git `worktree` 隔离或通过 `role` 直接套用 Agent Role。
 - **`SessionSend`** — 向 Room 发言（原子提交 `@mentions` 与 `replyTo`）或向 Agent 会话发消息/插话引导（Steer）。Agent 派发给子会话的消息默认开启 `onComplete: "notify_caller"`，完工后自动携带 `<worker_result>` 结论摘要唤醒调用方。
 - **`SessionRespond` / `SessionStop` / `SessionManage`** — 回复子会话提问与权限请求、终止运行、编辑待发队列、续跑已结束的原生模型轮次，以及改名/归档/恢复/删除会话。
 
@@ -64,9 +64,9 @@
 
 参见[产品指南](../../products/maka/README.zh-CN.md#主动发现)、[调度契约](api/src/contract/scheduler.rs)和 [Host 测试](native/src/owner/driver/tests/model_recovery/discovery.rs)。
 
-## 子 Agent 预设（Subagent Presets）
+## Agent 角色（Agent Roles）
 
-可复用的子 Agent 角色定义在 [`api/src/preset.rs`](api/src/preset.rs)（对模型暴露为 `SubagentPresetList/Read/Create/Update/Delete`），持久化角色名、用途描述、专属指令、目标模型与思考强度。修改与删除通过 `expectedRevision` 做并发保护并走 Host 操作日志原子提交；在 `SessionCreate` 传入 `presetId` 即可按预设拉起子会话。
+文件驱动的统一 Agent 角色定义在 [`api/src/role.rs`](api/src/role.rs)（提供 `roles`、`watchRoles`、`role`、`saveRole`、`deleteRole` 接口，Bot 通过精简的 `AgentRole` 工具管理，普通会话直接读写 Markdown 文件）。角色以带 YAML frontmatter 的 Markdown 文件存放，按项目优先于个人的 4 级顺序发现：`<workspace>/.maka/agents/<slug>.md`、`<workspace>/.agents/agents/<slug>.md`、`~/.maka/agents/<slug>.md`、`~/.agents/agents/<slug>.md`。角色可声明原生模型或外部执行器（缺省继承当前/父会话或全局默认）、单调受限于调用方上限的权限（`inherit` / `read_only` / `workspace_write`）、工作区模式（`same` / `worktree`）、关联 `skills` 以及指令正文；在单聊、Room 或委派子会话创建时冻结为不可变的 `AppliedRole` 快照，并在 fork 与 checkpoint handoff 中完整保留。
 
 ## MCP 服务接入
 

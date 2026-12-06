@@ -89,20 +89,25 @@ pub(crate) fn tab_value(a: AreaCx, panel: &PanelId) -> Option<DockTab> {
 
 /// The toolbar at the end of the tab bar of `group`: what `renderToolbar`
 /// draws for its displayed tab, nothing without the prop or a shown panel.
+/// It takes the room the tabs leave in the bar, so what it draws can fill
+/// it (`flex-1`) or sit at its end (`ml-auto`).
 pub(crate) fn toolbar(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, |a| a.props.render_toolbar.get())
+    bar_part(a, group, true, |a| a.props.render_toolbar.get())
 }
 
 /// The content at the start of the tab bar of `group`, before its tabs:
 /// what `renderTabBarPrefix` draws for its displayed tab, nothing without
 /// the prop or a shown panel.
 pub(crate) fn prefix(a: AreaCx, group: Memo<Option<Group>>) -> AnyElement {
-    bar_part(a, group, |a| a.props.render_tab_bar_prefix.get())
+    bar_part(a, group, false, |a| a.props.render_tab_bar_prefix.get())
 }
 
+/// The render of `group`'s displayed tab by `renderer`, in a view of its
+/// own; with `grow`, that view takes the room left in the bar.
 fn bar_part(
     a: AreaCx,
     group: Memo<Option<Group>>,
+    grow: bool,
     renderer: impl Fn(AreaCx) -> Option<Renderer<DockTab>> + 'static,
 ) -> AnyElement {
     let value = computed(move || {
@@ -112,7 +117,15 @@ fn bar_part(
     dynamic(move || {
         let render = renderer(a)?;
         let value = value.get()?;
-        Some(render.render(value.panel.to_string(), value))
+        let part = render.render(value.panel.to_string(), value);
+        Some(match grow {
+            // From what it draws, it grows into the room the tabs leave
+            // and never shrinks below it: the tabs scroll first. Not
+            // `flex-1`, whose zero basis lets it collapse to nothing
+            // and its content draw over the tabs.
+            true => part.flex_grow(1.0).flex_shrink_0(),
+            false => part,
+        })
     })
 }
 
@@ -731,7 +744,9 @@ impl AreaCx {
             .iter()
             .find(|z| z.bar.is_some_and(|bar| bar.contains(&at)))
         {
-            return self.resolve_bar(drag, zone, at);
+            return self
+                .resolve_bar(drag, zone, at)
+                .filter(|t| !self.is_own_slot(drag, t));
         }
         if !self.droppable() {
             return None;
@@ -756,6 +771,19 @@ impl AreaCx {
                 line: None,
             })
         })
+    }
+
+    /// Whether `target` is the slot `drag`'s panel already holds: a drop
+    /// there moves nothing, so it shows no insertion line (as the source
+    /// group's own content shows no indicator) and drops nothing.
+    fn is_own_slot(self, drag: &TabDrag, target: &DropAt) -> bool {
+        target.side.is_none()
+            && self.area.with(|area| {
+                area.group_of_panel(drag.panel.as_str()) == Some(target.group)
+                    && area.group(target.group).is_some_and(|g| {
+                        g.panels.iter().position(|p| *p == drag.panel) == target.index
+                    })
+            })
     }
 
     /// Over a tab bar: the slot the pointer is at. The compact strip lists

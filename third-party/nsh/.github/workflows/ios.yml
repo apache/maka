@@ -1,0 +1,101 @@
+name: iOS
+
+# Clippy on the iOS backend, its hosts and nsh-extra's iOS modules for
+# `aarch64-apple-ios`. They compile only for `target_os = "ios"` (empty on
+# the desktops), so without this job a compile error in them surfaced only
+# in the release's and nightly's builds. It compiles, links nothing and runs
+# nothing (the simulator's tests are `nsh test --target ios-simulator`, by
+# hand). macOS runners are scarce: pull requests run it only when they touch
+# what it builds; main runs it every three hours when it moved, which saves
+# the dependencies' cache pull requests restore.
+
+on:
+  schedule:
+    - cron: "40 */3 * * *"
+  pull_request:
+    # `closed` runs nothing, but it takes the pull request's concurrency group
+    # and so cancels its runs still queued or running once it merges or closes.
+    types: [opened, synchronize, reopened, ready_for_review, closed]
+    paths:
+      - "crates/nsh-base/**"
+      - "crates/nsh-bundler/**"
+      - "crates/nsh-core/**"
+      - "crates/nsh-dev/**"
+      - "crates/nsh-engine/**"
+      - "crates/nsh-extra/**"
+      - "crates/nsh-gpu/**"
+      - "crates/nsh-i18n/**"
+      - "crates/nsh-ios-app/**"
+      - "crates/nsh-ios-host/**"
+      - "crates/nsh-js/**"
+      - "crates/nsh-macros/**"
+      - "crates/nsh-package/**"
+      - "crates/nsh-platform-apple/**"
+      - "crates/nsh-platform-ios/**"
+      - "crates/nsh-testing/**"
+      - "crates/nsh-updater/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/**"
+      - "rust-toolchain.toml"
+      - ".github/actions/cargo/**"
+      - ".github/workflows/ios.yml"
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  # CI builds each crate once: no incremental state and no debug info.
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  # The toolchain file's mobile targets are only the release's; this job
+  # adds the one it checks.
+  RUSTUP_TOOLCHAIN: stable
+
+jobs:
+  # Scheduled runs: only when main moved since the last one.
+  changed:
+    if: github.event_name == 'schedule'
+    permissions:
+      actions: read
+    uses: ./.github/workflows/changed.yml
+
+  clippy:
+    needs: changed
+    # Nothing for drafts or a pull request being closed, nor for a scheduled
+    # run when main has not changed since the last one.
+    if: ${{ !cancelled() && needs.changed.outputs.run != 'false' && (github.event_name != 'pull_request' || (github.event.action != 'closed' && !github.event.pull_request.draft)) }}
+    # Debounce (AGENTS.md "CI"): waits without a runner, so a newer
+    # push cancels this run before it takes one.
+    environment:
+      name: ci-debounce
+      deployment: false
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+          components: clippy
+      # huacnlee/cargo, and the dependencies' builds: main's runs save
+      # them, pull requests restore them.
+      - name: Cargo
+        uses: ./.github/actions/cargo
+        with:
+          cache: ios
+      # The release's features: the embedding API (`embed`) and the
+      # development host (`dev`), and nsh-extra's iOS modules.
+      - name: Clippy
+        run: >
+          cargo clippy --locked --target aarch64-apple-ios
+          -p nsh-platform-ios -p nsh-ios-host -p nsh-ios-app -p nsh-extra
+          --features nsh-platform-ios/embed,nsh-platform-ios/dev,nsh-extra/camera,nsh-extra/photos,nsh-extra/location,nsh-extra/push,nsh-extra/share,nsh-extra/speech
+          -- -D warnings

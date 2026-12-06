@@ -61,7 +61,8 @@ pub(crate) struct Editing<'a> {
     pub(crate) options: &'a EditOptions,
     /// The layout before the command (vertical moves, rows).
     pub(crate) layout: &'a dyn RowLayout,
-    /// Rows a page moves.
+    /// How tall a page is, in rows of a line's height (the layout moves
+    /// by that height).
     pub(crate) page_rows: usize,
 }
 
@@ -84,9 +85,9 @@ pub(crate) enum Command {
     LineStart { select: bool },
     /// End: the row's end, then the line's.
     LineEnd { select: bool },
-    /// A page of rows up.
+    /// A page up: the viewport's height less a line, blocks counted.
     PageUp { select: bool },
-    /// A page of rows down.
+    /// A page down: the viewport's height less a line, blocks counted.
     PageDown { select: bool },
     /// To the start of the text.
     DocumentStart { select: bool },
@@ -320,8 +321,8 @@ impl Editing<'_> {
             }),
             Up { select } => self.vertical(select, -1),
             Down { select } => self.vertical(select, 1),
-            PageUp { select } => self.vertical(select, -(self.page_rows.max(1) as isize)),
-            PageDown { select } => self.vertical(select, self.page_rows.max(1) as isize),
+            PageUp { select } => self.page(select, -(self.page_rows.max(1) as isize)),
+            PageDown { select } => self.page(select, self.page_rows.max(1) as isize),
             WordLeft { select } => self.move_each(select, |cx, s| {
                 movement::prev_word_start(cx.buffer, s.head, cx.language.word_chars)
             }),
@@ -704,6 +705,28 @@ impl Editing<'_> {
             .map(|&s| {
                 let (head, goal) =
                     movement::vertical(self.buffer, self.layout, s.head, s.goal, rows);
+                let anchor = if select { s.anchor } else { head };
+                Selection {
+                    anchor,
+                    head,
+                    goal: Some(goal),
+                }
+            })
+            .collect();
+        self.set_selections(all, selections.primary_index())
+    }
+
+    /// A page of `rows` rows up (negative) or down, as tall as that many
+    /// rows of a line's height: the layout counts taller rows and blocks.
+    fn page(&mut self, select: bool, rows: isize) -> Outcome {
+        let selections = self.selections.clone();
+        let all = selections
+            .all()
+            .iter()
+            .map(|&s| {
+                let (row, _) = self.layout.locate(self.buffer.clip(s.head));
+                let by = self.layout.paged(row, rows) - row as isize;
+                let (head, goal) = movement::vertical(self.buffer, self.layout, s.head, s.goal, by);
                 let anchor = if select { s.anchor } else { head };
                 Selection {
                     anchor,

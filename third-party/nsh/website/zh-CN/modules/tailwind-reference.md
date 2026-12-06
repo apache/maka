@@ -115,7 +115,7 @@ view()
 | `hidden` | `display: "none"` |
 | `relative`、`absolute` | `position` |
 | `static` | `position: "static"`：留在文档流中，忽略其偏移；绝对定位后代以最近的非 static 祖先为包含块 |
-| `sticky` | `position: "sticky"`：留在文档流中，父视图可见时按 `top`（水平滚动视图中为 `left`）吸附在外层滚动视图中 |
+| `sticky` | `position: "sticky"`：留在文档流中，父视图可见时按 `top`（水平滚动视图中为 `left`）吸附在外层滚动视图中，或按 `bottom`（`right`）在正常位置越过视口末端时停在视口末端 |
 | `fixed` | `position: "fixed"`：元素在其根视图（窗口或所在模态框）的范围内布局，位于该根视图的子元素之上，周围内容滚动时保持不动 |
 | `inset-<n>`、`inset-x-<n>`、`inset-y-<n>` | `top` / `right` / `bottom` / `left` |
 | `top-<n>`、`right-<n>`、`bottom-<n>`、`left-<n>` | 对应的偏移 |
@@ -236,6 +236,7 @@ view()
 | `leading-[<number>]` | `lineHeight`，字号的倍数（`leading-[1.5]`），子元素继承该倍数；`em` 和 `%` 先按当前字号计算为长度，再继承该长度 |
 | `tracking-tighter`（-0.05em）、`tracking-tight`（-0.025em）、`tracking-normal`（0）、`tracking-wide`（0.025em）、`tracking-wider`（0.05em）、`tracking-widest`（0.1em） | 相对字号的 `letterSpacing` |
 | `tracking-[<value>]` | `letterSpacing`：`tracking-[0.2em]`、`tracking-[1px]` |
+| `indent-<n>`、`indent-[<length>]` | `textIndent`，单位为点（`indent-4` = 16），即每个段落第一行缩进的距离；`indent-[2em]` 相对字号；负值按 0 处理（没有 `-indent-*`） |
 
 ### 对齐、大小写与换行
 

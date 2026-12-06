@@ -113,8 +113,8 @@ nsh add --path ../nsh-omarchy                                   # 本地目录�
 NSH 为应用用到的每个 nshm（包括 nshm 自己依赖的 nshm）解析出一个版本：所有要求都接受的最新版本。解析结果锁定在 `nsh.json` 旁的 `nsh.lock`（两者都随应用提交），所有命令都用锁定的版本构建，所以在你改动之前，应用在每台机器上构建出的都一样：
 
 ```sh
-nsh upgrade                # 把每个 nshm 升级到其要求接受的最新版本
-nsh upgrade nsh-omarchy    # 只升级这一个
+nsh update                 # 把每个 nshm 更新到其要求接受的最新版本（nsh-extra 提到当前 nsh 的版本）
+nsh update nsh-omarchy     # 只更新这一个
 nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移除
 ```
 
@@ -122,7 +122,7 @@ nsh remove nsh-omarchy     # 从 nsh.json、nsh.lock 和应用的 crate 中移�
 
 应用有自己的 crate 时，Rust nshm 还会加入该 crate 的 `[dependencies]`，应用的 Rust 代码可以直接使用。只要应用的 nshm 里有 Rust nshm，nsh 就会像对带 crate 的应用一样用它构建宿主，因此开发机和 CI 需要 Rust 工具链（[用 Rust 开发](./rust.md)）。nshm 全是 TSX 的应用只需 `nsh` 即可构建。
 
-Rust 只来自 nshm 的应用，宿主用运行它的那个 nsh 构建：正式版用 crates.io 上它那个版本的 crate，nightly 用它自己那个提交的 crate，在源码目录里构建的 `nsh` 用该目录里的 crate。`nsh-extra` 与 nsh 一起发布，所以按版本要求依赖它的应用拿到的就是同一个 nsh 的 `nsh-extra`（有自己 crate 的应用，则是该 crate 所用 nsh 的那一份），并记录在 `nsh.lock` 中。nsh 的版本不满足版本要求时会报错，并同时指出两者。写了 `"path"`、`"github"` 或 `"git"` 的条目按原样使用。
+Rust 只来自 nshm 的应用，宿主用运行它的那个 nsh 构建：正式版用 crates.io 上它那个版本的 crate，nightly 用它自己那个提交的 crate，在源码目录里构建的 `nsh` 用该目录里的 crate。`nsh-extra` 与 nsh 一起发布，所以按版本要求依赖它的应用拿到的就是同一个 nsh 的 `nsh-extra`（有自己 crate 的应用，则是该 crate 所用 nsh 的那一份），并记录在 `nsh.lock` 中。为更早 nsh 写的要求（如 nsh 0.8 下的 `"^0.7"`）使用当前 nsh 的版本，`nsh update` 会把要求改成该版本；要求更新的 nsh 时会报错，同时指出两者，并提示用 `nsh upgrade` 升级 nsh（与 `bun upgrade` 升级 Bun 一致）。写了 `"path"`、`"github"` 或 `"git"` 的条目按原样使用。
 
 有自己 crate 的应用也可以只在 `Cargo.toml` 里依赖 Rust nshm，和依赖其他 crate 一样，来自 crates.io、Git（仓库子目录里的 crate 也可以）或本地路径。`nsh` 会在该 crate 的依赖（直接或间接）里找出 Rust nshm，像 `"dependencies"` 里的一样链接：它们的 `#[native_module]` 入口在应用启动时运行，启用该 crate 打开的 feature，`nsh run`、`nsh test` 和打包都一样，TSX 也按标识导入它们。同时列在 `"dependencies"` 里的只链接一次。
 
@@ -162,7 +162,7 @@ nsh add nsh-extra --features camera
 nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于应用自己的条目：nshm 的依赖在它被链接的地方都会链接，
 被某个已链接的 nshm 依赖的 nshm 也会链接，不论应用自己的条目怎么写。
 
-[CLI：nsh add](./cli.md#nsh-add) 介绍了每种来源写法；[nsh upgrade](./cli.md#nsh-upgrade) 和 [nsh remove](./cli.md#nsh-remove) 介绍了其他命令。
+[CLI：nsh add](./cli.md#nsh-add) 介绍了每种来源写法；[nsh update](./cli.md#nsh-update) 和 [nsh remove](./cli.md#nsh-remove) 介绍了其他命令。
 
 ## nsh-extra
 
@@ -176,6 +176,14 @@ nshm（TSX nshm 在每个 target 上都是 bundle 的一部分），也只用于
 | `push` | `Push` | 在 iOS 上接收任意推送服务发来的远程通知，在 Android 上通过该服务的绑定接收 |
 | `share` | `Share` | 在 iOS、Android、macOS 和 Web 上把文本、链接或本地文件交给系统的分享面板 |
 | `speech` | `Speech` | 在 macOS、iOS、Android、Windows 和 Web 上把用户说的话随说随转成文字 |
+
+### Camera
+
+`Camera` 用系统相机拍一张照片：iOS 全屏显示系统相机，Android 启动相机应用。
+
+```sh
+nsh add nsh-extra --features camera
+```
 
 ```tsx
 import { Camera } from "nsh-extra";
@@ -639,7 +647,7 @@ const result = JSON.parse(await DiskTree.request("/scan", JSON.stringify({ path 
 
 ### Rust nshm
 
-Rust nshm 是普通的 Cargo 库，根部有 `#[native_module("<标识>")]` 入口，与应用自己的 crate 相同：标识就是 TSX 导入它的名字，函数注册它导出的内容（[用 TSX 扩展 Rust 应用](./rust.md#用-tsx-扩展-rust-应用)）。一个小例子：
+Rust nshm 是普通的 Cargo 库，根部有 `#[native_module("<标识>")]` 入口，与应用自己的 crate 相同：标识就是 TSX 导入它的名字，函数注册它导出的内容（[用 TSX 扩展 Rust 应用](./rust.md#用-tsx-扩展-rust-应用)）；TSX 应用的 Web 运行时只链接它导入的组件（[只链接应用导入的组件](./rust.md#只链接应用导入的组件)）。一个小例子：
 
 ```toml
 # Cargo.toml
@@ -709,6 +717,7 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `ios.infoPlist` | iOS 应用 `Info.plist` 的键，与 `nsh.json` 的 `ios.infoPlist` 相同 |
 | `ios.infoPlistStrings` | 这些键在其他语言下的文字，按语言给出，与 `nsh.json` 的 `ios.infoPlistStrings` 相同（[打包](./packaging.md#其他语言的-infoplist-文字)） |
 | `ios.entitlements` | iOS 应用的 entitlements |
+| `ios.linkerArgs` | 链接 iOS 应用二进制时使用的链接器参数，每一项都是独立的一项：静态框架的 category 需要 `-ObjC`，Swift 代码的运行时用 `-Wl,-rpath,/usr/lib/swift`，`-force_load` 后跟归档文件作为下一项 |
 | `macos.infoPlist` | macOS 应用 `Info.plist` 的键，与 `nsh.json` 的 `macos.infoPlist` 相同 |
 | `macos.infoPlistStrings` | 这些键在其他语言下的文字，与 `ios.infoPlistStrings` 相同 |
 | `macos.entitlements` | macOS 应用的 entitlements |
@@ -716,6 +725,14 @@ libraries = ["android/libs/scanner-glue.jar"]
 | `android.queries` | manifest `<queries>` 里的 `<intent>`、`<package>`、`<provider>` 元素 |
 | `android.application` | `<application>` 里的 `<service>`、`<receiver>`、`<provider>`、`<activity>`、`<meta-data>` 元素；`${applicationId}` 是应用的包名，其他占位符取应用的 `android.manifestPlaceholders` |
 | `android.libraries` | Java 库：jar、Android 库（`.aar`）和 dex 文件，路径相对于 crate 的 `Cargo.toml`，打包方式与 `nsh.json` 的 `android.libraries` 相同（[Java 代码](./packaging.md#java-代码)） |
+
+```toml
+[package.metadata.nsh.ios]
+# 静态框架的 category 能加载，它的 Swift 代码能找到运行时。
+linkerArgs = ["-ObjC", "-Wl,-rpath,/usr/lib/swift"]
+```
+
+每一项是链接器的一个参数，而不是 `rustc` 的参数（`-ObjC`、`-Wl,-rpath,/usr/lib/swift`）。crate 依赖的框架不靠它：在 `build.rs` 里写 `cargo:rustc-link-lib=framework=<名称>`，Cargo 已经会把它带到应用的二进制，这个键是给前者表达不了的参数用的。这些参数按 crate 被读取的顺序合入应用 iOS 二进制，每个 crate 的条目挨在一起，`-force_load` 后面紧跟它要加载的归档文件；为应用构建的开发宿主也会带上，所以 `nsh run` 和 `nsh test` 不需要额外配置。
 
 crate 不能设置 `android.manifestPlaceholders`，设置了会报错：占位符的值（例如某个服务的 key）属于应用，写在应用的 `nsh.json` 里。
 两个 crate 带了同一个 Android 库的不同版本时，用应用在自己的 `android.libraries` 里列出的那个版本。两个库定义了同名资源时，
@@ -824,4 +841,4 @@ nshm 可以提供自己的 target，例如 NSH 不构建的平台：在 `nsh.jso
 
 ## 安全
 
-nshm 的构建脚本和过程宏会在应用构建时执行，它的代码（无论 TSX 还是 Rust）以应用的权限运行。应用依赖图里的任何 crate 还能通过 `[package.metadata.nsh]` 给打包的应用加系统权限、清单组件、Java 库和 Android 库（连同其中的原生代码）以及 entitlements。请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。
+nshm 的构建脚本和过程宏会在应用构建时执行，它的代码（无论 TSX 还是 Rust）以应用的权限运行。应用依赖图里的任何 crate 还能通过 `[package.metadata.nsh]` 给打包的应用加系统权限、清单组件、Java 库和 Android 库（连同其中的原生代码）、entitlements 以及链接器参数。请像审查应用自己的代码一样审查它的源码和 `nsh.lock` 的变更。

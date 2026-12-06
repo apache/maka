@@ -24,6 +24,7 @@ const files: TreeItem[] = [
   },
   { id: "docs", label: "docs", disabled: true, children: [{ id: "docs/guide.md", label: "guide.md" }] },
   { id: "README.md", label: "README.md" },
+  { id: "lazy", label: "lazy", expandable: true },
 ];
 
 const notes: TreeItem[] = [

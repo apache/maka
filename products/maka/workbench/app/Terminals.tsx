@@ -19,19 +19,21 @@
 
 import { tr } from './locale';
 import { computed, inputAction, List, Scroll, signal, Text, View } from 'nsh';
-import { Button } from 'nsh/base';
 import type { ResourceUpdate } from '../../../../packages/plugin-sdk/src/index.js';
 import { terminalRunning, terminalStatus, type TerminalsModel } from './terminalState';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
 import { SettingsButton } from './SettingsPage';
 import {
+  Button,
   C,
   captionTextStyle,
   codeTextStyle,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
+  quietFocusStyle,
+  radius,
+  selectedRowStyle,
   textTooltip,
 } from './ui';
 
@@ -74,9 +76,8 @@ export function PersonalTerminals(props: {
                       gap: 6,
                       alignItems: 'center',
                     }}
-                    selectedStyle={{ backgroundColor: C.cardRaised }}
-                    hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
+                    selectedStyle={selectedRowStyle()}
+                    focusStyle={quietFocusStyle()}
                   >
                     <Icon name="terminal" size={14} color={C.muted} />
                     <Text style={{ ...captionTextStyle, color: C.text }}>
@@ -187,8 +188,7 @@ export function AgentTerminals(props: {
                         alignItems: 'center',
                         gap: 6,
                       }}
-                      hoverStyle={controlHoverStyle()}
-                      focusStyle={controlFocusStyle()}
+                      focusStyle={quietFocusStyle()}
                     >
                       <Icon name={expanded() ? 'down' : 'right'} size={14} color={C.muted} />
                       <Text style={{ ...captionTextStyle, color: C.text }}>
@@ -224,13 +224,13 @@ function AgentTerminalRow(props: { entry: ResourceUpdate; open(entry: ResourceUp
       tooltip={textTooltip(title)}
       style={{
         ...controlStyle(),
+        borderRadius: radius(8),
         minHeight: 48,
         flexDirection: 'row',
         alignItems: 'center',
         gap: 8,
       }}
-      hoverStyle={controlHoverStyle()}
-      focusStyle={controlFocusStyle()}
+      focusStyle={quietFocusStyle()}
     >
       <Icon name="terminal" size={16} color={C.muted} />
       <View style={{ flex: 1, minWidth: 0, gap: 2 }}>

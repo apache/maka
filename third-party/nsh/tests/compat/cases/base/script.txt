@@ -203,6 +203,13 @@ prop id:save accessibilityState busy=true
 tap text:Saving…
 expect Saves: 2
 prop id:save accessibilityState {}
+# `expanded` and `hasPopup`: a menu's trigger whose popup the app shows
+# itself says it opens one and whether it is open, following a signal.
+prop id:actions accessibilityState expanded=false hasPopup=true
+tap text:Actions
+prop id:actions accessibilityState expanded=true hasPopup=true
+tap text:Actions
+prop id:actions accessibilityState expanded=false hasPopup=true
 covers [nsh/base] Button
 covers [props] hitSlop
 covers [props] role
@@ -214,6 +221,8 @@ covers [events] onPressUp
 covers [events] onPress
 covers [props] Button.selected
 covers [props] Button.busy
+covers [props] Button.expanded
+covers [props] Button.hasPopup
 covers [props] selectedStyle
 # base-link
 tap id:case-base-link
@@ -505,13 +514,15 @@ covers [events] NavPage.onBackPress
 covers [events] NavPage.onDismiss
 # base-nav-header-items
 tap id:case-base-nav-header-items
-# Trailing iOS bar buttons (`ios.headerRightItems`) with a menu; other
-# platforms keep showing `headerRight`. The steps check the page's own texts
-# and the fallback `headerRight`. nsh-compat does not report a screen's header
-# buttons yet (as for `headerRightSymbol`), so `ios.headerRightItems` is not
-# claimed here; the core and engine tests cover the items and their handlers.
+# iOS bar buttons at both ends (`ios.headerLeftItems`, `ios.headerRightItems`)
+# with a menu and a symbol with a title; other platforms keep showing
+# `headerLeft` / `headerRight`. The steps check the page's own texts and the
+# fallbacks. nsh-compat does not report a screen's header buttons yet (as for
+# `headerRightSymbol`), so the iOS items are not claimed here; the core and
+# engine tests cover the items and their handlers.
 expect Log: none
 expect Filter: all
+expect Fallback left
 expect Fallback right
 prop id:home title Header items
 # base-nav-stack-change
@@ -674,6 +685,7 @@ expect Markdown title
 style text:"Markdown title" fontWeight 600
 prop text:"Markdown title" role header
 expect Read the guide now.
+expect Estimates: ~1.1M 字符，~100~200 轮，旧价。
 expect First item
 expect Second item
 expect Name
@@ -701,6 +713,10 @@ style text:"First item" color #0000ffff
 expect Link: none
 tap span:the guide
 expect Link: https://example.com/guide (Command: false)
+# An item of the app's in the context menu: the text outside links
+# listens for the secondary button too, not only its links.
+expect Menu link text.
+listens id:menu-doc onContextMenu
 # A press on a task's box reports which task of the document it is and
 # the state asked for; the document stays as it was.
 expect Task: none
@@ -753,6 +769,11 @@ expect Links off: a i
 expect From HTML: Hi there
 expect Text style: textStyle red
 expect Unknown tag: <US tech> up
+# HTML block alignment read into `align`; a document's aligned blocks show.
+expect Aligned: paragraph center, heading right, paragraph center, paragraph none
+expect Centered heading
+expect Right paragraph
+expect Line breaks: one,break,two
 # A code block's annotations show in place of its code; its actions get
 # the block, its id too.
 expect Annotated code
@@ -780,6 +801,7 @@ covers [props] TextView.renderImage
 covers [events] TextView.onLinkPress
 covers [events] TextView.onCodeBlockAction
 covers [events] TextView.onImagePress
+covers [props] TextView.contextMenu
 # base-selectable-view
 tap id:case-base-selectable-view
 # One area around a text, a TextView, a label kept out and an inner
@@ -808,6 +830,10 @@ expect Own selected: none
 listens id:area onSelectionChange
 event id:area onSelectionChange text=first
 expect Area selected: first
+event id:area onSelectionChange text=first dragging=true
+expect Area selected: first (dragging)
+event id:area onSelectionChange text=first dragging=false
+expect Area selected: first
 event id:area onSelectionChange text=
 expect Area selected: nothing
 # The list items the ends are in (`anchor`, `focus`: a key and the offset
@@ -816,7 +842,9 @@ event id:area onSelectionChange text=tests anchorKey=row-b anchorOffset=10 focus
 expect Area selected: tests from row-b@10 to row-a@4
 event id:area onSelectionChange text=
 expect Area selected: nothing
-event id:own onSelectionChange text=Own
+event id:own onSelectionChange text=Own dragging=true
+expect Own selected: Own (dragging)
+event id:own onSelectionChange text=Own dragging=false
 expect Own selected: Own
 expect Own read: Own | **Own** | <p><strong>Own</strong></p>
 event id:own onSelectionChange text=
@@ -923,6 +951,7 @@ covers [props] Menu.backdropStyle
 covers [props] Menu.trigger
 covers [events] Menu.onOpenChange
 covers [props] MenuItem.closeOnSelect
+covers [props] MenuItem.destructive
 covers [events] MenuItem.onSelect
 covers [props] Submenu.trigger
 covers [props] Submenu.open
@@ -1046,6 +1075,7 @@ style parent:parent:text:DetentFooter backgroundColor #234567ff
 listens parent:text:DetentBody onPanEnd
 prop label:Resize role adjustable
 frame label:Resize 175 0 40 6
+frame id:grabber-pill 0 0 24 4
 style label:Resize backgroundColor #123456ff
 event label:Resize onAccessibilityAction actionName=increment
 expect Detent: large
@@ -1058,6 +1088,7 @@ covers [props] detent
 covers [props] grabber
 covers [props] Sheet.grabberClass
 covers [props] Sheet.grabberStyle
+covers [props] Sheet.grabberContent
 covers [props] Sheet.grabberAccessibilityLabel
 covers [props] Sheet.footer
 covers [props] Sheet.footerClass
@@ -1127,6 +1158,11 @@ noprop id:plain accessibilityDescription
 # A plain item stays a menuitem with no checked state.
 prop id:plain role menuitem
 prop id:plain accessibilityState {}
+# `destructive`: its `data-destructive:` classes apply, a plain item's do
+# not; it stays a menuitem for screen readers.
+style id:delete backgroundColor #444444ff
+nostyle id:plain backgroundColor
+prop id:delete role menuitem
 # Choosing a radio closes the menu (`closeOnSelect` defaults to true).
 tap text:SizeItem
 expect Sort: size
@@ -1668,6 +1704,18 @@ expect Expanded: src,src/ui
 expect Heard: expand src/ui
 expect Changes: 3
 expect tree.rs
+# An empty `expandable` item behaves as a folder: tapping expands it
+# without firing `onAction`.
+prop label:lazy accessibilityState expanded=false
+tap label:lazy
+expect Selected: lazy
+expect Expanded: src,src/ui,lazy
+expect Heard: expand lazy
+expect Changes: 4
+expect Acted: none
+prop label:lazy accessibilityState selected=true expanded=true
+tap label:lib.rs
+expect Selected: src/lib.rs
 # The ref's `focus`; with the tree's focus, the selected row shows
 # `focus:`, and stops when it leaves.
 tap id:focus
@@ -2329,6 +2377,89 @@ covers [props] accessibilityLabel
 covers [events] onChange
 covers [events] Combobox.onConfirm
 covers [events] Combobox.onQueryChange
+# base-combobox-parts
+tap id:case-base-combobox-parts
+# Open at first (`defaultOpen`); Escape or back closes it.
+expect OpenAtStart
+event label:OpenAtStart onCancel
+absent OpenAtStart
+# The app's elements beside the input, in the app's look.
+expect FoodPrefix
+expect FoodSuffix
+style label:Food backgroundColor #110000ff
+style label:Food opacity 0.6
+# The trigger opens the list, every part in the app's look: the app's
+# rows and headers.
+tap id:food
+expect Open: true triggerPress
+expect Life: open
+expect [Fruits]
+expect <Apple>
+style parent:scroll:label:Apple backgroundColor #00ff00ff
+style parent:scroll:label:Apple borderRadius 12
+style below:parent:scroll:label:Apple backgroundColor #000000ff
+style below:parent:scroll:label:Apple opacity 0.5
+style scroll:label:Apple backgroundColor #0000ffff
+style scroll:label:Apple opacity 0.75
+style label:Apple backgroundColor #ff00ffff
+frame label:Apple 0 0 390 30
+# Escape or back is heard, and closes it.
+event label:Apple onCancel
+expect Heard: cancel
+expect Life: closed
+absent <Apple>
+# The app opens it (`open`).
+tap text:ShowFood
+expect <Apple>
+tap below:parent:scroll:label:Apple
+expect Open: false backdropPress
+absent <Apple>
+# Without `renderGroup`, a header shows its section's title, in the
+# app's look.
+tap id:groups
+style parent:text:Fruits backgroundColor #ffff00ff
+style parent:text:Fruits opacity 0.5
+event label:Apple onCancel
+absent Fruits
+# Its own query from `defaultQuery`: nothing matches, the app's `empty`.
+tap id:search
+expect NoFood
+event text:NoFood onCancel
+absent NoFood
+# `cleanable`: a press clears the value.
+prop label:ClearOwn role button
+frame label:ClearOwn 154 0 20 20
+tap label:ClearOwn
+expect Own: 0
+covers [props] Combobox.open
+covers [props] Combobox.defaultOpen
+covers [props] Combobox.popupClass
+covers [props] Combobox.popupStyle
+covers [props] Combobox.backdropClass
+covers [props] Combobox.backdropStyle
+covers [props] Combobox.listClass
+covers [props] Combobox.listStyle
+covers [props] Combobox.itemClass
+covers [props] Combobox.itemStyle
+covers [props] Combobox.groupClass
+covers [props] Combobox.groupStyle
+covers [props] Combobox.inputClass
+covers [props] Combobox.inputStyle
+covers [props] Combobox.prefix
+covers [props] Combobox.suffix
+covers [props] Combobox.renderItem
+covers [props] Combobox.renderGroup
+covers [props] Combobox.defaultQuery
+covers [props] Combobox.empty
+covers [props] Combobox.cleanable
+covers [props] Combobox.clearButton
+covers [props] Combobox.clearButtonClass
+covers [props] Combobox.clearButtonStyle
+covers [props] Combobox.clearButtonAccessibilityLabel
+covers [events] Combobox.onOpenChange
+covers [events] Combobox.onOpen
+covers [events] Combobox.onClose
+covers [events] Combobox.onCancel
 # base-command
 tap id:case-base-command
 # The app's header, search bar (its prefix beside the field) and footer;
@@ -2412,6 +2543,37 @@ covers [props] accessibilityLabel
 covers [events] Command.onSelect
 covers [events] Command.onHighlightChange
 covers [events] Command.onQueryChange
+# base-command-parts
+tap id:case-base-command-parts
+# The search bar, its field and the app's slot after it.
+expect PartSuffix
+style parent:label:SearchParts backgroundColor #110000ff
+frame parent:label:SearchParts 0 0 390 50
+style label:SearchParts backgroundColor #220000ff
+# The list, a row and a section's header.
+style scroll:label:Alpha backgroundColor #330000ff
+style label:Alpha backgroundColor #440000ff
+style parent:text:Second backgroundColor #550000ff
+frame parent:text:Second 0 0 390 22
+frame label:SearchParts 0 0 200 50
+# The line between two sections, before the second's header: its row
+# holds the app's 3-point rule with the app's 2-point margins around it.
+frame below:parent:parent:text:Second 0 39 390 7
+# Without a search field, neither the field nor its slot.
+expect Epsilon
+absent HiddenSuffix
+covers [props] Command.searchBarClass
+covers [props] Command.searchBarStyle
+covers [props] Command.searchStyle
+covers [props] Command.searchSuffix
+covers [props] Command.listStyle
+covers [props] Command.itemStyle
+covers [props] Command.groupClass
+covers [props] Command.groupStyle
+covers [props] Command.searchClass
+covers [props] Command.separatorClass
+covers [props] Command.separatorStyle
+covers [props] Command.searchable
 # base-emoji-picker
 tap id:case-base-emoji-picker
 # The app's header, search bar (its prefix beside the field) and footer;
@@ -2491,6 +2653,35 @@ covers [events] EmojiPicker.onSelect
 covers [events] EmojiPicker.onHighlightChange
 covers [events] EmojiPicker.onQueryChange
 covers [events] EmojiPicker.onGroupChange
+# base-emoji-picker-parts
+tap id:case-base-emoji-picker-parts
+# The search bar, its field and the app's slot after it.
+expect PartSuffix
+style parent:label:SearchParts backgroundColor #110000ff
+frame parent:label:SearchParts 0 0 390 50
+style label:SearchParts backgroundColor #220000ff
+frame label:SearchParts 0 0 200 50
+# The list, a row of cells, a cell and a group's header.
+style scroll:label:"grinning face" backgroundColor #330000ff
+style parent:label:"grinning face" backgroundColor #440000ff
+frame parent:label:"grinning face" 0 0 390 36
+style label:"grinning face" backgroundColor #550000ff
+style parent:text:Smileys backgroundColor #660000ff
+frame parent:text:Smileys 0 0 390 22
+# The field's own query starts from `defaultQuery`, and filters.
+prop label:SearchOwn value xiaoku
+covers [props] EmojiPicker.searchBarClass
+covers [props] EmojiPicker.searchBarStyle
+covers [props] EmojiPicker.searchStyle
+covers [props] EmojiPicker.searchClass
+covers [props] EmojiPicker.searchSuffix
+covers [props] EmojiPicker.listStyle
+covers [props] EmojiPicker.rowClass
+covers [props] EmojiPicker.rowStyle
+covers [props] EmojiPicker.itemStyle
+covers [props] EmojiPicker.groupClass
+covers [props] EmojiPicker.groupStyle
+covers [props] EmojiPicker.defaultQuery
 # base-scrollbar
 tap id:case-base-scrollbar
 # Always shown, where the app places its track; a press in its middle
@@ -2737,6 +2928,82 @@ covers [props] DatePicker.header
 covers [props] DatePicker.footer
 covers [props] DatePicker.open
 
+# base-date-picker-parts
+tap id:case-base-date-picker-parts
+# Open at first (`defaultOpen`), heard as it opens (`onOpen`).
+expect Life: open
+expect PartsTime
+expect LaunchDay
+expect S09
+# The sheet and its backdrop, each in the app's look.
+style parent:parent:parent:label:Launch backgroundColor #060606ff
+style parent:parent:parent:label:Launch opacity 0.95
+style below:parent:parent:parent:label:Launch backgroundColor #050505ff
+style below:parent:parent:parent:label:Launch opacity 0.4
+# The presets' column, a preset and its description.
+style parent:label:Launch backgroundColor #020202ff
+style label:Launch backgroundColor #030303ff
+style text:LaunchDay backgroundColor #040404ff
+# The calendar and its parts: header, body, month, row.
+style parent:parent:label:PartsPrev backgroundColor #070707ff
+style parent:parent:label:PartsPrev opacity 0.85
+style parent:label:PartsPrev backgroundColor #080808ff
+style parent:label:PartsPrev opacity 0.75
+style parent:parent:parent:label:2026-10-12 backgroundColor #090909ff
+style parent:parent:parent:label:2026-10-12 opacity 0.65
+style parent:parent:label:2026-10-12 backgroundColor #0a0a0aff
+style parent:parent:label:2026-10-12 opacity 0.55
+style parent:label:2026-10-12 backgroundColor #0b0b0bff
+style parent:label:2026-10-12 opacity 0.45
+# The time's row, its field, a segment and `:`.
+style parent:parent:text:":" backgroundColor #0c0c0cff
+style parent:parent:text:":" opacity 0.35
+style parent:text:":" backgroundColor #0d0d0dff
+style parent:text:":" opacity 0.25
+style parent:parent:parent:text:S09 backgroundColor #0e0e0eff
+style text:":" backgroundColor #0f0f0fff
+style text:":" opacity 0.15
+# Escape or back is heard (`onCancel`); the sheet closes (`onClose`).
+event label:Launch onCancel
+absent PartsTime
+expect Life: open, cancel, close
+# The clear button, in the app's look, while there is a value.
+style label:ClearParts backgroundColor #010101ff
+# A day picked without a value takes the app's time (`defaultTime`).
+tap id:alarm
+tap text:Day15
+expect Alarm: T08:15
+covers [props] DatePicker.defaultOpen
+covers [props] DatePicker.defaultTime
+covers [props] DatePicker.popupClass
+covers [props] DatePicker.popupStyle
+covers [props] DatePicker.backdropClass
+covers [props] DatePicker.backdropStyle
+covers [props] DatePicker.presetsClass
+covers [props] DatePicker.presetClass
+covers [props] DatePicker.presetDescriptionClass
+covers [props] DatePicker.calendarClass
+covers [props] DatePicker.calendarStyle
+covers [props] DatePicker.headerClass
+covers [props] DatePicker.headerStyle
+covers [props] DatePicker.bodyClass
+covers [props] DatePicker.bodyStyle
+covers [props] DatePicker.monthClass
+covers [props] DatePicker.monthStyle
+covers [props] DatePicker.rowClass
+covers [props] DatePicker.rowStyle
+covers [props] DatePicker.timeClass
+covers [props] DatePicker.timeStyle
+covers [props] DatePicker.timeFieldClass
+covers [props] DatePicker.timeFieldStyle
+covers [props] DatePicker.segmentClass
+covers [props] DatePicker.separatorClass
+covers [props] DatePicker.separatorStyle
+covers [props] DatePicker.clearButtonClass
+covers [events] DatePicker.onOpen
+covers [events] DatePicker.onCancel
+covers [events] DatePicker.onClose
+
 # base-calendar
 tap id:case-base-calendar
 # The app's range, every day of it selected for screen readers.
@@ -2769,6 +3036,87 @@ covers [props] value
 covers [events] Calendar.onChangeStart
 covers [events] onChange
 
+# base-calendar-parts
+tap id:case-base-calendar-parts
+expect D2026-10-05
+expect D2026-11-30
+expect W1
+expect previous:0
+expect next:0
+# Two months: November's last Monday is only in the second.
+# The weeks start on Monday: October's grid opens on Monday 28 September.
+expect D2026-09-28
+absent D2026-09-27
+# The weekends take no press; the weekdays do.
+prop label:2026-10-10 accessibilityState disabled=true
+prop label:2026-10-12 accessibilityState {}
+# The arrows say what the app calls them.
+prop label:Earlier accessibilityLabel Earlier
+prop label:Later accessibilityLabel Later
+# Each part with its class and inline style: item, row, month, body, header.
+style label:2026-10-12 backgroundColor #550000ff
+style label:2026-10-12 opacity 0.5
+style parent:label:2026-10-12 backgroundColor #440000ff
+style parent:label:2026-10-12 opacity 0.6
+style parent:parent:label:2026-10-12 backgroundColor #330000ff
+style parent:parent:label:2026-10-12 opacity 0.7
+style parent:parent:parent:label:2026-10-12 backgroundColor #220000ff
+style parent:parent:parent:label:2026-10-12 opacity 0.8
+style parent:label:Earlier backgroundColor #110000ff
+style parent:label:Earlier opacity 0.9
+covers [props] Calendar.numberOfMonths
+covers [props] Calendar.firstDayOfWeek
+covers [props] Calendar.disabledMatcher
+covers [props] Calendar.previousAccessibilityLabel
+covers [props] Calendar.nextAccessibilityLabel
+covers [props] Calendar.headerClass
+covers [props] Calendar.headerStyle
+covers [props] Calendar.bodyClass
+covers [props] Calendar.bodyStyle
+covers [props] Calendar.monthClass
+covers [props] Calendar.monthStyle
+covers [props] Calendar.rowClass
+covers [props] Calendar.rowStyle
+covers [props] Calendar.itemClass
+covers [props] Calendar.itemStyle
+covers [props] Calendar.renderItem
+# base-plot-paint
+tap id:case-base-plot-paint
+# The line's own rows at its own fields, a step after each point.
+drawing id:paint-line moveTo 0 80
+drawing id:paint-line lineTo 100 80
+drawing id:paint-line lineTo 100 20
+# Its rows' category through the plot's colorScale.
+drawing id:paint-line strokeStyle #ff0000ff
+# The area: straight from its first row to its second, down to the axis.
+drawing id:paint-area lineTo 100 20
+drawing id:paint-area fillStyle #ff0000ff
+# The arc between its angles (from 12 o'clock) and radii, about the
+# plot's middle.
+drawing id:paint-arc arc 50 50 40 -1.571 0
+drawing id:paint-arc arc 50 50 10 0 -1.571 true
+covers [props] Line.data
+covers [props] Line.x
+covers [props] Line.y
+covers [props] Line.curve
+covers [props] Line.color
+covers [props] Area.data
+covers [props] Area.x
+covers [props] Area.y1
+covers [props] Area.curve
+covers [props] Area.color
+covers [props] Arc.startAngle
+covers [props] Arc.endAngle
+covers [props] Arc.innerRadius
+covers [props] Arc.outerRadius
+drawing id:paint-bar fillStyle #00ffffff
+drawing id:paint-bar roundRect 0 60 50 40 3 3 3 3
+covers [props] Bar.cornerRadii
+covers [props] Bar.backgroundStyle
+drawing id:paint-pie fillStyle #ff0000ff
+drawing id:paint-pie arc 50 50 50 -1.471 1.471
+covers [props] Pie.color
+covers [props] Pie.padAngle
 # base-select
 tap id:case-base-select
 # Open at first (`defaultOpen`); Escape or back closes it.
@@ -4352,11 +4700,11 @@ expect alpha
 # level 2 folds the inner block alone.
 # The gutter's strip of decorations' marks is `gutterDecorationsWidth`
 # wide, before the line numbers and the fold markers: the gutter is
-# 12 + 4 + 15 + 20 + 4 wide.
-frame below:parent:parent:parent:parent:span:c(); 0 0 55 200
-# Its vertical scroll view (below the layer drawn over it) keeps its bar
+# 12 + 4 + 15 + 20 + 4 wide, before the text's horizontal scroll view.
+frame below:scroll:span:c(); 0 0 55 200
+# Its vertical scroll view, around the horizontal one, keeps its bar
 # within `scrollbarInset`.
-prop below:parent:parent:parent:parent:parent:parent:span:c(); scrollbarInset top=6 right=2 bottom=6
+prop scroll:scroll:span:c(); scrollbarInset top=6 right=2 bottom=6
 tap id:fold-level
 expect Folded: 1-2
 # Folding the outer block recursively keeps the inner one folded, so
@@ -4449,6 +4797,9 @@ covers [events] Editor.onSearchChange
 covers [events] Editor.onFindWithSelection
 covers [props] Editor.minRows
 covers [props] Editor.maxRows
+covers [props] Editor.softWrap
+covers [props] Editor.scrollBeyondLastLine
+covers [props] Editor.classes
 covers [props] Editor.showWhitespaces
 covers [props] Editor.foldRanges
 covers [events] Editor.onFoldChange
@@ -4473,6 +4824,66 @@ expect end
 tap id:measure
 expect Rows: 40 20 40
 covers [props] Editor.decorations
+
+# base-editor-blocks
+tap id:case-base-editor-blocks
+# Each block holds what `renderBlock` rendered for it.
+expect Block photo 60
+expect Block note 30
+# The content holds the three rows of 20 and the blocks' room.
+expect Content: 300x150
+# A press on a block's content is its own: the caret does not move.
+tap id:block-photo
+expect Pressed: 1
+expect Caret: none
+# The second line is below the block under the first, the third below
+# the block above it.
+tap id:measure
+expect Rows: 80 130
+covers [props] Editor.blocks
+covers [props] Editor.renderBlock
+
+# base-editor-props
+tap id:case-base-editor-props
+# The first editor's text is in the app's font, its rows the app's
+# height, and it has no gutter: no line numbers, nothing folds.
+expect fn main() {
+style text:"fn main() {" fontFamily Courier
+style text:"fn main() {" fontSize 16
+tap id:measure
+expect Read: caret 24 folds 0
+absent 3
+# The second editor's line numbers report the line pressed.
+tap text:2
+expect Numbered: 1
+# Without auto close a bracket stays alone; without auto indent a new
+# line after it starts at the left.
+event label:Plain onFocus
+type label:Plain {
+expect Plain: "{"
+key enter
+expect Plain: "{\n"
+# Tab indents two columns, or with a tab.
+event label:Indent onFocus
+key tab
+expect Indented: "  "
+event label:Tabs onFocus
+key tab
+expect Tabbed: "\t"
+# Moving the caret down keeps two rows below it in view.
+tap id:surround
+expect Read: scroll 160
+covers [props] Editor.fontFamily
+covers [props] Editor.fontSize
+covers [props] Editor.lineHeight
+covers [props] Editor.lineNumbers
+covers [props] Editor.folding
+covers [events] Editor.onLineNumberPress
+covers [props] Editor.autoClose
+covers [props] Editor.autoIndent
+covers [props] Editor.tabSize
+covers [props] Editor.hardTabs
+covers [props] Editor.cursorSurroundingLines
 
 # base-diff
 tap id:case-base-diff
@@ -4516,7 +4927,7 @@ absent alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi 
 # number; the app's add control shows at the selection's end.
 tap text:42
 expect Selection: new 0-0
-expect Pressed: new 0
+expect Pressed: new 0 #42
 expect Add new 0-0
 # The ref clears and sets the selection (to the side's lines) and reads
 # its text.
@@ -4558,6 +4969,10 @@ expect Scrolled: 0 470 390x600 390x100
 tap id:read-offset
 expect Offset: 0 470
 expect line TWENTY-FIVE
+# `ignoreWhitespace` compares lines without their whitespace: a line that
+# changed only there counts no change.
+tap id:whitespace
+expect Whitespace: 0 0 0
 covers [props] DiffView.softWrap
 covers [props] DiffView.annotations
 covers [props] DiffView.renderAnnotation
@@ -4569,6 +4984,7 @@ covers [props] DiffView.oldValue
 covers [props] DiffView.newValue
 covers [props] DiffView.patch
 covers [props] DiffView.contextLines
+covers [props] DiffView.ignoreWhitespace
 covers [props] DiffView.renderSeparator
 covers [props] DiffView.renderHunkActions
 covers [props] DiffView.renderFileHeader
@@ -4636,6 +5052,82 @@ covers [props] DataTable.sort
 covers [props] DataTable.renderCell
 covers [events] DataTable.onSortChange
 covers [events] DataTable.onVisibleRowsChange
+
+# base-data-table-props
+tap id:case-base-data-table-props
+# Group labels above the titles, the titles drawn by the app.
+expect Fruit
+expect H:name:Name
+expect H:qty:Qty
+# Cells in the app's font.
+style text:apple fontSize 18
+# The selection the app set is the table's, not reported as the user's.
+tap id:read
+expect Read: row 1
+expect Selected: none
+# Columns do not select: a press of a title leaves the selection.
+tap text:H:qty:Qty
+expect Selected: none
+tap id:read
+expect Read: row 1
+# The root takes its class and style; the first row its own class, the
+# second (odd) the striped part's.
+style label:"Props table" backgroundColor #330000ff
+style label:"Props table" opacity 0.9
+style parent:parent:text:apple backgroundColor #220000ff
+style parent:parent:text:fig backgroundColor #110000ff
+# A table with no rows shows the app's view; a loading one its loading
+# view, and asks for no more rows while it loads; one with more rows within
+# the threshold asks once.
+expect No fruit
+expect Fetching fruit
+expect More: 1
+covers [props] DataTable.groups
+covers [props] DataTable.renderHeaderCell
+covers [props] DataTable.fontSize
+covers [props] DataTable.selection
+covers [props] DataTable.classes
+covers [props] DataTable.styles
+covers [props] DataTable.rowClasses
+covers [props] DataTable.stripe
+covers [props] DataTable.empty
+covers [props] DataTable.loading
+covers [props] DataTable.loadingView
+covers [props] DataTable.hasMore
+
+# base-data-table-rows
+tap id:case-base-data-table-rows
+# Rows and titles of the app's heights, cells in its font.
+expect apple
+frame parent:parent:text:apple 0 0 120 40
+frame parent:parent:text:fig 0 40 120 40
+frame parent:text:Name 0 0 120 50
+style text:apple fontFamily Menlo
+# The columns in view are reported.
+expect Columns: 0-1
+# Rows do not select: a press of a row leaves the selection empty.
+tap text:fig
+expect Selected: none
+# A drag of a column's edge sets its width, reported with its key.
+touch start id:resize:name 0 5
+touch move 30 5
+touch end 30 5
+expect Width: name 150
+# Row numbers at the left select their row; the arrow keys stop at the ends.
+tap text:1
+expect Keyed: row 0
+key down
+expect Keyed: row 1
+key up
+expect Keyed: row 0
+key up
+expect Keyed: row 0
+covers [props] DataTable.rowHeight
+covers [props] DataTable.headerHeight
+covers [props] DataTable.fontFamily
+covers [props] DataTable.rowHeader
+covers [events] DataTable.onVisibleColumnsChange
+covers [events] DataTable.onColumnResize
 
 # base-data-table-activate
 tap id:case-base-data-table-activate
@@ -4925,6 +5417,8 @@ event label:ReadonlyNotes onCompositionChange composing=false text=""
 expect Heard: 2
 expect Doc: Notes
 covers [events] RichEditor.onReadonlyInput
+covers [props] RichEditor.editable
+covers [props] RichEditor.editor
 
 # base-rich-editor-accessory
 tap id:case-base-rich-editor-accessory
@@ -5116,6 +5610,47 @@ covers [events] Terminal.onData
 covers [events] Terminal.onResize
 covers [events] Terminal.onTitleChange
 
+# base-terminal-props
+tap id:case-base-terminal-props
+# What the keyboard composes reaches the program as it changes.
+event label:"Live shell" onCompositionChange composing=true text=h
+event label:"Live shell" onChange text=h
+expect Live [h]
+# A program's bell is reported.
+tap id:term-fill
+expect Bells 1
+# Two lines scrolled off the top are kept: the screen's 6 rows and 2.
+tap id:term-read
+expect Kept 8 l3
+covers [props] Terminal.sendComposing
+covers [events] Terminal.onBell
+covers [props] Terminal.scrollback
+
+# base-diff-props
+tap id:case-base-diff-props
+expect Stats +1 -1 1
+# Classic signs, in the app's class and style; no line numbers.
+expect +
+style text:+ color #00ff00ff
+style text:− opacity 0.5
+absent 2
+# The added line's row in the app's row height.
+frame id:diff-line:new:2 0 0 22 30
+expect PadContent 126
+expect PadHunk 0@54
+# Tapping code with selectLineOnPress selects the line and emits onLineNumberPress.
+tap text:B
+expect CodePressed new 1 #2
+expect CodeSelection new 1-1
+covers [events] DiffView.onStatsChange
+covers [props] DiffView.indicators
+covers [props] DiffView.classes
+covers [props] DiffView.styles
+covers [props] DiffView.lineNumbers
+covers [props] DiffView.lineHeight
+covers [props] contentInset
+covers [props] DiffView.selectLineOnPress
+
 # base-rich-editor-content-size
 # The extent excludes the viewport's minimum height and follows width.
 tap id:case-base-rich-editor-content-size
@@ -5200,3 +5735,64 @@ covers [props] accessibilityActions
 covers [props] accessibilityDescribedBy
 covers [props] importantForAccessibility
 covers [events] onAccessibilityAction
+
+# base-host-props
+# A component's host takes `focusable`, as a view does.
+tap id:case-base-host-props
+prop id:focus-skipped focusable false
+prop id:focus-switch focusable false
+# The app's value for screen readers wins over the component's own, which
+# comes back once the app clears it.
+prop id:steps accessibilityValue text=Step 2 of 5
+tap id:unstep
+prop id:steps accessibilityValue min=0 max=100 now=40
+
+# base-field-described-by
+tap id:case-base-field-described-by
+# The help line is read after each control's name, on the element that
+# takes the focus: the switch, each radio of the group, both thumbs, the
+# triggers and the fields' inputs.
+prop label:Alerts accessibilityDescription Required for checkout.
+prop id:free accessibilityDescription Required for checkout.
+prop id:plus accessibilityDescription Required for checkout.
+prop label:Low accessibilityDescription Required for checkout.
+prop label:High accessibilityDescription Required for checkout.
+prop label:Food accessibilityDescription Required for checkout.
+prop label:Amount accessibilityDescription Required for checkout.
+prop label:Code accessibilityDescription Required for checkout.
+prop label:Tags accessibilityDescription Required for checkout.
+prop label:Deadline accessibilityDescription Required for checkout.
+prop label:Start accessibilityDescription Required for checkout.
+prop label:Color accessibilityDescription Required for checkout.
+covers [props] accessibilityDescribedBy
+# base-calendar-years
+tap id:case-base-calendar-years
+expect D2026-10-05
+# The year view pages through `yearRange`: 2020 to 2029, the end left out.
+tap text:yearToggle:2026
+expect year:2020
+expect year:2029
+absent year:2019
+absent year:2030
+covers [props] Calendar.yearRange
+# base-time-field-parts
+tap id:case-base-time-field-parts
+# Down to the second on a twelve-hour clock, each segment the app's.
+expect Clock 21:05:07
+expect Shour=09
+expect Sminute=05
+expect Ssecond=07
+expect Speriod=PM
+prop label:Clock value 09:05:07 PM
+# Each segment and `:` with its class and inline style.
+style parent:parent:parent:text:Shour=09 opacity 0.7
+style parent:parent:parent:text:Shour=09 backgroundColor #a00000ff
+style text:":" backgroundColor #00a000ff
+style text:":" opacity 0.4
+covers [props] TimeField.precision
+covers [props] TimeField.hourCycle
+covers [props] TimeField.renderSegment
+covers [props] TimeField.segmentClass
+covers [props] TimeField.segmentStyle
+covers [props] TimeField.separatorClass
+covers [props] TimeField.separatorStyle

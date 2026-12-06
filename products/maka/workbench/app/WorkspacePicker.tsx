@@ -18,7 +18,8 @@
  */
 
 import {
-  actionFocusStyle,
+  Button,
+  quietActiveStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -27,10 +28,20 @@ import {
 } from './ui';
 import { createText, errorText, message, UiError } from './text';
 import { tr } from './locale';
-import { batch, cleanup, computed, effect, inputAction, signal, Text, View, List } from 'nsh';
+import {
+  batch,
+  cleanup,
+  computed,
+  effect,
+  inputAction,
+  platform,
+  signal,
+  Text,
+  View,
+  List,
+} from 'nsh';
 import { Input } from 'nsh/base';
 import type { ListRef, Signal } from 'nsh';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
 import { host as shell } from 'nsh';
@@ -48,9 +59,10 @@ import {
   compact,
   controlStyle,
   controlHoverStyle,
-  controlFocusStyle,
   controlDisabledStyle,
+  lineWidth,
   shortcut,
+  stateLayer,
 } from './ui';
 import { InlineCallout, RegionEmptyError } from './Feedback';
 import { Icon } from './Icon';
@@ -118,8 +130,8 @@ export function WorkspacePicker(props: {
   const location = signal(newLocation([]));
   const entries = () => location().entries();
   let list: ListRef | undefined;
-  let removeKeys = () => {};
-  let removeSearchKeys = () => {};
+  const cardFocused = signal(false);
+  const searchFocused = signal(false);
   const owns = (read: Location) => alive && props.current() && !managing() && location() === read;
   const matches = computed(() => {
     const needle = query().trim().toLowerCase();
@@ -292,8 +304,6 @@ export function WorkspacePicker(props: {
   cleanup(() => {
     alive = false;
     clearTimeout(refreshTimer);
-    removeKeys();
-    removeSearchKeys();
   });
   void load();
   return (
@@ -365,22 +375,22 @@ export function WorkspacePicker(props: {
               />
             </If>
           );
+          effect(() => {
+            if (!cardFocused() || managing()) return;
+            cleanup(keymap.bind('alt+up', () => back({ location: read.id }), { when: 'always' }));
+            cleanup(keymap.bind('mod+enter', () => chooseCurrent(read), { when: 'always' }));
+          });
+          effect(() => {
+            if (!searchFocused() || managing()) return;
+            cleanup(keymap.bind('up', () => move(read, -1), { when: 'always', repeat: true }));
+            cleanup(keymap.bind('down', () => move(read, 1), { when: 'always', repeat: true }));
+            cleanup(keymap.bind('enter', () => activate(read), { when: 'always' }));
+            cleanup(keymap.bind('escape', () => props.close(props.instance), { when: 'always' }));
+          });
           return (
             <View
-              ref={(node) => {
-                removeKeys();
-                const unbind = [
-                  keymap.bind('alt+up', () => back({ location: read.id }), {
-                    when: 'always',
-                    within: node,
-                  }),
-                  keymap.bind('mod+enter', () => chooseCurrent(read), {
-                    when: 'always',
-                    within: node,
-                  }),
-                ];
-                removeKeys = () => unbind.forEach((remove) => remove());
-              }}
+              onFocusIn={() => cardFocused.set(true)}
+              onFocusOut={() => cardFocused.set(false)}
               style={{
                 width: '100%',
                 maxWidth: 720,
@@ -426,8 +436,6 @@ export function WorkspacePicker(props: {
                     paddingHorizontal: 8,
                     alignItems: 'center',
                   }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="close" color={C.muted} />
@@ -442,8 +450,6 @@ export function WorkspacePicker(props: {
                   tooltip={textTooltip(() => shortcut(tr('Parent folder'), 'alt+up'))}
                   onPress={inputAction(back, { location: read.id })}
                   style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="back" color={C.secondary} />
@@ -456,8 +462,6 @@ export function WorkspacePicker(props: {
                   accessibilityLabel={tr('Workspace locations')}
                   onPress={inputAction(back, { location: read.id, roots: true })}
                   style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-                  hoverStyle={controlHoverStyle()}
-                  focusStyle={controlFocusStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name="folder" color={C.secondary} />
@@ -469,13 +473,9 @@ export function WorkspacePicker(props: {
                   <Button
                     accessibilityLabel={tr('Manage workspace locations')}
                     onPress={inputAction(() => {
-                      removeKeys();
-                      removeSearchKeys();
                       managing.set(true);
                     }, null)}
                     style={controlStyle()}
-                    hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Text style={{ color: C.accentText, fontSize: fontSizes.secondary }}>
@@ -495,8 +495,6 @@ export function WorkspacePicker(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={controlHoverStyle()}
-                    focusStyle={controlFocusStyle()}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name="folder" color={C.accentText} />
@@ -508,28 +506,9 @@ export function WorkspacePicker(props: {
               </View>
               <View style={{ paddingHorizontal: 16, paddingBottom: 12 }}>
                 <Input
-                  ref={(node) => {
-                    removeSearchKeys();
-                    const unbind = [
-                      keymap.bind('up', () => move(read, -1), {
-                        when: 'always',
-                        repeat: true,
-                        within: node,
-                      }),
-                      keymap.bind('down', () => move(read, 1), {
-                        when: 'always',
-                        repeat: true,
-                        within: node,
-                      }),
-                      keymap.bind('enter', () => activate(read), { when: 'always', within: node }),
-                      keymap.bind('escape', () => props.close(props.instance), {
-                        when: 'always',
-                        within: node,
-                      }),
-                    ];
-                    removeSearchKeys = () => unbind.forEach((remove) => remove());
-                  }}
-                  autoFocus
+                  onFocus={() => searchFocused.set(true)}
+                  onBlur={() => searchFocused.set(false)}
+                  autoFocus={platform.idiom !== 'phone' && platform.idiom !== 'pad'}
                   accessibilityLabel={tr('Search workspace folders')}
                   value={query()}
                   onChange={({ value: text }) => {
@@ -544,10 +523,13 @@ export function WorkspacePicker(props: {
                     color: C.text,
                     height: compact() ? 32 : 40,
                     backgroundColor: C.background,
+                    borderWidth: lineWidth(),
+                    borderColor: C.line,
                     borderRadius: inputBorderRadius(),
                     paddingHorizontal: 12,
                     fontSize: fontSizes.body,
                   }}
+                  focusStyle={{ borderColor: C.accent }}
                 />
               </View>
               <List
@@ -615,10 +597,9 @@ export function WorkspacePicker(props: {
                       flexDirection: 'row',
                       alignItems: 'center',
                       gap: 12,
-                      backgroundColor: isSelected(entry()) ? C.pressed : C.surface,
+                      backgroundColor: isSelected(entry()) ? stateLayer('selected') : 'transparent',
                     }}
-                    hoverStyle={{ backgroundColor: C.raised }}
-                    focusStyle={{ backgroundColor: C.raised }}
+                    focusVisibleStyle={{ backgroundColor: stateLayer('hover') }}
                     disabledStyle={controlDisabledStyle}
                   >
                     <Icon name="folder" color={C.muted} />
@@ -638,12 +619,23 @@ export function WorkspacePicker(props: {
                 style={{
                   flexDirection: 'row',
                   justifyContent: 'flex-end',
+                  alignItems: 'center',
+                  gap: 8,
                   paddingHorizontal: 16,
                   paddingVertical: 12,
                   borderTopWidth: 1,
-                  borderTopColor: C.line,
+                  borderTopColor: C.lineSoft,
                 }}
               >
+                <Button
+                  accessibilityLabel={tr('Cancel')}
+                  onPress={inputAction(props.close, props.instance)}
+                  style={controlStyle()}
+                  hoverStyle={controlHoverStyle()}
+                  activeStyle={quietActiveStyle()}
+                >
+                  <Text style={{ color: C.secondary, ...captionTextStyle }}>{tr('Cancel')}</Text>
+                </Button>
                 <Button
                   disabled={!currentDirectory(read) || !!error()}
                   accessibilityLabel={
@@ -666,13 +658,15 @@ export function WorkspacePicker(props: {
                       : undefined
                   }
                   style={{ ...controlStyle(), backgroundColor: C.action }}
-                  hoverStyle={{ backgroundColor: C.actionHover }}
-                  focusStyle={actionFocusStyle()}
-                  disabledStyle={{ ...controlDisabledStyle, backgroundColor: C.pressed }}
+                  surface="action"
+                  disabledStyle={controlDisabledStyle}
                 >
                   <Text
                     style={{
-                      color: currentDirectory(read) && !error() ? C.onAction : C.muted,
+                      color:
+                        platform.idiom === 'terminal' && (!currentDirectory(read) || !!error())
+                          ? C.muted
+                          : C.onAction,
                       ...captionTextStyle,
                       fontWeight: fontWeights.medium,
                     }}

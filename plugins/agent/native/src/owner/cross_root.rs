@@ -18,32 +18,38 @@
  */
 
 use super::{
+    attachments::sniff_mime,
     creation,
     send::{PreparedAgentSend, PreparedSend},
     *,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use futures_util::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use maka_agent_api::contract::cross_root::{
-    Action, CompletionDestination, CompletionStatus, DELIVER, DeliveryRequest, ENDPOINT, MAX_HOPS,
-    Operation, ReadOutput,
+    Action, CompletionDestination, CompletionStatus, CrossRootAttachment, DELIVER, DeliveryRequest,
+    ENDPOINT, LIST, MAX_HOPS, Operation, ReadOutput,
 };
 use maka_agent_facts::{
-    artifact::content_digest,
-    durable::{RunOwner, Terminal, UnixMillis},
+    artifact::{
+        Artifact, ArtifactKind, ArtifactSource, content_digest, normalize_name, upload_artifact_id,
+    },
+    attachment::{AttachmentKind, AttachmentRef, StorageRef},
+    durable::{RunOwner, Terminal},
     interaction::entity_id,
     message::MessageOrigin,
     read::{ReadInput, ResourceAddress},
     room::RoomAuthor,
 };
 use maka_agent_state::{
+    artifacts::{PreparedUpload, SessionScope, Upload},
     cross_root::{
-        Dispatch, Inbox, NextOutgoing, OriginalDirectDispatch, Outgoing, PendingWatches,
-        PublishCompletion, RecordDirectDispatch, SetDispatch, Watch,
+        Dispatch, Inbox, NextOutgoingPerRoot, OriginalDirectDispatch, Outgoing, PendingOutboxEntry,
+        PendingWatches, PublishCompletion, RecordDirectDispatch, SetDispatch,
+        SettleRoomRemoteCompletion, WakeRootOutbox, Watch,
     },
     queue::MessageResolution,
-    room::Post,
 };
-use maka_capabilities::call::Scope;
+use maka_capabilities::call::{Attachments, Scope, immutable_bytes};
 use maka_event_log::{
     StoreError,
     root_store::DataWriter,
@@ -52,8 +58,17 @@ use maka_event_log::{
 use maka_host_runtime::application::RootCallError;
 use maka_plugin_core::operation::RecoveryRef;
 use serde::de::DeserializeOwned;
-use std::{collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, HashSet},
+    io::Read as _,
+    time::Duration,
+};
 use uuid::Uuid;
+
+/// Matches the transport RESOURCE_WINDOW (64 MiB) so cross-Root attachment transfers
+/// stay within the native streaming window without inventing an arbitrary smaller cap.
+const CROSS_ROOT_ATTACHMENT_BUDGET: u64 = 64 * 1024 * 1024;
+const CROSS_ROOT_ATTACHMENT_SLOT: &str = "attachments";
 
 pub(super) fn validate_id(id: &str) -> Result<(), String> {
     entity_id(id).map_err(|_| format!("Invalid Root or Session ID '{id}'"))
@@ -80,6 +95,7 @@ pub(super) fn session_target(
         ResourceAddress::Session {
             session_id,
             through: None,
+            before: None,
         } => Ok((Some(qualified_root), session_id)),
         _ => Err("Root-qualified Session URI must identify a Session".into()),
     }
@@ -136,6 +152,15 @@ pub(super) struct RoomRelay {
     pub inbox: Inbox,
     pub author: RoomAuthor,
     pub hop: u8,
+    pub uploads: Vec<PreparedUpload>,
+    pub attachment_refs: Vec<AttachmentRef>,
+}
+
+#[derive(Default)]
+struct PreparedCrossRootAttachments {
+    uploads: Vec<PreparedUpload>,
+    refs: Vec<AttachmentRef>,
+    ingested_items: BTreeSet<(String, String)>,
 }
 
 impl Owner {
@@ -164,9 +189,66 @@ impl Owner {
         .map(NativeMutation::Returned)
     }
 
+    pub(super) fn peer_root_name(&self, root_id: &str) -> Option<String> {
+        self.root_router.as_ref().and_then(|router| {
+            router
+                .peers()
+                .into_iter()
+                .find(|peer| peer.root_id == root_id && !peer.name.trim().is_empty())
+                .map(|peer| peer.name)
+        })
+    }
+
+    pub(super) async fn list_remote_sessions(
+        &self,
+        mut input: SessionListInput,
+        target: String,
+    ) -> Result<SessionListOutput, String> {
+        validate_id(&target)?;
+        input.root_id = None;
+        let router = self
+            .root_router
+            .as_ref()
+            .ok_or_else(|| format!("No cross-Root route configured for '{target}'"))?;
+        let payload = serde_json::to_value(&input).map_err(|e| e.to_string())?;
+        let value = router
+            .call(&target, ENDPOINT, LIST, payload, Attachments::new(), None)
+            .await
+            .map_err(|e| e.to_string())?;
+        serde_json::from_value(value).map_err(|e| e.to_string())
+    }
+
+    pub(crate) async fn list_root_sessions(
+        self: &Arc<Self>,
+        input: SessionListInput,
+        scope: &Scope,
+        source_root: Option<&str>,
+    ) -> Result<SessionListOutput, String> {
+        self.require_root_ingress(scope, source_root)?;
+        if input.root_id.is_some() {
+            return Err("Cross-Root session listing must target this Root directly".into());
+        }
+        if matches!(input.scope, SessionToolScope::Children) {
+            let parent = input
+                .parent_session_id
+                .as_deref()
+                .ok_or("Cross-Root children listing requires parentSessionId")?;
+            validate_id(parent)?;
+            if self
+                .scoped_session(scope, parent)
+                .await?
+                .configuration
+                .incognito
+            {
+                return Err("Private Sessions cannot be listed across Roots".into());
+            }
+        }
+        self.session_list_local(input, scope, true, false).await
+    }
+
     pub(super) async fn send_remote(
         &self,
-        input: SessionSendInput,
+        mut input: SessionSendInput,
         target: String,
         request: &RecoveryRef,
         scope: &Scope,
@@ -184,6 +266,21 @@ impl Owner {
                 session_id: input.session_id,
             }));
         }
+        let mut manifests = Vec::new();
+        let mut stream_attachments = Attachments::new();
+        if !input.attachments.is_empty() {
+            let caller = scope
+                .identity
+                .agent()
+                .ok_or("Cross-Root SessionSend attachments require an Agent caller session")?;
+            let ids = std::mem::take(&mut input.attachments);
+            manifests = self
+                .prepare_caller_attachment_manifests(&caller.session_id, &ids)
+                .await?;
+            stream_attachments = self
+                .load_cross_root_attachments(&caller.session_id, &manifests, true)
+                .await?;
+        }
         let watches_completion = scope.identity.agent().is_some()
             && !matches!(input.on_complete, Some(SessionNotifyMode::None));
         let operation = Operation {
@@ -194,6 +291,7 @@ impl Owner {
             action: Action::Send {
                 input: Box::new(input),
                 caller: scope.identity.agent().cloned(),
+                attachments: manifests,
             },
         };
         let router = self.root_router.as_ref().ok_or_else(|| {
@@ -219,11 +317,296 @@ impl Owner {
                 .map_err(|e| e.to_string())?;
         }
         let value = router
-            .call(&root, ENDPOINT, DELIVER, request, Some(op_id))
+            .call(
+                &root,
+                ENDPOINT,
+                DELIVER,
+                request,
+                stream_attachments,
+                Some(op_id),
+            )
             .await
             .map_err(|e| e.to_string())?;
         let receipt = serde_json::from_value(value).map_err(|e| e.to_string())?;
         Ok(NativeMutation::Returned(receipt))
+    }
+
+    async fn prepare_caller_attachment_manifests(
+        &self,
+        caller_session_id: &str,
+        ids: &[String],
+    ) -> Result<Vec<CrossRootAttachment>, String> {
+        let mut seen = BTreeSet::new();
+        let mut total_bytes = 0u64;
+        let mut manifests = Vec::with_capacity(ids.len());
+        for (index, id) in ids.iter().enumerate() {
+            if entity_id(id).is_err() || !seen.insert(id.clone()) {
+                return Err("agent_attachments_invalid".into());
+            }
+            let published = self
+                .durable
+                .artifacts()
+                .get(
+                    SessionScope {
+                        owner: self.run_owner(),
+                        session: caller_session_id.to_owned(),
+                    },
+                    id.clone(),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+                .filter(|record| {
+                    record.artifact.source == ArtifactSource::UserUpload
+                        && record.artifact.session_id == caller_session_id
+                })
+                .ok_or("agent_attachment_unavailable")?;
+            let mime_type = published
+                .artifact
+                .mime_type
+                .clone()
+                .ok_or("agent_attachment_unavailable")?;
+            let key = format!("att_{index}");
+            let framed = published
+                .artifact
+                .size_bytes
+                .saturating_add(4)
+                .saturating_add(key.len() as u64)
+                .saturating_add(8);
+            total_bytes = total_bytes.saturating_add(framed);
+            if total_bytes > CROSS_ROOT_ATTACHMENT_BUDGET {
+                return Err("Cross-Root attachments exceed the 64 MiB transfer window".into());
+            }
+            manifests.push(CrossRootAttachment {
+                key,
+                source_artifact_id: published.artifact.id,
+                name: published.artifact.name,
+                mime_type,
+                bytes: published.artifact.size_bytes,
+                digest: published.payload.digest,
+            });
+        }
+        Ok(manifests)
+    }
+
+    async fn load_cross_root_attachments(
+        &self,
+        source_session_id: &str,
+        manifests: &[CrossRootAttachment],
+        strict: bool,
+    ) -> Result<Attachments, String> {
+        let mut bundle = Vec::new();
+        let mut remaining = CROSS_ROOT_ATTACHMENT_BUDGET;
+        for manifest in manifests {
+            let entry_overhead = 4u64
+                .saturating_add(manifest.key.len() as u64)
+                .saturating_add(8);
+            let entry_total = manifest.bytes.saturating_add(entry_overhead);
+            if entry_total > remaining {
+                if strict {
+                    return Err("Cross-Root attachments exceed the 64 MiB transfer window".into());
+                }
+                tracing::debug!(
+                    session = %source_session_id,
+                    artifact = %manifest.source_artifact_id,
+                    bytes = manifest.bytes,
+                    "Skipping cross-Root wake attachment stream above 64 MiB transfer window"
+                );
+                continue;
+            }
+            let expected_bytes = usize::try_from(manifest.bytes)
+                .map_err(|_| "Cross-Root attachment size overflow".to_owned())?;
+            let expected_digest = manifest.digest.clone();
+            let loaded = self
+                .durable
+                .artifacts()
+                .with_content(
+                    SessionScope {
+                        owner: self.run_owner(),
+                        session: source_session_id.to_owned(),
+                    },
+                    manifest.source_artifact_id.clone(),
+                    move |record, reader| -> Result<Vec<u8>, String> {
+                        if strict && record.source != ArtifactSource::UserUpload {
+                            return Err("agent_attachment_unavailable".into());
+                        }
+                        let mut buf = Vec::with_capacity(expected_bytes);
+                        reader
+                            .take(expected_bytes as u64 + 1)
+                            .read_to_end(&mut buf)
+                            .map_err(|e| e.to_string())?;
+                        if buf.len() != expected_bytes || content_digest(&buf) != expected_digest {
+                            return Err("agent_attachment_digest_mismatch".into());
+                        }
+                        Ok(buf)
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            match loaded {
+                Some(Ok(bytes)) => {
+                    let key_bytes = manifest.key.as_bytes();
+                    let key_len = u32::try_from(key_bytes.len())
+                        .map_err(|_| "Cross-Root attachment key too long".to_owned())?;
+                    remaining -= entry_total;
+                    bundle.extend_from_slice(&key_len.to_le_bytes());
+                    bundle.extend_from_slice(key_bytes);
+                    bundle.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+                    bundle.extend_from_slice(&bytes);
+                }
+                Some(Err(err)) if strict => return Err(err),
+                None if strict => return Err("agent_attachment_unavailable".into()),
+                Some(Err(err)) => {
+                    tracing::debug!(
+                        session = %source_session_id,
+                        artifact = %manifest.source_artifact_id,
+                        %err,
+                        "Skipping invalid cross-Root wake attachment stream; falling back to evidence URI"
+                    );
+                }
+                None => {
+                    tracing::debug!(
+                        session = %source_session_id,
+                        artifact = %manifest.source_artifact_id,
+                        "Cross-Root wake attachment artifact missing; falling back to evidence URI"
+                    );
+                }
+            }
+        }
+        let mut attachments = BTreeMap::new();
+        if !bundle.is_empty() {
+            attachments.insert(
+                CROSS_ROOT_ATTACHMENT_SLOT.into(),
+                immutable_bytes(CROSS_ROOT_ATTACHMENT_SLOT.into(), bundle),
+            );
+        }
+        Ok(attachments)
+    }
+
+    async fn prepare_cross_root_attachments(
+        &self,
+        target_session_id: &str,
+        manifests: &[CrossRootAttachment],
+        incoming: &Attachments,
+        strict: bool,
+        scope: &Scope,
+    ) -> Result<PreparedCrossRootAttachments, String> {
+        if manifests.is_empty() {
+            return Ok(PreparedCrossRootAttachments::default());
+        }
+        let mut seen_keys = BTreeSet::new();
+        let mut total_bytes = 0u64;
+        for manifest in manifests {
+            if manifest.key.is_empty()
+                || manifest.name.is_empty()
+                || manifest.name.chars().any(char::is_control)
+                || !seen_keys.insert(manifest.key.as_str())
+            {
+                return Err("agent_attachments_invalid".into());
+            }
+            if strict {
+                let framed = manifest
+                    .bytes
+                    .saturating_add(4)
+                    .saturating_add(manifest.key.len() as u64)
+                    .saturating_add(8);
+                total_bytes = total_bytes.saturating_add(framed);
+                if total_bytes > CROSS_ROOT_ATTACHMENT_BUDGET {
+                    return Err("Cross-Root attachments exceed the 64 MiB transfer window".into());
+                }
+            }
+        }
+        let Some(bundle_resource) = incoming.get(CROSS_ROOT_ATTACHMENT_SLOT).cloned() else {
+            if strict {
+                return Err("agent_attachment_unavailable".into());
+            }
+            return Ok(PreparedCrossRootAttachments::default());
+        };
+        let cancellation = scope.cancellation.clone();
+        let stop = self.stop.clone();
+        let manifests_owned = manifests.to_vec();
+        let target_session = target_session_id.to_owned();
+        let run_owner = self.run_owner();
+        tokio::task::spawn_blocking(move || {
+            let mut unpacked = unpack_attachment_bundle(&*bundle_resource, &cancellation, &stop)?;
+            let mut uploads = Vec::with_capacity(manifests_owned.len());
+            let mut refs = Vec::with_capacity(manifests_owned.len());
+            let mut ingested_items = BTreeSet::new();
+            let mut seen_artifact_ids = BTreeSet::new();
+            for manifest in manifests_owned {
+                let Some(bytes) = unpacked.remove(&manifest.key) else {
+                    if strict {
+                        return Err("agent_attachment_unavailable".into());
+                    }
+                    continue;
+                };
+                if bytes.len() as u64 != manifest.bytes || content_digest(&bytes) != manifest.digest
+                {
+                    return Err("agent_attachment_digest_mismatch".into());
+                }
+                let normalized = normalize_name(&manifest.name);
+                let detected_mime = sniff_mime(&normalized, &bytes);
+                let dedup_key = serde_json::to_vec(&(&manifest.digest, &normalized))
+                    .map_err(|e| e.to_string())?;
+                let logical_id = format!("cross_root_{}", &content_digest(&dedup_key)[7..39]);
+                let id = upload_artifact_id(&target_session, &logical_id);
+                ingested_items.insert((manifest.digest.clone(), normalized.clone()));
+                if !seen_artifact_ids.insert(id.clone()) {
+                    continue;
+                }
+                let record = Artifact {
+                    id: id.clone(),
+                    session_id: target_session.clone(),
+                    turn_id: format!("upload_{logical_id}"),
+                    created_at: now(),
+                    name: normalized.clone(),
+                    kind: if detected_mime.starts_with("image/") {
+                        ArtifactKind::Image
+                    } else if detected_mime == "application/pdf" {
+                        ArtifactKind::Pdf
+                    } else {
+                        ArtifactKind::File
+                    },
+                    size_bytes: bytes.len() as u64,
+                    mime_type: Some(detected_mime.into()),
+                    summary: Some(manifest.digest),
+                    source: ArtifactSource::UserUpload,
+                };
+                let attachment_ref = AttachmentRef {
+                    kind: AttachmentKind::from_metadata(detected_mime, &normalized),
+                    name: normalized,
+                    mime_type: detected_mime.into(),
+                    bytes: bytes.len() as u64,
+                    storage_ref: StorageRef::SessionFile {
+                        session_id: target_session.clone(),
+                        relative_path: id,
+                    },
+                };
+                record
+                    .validate_attachment(&attachment_ref)
+                    .map_err(|_| "agent_attachment_invalid")?;
+                let prepared = Upload::new(
+                    SessionScope {
+                        owner: run_owner.clone(),
+                        session: target_session.clone(),
+                    },
+                    logical_id.clone(),
+                    logical_id,
+                    record,
+                    bytes,
+                )
+                .prepare_statement()
+                .map_err(|e| e.to_string())?;
+                uploads.push(prepared);
+                refs.push(attachment_ref);
+            }
+            Ok::<_, String>(PreparedCrossRootAttachments {
+                uploads,
+                refs,
+                ingested_items,
+            })
+        })
+        .await
+        .map_err(|e| e.to_string())?
     }
 
     async fn outgoing_hop(&self, scope: &Scope) -> Result<u8, String> {
@@ -251,7 +634,14 @@ impl Owner {
         let op_id = operation.op_id;
         let root = operation.target_root.clone();
         let value = router
-            .call(&root, ENDPOINT, DELIVER, payload(operation)?, Some(op_id))
+            .call(
+                &root,
+                ENDPOINT,
+                DELIVER,
+                payload(operation)?,
+                Attachments::new(),
+                Some(op_id),
+            )
             .await
             .map_err(|e| e.to_string())?;
         serde_json::from_value(value).map_err(|e| e.to_string())
@@ -293,15 +683,23 @@ impl Owner {
             ResourceAddress::Session {
                 session_id,
                 through,
+                before,
             } => {
                 let (markdown, through) = self
-                    .render_session_markdown(&session_id, through, scope)
+                    .render_session_markdown(
+                        &session_id,
+                        through,
+                        before.as_deref(),
+                        Some(&self.data_source.state_domain),
+                        scope,
+                    )
                     .await?;
                 if !request.is_continuation() {
                     request
                         .bind_resource(&ResourceAddress::Session {
                             session_id,
                             through,
+                            before,
                         })
                         .map_err(|e| e.to_string())?;
                 }
@@ -370,6 +768,7 @@ impl Owner {
         transport_operation: &RecoveryRef,
         scope: &Scope,
         source_root: Option<&str>,
+        incoming_attachments: &Attachments,
     ) -> Result<NativeMutation<Value>, String> {
         self.require_root_ingress(scope, source_root)?;
         let operation = request.operation;
@@ -436,15 +835,47 @@ impl Owner {
                 author,
                 mut message,
                 evidence,
+                context_envelope,
+                delivery,
+                attachments,
             } => {
                 validate_id(&source_room_id)?;
                 validate_id(&source_message_id)?;
                 validate_id(&target_session_id)?;
+                if self
+                    .rooms()?
+                    .exists(&target_session_id)
+                    .await
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("A Room wake must target an Agent Session".into());
+                }
+                let target_session = self.scoped_session(scope, &target_session_id).await?;
+                let prepared_attachments = if target_session.archived {
+                    PreparedCrossRootAttachments::default()
+                } else {
+                    self.prepare_cross_root_attachments(
+                        &target_session_id,
+                        &attachments,
+                        incoming_attachments,
+                        false,
+                        scope,
+                    )
+                    .await?
+                };
                 for item in evidence {
-                    message.push_str(&format!(
-                        "\n\nPublished evidence: {} ({}, {} bytes) {}",
-                        item.name, item.digest, item.bytes, item.uri
-                    ));
+                    let key = (item.digest.clone(), normalize_name(&item.name));
+                    if !prepared_attachments.ingested_items.contains(&key) {
+                        message.push_str(&format!(
+                            "\n\nPublished evidence: {} ({}, {} bytes) {}",
+                            item.name, item.digest, item.bytes, item.uri
+                        ));
+                    }
+                }
+                if let Some(envelope) = context_envelope
+                    && !envelope.trim().is_empty()
+                {
+                    message = format!("{envelope}\n\n{message}");
                 }
                 let destination = CompletionDestination::Room {
                     session_id: source_room_id.clone(),
@@ -459,15 +890,8 @@ impl Owner {
                     mentions: Vec::new(),
                     hop_count: Some(hop),
                 };
-                if self
-                    .rooms()?
-                    .exists(&target_session_id)
-                    .await
-                    .map_err(|e| e.to_string())?
-                {
-                    return Err("A Room wake must target an Agent Session".into());
-                }
-                let send = new_send(target_session_id, message);
+                let mut send = new_send(target_session_id, message);
+                send.delivery = Some(delivery.unwrap_or(SendDelivery::Steer));
                 self.admit_root_send(
                     send,
                     Some(origin),
@@ -475,17 +899,42 @@ impl Owner {
                         destination,
                         hop_count: hop,
                     }),
+                    prepared_attachments,
+                    true,
                     inbox,
                     transport_operation,
                     scope,
                 )
                 .await
             }
-            Action::Send { input, caller } => {
+            Action::Send {
+                input,
+                caller,
+                attachments,
+            } => {
                 validate_id(&input.session_id)?;
                 if input.root_id.is_some() {
                     return Err("A delivered SessionSend must name a Session on this Root".into());
                 }
+                let prepared_attachments = if !attachments.is_empty() {
+                    if !input.attachments.is_empty() {
+                        return Err("agent_attachments_invalid".into());
+                    }
+                    let target_session = self.scoped_session(scope, &input.session_id).await?;
+                    if target_session.archived {
+                        return Err("agent_session_archived".into());
+                    }
+                    self.prepare_cross_root_attachments(
+                        &input.session_id,
+                        &attachments,
+                        incoming_attachments,
+                        true,
+                        scope,
+                    )
+                    .await?
+                } else {
+                    PreparedCrossRootAttachments::default()
+                };
                 let is_room = self
                     .rooms()?
                     .exists(&input.session_id)
@@ -504,7 +953,13 @@ impl Owner {
                             to_send(*input),
                             transport_operation,
                             scope,
-                            Some(RoomRelay { inbox, author, hop }),
+                            Some(RoomRelay {
+                                inbox,
+                                author,
+                                hop,
+                                uploads: prepared_attachments.uploads,
+                                attachment_refs: prepared_attachments.refs,
+                            }),
                         )
                         .await
                         .map(|result| match result {
@@ -533,6 +988,8 @@ impl Owner {
                         destination,
                         hop_count: hop,
                     }),
+                    prepared_attachments,
+                    false,
                     inbox,
                     transport_operation,
                     scope,
@@ -545,6 +1002,7 @@ impl Owner {
                 worker_session_id,
                 message_id,
                 status,
+                error,
             } => {
                 if inbox.op_id
                     != related_id(
@@ -558,18 +1016,7 @@ impl Owner {
                 {
                     return Err("cross_root_invalid_completion_id".into());
                 }
-                let worker = ResourceAddress::Session {
-                    session_id: worker_session_id.clone(),
-                    through: None,
-                }
-                .format_qualified(&inbox.source_root)?;
                 validate_id(&message_id)?;
-                let label = match status {
-                    CompletionStatus::Completed => "completed",
-                    CompletionStatus::Failed => "failed",
-                    CompletionStatus::Cancelled => "was cancelled",
-                };
-                let text = format!("Remote Agent {worker} {label} message {message_id}.");
                 match destination {
                     CompletionDestination::Room {
                         session_id,
@@ -578,31 +1025,22 @@ impl Owner {
                         validate_id(&session_id)?;
                         validate_id(&message_id)?;
                         self.scoped_session(scope, &session_id).await?;
-                        let room = self.rooms()?;
-                        let post = Post {
-                            session: session_id.clone(),
-                            id: format!("m_{}", inbox.op_id),
-                            at: UnixMillis(clock()?),
-                            author: RoomAuthor::Remote {
-                                root_id: inbox.source_root.clone(),
-                                session_id: worker_session_id.clone(),
-                            },
-                            content: text.into(),
-                            reply_to: Some(message_id.clone()),
-                            mentions: Vec::new(),
-                            deliveries: Vec::new(),
-                            published_evidence: Vec::new(),
+                        let remote_status = match status {
+                            CompletionStatus::Completed => "completed",
+                            CompletionStatus::Failed => "failed",
+                            CompletionStatus::Cancelled => "cancelled",
                         };
                         let change = writer
                             .prepare_result(|_| {
-                                Ok(RoomCompletion {
+                                Ok(SettleRoomRemoteCompletion {
                                     inbox,
                                     owner: self.run_owner(),
                                     original_op_id,
                                     session_id,
                                     source_message_id: message_id,
                                     worker_session_id: worker_session_id.clone(),
-                                    post: room.post_statement(post),
+                                    status: remote_status,
+                                    error,
                                 })
                             })
                             .map_err(|e| e.to_string())?;
@@ -610,6 +1048,23 @@ impl Owner {
                     }
                     CompletionDestination::Session { session_id } => {
                         validate_id(&session_id)?;
+                        let worker = ResourceAddress::Session {
+                            session_id: worker_session_id.clone(),
+                            through: None,
+                            before: None,
+                        }
+                        .format_qualified(&inbox.source_root)?;
+                        let label = match status {
+                            CompletionStatus::Completed => "completed",
+                            CompletionStatus::Failed => "failed",
+                            CompletionStatus::Cancelled => "was cancelled",
+                        };
+                        let text = match error {
+                            Some(detail) if !detail.trim().is_empty() => format!(
+                                "Remote Agent {worker} {label} message {message_id}: {detail}"
+                            ),
+                            _ => format!("Remote Agent {worker} {label} message {message_id}."),
+                        };
                         let original = OriginalDirectDispatch {
                             owner: self.run_owner(),
                             op_id: original_op_id,
@@ -627,6 +1082,8 @@ impl Owner {
                             send,
                             Some(origin),
                             Some(SendCompletion::Verify(original)),
+                            PreparedCrossRootAttachments::default(),
+                            false,
                             inbox,
                             transport_operation,
                             scope,
@@ -638,11 +1095,14 @@ impl Owner {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn admit_root_send(
         self: &Arc<Self>,
         input: Send,
         origin: Option<MessageOrigin>,
         completion: Option<SendCompletion>,
+        prepared_attachments: PreparedCrossRootAttachments,
+        room_wake: bool,
         inbox: Inbox,
         request: &RecoveryRef,
         scope: &Scope,
@@ -652,14 +1112,52 @@ impl Owner {
         }
         let key = self.send_key(request, &input.session_id);
         let mut message: MessageInput = input.message.clone().into();
-        message.attachments = self
-            .attachment_refs(&input.session_id, input.attachments.clone(), scope)
-            .await?;
+        message.attachments = if !prepared_attachments.refs.is_empty() {
+            Some(prepared_attachments.refs)
+        } else {
+            self.attachment_refs(&input.session_id, input.attachments.clone(), scope)
+                .await?
+        };
+        let uploads = prepared_attachments.uploads;
         let writer = self.root_writer()?;
-        match self
-            .prepare_agent_send(input, message, origin, &key, request, scope)
-            .await?
+        let is_room_steer = room_wake && matches!(input.delivery, Some(SendDelivery::Steer));
+        let retry_send = is_room_steer.then(|| Send {
+            session_id: input.session_id.clone(),
+            message: input.message.clone(),
+            delivery: Some(SendDelivery::Queue),
+            on_complete: input.on_complete,
+            backend: input.backend.clone(),
+            expected_run_id: input.expected_run_id,
+            attachments: input.attachments.clone(),
+            mentions: input.mentions.clone(),
+            reply_to: input.reply_to.clone(),
+            quotes: input.quotes.clone(),
+            stage_context: input.stage_context.clone(),
+        });
+        let target_session_id = input.session_id.clone();
+        let mut prepared = self
+            .prepare_agent_send(input, message.clone(), origin.clone(), &key, request, scope)
+            .await?;
+        if let Some(queued) = retry_send
+            && matches!(
+                &prepared,
+                PreparedSend::Returned(SendResult::Rejected {
+                    reason: SendRejection::TurnStopped,
+                    ..
+                })
+            )
+            && self
+                .latest_session_run(&target_session_id)
+                .await
+                .ok()
+                .flatten()
+                .is_none_or(|view| view.terminal.is_some())
         {
+            prepared = self
+                .prepare_agent_send(queued, message, origin, &key, request, scope)
+                .await?;
+        }
+        match prepared {
             PreparedSend::Returned(value) => {
                 let original = match completion {
                     Some(SendCompletion::Verify(original)) => Some(original),
@@ -700,6 +1198,8 @@ impl Owner {
                             inbox,
                             value,
                             statement,
+                            uploads,
+                            room_wake,
                             watch,
                             original,
                         })
@@ -716,23 +1216,125 @@ impl Owner {
         };
         let owner = self.clone();
         self.background(move |stop| async move {
+            const MAX_INFLIGHT_ROOTS: usize = 16;
             let mut changes = owner.store.subscribe_changes();
+            let mut online_rx = router.subscribe_online();
+            let mut inflight: FuturesUnordered<BoxFuture<'static, Result<(String, bool), String>>> =
+                FuturesUnordered::new();
+            let mut inflight_roots: HashSet<String> = HashSet::new();
+            let mut pending_online_wakes: HashSet<String> = HashSet::new();
             loop {
-                match owner.dispatch_next_root(&*router, &stop).await {
-                    Ok(NextDispatch::Ready) => continue,
-                    Ok(NextDispatch::Closed) => return,
-                    Ok(NextDispatch::Wait(Some(delay))) => tokio::select! {
-                        () = stop.cancelled() => return,
-                        () = tokio::time::sleep(delay) => {},
-                        result = changes.changed() => if result.is_err() { return; },
-                    },
-                    Ok(NextDispatch::Wait(None)) => tokio::select! {
-                        () = stop.cancelled() => return,
-                        result = changes.changed() => if result.is_err() { return; },
-                    },
-                    Err(error) => {
-                        tracing::error!(%error, "Cross-Root outbox stopped");
-                        return;
+                let mut next_wake_delay: Option<Duration> = None;
+                if inflight.len() < MAX_INFLIGHT_ROOTS {
+                    let writer = match owner.root_writer() {
+                        Ok(writer) => writer,
+                        Err(error) => {
+                            tracing::error!(%error, "Cross-Root outbox stopped");
+                            return;
+                        }
+                    };
+                    let now = match clock() {
+                        Ok(now) => now,
+                        Err(error) => {
+                            tracing::error!(%error, "Cross-Root outbox stopped");
+                            return;
+                        }
+                    };
+                    let batch = match writer
+                        .query(NextOutgoingPerRoot {
+                            owner: owner.run_owner(),
+                            now,
+                            exclude_roots: inflight_roots.iter().cloned().collect(),
+                            limit: MAX_INFLIGHT_ROOTS - inflight.len(),
+                        })
+                        .await
+                    {
+                        Ok(batch) => batch,
+                        Err(error) => {
+                            tracing::error!(%error, "Cross-Root outbox stopped");
+                            return;
+                        }
+                    };
+                    for entry in batch.ready {
+                        if inflight_roots.insert(entry.target_root.clone()) {
+                            let owner = owner.clone();
+                            let router = router.clone();
+                            let writer = writer.clone();
+                            let stop = stop.clone();
+                            inflight.push(Box::pin(async move {
+                                owner
+                                    .dispatch_outbox_entry(&*router, writer, entry, &stop)
+                                    .await
+                            }));
+                        }
+                    }
+                    next_wake_delay = batch
+                        .next_wake_at
+                        .map(|at| Duration::from_millis(at.saturating_sub(now) as u64));
+                }
+                let sleep = async {
+                    match next_wake_delay {
+                        Some(duration) => tokio::time::sleep(duration).await,
+                        None => std::future::pending::<()>().await,
+                    }
+                };
+                let online_event = async {
+                    match online_rx.as_mut() {
+                        Some(rx) => Some(rx.recv().await),
+                        None => std::future::pending().await,
+                    }
+                };
+                tokio::select! {
+                    () = stop.cancelled() => return,
+                    Some(completed) = inflight.next(), if !inflight.is_empty() => {
+                        match completed {
+                            Ok((target_root, true)) => {
+                                inflight_roots.remove(&target_root);
+                                if pending_online_wakes.remove(&target_root)
+                                    && let Ok(writer) = owner.root_writer()
+                                    && let Ok(now) = clock()
+                                    && owner.producer().await.is_some()
+                                {
+                                    let _ = writer
+                                        .write(WakeRootOutbox {
+                                            owner: owner.run_owner(),
+                                            target_root,
+                                            now,
+                                        })
+                                        .await;
+                                }
+                            }
+                            Ok((_, false)) => return,
+                            Err(error) => {
+                                tracing::error!(%error, "Cross-Root outbox stopped");
+                                return;
+                            }
+                        }
+                    }
+                    () = sleep => {},
+                    result = changes.changed() => if result.is_err() { return; },
+                    event = online_event => match event {
+                        Some(Ok(root_id)) => {
+                            if inflight_roots.contains(&root_id) {
+                                pending_online_wakes.insert(root_id);
+                            } else if let Ok(writer) = owner.root_writer()
+                                && let Ok(now) = clock()
+                                && owner.producer().await.is_some()
+                            {
+                                let _ = writer
+                                    .write(WakeRootOutbox {
+                                        owner: owner.run_owner(),
+                                        target_root: root_id,
+                                        now,
+                                    })
+                                    .await;
+                            }
+                        }
+                        Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => {}
+                        Some(Err(tokio::sync::broadcast::error::RecvError::Closed)) => {
+                            online_rx = None;
+                        }
+                        None => {}
                     }
                 }
             }
@@ -752,57 +1354,81 @@ impl Owner {
         });
     }
 
-    async fn dispatch_next_root(
+    async fn dispatch_outbox_entry(
         &self,
         router: &dyn maka_host_runtime::application::RootRouter,
+        writer: DataWriter,
+        entry: PendingOutboxEntry,
         stop: &CancellationToken,
-    ) -> Result<NextDispatch, String> {
-        let writer = self.root_writer()?;
-        let Some((op_id, at, request)) = writer
-            .query(NextOutgoing(self.run_owner()))
-            .await
-            .map_err(|e| e.to_string())?
-        else {
-            return Ok(NextDispatch::Wait(None));
-        };
-        let delay = at.saturating_sub(clock()?);
-        if delay > 0 {
-            return Ok(NextDispatch::Wait(Some(Duration::from_millis(
-                delay as u64,
-            ))));
-        }
-        let target = request
-            .pointer("/operation/targetRoot")
-            .and_then(Value::as_str)
-            .ok_or("Stored cross-Root operation has no target")?
-            .to_owned();
-        let result = tokio::select! {
+    ) -> Result<(String, bool), String> {
+        let target_root = entry.target_root;
+        let attachments = self.wake_outbox_attachments(&entry.request).await;
+        let call = tokio::select! {
             biased;
-            () = stop.cancelled() => return Ok(NextDispatch::Closed),
-            result = router.call(&target, ENDPOINT, DELIVER, request, Some(Uuid::new_v4())) => result,
+            () = stop.cancelled() => return Ok((target_root, false)),
+            result = router.call(
+                &target_root,
+                ENDPOINT,
+                DELIVER,
+                entry.request,
+                attachments,
+                Some(Uuid::new_v4()),
+            ) => result,
         };
-        let result = match result {
+        let dispatch = match call {
             Ok(value) => Dispatch::Settled(value),
             Err(RootCallError::Rejected(error)) => {
                 Dispatch::Settled(serde_json::json!({ "error": error }))
             }
             Err(RootCallError::Unavailable(error)) => {
-                tracing::debug!(%target, %op_id, %error, "Cross-Root delivery deferred");
-                Dispatch::RetryAt(clock()?.saturating_add(2_000))
+                let shift = entry.attempts.min(5);
+                let backoff_ms = (2_000_i64 << shift).min(60_000);
+                tracing::debug!(
+                    target = %target_root,
+                    op_id = %entry.op_id,
+                    attempts = entry.attempts,
+                    backoff_ms,
+                    %error,
+                    "Cross-Root delivery deferred"
+                );
+                Dispatch::RetryAt {
+                    next_attempt: clock()?.saturating_add(backoff_ms),
+                    error,
+                }
             }
         };
         let Some(_producer) = self.producer().await else {
-            return Ok(NextDispatch::Closed);
+            return Ok((target_root, false));
         };
         writer
             .write(SetDispatch {
                 owner: self.run_owner(),
-                op_id,
-                result,
+                op_id: entry.op_id,
+                result: dispatch,
             })
             .await
             .map_err(|e| e.to_string())?;
-        Ok(NextDispatch::Ready)
+        Ok((target_root, true))
+    }
+
+    async fn wake_outbox_attachments(&self, request: &Value) -> Attachments {
+        let Ok(delivery) = serde_json::from_value::<DeliveryRequest>(request.clone()) else {
+            return Attachments::new();
+        };
+        let Action::Wake {
+            source_room_id,
+            attachments,
+            ..
+        } = delivery.operation.action
+        else {
+            return Attachments::new();
+        };
+        if attachments.is_empty() {
+            return Attachments::new();
+        }
+        self.load_cross_root_attachments(&source_room_id, &attachments, false)
+            .await
+            .unwrap_or_default()
     }
 
     async fn publish_root_completions(&self, stop: &CancellationToken) -> Result<(), String> {
@@ -875,6 +1501,7 @@ impl Owner {
                         worker_session_id: watch.session.clone(),
                         message_id: watch.message.clone(),
                         status,
+                        error: None,
                     },
                 })?;
                 let Some(_producer) = self.producer().await else {
@@ -894,10 +1521,72 @@ impl Owner {
     }
 }
 
-enum NextDispatch {
-    Ready,
-    Wait(Option<Duration>),
-    Closed,
+fn unpack_attachment_bundle(
+    resource: &dyn maka_capabilities::call::ReadResource,
+    cancellation: &CancellationToken,
+    stop: &CancellationToken,
+) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    if resource.resource_type() != maka_plugin_core::contract::binary_resource_type()
+        || resource.encoding() != maka_capabilities::call::ResourceEncoding::Bytes
+    {
+        return Err("agent_attachment_invalid".into());
+    }
+    let total = resource.bytes();
+    if total as u64 > CROSS_ROOT_ATTACHMENT_BUDGET {
+        return Err("Cross-Root attachments exceed the 64 MiB transfer window".into());
+    }
+    let mut raw = Vec::with_capacity(total);
+    for offset in (0..total).step_by(64 * 1024) {
+        if cancellation.is_cancelled() || stop.is_cancelled() {
+            return Err("agent_attachment_cancelled".into());
+        }
+        let end = (offset + 64 * 1024).min(total);
+        let chunk = resource.read(offset..end)?;
+        if chunk.len() != end - offset {
+            return Err("agent_attachment_invalid".into());
+        }
+        raw.extend_from_slice(&chunk);
+    }
+    let mut cursor = 0usize;
+    let mut out = BTreeMap::new();
+    while cursor < raw.len() {
+        let key_len_end = cursor.checked_add(4).ok_or("agent_attachment_invalid")?;
+        if key_len_end > raw.len() {
+            return Err("agent_attachment_invalid".into());
+        }
+        let key_len = u32::from_le_bytes(raw[cursor..key_len_end].try_into().unwrap()) as usize;
+        cursor = key_len_end;
+        let key_end = cursor
+            .checked_add(key_len)
+            .ok_or("agent_attachment_invalid")?;
+        if key_end > raw.len() {
+            return Err("agent_attachment_invalid".into());
+        }
+        let key = std::str::from_utf8(&raw[cursor..key_end])
+            .map_err(|_| "agent_attachment_invalid")?
+            .to_owned();
+        cursor = key_end;
+        let val_len_end = cursor.checked_add(8).ok_or("agent_attachment_invalid")?;
+        if val_len_end > raw.len() {
+            return Err("agent_attachment_invalid".into());
+        }
+        let val_len = usize::try_from(u64::from_le_bytes(
+            raw[cursor..val_len_end].try_into().unwrap(),
+        ))
+        .map_err(|_| "agent_attachment_invalid")?;
+        cursor = val_len_end;
+        let val_end = cursor
+            .checked_add(val_len)
+            .ok_or("agent_attachment_invalid")?;
+        if val_end > raw.len() {
+            return Err("agent_attachment_invalid".into());
+        }
+        if out.insert(key, raw[cursor..val_end].to_vec()).is_some() {
+            return Err("agent_attachments_invalid".into());
+        }
+        cursor = val_end;
+    }
+    Ok(out)
 }
 
 fn validate_remote_create(input: &SessionCreateInput) -> Result<(), String> {
@@ -925,6 +1614,7 @@ fn new_send(session_id: String, message: String) -> Send {
         mentions: Vec::new(),
         reply_to: None,
         quotes: Vec::new(),
+        stage_context: None,
     }
 }
 
@@ -940,6 +1630,7 @@ fn to_send(input: SessionSendInput) -> Send {
         mentions: input.mentions,
         reply_to: input.reply_to,
         quotes: Vec::new(),
+        stage_context: None,
     }
 }
 
@@ -1024,6 +1715,8 @@ struct RootSend {
     inbox: Inbox,
     value: super::send::QueuedSend,
     statement: Box<PreparedAgentSend>,
+    uploads: Vec<PreparedUpload>,
+    room_wake: bool,
     watch: Option<Watch>,
     original: Option<OriginalDirectDispatch>,
 }
@@ -1033,7 +1726,11 @@ impl Statement for RootSend {
     type Output = Value;
 
     fn retain(&self) -> Vec<Arc<dyn std::marker::Send + Sync>> {
-        self.statement.retain()
+        let mut retained = self.statement.retain();
+        for upload in &self.uploads {
+            retained.extend(upload.retain());
+        }
+        retained
     }
 
     fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<Value>, StoreError> {
@@ -1043,7 +1740,16 @@ impl Statement for RootSend {
         if let Some(original) = &self.original {
             original.verify(db)?;
         }
-        let queued = self.statement.execute(db)?;
+        let mut notification = Notification::NONE;
+        for upload in &self.uploads {
+            let uploaded = upload.execute(db)?;
+            notification = notification.combine(uploaded.notification);
+        }
+        let queued = if self.room_wake {
+            self.statement.execute_for_room(db)?
+        } else {
+            self.statement.execute(db)?
+        };
         if let Some(watch) = &self.watch {
             watch.insert(db, &self.owner)?;
         }
@@ -1052,7 +1758,7 @@ impl Statement for RootSend {
         Ok(Prepared {
             value: receipt,
             changed: true,
-            notification: queued.notification,
+            notification: notification.combine(queued.notification),
         })
     }
 
@@ -1064,62 +1770,5 @@ impl Statement for RootSend {
         Inbox::is_conflict(error)
             || OriginalDirectDispatch::is_missing(error)
             || PreparedAgentSend::isolated_rejection(error)
-    }
-}
-
-struct RoomCompletion {
-    inbox: Inbox,
-    owner: RunOwner,
-    original_op_id: Uuid,
-    session_id: String,
-    source_message_id: String,
-    worker_session_id: String,
-    post: maka_agent_state::room::PostStatement,
-}
-
-impl Statement for RoomCompletion {
-    type Value = Value;
-    type Output = Value;
-
-    fn execute(&self, db: &rusqlite::Connection) -> Result<Prepared<Value>, StoreError> {
-        if let Some(original) = self.inbox.read(db)? {
-            return Ok(unchanged(original));
-        }
-        let owner = serde_json::to_string(&self.owner)?;
-        let matches: bool = db.query_row(
-            "SELECT EXISTS(SELECT 1 FROM agent_cross_root_outbox WHERE owner=?1 AND op_id=?2 AND room=?3
-                AND json_extract(request_json, '$.operation.targetRoot')=?4
-                AND json_extract(request_json, '$.operation.action.sourceMessageId')=?5
-                AND json_extract(request_json, '$.operation.action.targetSessionId')=?6)",
-            rusqlite::params![
-                owner, self.original_op_id.to_string(), self.session_id, self.inbox.source_root,
-                self.source_message_id, self.worker_session_id,
-            ],
-            |row| row.get(0),
-        )?;
-        if !matches {
-            return Err(StoreError::InvalidTransition(
-                "cross_root_completion_without_original_delivery".into(),
-            ));
-        }
-        let posted = self.post.execute(db)?;
-        let receipt = serde_json::json!({ "messageId": posted.value.id });
-        self.inbox.record(db, &receipt, None)?;
-        Ok(Prepared {
-            value: receipt,
-            changed: true,
-            notification: posted.notification,
-        })
-    }
-
-    fn committed(value: Value) -> Value {
-        value
-    }
-
-    fn isolated_rejection(error: &StoreError) -> bool {
-        matches!(
-            error.underlying(),
-            StoreError::InvalidTransition(_) | StoreError::SessionNotFound
-        )
     }
 }

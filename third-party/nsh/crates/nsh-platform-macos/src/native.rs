@@ -284,6 +284,17 @@ impl NativeState {
         self.access.borrow().clone().unwrap_or_default()
     }
 
+    /// Whether a hosted web view is still being made, loading its page or
+    /// painting the finished page for the first time.
+    #[cfg(feature = "dev")]
+    pub(crate) fn hosted_content_loading(&self) -> bool {
+        let waiting = self.waiting.borrow();
+        self.hosts.borrow().iter().any(|(id, host)| match host {
+            Host::Web(web) => waiting.contains_key(id) || web.busy(),
+            _ => false,
+        })
+    }
+
     /// Drops every control (the app stopped): media stops playing.
     pub(crate) fn clear(&self) {
         self.waiting.borrow_mut().clear();
@@ -819,6 +830,11 @@ fn apply_command(surface: &Rc<Surface>, view: &NshView, command: &Command) {
                 video.seek(*seconds);
             }
         }
+        Command::CaptureFrame { request, time } => {
+            if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
+                video.capture_frame(surface, request, *time);
+            }
+        }
         Command::Native { name, args } => {
             if let Some(mut component) = take_component(surface, view.id()) {
                 component.command(name, args);
@@ -921,7 +937,7 @@ pub(crate) fn web_focused(surface: &Surface) -> bool {
     let Some(responder) = crate::input::event_root(surface)
         .ns()
         .window()
-        .and_then(|w| w.firstResponder())
+        .and_then(|w| crate::popup::focus_window(&w).firstResponder())
     else {
         return false;
     };
@@ -1023,12 +1039,17 @@ pub(crate) fn lend(surface: &Rc<Surface>, top: &NshView, image: &NSView) -> Vec<
             continue;
         };
         if let Some(window) = shown.window() {
-            let focused = window.firstResponder().is_some_and(|r| {
-                r.downcast_ref::<NSView>()
-                    .is_some_and(|v| v.isDescendantOf(&shown))
-            });
+            let focused = crate::popup::focus_window(&window)
+                .firstResponder()
+                .is_some_and(|r| {
+                    r.downcast_ref::<NSView>()
+                        .is_some_and(|v| v.isDescendantOf(&shown))
+                });
             if focused {
-                window.makeFirstResponder(Some(crate::input::root_in(surface, &window).ns()));
+                crate::popup::make_first_responder(
+                    &window,
+                    Some(crate::input::root_in(surface, &window).ns()),
+                );
             }
         }
         // SAFETY: NSView's designated initializer.
@@ -1349,6 +1370,11 @@ unsafe impl Encode for CMTime {
         "?",
         &[i64::ENCODING, i32::ENCODING, u32::ENCODING, i64::ENCODING],
     );
+}
+
+// SAFETY: pointer encoding for CoreMedia's `CMTime*`.
+unsafe impl objc2::RefEncode for CMTime {
+    const ENCODING_REF: Encoding = Encoding::Pointer(&Self::ENCODING);
 }
 
 impl CMTime {
@@ -1764,6 +1790,147 @@ impl VideoHost {
             let _: () = unsafe { msg_send![player, setRate: props.rate] };
         }
     }
+
+    fn capture_frame(&self, surface: &Rc<Surface>, request: &str, time: Option<f64>) {
+        let emit_err = |msg: &str| {
+            let req = request.to_owned();
+            let msg = msg.to_owned();
+            self.emitter
+                .emit(EventKind::FrameCapture, || frame_capture_error(req, msg));
+        };
+        let Some(player) = &self.player else {
+            emit_err("video player is not ready");
+            return;
+        };
+        // SAFETY: AVPlayer's documented properties.
+        let item: Option<Retained<AnyObject>> = unsafe { msg_send![player, currentItem] };
+        let Some(item) = item else {
+            emit_err("video has no loaded item");
+            return;
+        };
+        let asset: Option<Retained<AnyObject>> = unsafe { msg_send![&*item, asset] };
+        let Some(asset) = asset else {
+            emit_err("video has no asset");
+            return;
+        };
+        let target = match time {
+            Some(secs) => CMTime::from_seconds(secs.max(0.0)),
+            None => unsafe { msg_send![player, currentTime] },
+        };
+        let Some(cls) = class(c"AVAssetImageGenerator") else {
+            emit_err("AVAssetImageGenerator is unavailable");
+            return;
+        };
+        // SAFETY: AVAssetImageGenerator factory & configuration on main thread.
+        let generator: Option<Retained<AnyObject>> =
+            unsafe { msg_send![cls, assetImageGeneratorWithAsset: &*asset] };
+        let Some(generator) = generator else {
+            emit_err("failed to create AVAssetImageGenerator");
+            return;
+        };
+        let zero = CMTime::from_seconds(0.0);
+        unsafe {
+            let _: () = msg_send![&*generator, setAppliesPreferredTrackTransform: true];
+            let _: () = msg_send![&*generator, setRequestedTimeToleranceBefore: zero];
+            let _: () = msg_send![&*generator, setRequestedTimeToleranceAfter: zero];
+        }
+        let Some(control) = surface.event_control() else {
+            return;
+        };
+        let id = self.view.id();
+        let req = request.to_owned();
+        let generator = SendObj(generator);
+        dispatch2::DispatchQueue::global_queue(dispatch2::GlobalQueueIdentifier::Priority(
+            dispatch2::DispatchQueueGlobalPriority::Default,
+        ))
+        .exec_async(move || {
+            let generator = generator;
+            objc2::rc::autoreleasepool(|_| {
+                let payload = capture_av_frame(&generator.0, target, req);
+                control.dispatch_event(id, EventKind::FrameCapture, payload);
+            });
+        });
+    }
+}
+
+struct SendObj(Retained<AnyObject>);
+// SAFETY: the AVAssetImageGenerator is configured before transfer and is
+// exclusively owned and used on one background dispatch task.
+unsafe impl Send for SendObj {}
+
+fn frame_capture_error(request: String, message: String) -> EventPayload {
+    EventPayload::Map(vec![
+        ("request", PayloadValue::Str(request)),
+        ("error", PayloadValue::Str(message)),
+    ])
+}
+
+fn cg_image_to_png(image: &objc2_core_graphics::CGImage) -> Option<Vec<u8>> {
+    use objc2_core_foundation::{CFMutableData, CFString};
+    use objc2_image_io::CGImageDestination;
+    let out = CFMutableData::new(None, 0)?;
+    // SAFETY: valid mutable PNG image destination for 1 CGImage.
+    let writer =
+        unsafe { CGImageDestination::with_data(&out, &CFString::from_str("public.png"), 1, None) }?;
+    unsafe {
+        writer.add_image(image, None);
+        if !writer.finalize() {
+            return None;
+        }
+    }
+    Some(out.to_vec())
+}
+
+fn capture_av_frame(generator: &AnyObject, target: CMTime, request: String) -> EventPayload {
+    let mut err: *mut AnyObject = std::ptr::null_mut();
+    // SAFETY: AVAssetImageGenerator::copyCGImageAtTime:actualTime:error: returns
+    // a +1 retained CGImageRef (or null) and writes an autoreleased NSError on failure.
+    let mut raw: *mut objc2_core_graphics::CGImage = unsafe {
+        msg_send![
+            generator,
+            copyCGImageAtTime: target,
+            actualTime: std::ptr::null_mut::<CMTime>(),
+            error: &mut err
+        ]
+    };
+    if raw.is_null() {
+        let relaxed = CMTime::from_seconds(1.0);
+        err = std::ptr::null_mut();
+        unsafe {
+            let _: () = msg_send![generator, setRequestedTimeToleranceBefore: relaxed];
+            let _: () = msg_send![generator, setRequestedTimeToleranceAfter: relaxed];
+            raw = msg_send![
+                generator,
+                copyCGImageAtTime: target,
+                actualTime: std::ptr::null_mut::<CMTime>(),
+                error: &mut err
+            ];
+        }
+    }
+    let Some(ptr) = std::ptr::NonNull::new(raw) else {
+        let message = if !err.is_null() {
+            // SAFETY: err is a valid NSError pointer returned by copyCGImageAtTime.
+            let desc: Retained<NSString> = unsafe { msg_send![err, localizedDescription] };
+            desc.to_string()
+        } else {
+            "failed to extract video frame".to_owned()
+        };
+        return frame_capture_error(request, message);
+    };
+    // SAFETY: copyCGImageAtTime follows the Create rule (+1 retained CGImageRef).
+    let cg = unsafe { objc2_core_foundation::CFRetained::from_raw(ptr) };
+    let width = objc2_core_graphics::CGImage::width(Some(&cg)) as f64;
+    let height = objc2_core_graphics::CGImage::height(Some(&cg)) as f64;
+    let Some(png) = cg_image_to_png(&cg) else {
+        return frame_capture_error(request, "failed to encode video frame as PNG".to_owned());
+    };
+    let uri = nsh_core::platform::clipboard::data_uri("image/png", &png);
+    EventPayload::Map(vec![
+        ("request", PayloadValue::Str(request)),
+        ("uri", PayloadValue::Str(uri)),
+        ("width", PayloadValue::Number(width)),
+        ("height", PayloadValue::Number(height)),
+    ])
 }
 
 /// How a poster fits its box, as the video's own gravity does.
@@ -1910,6 +2077,8 @@ struct WebIvars {
     allow_navigation: RefCell<Option<nsh_core::access::WebHosts>>,
     /// `evaluate()`'s requests in this web view.
     evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+    /// A navigation whose page may not have painted yet is under way.
+    loading: Rc<Cell<bool>>,
 }
 
 define_class!(
@@ -1982,6 +2151,9 @@ define_class!(
             // and later).
             let download =
                 allowed && self.wants_download() && web_download::should_download(action);
+            if !allowed || download {
+                self.ivars().loading.set(false);
+            }
             // WKNavigationActionPolicyCancel = 0, Allow = 1, Download = 2.
             decide.call((if download { 2 } else { allowed as isize },));
         }
@@ -2075,6 +2247,7 @@ define_class!(
         #[unsafe(method(webView:didStartProvisionalNavigation:))]
         fn did_start(&self, web: &AnyObject, navigation: Option<&AnyObject>) {
             self.ivars().evaluations.navigated();
+            self.ivars().loading.set(true);
             self.ivars().navigation.set(navigation.map(download_key));
             self.emit(EventKind::LoadStart, || navigation_state(web, true));
             self.emit(EventKind::NavigationStateChange, || {
@@ -2085,6 +2258,7 @@ define_class!(
         #[unsafe(method(webViewWebContentProcessDidTerminate:))]
         fn process_terminated(&self, _web: &AnyObject) {
             self.ivars().evaluations.process_terminated();
+            self.ivars().loading.set(false);
             // The app keeps running; the page comes back on its next reload.
             self.emit(EventKind::Error, || {
                 EventPayload::Map(vec![
@@ -2102,6 +2276,7 @@ define_class!(
 
         #[unsafe(method(webView:didFinishNavigation:))]
         fn did_finish(&self, web: &AnyObject, navigation: Option<&AnyObject>) {
+            self.ivars().loading.set(false);
             if let Some(navigation) = navigation {
                 self.ivars().downloading.borrow_mut().remove(&download_key(navigation));
             }
@@ -2135,6 +2310,7 @@ impl WebHandler {
         access: Option<Arc<Access>>,
         download: Rc<web_download::Transport>,
         evaluations: Rc<nsh_platform_apple::web_evaluation::Evaluations>,
+        loading: Rc<Cell<bool>>,
     ) -> Retained<Self> {
         let this = Self::alloc(mtm).set_ivars(WebIvars {
             emitter,
@@ -2147,6 +2323,7 @@ impl WebHandler {
             allow_origin: RefCell::default(),
             allow_navigation: RefCell::default(),
             evaluations,
+            loading,
         });
         // SAFETY: NSObject's designated initializer.
         unsafe { msg_send![super(this), init] }
@@ -2183,6 +2360,7 @@ impl WebHandler {
     }
 
     fn failed(&self, navigation: Option<&AnyObject>, err: &AnyObject) {
+        self.ivars().loading.set(false);
         let downloading = navigation.is_some_and(|navigation| {
             self.ivars()
                 .downloading
@@ -2387,6 +2565,10 @@ struct WebHost {
     /// Its surface's key, whose idle moments make the next spare web view
     /// after it takes one ([`Self::adopt`]).
     surface: u64,
+    /// A navigation whose page may not have painted yet is under way.
+    /// Only `busy` reads it, which only `dev` builds.
+    #[cfg_attr(not(feature = "dev"), allow(dead_code))]
+    loading: Rc<Cell<bool>>,
 }
 
 impl WebHost {
@@ -2418,12 +2600,14 @@ impl WebHost {
         let allows: web_download::Allows =
             Rc::new(move |url: &str| navigation_allowed(grant.as_deref(), None, None, true, url));
         let download = web_download::Transport::new(surface.mtm, emit, allows);
+        let loading = Rc::new(Cell::new(false));
         let handler = WebHandler::new(
             surface.mtm,
             Emitter::new(surface, view),
             access,
             download,
             evaluations,
+            loading.clone(),
         );
         WebHost {
             holder: objc2::rc::Weak::new(&**view),
@@ -2437,7 +2621,14 @@ impl WebHost {
             load_pending: false,
             load_waits: None,
             surface: surface.key(),
+            loading,
         }
+    }
+
+    /// Whether this view's page is still being made, loaded or first painted.
+    #[cfg(feature = "dev")]
+    fn busy(&self) -> bool {
+        self.hold_load || self.load_pending || self.loading.get()
     }
 
     /// Takes the spare `WKWebView` ([`SpareWeb`]) when one is there and `p`
@@ -2665,6 +2856,7 @@ impl WebHost {
             *self.handler.ivars().file.borrow_mut() = None;
             if p.source != WebSource::None {
                 self.handler.ivars().evaluations.navigated();
+                self.handler.ivars().loading.set(true);
             }
             match &p.source {
                 WebSource::Uri(uri) => {

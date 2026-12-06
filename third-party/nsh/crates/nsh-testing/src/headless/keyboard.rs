@@ -19,7 +19,9 @@
 //! its stops (those that take presses, and `focusable` ones that take none)
 //! where the platform does (macOS, the web, Linux), Shift+F10 asks it for
 //! its context menu (the web, Linux), the focused input takes the keys that
-//! edit it, and Escape goes back.
+//! edit it (on the desktops, the web and in a terminal Escape too: it is
+//! reported and leaves the field, as their fields do, so a dialog around it
+//! closes on the next Escape), and Escape goes back.
 
 use nsh_core::{
     Command, EventKind, EventPayload, KeyEvent, MountBatch, MountItem, NodeId, PayloadValue,
@@ -84,9 +86,11 @@ impl Headless {
     /// keeps goes on to its defaults: Return and Space press
     /// the focused control, then the application menu's shortcuts, a
     /// window's Escape, the context-menu keys and Tab; elsewhere the focused
-    /// input takes a character, Backspace or the return key, and Escape goes
-    /// back as the desktops' back key does when there is something to go
-    /// back from.
+    /// input takes a character, Backspace or the return key, and on the
+    /// desktops, the web and in a terminal Escape, which it reports
+    /// (`onKeyPress`) and which leaves it (`onBlur`); else Escape goes back
+    /// as the desktops' back key does when there is something to go back
+    /// from.
     pub fn press_key(&mut self, keys: &str) -> Result<(), String> {
         self.step(format!("keyboard.press({keys})"));
         self.send_key(keys)?;
@@ -107,6 +111,54 @@ impl Headless {
         self.done()
     }
 
+    /// The step `keyboard.type(<text>)`: presses a key that types `text`
+    /// on the layout in use with no modifiers (a French layout's `é`, a
+    /// Russian layout's `ж`, Shift+A's `A`), which no keystroke names. A
+    /// binding of typed characters takes it (`on_key_char`) while no text
+    /// input edits, as the platforms deliver the text a key types; with
+    /// none, the key does nothing here.
+    pub fn press_char(&mut self, text: &str) -> Result<(), String> {
+        self.step(format!("keyboard.type({text})"));
+        self.input_with(nsh_core::platform::InputModality::Keyboard);
+        let window = self
+            .windows
+            .as_ref()
+            .and_then(|w| w.focused())
+            .unwrap_or(ROOT_ID);
+        let mut focus = KeyFocus::default();
+        focus.editing = self
+            .screen
+            .focused()
+            .is_some_and(|view| self.screen.in_focus_scope(view));
+        self.send_typed(window, text, nsh_core::keymap::Modifiers::default(), focus);
+        self.done()
+    }
+
+    /// Reports `text`, typed with `modifiers` in `window`, to the binding
+    /// of typed characters that takes it; whether one did (the key is
+    /// consumed).
+    fn send_typed(
+        &mut self,
+        window: nsh_core::NodeId,
+        text: &str,
+        modifiers: nsh_core::keymap::Modifiers,
+        focus: KeyFocus,
+    ) -> bool {
+        let apple = matches!(self.environment.os, Os::MacOs | Os::Ios);
+        let found = match self.screen.keymap() {
+            Some(keymap) => keymap.find_typed(window, text, modifiers, focus, false, apple),
+            None => KeyMatch::None,
+        };
+        if let Some(id) = found.fired() {
+            self.engine.control().dispatch_event(
+                ROOT_ID,
+                EventKind::KeyCommand,
+                nsh_core::keymap::typed_payload(id, text),
+            );
+        }
+        found.consumed()
+    }
+
     /// Sends key `keys` without settling, except a Back transition must
     /// finish before its release is reported. True ends a typed-ahead batch
     /// after that Back transition; the caller settles the remaining events.
@@ -122,7 +174,6 @@ impl Headless {
             .screen
             .focused()
             .filter(|&view| self.screen.in_focus_scope(view));
-        let focused_view = self.screen.focused().or(self.screen.key_focus());
         let editing = input.is_some();
         // The control with the keyboard focus, which Return and Space press
         // (a stop that takes no presses, a `focusable` chart, hears its keys
@@ -152,15 +203,13 @@ impl Headless {
         let mut focus = KeyFocus::default();
         focus.editing = editing;
         focus.control = control.is_some();
-        focus.covered = focused_view.is_some_and(|view| !self.screen.in_focus_scope(view));
+        focus.covered = self
+            .screen
+            .focused()
+            .or(self.screen.key_focus())
+            .is_some_and(|view| !self.screen.in_focus_scope(view));
         let found = match self.screen.keymap() {
-            Some(keymap) => keymap.find_eligible(window, stroke, focus, false, |binding| {
-                !binding.fallback
-                    && binding.within.is_none_or(|scope| {
-                        focused_view
-                            .is_some_and(|id| id == scope || self.screen.is_inside(id, scope))
-                    })
-            }),
+            Some(keymap) => keymap.find_with(window, stroke, focus, false),
             None => KeyMatch::None,
         };
         if let Some(id) = found.fired() {
@@ -169,6 +218,21 @@ impl Headless {
                 EventKind::KeyCommand,
                 EventPayload::Value(PayloadValue::Number(f64::from(id))),
             );
+        }
+        // A key no binding took types its character on the US layout
+        // (Shift's too) for a binding of typed characters, as the platforms
+        // give the layout's.
+        if found == KeyMatch::None
+            && let nsh_core::keymap::Key::Char(c) = stroke.key
+        {
+            let typed = if stroke.modifiers.shift {
+                nsh_core::keymap::shifted(c)
+            } else {
+                c
+            };
+            if self.send_typed(window, &typed.to_string(), stroke.modifiers, focus) {
+                return Ok(false);
+            }
         }
         // A binding passing the key through leaves it to what follows, as a
         // platform does: on the screen as it is when the key comes.
@@ -228,17 +292,34 @@ impl Headless {
                 // keymap; an item that leaves the key to the focused field
                 // does not take it.
                 let apple = matches!(self.environment.os, Os::MacOs | Os::Ios);
+                // The bar the platform shows: the app's menus with the
+                // standard ones, roles with their platform shortcuts.
+                let mac = self.environment.os == Os::MacOs;
+                let bar = self.screen.app_menu().map(|items| {
+                    let mut bar = nsh_core::desktop::menu_bar(items, mac);
+                    nsh_core::desktop::MenuLabels::default().title_menus(&mut bar);
+                    with_role_shortcuts(bar, mac)
+                });
                 if self.environment.desktop()
                     && let Ok(pressed) = Shortcut::parse(keys, apple)
-                    && let Some((id, fires)) = self.screen.app_menu().and_then(|items| {
+                    && let Some((id, role, fires)) = bar.as_deref().and_then(|items| {
                         MenuItem::find_shortcut(items, &pressed)
-                            .map(|a| (a.id, !editing || a.fires_while_editing()))
+                            .map(|a| (a.id, a.role, !editing || a.fires_while_editing()))
                     })
                     && fires
                 {
-                    // A role item (id 0: Quit, Hide) is the system's on a
-                    // platform: here it takes the key and does nothing.
-                    if id != 0 {
+                    // A role item (id 0) is the system's on a platform:
+                    // Quit asks to quit, the others take the key and do
+                    // nothing here.
+                    if role == Some(nsh_core::desktop::MenuRole::Quit) {
+                        self.engine.control().dispatch_event(
+                            ROOT_ID,
+                            EventKind::Window,
+                            EventPayload::Window(Box::new(
+                                nsh_core::desktop::WindowEvent::QuitRequest,
+                            )),
+                        );
+                    } else if id != 0 {
                         self.engine.control().dispatch_event(
                             ROOT_ID,
                             EventKind::Menu,
@@ -295,6 +376,7 @@ impl Headless {
                         }
                         keymap::Key::Enter if plain => self.return_key(input),
                         keymap::Key::Backspace if plain => self.backspace(input),
+                        keymap::Key::Escape if plain && !m.shift => self.escape_field(input),
                         keymap::Key::Char(c) if plain => {
                             let c = if m.shift { shifted(c) } else { c };
                             self.key(input, c);
@@ -552,9 +634,12 @@ impl Headless {
 
     /// The app moved the focus (`focus()`, `blur()`) in `batch`, applied
     /// with input `focused` focused before it: platforms tell the views as
-    /// when the user moves it. The screen applied the calls on inputs;
-    /// where Tab stops at views that take presses, a call on one of those
-    /// moves the keyboard focus as Tab does (the batch's last call counts).
+    /// when the user moves it. The screen applied the calls on inputs; a
+    /// call on a view that takes presses moves the keyboard focus to it as
+    /// Tab does on the desktops (the batch's last call counts), on every
+    /// platform: iOS makes the view first responder and Android focuses
+    /// it, for a hardware keyboard, though Tab here stops only at inputs
+    /// there.
     pub(super) fn focus_calls(&mut self, batch: &MountBatch, focused: Option<NodeId>) {
         let now = self.screen.focused();
         if now != focused {
@@ -580,9 +665,6 @@ impl Headless {
                 self.send(new, EventKind::Focus, EventPayload::None);
                 self.select_on_focus(new);
             }
-        }
-        if !self.tabs_to_views() {
-            return;
         }
         let mut key = self.screen.key_focus();
         let mut to = None;
@@ -622,6 +704,26 @@ impl Headless {
         }
     }
 
+    /// Escape in input `id`. On the desktops, the web and in a terminal it
+    /// is reported (`onKeyPress`) and leaves the field (`onBlur`), as
+    /// their fields do: it never goes back from what is being typed, so a
+    /// dialog around the field closes on the next Escape. A composition
+    /// keeps it for the input method, and the phones' fields do nothing
+    /// with it.
+    fn escape_field(&mut self, id: NodeId) {
+        let leaves = self.environment.desktop() || self.environment.os == Os::Web;
+        if !leaves
+            || self
+                .screen
+                .input(id)
+                .is_none_or(|i| i.composition.is_some())
+        {
+            return;
+        }
+        self.key_press(id, "Escape");
+        self.move_focus(None);
+    }
+
     /// Backspace in input `id`: its last character goes.
     fn backspace(&mut self, id: nsh_core::NodeId) {
         self.key_press(id, "Backspace");
@@ -642,10 +744,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 }
 
@@ -747,4 +846,37 @@ fn shifted(c: char) -> char {
         .iter()
         .find(|(plain, _)| *plain == c)
         .map_or(c.to_ascii_uppercase(), |(_, s)| *s)
+}
+
+/// `items` with each role item that has no shortcut of its own given its
+/// platform's ([`nsh_core::desktop::MenuRole::shortcut`]), as the
+/// platforms' menus show and answer them.
+fn with_role_shortcuts(items: Vec<MenuItem>, mac: bool) -> Vec<MenuItem> {
+    items
+        .into_iter()
+        .map(|item| match item {
+            MenuItem::Action(mut action) => {
+                if action.shortcut.is_none() {
+                    action.shortcut = action.role.and_then(|r| r.shortcut(mac));
+                }
+                MenuItem::Action(action)
+            }
+            MenuItem::Submenu {
+                label,
+                enabled,
+                items,
+                icon,
+                symbol,
+                inline,
+            } => MenuItem::Submenu {
+                label,
+                enabled,
+                items: with_role_shortcuts(items, mac),
+                icon,
+                symbol,
+                inline,
+            },
+            other => other,
+        })
+        .collect()
 }

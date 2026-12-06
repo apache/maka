@@ -537,7 +537,7 @@ html[dir="rtl"] .doc-pager__arrow { display: inline-block; transform: scaleX(-1)
   .site-nav__inner { width: calc(100% - 2rem); }
   .site-nav__links { left: -1rem; right: -1rem; padding-inline: 1rem; }
   .site-nav__actions { gap: 0; }
-  .site-nav__actions > a[aria-label="GitHub"] { display: none; }
+  .site-nav__actions > a:is([aria-label="GitHub"], [aria-label="X"]) { display: none; }
 }
 
 /* The name goes before the actions stop fitting, with room for a longer

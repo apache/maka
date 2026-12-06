@@ -50,9 +50,9 @@ export default localizePackage({
           kind: 'settings',
           title: localizedTitle('Models'),
         },
-        subagents: {
+        roles: {
           kind: 'settings',
-          title: localizedTitle('Subagents'),
+          title: localizedTitle('Roles'),
         },
         skills: {
           kind: 'settings',
@@ -69,6 +69,10 @@ export default localizePackage({
         network: {
           kind: 'settings',
           title: localizedTitle('Network'),
+        },
+        storage: {
+          kind: 'settings',
+          title: localizedTitle('Storage'),
         },
         'system-permissions': {
           kind: 'settings',

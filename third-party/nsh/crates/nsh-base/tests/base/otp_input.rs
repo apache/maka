@@ -12,7 +12,7 @@ use std::{
 use nsh_base::{OtpInputCompleteEvent, OtpInputValidationType, input, otp_input};
 use nsh_core::{
     AutoFill, Color, Command, EventKind, EventPayload, MountItem, NodeId, PasteEvent, PayloadValue,
-    Size, prelude::*,
+    Size, platform::Os, prelude::*,
 };
 use nsh_engine::EngineConfig;
 use nsh_testing::Headless;
@@ -28,11 +28,15 @@ fn start<C: Component<Props = ()>>() -> Headless {
 /// [`start`], with the inputs made: whether each is secure, and whether
 /// it is a one-time code's field.
 fn start_observing<C: Component<Props = ()>>() -> (Headless, Inputs) {
-    let mut app = Headless::start(EngineConfig {
+    start_observing_with(EngineConfig {
         viewport: Size::new(px(390.0), px(844.0)),
         ..EngineConfig::new(nsh_testing::windowed_root::<C>())
     })
-    .unwrap();
+}
+
+/// [`start_observing`] with `config`.
+fn start_observing_with(config: EngineConfig) -> (Headless, Inputs) {
+    let mut app = Headless::start(config).unwrap();
     let inputs: Inputs = Arc::new(Mutex::new(Vec::new()));
     let seen = inputs.clone();
     app.observe(move |_, batch| {
@@ -404,6 +408,37 @@ fn the_caret_stays_at_the_end() {
     );
 }
 
+/// AppKit tells of the caret an edit leaves before the edit's text
+/// (#3780): typing must not take the caret back to where the text the
+/// input knows ends, or the next digit goes in before the last one.
+#[test]
+fn a_caret_reported_before_its_edit_is_not_moved_back() {
+    let mut config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<Uncontrolled>())
+    };
+    config.environment.os = Os::MacOs;
+    let (mut app, inputs) = start_observing_with(config);
+    app.type_text("id:otp", "123456").unwrap();
+    see(&mut app, "Changes [1,12,123,1234,12345,123456]");
+    let field = inputs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|i| i.2)
+        .expect("the field")
+        .0;
+    app.wait(Duration::from_millis(50)).unwrap();
+    let moved: Vec<_> = app
+        .screen()
+        .commands()
+        .iter()
+        .filter(|(id, c)| *id == field && matches!(c, Command::SetSelection { .. }))
+        .cloned()
+        .collect();
+    assert!(moved.is_empty(), "the caret was moved: {moved:?}");
+}
+
 #[test]
 fn the_apps_code_is_shown_and_only_its_changes_reported() {
     let mut app = start::<Controlled>();
@@ -594,4 +629,34 @@ fn keyboards<C: Component<Props = ()>>() -> Vec<KeyboardType> {
 fn a_numeric_code_shows_the_number_pad_and_an_alphanumeric_one_the_keyboard() {
     assert_eq!(keyboards::<Uncontrolled>(), [KeyboardType::Number]);
     assert_eq!(keyboards::<Alphanumeric>(), [KeyboardType::Default]);
+}
+
+/// A code field the app describes by its help line.
+#[component]
+fn DescribedCode() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            otp_input()
+                .test_id("code")
+                .accessibility_label("Code")
+                .accessibility_described_by(help),
+        )
+        .child(text("Sent by text message.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_field() {
+    let app = start::<DescribedCode>();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("label:Code"),
+        Ok(Some(screen.id("text:Sent by text message.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("label:Code"),
+        Ok(Some("Sent by text message.".to_owned()))
+    );
+    // The field under the cells takes the focus, not the cells' row.
+    assert_eq!(screen.accessibility_described_by("id:code"), Ok(None));
 }

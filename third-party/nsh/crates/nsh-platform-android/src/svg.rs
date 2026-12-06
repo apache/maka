@@ -5,7 +5,7 @@
 
 use jni::{
     JNIEnv,
-    objects::{JByteArray, JClass, JFloatArray, JIntArray},
+    objects::{JByteArray, JClass, JFloatArray, JIntArray, JObject, JObjectArray, JString},
     sys::{jfloat, jint},
 };
 
@@ -66,4 +66,45 @@ extern "system" fn Java_com_longbridge_nsh_Native_svg<'local>(
         return JByteArray::default();
     }
     env.byte_array_from_slice(&pixels).unwrap_or_default()
+}
+
+/// Draws all the SVG icons of a tab bar in one call on an image thread.
+/// Their longest side fits the icon slot. Failed documents leave a null
+/// entry, so Java can use the tab's named drawable.
+#[unsafe(no_mangle)]
+extern "system" fn Java_com_longbridge_nsh_Native_svgIcons<'local>(
+    mut env: JNIEnv<'local>,
+    _: JClass<'local>,
+    documents: JObjectArray<'local>,
+    size: jint,
+    dimensions: JIntArray<'local>,
+) -> JObjectArray<'local> {
+    let mut draw = || -> jni::errors::Result<_> {
+        let len = env.get_array_length(&documents)?;
+        let icons = env.new_object_array(len, "[B", JObject::null())?;
+        for i in 0..len {
+            env.with_local_frame(4, |env| {
+                let document = JString::from(env.get_object_array_element(&documents, i)?);
+                let svg: String = env.get_string(&document)?.into();
+                match nsh_core::svg::rasterize(svg.as_bytes(), size as u32) {
+                    Ok(raster) => {
+                        env.set_int_array_region(
+                            &dimensions,
+                            2 * i,
+                            &[raster.width as jint, raster.height as jint],
+                        )?;
+                        env.set_object_array_element(
+                            &icons,
+                            i,
+                            env.byte_array_from_slice(&raster.pixels)?,
+                        )?;
+                    }
+                    Err(err) => log::warn!("TabBar icon: {err}"),
+                }
+                Ok::<(), jni::errors::Error>(())
+            })?;
+        }
+        Ok(icons)
+    };
+    draw().unwrap_or_default()
 }

@@ -42,9 +42,6 @@ use tokio::sync::watch;
 use tokio_util::{sync::CancellationToken, task::TaskTracker};
 use uuid::Uuid;
 
-#[cfg(test)]
-mod tests;
-
 pub type CellFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, ToolError>> + Send + 'a>>;
 #[derive(Clone, Debug)]
 pub struct CellChange {

@@ -13,7 +13,7 @@ Computer Use 是獨立且持久的 JavaScript REPL，直接呼叫 cua_repl；無
   macOS 傳入已觀察的 app PID 時，會包含該 app 的浮動面板。
   視窗項目包含 `pid` 和 `bindable`，請選擇 `bindable: true` 的視窗。無法繫結的項目包含
   `bindingError`。macOS 可繫結視窗另提供 `applicationId` 和 `appPath`，繫結時會檢查目前視窗身分和應用程式授權。
-- `const app = await cua.getApp("Name / bundle ID / app path")` 或 `getApp({windowId})`。
+- `const app = await cua.getApp("Name / bundle ID / app path", {emit?})` 或 `getApp({windowId}, {emit?})`。
   macOS 會啟動缺少的應用程式。Windows getApp 選擇已開啟的視窗；先使用來自 cua.listApps() 的 ID 呼叫 `await cua.computer.launch_app({app: appId})`，再重新整理清單並選擇確切視窗。名稱有歧義時選擇確切視窗。Linux 要求應用程式已開啟。
 - `await cua.listBrowsers({emit?})`、`await cua.listTabs({browser?, emit?})`。
 - `const browser = await cua.getBrowser({id? , url?})`：只選擇，不開啟分頁。目標 URL 無需已開啟；有多個可用提供者時指定 ID。
@@ -54,7 +54,7 @@ macOS 捲動使用正的有限數字頁數，預設一頁，並拒絕 `{pixels}`
 
 輸入派發成功不代表已經確定應用程式的結果狀態。
 瀏覽器座標操作使用 CSS 視口座標，無需先擷取畫面；擷取畫面不縮放座標。Linux 視窗區域座標不需先擷取畫面即可使用。原生擷取畫面映射（macOS、Linux、Windows）在輸入操作後繼續有效，直到下一次觀察取代或視窗幾何／縮放變化；僅 AX 觀察會清除影像映射，而僅擷取畫面觀察會保留 macOS 已快取的輔助使用元素並印出像素尺寸（`Screenshot: WxH px`）。原生語義操作使用保留的輔助使用元素。應用程式選單僅限所屬程序和確切綁定視窗，關閉選單的內容不會顯示。選單互動可能啟用綁定視窗，並在選單開啟時保持啟用。
-原生座標和鍵盤輸入預設向綁定的確切視窗背景投遞。不支援背景投遞時會回報原因，不會自動改為前景重送；未驗證的操作可能已經投遞。網頁優先使用瀏覽器 Tab 操作，避免桌面焦點和指標輸入。原生文字優先使用 `typeText` 或 `setValue`；macOS `paste` 會優先背景投遞，僅在必要時回退至前景剪貼簿貼上；原生選單也可能啟用視窗。部分座標路徑可能移動系統指標，投遞中繼資料會回報實際路徑。需要時可明確呼叫原生 `app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 請求前景投遞（例如拖動標題列、調整視窗大小或跨視窗拖曳），預設為 `"background"`。不要自動重試未驗證的輸入或靜默切換模式。
+原生座標和鍵盤輸入預設向綁定的確切視窗背景投遞。不支援背景投遞時會回報原因，不會自動改為前景重送；未驗證的操作可能已經投遞。網頁優先使用瀏覽器 Tab 操作，避免桌面焦點和指標輸入。原生文字優先使用 `typeText` 或 `setValue`；macOS `paste` 會優先背景投遞，僅在必要時回退至前景剪貼簿貼上；原生選單也可能啟用視窗。部分座標路徑可能移動系統指標，投遞中繼資料會回報實際路徑。需要時可明確呼叫原生 `app.click([x, y], {deliveryMode:"foreground", mouseButton?, clickCount?})` (macOS/Windows)、`app.pressKey(key, {deliveryMode:"foreground"})`、`app.typeText(text, {deliveryMode:"foreground"})` 或 `app.drag(from, to, {deliveryMode:"foreground", button?, modifier?, durationMs?, steps?})` 請求前景投遞（例如拖動標題列、調整視窗大小或跨視窗拖曳），預設為 `"background"`。不要自動重試未驗證的輸入或靜默切換模式。
 <!-- /doc -->
 
 <!-- doc: desktop/raw -->

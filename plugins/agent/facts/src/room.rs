@@ -194,10 +194,14 @@ pub enum RoomParticipantActivity {
 pub struct RoomMember {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_name: Option<String>,
     pub session_id: String,
     pub title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub preset_name: Option<String>,
+    pub role_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_slug: Option<String>,
     pub workspace_path: String,
     pub activity: RoomParticipantActivity,
     #[serde(default)]

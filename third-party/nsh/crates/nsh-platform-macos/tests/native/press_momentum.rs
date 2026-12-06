@@ -1,9 +1,9 @@
-//! A press stops the momentum a trackpad flick left running: once the
-//! mouse goes down, the content stays where the press found it, though the
-//! system's momentum events keep coming. Without a press the same events
-//! move it (the control). The window is ordered in without activating the
-//! app, and the events go to the surface's view directly, so the check
-//! takes the focus from no one.
+//! A press stops the glide a trackpad flick left running: once the mouse
+//! goes down, the content stays where the press found it, though the
+//! system's momentum events keep coming. Without a press the glide goes on
+//! (the control). The window is ordered in without activating the app, and
+//! the events go to the surface's view directly, so the check takes the
+//! focus from no one.
 use std::{
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -193,7 +193,7 @@ fn check(press: bool) -> f32 {
     let ends = MOMENTUM_ENDS.load(Ordering::SeqCst);
     println!("press={press} flicked={before} moved_after={moved} momentum_ends={ends}");
     if press {
-        assert!(ends >= 1, "the press must end the momentum");
+        assert!(ends >= 1, "the press must end the glide");
     }
     surface.stop();
     window.close();
@@ -207,11 +207,11 @@ pub(super) fn run() {
     let unpressed = check(false);
     assert!(
         unpressed > 1.0,
-        "without a press the momentum keeps moving the list (moved {unpressed})"
+        "without a press the glide keeps moving the list (moved {unpressed})"
     );
     let pressed = check(true);
     assert!(
         pressed.abs() < 0.5,
-        "after a press the momentum must not move the list (moved {pressed})"
+        "after a press nothing moves the list (moved {pressed})"
     );
 }

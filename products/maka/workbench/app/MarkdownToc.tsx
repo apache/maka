@@ -32,14 +32,17 @@ import {
   type ListRef,
   type ViewRef,
 } from 'nsh';
-import { Button, Popover, Tooltip } from 'nsh/base';
+import { Popover, Tooltip } from 'nsh/base';
 import { tr } from './locale';
 import type { TocHeadingItem, TocLayoutMode } from './markdownTocModel';
 import {
+  Button,
   C,
   captionTextStyle,
   floatingStyle,
+  quietFocusStyle,
   radius,
+  stateLayer,
   tooltipStyle,
   tooltipTextStyle,
   fontWeights,
@@ -226,10 +229,7 @@ function TurnHeadingList(props: TurnHeadingListProps) {
                 gap: 6,
                 justifyContent: 'flex-start',
               }}
-              hoverStyle={{ backgroundColor: props.floating ? C.floatingRaised : C.card }}
-              focusVisibleStyle={{
-                backgroundColor: props.floating ? C.floatingRaised : C.cardRaised,
-              }}
+              focusVisibleStyle={quietFocusStyle()}
             >
               <If when={platform.idiom !== 'terminal'}>
                 <View
@@ -421,8 +421,7 @@ function CompactTocRail(props: {
               justifyContent: 'center',
               gap: 6,
             }}
-            hoverStyle={{ backgroundColor: C.card }}
-            focusVisibleStyle={{ backgroundColor: C.cardRaised }}
+            focusVisibleStyle={quietFocusStyle()}
           >
             <Each of={visibleMarks()} key={(item) => item.id}>
               {(item) => {

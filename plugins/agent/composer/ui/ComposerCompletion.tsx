@@ -20,7 +20,6 @@
 import { cleanup, effect, inputAction, List, Overlay, platform, signal, Text, View } from 'nsh';
 import { Input } from 'nsh/base';
 import type { Bounds, CaretEvent, InputRef, ListRef, ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import { keymap } from 'nsh';
 import { windowSize } from 'nsh';
 import { tr } from '../../../../products/maka/workbench/app/locale';
@@ -43,6 +42,7 @@ import {
 } from './composerCompletionSyntax.ts';
 import type { CompletionToken, Selection } from './composerCompletionSyntax.ts';
 import {
+  Button,
   C,
   captionTextStyle,
   controlDisabledStyle,
@@ -52,6 +52,7 @@ import {
   menuRowHoverStyle,
   menuRowStyle,
   menuSeparatorStyle,
+  stateLayer,
 } from '../../../../products/maka/workbench/app/ui';
 import { Icon } from '../../../../products/maka/workbench/app/Icon';
 import { createComposerPaste } from '../../../../products/maka/workbench/app/composerPaste';
@@ -135,6 +136,7 @@ export function createComposerCompletion(options: Options) {
   const queryInput = signal<ComposerEditor | null>(null);
   const querySelection = signal<Selection>({ start: 0, end: 0 });
   const queryComposing = signal(false);
+  const queryFocused = signal(false);
   const opened = signal<Read | null>(null);
   const rows = signal<Row[]>([]);
   const selected = signal(0);
@@ -435,10 +437,39 @@ export function createComposerCompletion(options: Options) {
       true,
     );
   };
+  const lookupRoles = async (read: Read) => {
+    const queryRoles = read.owner.completion.roles;
+    if (!queryRoles) return;
+    const roles = (await queryRoles(read.inputQuery))
+      .filter((role) => !role.overridden && role.availability.kind === 'available')
+      .slice(0, 8);
+    if (roles.length === 0) return;
+    appendRows(
+      read,
+      roles.map((role) =>
+        row(read, {
+          id: `role:${role.location}:${role.slug}`,
+          kind: 'insert',
+          insert: `[@${role.name.replace(/([\[\]\\])/g, '\\$1')}](maka://role/${role.slug}) `,
+          title: role.name,
+          detail: role.description || role.backendDisplay?.label || `@${role.slug}`,
+          get heading() {
+            return tr('Roles');
+          },
+          icon: 'bot',
+        }),
+      ),
+      true,
+    );
+  };
   const lookup = async (read: Read): Promise<void> => {
     if (read.source === 'files') return lookupFiles(read);
     if (read.source === 'references') {
-      for (const result of await Promise.allSettled([lookupSessions(read), lookupFiles(read)])) {
+      for (const result of await Promise.allSettled([
+        lookupRoles(read),
+        lookupSessions(read),
+        lookupFiles(read),
+      ])) {
         if (result.status === 'rejected') throw result.reason;
       }
       return;
@@ -916,11 +947,13 @@ export function createComposerCompletion(options: Options) {
           selection: querySelection,
           setSelection: (selection) => querySelection.set(selection),
           composing: queryComposing,
+          focused: queryFocused,
         }),
       );
       querySelection.set({ start: 0, end: 0 });
       node.focus();
     },
+    queryFocused,
     querySelection(event: Selection) {
       querySelection.set({ ...event });
     },
@@ -974,6 +1007,7 @@ export type ComposerCompletionView = Pick<
   | 'list'
   | 'query'
   | 'queryComposition'
+  | 'queryFocused'
   | 'queryInput'
   | 'queryPlaceholder'
   | 'querySelection'
@@ -1016,6 +1050,8 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
             <Icon name="search" color={C.muted} />
             <Input
               ref={state.queryInput}
+              onFocus={() => state.queryFocused.set(true)}
+              onBlur={() => state.queryFocused.set(false)}
               value={state.query()}
               onChange={({ value: text }) => state.query.set(text)}
               onSelectionChange={state.querySelection}
@@ -1101,10 +1137,9 @@ export function ComposerCompletion(props: { state: ComposerCompletionView }) {
                   style={{
                     ...menuRowStyle(),
                     height: ROW,
-                    backgroundColor: state.index() === index() ? C.floatingRaised : undefined,
+                    backgroundColor: state.index() === index() ? stateLayer('hover') : undefined,
                   }}
-                  hoverStyle={menuRowHoverStyle()}
-                  focusStyle={menuRowHoverStyle()}
+                  focusVisibleStyle={menuRowHoverStyle()}
                   disabledStyle={controlDisabledStyle}
                 >
                   <Icon name={row().icon} color={C.secondary} />

@@ -389,9 +389,8 @@ fn take_keyboard(surface: &Surface, view: &NshView) {
     }
 }
 
-/// `ref.blur()` on a custom view that has the focus. False when it does
-/// not.
-pub(crate) fn blur(surface: &Surface, view: &NshView) -> bool {
+/// `ref.blur()` on a custom view, when it has the focus.
+pub(crate) fn blur(surface: &Surface, view: &NshView) {
     let window = window_of(surface, view);
     let holds = surface
         .keyboard
@@ -399,12 +398,10 @@ pub(crate) fn blur(surface: &Surface, view: &NshView) -> bool {
         .borrow()
         .get(&window)
         .is_some_and(|held| held == view);
-    if !holds {
-        return false;
+    if holds {
+        surface.keyboard.focus.borrow_mut().remove(&window);
+        blur_view(surface, view);
     }
-    surface.keyboard.focus.borrow_mut().remove(&window);
-    blur_view(surface, view);
-    true
 }
 
 /// Blurs the focused custom view of window `window` (a modal is presented

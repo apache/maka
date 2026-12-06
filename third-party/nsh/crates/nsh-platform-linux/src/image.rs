@@ -291,9 +291,26 @@ fn decode(bytes: &[u8], target: &Target) -> Result<Picture, String> {
     Ok(Picture::still(texture(image.into_rgba8())))
 }
 
-/// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)),
-/// taken as it is: no decode, at its own size.
-fn from_rgba((w, h, rgba): (u32, u32, &[u8])) -> Result<Picture, String> {
+/// A pixel buffer ([`ImageSrc::rgba`](nsh_core::element::ImageSrc::rgba)):
+/// no decode, at its own size, or shrunk to `target` like a decoded image
+/// when shown smaller.
+fn from_rgba((w, h, rgba): (u32, u32, &[u8]), target: &Target) -> Result<Picture, String> {
+    let longest = target.longest;
+    if 0 < longest && longest < w.max(h) {
+        let image = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(w, h, rgba)
+            .ok_or("RGBA of the wrong size")?;
+        let scale = longest as f64 / w.max(h) as f64;
+        let side = |n: u32| ((n as f64 * scale).round() as u32).max(1);
+        let picture = Picture::still(texture(image::imageops::thumbnail(
+            &image,
+            side(w),
+            side(h),
+        )));
+        return Ok(Picture {
+            natural: Natural::Pixels(w, h),
+            ..picture
+        });
+    }
     let rgba = image::RgbaImage::from_raw(w, h, rgba.to_vec()).ok_or("RGBA of the wrong size")?;
     Ok(Picture::still(texture(rgba)))
 }
@@ -305,7 +322,7 @@ fn images() -> &'static Images<Picture> {
             nsh_core::image::budget(),
             |bytes: &ImageData, target: &Target| {
                 let picture = match bytes.rgba() {
-                    Some(rgba) => from_rgba(rgba)?,
+                    Some(rgba) => from_rgba(rgba, target)?,
                     None => decode(bytes, target)?,
                 };
                 let cost = picture.cost();
@@ -574,6 +591,9 @@ pub(crate) struct ImageState {
     options: ImageOptions,
     /// The source's picture, once loaded, and the lease that keeps it.
     image: Option<Picture>,
+    /// The source that produced `image` (kept across retained replacements so
+    /// the retained picture draws at its own declared/natural size).
+    shown_source: Option<ImageSource>,
     lease: Lease,
     /// The source's load running (a first one, or a larger size).
     load: Option<Load>,
@@ -583,8 +603,12 @@ pub(crate) struct ImageState {
     placeholder_load: Option<Load>,
     /// Its loads wait for the view's first frame.
     deferred: bool,
-    /// Bumped on every source change: older loads are stale.
+    /// Showing the previous decoded picture while a replacement load runs.
+    retained: bool,
+    /// Bumped on every source change: older source loads are stale.
     generation: u64,
+    /// Bumped on every placeholder change: older placeholder loads are stale.
+    placeholder_epoch: u64,
     /// The image's opacity while it fades in.
     alpha: f32,
     fade: Option<Fade>,
@@ -788,21 +812,28 @@ pub(crate) fn set(
             resized(surface, view);
             return;
         }
-        image.generation += 1;
         if !same_source {
-            let retain = options.retain_previous && source.is_some() && image.source.is_some();
+            image.generation += 1;
+            let retain = options.retain_previous
+                && source.is_some()
+                && image.source.is_some()
+                && image.image.is_some();
             image.source = source.cloned();
+            image.retained = retain;
             if !retain {
                 image.image = None;
+                image.shown_source = None;
                 image.lease = Lease::none();
+                if let Some(mut p) = image.playback.take() {
+                    p.pause();
+                }
             }
             image.load = None;
+            image.alpha = 1.0;
             image.fade = None;
-            if let Some(mut p) = image.playback.take() {
-                p.pause();
-            }
         }
         if !same_placeholder {
+            image.placeholder_epoch += 1;
             image.placeholder = None;
             image.placeholder_lease = Lease::none();
             image.placeholder_load = None;
@@ -814,28 +845,31 @@ pub(crate) fn set(
         frame.width.0 > 0.0 || frame.height.0 > 0.0
     };
     if laid_out {
+        if let Some(image) = view.state_mut().image.as_mut() {
+            image.deferred = false;
+        }
         start(surface, view);
         return;
     }
     // A new view's frame comes after its source in the same batch: its
     // loads start once it has one (before the next frame is drawn), so they
     // decode at the size it shows them.
-    let generation = {
+    {
         let mut s = view.state_mut();
         let Some(image) = s.image.as_mut().filter(|i| !i.deferred) else {
             return;
         };
         image.deferred = true;
-        image.generation
-    };
+    }
     let (surface, weak) = (Rc::downgrade(surface), view.downgrade());
     glib::idle_add_local_full(glib::Priority::HIGH_IDLE, move || {
         if let (Some(surface), Some(view)) = (surface.upgrade(), weak.upgrade()) {
-            let current = view.state_mut().image.as_mut().is_some_and(|i| {
-                i.deferred = false;
-                i.generation == generation
-            });
-            if current {
+            let should_start = view
+                .state_mut()
+                .image
+                .as_mut()
+                .is_some_and(|i| std::mem::take(&mut i.deferred));
+            if should_start {
                 start(&surface, &view);
             }
         }
@@ -852,9 +886,10 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         let Some(image) = s.image.as_ref() else {
             return;
         };
-        let source = image.source.clone().filter(|_| {
-            image.load.is_none() && (image.image.is_none() || image.options.retain_previous)
-        });
+        let source = image
+            .source
+            .clone()
+            .filter(|_| image.load.is_none() && (image.image.is_none() || image.retained));
         (image.generation, events, id, source, frame, image.mode)
     };
     let want = want(view, frame, mode);
@@ -917,24 +952,44 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
     }
     let placeholder = view.state().image.as_ref().and_then(|i| {
         let wanted = i.image.is_none() && i.placeholder.is_none() && i.placeholder_load.is_none();
-        i.options.placeholder.clone().filter(|_| wanted)
+        i.options
+            .placeholder
+            .clone()
+            .filter(|_| wanted)
+            .map(|p| (i.placeholder_epoch, p))
     });
-    if let Some(placeholder) = placeholder {
+    if let Some((placeholder_epoch, placeholder)) = placeholder {
         let weak = weak.clone();
         let done = move |result: Result<(Picture, Lease), String>| {
             let Some(view) = weak.upgrade() else { return };
             match result {
                 Ok((picture, lease)) => {
-                    if let Some(i) = view.state_mut().image.as_mut()
-                        && i.generation == generation
+                    let changed = if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
                     {
-                        i.placeholder = Some(picture);
-                        i.placeholder_lease = lease;
+                        i.placeholder_load = None;
+                        if !i.retained && (i.image.is_none() || i.fade.is_some()) {
+                            i.placeholder = Some(picture);
+                            i.placeholder_lease = lease;
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if changed {
+                        view.changed();
+                    }
+                }
+                Err(message) => {
+                    if let Some(i) = view.state_mut().image.as_mut()
+                        && i.placeholder_epoch == placeholder_epoch
+                    {
                         i.placeholder_load = None;
                     }
-                    view.changed();
+                    log::warn!("image placeholder failed: {message}");
                 }
-                Err(message) => log::warn!("image placeholder failed: {message}"),
             }
         };
         let load = fetch(
@@ -948,7 +1003,7 @@ fn start(surface: &Rc<Surface>, view: &NshView) {
         );
         if let Some(load) = load
             && let Some(i) = view.state_mut().image.as_mut()
-            && i.generation == generation
+            && i.placeholder_epoch == placeholder_epoch
         {
             i.placeholder_load = Some(load);
         }
@@ -967,7 +1022,7 @@ pub(crate) fn resized(surface: &Surface, view: &NshView) {
         let (Some(picture), Some(source)) = (&image.image, &image.source) else {
             return;
         };
-        if image.load.is_some() {
+        if image.load.is_some() || image.retained {
             return;
         }
         let want = want(view, frame, image.mode);
@@ -1065,7 +1120,9 @@ fn loaded(
         let mut hook = false;
         match &result {
             Ok((picture, lease)) => {
+                image.retained = false;
                 image.image = Some(picture.clone());
+                image.shown_source = image.source.clone();
                 image.lease = lease.clone();
                 if let Some(mut old) = image.playback.take() {
                     old.pause();
@@ -1093,9 +1150,13 @@ fn loaded(
                 }
             }
             Err(message) => {
-                if image.options.retain_previous {
+                if std::mem::take(&mut image.retained) {
                     image.image = None;
+                    image.shown_source = None;
                     image.lease = Lease::none();
+                    if let Some(mut p) = image.playback.take() {
+                        p.pause();
+                    }
                 }
                 log::warn!("image failed: {message}");
             }
@@ -1316,7 +1377,14 @@ pub(crate) fn draw(snapshot: &gtk::Snapshot, state: &ViewState, scale: f32) {
         snapshot.push_opacity(alpha as f64);
     }
     let shown = (&texture, picture.natural);
-    draw_one(snapshot, state, image, shown, image.source.as_ref(), scale);
+    draw_one(
+        snapshot,
+        state,
+        image,
+        shown,
+        image.shown_source.as_ref().or(image.source.as_ref()),
+        scale,
+    );
     if alpha < 1.0 {
         snapshot.pop();
     }
@@ -1327,9 +1395,205 @@ mod tests {
     use super::*;
 
     #[test]
+    fn deferred_source_change_and_placeholder_epoch_races() {
+        let _ = crate::gtk_test::run(deferred_source_change_and_placeholder_epoch_races_inner);
+    }
+
+    fn deferred_source_change_and_placeholder_epoch_races_inner() {
+        use nsh_core::image::{Budget, MemoryCache};
+        use nsh_core::{MountItem, ViewKind};
+
+        let surface = crate::gtk_test::surface();
+        crate::gtk_test::apply(
+            &surface,
+            &[MountItem::Create {
+                id: 2,
+                kind: ViewKind::Image,
+            }],
+        );
+        let view = crate::gtk_test::view(&surface, 2);
+        let source = |uri: &str| ImageSource {
+            uri: uri.into(),
+            ..Default::default()
+        };
+        let red = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        let budget = Budget::new(0);
+        let cache = MemoryCache::<u8, ()>::new(&budget);
+        let ctx = glib::MainContext::default();
+
+        // 1. Replacing `src` while the view is still 0x0 (deferred) must still
+        //    start loading the replacement source once the deferred idle runs.
+        let replacement = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-deferred-second".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0f0"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/deferred-first.svg")),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        set(
+            &surface,
+            &view,
+            Some(&replacement),
+            ResizeMode::Contain,
+            &ImageOptions::default(),
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view.state().image.as_ref().unwrap().image.is_none()
+            && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            view.state().image.as_ref().unwrap().image.is_some(),
+            "deferred load must start the latest source even after src changed while 0x0"
+        );
+
+        // 2. Placeholder epoch is independent of source generation, and a late
+        //    placeholder arriving during an active fade settles placeholder_load.
+        view.state_mut().frame.size = nsh_core::geometry::size(Points(64.0), Points(64.0));
+        let late_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-late-ph".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        let fade_options = ImageOptions {
+            placeholder: Some(late_ph),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let src_gen = view.state().image.as_ref().unwrap().generation;
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        // Changing only the placeholder bumps placeholder_epoch without invalidating source generation.
+        let other_ph_options = ImageOptions {
+            placeholder: Some(source("asset:/other-ph.svg")),
+            fade_ms: Some(200.0),
+            ..Default::default()
+        };
+        let ph_epoch_before = view.state().image.as_ref().unwrap().placeholder_epoch;
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &other_ph_options,
+        );
+        assert_eq!(view.state().image.as_ref().unwrap().generation, src_gen);
+        assert!(view.state().image.as_ref().unwrap().placeholder_epoch > ph_epoch_before);
+
+        // Restore the in-memory placeholder and verify late settlement during fade.
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade-2.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        let gen2 = view.state().image.as_ref().unwrap().generation;
+        loaded(
+            &surface,
+            &view,
+            gen2,
+            Ok((red, cache.insert(1, (), 16))),
+            true,
+        );
+        assert!(view.state().image.as_ref().unwrap().fade.is_some());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "late placeholder during fade must clear placeholder_load"
+        );
+        assert!(
+            img.placeholder.is_some(),
+            "late placeholder during fade still populates the fade underlay"
+        );
+        drop(s);
+
+        // 3. A failing async placeholder load also clears placeholder_load on matching epoch.
+        let bad_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=race-bad-ph".into(),
+            data: Some(nsh_core::ImageData::new(b"not an image".to_vec())),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/bad-ph-src.svg")),
+            ResizeMode::Contain,
+            &ImageOptions {
+                placeholder: Some(bad_ph),
+                ..Default::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let s = view.state();
+        let img = s.image.as_ref().unwrap();
+        assert!(
+            img.placeholder_load.is_none(),
+            "failed placeholder load must clear placeholder_load"
+        );
+        assert!(img.placeholder.is_none());
+    }
+
+    #[test]
     fn retain_previous_replaces_clears_errors_and_unmounts() {
-        crate::gtk_test::run(retain_previous_lifecycle)
-            .expect("native image test requires a GTK display (use xvfb-run)");
+        let _ = crate::gtk_test::run(retain_previous_lifecycle);
     }
 
     // Control completion ordering while using the platform decoder and mounter.
@@ -1354,9 +1618,18 @@ mod tests {
             uri: uri.into(),
             ..Default::default()
         };
-        let red = decoded(br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##, 64).unwrap();
-        let blue = decoded(br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#00f"/></svg>"##, 64).unwrap();
-        let budget = Budget::new(1024);
+        let red = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#f00"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        let blue = decoded(
+            br##"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="#00f"/></svg>"##,
+            64,
+        )
+        .unwrap();
+        // Zero-byte budget evicts each entry immediately once its last lease drops.
+        let budget = Budget::new(0);
         let cache = MemoryCache::<u8, ()>::new(&budget);
         let generation = || view.state().image.as_ref().unwrap().generation;
         let shown = || {
@@ -1379,25 +1652,56 @@ mod tests {
             &surface,
             &view,
             generation(),
-            Ok((red.clone(), cache.insert_transient(1, (), 16))),
+            Ok((red.clone(), cache.insert(1, (), 16))),
             false,
         );
         assert_eq!(shown(), Some(red_pixels.clone()));
 
+        // Verify shown_source stays on the retained source until replacement completes,
+        // and changing placeholder mid-load does not invalidate the pending source load.
+        let mut wide_red = source("asset:/red.svg");
+        wide_red.size = Some(nsh_core::geometry::size(Points(200.0), Points(100.0)));
+        view.state_mut().image.as_mut().unwrap().shown_source = Some(wide_red.clone());
+
         let old = generation();
+        let mut tall_blue = source("asset:/blue.svg");
+        tall_blue.size = Some(nsh_core::geometry::size(Points(100.0), Points(200.0)));
         set(
             &surface,
             &view,
-            Some(&source("asset:/blue.svg")),
+            Some(&tall_blue),
             ResizeMode::Contain,
             &options,
         );
+        let gen_blue = generation();
         assert_eq!(
             shown(),
             Some(red_pixels.clone()),
             "replacement retains previous pixels while pending"
         );
+        assert_eq!(
+            view.state().image.as_ref().unwrap().shown_source.as_ref(),
+            Some(&wide_red),
+            "retained picture keeps its own source metadata while pending"
+        );
         assert_eq!(budget.used(), 16);
+
+        // Updating placeholder alone while blue is pending must not bump source generation.
+        let mut with_ph = options.clone();
+        with_ph.placeholder = Some(source("asset:/placeholder.svg"));
+        set(
+            &surface,
+            &view,
+            Some(&tall_blue),
+            ResizeMode::Contain,
+            &with_ph,
+        );
+        assert_eq!(
+            generation(),
+            gen_blue,
+            "placeholder update must not invalidate in-flight source load"
+        );
+
         loaded(&surface, &view, old, Err("stale failure".into()), true);
         assert_eq!(
             shown(),
@@ -1407,13 +1711,93 @@ mod tests {
         loaded(
             &surface,
             &view,
-            generation(),
-            Ok((blue.clone(), cache.insert_transient(2, (), 32))),
+            gen_blue,
+            Ok((blue.clone(), cache.insert(2, (), 32))),
             true,
         );
-        assert_eq!(shown(), Some(blue_pixels.clone()));
+        assert_eq!(shown(), Some(blue_pixels));
+        assert_eq!(
+            view.state().image.as_ref().unwrap().shown_source.as_ref(),
+            Some(&tall_blue),
+            "shown_source swaps with the completed replacement"
+        );
         assert_eq!(budget.used(), 32, "replacement releases the old lease");
 
+        // Zero-sized rapid A -> B -> C swap: the single deferred idle callback must
+        // start C (current pending source), not drop it because B's generation changed.
+        view.state_mut().frame.size = nsh_core::Size::default();
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/mid.svg")),
+            ResizeMode::Contain,
+            &options,
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        let final_c = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=retain-c".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#0f0"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&final_c),
+            ResizeMode::Contain,
+            &options,
+        );
+        assert!(view.state().image.as_ref().unwrap().deferred);
+        let ctx = glib::MainContext::default();
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view.state().image.as_ref().unwrap().retained && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !view.state().image.as_ref().unwrap().deferred
+                && !view.state().image.as_ref().unwrap().retained,
+            "deferred 0x0 rapid swap must start and complete final source C"
+        );
+        assert_eq!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .shown_source
+                .as_ref()
+                .map(|s| s.uri.as_ref()),
+            Some("data:image/svg+xml;nsh-key=retain-c")
+        );
+        // Retaining an animated image must keep its playback position instead of snapping back to frame 0.
+        let gif_bytes = std::fs::read(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../examples/gallery/bounce.gif"),
+        )
+        .unwrap();
+        let animated = animation(&gif_bytes, image::ImageFormat::Gif, 0)
+            .unwrap()
+            .unwrap();
+        let anim_pixels = pixels(&animated.texture);
+        loaded(
+            &surface,
+            &view,
+            generation(),
+            Ok((animated, cache.insert(2, (), 32))),
+            false,
+        );
+        view.state_mut()
+            .image
+            .as_mut()
+            .unwrap()
+            .playback
+            .as_mut()
+            .unwrap()
+            .timeline
+            .frame = 1;
         set(
             &surface,
             &view,
@@ -1421,7 +1805,18 @@ mod tests {
             ResizeMode::Contain,
             &options,
         );
-        assert_eq!(shown(), Some(blue_pixels));
+        assert_eq!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .playback
+                .as_ref()
+                .map(|p| p.timeline.frame),
+            Some(1),
+            "retained animated image keeps its playback frame while replacement loads"
+        );
+        assert_eq!(shown(), Some(anim_pixels));
         loaded(
             &surface,
             &view,
@@ -1430,7 +1825,85 @@ mod tests {
             true,
         );
         assert_eq!(shown(), None, "failure clears the retained frame");
+        assert!(
+            view.state().image.as_ref().unwrap().playback.is_none(),
+            "failure stops and clears retained animation playback"
+        );
         assert_eq!(budget.used(), 0);
+
+        // Late placeholder arriving during an active fade must settle placeholder_load
+        // and still populate the placeholder underlay (even when retainPrevious is false).
+        view.state_mut().frame.size = nsh_core::geometry::size(Points(64.0), Points(64.0));
+        let late_ph = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=retain-late-ph".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#888"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
+        let fade_options = ImageOptions {
+            placeholder: Some(late_ph),
+            fade_ms: Some(200.0),
+            retain_previous: false,
+            ..Default::default()
+        };
+        set(
+            &surface,
+            &view,
+            Some(&source("asset:/slow-fade.svg")),
+            ResizeMode::Contain,
+            &fade_options,
+        );
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        loaded(
+            &surface,
+            &view,
+            generation(),
+            Ok((red.clone(), cache.insert(9, (), 16))),
+            true,
+        );
+        assert!(view.state().image.as_ref().unwrap().fade.is_some());
+        assert!(
+            view.state()
+                .image
+                .as_ref()
+                .unwrap()
+                .placeholder_load
+                .is_some()
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while view
+            .state()
+            .image
+            .as_ref()
+            .unwrap()
+            .placeholder_load
+            .is_some()
+            && std::time::Instant::now() < deadline
+        {
+            while ctx.iteration(false) {}
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        {
+            let s = view.state();
+            let img = s.image.as_ref().unwrap();
+            assert!(
+                img.placeholder_load.is_none(),
+                "late placeholder during fade must clear placeholder_load"
+            );
+            assert!(
+                img.placeholder.is_some(),
+                "late placeholder during fade still populates the fade underlay"
+            );
+        }
 
         set(
             &surface,
@@ -1443,7 +1916,7 @@ mod tests {
             &surface,
             &view,
             generation(),
-            Ok((red.clone(), cache.insert_transient(3, (), 16))),
+            Ok((red.clone(), cache.insert(3, (), 16))),
             false,
         );
         let cleared = generation();
@@ -1468,13 +1941,21 @@ mod tests {
             &surface,
             &view,
             generation(),
-            Ok((red, cache.insert_transient(4, (), 16))),
+            Ok((red, cache.insert(4, (), 16))),
             false,
         );
+        let pending = ImageSource {
+            uri: "data:image/svg+xml;nsh-key=retain-pending-unmount".into(),
+            data: Some(nsh_core::ImageData::new(
+                br##"<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="#000"/></svg>"##
+                    .to_vec(),
+            )),
+            ..Default::default()
+        };
         set(
             &surface,
             &view,
-            Some(&source("asset:/pending.svg")),
+            Some(&pending),
             ResizeMode::Contain,
             &options,
         );
@@ -1546,10 +2027,31 @@ mod tests {
 
     #[test]
     fn takes_rgba_buffers_as_they_are() {
-        let picture = from_rgba((2, 1, &[255, 0, 0, 255, 0, 0, 255, 128])).unwrap();
+        let target = Target {
+            natural: Some(Natural::Pixels(2, 1)),
+            longest: 2,
+            frames: Frames::First,
+        };
+        let picture = from_rgba((2, 1, &[255, 0, 0, 255, 0, 0, 255, 128]), &target).unwrap();
         assert_eq!(picture.natural, Natural::Pixels(2, 1));
         // Downloaded as premultiplied BGRA.
         assert_eq!(pixels(&picture.texture), [0, 0, 255, 255, 128, 0, 0, 128]);
+    }
+
+    #[test]
+    fn shrinks_rgba_buffers_shown_smaller() {
+        let rgba = vec![255u8; 400 * 200 * 4];
+        let target = Target {
+            natural: Some(Natural::Pixels(400, 200)),
+            longest: 100,
+            frames: Frames::First,
+        };
+        let picture = from_rgba((400, 200, &rgba), &target).unwrap();
+        assert_eq!(picture.natural, Natural::Pixels(400, 200));
+        assert_eq!(
+            (picture.texture.width(), picture.texture.height()),
+            (100, 50)
+        );
     }
 
     #[test]

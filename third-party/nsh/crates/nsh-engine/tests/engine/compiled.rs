@@ -430,6 +430,33 @@ fn dialogs_in_a_scroll_view_open_with_content_culling() {
     assert!(text_id(&batch, "far down").is_some());
 }
 
+const BUTTON_STRINGS: &str = r#"import { mount, Text, View } from "nsh";
+import { Button } from "nsh/base";
+
+mount(() => (
+  <View>
+    <Button testID="plain">Apply</Button>
+    <Button testID="wrapped">
+      <Text>Wrapped</Text>
+    </Button>
+  </View>
+));
+"#;
+
+/// A string in a `Button` (`<Button>Apply</Button>`, issue #3982) shows,
+/// as a text the button wraps it in, beside a `Text` child, which the
+/// button places as it is.
+#[test]
+fn a_string_in_a_button_shows() {
+    let (_engine, rx) = start_app(BUTTON_STRINGS);
+    let batch = next(&rx, |b| text_id(b, "Wrapped").is_some());
+    let shown = texts(&batch);
+    assert!(shown.contains(&"Apply".to_string()), "{shown:?}");
+    // The app's `Text` is its own node (JS's ids are even), not a span in
+    // a text of the button's.
+    assert_eq!(text_id(&batch, "Wrapped").map(|id| id % 2), Some(0));
+}
+
 const SLIDING_CARDS: &str = r#"import { createAnimatedValue, mount, Scroll, Text, View } from "nsh";
 
 // A page of sections that fade and slide 14pt up into place as they appear.
@@ -1730,7 +1757,7 @@ fn pages_report_trailing_header_item_presses_and_menu_selections() {
         })
         .expect("updated page");
     assert!(
-        nsh_core::element::header::same_right_buttons(&config.right_items, &updated.right_items),
+        nsh_core::element::header::same_buttons(&config.right_items, &updated.right_items),
         "same keys keep the UIBarButtonItems"
     );
     let new_edit_id = updated.right_items[0].press_id;

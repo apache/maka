@@ -170,7 +170,7 @@ pub(crate) fn MarkdownFileEditor(
     rich_editor()
         .editor(session)
         .flex_1()
-        .tab_navigation(true)
+        .tab_focus_mode(true)
         .on_focus(move || set_focus(true))
         .on_blur(move || {
             blur(false);

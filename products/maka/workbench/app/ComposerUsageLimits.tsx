@@ -18,18 +18,20 @@
  */
 
 import { Canvas, platform, Scroll, signal, Text, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 import type { ComposerBackend } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { composerToolbar, useToolbarCompact } from './composerToolbar';
 import { summarizeComposerUsage, type ComposerUsageSummary } from './composerUsageSummary';
 import { tr } from './locale';
 import { formatDecimal } from './numberFormat';
 import {
+  Button,
   C,
   captionTextStyle,
   composerToolbarControlStyle,
   floatingStyle,
   menuDetailTextStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -127,9 +129,8 @@ function ComposerUsagePopover(props: {
             gap: 4,
             flexShrink: 0,
           }}
-          hoverStyle={{ backgroundColor: C.pressed }}
-          focusStyle={{ backgroundColor: C.pressed }}
-          activeStyle={{ backgroundColor: C.surface }}
+          hoverStyle={{ backgroundColor: stateLayer('hover') }}
+          activeStyle={{ backgroundColor: stateLayer('press') }}
         >
           <If when={balanceSummary() !== null}>
             <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>

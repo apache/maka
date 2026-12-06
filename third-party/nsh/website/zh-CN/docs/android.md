@@ -46,7 +46,8 @@ Rust 应用的 APK 带有它自己的 `libnsh.so`，用你的 crate 构建，其
 
 APK 用 SDK 的 build tools 构建，不需要 Gradle；除非传入发布用的 keystore，否则用调试密钥签名。发布签名和图标见[打包](./packaging.md#android)。
 
-NSH 以 16 KB ELF 对齐构建 `libnsh.so`，并将未压缩的原生库按 16 KB ZIP 边界打包。
+NSH 以 16 KB ELF 对齐构建 `libnsh.so`。发布版 APK 中的原生库经过压缩，由 Android 在安装应用时解出；开发版 APK 和 App Bundle
+中的原生库不压缩，按 16 KB ZIP 边界存放。
 release APK 中的 `libnsh.so` 不带符号表和调试信息。完整的库位于运行时旁的 `symbols/<abi>/libnsh.so`（Rust 应用的在
 `.nsh/rust/android-rust-release/symbols/<abi>/`）：把它交给 `ndk-stack`，或作为原生调试符号上传到 Play Console，即可还原原生崩溃堆栈。
 
@@ -183,6 +184,29 @@ setContentView(column);
 
 视图的尺寸就是应用的窗口：NSH 按视图的尺寸布局应用，尺寸变化时重新布局。再次加载会替换正在运行的应用。完整示例见
 `examples/embed-android/src/com/longbridge/nsh/embeddemo/MainActivity.java`。
+
+### 宿主应用中的安全区域
+
+`NshView` 的安全区域来自它收到的 window insets：系统栏和刘海区域，减去视图没有压在下面的部分。应用用
+`safeAreaInsets()` 读取结果，再加上宿主用 `setAdditionalSafeAreaInsets` 额外设置的部分。
+
+- **窗口要画到系统栏下面。** 目标 Android 15（API 35）的应用默认就是 edge-to-edge。更早的版本要由宿主自己打开，
+  例如用 androidx 的 `EdgeToEdge.enable(activity)`，或 `WindowCompat.setDecorFitsSystemWindows(getWindow(), false)`。
+  否则系统栏在窗口外面，安全区域为 0。
+- **让 insets 传到视图。** 父视图上的监听器如果消费了 insets（返回 `WindowInsetsCompat.CONSUMED`，或给父视图加
+  padding 后往下传更小的 insets），`NshView` 的安全区域就是 0。请原样返回 insets。
+- **宿主自己的视图用同样的 insets 对齐。** 和应用并排的宿主视图（例如显示同一页面的 `WebView`）用
+  `ViewCompat.setOnApplyWindowInsetsListener` 读取，并原样返回 insets。insets 的单位是像素；除以
+  `getResources().getDisplayMetrics().density` 得到 dp，也就是默认缩放下 `WebView` 的 CSS 像素：
+
+```java
+ViewCompat.setOnApplyWindowInsetsListener(webView, (v, insets) -> {
+    Insets bars = insets.getInsets(WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout());
+    float density = v.getResources().getDisplayMetrics().density;
+    // 把 bars.top / density 和 bars.bottom / density 作为 CSS 变量交给页面。
+    return insets;
+});
+```
 
 ## `NshView`
 

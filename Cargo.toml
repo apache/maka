@@ -16,7 +16,7 @@
 # under the License.
 
 [workspace]
-exclude = ["third-party/nsh", "third-party/async-io", "third-party/gix-index", "third-party/gix-discover", "third-party/image-webp", "third-party/termina", "third-party/deno-node-sqlite"]
+exclude = ["third-party/nsh", "third-party/async-io", "third-party/gix-index", "third-party/gix-discover", "third-party/image-webp", "third-party/termina"]
 default-members = ["products/maka/cli", "platform/python-runtime"]
 members = [
     "platform/session-state",
@@ -85,6 +85,8 @@ members = [
     "plugins/agent/tools",
     "platform/i18n",
     "platform/ui-support",
+    "plugins/application/notes/api",
+    "plugins/application/notes/native",
     "plugins/workspace/workspace-web/native",
     "plugins/workspace/workspace-computer/native",
     "products/eval",
@@ -112,7 +114,7 @@ nsh-terminal = { path = "third-party/nsh/crates/nsh-terminal" }
 nsh-updater = { path = "third-party/nsh/crates/nsh-updater" }
 nsh-platform-linux = { path = "third-party/nsh/crates/nsh-platform-linux", default-features = false, features = ["js", "svg", "updater", "websocket", "zlib", "crypto", "editor", "emoji-picker", "highlight", "math", "plot", "rich-editor", "term"] }
 nsh-core = { path = "third-party/nsh/crates/nsh-core" }
-nsh-system-controls = "0.1.0"
+nsh-system-controls = "0.2.0"
 nsh-engine = { path = "third-party/nsh/crates/nsh-engine" }
 nsh-js = { path = "third-party/nsh/crates/nsh-js" }
 nsh-platform-tui = { path = "third-party/nsh/crates/nsh-platform-tui" }
@@ -141,11 +143,13 @@ maka-skills-api = { path = "plugins/skills/api" }
 maka-computer-native = { path = "plugins/workspace/workspace-computer/native" }
 maka-workspace-api = { path = "plugins/workspace/api" }
 maka-agent-authority = { path = "plugins/agent/authority" }
+maka-notes-api = { path = "plugins/application/notes/api" }
+maka-notes-native = { path = "plugins/application/notes/native" }
 maka-web-api = { path = "plugins/workspace/workspace-web/api" }
 maka-agent-api = { path = "plugins/agent/api" }
 maka-transport = { path = "platform/transport" }
-cua-driver-sdk = { git = "https://github.com/maka-agent/cua", rev = "327298ead8b5895d8f1e4d2c2e0e7d2301651f1f" }
-cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "327298ead8b5895d8f1e4d2c2e0e7d2301651f1f" }
+cua-driver-sdk = { git = "https://github.com/maka-agent/cua", rev = "360b11d03a14404e039d84aa9a606eae1e4c36dd" }
+cua-driver-contract = { git = "https://github.com/maka-agent/cua", rev = "360b11d03a14404e039d84aa9a606eae1e4c36dd" }
 agent-client-protocol = { version = "5.6.1", default-features = false, features = ["unstable_protocol_v2"] }
 apply-patch = { path = "plugins/workspace/workspace-files/patch" }
 cap-fs-ext = "4.0.3"
@@ -157,6 +161,7 @@ deno_core = "=0.413.0"
 # Deno Core fixes the shared error ABI to this exact release.
 deno_error = "=0.7.1"
 fastrand = "2.5.0"
+proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
 gix = { version = "=0.91.0", default-features = false, features = ["sha1", "sha256"] }
 imagesize = { version = "=0.15.0", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
@@ -337,17 +342,13 @@ opt-level = 3
 nsh-core = { path = "third-party/nsh/crates/nsh-core" }
 nsh-platform-ios = { path = "third-party/nsh/crates/nsh-platform-ios" }
 nsh-platform-android = { path = "third-party/nsh/crates/nsh-platform-android" }
-zbus = { git = "https://github.com/maka-agent/cua", rev = "327298ead8b5895d8f1e4d2c2e0e7d2301651f1f" }
-nom = { git = "https://github.com/maka-agent/cua", rev = "327298ead8b5895d8f1e4d2c2e0e7d2301651f1f" }
+zbus = { git = "https://github.com/maka-agent/cua", rev = "360b11d03a14404e039d84aa9a606eae1e4c36dd" }
+nom = { git = "https://github.com/maka-agent/cua", rev = "360b11d03a14404e039d84aa9a606eae1e4c36dd" }
 reqwest = { path = "third-party/reqwest" }
 gix-index = { path = "third-party/gix-index" }
 gix-discover = { path = "third-party/gix-discover" }
 image-webp = { path = "third-party/image-webp" }
 async-io = { path = "third-party/async-io" }
-# Deno published this crate before its upstream rustls security update.
-deno_tls = { path = "third-party/deno-tls" }
-# Share the workspace SQLite library with Deno’s Node SQLite extension.
-deno_node_sqlite = { path = "third-party/deno-node-sqlite" }
 
 # Shared terminal image codec.
 icy_sixel = { path = "third-party/nsh/third-party/icy_sixel" }

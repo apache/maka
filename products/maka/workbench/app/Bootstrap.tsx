@@ -28,9 +28,8 @@ import {
   Text,
   View,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { Window } from 'nsh/desktop';
-import { TITLE_BAR_HEIGHT, WINDOW_MIN_SIZE } from './chrome';
+import { WINDOW_MIN_SIZE, windowTitleBarHeight } from './chrome';
 import { delayed } from './delayed';
 import { createPlugins } from './plugins/registry';
 import { PluginInstances, renderContribution } from './plugins/RuntimeView';
@@ -41,7 +40,15 @@ import { appIcons, supportsAppIcon } from './appIcons';
 import { initializeAppearance } from './appearance';
 import { initializeComposerToolbar } from './composerToolbar';
 import { initializeSidebarPreferences } from './sidebarPreferences';
-import { C, controlFocusStyle, controlHoverStyle, controlStyle, lineWidth, fontSizes } from './ui';
+import {
+  Button,
+  C,
+  controlHoverStyle,
+  controlStyle,
+  lineWidth,
+  quietFocusStyle,
+  fontSizes,
+} from './ui';
 import { LOADING_DELAY_MS, LoadingState } from './Loading';
 import { nativeDesktop } from './nativeDesktop';
 
@@ -142,8 +149,7 @@ function Bootstrap() {
               accessibilityLabel={tr('Retry')}
               onPress={plugins.runtime.retryUpdates}
               style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              focusStyle={quietFocusStyle()}
             >
               <Text style={{ color: C.accentText }}>{tr('Retry')}</Text>
             </Button>
@@ -157,7 +163,7 @@ mount(() => (
   <Window
     id="main"
     title="Maka"
-    titleBar={{ style: 'hidden', height: TITLE_BAR_HEIGHT }}
+    titleBar={{ style: 'hidden', height: windowTitleBarHeight }}
     minSize={WINDOW_MIN_SIZE}
     restoreBounds
     closeOnPress={false}

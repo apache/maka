@@ -1078,11 +1078,18 @@ pub(crate) fn discard_implicit(cx: *mut JsContext, implicit: Implicit) {
 /// Keeps the implicit first window unopened: the app declares `<Window>`
 /// scenes of its own, whose nodes were inserted into its node (the app
 /// root's only content). The node stays in the app root as their home.
-pub(crate) fn forget_implicit(cx: *mut JsContext, implicit: Implicit) {
+pub(crate) fn forget_implicit(cx: *mut JsContext, implicit: Implicit) -> Result<(), JsValue> {
     windows(cx).pending.borrow_mut().take();
+    // A home is not shown: it appears at once, without the motion of a
+    // dialog presented over the main window, which a platform would play
+    // (and a test wait for) at launch, though nothing on screen moves.
+    let none = string(cx, "none");
+    let animation = dom::set_prop_value(cx, implicit.node, "animation", none);
+    free(cx, none);
     // The app root's context points at its ref.
     windows(cx).unopened.borrow_mut().push(implicit.handle);
     free(cx, implicit.node);
+    animation
 }
 
 /// Opens the implicit first window, around its node in the app root, with
@@ -1267,12 +1274,19 @@ unsafe extern "C" fn window_component(
     // The app root declares the app's windows, open or not: `mount` makes
     // no implicit first window for a root that does.
     dom::note_declared_window(cx);
+    // Whether `open` lets the window open, notifying only when that
+    // changes: the scene follows the value, not each run of the expression
+    // that gives it, so a re-run that stays true leaves the open window
+    // (and its content) as it is, as other props re-running do.
+    let open_run = native(cx, window_open_run, 0, 0, &mut [props]);
+    let open = reactive::memo(cx, open_run, true);
     // A terminal app fills the terminal: its one surface is the app's, as
     // on the phones and the web, and no window root is made.
     if !windows_supported(cx) {
         // One surface: the scene is its content while `open`, and follows
         // `open` as a scene does on the desktops.
-        let run = native(cx, mobile_window_run, 0, 0, &mut [props]);
+        let run = native(cx, mobile_window_run, 0, 0, &mut [props, open]);
+        free(cx, open);
         let shown = reactive::memo(cx, run, false);
         return reactive::finish_value(cx, shown);
     }
@@ -1283,9 +1297,10 @@ unsafe extern "C" fn window_component(
     // object's flag) and `tick`, which runs the memo again.
     let state = new_object(cx);
     let tick = reactive::new_signal(cx, number(0.0));
-    let run = native(cx, window_run, 0, 0, &mut [props, state, tick]);
+    let run = native(cx, window_run, 0, 0, &mut [props, state, tick, open]);
     free(cx, state);
     free(cx, tick);
+    free(cx, open);
     let shown = reactive::memo(cx, run, false);
     reactive::finish_value(cx, shown)
 }
@@ -1299,12 +1314,38 @@ unsafe extern "C" fn mobile_window_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: one data value (props).
-    let props = unsafe { *data };
-    if !window_is_open(cx, props) {
+    // SAFETY: two data values (props, the `open` memo).
+    let (props, open) = unsafe { (*data, *data.add(1)) };
+    if !read_open(cx, open) {
         return qjs::JS_NULL;
     }
     get(cx, props, c"children")
+}
+
+/// `<Window>`'s `open` memo (data: props): whether it lets it open.
+unsafe extern "C" fn window_open_run(
+    cx: *mut JsContext,
+    _this: JsValue,
+    _argc: c_int,
+    _argv: *mut JsValue,
+    _magic: c_int,
+    data: *mut JsValue,
+) -> JsValue {
+    // SAFETY: one data value (props).
+    let props = unsafe { *data };
+    if window_is_open(cx, props) {
+        qjs::JS_TRUE
+    } else {
+        qjs::JS_FALSE
+    }
+}
+
+/// Reads the `open` memo (tracked).
+fn read_open(cx: *mut JsContext, open: JsValue) -> bool {
+    let v = read(cx, open);
+    let on = truthy(cx, v);
+    free(cx, v);
+    on
 }
 
 /// Whether a `<Window>`'s `open` (or `defaultOpen`) lets it open.
@@ -1330,7 +1371,8 @@ fn flag(cx: *mut JsContext, state: JsValue, key: &CStr) -> bool {
     on
 }
 
-/// `<Window>`'s memo: its dialog root while it is open, else `null`.
+/// `<Window>`'s memo (data: props, state, tick, the `open` memo): its
+/// dialog root while it is open, else `null`.
 unsafe extern "C" fn window_run(
     cx: *mut JsContext,
     _this: JsValue,
@@ -1339,11 +1381,10 @@ unsafe extern "C" fn window_run(
     _magic: c_int,
     data: *mut JsValue,
 ) -> JsValue {
-    // SAFETY: three data values (props, state, tick).
-    let (props, state, tick) = unsafe { (*data, *data.add(1), *data.add(2)) };
+    // SAFETY: four data values (props, state, tick, the `open` memo).
+    let (props, state, tick, open) = unsafe { (*data, *data.add(1), *data.add(2), *data.add(3)) };
     free(cx, read(cx, tick));
-    let open = window_is_open(cx, props);
-    if !open {
+    if !read_open(cx, open) {
         // The app followed (or closed it itself): the next `open` opens it.
         set(cx, state, c"closed", qjs::JS_FALSE);
         return qjs::JS_NULL;
@@ -1419,6 +1460,9 @@ unsafe extern "C" fn window_run(
             // `ref`: the window's `WindowRef` (a variable's assignment, a
             // signal or a function, as the compiler gives it).
             let target = get(cx, props, c"ref");
+            if is_exception(target) {
+                return Err(target);
+            }
             let r = dom::apply_ref(cx, target, handle);
             free(cx, target);
             r?;
@@ -1438,6 +1482,9 @@ unsafe extern "C" fn window_run(
             let effect = native(cx, attributes_effect, 0, 0, &mut [props, number(id as f64)]);
             free(cx, reactive::render_effect(cx, effect));
             let children = get(cx, props, c"children");
+            if is_exception(children) {
+                return Err(children);
+            }
             let r = dom::insert_value_at(cx, node, children, None);
             free(cx, children);
             r
@@ -1938,7 +1985,7 @@ mod tests {
             try {
                 mount(() => Window({
                     id: "failed",
-                    ref() {
+                    get children() {
                         cleanup(() => { __cleaned++; });
                         effect(() => { __source(); __runs++; });
                         keymap.bind("mod+k", () => {});
@@ -1958,6 +2005,57 @@ mod tests {
         )
         .unwrap();
         assert_eq!(keymap_size(&host), 0);
+    }
+
+    /// The animations the modals of `host`'s ops were given.
+    fn modal_animations(host: &Host) -> Vec<(u32, nsh_core::ScreenAnimation)> {
+        let mut ops = Vec::new();
+        host.take_ops(&mut ops);
+        ops.into_iter()
+            .filter_map(|op| match op {
+                Op::SetProp {
+                    id,
+                    prop: Prop::Screen(nsh_core::ScreenProp::Animation(animation)),
+                } => Some((id, animation)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A root declaring `<Window>` scenes keeps the implicit first window's
+    /// node, unopened, as their home: it appears at once, as nothing shows
+    /// it. A root returning views opens that window, which keeps the
+    /// default.
+    #[test]
+    fn the_home_of_declared_windows_appears_at_once() {
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { Window } from "nsh/desktop";
+            import { element } from "nsh:rt";
+            mount(() => Window({ id: "main", get children() { return element("view"); } }));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            modal_animations(&host)
+                .into_iter()
+                .map(|(_, a)| a)
+                .collect::<Vec<_>>(),
+            [nsh_core::ScreenAnimation::None]
+        );
+
+        let host = desktop_host();
+        host.eval_source(
+            r#"
+            import { mount } from "nsh";
+            import { element } from "nsh:rt";
+            mount(() => element("view"));
+            "#,
+        )
+        .unwrap();
+        assert_eq!(modal_animations(&host), []);
     }
 
     #[test]

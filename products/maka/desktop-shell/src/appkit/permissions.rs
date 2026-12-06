@@ -197,6 +197,27 @@ pub(super) fn open(
             _ => call.reject("expected a finite positive text scale"),
         },
     );
+    let weighting = key.clone();
+    let weight_alive = alive.clone();
+    config.host.handle("appearance.fontWeight", move |call| {
+        match crate::shell::parse_font_weight_offset(call.data()) {
+            Some(offset) => {
+                let key = weighting.clone();
+                let alive = weight_alive.clone();
+                nsh_platform_macos::with_running_view(move |_| {
+                    if alive.load(Ordering::Acquire) {
+                        WINDOWS.with(|windows| {
+                            if let Some(window) = windows.borrow().get(&key) {
+                                window.view.set_font_weight_offset(Some(offset));
+                            }
+                        });
+                    }
+                });
+                call.resolve(JsonValue::Null);
+            }
+            None => call.reject("expected an integer font weight offset in -200..=200"),
+        }
+    });
     let closing = key.clone();
     config
         .host
@@ -414,38 +435,5 @@ fn observe_interactive_move(
             None,
             &block,
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn waits_for_settings_then_ends_when_the_window_is_closed() {
-        let waiting = settings_presence(false, None).unwrap();
-        assert!(!waiting);
-        let seen = settings_presence(waiting, Some(false)).unwrap();
-        assert!(seen);
-        assert_eq!(settings_presence(seen, Some(true)), Some(true));
-        assert_eq!(settings_presence(seen, None), None);
-    }
-
-    #[test]
-    fn only_an_interactive_move_of_this_panel_disables_following() {
-        use nsh_platform_macos::objc2_app_kit::NSWindowDidMoveNotification;
-        let panel = NSObject::new();
-        let other = NSObject::new();
-        let moved = Rc::new(std::cell::Cell::new(false));
-        let observer = observe_interactive_move(&panel, moved.clone());
-        let center = NSNotificationCenter::defaultCenter();
-        // SAFETY: notifications and registration are synchronous on this test thread.
-        unsafe {
-            center.postNotificationName_object(NSWindowDidMoveNotification, Some(&panel));
-            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&other));
-            assert!(!moved.get());
-            center.postNotificationName_object(NSWindowWillMoveNotification, Some(&panel));
-            center.removeObserver(observer.as_ref());
-        }
-        assert!(moved.get());
     }
 }

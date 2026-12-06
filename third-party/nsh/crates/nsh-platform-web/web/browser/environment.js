@@ -31,6 +31,9 @@ export function createEnvironment(reactive, invoke, dom) {
       measurementSystem: "us", temperatureUnit: "fahrenheit" } };
   const fields = Object.fromEntries(Object.entries(initial).map(([name, value]) => [name, reactive.signal(value)]));
   const tokens = reactive.signal(0);
+  // What the user last gave the page input with, as the engine reports it
+  // (`setInputModality`): none before any.
+  const inputModality = reactive.signal(null);
   const insets = reactive.context(() => fields.safeArea());
   const platform = { name: "web", os: "web", version: "0.0", idiom: "desktop", desktop: true, catalyst: false,
     select(spec) {
@@ -75,6 +78,7 @@ export function createEnvironment(reactive, invoke, dom) {
     // so no stats either.
     fpsEnabled: () => false,
     perfStats: () => null,
+    inputModality: () => inputModality(),
   };
   const accessibility = { reduceMotion: () => fields.reduceMotion(), screenReaderEnabled: () => fields.screenReader() };
   // nsh-js's `appInfo` (`env.rs`): what the build wrote, handed over by
@@ -109,6 +113,7 @@ export function createEnvironment(reactive, invoke, dom) {
       dom.rootProp("layoutDirectionRtl", next.rtl);
     },
     changedTokens() { tokens.update(value => value + 1); },
+    setInputModality(modality) { if (reactive.untracked(inputModality) !== modality) inputModality.set(modality); },
     // `setLocale`'s language, shown at once; the engine's next environment
     // carries it too.
     showLocale(tag) {

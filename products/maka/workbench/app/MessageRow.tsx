@@ -55,14 +55,17 @@ import {
   Disclosure,
   disclosureContentInset,
   disclosureTitleStyle,
+  layered,
   floatingStyle,
   IconButton,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
   secondaryTextStyle,
   textTooltip,
   raisedShadow,
+  sheetStyle,
   fontSizes,
   menuDetailTextStyle,
 } from './ui';
@@ -416,7 +419,6 @@ export function MessageRow({
               through: value.metadataThrough ?? through(),
             };
           });
-          // Agent messages use Markdown; scheduled prompts show their source text.
           const agentMarkdown = (text?: () => string) => (
             <MarkdownBody
               sessionId={sessionId}
@@ -602,7 +604,10 @@ export function MessageRow({
             }
           });
         }
-        const revealed = menu && 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100';
+        const revealed =
+          menu && !isTouchIdiom()
+            ? 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+            : undefined;
         const toggleSource = () =>
           inputAction(setSourceMode, { sessionId, key: rowKey(row()), value: !sourceMode() });
         const Item = (props: { label: string; disabled?: boolean; select(): void }) => (
@@ -765,7 +770,7 @@ export function MessageRow({
                                 minWidth: 0,
                                 justifyContent: 'flex-start',
                                 alignItems: 'center',
-                                gap: 8,
+                                gap: isTouchIdiom() ? 4 : 8,
                                 // The first glyph starts where the message does.
                                 marginLeft:
                                   platform.idiom === 'terminal'
@@ -970,10 +975,20 @@ export function MessageRow({
                         width: userPresentation().kind === 'markdown' ? '78%' : undefined,
                         paddingHorizontal: 16,
                         paddingVertical: compactChat ? 10 : 16,
-                        borderRadius: compactChat ? radius(17) : radius(20),
-                        backgroundColor: highlighted?.() ? C.cardRaised : beside ? C.panel : C.card,
                         gap: 8,
-                        ...raisedShadow(),
+                        ...(platform.idiom === 'terminal'
+                          ? {
+                              borderRadius: compactChat ? radius(17) : radius(20),
+                              ...raisedShadow(),
+                            }
+                          : sheetStyle(compactChat ? 17 : 20, true)),
+                        backgroundColor: highlighted?.()
+                          ? layered(C.sheet, 'selected')
+                          : beside
+                            ? C.panel
+                            : platform.idiom === 'terminal'
+                              ? C.card
+                              : C.sheet,
                       }}
                     >
                       <MessageQuotes quotes={() => row().quotes ?? []} />

@@ -19,6 +19,11 @@
 
 <h1 align="center"><img src="assets/logo.png" alt="Maka" width="72" align="absmiddle" /> Apache Maka (Incubating)</h1>
 
+<p align="center">
+  <a href="https://maka.apache.org/en/downloads/"><img src="https://img.shields.io/badge/Apache%20Release-0.2.2%20(incubating)-blue" alt="Apache Release 0.2.2 (incubating)" /></a>
+  <a href="https://github.com/apache/maka/releases/tag/nightly"><img src="https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgithub.com%2Fapache%2Fmaka%2Freleases%2Fdownload%2Fnightly%2Flatest.json&amp;query=%24.version&amp;label=nightly%20(test%20only)&amp;color=orange" alt="Nightly build (test only)" /></a>
+</p>
+
 [简体中文](README.zh-CN.md)
 
 Apache Maka (Incubating) is a local-first agent workspace for the terminal and desktop. A background Rust Runtime Host owns model execution, sandboxing, permissions, and SQLite state, keeping an auditable record of every run, approval, and tool receipt.
@@ -67,5 +72,7 @@ Run `just --list` to see common development recipes. Further reading: [Architect
 **Apache Releases**: The latest approved release is Apache Maka `0.2.2` (incubating). The signed source archive is the official release; see the [downloads page](https://maka.apache.org/en/downloads/) and [`.github/ASF_SOURCE_RELEASE.md`](.github/ASF_SOURCE_RELEASE.md) for verification instructions.
 
 **Convenience builds**: `@maka-agent/cli` is a thin npm wrapper that dispatches to a platform-specific native binary package built from a single verified source archive; see [packages/cli](packages/cli/README.md).
+
+**Nightly builds**: Rolling pre-release binaries and install scripts are published at [GitHub Releases (`nightly`)](https://github.com/apache/maka/releases/tag/nightly). Nightly builds are unofficial developer previews for testing and are not official ASF releases.
 
 Apache Maka is an effort undergoing incubation at The Apache Software Foundation (ASF). See [DISCLAIMER](DISCLAIMER), [LICENSE](LICENSE), and [NOTICE](NOTICE).

@@ -36,6 +36,7 @@ function Item(props: {
       checked={props.checked}
       role={props.radio ? "menuitemradio" : undefined}
       closeOnSelect={!props.keepOpen}
+      destructive={props.danger}
       indicatorClass={menuIndicator}
       indicator={props.checked === undefined ? undefined : <MenuMark kind={props.radio ? "dot" : "check"} size={menuItemSize.icon} tint={colors.accent} />}
       {...menuItemLook()}

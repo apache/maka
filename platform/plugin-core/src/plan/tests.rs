@@ -465,11 +465,18 @@ fn compositions_select_nested_or_standalone_ui_roots_without_host_execution() {
                         ("app".into(), UiContribution::Root),
                         (
                             "main".into(),
-                            UiContribution::Panel {
+                            UiContribution::Stage {
                                 title: UiText {
                                     fallback: "Details".into(),
                                     translations: BTreeMap::new(),
                                 },
+                                icon: None,
+                                shortcut: None,
+                                order: None,
+                                singleton: true,
+                                launchpad: false,
+                                schemes: Vec::new(),
+                                extensions: Vec::new(),
                             },
                         ),
                     ]),
@@ -1052,5 +1059,130 @@ fn field_overrides_preserve_nested_intent_without_freezing_sibling_defaults() {
             .unwrap_err()
             .to_string()
             .contains("overlapping configuration field edits")
+    );
+}
+
+#[test]
+fn disabled_provider_omitted_for_optional_many_and_rejected_for_required_one() {
+    let mut packages = Packages::default();
+    let provider_contract = contract();
+    let mut provider_entry = entry();
+    provider_entry.configuration = json!({"type": "object"}).into();
+    provider_entry.exports.insert(
+        "tools".into(),
+        Export {
+            contract: provider_contract.clone(),
+            availability: Availability::Required,
+        },
+    );
+    packages
+        .insert(
+            package("provider", 1),
+            Declaration {
+                host: Some(provider_entry),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    let mut optional_consumer = entry();
+    optional_consumer.configuration = json!({"type": "object"}).into();
+    optional_consumer.imports.insert(
+        "toolProviders".into(),
+        Import {
+            contract: provider_contract.clone(),
+            cardinality: Cardinality::Many { min: 0, max: 32 },
+        },
+    );
+    packages
+        .insert(
+            package("agent", 1),
+            Declaration {
+                host: Some(optional_consumer),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    let mut required_consumer = entry();
+    required_consumer.configuration = json!({"type": "object"}).into();
+    required_consumer.imports.insert(
+        "required".into(),
+        Import {
+            contract: provider_contract,
+            cardinality: Cardinality::One,
+        },
+    );
+    packages
+        .insert(
+            package("ui", 1),
+            Declaration {
+                host: Some(required_consumer),
+                ui: None,
+                composition: None,
+            },
+        )
+        .unwrap();
+
+    // Disabling a provider wired into Many { min: 0 } omits it without losing the wiring.
+    let disabled_many: Input = serde_json::from_value(json!({
+        "instances": {
+            "p": {
+                "key": Uuid::from_u128(10),
+                "package": { "source": "pinned", "package": package("provider", 1) },
+                "usePackage": "host",
+                "disabled": true
+            },
+            "agent": {
+                "key": Uuid::from_u128(11),
+                "package": { "source": "pinned", "package": package("agent", 1) },
+                "usePackage": "host",
+                "bindings": {
+                    "toolProviders": [{ "kind": "instance", "path": ["p"], "export": "tools" }]
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let plan = Plan::prepare(&disabled_many, &packages, &RemoteExports::new()).unwrap();
+    assert!(instance(&plan, &["agent"]).bindings["toolProviders"].is_empty());
+
+    // Re-enabling restores the binding.
+    let mut reenabled = disabled_many;
+    reenabled.instances.get_mut("p").unwrap().disabled = false;
+    let plan = Plan::prepare(&reenabled, &packages, &RemoteExports::new()).unwrap();
+    assert_eq!(
+        instance(&plan, &["agent"]).bindings["toolProviders"].len(),
+        1
+    );
+
+    // Required Cardinality::One still fails with the exact disabled-provider error.
+    let disabled_required: Input = serde_json::from_value(json!({
+        "instances": {
+            "p": {
+                "key": Uuid::from_u128(10),
+                "package": { "source": "pinned", "package": package("provider", 1) },
+                "usePackage": "host",
+                "disabled": true
+            },
+            "ui": {
+                "key": Uuid::from_u128(12),
+                "package": { "source": "pinned", "package": package("ui", 1) },
+                "usePackage": "host",
+                "bindings": {
+                    "required": [{ "kind": "instance", "path": ["p"], "export": "tools" }]
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let err = Plan::prepare(&disabled_required, &packages, &RemoteExports::new())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("binding selects a disabled provider"),
+        "unexpected error: {err}"
     );
 }

@@ -12,6 +12,11 @@
 //! ([`Hosted`]): drawn above the whole app, modals included, with Direct2D
 //! and DirectWrite, laid out against the root's size and placed again when
 //! the window is resized ([`crate::surface::Surface::on_resized`]).
+//!
+//! A build after the first does not interrupt the app: the client keeps it
+//! and the host shows a small "Update ready · Reload" button at the top
+//! center ([`DevEvent::UpdateReady`]); a click, Ctrl+R or F5 applies it
+//! ([`DevClient::reload`]).
 
 use std::{
     borrow::Cow,
@@ -32,6 +37,7 @@ use nsh_dev::{
 use nsh_engine::{App, BYTECODE_VERSION, Bundle, HotUpdate, Limits, Policy};
 use rustc_hash::FxHashMap;
 use windows::{
+    Win32::Foundation::RECT,
     Win32::Graphics::{
         Direct2D::{D2D1_DRAW_TEXT_OPTIONS_NONE, D2D1_ROUNDED_RECT},
         DirectWrite::{
@@ -135,14 +141,20 @@ struct DevUi {
     /// Its key in [`SESSIONS`].
     key: u64,
     view: Weak<AppView>,
-    /// The root view the overlays are hosted on.
+    /// The host's root view, which hosts the overlays unless the app opened
+    /// a main `<Window>` ([`host_view`]).
     root: NshView,
+    surface: Weak<crate::surface::Surface>,
     /// Build the app runs (loaded, or reached by hot updates): the server
     /// run it came from and its number.
     running: Option<(u64, u64)>,
     /// The latest bundle with its server run and number, for reloads.
     latest: Option<(u64, u64, Bundle)>,
     status: Option<Rc<StatusLine>>,
+    /// The update prompt, while a build waits for the developer.
+    prompt: Option<Rc<ReloadPrompt>>,
+    /// The session's client, which applies the build that waits.
+    client: std::sync::Weak<DevClient>,
     error: Option<Rc<ErrorOverlay>>,
     /// The window waits for the app's options to show: it shows when the
     /// first app comes, unless they say it starts hidden, or an error does
@@ -182,9 +194,12 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         key,
         view: Rc::downgrade(view),
         root: surface.root.clone(),
+        surface: Rc::downgrade(&surface),
         running: None,
         latest: None,
         status: None,
+        prompt: None,
+        client: std::sync::Weak::new(),
         error: None,
         held: true,
     }));
@@ -220,23 +235,30 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
         .filter_map(|set| set.specifier().map(str::to_owned))
         .collect();
     host.tests = true;
-    // It keeps no model in a development session (`nsh test --attach`).
-    host.attach = false;
-    // A test session (`nsh test --target windows`): the surface keeps the
-    // model the agent's steps see, from the first bundle on (posted
-    // messages keep their order, so it comes before the bundle).
+    host.attach = true;
+    host.reload_prompt = true;
+    // A test session (`nsh test --target windows`), or a development
+    // session `nsh test --attach` may drive: the surface keeps the model the
+    // agent's steps see, from the first bundle on (posted messages keep
+    // their order, so it comes before the bundle). Only a test changes how
+    // the app runs (`Surface::testing`).
     let key_of_surface = surface.key();
     // The surface's UI thread, taken here: the dev client's and the
     // agent's threads post back to it.
     let thread = surface.ui_thread();
-    let tester = nsh_testing::agent::Tester::new(move |model| {
+    let keep_model = move |model, testing| {
         thread.invoke(move || {
             if let Some(surface) = crate::surface::Surface::by_key(key_of_surface) {
-                surface.set_test_model(Some(model));
+                surface.set_test_model(Some(model), testing);
             }
         });
         Box::new(crate::agent::WindowsNative::new(key_of_surface, thread))
-    });
+            as Box<dyn nsh_testing::agent::Native>
+    };
+    let tester = nsh_testing::agent::Tester::with_attach(
+        move |model| keep_model(model, true),
+        move |model| keep_model(model, false),
+    );
     let tests = tester.clone();
     let started = DevClient::start(url, host, move |event| {
         // Taken off the UI thread: a step waits for what it does there.
@@ -261,6 +283,7 @@ pub(crate) fn start(view: &Rc<AppView>, url: String) {
             let client = Arc::new(client);
             tester.set_client(&client);
             *CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Arc::downgrade(&client);
+            ui.borrow_mut().client = Arc::downgrade(&client);
             *view.dev.borrow_mut() = Some(DevSession {
                 key,
                 _client: client,
@@ -278,23 +301,64 @@ fn session(key: u64) -> Option<Rc<RefCell<DevUi>>> {
     SESSIONS.with(|s| s.borrow().get(&key).cloned())
 }
 
-/// Ctrl+R (as on Linux, Cmd+R on macOS) and F5 (Windows' own) load the
-/// latest build again, wherever the window's focus is.
+/// Ctrl+R (as on Linux, Cmd+R on macOS) and F5 (Windows' own) apply the
+/// build that waits ([`DevEvent::UpdateReady`]), or load the latest build
+/// again, wherever the window's focus is. F6 moves the keyboard focus to
+/// the prompt and back; while it has it, Return and Space apply the build,
+/// Escape gives the focus back and Tab leaves it for the app's next stop.
 fn install_reload_key(surface: &crate::surface::Surface, key: u64) {
+    const VK_TAB: u16 = 0x09;
+    const VK_RETURN: u16 = 0x0d;
+    const VK_ESCAPE: u16 = 0x1b;
+    const VK_SPACE: u16 = 0x20;
     const VK_R: u16 = 0x52;
     const VK_F5: u16 = 0x74;
+    const VK_F6: u16 = 0x75;
     surface.shortcuts.borrow_mut().push(Box::new(move |event| {
         let m = event.modifiers;
-        let reload = match event.vk {
-            VK_R => m.ctrl && !m.alt && !m.shift && !m.meta,
-            VK_F5 => !m.ctrl && !m.alt && !m.shift && !m.meta,
-            _ => false,
-        };
-        let Some(ui) = session(key).filter(|_| reload) else {
+        let plain = !m.ctrl && !m.alt && !m.shift && !m.meta;
+        let Some(ui) = session(key) else {
             return false;
         };
+        let prompt = ui.borrow().prompt.clone();
+        if let Some(prompt) = prompt {
+            let focused = prompt.focused.get();
+            match event.vk {
+                VK_F6 if plain => {
+                    set_prompt_focus(&ui, !focused);
+                    return true;
+                }
+                VK_RETURN | VK_SPACE if focused && plain => {
+                    if !event.repeat {
+                        apply_update(&ui);
+                    }
+                    return true;
+                }
+                VK_ESCAPE if focused && plain => {
+                    set_prompt_focus(&ui, false);
+                    return true;
+                }
+                VK_TAB if focused => {
+                    set_prompt_focus(&ui, false);
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let reload = match event.vk {
+            VK_R => m.ctrl && !m.alt && !m.shift && !m.meta,
+            VK_F5 => plain,
+            _ => false,
+        };
+        if !reload {
+            return false;
+        }
         if !event.repeat {
-            reload_latest(&ui);
+            if ui.borrow().prompt.is_some() {
+                apply_update(&ui);
+            } else {
+                reload_latest(&ui);
+            }
         }
         true
     }));
@@ -370,6 +434,10 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             view.load(app);
         }
         DevEvent::Building => show_status(ui, Status::Building),
+        DevEvent::UpdateReady => {
+            hide_status(ui);
+            show_prompt(ui);
+        }
         DevEvent::BuildFailed(message) => {
             hide_status(ui);
             show_error(ui, "Build failed", &message, false)
@@ -443,6 +511,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
             }
             let Some(view) = view else { return };
             log::info!("loading build {version}");
+            hide_prompt(ui);
             hide_error(ui);
             if running.is_none_or(|(s, _)| s != session)
                 && let Some(window) = &bundle.main_window
@@ -484,6 +553,7 @@ fn handle(ui: &Rc<RefCell<DevUi>>, event: DevEvent) {
                 log::info!("updating to build {version}");
                 ui.borrow_mut().running = Some((session, version));
                 hide_status(ui);
+                hide_prompt(ui);
                 hide_error(ui);
             }
         }
@@ -516,15 +586,28 @@ fn reload(ui: &Rc<RefCell<DevUi>>) {
 
 /// Places the overlays for a root of `size` (points).
 fn place(ui: &DevUi, size: (f32, f32)) {
+    let host = host_view(ui);
+    let size = if host == ui.root {
+        size
+    } else {
+        view_size(&host)
+    };
     if let Some(status) = &ui.status {
         let r = status.layout(size.0);
-        ui.root.set_native(
+        host.set_native(
             &(status.clone() as Rc<dyn Hosted>),
             rect(r.0, r.1, r.2, r.3),
         );
     }
+    if let Some(prompt) = &ui.prompt {
+        let r = prompt.layout(size.0);
+        host.set_native(
+            &(prompt.clone() as Rc<dyn Hosted>),
+            rect(r.0, r.1, r.2, r.3),
+        );
+    }
     if let Some(error) = &ui.error {
-        ui.root.set_native(
+        host.set_native(
             &(error.clone() as Rc<dyn Hosted>),
             rect(0.0, 0.0, size.0, size.1),
         );
@@ -532,8 +615,30 @@ fn place(ui: &DevUi, size: (f32, f32)) {
 }
 
 fn root_size(ui: &DevUi) -> (f32, f32) {
-    let s = ui.root.state();
+    view_size(&host_view(ui))
+}
+
+fn view_size(view: &NshView) -> (f32, f32) {
+    let s = view.state();
     (s.frame.size.width.0, s.frame.size.height.0)
+}
+
+/// Where the overlays show: the content of the app's main `<Window>` when
+/// it opened one (the host's own window then stays hidden), else the root.
+fn host_view(ui: &DevUi) -> NshView {
+    ui.surface
+        .upgrade()
+        .and_then(|surface| crate::app_window::main_content(&surface))
+        .unwrap_or_else(|| ui.root.clone())
+}
+
+/// Takes `item` off whichever view hosts it.
+fn remove_overlay(ui: &DevUi, item: Rc<dyn Hosted>) {
+    let host = host_view(ui);
+    if host != ui.root {
+        host.remove_native(&item);
+    }
+    ui.root.remove_native(&item);
 }
 
 fn show_status(ui: &RefCell<DevUi>, status: Status<'_>) {
@@ -550,7 +655,120 @@ fn show_status(ui: &RefCell<DevUi>, status: Status<'_>) {
 fn hide_status(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
     if let Some(line) = ui.status.take() {
-        ui.root.remove_native(&(line as Rc<dyn Hosted>));
+        remove_overlay(&ui, line);
+    }
+}
+
+fn show_prompt(ui: &RefCell<DevUi>) {
+    let mut state = ui.borrow_mut();
+    if state.prompt.is_some() {
+        return;
+    }
+    state.prompt = Some(Rc::new(ReloadPrompt::new(state.key)));
+    let size = root_size(&state);
+    place(&state, size);
+    let surface = state.surface.upgrade();
+    drop(state);
+    if let Some(surface) = surface {
+        crate::access::dev_prompt_shown(&surface);
+    }
+}
+
+fn hide_prompt(ui: &RefCell<DevUi>) {
+    let mut state = ui.borrow_mut();
+    let Some(prompt) = state.prompt.take() else {
+        return;
+    };
+    remove_overlay(&state, prompt.clone());
+    let surface = state.surface.upgrade();
+    drop(state);
+    if let Some(surface) = surface {
+        crate::access::dev_prompt_hidden(&surface, prompt.focused.get());
+    }
+}
+
+/// Gives the prompt the keyboard focus, or gives it back to the app.
+fn set_prompt_focus(ui: &RefCell<DevUi>, focused: bool) {
+    let state = ui.borrow();
+    let Some(prompt) = state.prompt.clone() else {
+        return;
+    };
+    if prompt.focused.replace(focused) == focused {
+        return;
+    }
+    place(&state, root_size(&state));
+    let surface = state.surface.upgrade();
+    drop(state);
+    if let Some(surface) = surface {
+        crate::access::dev_prompt_focus(&surface, focused);
+    }
+}
+
+/// The update prompt as UI Automation's button ([`crate::access`]).
+pub(crate) struct PromptElement {
+    /// The window it shows in (`ROOT_ID`: the main one).
+    pub(crate) window: nsh_core::NodeId,
+    /// Where the last frame drew it, in window pixels.
+    pub(crate) rect: Option<RECT>,
+    pub(crate) focused: bool,
+}
+
+/// The update prompt surface `key` shows, if any.
+pub(crate) fn prompt_element(key: u64) -> Option<PromptElement> {
+    SESSIONS.with(|s| {
+        let s = s.try_borrow().ok()?;
+        s.values().find_map(|ui| {
+            let ui = ui.try_borrow().ok()?;
+            let surface = ui.surface.upgrade().filter(|s| s.key() == key)?;
+            let prompt = ui.prompt.as_ref()?;
+            Some(PromptElement {
+                window: crate::app_window::window_of(&surface, &host_view(&ui)),
+                rect: prompt.placed.get(),
+                focused: prompt.focused.get(),
+            })
+        })
+    })
+}
+
+/// UI Automation invoked the update prompt of surface `key`.
+pub(crate) fn invoke_prompt(key: u64) {
+    // Not while UI Automation's call is still in the dev host.
+    crate::window::UiThread::current().invoke(move || {
+        if let Some(ui) = session_of(key) {
+            apply_update(&ui);
+        }
+    });
+}
+
+/// UI Automation moved the focus to the update prompt of surface `key`.
+pub(crate) fn focus_prompt(key: u64) {
+    if let Some(ui) = session_of(key) {
+        set_prompt_focus(&ui, true);
+    }
+}
+
+/// The session showing in surface `key`.
+fn session_of(key: u64) -> Option<Rc<RefCell<DevUi>>> {
+    SESSIONS.with(|s| {
+        s.borrow()
+            .values()
+            .find(|ui| {
+                ui.try_borrow()
+                    .ok()
+                    .and_then(|ui| ui.surface.upgrade())
+                    .is_some_and(|s| s.key() == key)
+            })
+            .cloned()
+    })
+}
+
+/// The developer chose to reload: the client applies the build that waits,
+/// or has the session start again after a change to the app's Rust code.
+fn apply_update(ui: &RefCell<DevUi>) {
+    let client = ui.borrow().client.upgrade();
+    hide_prompt(ui);
+    if let Some(client) = client {
+        client.reload();
     }
 }
 
@@ -606,7 +824,7 @@ fn show_error(ui: &Rc<RefCell<DevUi>>, title: &str, message: &str, prose: bool) 
 fn hide_error(ui: &RefCell<DevUi>) {
     let mut ui = ui.borrow_mut();
     if let Some(error) = ui.error.take() {
-        ui.root.remove_native(&(error as Rc<dyn Hosted>));
+        remove_overlay(&ui, error);
     }
 }
 
@@ -791,6 +1009,220 @@ impl Hosted for StatusLine {
 
     fn hit(&self, _x: f32, _y: f32, _size: (f32, f32)) -> bool {
         false
+    }
+}
+
+/// What the update prompt says.
+const PROMPT_TITLE: &str = "Update ready · Reload";
+/// Segoe MDL2 Assets' Refresh glyph (Windows 10 and later).
+const PROMPT_ICON: &str = "\u{E72C}";
+/// The update prompt's padding (points): sideways, then up and down.
+const PROMPT_PAD: (f32, f32) = (12.0, 5.0);
+/// Between the prompt's icon and its title.
+const PROMPT_GAP: f32 = 6.0;
+/// Room around the pill for its focus ring (points), and the ring's width.
+const PROMPT_RING: f32 = 3.0;
+const PROMPT_RING_WIDTH: f32 = 2.0;
+/// What assistive technologies read for the prompt, and its keys.
+pub(crate) const PROMPT_NAME: &str = "Update ready, Reload";
+pub(crate) const PROMPT_KEYS: &str = "Ctrl+R";
+
+/// The update prompt: a small pill at the top center, clear of the
+/// caption buttons, in the system's light or dark colors, with hover and
+/// pressed states. A click applies the build that waits; F6 gives it the
+/// keyboard focus (as Windows moves to notification bars), with a focus
+/// ring, and Return or Space then apply it. UI Automation exposes it as a
+/// button ([`crate::access`]).
+struct ReloadPrompt {
+    key: u64,
+    hover: Cell<bool>,
+    pressed: Cell<bool>,
+    focused: Cell<bool>,
+    /// Where the last frame drew it, in window pixels.
+    placed: Cell<Option<RECT>>,
+    /// The icon's and the title's layouts.
+    layout: RefCell<Option<(IDWriteTextLayout, IDWriteTextLayout)>>,
+}
+
+impl ReloadPrompt {
+    fn new(key: u64) -> Self {
+        ReloadPrompt {
+            key,
+            hover: Cell::new(false),
+            pressed: Cell::new(false),
+            focused: Cell::new(false),
+            placed: Cell::new(None),
+            layout: RefCell::new(None),
+        }
+    }
+
+    /// The prompt's frame (x, y, width, height) in a root `width` points
+    /// wide, centered at the top, with room for the focus ring.
+    fn layout(&self, width: f32) -> (f32, f32, f32, f32) {
+        let mut cached = self.layout.borrow_mut();
+        if cached.is_none() {
+            let icon = text_format("Segoe MDL2 Assets", 11.0, DWRITE_FONT_WEIGHT_NORMAL)
+                .and_then(|f| layout(PROMPT_ICON, &f, 100.0, 100.0));
+            let title = text_format("Segoe UI", 12.0, DWRITE_FONT_WEIGHT_SEMI_BOLD)
+                .and_then(|f| layout(PROMPT_TITLE, &f, 400.0, 100.0));
+            *cached = icon.zip(title);
+        }
+        let ((iw, ih), (tw, th)) = cached
+            .as_ref()
+            .map_or(((0.0, 0.0), (0.0, 16.0)), |(i, t)| (measure(i), measure(t)));
+        let w = iw + PROMPT_GAP + tw + 2.0 * PROMPT_PAD.0 + 2.0 * PROMPT_RING;
+        let h = ih.max(th) + 2.0 * PROMPT_PAD.1 + 2.0 * PROMPT_RING;
+        (
+            ((width - w) / 2.0).max(0.0),
+            STATUS_MARGIN.1 - PROMPT_RING,
+            w,
+            h,
+        )
+    }
+
+    /// Draws the prompt again (its state changed), after input is done
+    /// with the root's items.
+    fn redraw(&self) {
+        let key = self.key;
+        crate::window::UiThread::current().invoke(move || {
+            if let Some(ui) = session(key) {
+                let ui = ui.borrow();
+                place(&ui, root_size(&ui));
+            }
+        });
+    }
+}
+
+impl Hosted for ReloadPrompt {
+    fn draw(&self, cx: &mut DrawCx<'_>, size: (f32, f32)) {
+        let dark = crate::system::system_dark();
+        let (fill, border, text) = if dark {
+            let fill = match (self.pressed.get(), self.hover.get()) {
+                (true, _) => Color::rgba(70, 70, 72, 255),
+                (false, true) => Color::rgba(58, 58, 60, 255),
+                _ => Color::rgba(44, 44, 46, 255),
+            };
+            (fill, Color::rgba(255, 255, 255, 38), WHITE)
+        } else {
+            let fill = match (self.pressed.get(), self.hover.get()) {
+                (true, _) => Color::rgba(224, 224, 226, 255),
+                (false, true) => Color::rgba(240, 240, 242, 255),
+                _ => Color::rgba(255, 255, 255, 255),
+            };
+            (fill, Color::rgba(0, 0, 0, 38), Color::rgba(28, 28, 30, 255))
+        };
+        let (r, (w, h)) = (
+            PROMPT_RING,
+            (size.0 - 2.0 * PROMPT_RING, size.1 - 2.0 * PROMPT_RING),
+        );
+        let pill = D2D1_ROUNDED_RECT {
+            rect: rect_f(r + 0.5, r + 0.5, w - 1.0, h - 1.0),
+            radiusX: (h - 1.0) / 2.0,
+            radiusY: (h - 1.0) / 2.0,
+        };
+        // SAFETY: COM calls between BeginDraw and EndDraw.
+        unsafe {
+            cx.dc.FillRoundedRectangle(&pill, cx.solid(fill));
+            cx.dc
+                .DrawRoundedRectangle(&pill, cx.solid(border), 1.0, None);
+            if self.focused.get() {
+                // Windows' high visibility focus ring, outside the
+                // control: a primary ring in the text's contrast color and
+                // a thin one around it in the other, which shows on any
+                // background the app has.
+                let (primary, secondary) = if dark {
+                    (WHITE, Color::rgba(0, 0, 0, 255))
+                } else {
+                    (Color::rgba(0, 0, 0, 228), WHITE)
+                };
+                let ring = |inset: f32| D2D1_ROUNDED_RECT {
+                    rect: rect_f(inset, inset, size.0 - 2.0 * inset, size.1 - 2.0 * inset),
+                    radiusX: (size.1 - 2.0 * inset) / 2.0,
+                    radiusY: (size.1 - 2.0 * inset) / 2.0,
+                };
+                let outline = PROMPT_RING - PROMPT_RING_WIDTH;
+                cx.dc.DrawRoundedRectangle(
+                    &ring(outline / 2.0),
+                    cx.solid(secondary),
+                    outline,
+                    None,
+                );
+                cx.dc.DrawRoundedRectangle(
+                    &ring(outline + PROMPT_RING_WIDTH / 2.0),
+                    cx.solid(primary),
+                    PROMPT_RING_WIDTH,
+                    None,
+                );
+            }
+        }
+        if let Some((icon, title)) = &*self.layout.borrow() {
+            let (iw, ih) = measure(icon);
+            let (_, th) = measure(title);
+            draw_layout(cx, icon, r + PROMPT_PAD.0, (size.1 - ih) / 2.0, text);
+            draw_layout(
+                cx,
+                title,
+                r + PROMPT_PAD.0 + iw + PROMPT_GAP,
+                (size.1 - th) / 2.0,
+                text,
+            );
+        }
+    }
+
+    fn pointer(&self, event: &ItemPointer) -> bool {
+        let size = self.layout.borrow().as_ref().map(|(i, t)| {
+            let ((iw, ih), (tw, th)) = (measure(i), measure(t));
+            (
+                iw + PROMPT_GAP + tw + 2.0 * PROMPT_PAD.0,
+                ih.max(th) + 2.0 * PROMPT_PAD.1,
+            )
+        });
+        let (x, y) = (event.x - PROMPT_RING, event.y - PROMPT_RING);
+        let inside = size.is_some_and(|(w, h)| (0.0..=w).contains(&x) && (0.0..=h).contains(&y));
+        let (hover, pressed, focused) = (self.hover.get(), self.pressed.get(), self.focused.get());
+        match event.kind {
+            PointerKind::Down => {
+                self.pressed.set(true);
+                // Pointer input hides the keyboard focus ring.
+                self.focused.set(false);
+            }
+            PointerKind::Move => self.hover.set(inside),
+            PointerKind::Up => {
+                self.pressed.set(false);
+                if pressed && inside {
+                    let key = self.key;
+                    // Not while input still walks the root's items.
+                    crate::window::UiThread::current().invoke(move || {
+                        if let Some(ui) = session(key) {
+                            apply_update(&ui);
+                        }
+                    });
+                    return true;
+                }
+            }
+            PointerKind::Cancel | PointerKind::Leave => {
+                self.hover.set(false);
+                self.pressed.set(false);
+            }
+        }
+        if (hover, pressed, focused) != (self.hover.get(), self.pressed.get(), self.focused.get()) {
+            self.redraw();
+        }
+        true
+    }
+
+    fn hit(&self, x: f32, y: f32, size: (f32, f32)) -> bool {
+        // The pill, not the room for its ring.
+        let r = PROMPT_RING;
+        x >= r && y >= r && x < size.0 - r && y < size.1 - r
+    }
+
+    fn cursor(&self, _x: f32, _y: f32) -> Option<Cursor> {
+        Some(Cursor::Arrow)
+    }
+
+    fn placed(&self, rect: Option<RECT>) {
+        self.placed.set(rect);
     }
 }
 

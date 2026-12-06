@@ -149,7 +149,7 @@ pub struct TreeEntry {
     /// How deep it is: 0 at the top, 1 under a top item, ... (indent the
     /// row's content by it).
     pub depth: u32,
-    /// It has children: it expands and collapses.
+    /// It is a folder (has children or `expandable` is true): it expands and collapses.
     pub folder: bool,
     /// The item's `disabled`.
     pub disabled: bool,
@@ -953,7 +953,6 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         bind("space", false, Rc::new(toggle_current));
     });
     listbox::bind_typeahead(
-        When::Always,
         move || active.get(),
         Rc::new(move |c| {
             let at = now();
@@ -1037,7 +1036,7 @@ pub fn Tree(props: TreeProps, cx: Scope<TreeEvent>) -> impl IntoElement {
         render_item: props.render_item,
         press,
     };
-    let rows = virtual_list(
+    let rows = nsh_core::element::list(
         move || shown.with(|s| s.rows.len()),
         move |at| row(model.clone(), at),
     )

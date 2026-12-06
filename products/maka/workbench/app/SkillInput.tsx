@@ -23,7 +23,7 @@ import type { CaretEvent, StyleProp, TextStyle } from 'nsh';
 import type { ComposerEditor, EditorKeyOptions } from './ComposerEditor';
 import type { ComposerPaste } from '../../../../packages/plugin-sdk/src/composer-view.js';
 import { lucide } from './lucide';
-import { C, bodyTextStyle } from './ui';
+import { C, inputTextStyle, isTouchIdiom } from './ui';
 
 type Selection = { start: number; end: number };
 type Props = {
@@ -46,7 +46,10 @@ type Props = {
   onFocus?(): void;
   onBlur?(): void;
   onEscape?(): void;
-  onFileDrop?(event: { uris: string[] }): void;
+  onFileDrop?(event: {
+    uris: string[];
+    files?: { file: File | null; name: string; type: string; size: number; status?: string }[];
+  }): void;
   onFileDragEnter?(): void;
   onFileDragLeave?(): void;
 };
@@ -58,11 +61,14 @@ export function SkillInput(props: Props) {
   const status = signal<ComposerInputState | null>(null);
   const composition = signal(false);
   const valueCount = signal(0);
-  const height = signal(bodyTextStyle.lineHeight);
+  const height = signal(inputTextStyle.lineHeight);
   let alive = true;
   let frame: ReturnType<typeof requestAnimationFrame> | undefined;
+  const focused = signal(false);
   const captureKeys = signal<{ key: string; fallback: boolean }[]>([]);
   const bindings = new Map<object, Binding>();
+  const keymapBindings = new Map<object, Binding>();
+  const keymapRevision = signal(0);
   const refreshKeys = () => {
     const current = new Map<string, Binding>();
     for (const binding of bindings.values()) current.set(binding.key, binding);
@@ -77,19 +83,35 @@ export function SkillInput(props: Props) {
   cleanup(() => {
     alive = false;
     bindings.clear();
+    keymapBindings.clear();
     if (frame !== undefined) cancelAnimationFrame(frame);
+  });
+  effect(() => {
+    keymapRevision();
+    if (!focused()) return;
+    for (const binding of keymapBindings.values()) {
+      const { fallback: _, ...rest } = binding.options ?? {};
+      cleanup(
+        keymap.bind(binding.key, binding.action, { when: 'always', overFocused: true, ...rest }),
+      );
+    }
   });
   effect(() => {
     props.readonly;
     untracked(refreshKeys);
   });
   const bindKey = (key: string, action: () => void, options?: EditorKeyOptions) => {
-    const target = native()?.node;
     // These keystrokes reach the native input instead of RichEditor's key table.
-    if (key === 'mod+v' || key === 'alt+v' || key === 'tab')
-      return target
-        ? keymap.bind(key, action, { when: 'always', within: target, ...options })
-        : () => {};
+    if (key === 'mod+v' || key === 'alt+v' || key === 'tab') {
+      const ticket = {};
+      keymapBindings.set(ticket, { key, action, options });
+      untracked(() => keymapRevision.set(keymapRevision() + 1));
+      return () => {
+        if (!alive) return;
+        keymapBindings.delete(ticket);
+        untracked(() => keymapRevision.set(keymapRevision() + 1));
+      };
+    }
     const ticket = {};
     bindings.set(ticket, { key, action, options });
     untracked(refreshKeys);
@@ -141,7 +163,7 @@ export function SkillInput(props: Props) {
   });
   effect(() => {
     const node = native();
-    if (node && status() && props.autoFocus) node.focus();
+    if (node && status() && props.autoFocus && !isTouchIdiom()) node.focus();
   });
   const caretMoved = () => {
     if (frame !== undefined || !alive) return;
@@ -173,7 +195,7 @@ export function SkillInput(props: Props) {
   };
   return (
     <View
-      style={[props.style, { height: height(), minHeight: bodyTextStyle.lineHeight }]}
+      style={[props.style, { height: height(), minHeight: inputTextStyle.lineHeight }]}
       onFileDrop={props.onFileDrop}
       onFileDragEnter={props.onFileDragEnter}
       onFileDragLeave={props.onFileDragLeave}
@@ -196,12 +218,12 @@ export function SkillInput(props: Props) {
         tokenIcon={lucide.book[0].d}
         captureKeys={captureKeys()}
         styles={{
-          root: { ...bodyTextStyle, color: C.text },
+          root: { ...inputTextStyle, color: C.text },
           content: { padding: 0 },
           caret: { backgroundColor: C.text },
           placeholder: { color: C.muted },
           nodes: {
-            paragraph: bodyTextStyle,
+            paragraph: inputTextStyle,
             skill: { verticalAlign: 'text-bottom' },
             session: { verticalAlign: 'text-bottom' },
           },
@@ -220,8 +242,14 @@ export function SkillInput(props: Props) {
         onSubmit={props.onSubmit}
         onKey={key}
         onPasteFiles={props.onPaste}
-        onFocus={props.onFocus}
-        onBlur={props.onBlur}
+        onFocus={() => {
+          focused.set(true);
+          props.onFocus?.();
+        }}
+        onBlur={() => {
+          focused.set(false);
+          props.onBlur?.();
+        }}
       />
     </View>
   );

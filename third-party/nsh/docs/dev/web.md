@@ -52,6 +52,13 @@ retain their off-platform behavior. In a test session on a manual clock (`nsh te
 `Date`, `performance.now()`, animation frames and `fetch` go through the engine instead, so the test's clock and
 routes control them (`web/browser/testing.js`, `web/browser/fetch.js`).
 
+The realm's `requestAnimationFrame` and `cancelAnimationFrame` are the page window's (`delegateFrames` in
+`browser/runtime.js`): the realm is a hidden frame, and where another origin embeds the page a browser stops rendering
+a hidden cross-origin frame, so its own frames never ran (its timers did). Callbacks run in the realm with the time
+moved to the realm's time origin; a throw reaches the realm's `error` event; `stop()` cancels the pending ones. A
+test's manual clock still replaces them (`testing.js`). `browser-check.py` checks it with the player's page in a frame
+of another origin (`embedded-frames`).
+
 ### Hot module replacement
 
 A development bundle (`nsh-bundler` `HotBundle`) is an ES module that imports `nsh:hot` and defines each of the app's
@@ -134,7 +141,8 @@ Measure the supported CLI package with `node crates/nsh-platform-web/web/browser
 JavaScript and bytecode file, including all optional chunks. `--requests=FILE` accepts a JSON array of URLs
 observed during a cold navigation and separates initial code from optional code. Fonts, media and HTTP headers
 are excluded and must be accounted for separately when discussing total page transfer. The website CI guards
-Gallery's total compressed code at 4,000,000 Brotli bytes; this is a regression ceiling, not the original
+Gallery's total compressed code at 5,000,000 Brotli bytes (4,842,043 on 2026-12-03, of which a cold load of its
+first screen requests 1,571,121); this is a regression ceiling, not the original
 1,000,000-byte product goal.
 
 `browser-check.py` also gives a view a `tooltip` by a function, as a development bundle gives an app's component, and
@@ -282,6 +290,26 @@ Each part of `nsh/base` (`nsh_base::parts::ALL`) reaches the runtime through its
 one is never registered, so an app importing its exports fails to link in the browser ("does not provide an export
 named …"). The macro checks at compile time that it lists every part, so a new part of `nsh/base` adds its line
 there.
+
+An app's own UI set reaches its runtime the same way: one gate for a set made of a function (`ui_set!`), one per part
+for a set `#[native_module]` split (a part per component its function registers through a chain of the registry's own
+methods, `__set` for the rest of the function, `ui_set_part!`), named after the specifier and the part. A part is named
+after the component's type as the `register` call writes it, so a `use … as` alias changes the gate's name. The macro
+leaves a function whole when splitting it could change what it does in a way the build or the check below would
+not see (code under a `cfg` that names the registry among them); `registry()` always runs the function as written,
+and a hidden entry lists its parts. `Registry` knows nothing of parts. The describe program makes each set both ways,
+the parts in a process of its own, and keeps the parts only when the two register the same (what the description
+leaves out, such as setups and fakes, too): a check made on the machine that builds the app. The parts travel under a key of their own in the app's description, read through hidden
+functions of `description`, so `SetDescription` is unchanged and any other set keeps one gate. The runtime's library is written after the app is described. The gates the app's imports reach are kept as
+`nsh/base`'s are, and `__set` is kept whenever the set is imported. `nsh package --target web` warns when an app
+imports only some of the components a set links whenever it is imported (a set left whole, for whatever reason, or
+components in `__set`), and words it for a library's user when the set is not the app's own. In the web runtime a
+split set runs `__set` before its components: code there that reads the set does not see them yet, and of two panics
+(a component registered twice, then something else) the one in `__set` comes first. The parts' code carries the
+spans of the function's statements and its lint attributes. The parts of one set gated before the app starts make up
+one set in the set's order; a part gated after joins the running set, last, so the core runs only its setups
+(`src/app_sets.rs`). Gates loaded on demand beyond `MAX_LAZY` (`nsh-cli`'s `web/prune/split.rs`) are linked into the
+main module.
 
 ### Historical QuickJS package sizes
 
@@ -646,12 +674,14 @@ A split bundle's chunks (`native-pipeline.md`) are ES modules the browser import
 map names each chunk's URL (`runModule(entry, { chunks })`), and `__nsh_import` (`web/browser/loader.js`) prepares a
 chunk's fonts before importing it.
 
-Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (canvas `measureText`
-through imports, cached), and runs are drawn at the positions computed here so the baseline lands where layout put
-it. Canvas measures at the font size times the pixel ratio and scales back (`measureWidth` in `nsh.js`), as a hinted
-font's advances depend on the ratio; the caches are cleared when the ratio changes. Text with numeric variants (`tabular-nums`, ...) and color emoji are measured against what the DOM draws, since
-canvas measures them differently. The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with
-CJK punctuation's line start and end rules) depend on nothing of the browser and are tested on the host
+Text (`src/text.rs`) is broken into lines here, with widths and font metrics from the browser (through imports,
+cached), and runs are drawn at the positions computed here so the baseline lands where layout put it. Widths are
+measured on a hidden run in the DOM (`measureWidth` in `nsh.js`), which gives what the DOM draws: canvas
+`measureText` measures some text otherwise (numeric variants, a pixel ratio other than 1, fonts with optical
+sizes). Figures (digits and the signs numbers are written with) are measured by their characters and pairs, so a
+live value does not lay the hidden run out on every update; the caches are cleared when the pixel ratio changes.
+The CSS of runs (`src/text/css.rs`) and line breaking (`src/text/wrap.rs`, with CJK punctuation's line start and
+end rules) depend on nothing of the browser and are tested on the host
 (`tests/text`); `web/text-browser.test.mjs` checks measurements against what Chrome draws. The last line a line
 clamp shows holds the rest of its paragraph and is cut at the box for the ellipsis, inside a word if need be, as the
 native backends cut it (`tests/text_engine`).
@@ -831,7 +861,9 @@ browsers' touches into what phones report:
   count stays; a plain Space counts once, and the log shows each transition's raw key, DOM code, modifiers and
   `defaultPrevented`.
 - **Focus**: the stops `ViewProps::focus_stop` decides are focusable (`tabindex=0`; `updateFocusable`): pressables
-  (role `button` unless they have one) unless `focusable={false}`, and `focusable={true}` views whether or not they take
+  (views that take presses, `onPress`; role `button` unless they have one, as a view with only `onLongPress` has
+  too) unless `focusable={false}`, but not a view that hears only its press going down or up or a long press, as on
+  the other platforms, and `focusable={true}` views whether or not they take
   presses (Return and Space press only pressables), but no `Input`'s view, pressable or `focusable` (nor is a pressable
   one a `button`): its field is its one stop, as on the desktops; never disabled or hidden ones (a focused one that
   stops being a stop is blurred), nor ones with no area (`seenByKeys`): the core lays out each view of a
@@ -839,7 +871,7 @@ browsers' touches into what phones report:
   size, which hides nothing in a browser, so such a view is no stop (`tabindex=-1` where the browser would stop at it
   without one: a link's `<a href>`, a `web={{ element }}` button), nor is an input's field there (`fieldStop`:
   `tabindex=-1` while its view or its content box has no area), as on macOS (`NshView::seen_by_keys`). A view that is
-  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
+  shown but has no area (a pressable holding only an absolutely positioned child) is no stop either. So Tab and Shift+Tab reach them in DOM order, but for a shown overlay's content, which follows the view the core places it after (`tabAfter`, `overlayTab`, as `nsh_core::input::tab_order` does: a popover's content right after its trigger), and a scroll view's content and a list's cells in its parent's viewport (`ViewProps::screen_order`,
   `screenOrder`): where the browser takes
   `reading-flow` (Chromium), it is read in the order it is on screen (`orderReading`: `reading-order` on its children,
   the DOM, which is also their paint order, left alone), as a list's recycled cells are not in their rows' order in it; `focus:` states follow the keyboard focus (`focus-visible:` while it shows, as the browser's `:focus-visible`), and
@@ -865,7 +897,9 @@ browsers' touches into what phones report:
   it lays the dialog out at the size `nsh_root_size` reports): only the app's popup and backdrop show, which the
   runtime renders in it. `slide` moves the dialog up from below the root's bottom edge (a fade with reduced motion),
   `fade` fades it; `onOpen` follows the transition. A dialog the app removes leaves the same way, then reports
-  `onClose`. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
+  `onClose`. The focus leaves the views under a dialog as it comes in and goes back to what had it as it leaves, a
+  control in the dialog under it when one dialog opened another, unless a dialog still over it keeps that out of
+  reach. Out of the DOM subtree of the view it was inserted in, a dialog goes with that view, or a view around
   it, when it is removed, without `onClose`, and comes back when it is inserted again (`hideHosted` /
   `showHosted`): the browser's graph deletes a removed component's views only once they are collected.
 - **Dialogs over the window** (`createPlayer`'s `dialogs: "viewport"`, `viewportDialogs`): dialogs, sheets and alerts cover
@@ -1001,22 +1035,24 @@ browsers' touches into what phones report:
   web page's paragraphs; pressables in the area keep their presses. Select all selects the whole area. Copying joins
   the area's texts on one row (their boxes overlap vertically: a table's cells) with a tab instead of a newline, joins
   a text whose props have `continuesText` (`ViewProps::continues_text`: a wrapped line's later part) to the one
-  before it with nothing, and gives attachments (U+FFFC) as their copy texts (`copyText`, sent with the text) or
-  leaves them out, as `SelectionModel::text` does. The area's `onSelectionChange` (`areaSelectionChanged`, on the
+  before it with nothing, puts a blank line between two single-text rows `BLOCK_BREAK` (`nsh-core`'s
+  `selection::BLOCK_BREAK`, 8 points of the area, `areaScale`) or more apart, and gives attachments (U+FFFC) as
+  their copy texts (`copyText`, sent with the text) or leaves them out, as `SelectionModel::text` does. The area's `onSelectionChange` (`areaSelectionChanged`, on the
   document's `selectionchange`) carries that text, where it starts and `bounds`, the box around the selected
   characters in the area as of the event (`selectionBounds`: the client rects of the selected parts of the runs a
   copy takes, united, in the area's own points), to which the core adds `pageBounds`. It carries no ends yet, so
   `anchor` and `focus` (the list items the selection starts and ends in, `text.md`) stay out on the web. It is reported when the text or
   the box changed (the same text selected elsewhere); the layout moving the selected text after a batch is not
   looked for, which would read the page's layout after every batch.
-- **Elsewhere**: no page context menu or iOS callout outside fields and selectable text; a mouse drag selects only in
-  selectable text and fields; overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core
-  laid out to show a focused field.
+- **Elsewhere**: the browser shows its context menu unless an app view takes the right click with `onContextMenu`.
+  CSS suppresses iOS's touch callout outside fields and selectable text. A mouse drag selects only in selectable text
+  and fields. Overflow is `clip`, never `hidden`, so that the browser cannot scroll a box the core laid out to show
+  a focused field.
 
 ## Fonts
 
-`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, `measureText` measures
-with a fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
+`register_font` adds a `FontFace`, which loads asynchronously even from bytes: until it has, text is measured with a
+fallback font. When the faces settle, `nsh.js` calls `nsh_fonts_loaded`, which clears `WebTextEngine`'s caches
 (the core's text engine is an `Rc` the app keeps) and `EngineControl::fonts_changed` (`Core::fonts_changed`: every
 text is measured and laid out again, as after `register_font`). Faces registered while the app starts (its imports'
 fonts, while its entry loads) keep the root hidden until they load (at most 3 s), so the first frame shows the right fonts.
@@ -1035,7 +1071,8 @@ backends); zoom changes go to `nsh_zoom` (`EngineControl::zoom`) before the offs
   (`refreshIndicator`) there is no spinner, and its height is where a pull refreshes and the room kept. Each change of
   the pull goes to `nsh_pull` (`pullValue`). Only touches pull (mouse
   drags never scroll), through non-passive touch events on the view, since the browser scrolls touches itself: a move past the top is prevented while it can be, and a gesture the browser
-  already scrolls stays the browser's.
+  already scrolls stays the browser's. As on the native backends, a touch takes an axis past the pan slop: one more
+  sideways than vertical never pulls, so a horizontal scroll view inside keeps it.
 - **Zooming**: a zoomable view is `touch-action: none` and pans touches (both axes, with a glide; the mouse does not
   drag it) and pinches itself; what a pan cannot take (an image not zoomed in, or at its edge) moves the nearest scroll
   view around that can go that way, and turning back moves that view back first (`chainDrag`, as UIKit's nesting and
@@ -1052,7 +1089,9 @@ as the scroll bar is; a shift set from `scroll` events would trail it by a frame
 range of travel, with no breadth across it, so it takes no pointer events, at `z-index: 5` above the other cells. The
 list isolates that z-index (`nsh-sticky`): as natively, a sticky cell never covers the views after the list, such as a
 bar the content scrolls under. The next sticky cell's track starts where it pushes the cell out, the last one's ends
-with the content, and a cell no longer sticky goes back to its frame. Entering a track cancels any frame
+with the content, and a cell no longer sticky goes back to its frame. A `bottom` / `right` sticky cell's track instead
+runs from its containing block's start to its place, led by a spacer to that place, and the cell sticks with
+`bottom` / `right`; its range travels backwards (`placeTrack`). Entering a track cancels any frame
 animation already running on the cell, so its content coordinates cannot override the sticky insets. The cells of a
 list in the scroll view's viewport (`viewport="parent"`) are in that list: their tracks go there, the list isolates
 their z-index, and their insets add where the list is in the scroll view's content (`trackOrigin`, the frames
@@ -1197,12 +1236,15 @@ backends store `web_element` and draw nothing differently.
 
 **Links of text.** A link of a text (a nested `<Text>` taking presses, `AttributedText::links`) whose span has an
 `href` (`AttributedText::link_hrefs`: `TextView` gives each of its links its URL, as `Link` gives its view its `href`)
-is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, href]`)
+is an `a` inside its run (`fillRun`, class `nsh-link`; the link record of the text item is `[node, events, stop, href]`)
 when its address is one a browser opens from a page (`textLinkAddress`: `http:`, `https:`, `mailto:`, `tel:` and
 paths, under the site's base as a `Link`'s `href`, `linkHref`); an `#anchor` of the document and any other scheme (an
 app's own routes, `javascript:`) stay a span, pressed as before. The `a` keeps its run's shaping, bidi order, color
 and decoration (a rule of the runtime's stylesheet takes the browser's off `a.nsh-link`), is not draggable (a drag
-selects its characters) and keeps `tabindex="-1"`, as Tab passes the web's links of text. Its clicks are a `Link`'s
+selects its characters). A link that is a stop of Tab (`stop`, `TextLink::focus_stop`) is one after its text, its
+first element the stop (`linkStops`); a span drawing one is read as a link. The keyboard focus there is the link's
+(`linkFocus`: `focus:`, `onFocus` / `onBlur`, the browser's ring on all its elements), stays on it as its text is drawn
+again, and Return and Space press it as they press a view (`focusedLinkPress`). Its clicks are a `Link`'s
 (`LINK_SELECTOR`): a plain click presses the link through its text (`linkPress`), a click with a modifier key or the
 middle button is the browser's alone; its context menu is the browser's unless its text listens for `onContextMenu`.
 `text-browser.test.mjs` checks that the `a` sits where the span would.

@@ -23,6 +23,7 @@ export type { ServiceMethods } from './generated/methods.js';
 export { contracts } from './contracts.js';
 export { configurations } from './configurations.js';
 export type * from './workbench.js';
+export type * from './stage.js';
 export { defineUiViewContract } from './workbench.js';
 export {
   SUPPORTED_LOCALES,
@@ -54,25 +55,79 @@ import type {
   StatePage,
 } from './generated/runtime.js';
 
-/** Provided by the actual invocation. Retaining it does not retain request resources. */
+export interface HostFetchResponse {
+  status: number;
+  ok: boolean;
+  headers: Record<string, string>;
+  body: string;
+}
+
+export type HostWebSocketMessage =
+  | { kind: 'text'; data: string }
+  | { kind: 'binary'; data: string }
+  | { kind: 'closed'; code: number | null; reason: string | null };
+
+export type HostProcessEvent =
+  | { kind: 'stdout' | 'stderr'; data: string; binary: boolean }
+  | { kind: 'exit'; code: number | null; success: boolean };
+
+export type HostSubscriptionStep = { done: false; value: unknown } | { done: true };
+
+export type HostMutationStep =
+  | { kind: 'progress'; value: unknown }
+  | { kind: 'finished'; reply: OperationReply };
+
+/**
+ * Host capability handle provided both per-request (`context`) and for the
+ * lifetime of a plugin activation (`activate(configuration, host)`).
+ */
 export interface RequestContext {
   invoke(request: Extract<HostRequest, { operation: 'stateRead' }>): Promise<StateRecord | null>;
   invoke(request: Extract<HostRequest, { operation: 'stateScan' }>): Promise<StatePage>;
+  invoke(request: Extract<HostRequest, { operation: 'stateWrite' }>): Promise<StateRecord[]>;
   /** Seal final state writes; return this same value from the callback. No later Host requests. */
   invoke<T>(
     request: Extract<HostRequest, { operation: 'completeState' }> & { value: T },
   ): Promise<T>;
   invoke(request: Extract<HostRequest, { operation: 'emit' }>): Promise<null>;
-  /** Caller-owned opaque recovery must describe the exact final input and resource sources. */
   invoke(request: Extract<HostRequest, { operation: 'mutate' }>): Promise<OperationReply>;
+  invoke(
+    request: Extract<HostRequest, { operation: 'subscribe' }>,
+  ): Promise<{ subscriptionId: number }>;
+  invoke(
+    request: Extract<HostRequest, { operation: 'subscriptionNext' }>,
+  ): Promise<HostSubscriptionStep>;
+  invoke(request: Extract<HostRequest, { operation: 'subscriptionClose' }>): Promise<null>;
+  invoke(
+    request: Extract<HostRequest, { operation: 'beginMutation' }>,
+  ): Promise<{ mutationId: number }>;
+  invoke(request: Extract<HostRequest, { operation: 'mutationNext' }>): Promise<HostMutationStep>;
+  invoke(request: Extract<HostRequest, { operation: 'mutationCancel' }>): Promise<null>;
   invoke(request: Extract<HostRequest, { operation: 'recover' }>): Promise<OperationReply>;
   invoke(
     request: Extract<HostRequest, { operation: 'lookupIntent' }>,
   ): Promise<CallerIntent | null>;
   invoke(request: Extract<HostRequest, { operation: 'metadata' }>): Promise<ResourceMetadata>;
   invoke(request: Extract<HostRequest, { operation: 'read' }>): Promise<number[]>;
+  invoke(request: Extract<HostRequest, { operation: 'fetch' }>): Promise<HostFetchResponse>;
+  invoke(
+    request: Extract<HostRequest, { operation: 'webSocketConnect' }>,
+  ): Promise<{ socketId: number; protocol: string | null }>;
+  invoke(request: Extract<HostRequest, { operation: 'webSocketSend' }>): Promise<null>;
+  invoke(
+    request: Extract<HostRequest, { operation: 'webSocketRecv' }>,
+  ): Promise<HostWebSocketMessage>;
+  invoke(request: Extract<HostRequest, { operation: 'webSocketClose' }>): Promise<null>;
+  invoke(
+    request: Extract<HostRequest, { operation: 'processSpawn' }>,
+  ): Promise<{ processId: number; pid: number }>;
+  invoke(request: Extract<HostRequest, { operation: 'processWrite' }>): Promise<null>;
+  invoke(request: Extract<HostRequest, { operation: 'processRead' }>): Promise<HostProcessEvent>;
+  invoke(request: Extract<HostRequest, { operation: 'processKill' }>): Promise<null>;
   invoke(request: HostRequest): Promise<unknown>;
 }
+
+export type HostInstanceContext = RequestContext;
 
 export type HostService = Record<
   string,

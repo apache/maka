@@ -28,16 +28,17 @@ test('tabular digits are measured as wide as the DOM draws them', { skip: !chrom
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-browser-'));
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
-    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureNumericText };').toString('base64');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureWidth };').toString('base64');
     await writeFile(join(dir, 'index.html'), `<!doctype html><style>body { margin:0; }</style>
     <script type="module">
-      import { measureNumericText } from '${module}';
+      import { measureWidth } from '${module}';
       try {
         const font = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+        const canvas = document.createElement('canvas').getContext('2d');
         // A run as the mounter draws it: its class's font, then the variant.
-        const drawn = (text, family = font) => {
+        const drawn = (text, family = font, numeric = 'tabular-nums') => {
           const run = document.createElement('span');
-          run.style.cssText = 'position:absolute;white-space:pre;font:' + family + ';font-variant-numeric:tabular-nums';
+          run.style.cssText = 'position:absolute;white-space:pre;font:' + family + ';font-variant-numeric:' + numeric;
           run.textContent = text;
           document.body.append(run);
           const width = run.getBoundingClientRect().width;
@@ -45,21 +46,24 @@ test('tabular digits are measured as wide as the DOM draws them', { skip: !chrom
           return width;
         };
         for (const text of ['530.92', '111.11', '1,234.56', 'Price']) {
-          const measured = measureNumericText(font, 'tabular-nums', text);
+          const measured = measureWidth(canvas, font, text, 'tabular-nums');
           if (Math.abs(measured - drawn(text)) > 0.01) throw Error(text + ': measured ' + measured + ', drawn ' + drawn(text));
         }
         // Figures are measured character by character (the engine's
-        // \`measured_by_char\` and \`figure_width\`): the characters'
-        // sum with each adjacent pair's kerning is what the run draws. Arial
-        // (Liberation Sans on Linux) has no \`tnum\` and kerns \`11\`.
-        for (const family of [font, '400 20px Arial']) {
-          const width = (text) => measureNumericText(family, 'tabular-nums', text);
-          for (const text of ['530.92', '1,234.56', '-0.5%', '$1,111.11', '12:30']) {
-            const chars = [...text];
-            const sum = chars.reduce((w, c, i) => w + (i ? width(chars[i - 1] + c) - width(chars[i - 1]) : width(c)), 0);
-            if (Math.abs(sum - drawn(text, family)) > 0.05) throw Error(family + ' ' + text + ': summed ' + sum + ', drawn ' + drawn(text, family));
+        // \`measured_by_char\` and \`figure_width\`), tabular or not: the
+        // characters' sum with each adjacent pair's kerning is what the run
+        // draws. Arial (Liberation Sans on Linux) has no \`tnum\` and kerns
+        // \`11\`.
+        for (const family of [font, '400 20px Arial'])
+          for (const numeric of ['tabular-nums', 'normal']) {
+            const width = (text) => measureWidth(canvas, family, text, numeric);
+            for (const text of ['530.92', '1,234.56', '-0.5%', '$1,111.11', '12:30']) {
+              const chars = [...text];
+              const sum = chars.reduce((w, c, i) => w + (i ? width(chars[i - 1] + c) - width(chars[i - 1]) : width(c)), 0);
+              const runWidth = drawn(text, family, numeric);
+              if (Math.abs(sum - runWidth) > 0.05) throw Error(family + ' ' + numeric + ' ' + text + ': summed ' + sum + ', drawn ' + runWidth);
+            }
           }
-        }
         document.body.dataset.result = 'passed';
       } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
     </script>`);
@@ -73,19 +77,17 @@ test('tabular digits are measured as wide as the DOM draws them', { skip: !chrom
 
 
 // On a 2x screen Chrome draws color emoji narrower than canvas measures
-// them (14 against 18 px at 14px): the engine adds each emoji cluster's
-// difference, measured in the DOM, to the canvas width (`emoji_excess`).
+// them (14 against 18 px at 14px): text is measured in the DOM.
 test('emoji are measured as wide as the DOM draws them on a 2x screen', { skip: !chromium }, async () => {
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-emoji-'));
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
-    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureNumericText };').toString('base64');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureWidth };').toString('base64');
     await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
-      import { measureNumericText } from '${module}';
+      import { measureWidth } from '${module}';
       try {
         const font = '400 14px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
-        const canvas = new OffscreenCanvas(1, 1).getContext('2d');
-        canvas.font = font;
+        const canvas = document.createElement('canvas').getContext('2d');
         const drawn = (text) => {
           const run = document.createElement('span');
           run.style.cssText = 'position:absolute;white-space:pre;font:' + font;
@@ -95,13 +97,8 @@ test('emoji are measured as wide as the DOM draws them on a 2x screen', { skip: 
           run.remove();
           return width;
         };
-        const clusters = (text) => [...new Intl.Segmenter().segment(text)].map((s) => s.segment);
-        // The engine's css::is_emoji.
-        const emoji = (cluster) => [...cluster].some((c) => c.codePointAt(0) > 0x7f && (/\\p{Emoji}/u.test(c) || c === '\\u{FE0F}' || c === '\\u{20E3}'));
         for (const text of ['🤩'.repeat(22), 'abc🤩def', '👍🏻 1️⃣ ⌚ 🇨🇳 ⭐ ok', 'a👨‍👩‍👧‍👦b ❤️ ☝✌✍⛹ 中文 ไทย']) {
-          const measured = canvas.measureText(text).width + clusters(text)
-            .filter(emoji)
-            .reduce((w, c) => w + measureNumericText(font, 'normal', c) - canvas.measureText(c).width, 0);
+          const measured = measureWidth(canvas, font, text);
           if (Math.abs(measured - drawn(text)) > 0.05) throw Error(text + ': measured ' + measured + ', drawn ' + drawn(text));
         }
         document.body.dataset.result = 'passed';
@@ -116,12 +113,14 @@ test('emoji are measured as wide as the DOM draws them on a 2x screen', { skip: 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-// A hinted font rounds its advances to device pixels: at a pixel ratio of
-// 1.25 or 1.5 the DOM draws it narrower or wider than canvas measures it at
-// 1 (NSimSun, Chrome's `monospace` on Chinese Windows, at 13px: 6.5 against
-// 7 per character), and runs laid out at canvas widths stand apart.
-// `measureWidth` measures at the ratio's size and scales back.
-for (const ratio of ['1.25', '1.5']) {
+// Canvas measures some text other than as the DOM draws it at the screen's
+// pixel ratio: a hinted font rounds its advances to device pixels (NSimSun,
+// Chrome's `monospace` on Chinese Windows, at 13px: 6.5 against 7 per
+// character at 1.5), and the system font on macOS (optical sizes) draws
+// several percent wider or narrower than canvas measures it at 2, depending
+// on the sizes measured before. `measureWidth` measures in the DOM. Every string is measured
+// before any is drawn, as the engine lays out before it mounts.
+for (const ratio of ['1', '1.25', '1.5', '2', '3']) {
   test(`text is measured as wide as the DOM draws it at a pixel ratio of ${ratio}`, { skip: !chromium }, async () => {
     const dir = await mkdtemp(join(tmpdir(), 'nsh-text-ratio-'));
     try {
@@ -131,22 +130,25 @@ for (const ratio of ['1.25', '1.5']) {
         import { measureWidth } from '${module}';
         try {
           const canvas = document.createElement('canvas').getContext('2d');
-          const drawn = (font, text) => {
+          const system = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
+          const measured = [];
+          for (const family of ['ui-monospace, monospace', 'NSimSun, monospace', 'sans-serif', system])
+            for (const size of [11, 12, 13, 14, 15, 16, 17, 18, 20, 24, 28, 32, 34])
+              for (const text of ['eymap. On your com', '大家好，这是中文', 'The quick brown fox 0123']) {
+                const font = '400 ' + size + 'px ' + family;
+                measured.push([font, text, measureWidth(canvas, font, text)]);
+              }
+          const runs = measured.map(([font, text]) => {
             const run = document.createElement('span');
             run.style.cssText = 'position:absolute;white-space:pre;font:' + font;
             run.textContent = text;
             document.body.append(run);
-            const width = run.getBoundingClientRect().width;
-            run.remove();
-            return width;
-          };
-          for (const family of ['ui-monospace, monospace', 'NSimSun, monospace', 'sans-serif'])
-            for (let size = 11; size <= 20; size++)
-              for (const text of ['eymap. On your com', '大家好，这是中文']) {
-                const font = '400 ' + size + 'px ' + family;
-                const measured = measureWidth(canvas, font, text);
-                if (Math.abs(measured - drawn(font, text)) > 0.05) throw Error(font + ' ' + text + ': measured ' + measured + ', drawn ' + drawn(font, text));
-              }
+            return run;
+          });
+          measured.forEach(([font, text, width], i) => {
+            const drawn = runs[i].getBoundingClientRect().width;
+            if (Math.abs(width - drawn) > 0.05) throw Error(font + ' ' + text + ': measured ' + width + ', drawn ' + drawn);
+          });
           document.body.dataset.result = 'passed';
         } catch (e) { document.body.dataset.result = 'failed: ' + e.message; }
       </script>`);
@@ -164,9 +166,9 @@ test('cluster boxes follow bidi reordering and preserve measurement styles', { s
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-bidi-'));
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
-    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { textClusterBoxes, measureNumericText };').toString('base64');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { textClusterBoxes, measureDrawnText };').toString('base64');
     await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
-      import { textClusterBoxes, measureNumericText } from '${module}';
+      import { textClusterBoxes, measureDrawnText } from '${module}';
       try {
         const font = '400 20px Arial';
         const near = (a,b) => { if (Math.abs(a-b)>0.05) throw Error(a+' != '+b); };
@@ -174,9 +176,9 @@ test('cluster boxes follow bidi reordering and preserve measurement styles', { s
         if (!(rtl[0][0] > rtl[1][0])) throw Error('RTL clusters are reversed: '+JSON.stringify(rtl));
         const mixed = textClusterBoxes(font, '', 0, 'abc אבג xyz', [[0,4],[4,5],[5,7]]);
         if (!(mixed[0][1] < mixed[1][0] && mixed[2][1] <= mixed[1][0] + 0.05)) throw Error('bidi selection must have a gap');
-        const before = measureNumericText(font, 'tabular-nums', '111');
+        const before = measureDrawnText(font, 'tabular-nums', '111');
         textClusterBoxes(font, '', 4, 'אב', [[0,1],[1,2]]);
-        near(measureNumericText(font, 'tabular-nums', '111'), before);
+        near(measureDrawnText(font, 'tabular-nums', '111'), before);
         const spaced = textClusterBoxes(font, 'tabular-nums', 3, '123', [[0,1],[1,2],[2,3]]);
         const run = document.createElement('span');
         run.style.cssText = 'position:absolute;white-space:pre;font:'+font+';font-variant-numeric:tabular-nums;letter-spacing:3px';
@@ -238,6 +240,11 @@ test('a link stays in its run, drawn in its text\'s bidi order', { skip: !chromi
           const drawn = getComputedStyle(link);
           if (drawn.color !== 'rgb(10, 20, 30)') throw Error(tag + ': color ' + drawn.color);
           if (drawn.textDecorationLine !== 'none') throw Error(tag + ': decoration ' + drawn.textDecorationLine);
+          // With the keyboard focus (\`linkFocus\`) it shows the browser's
+          // ring, whatever hides an a's own.
+          if (drawn.outlineStyle !== 'none') throw Error(tag + ': outline without the focus ' + drawn.outlineStyle);
+          link.classList.add('nsh-link-focus');
+          if (getComputedStyle(link).outlineStyle === 'none') throw Error(tag + ': no ring with the focus');
         }
         document.body.dataset.result = 'passed';
       } catch(e) { document.body.dataset.result = 'failed: '+e.message; }
@@ -471,9 +478,9 @@ test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chro
   const dir = await mkdtemp(join(tmpdir(), 'nsh-text-cluster-spacing-'));
   try {
     const source = await readFile(new URL('./nsh.js', import.meta.url), 'utf8');
-    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureNumericText, textClusterBoxes };').toString('base64');
+    const module = 'data:text/javascript;base64,' + Buffer.from(source + '\nexport { measureDrawnText, textClusterBoxes };').toString('base64');
     await writeFile(join(dir, 'index.html'), `<!doctype html><meta charset="utf-8"><body><script type="module">
-      import { measureNumericText, textClusterBoxes } from '${module}';
+      import { measureDrawnText, textClusterBoxes } from '${module}';
       try {
         const font = '400 20px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif';
         const near = (a, b, what) => { if (Math.abs(a - b) > 0.25) throw Error(what + ': ' + a + ' != ' + b); };
@@ -489,12 +496,12 @@ test('letter-spacing advances DOM runs once per grapheme cluster', { skip: !chro
         const seg = new Intl.Segmenter();
         for (const text of ['👨‍👩‍👧‍👦', '👍🏻', '🇨🇳', 'cafe\\u0301', 'か\\u3099', '…', '👨‍👩‍👧‍👦after']) {
           const clusters = [...seg.segment(text)].length;
-          const base = measureNumericText(font, 'normal', text);
+          const base = measureDrawnText(font, 'normal', text);
           const spaced = domWidth(text, 10);
           near(spaced - base, clusters * 10, text);
         }
         // A following span shifts by 1 * spacing after a 7-scalar ZWJ emoji, not 7 * spacing.
-        const familyBase = measureNumericText(font, 'normal', '👨‍👩‍👧‍👦');
+        const familyBase = measureDrawnText(font, 'normal', '👨‍👩‍👧‍👦');
         const box = textClusterBoxes(font, 'normal', 10, '👨‍👩‍👧‍👦after', [[0, 11], [11, 16]]);
         near(box[1][0], familyBase + 10, 'second span start');
         document.body.dataset.result = 'passed';

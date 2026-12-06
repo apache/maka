@@ -19,7 +19,7 @@
 
 import { formatCount } from './numberFormat';
 import { Clipboard, cleanup, computed, effect, Scroll, signal, Text, untracked, View } from 'nsh';
-import { Button, Popover } from 'nsh/base';
+import { Popover } from 'nsh/base';
 
 import type {
   WorkspacePullRequestTarget,
@@ -40,6 +40,7 @@ import {
   type GitWorktreeEntry,
 } from './reviewState';
 import {
+  Button,
   C,
   captionTextStyle,
   IconButton,
@@ -53,6 +54,7 @@ import {
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  sheetStyle,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -251,10 +253,10 @@ export function SessionInspector(props: {
     return { top, height };
   };
 
-  const panelColor = () => (props.floating ? C.floating : C.card);
+  const panelColor = () => (props.floating ? C.floating : C.sheet);
   const sectionTitleStyle = sectionHeaderTextStyle;
   const divider = () => (
-    <View style={{ height: 1, backgroundColor: C.line, marginHorizontal: 12 }} />
+    <View style={{ height: 1, backgroundColor: C.lineSoft, marginHorizontal: 12 }} />
   );
 
   function LinksSection() {
@@ -332,7 +334,6 @@ export function SessionInspector(props: {
                           paddingVertical: 0,
                           alignItems: 'baseline',
                         }}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Text
@@ -409,10 +410,10 @@ export function SessionInspector(props: {
         ...(props.floating
           ? {
               borderWidth: lineWidth(),
-              borderColor: C.line,
+              borderColor: C.lineSoft,
               boxShadow: floatingElevation(),
             }
-          : {}),
+          : sheetStyle(12)),
         overflow: 'hidden',
       }}
     >
@@ -452,7 +453,6 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={{ backgroundColor: C.cardRaised }}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="refresh" size={12} color={C.muted} />
@@ -542,7 +542,6 @@ export function SessionInspector(props: {
                         paddingVertical: 0,
                         alignItems: 'center',
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
                       focusStyle={quietFocusStyle()}
                     >
                       <Icon name="more" size={14} color={C.muted} />
@@ -558,7 +557,6 @@ export function SessionInspector(props: {
                           props.openFiles?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon name="folder" size={14} color={C.muted} />
@@ -573,7 +571,6 @@ export function SessionInspector(props: {
                           props.openLaunchpad?.();
                         }}
                         style={menuRowStyle()}
-                        hoverStyle={menuRowHoverStyle()}
                         focusStyle={quietFocusStyle()}
                       >
                         <Icon name="globe" size={14} color={C.muted} />
@@ -597,7 +594,7 @@ export function SessionInspector(props: {
                   alignItems: 'center',
                   gap: 8,
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
+                hoverStyle={quietHoverStyle()}
                 activeStyle={quietActiveStyle()}
                 focusStyle={quietFocusStyle()}
               >
@@ -683,7 +680,7 @@ export function SessionInspector(props: {
                         alignItems: 'center',
                         gap: 8,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
+                      hoverStyle={quietHoverStyle()}
                       activeStyle={quietActiveStyle()}
                       focusStyle={quietFocusStyle()}
                     >
@@ -738,7 +735,6 @@ export function SessionInspector(props: {
                     paddingVertical: 0,
                     alignItems: 'center',
                   }}
-                  hoverStyle={quietHoverStyle()}
                   focusStyle={quietFocusStyle()}
                 >
                   <Icon name="plus" size={14} color={C.muted} />
@@ -769,7 +765,7 @@ export function SessionInspector(props: {
                       alignItems: 'center',
                       gap: 8,
                     }}
-                    hoverStyle={{ backgroundColor: C.cardRaised }}
+                    hoverStyle={quietHoverStyle()}
                     activeStyle={quietActiveStyle()}
                     focusStyle={quietFocusStyle()}
                   >
@@ -811,7 +807,6 @@ export function SessionInspector(props: {
                   flexDirection: 'row',
                   alignItems: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.cardRaised }}
                 focusStyle={quietFocusStyle()}
               >
                 <Text style={{ ...menuDetailTextStyle, color: C.muted }}>{tr('View all')}</Text>

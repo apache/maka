@@ -230,6 +230,12 @@ within the same native window, once each, for `onKeyDown` and `onKeyUp` alike. A
 reaches the focused view even when its press went elsewhere, as the DOM's does; losing the window's focus clears
 held state and invents no releases.
 
+So not every `onKeyDown` gets its `onKeyUp`: a key released while another window has the focus sends none, whether
+another app's, the system's (on Android, the notification shade or a system dialog), or one the app opened itself,
+such as a menu a long press opened. When `lifecycle()` leaves `"active"`, the view loses the focus (`onBlur`), or the
+app opens a menu or an alert while a key is held, treat the keys held as released, and end what a held key started,
+such as a long-press timer.
+
 The same typed props apply to host elements such as `Scroll`, `List` and `Overlay`. A listener or capture rule on
 one of these ancestors follows the focused descendant's logical ancestry, including children rendered in overlays.
 That forwarding only engages for an overlay whose logical ancestry has such a listener or rule: ordinary overlays

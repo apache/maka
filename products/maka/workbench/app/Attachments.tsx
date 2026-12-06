@@ -18,17 +18,16 @@
  */
 
 import type { HistoryRowAddress } from '../../../../packages/plugin-sdk/src/index.js';
-import { lineWidth, radius, textTooltip } from './ui';
+import { Button, lineWidth, radius, textTooltip } from './ui';
 import { tr } from './locale';
 import { Image, inputAction, Scroll, signal, Text, View } from 'nsh';
 import type { JSX, ViewRef } from 'nsh';
-import { Button } from 'nsh/base';
 import type { AgentHistoryAttachment } from '../../../../packages/plugin-sdk/src/index.js';
 import type { ComposerAttachments } from '../../../../packages/plugin-sdk/src/composer-view.js';
 
 import { ImageThumbnail, type ImagePreview } from './ImageThumbnail';
 import { ImageViewer } from './ImageViewer';
-import { C, captionTextStyle, controlStyle } from './ui';
+import { C, captionTextStyle, controlStyle, layered, stateLayer } from './ui';
 import { Icon } from './Icon';
 import { useHost } from './host';
 import { immutableAsset } from './immutableAsset';
@@ -130,7 +129,8 @@ export function StagedAttachments(props: {
                         overflow: 'hidden',
                       }}
                       hoverStyle={{ borderColor: C.secondary }}
-                      focusStyle={{ borderColor: C.accent }}
+                      activeStyle={{ borderColor: C.text, opacity: 0.9 }}
+                      focusVisibleStyle={{ borderColor: C.accent }}
                     >
                       <Image
                         src={original.imageUri!}
@@ -157,8 +157,9 @@ export function StagedAttachments(props: {
                       ...removeStyle(),
                       ...(thumbnail() ? { right: undefined, left: 36 } : {}),
                     }}
-                    hoverStyle={{ backgroundColor: C.pressed }}
-                    focusStyle={{ borderColor: C.accent }}
+                    surface="filled"
+                    fill={C.raised}
+                    focusVisibleStyle={{ borderColor: C.accent }}
                   >
                     <Icon name="close" color={C.secondary} />
                   </Button>
@@ -186,8 +187,6 @@ export function DraftAttachments(props: {
             accessibilityLabel={tr('Close attachment picker')}
             onPress={inputAction(owner.open, { owner: owner.sessionId, value: false })}
             style={{ ...controlStyle(), flexDirection: 'row', alignItems: 'center', gap: 8 }}
-            hoverStyle={{ backgroundColor: C.pressed }}
-            focusStyle={{ backgroundColor: C.pressed }}
           >
             <Icon name="close" color={C.secondary} />
             <Text style={{ color: C.secondary }}>{tr('Close picker')}</Text>
@@ -241,8 +240,9 @@ export function DraftAttachments(props: {
                         ...removeStyle(),
                         ...(image(original.mimeType) ? { right: undefined, left: 36 } : {}),
                       }}
-                      hoverStyle={{ backgroundColor: C.pressed }}
-                      focusStyle={{ borderColor: C.accent }}
+                      surface="filled"
+                      fill={C.raised}
+                      focusVisibleStyle={{ borderColor: C.accent }}
                     >
                       <Icon name="close" color={C.secondary} />
                     </Button>
@@ -287,8 +287,6 @@ export function DraftAttachments(props: {
                     id: row().id,
                   })}
                   style={controlStyle()}
-                  hoverStyle={{ backgroundColor: C.pressed }}
-                  focusStyle={{ backgroundColor: C.pressed }}
                 >
                   <Text style={{ color: C.muted }}>{tr('Remove')}</Text>
                 </Button>

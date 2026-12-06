@@ -33,7 +33,7 @@ use crate::{
     animation::UiAnimation,
     mount::Mounter,
     text::DWriteTextEngine,
-    view::{Hosted, NshView},
+    view::{Hosted, InvalidateTarget, NshView, WeakView},
 };
 
 /// What the engine thread sends the main thread.
@@ -72,7 +72,7 @@ thread_local! {
 static NEXT_KEY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 /// Forwards batches from the engine thread to the main thread.
-struct Sink {
+pub(crate) struct Sink {
     /// The window to wake (an `HWND` as an integer: window handles may be
     /// used from any thread, `PostMessage` is thread-safe).
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
@@ -207,6 +207,9 @@ pub(crate) struct Surface {
     /// A wake-up came while the queue was drained or a batch applied
     /// ([`Surface::drain`]): the queue is drained again once it is done.
     drain_deferred: Cell<bool>,
+    /// A [`Surface::stop`] arrived while `mounter` or `nav` was borrowed and
+    /// was deferred to [`Self::ui_thread`].
+    stop_deferred: Cell<bool>,
     /// The window drawn into (shared with the engine's sink).
     hwnd: Arc<std::sync::atomic::AtomicIsize>,
     /// Pixels per point.
@@ -221,6 +224,9 @@ pub(crate) struct Surface {
     invalid: Cell<bool>,
     /// A frame is being drawn ([`Surface::paint`]).
     painting: Cell<bool>,
+    /// A release arrived while a frame was being drawn and will run once the
+    /// frame exits if the window is still hidden or minimized.
+    pending_release: Cell<bool>,
     /// A paint was requested while a frame was drawn: asked for again
     /// once it is done (the request made inside `WM_PAINT` does not come
     /// back as another `WM_PAINT`).
@@ -255,9 +261,14 @@ pub(crate) struct Surface {
     /// The deadline the scheduled timer waits for
     /// ([`Surface::keep_deadline`]).
     keeper: Cell<Option<f64>>,
-    /// The model of a test session's app (`nsh test --target windows`).
+    /// The model of the app the agent's steps see: a test session's (`nsh
+    /// test --target windows`), or a development session's (`nsh test --attach`).
     #[cfg(feature = "dev")]
     test_model: RefCell<Option<std::sync::Arc<nsh_testing::agent::Model>>>,
+    /// Whether a test drives the app (`nsh test --target windows`), not only an
+    /// attached session's steps ([`Surface::testing`]).
+    #[cfg(feature = "dev")]
+    testing: Cell<bool>,
     /// The time of the current (last) frame (seconds since the surface was
     /// made).
     now: Cell<f64>,
@@ -267,9 +278,11 @@ pub(crate) struct Surface {
     /// The GPU device shader views render with, opened when the first
     /// shader is mounted (`None` inside: there is none).
     shader_renderer: std::cell::OnceCell<Option<Rc<nsh_engine::shader::Renderer>>>,
-    /// The views whose shader reads what is behind them (`sample_backdrop`),
-    /// or did ([`crate::shader::backdrop_areas`] leaves those out).
-    pub(crate) backdrop_readers: RefCell<Vec<NodeId>>,
+    /// The views whose shader or backdrop filter reads what is behind them
+    /// (`sample_backdrop` / `backdropFilter`), stored as weak view handles so
+    /// per-root queries prune dead readers without depending on `NodeId` reuse
+    /// ([`crate::shader::backdrop_areas_in`]).
+    pub(crate) backdrop_readers: RefCell<Vec<WeakView>>,
     /// Where `asset:/` image URIs resolve ([`crate::image::set_asset_base`]).
     pub(crate) asset_base: RefCell<Option<crate::image::AssetBase>>,
     pub(crate) on_activation: RefCell<Option<ActivationHandler>>,
@@ -284,6 +297,7 @@ pub(crate) struct Surface {
     pub(crate) media_files: RefCell<Arc<nsh_core::access::MediaFiles>>,
     /// Videos, web views and registered native components.
     pub(crate) native: crate::native::NativeState,
+    pub(crate) window_modifiers: std::cell::OnceCell<crate::WindowModifiers>,
     /// The app's keyboard shortcuts ([`crate::keymap`]).
     pub(crate) keymap: crate::keymap::KeymapState,
     /// Hosted items drawn by the last frame ([`Hosted::placed`]).
@@ -301,6 +315,9 @@ pub(crate) struct Surface {
     /// A top-level window that has not shown yet: its first show paints it
     /// before DWM composites it ([`crate::app::show_main`]).
     pub(crate) main_unshown: Cell<bool>,
+    /// The surface is the standalone app's ([`crate::app::run_app`]'s
+    /// view), not one embedded in another app, which keeps its lifecycle.
+    pub(crate) standalone: Cell<bool>,
     /// Called after the surface is resized (development overlays).
     pub(crate) on_resized: RefCell<Vec<ResizeHandler>>,
     /// The engine missed the deadline of a resize ([`RESIZE_WAIT`]): later
@@ -312,6 +329,11 @@ pub(crate) struct Surface {
     events_handled: Cell<u64>,
     /// The app's own windows besides this one (`Window.open`).
     pub(crate) windows: RefCell<Vec<Rc<crate::app_window::AppWindow>>>,
+    /// The popup windows its windows' anchored overlays show in
+    /// ([`crate::popup`]).
+    pub(crate) popups: crate::popup::Popups,
+    /// The app's taskbar badge count, reapplied when its buttons are made anew.
+    pub(crate) notification_badge: Cell<u32>,
     /// The app's icon, an `.ico` file, for its own windows' title bars and
     /// taskbar buttons (a top-level app's [`AppOptions::icon`](crate::AppOptions::icon)).
     pub(crate) icon: RefCell<Option<std::path::PathBuf>>,
@@ -350,6 +372,7 @@ impl Surface {
             pending: RefCell::new(Arc::new(AtomicBool::new(false))),
             draining: Cell::new(false),
             drain_deferred: Cell::new(false),
+            stop_deferred: Cell::new(false),
             hwnd: Arc::new(std::sync::atomic::AtomicIsize::new(0)),
             scale: Cell::new(1.0),
             pixels: Cell::new((0, 0)),
@@ -358,9 +381,10 @@ impl Surface {
             target_scale: Cell::new(0.0),
             invalid: Cell::new(false),
             painting: Cell::new(false),
+            pending_release: Cell::new(false),
             repaint: Cell::new(false),
             // The first frame draws everything.
-            damage: Damage::default(),
+            damage: Damage::new_full(ROOT_ID),
             whole_change: Cell::new(0),
             environment: Cell::new(environment),
             appearance: Cell::default(),
@@ -372,6 +396,8 @@ impl Surface {
             keeper: Cell::new(None),
             #[cfg(feature = "dev")]
             test_model: RefCell::default(),
+            #[cfg(feature = "dev")]
+            testing: Cell::new(false),
             now: Cell::new(0.0),
             epoch: std::time::Instant::now(),
             on_error: RefCell::new(None),
@@ -386,6 +412,7 @@ impl Surface {
             image_cache: RefCell::new(None),
             media_files: RefCell::default(),
             native: Default::default(),
+            window_modifiers: Default::default(),
             keymap: Default::default(),
             placed: RefCell::default(),
             composition: RefCell::default(),
@@ -396,18 +423,25 @@ impl Surface {
             shortcuts: RefCell::default(),
             events_handled: Cell::new(0),
             windows: RefCell::default(),
+            popups: Default::default(),
+            notification_badge: Cell::new(0),
             icon: RefCell::default(),
             input_root: RefCell::default(),
             chrome: Default::default(),
             main_unshown: Cell::new(true),
+            standalone: Cell::new(false),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
-        root.set_invalidate(Rc::new(move |view, rect| {
+        root.set_invalidate(Rc::new(move |target| {
             if let Some(surface) = weak.upgrade() {
-                match rect {
-                    Some(rect) => surface.invalidate_view_rect(view, rect),
-                    None => surface.invalidate_view(view),
+                match target {
+                    InvalidateTarget::All => surface.invalidate_self(),
+                    InvalidateTarget::View(view) => surface.invalidate_view(view),
+                    InvalidateTarget::ViewRect(view, rect) => {
+                        surface.invalidate_view_rect(view, rect)
+                    }
+                    InvalidateTarget::DetachedRect(rect) => surface.invalidate_detached_rect(rect),
                 }
             }
         }));
@@ -443,9 +477,7 @@ impl Surface {
     }
 
     pub(crate) fn activation_changed(&self, active: bool) {
-        if !active {
-            crate::input::cancel_keyboard_press(self);
-        }
+        if !active {}
         if self.active.replace(active) != active
             && let Some(handler) = &*self.on_activation.borrow()
         {
@@ -600,10 +632,27 @@ impl Surface {
         }
     }
 
-    /// Stops the app and removes its views.
+    /// Stops the app and removes its views. If `mounter` or `nav` is currently
+    /// borrowed on this thread (e.g. a synchronous close during `mounter.apply`),
+    /// defers teardown to [`Self::ui_thread`] instead of panicking on a double
+    /// borrow.
     pub(crate) fn stop(&self) {
+        if self.mounter.try_borrow_mut().is_err() || self.nav.try_borrow_mut().is_err() {
+            if !self.stop_deferred.replace(true) {
+                let key = self.key;
+                self.ui_thread.invoke(move || {
+                    if let Some(surface) = Surface::by_key(key)
+                        && surface.stop_deferred.replace(false)
+                    {
+                        surface.stop();
+                    }
+                });
+            }
+            return;
+        }
+        self.stop_deferred.set(false);
+        crate::quit_request::stopped(self);
         crate::text_input::stopped(self);
-        crate::input::cancel_keyboard_press(self);
         // Dropping the engine joins its thread.
         self.control.borrow_mut().take();
         self.engine.borrow_mut().take();
@@ -614,6 +663,9 @@ impl Surface {
         crate::system::clear(self);
         *self.anim.borrow_mut() = UiAnimation::default();
         self.nav.borrow_mut().reset();
+        crate::canvas::cancel_offscreen(self.key);
+        crate::text::clear_selected_for(self.key);
+        crate::selectable_view::clear_for(self.key);
         crate::input::reset(self);
         crate::text_input::stopped(self);
         crate::keymap::clear(self);
@@ -639,33 +691,6 @@ impl Surface {
         }
     }
 
-    /// The native keyboard owner followed by its mounted ancestors.
-    pub(crate) fn focus_path(&self) -> Vec<NodeId> {
-        let mut current = crate::native::focused(self)
-            .or_else(|| crate::text_input::focused_view(self))
-            .or_else(|| crate::keyboard::focused_in(self, self.input_root().id()))
-            .filter(NshView::attached);
-        let mut path = Vec::new();
-        while let Some(view) = current {
-            let state = view.state();
-            if state.style.hidden
-                || state.concealed
-                || (view.kind() != nsh_core::ViewKind::Input
-                    && state.props.pointer_events == nsh_core::PointerEvents::None)
-            {
-                return Vec::new();
-            }
-            drop(state);
-            path.push(view.id());
-            current = view.parent_view();
-        }
-        path
-    }
-
-    pub(crate) fn sync_focus(&self) {
-        self.control(|control| control.set_focus_path(self.focus_path()));
-    }
-
     /// Sets the URLs the app was launched with (`EventKind::UrlScheme`: links
     /// and files), which the next engine to start applies before the app's
     /// code first runs.
@@ -688,7 +713,6 @@ impl Surface {
             return;
         }
         self.control(|c| {
-            c.set_focus_path(self.focus_path());
             c.dispatch_event(id, kind, payload);
         });
     }
@@ -707,7 +731,7 @@ impl Surface {
     /// A queue as an engine's ([`Surface::start`]'s sink) for a test
     /// without one: what it is sent wakes the window and is drained there.
     #[cfg(test)]
-    fn queue_for_test(&self) -> Sink {
+    pub(crate) fn queue_for_test(&self) -> Sink {
         let (tx, rx) = crossbeam_channel::unbounded();
         let pending = Arc::new(AtomicBool::new(false));
         *self.rx.borrow_mut() = Some(rx);
@@ -742,8 +766,8 @@ impl Surface {
         self.views.get(id)
     }
 
-    /// Reports fatal app errors to an embedding host.
-    #[cfg(any(feature = "dev", feature = "terminal"))]
+    /// Reports fatal app errors to an embedding or development host.
+    #[cfg(any(feature = "dev", feature = "terminal", test))]
     pub(crate) fn set_error_handler(&self, f: ErrorHandler) {
         *self.on_error.borrow_mut() = Some(f);
     }
@@ -812,7 +836,7 @@ impl Surface {
             s.frame.size.width.0 = width;
             s.frame.size.height.0 = height;
         }
-        crate::shader::resized(self, &self.root);
+        crate::shader::resized(&self.root);
         self.control(|c| c.resize(Size::new(Points(width), Points(height))));
         self.window_environment();
         crate::navigation::surface_resized(self, width, height);
@@ -873,12 +897,18 @@ impl Surface {
         }
     }
 
-    /// Asks for the whole window to be drawn again (once, however often
-    /// asked before it is).
-    pub(crate) fn invalidate(&self) {
+    /// Asks for the main window alone to be drawn whole (used when a cross-root
+    /// view move or detached native subtree invalidates only the main root).
+    fn invalidate_self(&self) {
         self.damage.whole();
         self.whole_change.set(crate::view::next_change_stamp());
         self.request_paint();
+    }
+
+    /// Asks for the whole window to be drawn again (once, however often
+    /// asked before it is).
+    pub(crate) fn invalidate(&self) {
+        self.invalidate_self();
         crate::app_window::invalidate_all(self);
     }
 
@@ -912,6 +942,13 @@ impl Surface {
         self.request_paint();
     }
 
+    /// Records the previously painted rectangle of a detached subtree in the
+    /// main window and schedules a repaint.
+    fn invalidate_detached_rect(&self, rect: crate::view::WindowRect) {
+        self.damage.invalidate_detached_rect(rect);
+        self.request_paint();
+    }
+
     fn request_paint(&self) {
         if let Some(wake) = &*self.terminal_wake.borrow() {
             wake();
@@ -920,8 +957,101 @@ impl Surface {
             self.repaint.set(true);
             return;
         }
+        let hwnd = self.hwnd();
+        if !crate::window::is_paintable(hwnd) {
+            return;
+        }
         if !self.invalid.replace(true) {
-            crate::window::invalidate(self.hwnd());
+            crate::window::invalidate(hwnd);
+        }
+    }
+
+    /// Drops the main window's swap chain and detaches composition surfaces
+    /// while the window is hidden or minimized. Defers transactionally when a
+    /// frame currently owns the swap chain so visuals are never detached while
+    /// a retained swap chain remains live.
+    pub(crate) fn release_surface(&self) {
+        if self.painting.get() {
+            self.pending_release.set(true);
+            return;
+        }
+        let Ok(mut swap) = self.swap.try_borrow_mut() else {
+            self.pending_release.set(true);
+            return;
+        };
+        swap.take();
+        drop(swap);
+        if let Some(base) = self.base.borrow().as_ref() {
+            base.release_surfaces();
+        }
+        if let Some(c) = self.composition() {
+            c.release_surfaces();
+        }
+        self.damage.whole();
+        self.invalid.set(false);
+        self.repaint.set(false);
+    }
+
+    /// Whether any window of this surface is currently shown and composited
+    /// (or running under automated tests).
+    pub(crate) fn composing(&self) -> bool {
+        self.testing() || crate::system::is_shown(self)
+    }
+
+    /// Whether any window of this surface is visible and not minimized.
+    pub(crate) fn has_paintable_window(&self) -> bool {
+        crate::window::is_paintable(self.hwnd()) || crate::app_window::any_paintable(self)
+    }
+
+    /// Whether this surface or any of its app windows is mid-frame.
+    pub(crate) fn is_painting(&self) -> bool {
+        self.painting.get() || crate::app_window::any_painting(self)
+    }
+
+    /// Reacts to a window hiding, minimizing, showing, or restoring: drops
+    /// hidden/minimized swap chains, pauses or resumes the frame ticker and
+    /// caret blink timer, and trims thread-local Direct2D/DXGI resources once
+    /// no window on this thread is paintable or mid-frame.
+    pub(crate) fn visibility_changed(self: &Rc<Self>) {
+        let hwnd = self.hwnd();
+        let paintable = crate::window::is_paintable(hwnd);
+        // Treat an actively borrowed/painting swap as resident so a hide
+        // arriving mid-frame still queues `pending_release` instead of leaking
+        // the swap chain once the frame exits.
+        let may_have_swap =
+            self.painting.get() || self.swap.try_borrow().map_or(true, |s| s.is_some());
+        if !paintable && may_have_swap {
+            self.release_surface();
+        } else if paintable && !may_have_swap {
+            self.request_paint();
+        }
+        crate::app_window::sync_visibility(self);
+        crate::text_input::update_blink();
+        // Re-evaluate hidden shaders whenever visibility, uncloak, session, or
+        // display state changes — a shell-uncloaked window still holds its
+        // swap chain and may receive no `WM_PAINT` from DWM.
+        if !self.is_painting() {
+            crate::shader::reveal();
+        }
+        if self.composing() {
+            self.ensure_ticking();
+        } else {
+            if let Some(t) = &*self.ticker.borrow() {
+                t.pause();
+            }
+            self.keep_deadline();
+        }
+        let (any_paintable, any_painting) = SURFACES.with(|s| {
+            let mut paintable = false;
+            let mut painting = false;
+            for surface in s.borrow().values().filter_map(Weak::upgrade) {
+                paintable |= surface.has_paintable_window();
+                painting |= surface.is_painting();
+            }
+            (paintable, painting)
+        });
+        if !any_paintable && !any_painting {
+            crate::gfx::trim();
         }
     }
 
@@ -937,20 +1067,43 @@ impl Surface {
     /// changed views were painted and where they draw now. `None`: the
     /// whole window (asked for, or a change whose area is not known).
     pub(crate) fn take_damage(&self) -> Option<Vec<crate::view::WindowRect>> {
-        self.damage.take()
+        self.damage.take_for(&self.root)
     }
 
     /// Draws the window (`WM_PAINT`).
     pub(crate) fn paint(self: &Rc<Self>) {
+        if self.painting.get() {
+            self.repaint.set(true);
+            return;
+        }
+        struct PaintingGuard<'a>(&'a Cell<bool>);
+        impl Drop for PaintingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
         self.invalid.set(false);
-        self.painting.set(true);
-        // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
-        // `invalid` stays set (no second `WM_PAINT` meanwhile).
-        let deferred = crate::render::frame(self);
-        self.painting.set(false);
+        let deferred = {
+            self.painting.set(true);
+            let _guard = PaintingGuard(&self.painting);
+            // Deferred: the swap chain posts `WM_NSH_PAINT` when it has room, so
+            // `invalid` stays set (no second `WM_PAINT` meanwhile).
+            let deferred = crate::render::frame(self);
+            // Lifted overlays that changed with the rest of the tree: their
+            // popup windows draw them (each deferred on its own).
+            crate::popup::paint(self);
+            deferred
+        };
+        if self.pending_release.replace(false) && !crate::window::is_paintable(self.hwnd()) {
+            self.release_surface();
+            self.visibility_changed();
+            return;
+        }
         if deferred {
-            self.invalid.set(true);
-        } else if self.repaint.replace(false) {
+            if crate::window::is_paintable(self.hwnd()) && self.swap.borrow().is_some() {
+                self.invalid.set(true);
+            }
+        } else if self.repaint.replace(false) && crate::window::is_paintable(self.hwnd()) {
             // What changed while the frame was drawn (a text field's text
             // services laying out as they draw) is drawn by the next one.
             self.invalid.set(true);
@@ -978,7 +1131,7 @@ impl Surface {
         drawn: Vec<(Rc<dyn Hosted>, RECT)>,
         redrawn: Option<&[RECT]>,
     ) {
-        items_placed(&self.placed, drawn, redrawn);
+        items_placed(self.hwnd(), &self.placed, drawn, redrawn);
     }
 
     /// The window is see-through where the app draws nothing: it is shown
@@ -1031,7 +1184,7 @@ impl Surface {
         composed: Vec<crate::render::Composed>,
         layers: &[usize],
     ) {
-        composed_placed(&self.composed, composition, composed, layers);
+        composed_placed(self.hwnd(), &self.composed, composition, composed, layers);
     }
 
     /// Applies what the engine sent (`WM_NSH_WAKE`).
@@ -1212,10 +1365,27 @@ impl Surface {
     /// by now even while no frames are ticked.
     pub(crate) fn on_frame(self: &Rc<Self>, f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static) {
         let now = self.clock();
+        self.on_frame_at(Some(now), f);
+    }
+
+    /// Calls `f` on every frame with an explicit initial deadline (`None` for
+    /// drawing-only clients, `Some(at)` for finite runs that must still finish
+    /// while hidden).
+    pub(crate) fn on_frame_at(
+        self: &Rc<Self>,
+        deadline: Option<f64>,
+        f: impl FnMut(&Rc<Surface>, f64) -> Next + 'static,
+    ) {
         self.frame_clients
             .borrow_mut()
-            .push((Box::new(f), Some(now)));
+            .push((Box::new(f), deadline));
         self.ensure_ticking();
+    }
+
+    /// Converts an [`Instant`](std::time::Instant) into this surface's clock
+    /// seconds since startup.
+    pub(crate) fn clock_at(&self, instant: std::time::Instant) -> f64 {
+        instant.saturating_duration_since(self.epoch).as_secs_f64()
     }
 
     /// Calls `f` on every frame while it returns true, for what only draws
@@ -1236,11 +1406,18 @@ impl Surface {
         self.anim.borrow().finishing() || !self.frame_clients.borrow().is_empty()
     }
 
-    /// Keeps the model `nsh test --target` steps see of the app
+    /// Keeps the model the agent's steps see of the app
     /// ([`nsh_testing::agent::Model`]): every batch applied and every error
-    /// go to it from now on.
+    /// go to it from now on. `testing`: a test drives the app (`nsh test
+    /// --target`, [`Surface::testing`]); otherwise `nsh test --attach` may
+    /// drive it as it runs.
     #[cfg(feature = "dev")]
-    pub(crate) fn set_test_model(&self, model: Option<std::sync::Arc<nsh_testing::agent::Model>>) {
+    pub(crate) fn set_test_model(
+        &self,
+        model: Option<std::sync::Arc<nsh_testing::agent::Model>>,
+        testing: bool,
+    ) {
+        self.testing.set(testing && model.is_some());
         *self.test_model.borrow_mut() = model;
     }
 
@@ -1251,18 +1428,32 @@ impl Surface {
             || !self.frame_clients.borrow().is_empty()
     }
 
-    /// Runs the frame ticker while animations run or JS wants a frame, and
-    /// keeps their deadlines ([`Surface::keep_deadline`]).
+    /// Runs the frame ticker while animations run or JS wants a frame and at
+    /// least one window is on screen, and always keeps finite deadlines
+    /// ([`Surface::keep_deadline`]).
     pub(crate) fn ensure_ticking(self: &Rc<Self>) {
         if !self.wants_frames() {
             return;
         }
         self.keep_deadline();
+        if !self.composing() {
+            if let Some(t) = &*self.ticker.borrow() {
+                t.pause();
+            }
+            return;
+        }
         let mut ticker = self.ticker.borrow_mut();
         match &*ticker {
             Some(t) => t.resume(),
             None => *ticker = crate::window::Ticker::start(self.hwnd()),
         }
+    }
+
+    /// True when at least one registered frame client carries a finite
+    /// [`Next::At`] deadline (for tests verifying scheduler registration).
+    #[cfg(test)]
+    pub(crate) fn has_frame_deadline_for_test(&self) -> bool {
+        self.deadline(self.clock()).is_some()
     }
 
     /// When the next thing that changes the app's state comes due without
@@ -1286,7 +1477,7 @@ impl Surface {
     /// Whether `nsh test --target windows` drives the app.
     pub(crate) fn testing(&self) -> bool {
         #[cfg(feature = "dev")]
-        return self.test_model.borrow().is_some();
+        return self.testing.get();
         #[cfg(not(feature = "dev"))]
         false
     }
@@ -1355,7 +1546,7 @@ impl Surface {
     pub(crate) fn tick(self: &Rc<Self>) {
         self.frame(true);
         if let Some(t) = &*self.ticker.borrow() {
-            if self.wants_frames() {
+            if self.wants_frames() && self.composing() {
                 t.ticked();
             } else {
                 t.pause();
@@ -1420,6 +1611,9 @@ impl Drop for Surface {
     fn drop(&mut self) {
         crate::text_input::disposed(self.key);
         let key = self.key;
+        crate::canvas::cancel_offscreen(key);
+        crate::text::clear_selected_for(key);
+        crate::selectable_view::clear_for(key);
         let empty = SURFACES
             .try_with(|s| {
                 let mut s = s.borrow_mut();
@@ -1457,34 +1651,45 @@ mod activation_tests {
 /// drawn ([`Surface::items_placed`]; each window of the app's own keeps
 /// its own list).
 pub(crate) fn items_placed(
+    owner: HWND,
     placed: &RefCell<Vec<(Rc<dyn Hosted>, RECT)>>,
     drawn: Vec<(Rc<dyn Hosted>, RECT)>,
     redrawn: Option<&[RECT]>,
 ) {
-    let mut placed = placed.borrow_mut();
-    let mut next: Vec<(Rc<dyn Hosted>, RECT)> = Vec::with_capacity(drawn.len());
-    for (item, rect) in drawn {
-        // A partial frame draws its areas one by one.
-        if !next.iter().any(|(i, _)| Rc::ptr_eq(i, &item)) {
-            next.push((item, rect));
+    let (removed, fresh) = {
+        let mut placed = placed.borrow_mut();
+        let mut fresh: Vec<(Rc<dyn Hosted>, RECT)> = Vec::with_capacity(drawn.len());
+        for (item, rect) in drawn {
+            // A partial frame draws its areas one by one.
+            if !fresh.iter().any(|(i, _)| Rc::ptr_eq(i, &item)) {
+                fresh.push((item, rect));
+            }
         }
-    }
-    for (old, rect) in placed.iter() {
-        if next.iter().any(|(item, _)| Rc::ptr_eq(item, old)) {
-            continue;
+        let mut next = fresh.clone();
+        let mut removed: Vec<Rc<dyn Hosted>> = Vec::new();
+        for (old, rect) in placed.iter() {
+            if fresh.iter().any(|(item, _)| Rc::ptr_eq(item, old)) {
+                continue;
+            }
+            let untouched =
+                redrawn.is_some_and(|areas| !areas.iter().any(|a| crate::render::overlap(a, rect)));
+            if untouched {
+                next.push((old.clone(), *rect));
+            } else {
+                removed.push(old.clone());
+            }
         }
-        let untouched =
-            redrawn.is_some_and(|areas| !areas.iter().any(|a| crate::render::overlap(a, rect)));
-        if untouched {
-            next.push((old.clone(), *rect));
-        } else {
-            old.placed(None);
-        }
+        *placed = next;
+        (removed, fresh)
+    };
+    // Untouched retained entries are not replayed so stale rectangles cannot
+    // affect items moved to another window.
+    for old in &removed {
+        old.placed_in(owner, None);
     }
-    for (item, rect) in &next {
-        item.placed(Some(*rect));
+    for (item, rect) in &fresh {
+        item.placed_in(owner, Some(*rect));
     }
-    *placed = next;
 }
 
 /// The composed items a window's frame drew (`last`: what its last frame
@@ -1492,6 +1697,7 @@ pub(crate) fn items_placed(
 /// longer drawn, and stacks them in `composition`
 /// ([`Surface::composed_placed`]).
 pub(crate) fn composed_placed(
+    owner: HWND,
     last: &RefCell<Vec<Rc<dyn Hosted>>>,
     composition: Option<&crate::compose::Composition>,
     composed: Vec<crate::render::Composed>,
@@ -1506,15 +1712,13 @@ pub(crate) fn composed_placed(
     }
     for item in &old {
         if !composed.iter().any(|c| Rc::ptr_eq(&c.item, item)) {
-            item.compose_at(None);
+            item.compose_at_in(owner, None);
         }
     }
     let mut visuals = Vec::with_capacity(composed.len());
     for c in &composed {
-        c.item.compose_at(Some(&c.at));
-        if let Some(v) = c.item.visual() {
-            visuals.push(v);
-        }
+        let accepted = c.item.compose_at_in(owner, Some(&c.at));
+        visuals.push(accepted.then(|| c.item.visual()).flatten());
     }
     if let Some(composition) = composition {
         composition.arrange(&visuals, layers);
@@ -1525,10 +1729,16 @@ pub(crate) fn composed_placed(
 /// ([`Surface::take_damage`]) or a window of the app's own's
 /// ([`crate::app_window`]).
 pub(crate) struct Damage {
+    /// Owning window root id, used to scope `NshView::queued_in` per root so
+    /// cross-window moves never suppress destination repaints.
+    root_id: NodeId,
     /// The next frame draws the whole window.
     full: Cell<bool>,
     /// Views that changed ([`Damage::view`]).
     dirty: RefCell<Vec<NshView>>,
+    /// Node pointer identities already in `dirty` for O(1) deduplication across
+    /// same-root remove+reinsert before a paint.
+    dirty_ptrs: RefCell<rustc_hash::FxHashSet<usize>>,
     /// Parts of views that changed, in the view's own coordinates
     /// ([`Damage::view_rect`]): a canvas's animated values, drawn again
     /// only there.
@@ -1538,37 +1748,56 @@ pub(crate) struct Damage {
     areas: RefCell<Vec<crate::view::WindowRect>>,
 }
 
-impl Default for Damage {
-    /// The first frame is whole.
-    fn default() -> Self {
+impl Damage {
+    /// Starts dirty whole (for the window's first frame).
+    pub(crate) fn new_full(root_id: NodeId) -> Self {
         Self {
+            root_id,
             full: Cell::new(true),
             dirty: RefCell::default(),
+            dirty_ptrs: RefCell::default(),
             partial: RefCell::default(),
             areas: RefCell::default(),
         }
     }
-}
 
-impl Damage {
     /// The whole window changed.
     pub(crate) fn whole(&self) {
         self.full.set(true);
+        let dirty = std::mem::take(&mut *self.dirty.borrow_mut());
+        self.dirty_ptrs.borrow_mut().clear();
+        for view in &dirty {
+            if view.queued_in() == Some(self.root_id) {
+                view.set_queued_in(None);
+            }
+        }
+        self.partial.borrow_mut().clear();
+        self.areas.borrow_mut().clear();
     }
 
     /// `view` and its subtree changed: where it was drawn and where it
-    /// draws now.
+    /// draws now. Deduplicated per root in O(1) so repeated invalidations
+    /// (including same-root remove+reinsert) before a paint never grow the
+    /// queue unboundedly.
     pub(crate) fn view(&self, view: &NshView) {
-        if !self.full.get() {
-            view.set_queued(true);
-            self.dirty.borrow_mut().push(view.clone());
+        // An overlay shown beyond its root view is its popup's to draw
+        // ([`crate::popup`]): the window it is in has nothing there to draw
+        // again, unless it drew it before it went there (its area clears).
+        if !self.full.get()
+            && !view.is_queued_in(self.root_id)
+            && !(view.in_popup() && view.painted_subtree().is_none())
+        {
+            view.set_queued_in(Some(self.root_id));
+            if self.dirty_ptrs.borrow_mut().insert(view.ptr_id()) {
+                self.dirty.borrow_mut().push(view.clone());
+            }
         }
     }
 
     /// `rect` of `view` (in its own coordinates) changed.
     pub(crate) fn view_rect(&self, view: &NshView, rect: Bounds<Points>) {
         // A whole redraw of the view already on its way covers it.
-        if !self.full.get() && !view.is_queued() {
+        if !self.full.get() && !view.is_queued_in(self.root_id) && !view.in_popup() {
             self.partial.borrow_mut().push((view.clone(), rect));
         }
     }
@@ -1580,22 +1809,51 @@ impl Damage {
         }
     }
 
+    /// Records the previously painted rectangle (in window DIPs) of a detached
+    /// subtree so a subsequent insert and paint in another window cannot
+    /// overwrite it before this window redraws.
+    pub(crate) fn invalidate_detached_rect(&self, rect: crate::view::WindowRect) {
+        self.area(rect);
+    }
+
     /// What changed, in the window's DIPs: where the changed views were
     /// painted and where they draw now. `None`: the whole window (asked
-    /// for, or a change whose area is not known).
-    pub(crate) fn take(&self) -> Option<Vec<crate::view::WindowRect>> {
+    /// for, or a change whose area is not known). Falls back to a full redraw
+    /// when `root` itself has a non-identity transform or non-zero origin/shift
+    /// because `to_root()` maps into root-local coordinates.
+    pub(crate) fn take_for(&self, root: &NshView) -> Option<Vec<crate::view::WindowRect>> {
         let dirty = std::mem::take(&mut *self.dirty.borrow_mut());
+        self.dirty_ptrs.borrow_mut().clear();
         let partial = std::mem::take(&mut *self.partial.borrow_mut());
         let areas = std::mem::take(&mut *self.areas.borrow_mut());
         for view in &dirty {
-            view.set_queued(false);
+            if view.queued_in() == Some(self.root_id) {
+                view.set_queued_in(None);
+            }
         }
         if self.full.replace(false) {
             return None;
         }
+        {
+            let rs = root.state();
+            if rs.frame.origin != Default::default()
+                || rs.shift != (0.0, 0.0)
+                || rs.transform().is_some()
+            {
+                return None;
+            }
+        }
         let mut rects = areas;
         rects.reserve(dirty.len() * 2 + partial.len());
         for view in &dirty {
+            // If `view` left this root (e.g., moved to another window root B
+            // which may already have painted and overwritten `view.painted`),
+            // its old bounds in this window were already snapshotted at detach
+            // time; check ancestry by `Rc::ptr_eq` without borrowing B's root
+            // state so draining A never panics if B's root state is borrowed.
+            if !view.is_under(root) {
+                continue;
+            }
             if let Some(old) = view.painted_subtree() {
                 rects.push(old);
             }
@@ -1615,6 +1873,9 @@ impl Damage {
         // What changed in part of a view: where that part is now (a view
         // that moved is in `dirty` whole, which covers it).
         for (view, rect) in &partial {
+            if !view.is_under(root) {
+                continue;
+            }
             let Some(world) = view.to_root() else {
                 continue;
             };
@@ -1648,50 +1909,61 @@ mod damage_tests {
         }
     }
 
+    fn root() -> NshView {
+        NshView::new(ROOT_ID, nsh_core::ViewKind::View)
+    }
+
     #[test]
     fn the_first_frame_is_whole() {
-        let damage = Damage::default();
-        assert!(damage.take().is_none());
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        assert!(damage.take_for(&root).is_none());
     }
 
     #[test]
     fn an_area_alone_is_drawn() {
-        let damage = Damage::default();
-        let _ = damage.take();
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        let _ = damage.take_for(&root);
         let area = rect(300.0, 0.0, 438.0, 32.0);
         damage.area(area);
-        let rects = damage.take().expect("the area");
+        let rects = damage.take_for(&root).expect("the area");
         assert_eq!(rects.len(), 1);
         assert_eq!(
             (rects[0].left, rects[0].top, rects[0].right, rects[0].bottom),
             (300.0, 0.0, 438.0, 32.0)
         );
         // Taken: nothing changed since.
-        assert!(damage.take().is_none(), "asked with nothing changed: whole");
+        assert!(
+            damage.take_for(&root).is_none(),
+            "asked with nothing changed: whole"
+        );
     }
 
     #[test]
     fn a_whole_redraw_covers_the_areas() {
-        let damage = Damage::default();
-        let _ = damage.take();
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        let _ = damage.take_for(&root);
         damage.area(rect(0.0, 0.0, 10.0, 10.0));
         damage.whole();
         damage.area(rect(20.0, 0.0, 30.0, 10.0));
-        assert!(damage.take().is_none());
+        assert!(damage.take_for(&root).is_none());
         damage.area(rect(0.0, 0.0, 10.0, 10.0));
-        assert_eq!(damage.take().map(|r| r.len()), Some(1));
+        assert_eq!(damage.take_for(&root).map(|r| r.len()), Some(1));
     }
 
     #[test]
     fn a_view_out_of_any_tree_adds_nothing() {
-        let damage = Damage::default();
-        let _ = damage.take();
+        let root = root();
+        let damage = Damage::new_full(ROOT_ID);
+        let _ = damage.take_for(&root);
         let view = NshView::new(42, nsh_core::ViewKind::View);
         damage.view(&view);
-        assert!(view.is_queued());
+        assert!(view.is_queued_in(ROOT_ID));
         damage.area(rect(0.0, 0.0, 5.0, 5.0));
-        assert_eq!(damage.take().map(|r| r.len()), Some(1));
-        assert!(!view.is_queued(), "taken off the list");
+        assert_eq!(damage.take_for(&root).map(|r| r.len()), Some(1));
+        assert!(!view.is_queued_in(ROOT_ID), "taken off the list");
     }
 }
 
@@ -2366,5 +2638,1242 @@ mod tests {
         // SAFETY: the test's own window.
         let _ = unsafe { DestroyWindow(hwnd) };
         assert_eq!(seen, [Some(0.25), Some(0.75)]);
+    }
+
+    fn pump_until(timeout: std::time::Duration, mut ready: impl FnMut() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            pump();
+            if ready() {
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// Captures `hwnd`'s client area as DWM composes it (including
+    /// DirectComposition visuals and flip-model swap chains) into top-down
+    /// straight RGBA bytes.
+    fn capture_window_rgba(hwnd: HWND) -> Result<(Vec<u8>, u32, u32), String> {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleDC, CreateDIBSection,
+                DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
+            },
+            Storage::Xps::{PRINT_WINDOW_FLAGS, PrintWindow},
+        };
+        // PW_CLIENTONLY | PW_RENDERFULLCONTENT.
+        const FLAGS: u32 = 0x1 | 0x2;
+        let mut rect = RECT::default();
+        // SAFETY: plain GDI/PrintWindow calls on this thread's live window;
+        // every GDI resource is released before returning.
+        unsafe {
+            GetClientRect(hwnd, &mut rect).map_err(|e| e.to_string())?;
+            let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+            if w <= 0 || h <= 0 {
+                return Err("window has empty client area".into());
+            }
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0);
+            let result = match bitmap {
+                Ok(bitmap) => {
+                    let old = SelectObject(dc, bitmap.into());
+                    let printed = PrintWindow(hwnd, dc, PRINT_WINDOW_FLAGS(FLAGS)).as_bool();
+                    let mut rgba =
+                        std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize)
+                            .to_vec();
+                    SelectObject(dc, old);
+                    let _ = DeleteObject(bitmap.into());
+                    if printed {
+                        for px in rgba.as_chunks_mut::<4>().0 {
+                            px.swap(0, 2);
+                            px[3] = 255;
+                        }
+                        Ok((rgba, w as u32, h as u32))
+                    } else {
+                        Err("PrintWindow failed".into())
+                    }
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+            result
+        }
+    }
+
+    fn sample_rgb(rgba: &[u8], width: u32, x: u32, y: u32) -> (u8, u8, u8) {
+        let i = ((y * width + x) * 4) as usize;
+        (rgba[i], rgba[i + 1], rgba[i + 2])
+    }
+
+    fn is_blue((r, g, b): (u8, u8, u8)) -> bool {
+        b >= 180 && r <= 60 && g <= 60
+    }
+
+    fn is_red((r, g, b): (u8, u8, u8)) -> bool {
+        r >= 180 && g <= 60 && b <= 60
+    }
+
+    /// Waits for DWM to latch the window's newly presented frame (observed via
+    /// the base swap chain's blue corner pixel) after flushing DirectComposition.
+    /// Returns `None` only when DWM composition is unavailable (headless session).
+    fn capture_latched_frame(
+        hwnd: HWND,
+        composition: Option<&crate::compose::Composition>,
+    ) -> Option<(Vec<u8>, u32, u32)> {
+        use windows::Win32::Graphics::Dwm::DwmFlush;
+
+        if let Some(c) = composition {
+            c.wait_for_commit_for_test();
+        }
+        // SAFETY: queries compositor cadence; fails in headless sessions.
+        if unsafe { DwmFlush() }.is_err() {
+            return None;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+        loop {
+            if let Some(c) = composition {
+                c.wait_for_commit_for_test();
+            }
+            // SAFETY: waits for DWM to present committed composition visuals.
+            let _ = unsafe { DwmFlush() };
+            pump();
+            let captured = capture_window_rgba(hwnd);
+            match captured {
+                Ok((rgba, w, h)) => {
+                    let corner = sample_rgb(&rgba, w, w / 10, h / 10);
+                    if is_blue(corner) || std::time::Instant::now() >= deadline {
+                        return Some((rgba, w, h));
+                    }
+                }
+                Err(err) if std::time::Instant::now() >= deadline => {
+                    panic!("PrintWindow failed while DWM composition is active: {err}");
+                }
+                Err(_) => {}
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn hidden_window_releases_swapchain_pauses_ticker_and_trims() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNOACTIVATE, ShowWindow};
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH hidden trim", (320, 240), None, false).unwrap(),
+        );
+        let hwnd = window.0;
+        pump();
+        // A newly created hidden window must not allocate a swap chain.
+        assert!(surface.swap.borrow().is_none());
+
+        // Showing and painting allocates the swap chain and runs the ticker.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        surface.paint();
+        assert!(surface.swap.borrow().is_some());
+        surface
+            .frame_clients
+            .borrow_mut()
+            .push((Box::new(|_, _| Next::Frame), None));
+        surface.ensure_ticking();
+        if surface.composing() {
+            assert!(
+                surface
+                    .ticker
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|t| t.running_for_test()),
+                "visible surface with active frame client must run ticker"
+            );
+        }
+
+        // Hiding drops the swap chain, pauses the ticker, and trims Direct2D/DXGI.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_none(),
+            "hiding window must release its swap chain"
+        );
+        assert!(
+            !surface
+                .ticker
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| t.running_for_test()),
+            "hidden window must pause its frame ticker"
+        );
+        assert!(
+            crate::gfx::is_trimmed(),
+            "hiding last paintable window must trim graphics caches"
+        );
+
+        // Showing again restores cleanly via the real message loop (no manual
+        // `surface.paint()` call): `WM_WINDOWPOSCHANGED` -> `visibility_changed`
+        // -> `request_paint` -> `WM_PAINT` allocates a fresh swap chain.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_some(),
+            "restoring hidden window must schedule and paint a fresh swap chain via WM_PAINT"
+        );
+    }
+
+    #[test]
+    fn first_show_preserves_pre_painted_swap_chain() {
+        use windows::Win32::UI::WindowsAndMessaging::{SW_SHOWNOACTIVATE, ShowWindow};
+
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH first show", (320, 240), None, false).unwrap(),
+        );
+        let hwnd = window.0;
+        pump();
+        // Prepare the first frame while hidden (as `show_main` / `first_show` do).
+        surface.paint();
+        let prepared_ptr = surface
+            .swap
+            .borrow()
+            .as_ref()
+            .expect("prepared swap chain")
+            .raw_ptr();
+
+        // Revealing the window sends pre-show `WM_SHOWWINDOW(TRUE)` before
+        // `WS_VISIBLE` is set; that must NOT discard the prepared swap chain.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert_eq!(
+            surface.swap.borrow().as_ref().map(|s| s.raw_ptr()),
+            Some(prepared_ptr),
+            "WM_SHOWWINDOW(TRUE) must preserve the exact pre-painted swap chain"
+        );
+        pump();
+        assert_eq!(
+            surface.swap.borrow().as_ref().map(|s| s.raw_ptr()),
+            Some(prepared_ptr),
+            "prepared swap chain must stay intact through first show"
+        );
+    }
+
+    /// Minimizing the main window releases its swap chain on
+    /// `WM_SIZE(SIZE_MINIMIZED)`, and restoring via `ShowWindow(SW_RESTORE)`
+    /// synchronously recreates the swap chain and presents a frame inside
+    /// `WM_SIZE(SIZE_RESTORED)` before any asynchronous `WM_PAINT` is pumped.
+    #[test]
+    fn minimized_main_window_releases_swap_and_restores_synchronously_in_wm_size() {
+        use nsh_core::{Color, Point, ViewKind};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SW_MINIMIZE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+            SetWindowPos, ShowWindow,
+        };
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+        let surface = Surface::new(Environment::default());
+        let window = TestWindow(
+            crate::window::create(&surface, "NSH minimize restore", (320, 240), None, false)
+                .unwrap(),
+        );
+        let hwnd = window.0;
+        // SAFETY: position and show the test window on screen without activation.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                100,
+                100,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        pump();
+
+        let (w, h) = surface.size();
+        let fill = NshView::new(2, ViewKind::View);
+        fill.insert_before(&surface.root, None);
+        {
+            let mut s = fill.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            s.style.background_color = Color::rgba(20, 40, 230, 255);
+        }
+        surface.invalidate();
+        surface.paint();
+        assert!(
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|chain| chain.shows_a_frame()),
+            "visible main window must present its initial frame"
+        );
+
+        // Minimize -> `WM_SIZE(SIZE_MINIMIZED)` releases the swap chain and trims.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_none(),
+            "minimizing main window must release its swap chain"
+        );
+        assert!(
+            crate::gfx::is_trimmed(),
+            "minimizing last paintable window must trim graphics caches"
+        );
+
+        // Restore via `SW_RESTORE` (sends `WM_SIZE(SIZE_RESTORED)` synchronously,
+        // without `WM_SHOWWINDOW`). Check BEFORE pumping `WM_PAINT` that the
+        // swap chain is already recreated and has presented a frame.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        assert!(
+            surface
+                .swap
+                .borrow()
+                .as_ref()
+                .is_some_and(|chain| chain.shows_a_frame()),
+            "SW_RESTORE must recreate swap chain and present synchronously inside WM_SIZE before WM_PAINT"
+        );
+
+        if let Some((rgba, cw, ch)) = capture_latched_frame(hwnd, None) {
+            let center = sample_rgb(&rgba, cw, cw / 2, ch / 2);
+            assert!(
+                is_blue(center),
+                "restored main window expected painted blue frame, got RGB {center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn composition_overlay_single_release_and_restore_preserves_visible_pixels() {
+        use nsh_core::{Color, Point, ViewKind};
+        use windows::Win32::{
+            Graphics::DirectComposition::IDCompositionVisual2,
+            UI::WindowsAndMessaging::{
+                SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+                ShowWindow,
+            },
+        };
+
+        struct TestComposed {
+            _composition: Rc<crate::compose::Composition>,
+            visual: IDCompositionVisual2,
+        }
+
+        impl Hosted for TestComposed {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+            fn composed(&self) -> bool {
+                true
+            }
+
+            fn visual(&self) -> Option<IDCompositionVisual2> {
+                Some(self.visual.clone())
+            }
+        }
+
+        if crate::gfx::get().is_err() {
+            return;
+        }
+
+        let surface = Surface::new(Environment::default());
+        // Opaque top-level window (`base == None`) so `release_surface()` calls
+        // `composition.release_surfaces()` strictly ONCE on a single hide
+        // (never masked by a duplicate call through `surface.base`).
+        let window = TestWindow(
+            crate::window::create(
+                &surface,
+                "NSH overlay restore pixels",
+                (240, 160),
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let hwnd = window.0;
+        // SAFETY: positions the test window on-screen without activating it.
+        unsafe {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                80,
+                80,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+        pump();
+        assert!(surface.base.borrow().is_none());
+        assert!(surface.swap.borrow().is_none());
+
+        let composition = surface.compose().expect("window composition");
+        // SAFETY: creates a visual on the live DirectComposition device.
+        let visual = unsafe { composition.device().CreateVisual() }.expect("composed visual");
+
+        let (w, h) = surface.size();
+        assert!(w > 40.0 && h > 40.0, "unexpected window size ({w}, {h})");
+
+        // Layer below composed child (base swap chain): solid blue.
+        let underlay = NshView::new(2, ViewKind::View);
+        underlay.insert_before(&surface.root, None);
+        {
+            let mut s = underlay.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            s.style.background_color = Color::rgba(20, 40, 230, 255);
+        }
+
+        // Composed child splitting the render pass into a DirectComposition
+        // overlay layer above it.
+        let composed_host = NshView::new(3, ViewKind::View);
+        composed_host.insert_before(&surface.root, None);
+        {
+            let mut s = composed_host.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(0.0), Points(0.0)),
+                Size::new(Points(w), Points(h)),
+            );
+            s.natives.push(crate::view::Native {
+                item: Rc::new(TestComposed {
+                    _composition: composition.clone(),
+                    visual,
+                }),
+                rect: Bounds::new(
+                    Point::new(Points(0.0), Points(0.0)),
+                    Size::new(Points(w), Points(h)),
+                ),
+            });
+        }
+
+        // Overlay painted ABOVE the composed child (into DirectComposition
+        // layer 0): solid red centered box.
+        let overlay = NshView::new(4, ViewKind::View);
+        overlay.insert_before(&surface.root, None);
+        {
+            let mut s = overlay.state_mut();
+            s.frame = Bounds::new(
+                Point::new(Points(w * 0.25), Points(h * 0.25)),
+                Size::new(Points(w * 0.5), Points(h * 0.5)),
+            );
+            s.style.background_color = Color::rgba(235, 30, 30, 255);
+        }
+
+        // 1. Initial show through the real Win32 message loop (no manual paint).
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert!(
+            pump_until(std::time::Duration::from_secs(2), || {
+                surface.swap.borrow().is_some()
+                    && composition
+                        .layer_state_for_test(0)
+                        .is_some_and(|(has_target, swap)| has_target && swap.is_some())
+            }),
+            "initial show did not paint base and overlay layer via WM_PAINT"
+        );
+        let initial_layer_swap = composition
+            .layer_state_for_test(0)
+            .and_then(|(_, swap)| swap)
+            .expect("initial overlay layer swap");
+
+        let initial_capture = capture_latched_frame(hwnd, Some(&composition));
+        if let Some((ref rgba, cw, ch)) = initial_capture {
+            let corner = sample_rgb(rgba, cw, cw / 10, ch / 10);
+            let center = sample_rgb(rgba, cw, cw / 2, ch / 2);
+            assert!(
+                is_blue(corner),
+                "initial underlay corner expected blue, got RGB {corner:?}"
+            );
+            assert!(
+                is_red(center),
+                "initial DirectComposition overlay center expected red, got RGB {center:?}"
+            );
+        }
+
+        // 2. Single hide -> single `release_surfaces()` call.
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+        pump();
+        assert!(
+            surface.swap.borrow().is_none(),
+            "single hide must drop the base swap chain"
+        );
+        assert_eq!(
+            composition.release_count_for_test(),
+            1,
+            "single hide must call Composition::release_surfaces strictly once"
+        );
+        assert_eq!(
+            composition.layer_state_for_test(0),
+            Some((false, None)),
+            "single release must drop BOTH overlay layer target and swap chain"
+        );
+
+        // 3. Single restore through the real Win32 message loop (no manual paint).
+        // SAFETY: the test's own window.
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        assert!(
+            pump_until(std::time::Duration::from_secs(2), || {
+                surface.swap.borrow().is_some()
+                    && composition
+                        .layer_state_for_test(0)
+                        .is_some_and(|(has_target, swap)| has_target && swap.is_some())
+            }),
+            "single restore did not repaint base and overlay layer via WM_PAINT"
+        );
+        let restored_layer_swap = composition
+            .layer_state_for_test(0)
+            .and_then(|(_, swap)| swap)
+            .expect("restored overlay layer swap");
+        assert_ne!(
+            restored_layer_swap, initial_layer_swap,
+            "restore must allocate and attach a fresh overlay swap chain"
+        );
+
+        if let Some((initial_rgba, iw, ih)) = initial_capture {
+            let (restored_rgba, rw, rh) = capture_latched_frame(hwnd, Some(&composition))
+                .expect("restored PrintWindow capture after DWM flush");
+            assert_eq!((rw, rh), (iw, ih));
+            let corner = sample_rgb(&restored_rgba, rw, rw / 10, rh / 10);
+            let center = sample_rgb(&restored_rgba, rw, rw / 2, rh / 2);
+            assert!(
+                is_blue(corner),
+                "restored underlay corner expected blue, got RGB {corner:?}"
+            );
+            assert!(
+                is_red(center),
+                "restored DirectComposition overlay center expected red (not invisible/blue), got RGB {center:?}"
+            );
+            // Verify the interior of the overlay matches the initial frame.
+            for y in (rh * 3 / 8)..(rh * 5 / 8) {
+                for x in (rw * 3 / 8)..(rw * 5 / 8) {
+                    let a = sample_rgb(&initial_rgba, iw, x, y);
+                    let b = sample_rgb(&restored_rgba, rw, x, y);
+                    assert!(
+                        a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2 && a.2.abs_diff(b.2) <= 2,
+                        "restored overlay pixel at ({x}, {y}) diverged: initial={a:?} restored={b:?}"
+                    );
+                }
+            }
+
+            // 4. Negative control: detaching the overlay visual while keeping
+            // its swap chain populated must make the center pixel drop back to
+            // the blue underlay in the captured composited output, proving this
+            // test detects detached DirectComposition visuals.
+            composition.detach_layer_visual_for_test(0);
+            let (detached_rgba, dw, dh) = capture_latched_frame(hwnd, Some(&composition))
+                .expect("negative-control PrintWindow capture");
+            let detached_corner = sample_rgb(&detached_rgba, dw, dw / 10, dh / 10);
+            let detached_center = sample_rgb(&detached_rgba, dw, dw / 2, dh / 2);
+            assert!(is_blue(detached_corner));
+            assert!(
+                is_blue(detached_center),
+                "detaching overlay visual must expose blue underlay at center, got RGB {detached_center:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dropping_last_surface_releases_thread_gfx_resources() {
+        // Run on a fresh thread so other tests' surfaces on this thread do not
+        // affect the thread-local `SURFACES` / `GFX` lifecycle.
+        std::thread::spawn(|| {
+            let s1 = Surface::new(Environment::default());
+            let s2 = Surface::new(Environment::default());
+
+            let weak_gfx = {
+                let gfx = crate::gfx::get().expect("initialize thread gfx");
+                Rc::downgrade(&gfx)
+            };
+            let gen_before = crate::gfx::generation();
+            assert_eq!(weak_gfx.strong_count(), 1);
+
+            // Dropping one surface while another remains alive keeps the cached
+            // device intact.
+            drop(s1);
+            assert_eq!(
+                weak_gfx.strong_count(),
+                1,
+                "thread Gfx must stay cached while another Surface is live"
+            );
+            assert_eq!(crate::gfx::generation(), gen_before);
+
+            // Dropping the last surface on this thread releases the cached
+            // device and bumps the generation so stale caches cannot reuse it.
+            drop(s2);
+            assert_eq!(
+                weak_gfx.strong_count(),
+                0,
+                "dropping the last Surface must release thread-local Gfx"
+            );
+            assert_ne!(crate::gfx::generation(), gen_before);
+
+            // A subsequent surface / gfx lookup on the same thread re-creates
+            // a working device cleanly, and the process-wide DirectWrite
+            // factory remains usable.
+            let _dwrite = crate::gfx::dwrite();
+            let s3 = Surface::new(Environment::default());
+            let recreated = crate::gfx::get().expect("recreate thread gfx after release");
+            let weak_recreated = Rc::downgrade(&recreated);
+            drop(recreated);
+            assert_eq!(weak_recreated.strong_count(), 1);
+            drop(s3);
+            assert_eq!(weak_recreated.strong_count(), 0);
+        })
+        .join()
+        .expect("isolated surface lifecycle thread panicked");
+    }
+
+    #[test]
+    fn damage_tracks_single_dirty_view_and_resets_to_full() {
+        let surface = Surface::new(Environment::default());
+        let damage = Damage::new_full(ROOT_ID);
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "initial damage is full"
+        );
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "clean damage with no dirtied views falls back to full WM_PAINT"
+        );
+
+        let child = NshView::new(2, nsh_core::ViewKind::View);
+        child.insert_before(&surface.root, None);
+        child.state_mut().frame = Bounds::new(
+            nsh_core::Point::new(Points(12.0), Points(24.0)),
+            Size::new(Points(80.0), Points(30.0)),
+        );
+        damage.view(&child);
+        let dirty = damage
+            .take_for(&surface.root)
+            .expect("single view dirty rect");
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].left, 11.0);
+        assert_eq!(dirty[0].top, 23.0);
+        assert_eq!(dirty[0].right, 93.0);
+        assert_eq!(dirty[0].bottom, 55.0);
+
+        // A root carrying its own transform falls back to full redraw so
+        // partial damage never clips against root-local coordinates.
+        surface
+            .root
+            .state_mut()
+            .style
+            .transform
+            .push(nsh_core::TransformKind::TranslateX, 100.0);
+        damage.view(&child);
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "transformed root must fall back to full damage"
+        );
+        surface.root.state_mut().style.transform = Default::default();
+
+        damage.whole();
+        assert!(
+            damage.take_for(&surface.root).is_none(),
+            "whole() sets full damage"
+        );
+    }
+
+    #[test]
+    fn cross_root_reparent_invalidates_both_source_and_destination_roots() {
+        let root_a = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
+        let root_b = NshView::new(100, nsh_core::ViewKind::View);
+        let damage_a = Rc::new(Damage::new_full(ROOT_ID));
+        let damage_b = Rc::new(Damage::new_full(100));
+        {
+            let da = damage_a.clone();
+            root_a.set_invalidate(Rc::new(move |target| match target {
+                InvalidateTarget::All => da.whole(),
+                InvalidateTarget::View(v) => da.view(v),
+                InvalidateTarget::ViewRect(v, r) => da.view_rect(v, r),
+                InvalidateTarget::DetachedRect(r) => da.invalidate_detached_rect(r),
+            }));
+        }
+        {
+            let db = damage_b.clone();
+            root_b.set_invalidate(Rc::new(move |target| match target {
+                InvalidateTarget::All => db.whole(),
+                InvalidateTarget::View(v) => db.view(v),
+                InvalidateTarget::ViewRect(v, r) => db.view_rect(v, r),
+                InvalidateTarget::DetachedRect(r) => db.invalidate_detached_rect(r),
+            }));
+        }
+        let parent_a = NshView::new(10, nsh_core::ViewKind::View);
+        parent_a.insert_before(&root_a, None);
+        let child = NshView::new(2, nsh_core::ViewKind::View);
+        child.insert_before(&parent_a, None);
+        // Settle both roots as after a completed frame.
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+        let parent_stamp_before = parent_a.changes();
+        assert!(!damage_a.full.get());
+        assert!(!damage_b.full.get());
+
+        // Direct cross-root move: BOTH roots invalidate and former ancestor
+        // stamp advances so shader effects in root_a re-capture children.
+        child.insert_before(&root_b, None);
+        assert!(parent_a.changes() > parent_stamp_before);
+        assert!(
+            damage_a.full.get(),
+            "source root must be invalidated on cross-root reparent"
+        );
+        assert!(
+            damage_b.full.get(),
+            "destination root must be invalidated on cross-root reparent"
+        );
+        assert_eq!(child.queued_in(), None);
+
+        // Separate `Remove(B)` -> `Insert(A)` sequence (overlay move):
+        // removing snapshots `child`'s painted rect into B's detached damage;
+        // inserting into A still invalidates A and B's drain keeps B's old rect.
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+        child.set_painted(Some(crate::render::rect_f(5.0, 5.0, 20.0, 20.0)));
+        child.unparent();
+        child.insert_before(&root_a, None);
+        assert!(
+            damage_a.full.get(),
+            "destination root must invalidate after Remove(B) -> Insert(A)"
+        );
+        let b_dirty = damage_b
+            .take_for(&root_b)
+            .expect("source root retains old painted area of removed view");
+        assert_eq!(b_dirty.len(), 1);
+        assert_eq!(b_dirty[0].left, 5.0);
+        assert_eq!(b_dirty[0].right, 25.0);
+    }
+
+    /// `Remove(A) -> Insert(B)` where destination B paints first and overwrites
+    /// `child.painted` with B's disjoint rect must still leave A's damage
+    /// covering A's old rect (and never B's rect).
+    #[test]
+    fn cross_root_remove_then_insert_destination_paints_first_preserves_source_damage() {
+        let root_a = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
+        let root_b = NshView::new(100, nsh_core::ViewKind::View);
+        let damage_a = Rc::new(Damage::new_full(ROOT_ID));
+        let damage_b = Rc::new(Damage::new_full(100));
+        {
+            let da = damage_a.clone();
+            root_a.set_invalidate(Rc::new(move |target| match target {
+                InvalidateTarget::All => da.whole(),
+                InvalidateTarget::View(v) => da.view(v),
+                InvalidateTarget::ViewRect(v, r) => da.view_rect(v, r),
+                InvalidateTarget::DetachedRect(r) => da.invalidate_detached_rect(r),
+            }));
+        }
+        let b_invalidated = Rc::new(Cell::new(false));
+        {
+            let db = damage_b.clone();
+            let b_inv = b_invalidated.clone();
+            root_b.set_invalidate(Rc::new(move |target| {
+                b_inv.set(true);
+                match target {
+                    InvalidateTarget::All => db.whole(),
+                    InvalidateTarget::View(v) => db.view(v),
+                    InvalidateTarget::ViewRect(v, r) => db.view_rect(v, r),
+                    InvalidateTarget::DetachedRect(r) => db.invalidate_detached_rect(r),
+                }
+            }));
+        }
+        let child = NshView::new(2, nsh_core::ViewKind::View);
+        child.insert_before(&root_a, None);
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+        b_invalidated.set(false);
+
+        // Child was painted in A at (10, 15, 50, 45), then also marked dirty in
+        // A before being detached (`queued_in == Some(ROOT_ID)`).
+        child.set_painted(Some(crate::render::rect_f(10.0, 15.0, 40.0, 30.0)));
+        child.changed();
+        child.unparent();
+
+        // Insert into B at a disjoint rect and paint B FIRST, overwriting
+        // `child.painted` with B's coordinates.
+        child.insert_before(&root_b, None);
+        assert!(
+            b_invalidated.get(),
+            "destination B must actually be scheduled for a repaint on cross-root insert"
+        );
+        assert!(
+            damage_b.full.get(),
+            "destination B must mark full damage after cross-root insert"
+        );
+        assert!(
+            damage_b.take_for(&root_b).is_none(),
+            "destination B must redraw whole after cross-root insert"
+        );
+        child.set_painted(Some(crate::render::rect_f(200.0, 220.0, 60.0, 30.0)));
+
+        // Now A drains its damage: A must still clear its old (10..50, 15..45)
+        // area and never read B's (200..260, 220..250) rect.
+        let a_dirty = damage_a
+            .take_for(&root_a)
+            .expect("source A must retain snapshotted old painted rect");
+        assert_eq!(a_dirty.len(), 1);
+        assert_eq!(a_dirty[0].left, 10.0);
+        assert_eq!(a_dirty[0].top, 15.0);
+        assert_eq!(a_dirty[0].right, 50.0);
+        assert_eq!(a_dirty[0].bottom, 45.0);
+    }
+
+    /// `items_placed` releases its `RefMut` before callbacks, never replays
+    /// untouched stale rectangles, and real `ComponentItem` child HWNDs move
+    /// cleanly between main window A and AppWindow B in both paint orders
+    /// (including partial source repaints and clipping against B's client rect).
+    #[test]
+    fn items_placed_qualifies_hides_by_owner_hwnd() {
+        use windows::Win32::Graphics::Gdi::MapWindowPoints;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, GetParent, GetWindowRect, IsWindowVisible,
+            WINDOW_EX_STYLE, WS_CHILD, WS_POPUP,
+        };
+        use windows::core::w;
+
+        // 1. Verify `items_placed` drops `placed.borrow_mut()` before calling
+        //    `placed_in` so re-entrant teardown clearing `placed` never panics,
+        //    and untouched retained entries are NOT replayed with stale rects.
+        type PlacedList = RefCell<Vec<(Rc<dyn Hosted>, RECT)>>;
+        struct NoopHosted;
+        impl Hosted for NoopHosted {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+        }
+        let sibling: Rc<dyn Hosted> = Rc::new(NoopHosted);
+        let sentinel: Rc<dyn Hosted> = Rc::new(NoopHosted);
+        let shared_placed: Rc<PlacedList> = Rc::new(RefCell::new(Vec::new()));
+        let probe_calls = Rc::new(Cell::new(0));
+        let sentinel_for_probe = sentinel.clone();
+        struct ReentrantProbeWithSentinel {
+            placed: Rc<PlacedList>,
+            calls: Rc<Cell<usize>>,
+            sentinel: Rc<dyn Hosted>,
+        }
+        impl Hosted for ReentrantProbeWithSentinel {
+            fn draw(&self, _cx: &mut crate::render::DrawCx<'_>, _size: (f32, f32)) {}
+
+            fn placed_in(&self, _owner: HWND, _rect: Option<RECT>) {
+                self.calls.set(self.calls.get() + 1);
+                // Must not panic with BorrowMutError and must not be
+                // overwritten when `items_placed` returns.
+                let mut list = self.placed.borrow_mut();
+                list.clear();
+                list.push((
+                    self.sentinel.clone(),
+                    RECT {
+                        left: 1,
+                        top: 2,
+                        right: 3,
+                        bottom: 4,
+                    },
+                ));
+            }
+        }
+        let probe: Rc<dyn Hosted> = Rc::new(ReentrantProbeWithSentinel {
+            placed: shared_placed.clone(),
+            calls: probe_calls.clone(),
+            sentinel: sentinel_for_probe,
+        });
+        let owner_fake = HWND(0x1001 as *mut _);
+        let r0 = RECT {
+            left: 0,
+            top: 0,
+            right: 40,
+            bottom: 40,
+        };
+        let r1 = RECT {
+            left: 60,
+            top: 0,
+            right: 90,
+            bottom: 40,
+        };
+        shared_placed.borrow_mut().push((probe.clone(), r0));
+        shared_placed.borrow_mut().push((sibling.clone(), r1));
+        // Partial repaint disjoint from r0 and r1: untouched items stay retained
+        // WITHOUT calling `placed_in`.
+        let disjoint = [RECT {
+            left: 100,
+            top: 100,
+            right: 120,
+            bottom: 120,
+        }];
+        items_placed(owner_fake, &shared_placed, Vec::new(), Some(&disjoint));
+        assert_eq!(
+            probe_calls.get(),
+            0,
+            "untouched retained entry must not replay stale positive placement"
+        );
+        assert_eq!(shared_placed.borrow().len(), 2);
+        // Full repaint removing `probe` while retaining `sibling`: callback
+        // replaces `shared_placed` with `sentinel` re-entrantly; `items_placed`
+        // must NOT overwrite it with `[sibling]` on return.
+        items_placed(owner_fake, &shared_placed, vec![(sibling, r1)], None);
+        assert_eq!(probe_calls.get(), 1);
+        assert_eq!(shared_placed.borrow().len(), 1);
+        assert!(
+            Rc::ptr_eq(&shared_placed.borrow()[0].0, &sentinel),
+            "re-entrant mutation of `placed` inside `placed_in` must not be overwritten"
+        );
+
+        // 2. Real Win32 child HWND hosted by `ComponentItem` moved between
+        //    narrow main window A (200px) and wide AppWindow B (600px), testing
+        //    both `B then A` (with partial source repaint + full source hide)
+        //    and `A then B` paint orders.
+        struct ChildHwndComponent {
+            hwnd: HWND,
+        }
+        impl crate::native::NativeComponent for ChildHwndComponent {
+            fn set_prop(&mut self, _name: &str, _value: Option<&nsh_core::JsonValue>) {}
+
+            fn window(&self) -> Option<HWND> {
+                Some(self.hwnd)
+            }
+        }
+        impl Drop for ChildHwndComponent {
+            fn drop(&mut self) {
+                // SAFETY: destroys the test's own child window.
+                unsafe {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+        }
+
+        let surface = Surface::new(Environment::default());
+        let main_win = TestWindow(
+            crate::window::create(&surface, "NSH owner A", (200, 180), None, false).unwrap(),
+        );
+        pump();
+        let hwnd_a = main_win.0;
+        let child_hwnd = {
+            // SAFETY: creates a plain static child window owned by this thread.
+            unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP | WS_CHILD,
+                    0,
+                    0,
+                    40,
+                    40,
+                    Some(hwnd_a),
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .expect("child hwnd")
+        };
+        surface.native.components().register(
+            "test/hwnd-move",
+            Rc::new(move |_| Box::new(ChildHwndComponent { hwnd: child_hwnd })),
+        );
+        surface.start(EngineConfig::new(nsh_engine::App::Rust(
+            nsh_core::element::Root::new::<Still>(|| ()),
+        )));
+        let mut open_opts = nsh_core::desktop::OpenWindow::default();
+        open_opts.options = nsh_core::desktop::WindowOptions::new("window-602");
+        open_opts.options.kind = nsh_core::desktop::WindowKind::Normal;
+        open_opts.options.attributes =
+            nsh_core::desktop::WindowAttributes::for_kind(open_opts.options.kind);
+        surface.apply(&MountBatch {
+            items: vec![
+                MountItem::Create {
+                    id: 601,
+                    kind: nsh_core::ViewKind::Native,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 601,
+                    before: None,
+                },
+                MountItem::Component {
+                    id: 601,
+                    name: "test/hwnd-move".into(),
+                },
+                MountItem::Create {
+                    id: 602,
+                    kind: nsh_core::ViewKind::Modal,
+                },
+                MountItem::Insert {
+                    parent: ROOT_ID,
+                    child: 602,
+                    before: None,
+                },
+                MountItem::Command {
+                    id: 602,
+                    command: Command::Desktop(Box::new(
+                        nsh_core::desktop::DesktopCommand::OpenWindow(Box::new(open_opts)),
+                    )),
+                },
+            ],
+        });
+        let hwnd_b = crate::app_window::hwnd_of(&surface, 602).expect("app window B");
+        crate::window::fit_content(hwnd_a, (200, 180));
+        crate::window::fit_content(hwnd_b, (600, 300));
+        // SAFETY: show test windows without stealing focus so Win32
+        // `IsWindowVisible(child_hwnd)` reflects the child's own visibility.
+        unsafe {
+            let _ = ShowWindow(hwnd_a, SW_SHOWNOACTIVATE);
+            let _ = ShowWindow(hwnd_b, SW_SHOWNOACTIVATE);
+        }
+        pump();
+        let root_b = crate::app_window::root_view(&surface, 602).expect("root B");
+        let comp_view = surface.views.get(601).expect("component view");
+        let hosted = comp_view.state().natives[0].item.clone();
+
+        // Initially drawn in A at (10, 10, 60, 50).
+        let rect_a = RECT {
+            left: 10,
+            top: 10,
+            right: 60,
+            bottom: 50,
+        };
+        let placed_a = RefCell::new(Vec::new());
+        let placed_b = RefCell::new(Vec::new());
+        items_placed(hwnd_a, &placed_a, vec![(hosted.clone(), rect_a)], None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(GetParent(child_hwnd).ok(), Some(hwnd_a));
+            assert!(IsWindowVisible(child_hwnd).as_bool());
+        }
+
+        // Move view 601 from A -> B, place at x=350 (OUTSIDE A's 200px width,
+        // INSIDE B's 600px width!) and paint B FIRST.
+        comp_view.unparent();
+        comp_view.insert_before(&root_b, None);
+        let rect_b = RECT {
+            left: 350,
+            top: 20,
+            right: 430,
+            bottom: 70,
+        };
+        items_placed(hwnd_b, &placed_b, vec![(hosted.clone(), rect_b)], None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(
+                GetParent(child_hwnd).ok(),
+                Some(hwnd_b),
+                "B must adopt child HWND"
+            );
+            assert!(
+                IsWindowVisible(child_hwnd).as_bool(),
+                "child at x=350 must remain visible using B's 600px client bounds (not A's 200px)"
+            );
+            let mut wr = RECT::default();
+            GetWindowRect(child_hwnd, &mut wr).unwrap();
+            let mut pts = [
+                windows::Win32::Foundation::POINT {
+                    x: wr.left,
+                    y: wr.top,
+                },
+                windows::Win32::Foundation::POINT {
+                    x: wr.right,
+                    y: wr.bottom,
+                },
+            ];
+            MapWindowPoints(None, Some(hwnd_b), &mut pts);
+            assert_eq!((pts[0].x, pts[0].y, pts[1].x, pts[1].y), (350, 20, 430, 70));
+        }
+
+        // Now source A performs a partial repaint disjoint from rect_a (must
+        // neither hide nor move B's child), followed by a full repaint (emits
+        // `placed_in(hwnd_a, None)`, which MUST NOT hide B's child).
+        let a_partial = [RECT {
+            left: 120,
+            top: 120,
+            right: 160,
+            bottom: 160,
+        }];
+        items_placed(hwnd_a, &placed_a, Vec::new(), Some(&a_partial));
+        items_placed(hwnd_a, &placed_a, Vec::new(), None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(GetParent(child_hwnd).ok(), Some(hwnd_b));
+            assert!(
+                IsWindowVisible(child_hwnd).as_bool(),
+                "late partial or full paint on old owner A must not hide child adopted by B"
+            );
+            let mut wr = RECT::default();
+            GetWindowRect(child_hwnd, &mut wr).unwrap();
+            let mut pts = [
+                windows::Win32::Foundation::POINT {
+                    x: wr.left,
+                    y: wr.top,
+                },
+                windows::Win32::Foundation::POINT {
+                    x: wr.right,
+                    y: wr.bottom,
+                },
+            ];
+            MapWindowPoints(None, Some(hwnd_b), &mut pts);
+            assert_eq!(
+                (pts[0].x, pts[0].y, pts[1].x, pts[1].y),
+                (350, 20, 430, 70),
+                "late partial or full paint on old owner A must not move child adopted by B"
+            );
+        }
+
+        // Now move view 601 back B -> A into a hidden state (A does NOT draw
+        // it), and verify B's `None` hides it instead of stranding it visible.
+        comp_view.unparent();
+        comp_view.insert_before(&surface.root, None);
+        items_placed(hwnd_b, &placed_b, Vec::new(), None);
+        // SAFETY: plain query on the test's own child window.
+        unsafe {
+            assert!(
+                !IsWindowVisible(child_hwnd).as_bool(),
+                "moving a child into another window that has not painted it yet must still let the old owner hide it"
+            );
+        }
+        // Then new owner A paints and re-adopts + shows it.
+        items_placed(hwnd_a, &placed_a, vec![(hosted, rect_a)], None);
+        // SAFETY: plain queries on the test's own windows.
+        unsafe {
+            assert_eq!(GetParent(child_hwnd).ok(), Some(hwnd_a));
+            assert!(IsWindowVisible(child_hwnd).as_bool());
+        }
+        surface.stop();
+    }
+
+    #[test]
+    fn draining_old_root_damage_does_not_borrow_destination_root_state() {
+        let root_a = NshView::new(ROOT_ID, nsh_core::ViewKind::View);
+        let root_b = NshView::new(700, nsh_core::ViewKind::Modal);
+        let damage_a = Rc::new(Damage::new_full(ROOT_ID));
+        let damage_b = Rc::new(Damage::new_full(700));
+        let da = damage_a.clone();
+        root_a.set_invalidate(Rc::new(move |target| match target {
+            crate::view::InvalidateTarget::All => da.whole(),
+            crate::view::InvalidateTarget::View(v) => da.view(v),
+            crate::view::InvalidateTarget::ViewRect(v, r) => da.view_rect(v, r),
+            crate::view::InvalidateTarget::DetachedRect(r) => da.invalidate_detached_rect(r),
+        }));
+        let db = damage_b.clone();
+        root_b.set_invalidate(Rc::new(move |target| match target {
+            crate::view::InvalidateTarget::All => db.whole(),
+            crate::view::InvalidateTarget::View(v) => db.view(v),
+            crate::view::InvalidateTarget::ViewRect(v, r) => db.view_rect(v, r),
+            crate::view::InvalidateTarget::DetachedRect(r) => db.invalidate_detached_rect(r),
+        }));
+        // Drain initial full frames so both queues track per-view damage.
+        let _ = damage_a.take_for(&root_a);
+        let _ = damage_b.take_for(&root_b);
+
+        let child = NshView::new(701, nsh_core::ViewKind::View);
+        child.insert_before(&root_a, None);
+        // Repeatedly remove and reinsert in the same root before a paint:
+        // must not push duplicate entries into `dirty`.
+        child.unparent();
+        child.insert_before(&root_a, None);
+        child.unparent();
+        child.insert_before(&root_a, None);
+        assert_eq!(
+            damage_a.dirty.borrow().len(),
+            1,
+            "same-root remove+reinsert before paint must not duplicate dirty entries"
+        );
+
+        // Move child to root B, hold `root_b.state_mut()`, and drain A's
+        // damage queue — must reject the stale entry by Rc::ptr_eq without
+        // borrowing `root_b`'s state.
+        child.unparent();
+        child.insert_before(&root_b, None);
+        let _b_state_lock = root_b.state_mut();
+        let _ = damage_a.take_for(&root_a);
+    }
+
+    #[test]
+    fn stop_while_mounter_or_nav_borrowed_defers_via_ui_thread() {
+        let surface = Surface::new(Environment::default());
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 501,
+                kind: nsh_core::ViewKind::View,
+            },
+        );
+        assert!(surface.views.get(501).is_some());
+
+        // 1. Holding `mounter` during `stop()` defers via `ui_thread` instead
+        // of panicking on a conflicting `RefCell` borrow.
+        {
+            let _m = surface.mounter.borrow_mut();
+            surface.stop();
+            assert!(surface.stop_deferred.get());
+            assert!(surface.views.get(501).is_some());
+        }
+        pump();
+        assert!(!surface.stop_deferred.get());
+        assert!(
+            surface.views.get(501).is_none(),
+            "deferred stop must clear mounted views once mounter borrow drops"
+        );
+
+        // 2. Holding `nav` during `stop()` also defers cleanly via `ui_thread`.
+        surface.mounter.borrow_mut().apply(
+            &surface,
+            &MountItem::Create {
+                id: 502,
+                kind: nsh_core::ViewKind::View,
+            },
+        );
+        {
+            let _n = surface.nav.borrow_mut();
+            surface.stop();
+            assert!(surface.stop_deferred.get());
+        }
+        pump();
+        assert!(!surface.stop_deferred.get());
+        assert!(
+            surface.views.get(502).is_none(),
+            "deferred stop must clear mounted views once nav borrow drops"
+        );
     }
 }

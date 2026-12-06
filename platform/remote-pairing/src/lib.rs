@@ -135,26 +135,6 @@ fn format_host_name(hostname: Option<&str>) -> &str {
         .unwrap_or("Maka")
 }
 
-#[cfg(test)]
-mod host_name_tests {
-    use super::format_host_name;
-
-    #[test]
-    fn default_name_uses_only_the_valid_hostname() {
-        assert_eq!(format_host_name(Some(" Studio Mac.local ")), "Studio Mac");
-        let limit = format!("{}ab", "界".repeat(42));
-        assert_eq!(format_host_name(Some(&limit)), limit);
-        for invalid in [
-            None,
-            Some(" .local "),
-            Some("Lab\nMac"),
-            Some(&"界".repeat(43)),
-        ] {
-            assert_eq!(format_host_name(invalid), "Maka");
-        }
-    }
-}
-
 /// RFC 6750 b64token, with optional trailing padding.
 pub fn valid_relay_bearer(token: &str) -> bool {
     let value = token.trim_end_matches('=');

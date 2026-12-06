@@ -107,6 +107,7 @@ const t = zh
       });
       // A radio group: the arrows move the choice.
       b.addEventListener('keydown', (e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
         if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
         const next = buttons[(i + (e.key === 'ArrowRight' ? 1 : buttons.length - 1)) % buttons.length];
         set(next.dataset.width!);

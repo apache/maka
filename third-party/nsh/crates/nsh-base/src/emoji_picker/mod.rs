@@ -1266,7 +1266,7 @@ pub fn EmojiPicker(props: EmojiPickerProps, cx: Scope<EmojiPickerEvent>) -> impl
     // A list of its own scroll view: a group's tab scrolls far, and the
     // core follows the target as the rows on the way are measured (a list
     // in its parent's scroll view lands where the estimates said).
-    let list = virtual_list(
+    let list = list(
         move || shown.with(|s| s.0.rows.len()),
         move |at| row(picker, parts, at),
     )

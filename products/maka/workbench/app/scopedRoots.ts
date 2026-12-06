@@ -25,8 +25,19 @@ export type ScopedSessionRef = Readonly<{
   sessionId: string;
   kind: AgentSession['kind'];
 }>;
-export type RootInfo = Omit<NativeRootInfo, 'kind'> & {
+export type RootConnectionState =
+  | 'local'
+  | 'direct'
+  | 'relay'
+  | 'connecting'
+  | 'reconnecting'
+  | 'offline';
+
+export type RootInfo = Omit<NativeRootInfo, 'kind' | 'state'> & {
   kind: 'local' | 'remote';
+  state?: RootConnectionState;
+  rttMs?: number | null;
+  lastError?: string | null;
 };
 export function creationTarget(roots: readonly RootInfo[], selectedRootId: string | undefined) {
   return selectedRootId === undefined
@@ -36,11 +47,27 @@ export function creationTarget(roots: readonly RootInfo[], selectedRootId: strin
 export type CatalogSession = Pick<
   AgentSession,
   'id' | 'kind' | 'title' | 'updatedAt' | 'pinned' | 'activity' | 'workspace'
->;
+> &
+  Partial<
+    Pick<
+      AgentSession,
+      | 'revision'
+      | 'labels'
+      | 'archived'
+      | 'hasActiveChildren'
+      | 'hasUnread'
+      | 'appliedRole'
+      | 'backend'
+    >
+  >;
 export type CatalogProject = Pick<AgentProject, 'name' | 'path' | 'available' | 'archived'> & {
   reference: { id: string };
 };
-export type ScopedCatalogRow = { ref: ScopedSessionRef; session: CatalogSession };
+export type ScopedCatalogRow = {
+  ref: ScopedSessionRef;
+  session: CatalogSession;
+  mirrored?: boolean;
+};
 export type CatalogSource = {
   rootId: string;
   sessions: readonly CatalogSession[];
@@ -158,11 +185,15 @@ export function groupLogicalProjects(
   const registrations = new Map<string, CatalogProject>();
   const added = new Set<string>();
 
-  const groupFor = (checkout: ProjectCheckout, name?: string) => {
+  const groupFor = (
+    checkout: ProjectCheckout,
+    repo: string | null | undefined,
+    fallbackKey: string,
+    name?: string,
+  ) => {
     const { rootId, path, projectId } = checkout;
     const checkoutId = checkoutKey(rootId, path);
-    const repo = identities.get(checkoutId);
-    const key = repo ? `repo:${repo}` : `checkout:${checkoutId}`;
+    const key = repo ? `repo:${repo}` : fallbackKey;
     let group = groups.get(key);
     if (!group) {
       group = { key, name: repo?.split('/').at(-1) ?? name ?? path, checkouts: [], sessions: [] };
@@ -182,17 +213,116 @@ export function groupLogicalProjects(
   }
   for (const row of rows) {
     const { rootId } = row.ref;
-    const path = checkoutPath(row.session);
+    const rawPath = checkoutPath(row.session);
     const id = row.session.workspace.projectId;
     const project = id == null ? undefined : registrations.get(checkoutKey(rootId, id));
+    // Sessions belonging to a registered project roll up to that project's checkout
+    // instead of spawning duplicate project groups/checkouts for ephemeral or deleted worktrees.
+    const path = project?.path ?? rawPath;
     const projectId = project?.path === path && project.available ? (id ?? null) : null;
-    groupFor({ rootId, path, projectId }, project?.name).sessions.push(row);
+    const repo =
+      identities.get(checkoutKey(rootId, path)) ??
+      (rawPath !== path ? identities.get(checkoutKey(rootId, rawPath)) : undefined) ??
+      (row.session.workspace.path !== path && row.session.workspace.path !== rawPath
+        ? identities.get(checkoutKey(rootId, row.session.workspace.path))
+        : undefined);
+    const fallbackKey =
+      id != null ? `project:${checkoutKey(rootId, id)}` : `checkout:${checkoutKey(rootId, path)}`;
+    groupFor({ rootId, path, projectId }, repo, fallbackKey, project?.name).sessions.push(row);
   }
   for (const [rootId, list] of projects) {
     for (const project of list) {
-      if (project.path !== null && project.available && !project.archived)
-        groupFor({ rootId, path: project.path, projectId: project.reference.id }, project.name);
+      if (project.path !== null && project.available && !project.archived) {
+        const repo = identities.get(checkoutKey(rootId, project.path));
+        const fallbackKey = `project:${checkoutKey(rootId, project.reference.id)}`;
+        groupFor(
+          { rootId, path: project.path, projectId: project.reference.id },
+          repo,
+          fallbackKey,
+          project.name,
+        );
+      }
     }
   }
   return [...groups.values()];
+}
+
+export const SIDEBAR_AUTO_LOAD_THRESHOLD = 240;
+
+export function shouldAutoLoadMore(
+  offsetY: number,
+  contentHeight: number,
+  viewportHeight: number,
+  threshold = SIDEBAR_AUTO_LOAD_THRESHOLD,
+): boolean {
+  if (viewportHeight <= 0 || contentHeight <= 0) return false;
+  return contentHeight - viewportHeight - offsetY <= threshold;
+}
+
+export type AutoLoadRequest<K = string> = {
+  /** Visible row count when the paging demand began. */
+  startVisibleRows: number;
+  /** Context key (scope/filter/collapsed signature) that owns this demand. */
+  contextKey: K;
+  /** Number of raw pages already fetched for this demand without visible progress. */
+  pagesWithoutProgress: number;
+};
+
+/**
+ * Evaluates whether a sidebar list should keep paging, clear its satisfied demand,
+ * or start an underfill demand.
+ *
+ * Driven by **visible row progress + remaining paging demand**, never a fixed
+ * 3-page cutoff that would deadlock NSH List's `onLoadMore` on identical row counts
+ * when a large collapsed/capped project spans multiple pages before the next project.
+ */
+export function evaluateAutoLoad<K>(state: {
+  request: AutoLoadRequest<K> | null;
+  contextKey: K;
+  visibleRows: number;
+  viewportRows: number;
+  hasMore: boolean;
+  loading: boolean;
+  blocked: boolean;
+}):
+  | { kind: 'clear' }
+  | { kind: 'start'; next: AutoLoadRequest<K> }
+  | { kind: 'fetch' }
+  | { kind: 'idle' } {
+  const { request, contextKey, visibleRows, viewportRows, hasMore, loading, blocked } = state;
+  if (request) {
+    if (request.contextKey !== contextKey || !hasMore || visibleRows > request.startVisibleRows) {
+      return { kind: 'clear' };
+    }
+    if (visibleRows < request.startVisibleRows) {
+      return {
+        kind: 'start',
+        next: {
+          startVisibleRows: visibleRows,
+          contextKey,
+          pagesWithoutProgress: 0,
+        },
+      };
+    }
+    if (loading || blocked) return { kind: 'idle' };
+    return { kind: 'fetch' };
+  }
+  if (loading || blocked || !hasMore) return { kind: 'idle' };
+  if (viewportRows > 0 && visibleRows < viewportRows) {
+    return {
+      kind: 'start',
+      next: {
+        startVisibleRows: visibleRows,
+        contextKey,
+        pagesWithoutProgress: 0,
+      },
+    };
+  }
+  return { kind: 'idle' };
+}
+
+export function toggleCollapsedGroup(current: ReadonlySet<string>, key: string): Set<string> {
+  const next = new Set(current);
+  if (!next.delete(key)) next.add(key);
+  return next;
 }

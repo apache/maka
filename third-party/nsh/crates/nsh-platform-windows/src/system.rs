@@ -80,7 +80,7 @@ use std::{
 };
 
 use nsh_core::{
-    Bounds, Color, Command, Dialog, DialogButtonStyle, EventKind, EventPayload, NodeId,
+    AlertDialogRequest, Bounds, Color, Command, DialogButtonStyle, EventKind, EventPayload, NodeId,
     PayloadValue, Points, ROOT_ID,
     geometry::px,
     platform::{Appearance, clipboard},
@@ -379,6 +379,25 @@ pub(crate) fn lifecycle_changed(surface: &Surface) {
     let mut env: Environment = surface.environment.get();
     env.lifecycle = lifecycle(surface, env.lifecycle);
     surface.set_environment(env);
+    if let Some(surface) = Surface::by_key(surface.key()) {
+        surface.visibility_changed();
+    }
+}
+
+/// Whether any window of `surface` is currently shown on screen (visible, not
+/// minimized, not cloaked on another virtual desktop) and the session/display
+/// can be seen.
+pub(crate) fn is_shown(surface: &Surface) -> bool {
+    let hwnd = surface.hwnd();
+    if hwnd.is_invalid() {
+        return false;
+    }
+    let shown = window_shown(hwnd)
+        || crate::app_window::hwnds(surface)
+            .into_iter()
+            .any(window_shown);
+    let seen = surface.testing() || crate::presence::screen_seen();
+    shown && seen
 }
 
 /// The system woke from sleep: `surface` counts it (`wakeCount()`).
@@ -421,12 +440,18 @@ fn lifecycle(surface: &Surface, current: Lifecycle) -> Lifecycle {
     })
 }
 
-/// Whether `window` is on screen: visible, not minimized, and not cloaked
-/// by the shell (on another virtual desktop).
-fn window_shown(window: HWND) -> bool {
+/// Whether `window` is on screen: visible (including embedded child visibility),
+/// its top-level root neither minimized nor cloaked by the shell (on another
+/// virtual desktop).
+pub(crate) fn window_shown(window: HWND) -> bool {
     // SAFETY: plain calls on a window handle.
-    (unsafe { IsWindowVisible(window).as_bool() && !IsIconic(window).as_bool() })
-        && !crate::presence::cloaked(window)
+    unsafe {
+        if !IsWindowVisible(window).as_bool() {
+            return false;
+        }
+        let root = GetAncestor(window, GA_ROOT);
+        !IsIconic(root).as_bool() && !crate::presence::cloaked(root)
+    }
 }
 
 /// The app's state with its window `shown` (not minimized, hidden or on
@@ -475,6 +500,7 @@ fn update(surface: &Surface, settings: Settings) {
     env.locale_settings = settings.locale_settings;
     env.locale_settings.time_zone = time_zone();
     env.font_scale = settings.font_scale;
+    env.font_weight_offset = 0;
     env.reduce_motion = settings.reduce_motion;
     env.rtl = settings.rtl;
     env.screen_reader = settings.screen_reader;
@@ -907,6 +933,11 @@ pub(crate) fn command(surface: &Rc<Surface>, _id: NodeId, command: &Command) {
         // The app's address: this platform keeps none.
         | Command::SetAppUrl(_)
         | Command::PushAppUrl(_) => {}
+        // The app's design tokens, for the platform's own controls: here
+        // the menus are Win32's and the dialogs keep Windows 11's colors
+        // and the system's accent (`Palette`); the app's views already
+        // have the tokens resolved.
+        Command::Tokens(_) => {}
         other => nsh_core::platform::warn_unsupported("windows", &other),
     }
 }
@@ -2107,7 +2138,7 @@ impl Hosted for DialogItem {
 /// the bottom (an action sheet) over a dimmed backdrop. Answers the
 /// button's index; -1 when dismissed (a click outside or Escape, when
 /// cancelable); Escape presses the cancel button when there is one.
-pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &Dialog) {
+pub(crate) fn show_dialog(surface: &Rc<Surface>, window: NodeId, dialog: &AlertDialogRequest) {
     // `AlertDialog` always brings the app's actions (it rejects none): no
     // label of NSH's own.
     let buttons = &dialog.buttons[..];
@@ -2465,6 +2496,7 @@ fn set_clipboard_formats(formats: &[(u32, &[u8])]) -> bool {
     }
 }
 
+/// Encoded clipboard image formats checked before falling back to `CF_DIB`.
 fn registered_image_formats() -> [u32; 6] {
     use windows::{Win32::System::DataExchange::RegisterClipboardFormatW, core::w};
     // SAFETY: plain registrations of constant format names.
@@ -2487,18 +2519,33 @@ pub(crate) fn clipboard_has_image() -> bool {
     unsafe {
         registered_image_formats()
             .into_iter()
+            .filter(|&format| format != 0)
             .any(|format| IsClipboardFormatAvailable(format).is_ok())
             || IsClipboardFormatAvailable(u32::from(CF_DIB.0)).is_ok()
     }
 }
 
+/// Picks the first registered image format whose bytes decode as a recognized
+/// image (`PNG`, `JPEG`, `GIF`, `BMP`, `WebP`), else falls back to `CF_DIB` as BMP.
+fn select_clipboard_image(
+    formats: &[u32],
+    read: impl Fn(u32) -> Option<Vec<u8>>,
+    dib: impl FnOnce() -> Option<Vec<u8>>,
+) -> Option<Vec<u8>> {
+    formats
+        .iter()
+        .copied()
+        .filter(|&format| format != 0)
+        .find_map(|format| read(format).filter(|bytes| clipboard::Image::sniff(bytes).is_some()))
+        .or_else(|| dib().and_then(|dib| bmp_file(&dib)))
+}
+
 /// The clipboard's image: an encoded image format, else its bitmap as a BMP file.
 pub(crate) fn clipboard_image() -> Option<Vec<u8>> {
     use windows::Win32::System::Ole::CF_DIB;
-    registered_image_formats()
-        .into_iter()
-        .find_map(clipboard_bytes)
-        .or_else(|| clipboard_bytes(u32::from(CF_DIB.0)).and_then(|dib| bmp_file(&dib)))
+    select_clipboard_image(&registered_image_formats(), clipboard_bytes, || {
+        clipboard_bytes(u32::from(CF_DIB.0))
+    })
 }
 
 /// A BMP file of a packed device-independent bitmap (`CF_DIB`): the file
@@ -2639,6 +2686,55 @@ mod tests {
         assert_eq!(u32::from_le_bytes(file[2..6].try_into().unwrap()), 62);
         assert_eq!(u32::from_le_bytes(file[10..14].try_into().unwrap()), 54);
         assert_eq!(clipboard::image_size(&file), Some((2, 1)));
+    }
+
+    #[test]
+    fn clipboard_image_skips_unrecognized_encoded_formats_and_falls_back_to_dib() {
+        let formats = registered_image_formats();
+        assert_eq!(formats[0], png_format());
+        assert!(formats.iter().all(|&f| f != 0), "formats: {formats:?}");
+
+        // Valid 2x1 32-bit DIB used as the CF_DIB fallback.
+        let mut dib = vec![0u8; 40];
+        dib[0] = 40;
+        dib[4] = 2;
+        dib[8] = 1;
+        dib[12] = 1;
+        dib[14] = 32;
+        dib.extend([0xFF; 8]);
+
+        // Minimal valid 1x1 GIF89a header (recognized by Image::sniff).
+        let gif = b"GIF89a\x01\x00\x01\x00\x00\x00\x00".to_vec();
+
+        // Corrupt image/jpeg alongside a valid CF_DIB must fall back to BMP.
+        let jpeg_fmt = formats[3];
+        let gif_fmt = formats[4];
+        let picked = select_clipboard_image(
+            &formats,
+            |fmt| (fmt == jpeg_fmt).then(|| b"not a jpeg".to_vec()),
+            || Some(dib.clone()),
+        )
+        .expect("fallback to CF_DIB BMP");
+        assert_eq!(&picked[..2], b"BM");
+        assert_eq!(clipboard::image_size(&picked), Some((2, 1)));
+
+        // Corrupt image/jpeg alongside a valid later encoded format (image/gif)
+        // skips the corrupt format and returns the valid encoded image before DIB.
+        let picked = select_clipboard_image(
+            &formats,
+            |fmt| {
+                if fmt == jpeg_fmt {
+                    Some(b"not a jpeg".to_vec())
+                } else if fmt == gif_fmt {
+                    Some(gif.clone())
+                } else {
+                    None
+                }
+            },
+            || Some(dib.clone()),
+        )
+        .expect("select valid encoded image");
+        assert_eq!(picked, gif);
     }
 
     #[test]

@@ -62,104 +62,8 @@ fn rebase_updates_default_routes_without_restoring_or_expanding_grants() {
             "redirected":endpoint(3, "private", &["read"], false),
             "user-api":endpoint(4, "custom", &["write"], false)
         },
-        "productMethods":["retired"],
-        "native":[
-            {
-                "origin":["00000000-0000-0000-0000-000000000001"],
-                "consumer":["00000000-0000-0000-0000-000000000001"],
-                "provider":["00000000-0000-0000-0000-000000000006"],
-                "export":"skills",
-                "methods":["prepare","search"],
-                "recovery":false
-            },
-            {
-                "origin":["00000000-0000-0000-0000-000000000001"],
-                "consumer":["00000000-0000-0000-0000-000000000005"],
-                "provider":["00000000-0000-0000-0000-000000000001"],
-                "export":"retired-native",
-                "methods":["read"],
-                "recovery":true
-            },
-            {
-                "origin":["00000000-0000-0000-0000-000000000001"],
-                "consumer":["00000000-0000-0000-0000-000000000007"],
-                "provider":["00000000-0000-0000-0000-000000000001"],
-                "export":"customized-retired",
-                "methods":["read"],
-                "recovery":false
-            },
-            {
-                "origin":["00000000-0000-0000-0000-000000000001"],
-                "consumer":["00000000-0000-0000-0000-000000000001"],
-                "provider":["00000000-0000-0000-0000-000000000004"],
-                "export":"custom",
-                "methods":["write"],
-                "recovery":false
-            }
-        ]
+        "productMethods":["retired"]
     }))
-    .unwrap();
-    let previous_native: Vec<NativeGrant> = serde_json::from_value(json!([
-        {
-            "origin":["00000000-0000-0000-0000-000000000001"],
-            "consumer":["00000000-0000-0000-0000-000000000001"],
-            "provider":["00000000-0000-0000-0000-000000000006"],
-            "export":"skills",
-            "methods":["prepare","search"],
-            "recovery":false
-        },
-        {
-            "origin":["00000000-0000-0000-0000-000000000001"],
-            "consumer":["00000000-0000-0000-0000-000000000005"],
-            "provider":["00000000-0000-0000-0000-000000000001"],
-            "export":"retired-native",
-            "methods":["read"],
-            "recovery":true
-        },
-        {
-            "origin":["00000000-0000-0000-0000-000000000001"],
-            "consumer":["00000000-0000-0000-0000-000000000007"],
-            "provider":["00000000-0000-0000-0000-000000000001"],
-            "export":"customized-retired",
-            "methods":["read","write"],
-            "recovery":true
-        },
-        {
-            "origin":["00000000-0000-0000-0000-000000000001"],
-            "consumer":["00000000-0000-0000-0000-000000000008"],
-            "provider":["00000000-0000-0000-0000-000000000001"],
-            "export":"opted-out-native",
-            "methods":["read"],
-            "recovery":false
-        }
-    ]))
-    .unwrap();
-    let target_native: Vec<NativeGrant> = serde_json::from_value(json!([
-        {
-            "origin":["00000000-0000-0000-0000-000000000001"],
-            "consumer":["00000000-0000-0000-0000-000000000001"],
-            "provider":["00000000-0000-0000-0000-000000000006"],
-            "export":"skills",
-            "methods":["candidates","prepare","search"],
-            "recovery":false
-        },
-        {
-            "origin":["00000000-0000-0000-0000-000000000001"],
-            "consumer":["00000000-0000-0000-0000-000000000008"],
-            "provider":["00000000-0000-0000-0000-000000000001"],
-            "export":"opted-out-native",
-            "methods":["read","write"],
-            "recovery":false
-        },
-        {
-            "origin":["00000000-0000-0000-0000-000000000001"],
-            "consumer":["00000000-0000-0000-0000-000000000009"],
-            "provider":["00000000-0000-0000-0000-000000000001"],
-            "export":"new-default",
-            "methods":["read"],
-            "recovery":false
-        }
-    ]))
     .unwrap();
 
     assert_eq!(
@@ -167,13 +71,6 @@ fn rebase_updates_default_routes_without_restoring_or_expanding_grants() {
         [
             "/publication/endpoints/retired: remove obsolete product endpoint",
             "/publication/endpoints/service: follow current product binding",
-        ]
-    );
-    assert_eq!(
-        rebase_native(&mut selection, &previous_native, &target_native),
-        [
-            "/publication/native/skills: follow current product grant",
-            "/publication/native/retired-native: remove obsolete product grant",
         ]
     );
     selection.validate().unwrap();
@@ -194,33 +91,7 @@ fn rebase_updates_default_routes_without_restoring_or_expanding_grants() {
                     "consumer":["00000000-0000-0000-0000-000000000004"],
                     "import":"custom","grant":{"methods":["write"],"recovery":false}
                 }
-            },
-            "native":[
-                {
-                    "origin":["00000000-0000-0000-0000-000000000001"],
-                    "consumer":["00000000-0000-0000-0000-000000000001"],
-                    "provider":["00000000-0000-0000-0000-000000000006"],
-                    "export":"skills",
-                    "methods":["candidates","prepare","search"],
-                    "recovery":false
-                },
-                {
-                    "origin":["00000000-0000-0000-0000-000000000001"],
-                    "consumer":["00000000-0000-0000-0000-000000000007"],
-                    "provider":["00000000-0000-0000-0000-000000000001"],
-                    "export":"customized-retired",
-                    "methods":["read"],
-                    "recovery":false
-                },
-                {
-                    "origin":["00000000-0000-0000-0000-000000000001"],
-                    "consumer":["00000000-0000-0000-0000-000000000001"],
-                    "provider":["00000000-0000-0000-0000-000000000004"],
-                    "export":"custom",
-                    "methods":["write"],
-                    "recovery":false
-                }
-            ]
+            }
         })
     );
 }
@@ -233,7 +104,6 @@ fn a_redirected_endpoint_keeps_its_route_and_reports_its_unavailable_binding() {
             "external".into(),
             endpoint(3, "private-export", &["read"], false),
         )]),
-        native: vec![],
         product_methods: Default::default(),
     };
     rebase_endpoints(&mut selection, &previous, &BTreeMap::new());
@@ -256,4 +126,52 @@ fn a_redirected_endpoint_keeps_its_route_and_reports_its_unavailable_binding() {
         error.contains("00000000-0000-0000-0000-000000000003"),
         "{error}"
     );
+}
+
+#[test]
+fn rebase_admits_new_first_party_product_endpoints_without_overriding_opt_out_or_generic_hosts() {
+    let notes = endpoint(2, "notes", &["list", "read", "create"], true);
+    let previous = BTreeMap::from([("agent".into(), endpoint(1, "agent", &["list"], true))]);
+    let target = BTreeMap::from([
+        ("agent".into(), endpoint(1, "agent", &["list"], true)),
+        ("notes".into(), notes.clone()),
+    ]);
+
+    // 1. Product-managed Host upgrading from pre-notes baseline admits "notes".
+    let mut managed = Selection::PublicHost {
+        endpoints: BTreeMap::from([("agent".into(), endpoint(1, "agent", &["list"], true))]),
+        product_methods: ["agent".into()].into_iter().collect(),
+    };
+    assert_eq!(
+        rebase_endpoints(&mut managed, &previous, &target),
+        ["/publication/endpoints/notes: publish new product endpoint"]
+    );
+    let Selection::PublicHost {
+        endpoints,
+        product_methods,
+        ..
+    } = &managed;
+    assert_eq!(
+        serde_json::to_value(endpoints.get("notes")).unwrap(),
+        serde_json::to_value(&notes).unwrap()
+    );
+    assert!(product_methods.contains("notes"));
+
+    // 2. Previously present endpoint opted out by the user stays absent.
+    let mut opted_out = Selection::PublicHost {
+        endpoints: BTreeMap::from([("agent".into(), endpoint(1, "agent", &["list"], true))]),
+        product_methods: ["agent".into()].into_iter().collect(),
+    };
+    assert!(rebase_endpoints(&mut opted_out, &target, &target).is_empty());
+    let Selection::PublicHost { endpoints, .. } = &opted_out;
+    assert!(!endpoints.contains_key("notes"));
+
+    // 3. Explicit generic Host (empty product_methods) never auto-admits new endpoints.
+    let mut generic = Selection::PublicHost {
+        endpoints: BTreeMap::from([("agent".into(), endpoint(1, "agent", &["list"], true))]),
+        product_methods: Default::default(),
+    };
+    assert!(rebase_endpoints(&mut generic, &previous, &target).is_empty());
+    let Selection::PublicHost { endpoints, .. } = &generic;
+    assert!(!endpoints.contains_key("notes"));
 }

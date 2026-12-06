@@ -1,4 +1,4 @@
-//! Lists of a component's own rows ([`virtual_list`]): virtualized and
+//! Lists of a component's own rows ([`list`]): virtualized and
 //! recycled like `List`, the rows rendered in Rust. The core binds the
 //! cells itself (no JS), within the commit that needs them. The layout
 //! methods both kinds of list share are [`ListLayout`], how they scroll
@@ -26,7 +26,7 @@ use crate::{
 crate::static_reactive!(ListContentStyle: ListContentStyle);
 
 /// How a list lays out its rows: [`super::ListElement`] (the app's rows)
-/// and [`VirtualList`] (the component's).
+/// and [`List`] (the component's).
 pub trait ListLayout: Sized {
     #[doc(hidden)]
     fn config(&mut self) -> &mut ListConfig;
@@ -219,17 +219,17 @@ pub(crate) struct VirtualListEl {
 /// position changes, and only the bindings that read it run again
 /// (`text(move || rows.with(|r| r[at.index()].name.clone()))`). `count`
 /// can be a signal or a closure: the list grows and shrinks in place. Give
-/// the rows' identities with [`VirtualList::keys`] when rows come and go
+/// the rows' identities with [`List::keys`] when rows come and go
 /// other than at the end.
 ///
 /// The rows are made under the owner of the code that called
-/// `virtual_list` (the component's view, or the run of a [`super::when`],
+/// `list` (the component's view, or the run of a [`super::when`],
 /// [`super::dynamic`] or [`super::each`] row it is in): they see what it
 /// provides ([`super::use_context`]) and are disposed with it.
-pub fn virtual_list<R: IntoElement>(
+pub fn list<R: IntoElement>(
     count: impl IntoReactive<usize>,
     row: impl Fn(Position) -> R + 'static,
-) -> VirtualList {
+) -> List {
     let count = count.into_reactive().map(|n| n as u32);
     let mut node = ElNode::new(Tag::List);
     node.kind = ElKind::VirtualList(Box::new(VirtualListEl {
@@ -242,8 +242,21 @@ pub fn virtual_list<R: IntoElement>(
         min_view_time: None,
         scope: Some(super::Owner::current_or_detached()).filter(|o| *o != super::Owner::detached()),
     }));
-    VirtualList(node)
+    List(node)
 }
+
+/// The old name of [`list`].
+#[deprecated(since = "0.9.0", note = "renamed to `list`, matching TSX `<List>`")]
+pub fn virtual_list<R: IntoElement>(
+    count: impl IntoReactive<usize>,
+    row: impl Fn(Position) -> R + 'static,
+) -> List {
+    list(count, row)
+}
+
+/// The old name of [`List`].
+#[deprecated(since = "0.9.0", note = "renamed to `List`, matching TSX `<List>`")]
+pub type VirtualList = List;
 
 /// One of a list's own cells (header, footer, empty) holding `content`.
 fn extra_cell(slot: CellSlot, key: &'static str, content: AnyElement) -> ElNode {
@@ -254,15 +267,15 @@ fn extra_cell(slot: CellSlot, key: &'static str, content: AnyElement) -> ElNode 
     cell
 }
 
-/// A list of the component's own rows ([`virtual_list`]).
+/// A list of the component's own rows ([`list`]).
 #[derive(Clone)]
-pub struct VirtualList(ElNode);
+pub struct List(ElNode);
 
-impl VirtualList {
+impl List {
     fn list(&mut self) -> &mut VirtualListEl {
         match &mut self.0.kind {
             ElKind::VirtualList(list) => list,
-            _ => unreachable!("a VirtualList is a virtual list"),
+            _ => unreachable!("a List is a virtual list"),
         }
     }
 
@@ -469,7 +482,7 @@ impl VirtualList {
     }
 }
 
-/// The rows a list shows ([`VirtualList::on_viewable_items_change`]), by
+/// The rows a list shows ([`List::on_viewable_items_change`]), by
 /// index, and the ones it showed at the report before.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ViewableItems {
@@ -545,7 +558,7 @@ fn viewable(p: &EventPayload) -> Option<Cow<'_, ViewableItems>> {
     }))
 }
 
-impl ListLayout for VirtualList {
+impl ListLayout for List {
     fn config(&mut self) -> &mut ListConfig {
         &mut self.list().config
     }
@@ -555,21 +568,21 @@ impl ListLayout for VirtualList {
     }
 }
 
-impl Element for VirtualList {
+impl Element for List {
     fn node(&mut self) -> &mut ElNode {
         &mut self.0
     }
 }
 
-impl IntoElement for VirtualList {
+impl IntoElement for List {
     fn into_element(self) -> AnyElement {
         AnyElement(self.0)
     }
 }
 
-impl Accessible for VirtualList {}
-impl Interactive for VirtualList {}
-impl super::Scrollable for VirtualList {}
+impl Accessible for List {}
+impl Interactive for List {}
+impl super::Scrollable for List {}
 
 #[cfg(test)]
 mod tests {

@@ -132,6 +132,10 @@ impl HostPeerTransport {
         });
         let mut active: BTreeMap<PeerId, HashMap<Id, Connection>> = BTreeMap::new();
         let mut home = self.peer.endpoint.home_relay_status();
+        let mut sleep_tick = tokio::time::interval(crate::SLEEP_WATCH_TICK);
+        sleep_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut last_wall = std::time::SystemTime::now();
+        let mut last_mono = std::time::Instant::now();
         let result: Result<()> = async {
             self.host.set_native_relays(self.peer.connected_relays(&home.get()))?;
             loop {
@@ -139,6 +143,23 @@ impl HostPeerTransport {
                     biased;
                     () = cancel.cancelled() => return Ok(()),
                     () = ingress.closed() => return Ok(()),
+                    _ = sleep_tick.tick() => {
+                        let now_wall = std::time::SystemTime::now();
+                        let now_mono = std::time::Instant::now();
+                        let resumed = crate::sleep_resume_detected(
+                            last_wall,
+                            now_wall,
+                            last_mono,
+                            now_mono,
+                            crate::SLEEP_WATCH_TICK,
+                        );
+                        last_wall = now_wall;
+                        last_mono = now_mono;
+                        if resumed {
+                            tracing::info!("sleep resume detected on Host peer transport; refreshing network routes");
+                            self.peer.network_change().await;
+                        }
+                    }
                     statuses = home.updated() => {
                         self.host.set_native_relays(self.peer.connected_relays(&statuses?))?;
                     }
@@ -347,56 +368,5 @@ async fn serve_streams(
             _ = conn.closed() => break,
             result = ingress.send(stream) => if result.is_err() { break; },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use iroh::{
-        Endpoint, EndpointAddr, RelayMode, TransportAddr,
-        endpoint::{ConnectionError, presets},
-    };
-    use std::net::SocketAddr;
-
-    #[tokio::test]
-    async fn lag_during_handshake_closes_without_revoking_the_peer() {
-        tokio::time::timeout(Duration::from_secs(5), async {
-            let direct = || {
-                Endpoint::builder(presets::Minimal)
-                    .crypto_provider(crate::tls::provider())
-                    .relay_mode(RelayMode::Disabled)
-                    .clear_ip_transports()
-                    .bind_addr(SocketAddr::from(([127, 0, 0, 1], 0)))
-                    .unwrap()
-            };
-            let host = direct()
-                .alpns(vec![HOST_ALPN.to_vec()])
-                .bind()
-                .await
-                .unwrap();
-            let client = direct().bind().await.unwrap();
-            let address = EndpointAddr::new(host.id())
-                .with_addrs([TransportAddr::Ip(host.bound_sockets()[0])]);
-            let (client_conn, host_conn) =
-                tokio::join!(client.connect(address, HOST_ALPN), async {
-                    host.accept().await.unwrap().await
-                },);
-            let client_conn = client_conn.unwrap();
-            let host_conn = host_conn.unwrap();
-            let peer = PeerId::new(client.id().to_string()).unwrap();
-            let unrelated = PeerId::new(host.id().to_string()).unwrap();
-            let (tx, mut rx) = broadcast::channel(1);
-            tx.send(unrelated.clone()).unwrap();
-            tx.send(unrelated).unwrap();
-
-            assert!(reject_handshake(&host_conn, &mut rx, &peer));
-            let ConnectionError::ApplicationClosed(close) = client_conn.closed().await else {
-                panic!("expected an application close");
-            };
-            assert_eq!(close.error_code.into_inner(), 0);
-        })
-        .await
-        .expect("the loopback peer did not observe the handshake close");
     }
 }

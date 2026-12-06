@@ -39,12 +39,29 @@ const ADMIN: &str = "maka-directory-compat-fixture";
 const SNAPSHOT_NAME: &str = "Shared compatibility preferences";
 pub(super) const CONTINUATION_NAME: &str = "Shared compatibility preferences after upgrade";
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ExpectedStoragePolicy {
+    retention_days: Option<u32>,
+    exclude_archived: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct CompanionFixture {
+    host_root_id: String,
+    device_peer_id: String,
+    device_token: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct BuiltinFixture {
     pin: String,
     admin_token: String,
     device_token: String,
     device_peer_id: String,
+    #[serde(default)]
+    storage_policy: Option<ExpectedStoragePolicy>,
+    #[serde(default)]
+    companion: Option<CompanionFixture>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -217,6 +234,7 @@ async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Buil
             bind_mode: BuiltinServerBindMode::Network,
             advertise_host: Some("127.0.0.1".into()),
             allow_insecure_http: false,
+            ..Default::default()
         },
     )
     .await
@@ -260,6 +278,57 @@ async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Buil
         .await
         .unwrap();
 
+    // Persist a companion Host + Desktop device link inside the capsule so upgrade_compat verifies migration 0004.
+    let companion_invite = api
+        .invite(
+            &admin_token,
+            &InviteRequest {
+                role: InviteRole::Host,
+                label: Some("Compat Companion Laptop".into()),
+                ttl_secs: 60,
+                max_uses: 1,
+                control: true,
+            },
+        )
+        .await
+        .unwrap();
+    let comp_host_id = DeviceIdentity::generate().unwrap();
+    let comp_dev_id = DeviceIdentity::generate().unwrap();
+    let comp_root_id: RegisteredRootId = "a".repeat(64).parse().unwrap();
+    let comp_dev_req = maka_remote_transport::maka_server::device_join_request(
+        &companion_invite.token,
+        &comp_dev_id,
+        "Compat Companion Desktop".into(),
+    )
+    .unwrap();
+    let comp_joined = api
+        .join_host_with_device(
+            &companion_invite.token,
+            &comp_host_id,
+            comp_root_id.clone(),
+            "Compat Companion Laptop".into(),
+            Some(comp_dev_req),
+        )
+        .await
+        .unwrap();
+    let comp_dev_token = comp_joined
+        .device
+        .expect("atomic host+device join must return companion device token")
+        .device_token;
+
+    // Persist a server storage retention policy inside the capsule so upgrade_compat verifies migration 0003 survival.
+    api.storage_update_policy(
+        &admin_token,
+        &maka_remote_transport::maka_server::StoragePolicyUpdateRequest {
+            retention_days: Some(90),
+            preserve_retention: false,
+            exclude_archived: Some(true),
+            compact: false,
+        },
+    )
+    .await
+    .expect("persist storage policy in built-in server capsule");
+
     drop(client);
     host.cleanup().await.expect("builtin-server Host cleanup");
     BuiltinFixture {
@@ -267,6 +336,15 @@ async fn produce_builtin(bin: &Path, capsule_dir: &Path, dirs: &EnvDirs) -> Buil
         admin_token,
         device_token: joined.device_token,
         device_peer_id: dev_identity.public_key().to_string(),
+        storage_policy: Some(ExpectedStoragePolicy {
+            retention_days: Some(90),
+            exclude_archived: true,
+        }),
+        companion: Some(CompanionFixture {
+            host_root_id: comp_root_id.as_str().to_owned(),
+            device_peer_id: comp_dev_id.public_key().to_string(),
+            device_token: comp_dev_token,
+        }),
     }
 }
 
@@ -298,15 +376,64 @@ async fn verify_builtin_reopen(
     hex::decode_to_slice(&fixture.pin, &mut pin).unwrap();
 
     let api = MakaServerClient::new(&server_url, TlsTrust::LeafSha256(pin)).unwrap();
+    // Storage policy persisted before restart must survive cold reopen intact
+    // (historical capsules created before migration 0003 default to unlimited / include archived).
+    let storage = api
+        .storage_overview(&fixture.admin_token)
+        .await
+        .expect("read storage overview after reopen");
+    let expected = fixture.storage_policy.clone().unwrap_or_default();
+    assert_eq!(storage.policy.retention_days, expected.retention_days);
+    assert_eq!(storage.policy.exclude_archived, expected.exclude_archived);
+
+    assert!(
+        restored
+            .local_web_url
+            .as_deref()
+            .is_some_and(|u| u.starts_with("http://127.0.0.1:")),
+        "HTTPS built-in server must also expose a loopback local_web_url"
+    );
+
     // Existing member device must still authenticate with its saved token and pinned TLS cert.
     let member_dir = api.directory(&fixture.device_token).await.unwrap();
+    let standalone = member_dir
+        .devices
+        .iter()
+        .find(|d| d.peer_id.as_str() == fixture.device_peer_id)
+        .expect("reopened built-in server lost enrolled member device");
     assert!(
-        member_dir
+        standalone.host_root_id.is_none(),
+        "standalone device must have host_root_id == None after migration 0004"
+    );
+    if let Some(comp) = &fixture.companion {
+        let comp_dir = api.directory(&comp.device_token).await.unwrap();
+        let comp_dev = comp_dir
             .devices
             .iter()
-            .any(|d| d.peer_id.as_str() == fixture.device_peer_id),
-        "reopened built-in server lost enrolled member device"
-    );
+            .find(|d| d.peer_id.as_str() == comp.device_peer_id)
+            .expect("companion device must survive cold migration/reopen");
+        assert_eq!(
+            comp_dev.host_root_id.as_ref().map(|r| r.as_str()),
+            Some(comp.host_root_id.as_str())
+        );
+        // Live continuation: revoking the companion Host must cascade-revoke its linked companion device
+        // without affecting the standalone member device.
+        let comp_root: RegisteredRootId = comp.host_root_id.parse().unwrap();
+        assert!(
+            api.revoke_host(&fixture.admin_token, comp_root)
+                .await
+                .unwrap()
+                .revoked
+        );
+        assert!(
+            api.directory(&comp.device_token).await.is_err(),
+            "revoking Host must cascade-revoke its companion desktop device"
+        );
+        assert!(
+            api.directory(&fixture.device_token).await.is_ok(),
+            "standalone device must remain authorized after revoking an unrelated Host"
+        );
+    }
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let dir = api.directory(&fixture.admin_token).await.unwrap();

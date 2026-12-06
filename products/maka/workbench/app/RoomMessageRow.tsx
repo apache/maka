@@ -18,7 +18,7 @@
  */
 
 import { cleanup, effect, platform, signal, Text, View } from 'nsh';
-import { Button, ContextMenu, Input, MenuItem } from 'nsh/base';
+import { ContextMenu, Input, Menu, MenuItem } from 'nsh/base';
 import type { AgentRoomMessage } from '../../../../packages/plugin-sdk/src/index.js';
 import { HistoryAttachments } from './Attachments';
 import { Icon } from './Icon';
@@ -44,17 +44,22 @@ import {
 } from './roomMessage';
 import { createJumpHighlightValue, runJumpHighlight, useLiveMessageStyle } from './roomMotion';
 import {
+  ActionButton,
+  Button,
   C,
   captionTextStyle,
   controlFocusStyle,
   controlStyle,
   floatingStyle,
   inputTextStyle,
+  isTouchIdiom,
   menuRowHoverStyle,
   menuRowStyle,
   radius,
   raisedShadow,
   readingTextStyle,
+  sheetStyle,
+  stateLayer,
   textTooltip,
   fontSizes,
   fontWeights,
@@ -155,7 +160,6 @@ export function RoomMessageRow(props: {
           borderRadius: radius(4),
           alignSelf: 'stretch',
         }}
-        hoverStyle={{ backgroundColor: C.surface }}
       >
         <Text style={[{ ...captionTextStyle, color: C.secondary }, { numberOfLines: 1 }]}>
           {formatRoomPreviewText(props.repliedMessage()?.content.text ?? '') ||
@@ -196,20 +200,8 @@ export function RoomMessageRow(props: {
             }}
           />
           <View style={{ flexDirection: 'row', gap: 8 }}>
-            <Button
-              accessibilityLabel={tr('Save')}
-              onPress={props.onSaveEdit}
-              style={{ ...controlStyle(), backgroundColor: C.surface }}
-            >
-              <Text style={{ ...captionTextStyle, color: C.accentText }}>{tr('Save')}</Text>
-            </Button>
-            <Button
-              accessibilityLabel={tr('Cancel')}
-              onPress={props.onCancelEdit}
-              style={controlStyle()}
-            >
-              <Text style={{ ...captionTextStyle, color: C.secondary }}>{tr('Cancel')}</Text>
-            </Button>
+            <ActionButton label={tr('Save')} tone="primary" onPress={props.onSaveEdit} />
+            <ActionButton label={tr('Cancel')} tone="quiet" onPress={props.onCancelEdit} />
           </View>
         </View>
       </If>
@@ -293,7 +285,7 @@ export function RoomMessageRow(props: {
             paddingHorizontal: 6,
             paddingVertical: 4,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
             marginBottom: 4,
           }}
         >
@@ -312,8 +304,8 @@ export function RoomMessageRow(props: {
                   alignItems: 'center',
                   justifyContent: 'center',
                 }}
-                hoverStyle={{ backgroundColor: C.surface }}
-                focusStyle={{ backgroundColor: C.surface }}
+                hoverStyle={{ backgroundColor: stateLayer('hover') }}
+                focusStyle={{ backgroundColor: stateLayer('hover') }}
               >
                 <Text style={{ fontSize: fontSizes.title }}>{emoji()}</Text>
               </MenuItem>
@@ -472,7 +464,7 @@ export function RoomMessageRow(props: {
                       >
                         <Text
                           class={
-                            platform.idiom === 'terminal'
+                            platform.idiom === 'terminal' || isTouchIdiom()
                               ? undefined
                               : 'opacity-0 group-hover:opacity-100'
                           }
@@ -499,6 +491,7 @@ export function RoomMessageRow(props: {
                         marginTop: 1,
                       }}
                       hoverStyle={{ opacity: 0.9 }}
+                      activeStyle={{ opacity: 0.78 }}
                       focusStyle={controlFocusStyle()}
                     >
                       <Text
@@ -520,6 +513,7 @@ export function RoomMessageRow(props: {
                           accessibilityLabel={props.name(authorId()!)}
                           onPress={() => authorId() && props.onOpenAgent(authorId()!)}
                           hoverStyle={{ opacity: 0.8 }}
+                          activeStyle={{ opacity: 0.65 }}
                         >
                           <Text
                             style={{
@@ -545,8 +539,37 @@ export function RoomMessageRow(props: {
                       </View>
                     </If>
 
-                    {replyQuoteBlock()}
-                    {bodySection()}
+                    <View style={{ flexDirection: 'row', alignItems: 'flex-start', gap: 4 }}>
+                      <View style={{ flex: 1, minWidth: 0, gap: 3 }}>
+                        {replyQuoteBlock()}
+                        {bodySection()}
+                      </View>
+                      <If when={isTouchIdiom() && !isDeleted()}>
+                        <Menu
+                          offset={4}
+                          margin={8}
+                          popupStyle={floatingStyle()}
+                          trigger={
+                            <Button
+                              accessibilityLabel={tr('More')}
+                              style={{
+                                width: 28,
+                                height: 28,
+                                borderRadius: radius(6),
+                                alignItems: 'center',
+                                justifyContent: 'center',
+                                flexShrink: 0,
+                              }}
+                              focusStyle={controlFocusStyle()}
+                            >
+                              <Icon name="more" size={14} color={C.muted} />
+                            </Button>
+                          }
+                        >
+                          {contextMenuContent()}
+                        </Menu>
+                      </If>
+                    </View>
 
                     <If when={!isDeleted()}>
                       <RoomReactionStrip
@@ -583,7 +606,7 @@ export function RoomMessageRow(props: {
                 >
                   <View
                     class={
-                      platform.idiom === 'terminal'
+                      platform.idiom === 'terminal' || isTouchIdiom()
                         ? undefined
                         : 'opacity-0 group-hover:opacity-100'
                     }
@@ -606,6 +629,30 @@ export function RoomMessageRow(props: {
                     <Text style={{ fontSize: fontSizes.caption, color: C.muted }}>
                       {props.timeLabel}
                     </Text>
+                    <If when={isTouchIdiom() && !isDeleted()}>
+                      <Menu
+                        offset={4}
+                        margin={8}
+                        popupStyle={floatingStyle()}
+                        trigger={
+                          <Button
+                            accessibilityLabel={tr('More')}
+                            style={{
+                              width: 28,
+                              height: 28,
+                              borderRadius: radius(6),
+                              alignItems: 'center',
+                              justifyContent: 'center',
+                            }}
+                            focusStyle={controlFocusStyle()}
+                          >
+                            <Icon name="more" size={14} color={C.muted} />
+                          </Button>
+                        }
+                      >
+                        {contextMenuContent()}
+                      </Menu>
+                    </If>
                   </View>
                   <View
                     style={{
@@ -613,11 +660,16 @@ export function RoomMessageRow(props: {
                       maxWidth: '78%',
                       paddingHorizontal: 15,
                       paddingVertical: 10,
-                      borderRadius: radius(18),
+                      ...(platform.idiom === 'terminal'
+                        ? { borderRadius: radius(18), ...raisedShadow() }
+                        : sheetStyle(18, true)),
                       borderTopRightRadius: props.isContinuation() ? radius(8) : radius(18),
-                      backgroundColor: isDeleted() ? C.surface : C.card,
+                      backgroundColor: isDeleted()
+                        ? C.surface
+                        : platform.idiom === 'terminal'
+                          ? C.card
+                          : C.sheet,
                       gap: 6,
-                      ...raisedShadow(),
                     }}
                   >
                     {replyQuoteBlock()}

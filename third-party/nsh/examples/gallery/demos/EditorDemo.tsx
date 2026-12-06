@@ -18,7 +18,8 @@ import { type CodeAction, type DocumentColor, LanguageServer, type Problem } fro
 // the other samples carry a linter's fixed diagnostics. What the server
 // answers is the app's to show: diagnostics and decorations are data the
 // editor draws, the hover card is an `Overlay` with a `TextView`, the code
-// actions a menu at the caret.
+// actions a menu at the caret, and a problem pressed in the list shows
+// under its line, in a block of the editor's (`blocks`, `renderBlock`).
 
 type Language = "rust" | "typescript" | "python" | "json";
 
@@ -151,6 +152,9 @@ interface HoverCard {
 function Dot(props: { severity: EditorDiagnostic["severity"] }) {
   return <View class={`mt-[5px] size-2 rounded-full ${SEVERITY[props.severity ?? "error"].class}`} />;
 }
+
+/** How tall a problem shown under its line is: two lines of its message. */
+const PEEK_HEIGHT = 56;
 
 /** The hover card's docs: small type, the signature's code block without a
  * box of its own inside the card's. */
@@ -296,6 +300,13 @@ export function EditorDemo() {
     typescript() ? found() : SAMPLES[language()].diagnostics.map((diagnostic) => ({ diagnostic, fixes: [] })),
   );
   const diagnostics = computed(() => problems().map((p) => p.diagnostic));
+  // The problem pressed in the list, shown under its line until closed or
+  // fixed (found again by its message, as edits move its range).
+  const peek = signal<EditorDiagnostic | null>(null);
+  const peeked = computed(() => {
+    const p = peek();
+    return p ? (diagnostics().find((d) => d.message === p.message) ?? null) : null;
+  });
   const count = (severity: EditorDiagnostic["severity"]) => diagnostics().filter((d) => (d.severity ?? "error") === severity).length;
   // The lines edited since the sample, as version control marks them: in
   // the gutter and the overview ruler's left lane.
@@ -545,6 +556,8 @@ export function EditorDemo() {
               lineNumbers={lineNumbers()}
               diagnostics={diagnostics()}
               decorations={decorations()}
+              blocks={peeked() ? [{ id: "peek", line: peeked()!.range.start.line, height: PEEK_HEIGHT }] : []}
+              renderBlock={() => <Peek />}
               search={{ query: finding() ? query() : "", caseSensitive: caseSensitive(), wholeWord: wholeWord(), regex: regex() }}
               accessibilityLabel={`${lang} source`}
               completion={lsp}
@@ -607,7 +620,26 @@ export function EditorDemo() {
     );
   }
 
-  /** The problems of the sample shown: pressing one puts the caret on it. */
+  /** The problem pressed in the list, in a block under its line. */
+  function Peek() {
+    return (
+      <If when={peeked()}>
+        {(d) => (
+          // As a row of the list: the dot beside the message's first line.
+          <View class="mx-3 my-1.5 flex-row items-start gap-2 rounded-md border border-border bg-popover px-3 py-2" style={{ height: PEEK_HEIGHT - 12 }}>
+            <Dot severity={d().severity} />
+            <Text style={{ numberOfLines: 2 }} class="flex-1 text-xs text-popover-foreground">
+              {d().message}
+            </Text>
+            <IconTool label="Close the problem" icon="close" size="small" onPress={() => peek.set(null)} />
+          </View>
+        )}
+      </If>
+    );
+  }
+
+  /** The problems of the sample shown: pressing one puts the caret on it
+   * and shows it under its line. */
   function Problems() {
     return (
       // A list, not a column of every row: a long file has thousands of
@@ -618,6 +650,7 @@ export function EditorDemo() {
             <Button
               onPress={() => {
                 const at = p().diagnostic.range.start;
+                peek.set(p().diagnostic);
                 editor?.setSelections([{ anchor: at, head: at }]);
                 editor?.revealPosition(at, true);
                 editor?.focus();

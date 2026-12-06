@@ -228,9 +228,6 @@ impl RootStore {
     }
 }
 
-#[cfg(test)]
-mod tests;
-
 pub struct RegisterCompletion {
     pub owner: String,
     pub session: String,

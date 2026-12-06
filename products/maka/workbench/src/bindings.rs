@@ -28,6 +28,7 @@ mod file_search;
 mod files;
 mod links;
 mod mutation;
+mod note_assets;
 mod permission_settings;
 mod permission_window;
 mod plugins;
@@ -43,7 +44,7 @@ mod uploads;
 
 pub use mutation::OriginalMutation;
 pub use permission_window::{PermissionGuide, SystemPermissionWindow};
-pub use roots::{ConnectRoot, RootInfo, RootKind, RootSubscription};
+pub use roots::{ConnectRoot, RootConnectionState, RootInfo, RootKind, RootSubscription};
 
 use maka_app_client::{
     Client, FleetClient, MirrorRequest, RootId, RootMutation, ServerEnrollment, Subscription,
@@ -64,6 +65,49 @@ use uuid::Uuid;
 
 const AGENT: &str = "agent";
 const EDITOR: &str = "composer";
+
+fn absolute_local_path(path: String) -> Result<String, String> {
+    if std::path::Path::new(&path).is_absolute() {
+        Ok(path)
+    } else {
+        Err("Expected an absolute local path.".into())
+    }
+}
+
+async fn resolve_local_file_target(
+    owner: Arc<Owner>,
+    source: ApplicationClient,
+    session_id: String,
+    path: JsonValue,
+) -> Result<String, String> {
+    if owner.filesystem != HostFilesystem::Native {
+        return Err("Requires local Host".into());
+    }
+    execute(owner.clone(), async move {
+        let client = source.resolve(&owner).await?;
+        if !client.is_local_owner().await || client.source().state_domain != owner.local_root_id {
+            return Err("Requires local Host".into());
+        }
+        // A UI import with a matching schema is not authority over the local filesystem.
+        let bound = client.describe(AGENT).await?;
+        let original = owner.client().describe(AGENT).await?;
+        if bound.provider != original.provider || bound.export != original.export {
+            return Err("Reveal requires the local workspace service".into());
+        }
+        require_contract(AGENT, "resolveRevealTarget", &bound.contract)?;
+        let target = client
+            .query(
+                AGENT,
+                "resolveRevealTarget",
+                serde_json::json!({
+                    "sessionId": session_id, "path": path
+                }),
+            )
+            .await?;
+        serde_json::from_value::<String>(target).map_err(|_| "Invalid reveal target".into())
+    })
+    .await
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum HostFilesystem {
@@ -275,6 +319,85 @@ impl Bindings {
 
     /// Native objects own subscriptions; the launcher owns calls and durable recovery.
     pub fn registry(&self, initial_session: Option<String>) -> Registry {
+        // Start one fleet resilience watcher per top-level desktop owner (guarded by take_reconnect_rx).
+        if self.owner.desktop_owner.is_none()
+            && let Some(mut reconnect_rx) = self.owner.fleet.take_reconnect_rx()
+        {
+            let weak_owner = Arc::downgrade(&self.owner);
+            let fleet_stop = self.owner.fleet.shutdown_token();
+            let owner_stop = self.owner.stopping.child_token();
+            let _ = self.owner.spawn(async move {
+                let mut tick = tokio::time::interval(maka_app_client::SLEEP_WATCH_TICK);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                let mut last_wall = std::time::SystemTime::now();
+                let mut last_mono = std::time::Instant::now();
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = owner_stop.cancelled() => break,
+                        () = fleet_stop.cancelled() => break,
+                        signal = reconnect_rx.recv() => match signal {
+                            Some(()) => {
+                                let Some(owner) = weak_owner.upgrade() else {
+                                    break;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    () = owner_stop.cancelled() => break,
+                                    () = fleet_stop.cancelled() => break,
+                                    () = async {
+                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
+                                        let _ = owner.fleet.refresh_directory().await;
+                                        if owner.fleet.has_reconnecting_roots() {
+                                            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                                            if owner.fleet.has_reconnecting_roots() {
+                                                let _ = owner.fleet.refresh_directory().await;
+                                            }
+                                        }
+                                    } => {}
+                                }
+                                last_wall = std::time::SystemTime::now();
+                                last_mono = std::time::Instant::now();
+                                tick.reset();
+                            }
+                            None => break,
+                        },
+                        _ = tick.tick() => {
+                            let now_wall = std::time::SystemTime::now();
+                            let now_mono = std::time::Instant::now();
+                            let resumed = maka_app_client::sleep_resume_detected(
+                                last_wall,
+                                now_wall,
+                                last_mono,
+                                now_mono,
+                                maka_app_client::SLEEP_WATCH_TICK,
+                            );
+                            last_wall = now_wall;
+                            last_mono = now_mono;
+                            if resumed {
+                                let Some(owner) = weak_owner.upgrade() else {
+                                    break;
+                                };
+                                tokio::select! {
+                                    biased;
+                                    () = owner_stop.cancelled() => break,
+                                    () = fleet_stop.cancelled() => break,
+                                    () = async {
+                                        let _ = remote_access::sync_builtin_fleet(&owner).await;
+                                        let _ = owner.fleet.notify_network_change().await;
+                                    } => {}
+                                }
+                                // Re-baseline clocks after I/O so slow HTTP/directory calls are never
+                                // misclassified as another sleep-resume cycle on the next tick.
+                                last_wall = std::time::SystemTime::now();
+                                last_mono = std::time::Instant::now();
+                                tick.reset();
+                            }
+                        }
+                    }
+                }
+            });
+        }
         let owner = self.owner.clone();
         registry(move || {
             Instance::new(ApplicationHost {
@@ -607,7 +730,91 @@ impl ApplicationHost {
         let owner = roots::fleet_owner(&this)?;
         drop(this);
         execute(owner.clone(), async move {
+            let _ = remote_access::sync_builtin_fleet(&owner).await;
             owner.fleet.refresh_directory().await
+        })
+        .await
+    }
+
+    pub async fn notify_network_change(this: Instance<Self>) -> Result<(), String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            let _ = remote_access::sync_builtin_fleet(&owner).await;
+            owner.fleet.notify_network_change().await
+        })
+        .await
+    }
+
+    pub async fn fleet_server_status(this: Instance<Self>) -> Result<JsonValue, String> {
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        // Pure read-only status query: never mints invites or mutates server state during polling.
+        execute(owner.clone(), async move {
+            serde_json::to_value(owner.fleet.server_status().await?)
+                .map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    pub async fn server_directory(
+        this: Instance<Self>,
+        scope: String,
+    ) -> Result<JsonValue, String> {
+        let scope = remote_access::parse_server_scope(&scope)?;
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            if scope == maka_app_client::ServerScope::Builtin {
+                remote_access::sync_builtin_fleet(&owner).await?;
+            }
+            let snapshot = owner.fleet.server_directory(scope).await?;
+            serde_json::to_value(snapshot).map_err(|error| error.to_string())
+        })
+        .await
+    }
+
+    pub async fn revoke_server_host(
+        this: Instance<Self>,
+        scope: String,
+        expected_instance_id: String,
+        root_id: String,
+        purge_mirror: bool,
+    ) -> Result<bool, String> {
+        let scope = remote_access::parse_server_scope(&scope)?;
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            // Never auto-rebind to a different server instance during confirmation; enforce the
+            // exact instance_id the user confirmed against.
+            let revoked = owner
+                .fleet
+                .revoke_server_host(scope, &expected_instance_id, &root_id, purge_mirror)
+                .await?;
+            let _ = owner.fleet.refresh_directory().await;
+            Ok(revoked)
+        })
+        .await
+    }
+
+    pub async fn revoke_server_device(
+        this: Instance<Self>,
+        scope: String,
+        expected_instance_id: String,
+        peer_id: String,
+    ) -> Result<bool, String> {
+        let scope = remote_access::parse_server_scope(&scope)?;
+        let owner = roots::fleet_owner(&this)?;
+        drop(this);
+        execute(owner.clone(), async move {
+            // Never auto-rebind to a different server instance during confirmation; enforce the
+            // exact instance_id the user confirmed against.
+            let revoked = owner
+                .fleet
+                .revoke_server_device(scope, &expected_instance_id, &peer_id)
+                .await?;
+            let _ = owner.fleet.refresh_directory().await;
+            Ok(revoked)
         })
         .await
     }
@@ -805,6 +1012,24 @@ impl ApplicationHost {
         remote_access::update_builtin_server(this, config).await
     }
 
+    pub async fn builtin_server_invite(
+        this: Instance<Self>,
+        request: JsonValue,
+    ) -> Result<JsonValue, String> {
+        remote_access::builtin_server_invite(this, request).await
+    }
+
+    pub async fn join_maka_server(
+        this: Instance<Self>,
+        input: JsonValue,
+    ) -> Result<JsonValue, String> {
+        remote_access::join_maka_server(this, input).await
+    }
+
+    pub async fn leave_maka_server(this: Instance<Self>) -> Result<(), String> {
+        remote_access::leave_maka_server(this).await
+    }
+
     pub async fn community_plugins(
         this: Instance<Self>,
         query: String,
@@ -894,6 +1119,17 @@ impl ApplicationHost {
         execute(owner, quick_tools::search_file_names(query)).await
     }
 
+    pub async fn file_search_folders(this: Instance<Self>) -> Result<Vec<String>, String> {
+        let owner = this.with(|host| host.owner.clone());
+        drop(this);
+        execute(owner, async {
+            tokio::task::spawn_blocking(file_search::personal_folders)
+                .await
+                .map_err(|err| err.to_string())
+        })
+        .await
+    }
+
     pub async fn scoped_file_search(
         this: Instance<Self>,
         query: String,
@@ -960,9 +1196,13 @@ impl ApplicationHost {
     }
 
     pub async fn open_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
-        let owner = this.with(|host| host.owner.clone());
         drop(this);
-        execute(owner, quick_tools::open_local_path(path)).await
+        nsh_core::element::open_path(absolute_local_path(path)?).await
+    }
+
+    pub async fn reveal_local_path(this: Instance<Self>, path: String) -> Result<(), String> {
+        drop(this);
+        nsh_core::element::reveal_path(absolute_local_path(path)?).await
     }
 
     pub async fn clipboard_text_change(
@@ -1107,6 +1347,28 @@ impl ApplicationHost {
                 .map_err(|error| format!("Diagram worker failed: {error}"))?
         })
         .await
+    }
+
+    pub async fn reveal_workspace_file(
+        this: Instance<Self>,
+        session_id: String,
+        path: JsonValue,
+    ) -> Result<(), String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        let path = resolve_local_file_target(owner, source, session_id, path).await?;
+        nsh_core::element::reveal_path(path).await
+    }
+
+    pub async fn open_workspace_file(
+        this: Instance<Self>,
+        session_id: String,
+        path: JsonValue,
+    ) -> Result<(), String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        let path = resolve_local_file_target(owner, source, session_id, path).await?;
+        nsh_core::element::open_path(path).await
     }
 
     pub async fn open_browser(this: Instance<Self>, target: String) -> Result<(), String> {
@@ -1498,17 +1760,12 @@ impl ApplicationHost {
             else {
                 return Ok(JsonValue::Null);
             };
-            use maka_agent_facts::interaction::HostPermissionState;
             let state = if subject == "desktop" {
-                let effective =
+                let observed =
                     tokio::task::spawn_blocking(move || permission_settings::desktop_grant(&grant))
                         .await
                         .map_err(|e| e.to_string())??;
-                if effective {
-                    HostPermissionState::Effective
-                } else {
-                    HostPermissionState::Missing
-                }
+                serde_json::to_value(observed).map_err(|e| e.to_string())?
             } else {
                 let client = source.resolve(&owner).await?;
                 let snapshot = permission_settings::host(&client, Some(&[&grant])).await?;
@@ -1520,12 +1777,12 @@ impl ApplicationHost {
                     .grants
                     .first()
                     .ok_or("Unsupported Host permission")?;
-                item.state
+                serde_json::to_value(item.state).map_err(|e| e.to_string())?
             };
             if !guide.active() {
                 return Ok(JsonValue::Null);
             }
-            Ok(serde_json::json!(state))
+            Ok(state)
         })
         .await
     }
@@ -1782,6 +2039,45 @@ impl ApplicationHost {
         })
         .await?;
         Ok(Instance::new(original))
+    }
+
+    /// Stream a local file into the connected Host's Notes asset store (local or remote).
+    pub async fn upload_local_note_asset(
+        this: Instance<Self>,
+        path: String,
+    ) -> Result<JsonValue, String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = source.resolve(&owner).await?;
+            note_assets::upload_local_note_asset(&client, path).await
+        })
+        .await
+    }
+
+    /// Stream a content-addressed Note asset into local cache and return a native file:// URL.
+    pub async fn materialize_note_asset(
+        this: Instance<Self>,
+        asset_id: String,
+    ) -> Result<String, String> {
+        let (owner, source) = this.with(|host| (host.owner.clone(), host.client.clone()));
+        drop(this);
+        execute(owner.clone(), async move {
+            let client = source.resolve(&owner).await?;
+            note_assets::materialize_note_asset(&client, asset_id).await
+        })
+        .await
+    }
+
+    /// Export a compiled Note HTML document to .html or .pdf via the native Save dialog.
+    pub async fn export_note_document(
+        this: Instance<Self>,
+        format: String,
+        suggested_title: String,
+        html: String,
+    ) -> Result<JsonValue, String> {
+        drop(this);
+        note_assets::export_note_document(format, suggested_title, html).await
     }
 
     /// Confirm one Settings mutation with an optional request-local secret resource.

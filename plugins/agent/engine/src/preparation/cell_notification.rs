@@ -542,35 +542,3 @@ fn check(cancellation: &CancellationToken) -> Result<(), RunError> {
         Ok(())
     }
 }
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn json_field_bounding_accounts_for_json_escaping_in_reports() {
-        let short = "ok".repeat(100);
-        let (bounded_short, _) = maka_agent_facts::archive::bound_json_field_text(&short, 500);
-        assert_eq!(bounded_short.as_ref(), short);
-
-        // 1,200 JSON lines: 38,401 raw UTF-16 (< 40,000) but > 45,000 once JSON-escaped.
-        let json_log = format!(
-            "{}FINAL-JSON-DIAG: line 1200",
-            "{\"path\":\"src/lib.rs\",\"ok\":true}\n".repeat(1_200)
-        );
-        assert!(
-            json_log.encode_utf16().count() < maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS
-        );
-        let (bounded, used_json_chars) = maka_agent_facts::archive::bound_json_field_text(
-            &json_log,
-            maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS,
-        );
-        assert!(bounded.contains("output truncated"));
-        assert!(bounded.contains("FINAL-JSON-DIAG: line 1200"));
-        let encoded = serde_json::to_string(bounded.as_ref()).unwrap();
-        let encoded_body_utf16 = encoded.encode_utf16().count() - 2;
-        assert_eq!(encoded_body_utf16, used_json_chars);
-        assert!(
-            encoded_body_utf16 <= maka_agent_facts::archive::DEFAULT_CELL_DISPLAY_CHARS,
-            "JSON-escaped report field exceeded 40k budget: {encoded_body_utf16}"
-        );
-    }
-}

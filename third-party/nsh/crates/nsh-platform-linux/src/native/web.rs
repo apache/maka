@@ -135,6 +135,8 @@ pub(super) struct Shared {
     downloads: RefCell<HashMap<String, Rc<DownloadState>>>,
     /// The id the next download is reported with.
     next_download: Cell<u64>,
+    /// The page's `evaluate` requests (set once the page is made).
+    evaluations: std::cell::OnceCell<Rc<super::web_evaluation::Evaluations>>,
 }
 
 impl Shared {
@@ -283,6 +285,7 @@ impl WebHost {
             allow_navigation: RefCell::new(p.allow_navigation.clone()),
             downloads: RefCell::default(),
             next_download: Cell::new(0),
+            evaluations: std::cell::OnceCell::new(),
         });
         let content = UserContentManager::new();
         content.register_script_message_handler(HANDLER, None);
@@ -296,6 +299,18 @@ impl WebHost {
             .user_content_manager(&content)
             .build();
         let schemes = super::web_scheme::serve(&web, &p.url_schemes);
+        let _ = shared
+            .evaluations
+            .set(super::web_evaluation::Evaluations::new(&web, {
+                // The core waits for every reply: it goes through the engine's
+                // control, as download replies do.
+                let shared = Rc::downgrade(&shared);
+                Box::new(move |kind, payload| {
+                    if let Some(shared) = shared.upgrade() {
+                        shared.dispatch(kind, payload);
+                    }
+                })
+            }));
         let default_background = web.background_color();
         let download_started = {
             let shared = shared.clone();
@@ -326,6 +341,9 @@ impl WebHost {
                 let shared = shared.clone();
                 move |_, reason| {
                     log::warn!(target: "js", "web view: the page's process ended ({reason:?})");
+                    if let Some(evaluations) = shared.evaluations.get() {
+                        evaluations.process_terminated();
+                    }
                     // The app keeps running; the page comes back on its next reload.
                     shared.emit(EventKind::Error, || {
                         EventPayload::Map(vec![
@@ -383,6 +401,13 @@ impl WebHost {
     /// these, outside the hosts' borrow (WebKit may call back at once).
     pub(super) fn request_target(&self) -> (WebView, Rc<Shared>) {
         (self.web.clone(), self.shared.clone())
+    }
+
+    /// The page's `evaluate` requests and whether it runs scripts (to call
+    /// outside the hosts' borrow).
+    pub(super) fn evaluations(&self) -> Option<(Rc<super::web_evaluation::Evaluations>, bool)> {
+        let scripts = self.props.as_ref().is_none_or(|p| p.javascript_enabled);
+        Some((self.shared.evaluations.get()?.clone(), scripts))
     }
 
     pub(super) fn set(&mut self, view: &NshView, p: &WebProps) {
@@ -479,6 +504,9 @@ fn load(web: &WebView, source: &WebSource) {
 
 impl Drop for WebHost {
     fn drop(&mut self) {
+        if let Some(evaluations) = self.shared.evaluations.get() {
+            evaluations.dispose();
+        }
         self.shared.live.set(false);
         // A removal animation may keep the view on screen a little longer:
         // it shows the page as it was, without loading or reporting.
@@ -678,6 +706,9 @@ fn load_changed(web: &WebView, shared: &Rc<Shared>) -> glib::SignalHandlerId {
     web.connect_load_changed(move |web, event| match event {
         LoadEvent::Started => {
             shared.failed.set(false);
+            if let Some(evaluations) = shared.evaluations.get() {
+                evaluations.navigated();
+            }
             shared.emit(EventKind::LoadStart, || navigation_state(web, true));
             shared.emit(EventKind::NavigationStateChange, || {
                 navigation_state(web, true)

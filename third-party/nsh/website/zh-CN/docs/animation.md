@@ -922,6 +922,56 @@ region.animate_layout(LayoutTransition::spring(Spring::from_stiffness(800.0).dam
 
 `configureNext` 的 `onEnd` 在配置的 `duration` 之后调用；有逻辑要等弹簧停下时，把 `duration` 设为弹簧的停稳时间。
 
+## 共享元素
+
+在同一次更新里，一个视图离开、另一个视图出现，只要两者的 `sharedElement` 相同，就会被当作同一个元素在移动：新视图从旧视图在屏幕上的位置出发，移动到自己的位置。适合列表缩略图展开成大图、卡片移到另一列这类场景。两端都是活视图而不是截图，移动像布局动画一样在原生端执行。
+
+`sharedTransition` 用布局动画的阶段对象（与 `ref.animateLayout` 相同）设置曲线；不设置时为 300 ms 的 ease-in-out。
+
+```tsx tabs
+import { signal, View } from "nsh";
+
+const open = signal<number | null>(null);
+const spring = { type: "spring", stiffness: 380, damping: 32 } as const;
+
+// 网格里
+<View sharedElement={`photo-${id}`} sharedTransition={spring} onPress={() => open.set(id)} />;
+// 大图里，代替网格中的那一格渲染
+<View sharedElement={`photo-${id}`} sharedTransition={spring} style={{ height: 240 }} />;
+```
+
+```rust tabs
+use nsh_core::element::{LayoutTransition, Spring};
+
+view()
+    .shared_element(Some(format!("photo-{id}").into()))
+    .shared_transition(Some(LayoutTransition::spring(Spring::from_stiffness(380.0))))
+```
+
+移动过程中，这个视图画在周围视图的上面，移动结束后回到原来的层级位置。它所在的滚动视图或设了 `overflow: hidden` 的父视图仍会裁剪它。
+
+只有正在显示的视图才会配对：被列表回收或滚出视口的源视图不配对，新视图直接出现在原位。开启减少动态效果时，新视图直接放到终点。没有 key 的视图没有任何额外开销。
+
+两端内容不同时（例如卡片展开成详情），改用 `sharedBounds` 标记。边界按同样的方式移动，曲线同样由 `sharedTransition` 指定，内容则交叉淡化：新视图淡入，圆角从旧视图的半径过渡到自己的半径；旧视图一边淡出，一边把边框移到新视图的位置和尺寸（内部内容保持原有布局）。只有旧视图本身被移除时才会淡出并移动；如果它随父视图一起移除，就跟着父视图离开。
+
+```tsx tabs
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ borderRadius: 18 }} onPress={() => open.set(id)} />;
+// 详情视图，替换卡片渲染
+<View sharedBounds={`card-${id}`} sharedTransition={spring} style={{ flex: 1, borderRadius: 6 }} />;
+```
+
+```rust tabs
+view().shared_bounds(Some(format!("card-{id}").into()))
+```
+
+配对只在同一次更新里发生，所以推入 `NavStack` 的页面里的视图不会和下层页面里（仍然保留）的视图配对。在 iOS 18 及以上，给推入的 `NavPage` 设 `ios={{ zoomTransition: key }}`（`.ios_zoom_transition(..)`），页面会用 UIKit 自带的转场从那个视图放大进入，滑动返回时缩回到它。
+
+```tsx
+<NavPage title="Photo" ios={{ zoomTransition: `photo-${id}` }}>
+  <View sharedElement={`photo-${id}`} style={{ height: 240 }} />
+</NavPage>
+```
+
 ## 各部分运行在哪里
 
 | | 运行于 | 每帧运行你的代码 |

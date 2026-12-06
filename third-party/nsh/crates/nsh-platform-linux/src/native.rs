@@ -53,6 +53,8 @@ use crate::{image::AssetBase, surface::Surface, view::NshView};
 #[cfg(feature = "webview")]
 mod web;
 #[cfg(feature = "webview")]
+mod web_evaluation;
+#[cfg(feature = "webview")]
 mod web_scheme;
 
 /// A native component made by a registered factory.
@@ -407,6 +409,11 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
                 video.seek(*seconds);
             }
         }
+        Command::CaptureFrame { request, time } => {
+            if let Some(Host::Video(video)) = surface.native.hosts.borrow().get(&view.id()) {
+                video.capture_frame(request, *time);
+            }
+        }
         Command::Native { name, args } => {
             if let Some(mut component) = take_component(surface, view.id()) {
                 component.command(name, args);
@@ -430,6 +437,42 @@ pub(crate) fn command(surface: &Rc<Surface>, view: &NshView, command: &Command) 
                         Err("the web view is not available".into()),
                     ),
                 ),
+            }
+        }
+        #[cfg(feature = "webview")]
+        Command::Evaluate { .. } | Command::CancelEvaluate { .. } => {
+            // Outside the hosts' borrow: a reply may come at once.
+            let found = match surface.native.hosts.borrow().get(&view.id()) {
+                Some(Host::Web(Some(web))) => web.evaluations(),
+                _ => None,
+            };
+            match (found, command) {
+                (Some((evaluations, scripts)), Command::Evaluate { request, script }) => {
+                    evaluations.start(*request, script, scripts)
+                }
+                (Some((evaluations, _)), Command::CancelEvaluate { request }) => {
+                    evaluations.cancel(*request)
+                }
+                // No page (the placeholder): the request is aborted.
+                (None, Command::Evaluate { request, .. }) => surface.event(
+                    view.id(),
+                    EventKind::WebEvaluation,
+                    EventPayload::Map(vec![
+                        ("id", nsh_core::PayloadValue::Number(*request as f64)),
+                        (
+                            "data",
+                            nsh_core::PayloadValue::Str(
+                                serde_json::json!({
+                                    "status": "error",
+                                    "code": nsh_core::element::codes::WEBVIEW_ABORTED,
+                                    "message": "the web view is not available",
+                                })
+                                .to_string(),
+                            ),
+                        ),
+                    ]),
+                ),
+                _ => {}
             }
         }
         #[cfg(feature = "webview")]
@@ -970,6 +1013,75 @@ impl VideoHost {
                 stream.set_playing(true);
             }
         }
+    }
+
+    fn capture_frame(&self, request: &str, time: Option<f64>) {
+        let emit_err = |msg: &str| {
+            let req = request.to_owned();
+            let msg = msg.to_owned();
+            self.emitter.emit(EventKind::FrameCapture, || {
+                EventPayload::Map(vec![
+                    ("request", PayloadValue::Str(req)),
+                    ("error", PayloadValue::Str(msg)),
+                ])
+            });
+        };
+        let Some(stream) = &self.stream else {
+            emit_err("video player is not ready");
+            return;
+        };
+        if let Some(secs) = time
+            && stream.is_seekable()
+        {
+            stream.seek((secs.max(0.0) * 1e6) as i64);
+        }
+        let paintable = stream.current_image();
+        let w = paintable.intrinsic_width().max(stream.intrinsic_width());
+        let h = paintable.intrinsic_height().max(stream.intrinsic_height());
+        if w <= 0 || h <= 0 {
+            emit_err("no decoded video frame available yet");
+            return;
+        }
+        let texture = if let Some(tex) = paintable.downcast_ref::<gtk::gdk::Texture>() {
+            Some(tex.clone())
+        } else {
+            let snapshot = gtk::Snapshot::new();
+            paintable.snapshot(&snapshot, f64::from(w), f64::from(h));
+            snapshot.to_node().and_then(|node| {
+                let bounds = gtk::graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+                let window_renderer = self
+                    .widget
+                    .as_ref()
+                    .and_then(|widget| widget.root())
+                    .and_then(|root| root.downcast::<gtk::Window>().ok())
+                    .and_then(|win| win.renderer());
+                if let Some(renderer) = window_renderer {
+                    Some(renderer.render_texture(&node, Some(&bounds)))
+                } else {
+                    let fallback = gtk::gsk::CairoRenderer::new();
+                    fallback.realize(None::<&gtk::gdk::Surface>).ok().map(|()| {
+                        let tex = fallback.render_texture(&node, Some(&bounds));
+                        fallback.unrealize();
+                        tex
+                    })
+                }
+            })
+        };
+        let Some(texture) = texture else {
+            emit_err("failed to render video frame texture");
+            return;
+        };
+        let png = texture.save_to_png_bytes();
+        let uri = nsh_core::platform::clipboard::data_uri("image/png", &png);
+        let req = request.to_owned();
+        self.emitter.emit(EventKind::FrameCapture, || {
+            EventPayload::Map(vec![
+                ("request", PayloadValue::Str(req)),
+                ("uri", PayloadValue::Str(uri)),
+                ("width", PayloadValue::Number(f64::from(w))),
+                ("height", PayloadValue::Number(f64::from(h))),
+            ])
+        });
     }
 }
 

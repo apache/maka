@@ -18,7 +18,7 @@
  */
 
 import { SettingsAnchor } from './SettingsAnchor';
-import { Canvas, cleanup, signal, Text, View, type ViewRef } from 'nsh';
+import { Canvas, cleanup, computed, signal, Text, View, type ViewRef } from 'nsh';
 import {
   composerToolbar,
   createToolbarDragController,
@@ -40,7 +40,18 @@ import {
   SettingsSwitch,
   settingsInset,
 } from './SettingsPage';
-import { C, lineWidth, radius, fontSizes, fontWeights, menuDetailTextStyle } from './ui';
+import {
+  C,
+  layered,
+  lineWidth,
+  PILL,
+  quietFocusStyle,
+  radius,
+  stateLayer,
+  fontSizes,
+  fontWeights,
+  menuDetailTextStyle,
+} from './ui';
 
 function widgetLabel(widget: ComposerToolbarWidget): string {
   switch (widget) {
@@ -52,6 +63,8 @@ function widgetLabel(widget: ComposerToolbarWidget): string {
       return tr('Usage');
     case 'context':
       return tr('Context');
+    case 'role':
+      return tr('Role');
     case 'model':
       return tr('Model');
   }
@@ -104,7 +117,8 @@ export function ComposerToolbarSettings() {
 
   const isOff = (widget: ComposerToolbarWidget) =>
     (widget === 'context' && composerToolbar.contextUsage() === 'off') ||
-    (widget === 'usage' && !composerToolbar.usageLimits());
+    (widget === 'usage' && !composerToolbar.usageLimits()) ||
+    (widget === 'role' && !composerToolbar.rolePicker());
 
   const dragController = createToolbarDragController({
     onPreview: (preview) => drag.set(preview),
@@ -165,12 +179,14 @@ export function ComposerToolbarSettings() {
     });
   };
 
+  const canReset = computed(() => !isDefaultComposerToolbarLayout(composerToolbar.layout()));
+
   return (
     <SettingsAnchor id="composer">
       <SettingsSection
         title={tr('Composer')}
         trailing={
-          <If when={!isDefaultComposerToolbarLayout(composerToolbar.layout())}>
+          canReset() ? (
             <SettingsButton
               label={tr('Reset')}
               tone="quiet"
@@ -179,7 +195,7 @@ export function ComposerToolbarSettings() {
                 composerToolbar.resetLayout();
               }}
             />
-          </If>
+          ) : undefined
         }
       >
         <View
@@ -247,7 +263,9 @@ export function ComposerToolbarSettings() {
                           borderWidth: lineWidth(),
                           borderStyle: 'dashed',
                           borderColor: drag()?.overSpacer ? C.accent : C.line,
-                          backgroundColor: drag()?.overSpacer ? C.cardRaised : 'transparent',
+                          backgroundColor: drag()?.overSpacer
+                            ? stateLayer('selected')
+                            : 'transparent',
                           alignItems: 'center',
                           justifyContent: 'center',
                           paddingHorizontal: 4,
@@ -302,7 +320,7 @@ export function ComposerToolbarSettings() {
                         height: 30,
                         paddingLeft: 6,
                         paddingRight: 8,
-                        borderRadius: radius(8),
+                        borderRadius: radius(PILL),
                         backgroundColor: C.card,
                         borderWidth: lineWidth(),
                         borderStyle: isOff(widget) ? 'dashed' : 'solid',
@@ -315,8 +333,8 @@ export function ComposerToolbarSettings() {
                         cursor: drag()?.widget === widget ? 'grabbing' : 'grab',
                         opacity: drag()?.widget === widget ? 0.35 : 1,
                       }}
-                      hoverStyle={{ backgroundColor: C.cardRaised }}
-                      focusStyle={{ borderColor: C.accent, backgroundColor: C.cardRaised }}
+                      hoverStyle={{ backgroundColor: layered(C.card, 'hover') }}
+                      focusStyle={quietFocusStyle()}
                     >
                       <GripDots color={C.muted} />
                       <Text
@@ -412,6 +430,16 @@ export function ComposerToolbarSettings() {
             description={tr('Show remaining usage when the selected model connection reports it.')}
             checked={composerToolbar.usageLimits()}
             onPress={() => composerToolbar.setUsageLimits(!composerToolbar.usageLimits())}
+          />
+        </SettingsAnchor>
+        <SettingsAnchor id="role-picker">
+          <SettingsSwitch
+            label={tr('Role selector')}
+            description={tr(
+              'Show the Agent Role selector in the composer toolbar for new conversations.',
+            )}
+            checked={composerToolbar.rolePicker()}
+            onPress={() => composerToolbar.setRolePicker(!composerToolbar.rolePicker())}
           />
         </SettingsAnchor>
       </SettingsSection>

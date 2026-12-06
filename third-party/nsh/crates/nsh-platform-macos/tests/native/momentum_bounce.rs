@@ -1,14 +1,18 @@
-//! Momentum a trackpad flick leaves running carries a list past the edge
-//! it runs into and springs back, as `NSScrollView`'s does: the content
-//! shows past the top, comes back to it, and `onMomentumEnd` and
-//! `onScrollEnd` come once, as it comes back, while the system's momentum
-//! events still come. Pulled past the top with the fingers and let go, the
-//! content springs back from rest on the same spring, with `onScrollEnd`
-//! alone. A list that does not bounce stops at the top and ends with the
-//! system's momentum (the control). The window is ordered in
-//! without activating the app, and the events go to the surface's view
-//! directly, so the check takes the focus from no one. The display's frames
-//! run the bounce: the screen must be unlocked.
+//! A trackpad flick glides as `NSScrollView`'s does: once the system's
+//! momentum begins, at the fingers' speed and on AppKit's curve, whatever
+//! the momentum's own events add up to, with `onMomentumEnd` and
+//! `onScrollEnd` as the glide ends, before the momentum does; a momentum
+//! that ends first (fingers touching the trackpad end it) stops the glide
+//! where it shows; fingers that lift without the system's momentum leave
+//! no glide. A glide that runs
+//! into the top carries the list past it and springs back, the events
+//! coming once, as it comes back. Pulled past the top with the fingers,
+//! held and let go, the content springs back from rest on the same spring,
+//! with `onScrollEnd` alone. A list that does not bounce stops its glide at
+//! the top (the control). The window is ordered in without activating the
+//! app, and the events go to the surface's view directly, so the check
+//! takes the focus from no one. The display's frames run the glides: the
+//! screen must be unlocked.
 use std::{
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -121,10 +125,28 @@ fn shown(list: &NSView, content: &NSView) -> f64 {
         .y
 }
 
-/// What a flick into the top did.
+/// What the flicks did.
 #[derive(Debug)]
 struct Flick {
-    /// The furthest the content showed past the top (points).
+    /// How far the content moved after fingers lifted without the system's
+    /// momentum (points).
+    drift: f64,
+    /// How far a flick on down glided (points), and how far
+    /// `NSScrollView`'s would at the slowest and the fastest of its
+    /// fingers' events...
+    glided: f64,
+    expected: (f64, f64),
+    /// ...and its `onMomentumEnd` and `onScrollEnd` calls before the
+    /// system's momentum ended.
+    glide_ends: (usize, usize),
+    /// How far the same flick glided when its momentum ended early, how
+    /// far the content moved after that (points) and the `onMomentumEnd`
+    /// and `onScrollEnd` calls by then.
+    stopped: f64,
+    stop_drift: f64,
+    stop_ends: (usize, usize),
+    /// The furthest the flick back up showed the content past the top
+    /// (points).
     past: f64,
     /// It came back to the top (within half a point) while the system's
     /// momentum still came.
@@ -202,13 +224,15 @@ fn check(app: fn() -> platform::Root, name: &str) -> Flick {
         pump(8);
     };
 
-    // 300 points down with the fingers, no momentum after.
+    // 300 points down with the fingers and no momentum after: no glide.
     send(wheel(&window, 0, 1, 0));
     for _ in 0..15 {
         send(wheel(&window, 20, 2, 0));
     }
     send(wheel(&window, 0, 4, 0));
-    pump(300);
+    pump(50);
+    let lifted = shown(&list, &content) - rest;
+    pump(250);
     // Down the content is this way along the layers' y.
     let down = shown(&list, &content) - rest;
     assert!(
@@ -216,14 +240,69 @@ fn check(app: fn() -> platform::Root, name: &str) -> Flick {
         "{name}: the fingers must scroll the list down (moved {down})"
     );
     let offset = || down.signum() * (shown(&list, &content) - rest);
-    MOMENTUM_ENDS.store(0, Ordering::SeqCst);
-    SCROLL_ENDS.store(0, Ordering::SeqCst);
+    let drift = (down - lifted).abs();
+    let reset = || {
+        MOMENTUM_ENDS.store(0, Ordering::SeqCst);
+        SCROLL_ENDS.store(0, Ordering::SeqCst);
+    };
 
-    // The flick back up: 100 points with the fingers, then the system's
-    // momentum at 40 points an event, which reaches the top on its sixth.
+    // A flick on down, 100 points with the fingers at 20 an event, then the
+    // system's momentum at 50 points an event: the glide is AppKit's at the
+    // fingers' speed, between the slowest and the fastest of their events
+    // ([`appkit_glide`]), not the 7,550 points the momentum's events add up
+    // to.
+    reset();
+    let from = offset();
+    let mut last = None::<f64>;
+    let mut speeds = (f64::MAX, 0f64);
+    for (dy, phase) in [(0, 1), (20, 2), (20, 2), (20, 2), (20, 2), (20, 2)] {
+        let e = wheel(&window, dy, phase, 0);
+        let t = e.timestamp() * 1000.0;
+        if let Some(last) = last {
+            let speed = f64::from(dy) / (t - last);
+            speeds = (speeds.0.min(speed), speeds.1.max(speed));
+        }
+        last = Some(t);
+        send(e);
+    }
+    send(wheel(&window, 0, 4, 0));
+    send(wheel(&window, 50, 0, 1));
+    for _ in 0..150 {
+        send(wheel(&window, 50, 0, 2));
+    }
+    let glide_ends = ends();
+    send(wheel(&window, 0, 0, 3));
+    pump(200);
+    let glided = offset() - from - 100.0;
+    let expected = (appkit_glide(speeds.0), appkit_glide(speeds.1));
+
+    // The same flick, its momentum ending 20 events in, as the system ends
+    // it when fingers touch the trackpad (with nothing else to say so when
+    // they rest there): the glide stops where it shows, as NSScrollView's.
+    reset();
+    let from = offset();
     send(wheel(&window, 0, 1, 0));
     for _ in 0..5 {
-        send(wheel(&window, -20, 2, 0));
+        send(wheel(&window, 20, 2, 0));
+    }
+    send(wheel(&window, 0, 4, 0));
+    send(wheel(&window, 50, 0, 1));
+    for _ in 0..20 {
+        send(wheel(&window, 50, 0, 2));
+    }
+    send(wheel(&window, 0, 0, 3));
+    pump(20);
+    let stop_ends = ends();
+    let stopped = offset() - from - 100.0;
+    pump(300);
+    let stop_drift = (offset() - from - 100.0 - stopped).abs();
+
+    // The flick back up, 300 points with the fingers at 60 an event: the
+    // glide runs into the top.
+    reset();
+    send(wheel(&window, 0, 1, 0));
+    for _ in 0..5 {
+        send(wheel(&window, -60, 2, 0));
     }
     send(wheel(&window, 0, 4, 0));
     send(wheel(&window, -40, 0, 1));
@@ -240,13 +319,15 @@ fn check(app: fn() -> platform::Root, name: &str) -> Flick {
     let ends_after = ends();
 
     // The fingers take the content 600 points past the top, which shows a
-    // twentieth of that as NSScrollView does, hold, let go: it springs back
-    // from rest.
+    // twentieth of that as NSScrollView does, hold (resting fingers send
+    // events that move by 0), let go: it springs back from rest.
     send(wheel(&window, 0, 1, 0));
     for _ in 0..30 {
         send(wheel(&window, -20, 2, 0));
     }
-    pump(150);
+    for _ in 0..18 {
+        send(wheel(&window, 0, 2, 0));
+    }
     let stretched = -offset();
     let let_go = Instant::now();
     send(wheel(&window, 0, 4, 0));
@@ -258,6 +339,13 @@ fn check(app: fn() -> platform::Root, name: &str) -> Flick {
         }
     }
     let flick = Flick {
+        drift,
+        glided,
+        expected,
+        glide_ends,
+        stopped,
+        stop_drift,
+        stop_ends,
         past,
         back,
         ends_before,
@@ -278,9 +366,10 @@ pub(super) fn run() {
     app.finishLaunching();
 
     let bouncing = check(platform::Root::of::<Bouncing>, "bouncing");
+    glides(&bouncing);
     assert!(
         bouncing.past > 20.0,
-        "momentum into the top must carry the content past it ({bouncing:?})"
+        "a glide into the top must carry the content past it ({bouncing:?})"
     );
     assert!(
         bouncing.back,
@@ -318,14 +407,59 @@ pub(super) fn run() {
     );
 
     let rigid = check(platform::Root::of::<Rigid>, "rigid");
+    glides(&rigid);
     assert!(
         rigid.past < 0.5 && rigid.stretched < 0.5,
         "a list that does not bounce stops at the top ({rigid:?})"
     );
     assert_eq!(
         rigid.ends_before,
-        (0, 0),
-        "a list that does not bounce ends with the system's momentum ({rigid:?})"
+        (1, 1),
+        "a list that does not bounce ends its glide at the top ({rigid:?})"
     );
     assert_eq!(rigid.ends_after, (1, 1), "{rigid:?}");
+}
+
+/// How far `NSScrollView`'s glide goes at `speed` points per ms: AppKit's
+/// glide calculator lasts the cube root of `speed / 4` seconds, its speed
+/// falling as the cube of the time left, so a quarter of `speed` times that.
+fn appkit_glide(speed: f64) -> f64 {
+    speed * 1000.0 * (speed / 4.0).cbrt() / 4.0
+}
+
+/// What any list's flicks share: a glide only once the system's momentum
+/// begins, as far as `NSScrollView`'s at the fingers' speed (within a few
+/// points: where frames fall), ending before the momentum's events do, or
+/// where it shows when the momentum ends first.
+fn glides(flick: &Flick) {
+    assert!(
+        flick.drift < 0.5,
+        "fingers that lift without the system's momentum leave no glide ({flick:?})"
+    );
+    assert!(
+        flick.glided > flick.expected.0 - 3.0 && flick.glided < flick.expected.1 + 3.0,
+        "a flick glides as NSScrollView's does at the fingers' speed, whatever the momentum's \
+         events add up to ({flick:?})"
+    );
+    assert_eq!(
+        flick.glide_ends,
+        (1, 1),
+        "onMomentumEnd and onScrollEnd come once, as the glide ends, before the system's \
+         momentum does ({flick:?})"
+    );
+    assert!(
+        flick.stop_drift < 0.5,
+        "the system's momentum ending stops the glide where it shows, as NSScrollView's \
+         ({flick:?})"
+    );
+    assert!(
+        flick.stopped > 50.0 && flick.stopped < flick.expected.0 - 50.0,
+        "a glide whose momentum ends early goes on its curve until then ({flick:?})"
+    );
+    assert_eq!(
+        flick.stop_ends,
+        (1, 1),
+        "onMomentumEnd and onScrollEnd come once, as the momentum's end stops the glide \
+         ({flick:?})"
+    );
 }

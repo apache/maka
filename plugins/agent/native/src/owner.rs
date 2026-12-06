@@ -77,8 +77,8 @@ mod notifications;
 mod patches;
 mod predictions;
 mod preferences;
-mod presets;
-pub use presets::{preset_model_availability, restore_shared_preset};
+mod roles;
+pub use roles::role_model_availability;
 mod projects;
 mod queue;
 mod quick_question;
@@ -92,6 +92,7 @@ mod symbols;
 mod system_permission;
 mod title;
 mod todo;
+mod tool_providers;
 mod work;
 pub(crate) mod worker_progress;
 mod workspace_change;
@@ -143,6 +144,7 @@ struct CapturedRun {
     background: Option<ScheduledTarget>,
     background_sandbox_ceiling: Option<maka_sandbox::Sandbox>,
     internal_bindings: Arc<BTreeMap<String, Option<String>>>,
+    automatic_memory_epoch: Option<u64>,
     memory_admission: maka_agent_facts::memory::MemoryAdmission,
     memory: Option<Arc<MemoryProjection>>,
     behavior: Option<SystemPrompt>,
@@ -226,7 +228,7 @@ fn cap_permissions(
     }
 }
 
-fn intersect_tools(
+pub(super) fn intersect_tools(
     requested: Option<Vec<String>>,
     ceiling: Option<Vec<String>>,
 ) -> Option<Vec<String>> {
@@ -247,6 +249,9 @@ pub(crate) struct Owner {
     root_router: Option<Arc<dyn maka_host_runtime::application::RootRouter>>,
     helper: std::path::PathBuf,
     pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
+    activation_budget: Option<maka_agent_facts::durable::Budget>,
+    initial_permissions: Option<WorkspacePermissions>,
+    private_path_protection: maka_sandbox::Sandbox,
     pub(super) durable: maka_agent_state::Store,
     pub(super) services: maka_host_runtime::application::NativeServices,
     wake_notify: tokio::sync::Notify,
@@ -258,6 +263,7 @@ pub(crate) struct Owner {
     bot: Arc<bot::Bot>,
     goals: Arc<goal::Goals>,
     quick_answer: Mutex<quick_question::QuickHistory>,
+    prompt_handoffs: Arc<driver_model::PromptHandoffs>,
     auxiliary: auxiliary::Auxiliary,
     titles: title::Registry,
     pub settings: Configuration,
@@ -271,6 +277,9 @@ pub(crate) struct Owner {
     native_language: Language,
     pub workspace_roots: Vec<workspace::Root>,
     instruction_home: Option<Arc<cap_std::fs::Dir>>,
+    roles_tx: tokio::sync::watch::Sender<u64>,
+    role_write_lock: tokio::sync::Mutex<()>,
+    legacy_presets_migrated: tokio::sync::OnceCell<()>,
     pub import_roots: Vec<workspace::Root>,
     pub(crate) managed_worktrees: std::path::PathBuf,
     /// The user's home directory, which a leading `~` in a caller's path
@@ -287,6 +296,7 @@ pub(crate) struct Owner {
     >,
     mcp: crate::mcp::Servers,
     mcp_projects: Arc<crate::mcp::Projects>,
+    tool_providers: tool_providers::Registry,
     tool_basis: Arc<Vec<crate::tools::SelectedTool>>,
     editing_tools: Vec<(String, maka_agent_facts::execution::EditingTools)>,
     skills: Option<skills::Library>,
@@ -412,7 +422,7 @@ impl Owner {
         catalog: Arc<maka_providers::catalog::Catalog>,
         durable: maka_agent_state::Store,
         helper: std::path::PathBuf,
-        pricing: Option<Arc<dyn maka_agent_engine::pricing::Pricing>>,
+        resources: crate::Resources,
     ) -> Result<Arc<Self>, initialization::InitializationError> {
         let model_reader_process =
             tokio::task::spawn_blocking(maka_process::lifetime::ProcessIdentity::current)
@@ -457,6 +467,14 @@ impl Owner {
             settings.goals = false;
             settings.scheduled_tasks = false;
             settings.bot = false;
+            let agent = maka_agent_api::contract::contract();
+            let services = context.services();
+            settings.tools.retain(|tool| {
+                tool.method != "requestMemoryExtraction"
+                    || !services
+                        .binding(&tool.target)
+                        .is_ok_and(|binding| binding.contract() == &agent)
+            });
         }
         let prefix = maka_agent_authority::session_namespace(
             &persistence.source().state_domain,
@@ -517,8 +535,29 @@ impl Owner {
             &settings.executors,
             settings.external.as_ref(),
         )?;
+        let private_paths = resources.private_paths.into_iter().chain(
+            resources
+                .configuration_root
+                .as_ref()
+                .map(|root| root.canonical_path().to_owned()),
+        );
+        let private_path_protection = maka_sandbox::Sandbox::Managed {
+            filesystem: maka_sandbox::filesystem::Policy {
+                default: maka_sandbox::filesystem::Access::Write,
+                rules: private_paths
+                    .map(|path| {
+                        maka_sandbox::filesystem::Rule::subtree(
+                            path,
+                            maka_sandbox::filesystem::Access::Deny,
+                        )
+                    })
+                    .collect(),
+                deny_globs: vec![],
+            },
+            network: maka_sandbox::Network::Allowed,
+        };
         let configuration = Arc::new(
-            ConfigurationStore::for_root(root)
+            ConfigurationStore::for_root(resources.configuration_root.unwrap_or(root))
                 .await
                 .map_err(|error| {
                     tracing::error!(stage = "configuration_store_open", cause = crate::diagnostics::config_cause(&error),
@@ -587,7 +626,7 @@ impl Owner {
         };
         let mcp_registrations = std::mem::take(&mut mcp.registrations);
         internal_bindings.append(&mut mcp.bindings);
-        let internal_tools: Vec<_> = additional
+        let mut internal_tools: Vec<_> = additional
             .iter()
             .chain(mcp_registrations.iter())
             .map(|tool| tool.definition.clone())
@@ -616,7 +655,7 @@ impl Owner {
             Ok(catalog)
         });
         let crate::tools::Catalog {
-            tools,
+            mut tools,
             prepared: tool_catalog,
             basis: tool_basis,
             editing: editing_tools,
@@ -652,6 +691,10 @@ impl Owner {
                 stop.clone(),
             )),
         };
+        let (tool_providers, plugin_tool_definitions, mut plugin_tool_bindings) =
+            tool_providers::load(&context.services(), &mut tools).await;
+        internal_tools.extend(plugin_tool_definitions);
+        internal_bindings.append(&mut plugin_tool_bindings);
         let mcp_projects = Arc::new(crate::mcp::Projects::new(
             crate::mcp::Catalog {
                 revision: None,
@@ -695,10 +738,14 @@ impl Owner {
         ));
         let owner = Arc::new(Self {
             helper,
-            pricing,
+            pricing: resources.pricing,
+            activation_budget: resources.budget,
+            initial_permissions: resources.initial_permissions,
+            private_path_protection,
             goals,
             auxiliary,
             quick_answer: Mutex::default(),
+            prompt_handoffs: Arc::default(),
             todo,
             bot,
             progress: Default::default(),
@@ -721,6 +768,9 @@ impl Owner {
             configured_locale,
             native_language,
             instruction_home,
+            roles_tx: tokio::sync::watch::channel(0).0,
+            role_write_lock: tokio::sync::Mutex::new(()),
+            legacy_presets_migrated: tokio::sync::OnceCell::new(),
             settings,
             configuration,
             catalog,
@@ -731,6 +781,7 @@ impl Owner {
             selection_cache: std::sync::Mutex::new(Vec::new()),
             mcp,
             mcp_projects,
+            tool_providers,
             tool_basis: Arc::new(tool_basis),
             editing_tools,
             skills,
@@ -756,18 +807,6 @@ impl Owner {
         }
         Ok(owner)
     }
-    #[cfg(test)]
-    pub(crate) fn with_model_observation(
-        mut self: Arc<Self>,
-        observation: crate::model::Observation,
-    ) -> Arc<Self> {
-        Arc::get_mut(&mut self)
-            .expect("install fixture observation before publishing the Native owner")
-            .credentials
-            .observation = Some(observation);
-        self
-    }
-
     pub(crate) fn physical_changes(&self) -> tokio::sync::watch::Receiver<()> {
         self.physical_changes.subscribe()
     }
@@ -932,6 +971,12 @@ impl Owner {
         if self.settings.bot {
             self.bot.load().await.map_err(|error| error.to_string())?;
         }
+        let mut permissions = caller.permissions;
+        if !is_external_backend_spec(&view.spec.backend)
+            && let Some(native_access) = caller.native_access_before_external
+        {
+            permissions.access = native_access;
+        }
         let fence = maka_agent_state::CallerFence {
             execution: invocation.clone(),
             expected_basis: Some(view.spec.permission_basis),
@@ -939,7 +984,7 @@ impl Owner {
         Ok(Some(AgentCaller {
             session_id: invocation.session_id.clone(),
             incognito: caller.incognito,
-            permissions: caller.permissions,
+            permissions,
             // The Bot delegates workers; its own conversational tool list is not their ceiling.
             tools: if self.settings.bot && self.bot.is(&invocation.session_id) {
                 None
@@ -1009,75 +1054,49 @@ impl Owner {
         scope: &maka_capabilities::call::Scope,
         purpose: creation::Purpose,
     ) -> Result<creation::PreparedCreation, String> {
+        if self.store.checkpoint_execution().is_some()
+            && (input.role.is_some()
+                || input.automatic_title
+                || !matches!(input.workspace, WorkspaceSelection::Directory { .. }))
+        {
+            return Err("agent_managed_creation_requires_explicit_directory".into());
+        }
         if let Some(reason) = metadata_rejection(&input.title, &input.labels) {
             return Ok(creation::PreparedCreation::Rejected(reason));
         }
         let is_room = purpose.is_room();
-        if is_room && (input.preset_id.is_some() || input.backend.is_some()) {
+        if is_room && (input.role.is_some() || input.backend.is_some()) {
             return Err("agent_room_has_no_backend".into());
         }
-        let applied_preset = if let Some(id) = input.preset_id {
-            if input.backend.is_some() {
-                return Ok(creation::PreparedCreation::Rejected(
-                    Rejection::PresetBackendConflict,
-                ));
+        let managed = self.store.checkpoint_execution();
+        let id = if let Some(execution) = managed {
+            let grant = execution.grant();
+            if grant.start.is_some()
+                || grant.handoff.is_some()
+                || input.incognito
+                || !matches!(
+                    purpose,
+                    creation::Purpose::Session {
+                        session_create_tool: false
+                    }
+                )
+                || !matches!(
+                    scope.identity,
+                    maka_capabilities::call::Identity::Remote { .. }
+                )
+            {
+                return Err("agent_managed_creation_requires_empty_ordinary_session".into());
             }
-            let Some(detail) = self
-                .preset(maka_agent_api::preset::PresetRead { id })
-                .await?
-            else {
-                return Ok(creation::PreparedCreation::Rejected(
-                    Rejection::PresetNotFound,
-                ));
-            };
-            use maka_agent_api::preset::{AppliedPreset, PresetAvailability};
-            let reason = match detail.availability {
-                PresetAvailability::Available => None,
-                PresetAvailability::Disabled => Some(Rejection::PresetDisabled),
-                PresetAvailability::ModelUnavailable => Some(Rejection::PresetModelUnavailable),
-                PresetAvailability::ThinkingLevelUnavailable => {
-                    Some(Rejection::PresetThinkingLevelUnavailable)
-                }
-            };
-            if let Some(reason) = reason {
-                return Ok(creation::PreparedCreation::Rejected(reason));
-            }
-            let p = detail.preset;
-            Some(AppliedPreset {
-                id: p.id,
-                revision: p.revision,
-                name: p.name,
-                instruction: p.instruction,
-                model: p.model,
-                thinking_level: p.thinking_level,
-            })
+            execution.check().await.map_err(|error| error.to_string())?;
+            grant.binding.source.session.clone()
         } else {
-            None
+            self.operation_id(operation)
         };
-        let backend = if is_room {
-            None
-        } else if let Some(p) = &applied_preset {
-            Some(BackendPreference::model(p.model.clone(), p.thinking_level))
-        } else {
-            self.use_bot_model(scope, input.backend).await?
-        };
-        if let Some(backend) = &backend
-            && !self.backend_available(backend).await?
-        {
-            return Ok(creation::PreparedCreation::Rejected(
-                if applied_preset.is_some() {
-                    Rejection::PresetModelUnavailable
-                } else {
-                    Rejection::ToolsUnavailable
-                },
-            ));
-        }
-        let id = self.operation_id(operation);
         let admission = self.runs.session(&id).await;
         if admission.state().await.closing {
             return Ok(creation::PreparedCreation::Rejected(Rejection::Closed));
         }
-        let (incognito, parent_session_id, permissions, tool_ceiling, caller_fence) =
+        let (incognito, parent_session_id, mut permissions, tool_ceiling, caller_fence) =
             match self.agent_caller(scope).await? {
                 None => {
                     let defaults = self
@@ -1087,14 +1106,18 @@ impl Owner {
                         .map_err(|_| "agent_settings_unavailable")?
                         .policy
                         .chat_defaults;
-                    let permissions = WorkspacePermissions {
-                        access: match defaults.sandbox_mode {
-                            SandboxMode::ReadOnly => WorkspaceAccess::ReadOnly,
-                            SandboxMode::WorkspaceWrite => WorkspaceAccess::WorkspaceWrite,
-                            SandboxMode::DangerFullAccess => WorkspaceAccess::DangerFullAccess,
-                        },
-                        request_permissions: self.settings.permissions.request_permissions,
-                    };
+                    let permissions = self
+                        .initial_permissions
+                        .clone()
+                        .filter(|_| managed.is_some())
+                        .unwrap_or(WorkspacePermissions {
+                            access: match defaults.sandbox_mode {
+                                SandboxMode::ReadOnly => WorkspaceAccess::ReadOnly,
+                                SandboxMode::WorkspaceWrite => WorkspaceAccess::WorkspaceWrite,
+                                SandboxMode::DangerFullAccess => WorkspaceAccess::DangerFullAccess,
+                            },
+                            request_permissions: self.settings.permissions.request_permissions,
+                        });
                     (input.incognito, None, permissions, None, None)
                 }
                 Some(caller) => (
@@ -1124,15 +1147,50 @@ impl Owner {
                 ));
             }
         }
-        let (selected, project) = match input.workspace {
+        // For IsolatedGit worktrees, resolve role files from the origin workspace rather
+        // than the freshly checked-out worktree (which excludes gitignored .agents/ or
+        // uncommitted .maka/agents/ edits) and reject invalid roles before allocating a worktree.
+        let mut isolated_role_source: Option<Workspace> = None;
+        let (selected, project, worktree_pin) = match input.workspace {
             WorkspaceSelection::IsolatedGit { path } => {
-                let Some(workspace) = self.isolated_workspace(&path, operation, scope).await?
+                let Some(located) = workspace::selected(
+                    self.workspace_roots.clone(),
+                    &path,
+                    self.home.as_deref(),
+                    self.managed_worktrees.clone(),
+                )
+                .await?
                 else {
                     return Ok(creation::PreparedCreation::Rejected(
                         Rejection::WorkspaceUnavailable,
                     ));
                 };
-                (workspace, None)
+                let source_ws = Workspace {
+                    path: located.path,
+                    project_id: None,
+                    worktree: None,
+                };
+                if let Some(slug) = &input.role
+                    && let Err(reason) = self
+                        .resolve_role_for_creation(
+                            slug,
+                            input.role_location,
+                            Some(&source_ws),
+                            input.backend.is_some(),
+                        )
+                        .await?
+                {
+                    return Ok(creation::PreparedCreation::Rejected(reason));
+                }
+                isolated_role_source = Some(source_ws);
+                let Some((workspace, worktree_pin)) =
+                    self.isolated_workspace(&path, operation, scope).await?
+                else {
+                    return Ok(creation::PreparedCreation::Rejected(
+                        Rejection::WorkspaceUnavailable,
+                    ));
+                };
+                (workspace, None, Some(worktree_pin))
             }
             WorkspaceSelection::Project { project_id, path } => {
                 let Some(prepared) = self.select_project(project_id, &path).await? else {
@@ -1140,7 +1198,7 @@ impl Owner {
                         Rejection::WorkspaceUnavailable,
                     ));
                 };
-                (prepared.workspace, Some(prepared.project))
+                (prepared.workspace, Some(prepared.project), None)
             }
             WorkspaceSelection::Directory { path } => {
                 let Some(prepared) = self.create_project_workspace(&path).await? else {
@@ -1148,7 +1206,7 @@ impl Owner {
                         Rejection::WorkspaceUnavailable,
                     ));
                 };
-                (prepared.workspace, Some(prepared.project))
+                (prepared.workspace, Some(prepared.project), None)
             }
             WorkspaceSelection::Session { session_id } => {
                 if !self.owns(&session_id) {
@@ -1178,6 +1236,19 @@ impl Owner {
                         Rejection::SessionUnavailable,
                     ));
                 }
+                // Hold shared worktree custody BEFORE validating the directory through session
+                // commit so concurrent storage cleanup cannot retire the checkout under B.
+                let worktree_pin =
+                    if let Some(binding) = session.configuration.workspace.worktree.as_ref() {
+                        Some(
+                            self.store
+                                .pin_worktree_shared(binding.id())
+                                .await
+                                .map_err(|_| "agent_worktree_unavailable")?,
+                        )
+                    } else {
+                        None
+                    };
                 if workspace::validate(
                     &self.workspace_roots,
                     &session.configuration.workspace,
@@ -1190,28 +1261,110 @@ impl Owner {
                         Rejection::WorkspaceUnavailable,
                     ));
                 }
-                (session.configuration.workspace, None)
+                (session.configuration.workspace, None, worktree_pin)
             }
         };
+        if let Some(execution) = managed {
+            let grant = execution.grant();
+            if tools.as_ref().is_none_or(|names| {
+                names.iter().any(|name| {
+                    !self.tools.contains(name)
+                        || grant
+                            .permissions
+                            .tools
+                            .as_ref()
+                            .is_some_and(|ceiling| !ceiling.contains(name))
+                })
+            }) {
+                return Err("agent_checkpoint_tools_unavailable".into());
+            }
+            let requested = self
+                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
+                .await?;
+            if !grant
+                .permissions
+                .sandbox
+                .contains(&requested)
+                .map_err(|error| error.to_string())?
+            {
+                return Err("agent_checkpoint_permissions_exceed_grant".into());
+            }
+        }
+        let mut role_backend = None;
+        let mut role_permissions = None;
+        let applied_role = if let Some(slug) = &input.role {
+            let role_ws = isolated_role_source.as_ref().unwrap_or(&selected);
+            match self
+                .resolve_role_for_creation(
+                    slug,
+                    input.role_location,
+                    Some(role_ws),
+                    input.backend.is_some(),
+                )
+                .await?
+            {
+                Ok(resolved) => {
+                    role_permissions = Some(resolved.permissions);
+                    role_backend = resolved.backend;
+                    Some(resolved.applied)
+                }
+                Err(reason) => return Ok(creation::PreparedCreation::Rejected(reason)),
+            }
+        } else {
+            None
+        };
+        let backend_from_role = input.backend.is_none() && role_backend.is_some();
+        let backend = if is_room {
+            None
+        } else if let Some(explicit) = input.backend {
+            Some(explicit)
+        } else if let Some(rb) = role_backend {
+            Some(rb)
+        } else if let Some(caller) = scope.identity.agent()
+            && !self.bot.is(&caller.session_id)
+        {
+            self.return_route(caller)
+                .await
+                .ok()
+                .map(|route| route.backend.preference())
+        } else {
+            self.use_bot_model(scope, None).await?
+        };
+        if let Some(backend) = &backend
+            && !self.backend_available(backend).await?
+        {
+            return Ok(creation::PreparedCreation::Rejected(if backend_from_role {
+                Rejection::RoleBackendUnavailable
+            } else {
+                Rejection::ToolsUnavailable
+            }));
+        }
+        // External agents run outside the Maka sandbox, so direct user-created sessions
+        // default to full access rather than the native chat sandbox mode. Cross-Root
+        // relays and agent-created child sessions keep their original ceiling.
+        let native_access = permissions.access;
+        if parent_session_id.is_none()
+            && managed.is_none()
+            && !matches!(purpose, creation::Purpose::CrossRoot { .. })
+            && backend.as_ref().is_some_and(is_external_backend)
+            && permissions.access != WorkspaceAccess::DangerFullAccess
+        {
+            permissions.access = WorkspaceAccess::DangerFullAccess;
+        }
+        if let Some(role_permissions) = role_permissions {
+            permissions.access = role_permissions.clip(permissions.access);
+        }
+        let native_effective =
+            role_permissions.map_or(native_access, |role| role.clip(native_access));
+        let native_access_before_external =
+            (permissions.access != native_effective).then_some(native_effective);
         if let Some(names) = &tools
             && names.iter().any(|name| !self.tools.contains(name))
         {
             // A ceiling containing only baseline tools never starts project servers.
-            let root = self
-                .store
-                .owned_root()
-                .map_err(|error| error.to_string())?
-                .canonical_path()
-                .to_path_buf();
-            let workspace = selected.clone();
-            let access = permissions.access;
-            let (sandbox, _) =
-                tokio::task::spawn_blocking(move || workspace::sandbox(&workspace, access, &root))
-                    .await
-                    .map_err(|error| error.to_string())??;
-            let floor = sandbox
-                .intersect(scope.sandbox_floor())
-                .map_err(|error| error.to_string())?;
+            let floor = self
+                .requested_workspace_sandbox(&selected, permissions.access, scope.sandbox_floor())
+                .await?;
             let catalog = self.mcp_projects.available(&selected, &floor).await?;
             if names
                 .iter()
@@ -1229,17 +1382,13 @@ impl Owner {
             project,
             scope,
             caller_fence,
+            worktree_pin,
             purpose,
-            applied_preset.as_ref().map(|p| presets::CreationFence {
-                scope: self.prefix.clone(),
-                id: p.id.clone(),
-                revision: p.revision,
-            }),
             move |binding| StoredSessionConfiguration {
                 incognito,
                 parent_session_id: parent_session_id.clone(),
                 backend: backend.clone(),
-                applied_preset: applied_preset.clone(),
+                applied_role: applied_role.clone(),
                 compaction_prompt: None,
                 collaboration_mode: CollaborationMode::Agent,
                 tools: tools.clone(),
@@ -1249,6 +1398,7 @@ impl Owner {
                 labels: input.labels.clone(),
                 workspace: binding,
                 permissions: permissions.clone(),
+                native_access_before_external,
                 boundary_revision: 0,
             },
         )
@@ -1365,6 +1515,9 @@ impl Owner {
                     })?;
             }
             if let Some(change) = input.permissions {
+                if change.settings.access != configuration.permissions.access {
+                    configuration.native_access_before_external = None;
+                }
                 configuration.permissions = change.settings;
             }
             Ok(())
@@ -1404,11 +1557,24 @@ impl Owner {
             basis.allowed_tools.as_deref(),
             editing,
         );
-        Ok(if basis.model.is_some() {
+        let mut excluded = Vec::new();
+        if basis.model.is_none() {
+            excluded.push(compaction::TOOL);
+        }
+        if basis.automatic_memory_epoch.is_none() {
+            excluded.extend(self.memory_extraction_tool_names());
+        }
+        Ok(if excluded.is_empty() {
             selected
         } else {
-            selected.excluding(&[compaction::TOOL])
+            selected.excluding(&excluded)
         })
+    }
+    fn memory_extraction_tool_names(&self) -> impl Iterator<Item = &str> {
+        self.tool_basis
+            .iter()
+            .filter(|tool| tool.requests_memory_extraction)
+            .map(crate::tools::SelectedTool::name)
     }
     fn select_catalog_tools(
         &self,
@@ -1443,6 +1609,30 @@ impl Owner {
         catalog.excluding(&excluded)
     }
 }
+pub(crate) fn is_external_selection(selection: &maka_agent_facts::executor::Selection) -> bool {
+    selection.executor == "external"
+        && selection
+            .settings
+            .runtime
+            .as_deref()
+            .is_some_and(|runtime| !runtime.is_empty())
+}
+
+pub(crate) fn is_external_backend(backend: &BackendPreference) -> bool {
+    matches!(
+        backend,
+        BackendPreference::Executor { selection } if is_external_selection(selection)
+    )
+}
+
+pub(crate) fn is_external_backend_spec(backend: &maka_agent_facts::durable::BackendSpec) -> bool {
+    matches!(
+        backend,
+        maka_agent_facts::durable::BackendSpec::Executor { selection, .. }
+            if is_external_selection(selection)
+    )
+}
+
 fn metadata_rejection(title: &str, labels: &[String]) -> Option<Rejection> {
     if title.trim().is_empty() || title.chars().any(char::is_control) {
         Some(Rejection::TitleInvalid)

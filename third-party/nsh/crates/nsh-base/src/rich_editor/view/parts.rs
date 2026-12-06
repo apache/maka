@@ -275,6 +275,18 @@ impl RichEditorClasses {
 }
 
 impl RichEditorStyles {
+    /// Whether the styles a block picks have typed styles (a Rust app's):
+    /// a node's, or the selected or focused node's.
+    pub(crate) fn blocks_typed(&self) -> bool {
+        [&self.selected_node, &self.focused_node]
+            .into_iter()
+            .any(|s| s.as_ref().is_some_and(|s| s.0.is_typed()))
+            || self
+                .nodes
+                .as_ref()
+                .is_some_and(|n| n.0.values().any(Style::is_typed))
+    }
+
     pub(crate) fn part(&self, part: Part) -> Option<&Style> {
         let style = match part {
             Part::Root => &self.root,

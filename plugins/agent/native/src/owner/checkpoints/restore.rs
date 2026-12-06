@@ -262,6 +262,7 @@ impl Owner {
                 let mut candidate = stored.configuration;
                 candidate.workspace = binding;
                 candidate.permissions = input.permissions;
+                candidate.native_access_before_external = None;
                 candidate.backend = Some(input.backend);
                 let current = owner.session(&session.id).await?;
                 candidate.boundary_revision = current

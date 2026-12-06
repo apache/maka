@@ -161,14 +161,19 @@ impl Owner {
     pub(super) async fn capture_behavior(
         &self,
         workspace: Option<&Workspace>,
+        role_workspace: Option<&Workspace>,
         snapshot: &RuntimePolicySnapshot,
         language: Language,
-        preset: Option<&maka_agent_api::preset::AppliedPreset>,
+        role: Option<&maka_agent_api::role::AppliedRole>,
+        advertise_roles: bool,
     ) -> Result<Option<SystemPrompt>, String> {
         let mut prompt = self
             .capture_base_behavior(workspace, snapshot, language)
             .await?;
-        if let Some(preset) = preset.filter(|p| !p.instruction.is_empty()) {
+        let mut append_section = |section: &str| {
+            if section.is_empty() {
+                return;
+            }
             let prompt = prompt.get_or_insert_with(|| {
                 let mut source = self.revision.clone();
                 source.kind = SourceKind::PromptSection;
@@ -178,13 +183,35 @@ impl Owner {
                     sources: vec![source],
                 }
             });
-            prompt
-                .text
-                .push_str(maka_agent_facts::i18n::assistant::session_role_heading(
+            prompt.text.push_str(section);
+        };
+        if let Some(role) = role
+            && (!role.instruction.is_empty() || !role.skills.is_empty())
+        {
+            let mut section = String::from(
+                maka_agent_facts::i18n::assistant::session_role_heading(language),
+            );
+            if !role.instruction.is_empty() {
+                section.push_str(&role.instruction);
+            }
+            if !role.skills.is_empty() {
+                section.push_str(maka_agent_facts::i18n::assistant::role_skills_heading(
                     language,
                 ));
-            prompt.text.push_str(&preset.instruction);
-            prompt.validate().map_err(|_| "agent_prompt_invalid")?;
+                section.push_str(&role.skills.join(", "));
+            }
+            append_section(&section);
+        }
+        if advertise_roles {
+            let available = self
+                .available_roles_for_prompt(role_workspace)
+                .await
+                .unwrap_or_default();
+            let roles_section = super::roles::format_available_roles_prompt(&available, language);
+            append_section(&roles_section);
+        }
+        if let Some(p) = &prompt {
+            p.validate().map_err(|_| "agent_prompt_invalid")?;
         }
         Ok(prompt)
     }

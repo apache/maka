@@ -12,7 +12,7 @@
 //! [`insert_mention`]).
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -103,6 +103,28 @@ fn is_space(c: char) -> bool {
 // The byte ranges of the trigger's matches in `text`, in order (the
 // expressions of Tiptap's `findSuggestionMatch`, scanned by hand where
 // they need a look-ahead).
+/// Triggers are few and fixed per editor, so their compiled expressions are
+/// kept per thread; this runs on every transaction (keystroke, caret move).
+fn cached_regex(pattern: &str) -> Option<Regex> {
+    thread_local! {
+        static CACHE: std::cell::RefCell<HashMap<String, Option<Regex>>> =
+            std::cell::RefCell::new(HashMap::new());
+    }
+    CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if let Some(re) = cache.get(pattern) {
+            return re.clone();
+        }
+        // Bound the cache in case an app builds triggers dynamically.
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let re = Regex::new(pattern).ok();
+        cache.insert(pattern.to_string(), re.clone());
+        re
+    })
+}
+
 fn matches_in(trigger: &SuggestionTrigger, text: &str) -> Vec<(usize, usize)> {
     let char = trigger.char.as_str();
     if char.is_empty() {
@@ -119,10 +141,8 @@ fn matches_in(trigger: &SuggestionTrigger, text: &str) -> Vec<(usize, usize)> {
                 .collect()
         };
         let prefix = if trigger.start_of_line { "^" } else { "" };
-        let Ok(re) = Regex::new(&format!(
-            r"(?m){prefix}{}[^\s{excluded}]*",
-            regex::escape(char)
-        )) else {
+        let pattern = format!(r"(?m){prefix}{}[^\s{excluded}]*", regex::escape(char));
+        let Some(re) = cached_regex(&pattern) else {
             return Vec::new();
         };
         return re.find_iter(text).map(|m| (m.start(), m.end())).collect();
@@ -835,6 +855,54 @@ mod tests {
         formats::{DocFormat, PlainTextFormat},
         model::{Schema, SchemaSpec},
     };
+
+    #[test]
+    fn matches_reuse_the_compiled_expression() {
+        let trigger = SuggestionTrigger {
+            char: "#".into(),
+            ..Default::default()
+        };
+        let text = "a #one b #two#x\n#three";
+        let first = matches_in(&trigger, text);
+        assert_eq!(first, vec![(2, 6), (9, 13), (13, 15), (16, 22)]);
+        assert_eq!(matches_in(&trigger, text), first);
+        let pattern = r"(?m)\#[^\s\#]*";
+        let a = cached_regex(pattern).unwrap();
+        let b = cached_regex(pattern).unwrap();
+        assert_eq!(a.as_str(), b.as_str());
+        let sol = SuggestionTrigger {
+            char: "/".into(),
+            start_of_line: true,
+            ..Default::default()
+        };
+        assert_eq!(matches_in(&sol, "/a x/b\n/c"), vec![(0, 2), (7, 9)]);
+    }
+
+    /// `cargo test -p nsh-base --release suggestion_match_bench -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn suggestion_match_bench() {
+        let triggers: Vec<SuggestionTrigger> = ["/", ":", "#"]
+            .iter()
+            .map(|c| SuggestionTrigger {
+                char: (*c).into(),
+                ..Default::default()
+            })
+            .collect();
+        let text = "hello world this is a paragraph with #tag and :emoji";
+        let n = 300;
+        let t = std::time::Instant::now();
+        for _ in 0..n {
+            for trigger in &triggers {
+                std::hint::black_box(matches_in(trigger, std::hint::black_box(text)));
+            }
+        }
+        let e = t.elapsed();
+        eprintln!(
+            "{n} transactions x 3 triggers: {e:?}, {:?}/transaction",
+            e / n
+        );
+    }
 
     fn schema() -> Schema {
         let mut spec: SchemaSpec = starter::schema_spec();

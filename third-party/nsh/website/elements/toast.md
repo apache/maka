@@ -22,6 +22,14 @@ The look and the content are the app's, and so is the convenience of showing a t
 own `toast(...)` on these, as the gallery does (`examples/gallery/toast.tsx`) and as GPUI Kit's notifications are
 built on `gpui-base`'s toasts.
 
+Place them as the device expects. With a pointer, toasts are cards in a bottom corner that come up from below and are
+swiped sideways. On a phone or tablet, show them as capsules across the width at the bottom of the safe area, just above
+the bottom toolbar (`placement="bottomCenter"`, the overlay at `bottom` with `safeArea().bottom` plus the toolbar's
+height): fully round ends, a light glass background with a soft shadow, the kind's icon and the title on the left and
+the action (an Undo) on the right. They rise in, the next one peeks behind the newest, and a swipe down dismisses one
+(`swipeDirection="down"`). The gallery and the
+demo on this page switch on `platform.desktop`.
+
 ```tsx tabs
 import { Overlay, signal, Text, safeArea } from "nsh";
 import { Toast, type ToastEntry, ToastManager, ToastStack } from "nsh/base";

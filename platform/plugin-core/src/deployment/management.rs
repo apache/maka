@@ -54,11 +54,24 @@ pub struct PackageUrlInstall {
     pub sha256: Option<String>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageEntries {
+    #[serde(default)]
+    pub host: bool,
+    #[serde(default)]
+    pub ui: bool,
+    #[serde(default)]
+    pub composition: bool,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PackageInstalled {
     pub source: DeploymentRef,
     pub package: PackageRef,
+    #[serde(default)]
+    pub entries: PackageEntries,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema)]
@@ -182,6 +195,8 @@ pub struct InstanceSetEnabled {
     pub expected_revision: u64,
     pub instance: InstanceId,
     pub enabled: bool,
+    #[serde(default)]
+    pub related: Vec<InstanceId>,
 }
 
 /// Committed desired source and available immutable packages, not runtime readiness.

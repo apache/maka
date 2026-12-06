@@ -20,6 +20,7 @@
 // Schemas and built-in contracts come from the actual Rust application ABI.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { compile } from 'json-schema-to-typescript';
 
@@ -154,12 +155,14 @@ const object = (properties) => ({
 const services = Object.fromEntries(
   [
     'agent',
+    'toolProvider',
     'settings',
     'settingsAuthentication',
     'settingsSetup',
     'deploymentManager',
     'terminal',
     'skillLibrary',
+    'notes',
     'workspaceComputer',
     'workspaceWeb',
   ].map((service) => [
@@ -257,7 +260,7 @@ for (const [url, source] of outputs) {
   const content = execFileSync(
     process.execPath,
     [
-      fileURLToPath(new URL('../../../node_modules/@biomejs/biome/bin/biome', import.meta.url)),
+      join(process.env.MAKA_JS_DEPS || root, 'node_modules/@biomejs/biome/bin/biome'),
       'format',
       '--stdin-file-path',
       fileURLToPath(url),

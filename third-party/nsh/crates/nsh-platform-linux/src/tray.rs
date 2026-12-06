@@ -10,7 +10,8 @@
 //!   order) at a few sizes, so no icon theme is needed. It loads through the
 //!   image pipeline, off the main thread: the item shows once it has. An
 //!   SVG is a template, as on macOS and Windows: painted white when the
-//!   system is dark, black when light (panels don't say their color).
+//!   system is dark, black when light (panels don't say their color), and
+//!   painted again when the portal's `color-scheme` changes.
 //! - A primary click is `Activate`: the app's `onClick`, or, without one,
 //!   `ItemIsMenu` asks the panel to open the menu instead. The menu's items
 //!   are chosen through `Event(id, "clicked")` and reported as the menu bar's
@@ -24,6 +25,13 @@
 //!   text without their colors: panels that show it (GNOME's AppIndicator
 //!   extension, Unity, MATE, Budgie) draw it right of the icon, whatever
 //!   `title_placement` says; the others show the icon alone.
+//! - In a Flatpak sandbox the item goes by the unique name of a session bus
+//!   connection of its own, not `org.kde.StatusNotifierItem-{pid}-{n}`: the
+//!   bus proxy lets an app own only names under its id, and the sandbox's
+//!   pid is the same small number in most apps, so such names collide.
+//!   Closing the connection takes the name off the bus, which is how hosts
+//!   learn the item is gone. The app still needs
+//!   `--talk-name=org.kde.StatusNotifierWatcher` to reach the watcher.
 
 use std::{cell::RefCell, rc::Weak, sync::Arc};
 
@@ -135,7 +143,9 @@ struct Shown {
     surface: Weak<Surface>,
     bus: gio::DBusConnection,
     registrations: Vec<gio::RegistrationId>,
-    owner: gio::OwnerId,
+    /// The well-known name owned for the item; `None` when it goes by `bus`'s
+    /// unique name ([`sandboxed`]), and `bus` is its own, closed with it.
+    owner: Option<gio::OwnerId>,
     /// Stops watching for the tray's watcher.
     unwatch: Box<dyn FnOnce()>,
     name: String,
@@ -147,6 +157,9 @@ struct Shown {
     click: u32,
     /// `IconPixmap`'s value: empty until the icon has loaded.
     pixmaps: Vec<(i32, i32, Vec<u8>)>,
+    /// The loaded icon before painting, per side, if it is a template: it
+    /// is painted again when the system's scheme changes.
+    templates: Vec<(u32, Vec<u8>)>,
     /// The menu, numbered: entry `n` is `entries[n - 1]`.
     entries: Vec<Entry>,
     revision: u32,
@@ -287,7 +300,12 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
             Some((revision, 0i32).to_variant()),
         );
     } else {
-        let bus = match gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE) {
+        let bus = if sandboxed() {
+            own_bus()
+        } else {
+            gio::bus_get_sync(gio::BusType::Session, gio::Cancellable::NONE)
+        };
+        let bus = match bus {
             Ok(bus) => bus,
             Err(e) => {
                 log::warn!("nsh: no session bus for the tray icon: {e}");
@@ -312,7 +330,27 @@ pub(crate) fn set(surface: &std::rc::Rc<Surface>, tray: Option<&Tray>) {
     load_icon(surface, tray, generation);
 }
 
-/// Registers the item and its menu on `bus` and owns its name.
+/// Whether the app runs in a Flatpak sandbox.
+fn sandboxed() -> bool {
+    std::path::Path::new("/.flatpak-info").exists()
+}
+
+/// A new connection to the session bus, not shared with the rest of the
+/// app: its unique name is the item's and leaves the bus when it closes.
+fn own_bus() -> Result<gio::DBusConnection, glib::Error> {
+    let address =
+        gio::dbus_address_get_for_bus_sync(gio::BusType::Session, gio::Cancellable::NONE)?;
+    gio::DBusConnection::for_address_sync(
+        &address,
+        gio::DBusConnectionFlags::AUTHENTICATION_CLIENT
+            | gio::DBusConnectionFlags::MESSAGE_BUS_CONNECTION,
+        None,
+        gio::Cancellable::NONE,
+    )
+}
+
+/// Registers the item and its menu on `bus` and owns its name (or, in a
+/// sandbox, goes by `bus`'s unique name).
 fn publish(
     bus: &gio::DBusConnection,
     surface: &std::rc::Rc<Surface>,
@@ -351,18 +389,25 @@ fn publish(
             }
         }
     }
-    // The name hosts know the item by; it disappears with the process.
-    let name = format!(
-        "org.kde.StatusNotifierItem-{}-{generation}",
-        std::process::id()
-    );
-    let owner = gio::bus_own_name_on_connection(
-        bus,
-        &name,
-        gio::BusNameOwnerFlags::NONE,
-        |_, _| {},
-        |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
-    );
+    // The name hosts know the item by; it disappears with the process (in a
+    // sandbox, with the connection).
+    let (name, owner) = match sandboxed().then(|| bus.unique_name()).flatten() {
+        Some(unique) => (unique.to_string(), None),
+        None => {
+            let name = format!(
+                "org.kde.StatusNotifierItem-{}-{generation}",
+                std::process::id()
+            );
+            let owner = gio::bus_own_name_on_connection(
+                bus,
+                &name,
+                gio::BusNameOwnerFlags::NONE,
+                |_, _| {},
+                |_, name| log::warn!("nsh: lost the tray icon's bus name {name}"),
+            );
+            (name, Some(owner))
+        }
+    };
     // Registers with every watcher that appears, the one there now first.
     let watched = name.clone();
     let watcher = gio::bus_watch_name_on_connection(
@@ -393,6 +438,7 @@ fn publish(
         label: label(tray),
         click: tray.click,
         pixmaps: Vec::new(),
+        templates: Vec::new(),
         entries,
         revision: 1,
         generation,
@@ -449,7 +495,14 @@ fn remove() {
     }
     (shown.unwatch)();
     // Hosts drop an item whose name leaves the bus.
-    gio::bus_unown_name(shown.owner);
+    match shown.owner {
+        Some(owner) => gio::bus_unown_name(owner),
+        None => shown.bus.close(gio::Cancellable::NONE, |result| {
+            if let Err(e) = result {
+                log::warn!("nsh: cannot close the tray icon's bus connection: {e}");
+            }
+        }),
+    }
     let _ = shown.name;
 }
 
@@ -471,17 +524,28 @@ fn load_icon(surface: &std::rc::Rc<Surface>, tray: &Tray, generation: u64) {
                 }
             };
             let mut loaded = loaded.borrow_mut();
-            loaded.push(pixmap(&texture, template, side));
+            loaded.push((side, template, canvas(&texture, side)));
             if loaded.len() < SIDES.len() {
                 return;
             }
-            let mut pixmaps = std::mem::take(&mut *loaded);
-            pixmaps.sort_by_key(|p| p.0);
+            let mut canvases = std::mem::take(&mut *loaded);
+            canvases.sort_by_key(|c| c.0);
+            let dark = crate::system::system_dark();
+            let pixmaps = canvases
+                .iter()
+                .map(|(side, template, square)| pixmap(square, dark, *template, *side))
+                .collect();
+            let templates = canvases
+                .into_iter()
+                .filter(|(_, template, _)| *template)
+                .map(|(side, _, square)| (side, square))
+                .collect();
             let current = TRAY.with(|t| {
                 let mut t = t.borrow_mut();
                 match t.as_mut() {
                     Some(shown) if shown.generation == generation => {
                         shown.pixmaps = pixmaps;
+                        shown.templates = templates;
                         true
                     }
                     _ => false,
@@ -494,10 +558,33 @@ fn load_icon(surface: &std::rc::Rc<Surface>, tray: &Tray, generation: u64) {
     }
 }
 
-/// `texture` as an `IconPixmap` entry of `side` × `side` pixels (the
-/// image fitted and centered, as menu icons are): ARGB32, unpremultiplied,
-/// in network byte order.
-fn pixmap(texture: &gdk::Texture, template: bool, side: u32) -> (i32, i32, Vec<u8>) {
+/// The system's scheme changed: a template icon is painted again, in the
+/// new color, from the pixels it loaded with (a bitmap keeps its colors).
+pub(crate) fn scheme_changed() {
+    let dark = crate::system::system_dark();
+    let repainted = TRAY.with(|t| {
+        let mut t = t.borrow_mut();
+        let Some(shown) = t.as_mut() else {
+            return false;
+        };
+        if shown.templates.is_empty() {
+            return false;
+        }
+        shown.pixmaps = shown
+            .templates
+            .iter()
+            .map(|(side, square)| pixmap(square, dark, true, *side))
+            .collect();
+        true
+    });
+    if repainted {
+        emit(ITEM_PATH, ITEM_INTERFACE, "NewIcon", None);
+    }
+}
+
+/// `texture` fitted and centered in `side` × `side` pixels, as menu icons
+/// are: BGRA, premultiplied.
+fn canvas(texture: &gdk::Texture, side: u32) -> Vec<u8> {
     let mut downloader = gdk::TextureDownloader::new(texture);
     downloader.set_format(gdk::MemoryFormat::B8g8r8a8Premultiplied);
     let (bytes, stride) = downloader.download_bytes();
@@ -506,10 +593,15 @@ fn pixmap(texture: &gdk::Texture, template: bool, side: u32) -> (i32, i32, Vec<u
     for y in 0..height {
         packed.extend_from_slice(&bytes[y * stride..y * stride + width * 4]);
     }
-    let mut square =
-        nsh_core::desktop::menu_icon::canvas(&packed, width as u32, height as u32, side);
+    nsh_core::desktop::menu_icon::canvas(&packed, width as u32, height as u32, side)
+}
+
+/// A [`canvas`] as an `IconPixmap` entry: a template painted white when
+/// `dark`, black when not; ARGB32, unpremultiplied, in network byte order.
+fn pixmap(square: &[u8], dark: bool, template: bool, side: u32) -> (i32, i32, Vec<u8>) {
+    let mut square = square.to_vec();
     if template {
-        let color = if crate::system::system_dark() {
+        let color = if dark {
             nsh_core::Color::rgba(255, 255, 255, 255)
         } else {
             nsh_core::Color::rgba(0, 0, 0, 255)
@@ -907,10 +999,11 @@ mod template_tests {
 
     #[test]
     fn template_is_painted_bitmap_kept() {
-        let painted = pixmap(&red(), true, 1).2;
-        let expected = if crate::system::system_dark() { 255 } else { 0 };
-        assert_eq!(painted, vec![255, expected, expected, expected]);
-        assert_eq!(pixmap(&red(), false, 1).2, vec![255, 255, 0, 0]);
+        let square = canvas(&red(), 1);
+        assert_eq!(pixmap(&square, true, true, 1).2, vec![255, 255, 255, 255]);
+        assert_eq!(pixmap(&square, false, true, 1).2, vec![255, 0, 0, 0]);
+        assert_eq!(pixmap(&square, true, false, 1).2, vec![255, 255, 0, 0]);
+        assert_eq!(pixmap(&square, false, false, 1).2, vec![255, 255, 0, 0]);
     }
 
     #[test]

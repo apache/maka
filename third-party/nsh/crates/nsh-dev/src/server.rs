@@ -55,6 +55,13 @@ pub enum ClientEvent {
         /// Device name from the client's hello.
         device: String,
     },
+    /// The developer chose to reload a host that offered it after a change
+    /// to the app's Rust code ([`DevServer::restart_ready`]): start the
+    /// session again.
+    Reload {
+        /// Device name from the client's hello.
+        device: String,
+    },
     /// A log line from a host.
     Log(ClientLog),
     /// The mount items of a batch a traced test session's app applied, a
@@ -124,6 +131,9 @@ enum Event {
     /// The app is the host's own Rust root ([`DevServer::publish_root`]).
     Root,
     Building,
+    /// The app's Rust code changed and its hosts are built anew
+    /// ([`DevServer::restart_ready`]); not kept as the latest state.
+    RestartReady,
     Failed(Arc<str>),
     Patch(Arc<Patch>),
     Bundle(Arc<Bundle>),
@@ -157,6 +167,12 @@ struct Shared {
     session: u64,
     /// Hosts connected now.
     clients: AtomicUsize,
+    /// Of them, those that ask before reloading ([`ClientMessage::Hello`]'s
+    /// `reload_prompt`, outside a test session).
+    prompting: AtomicUsize,
+    /// A restart waits for a host's [`ClientMessage::Reload`]
+    /// ([`DevServer::restart_ready`]): hosts that connect hear it too.
+    restart_ready: AtomicBool,
     on_event: Box<dyn Fn(ClientEvent) + Send + Sync>,
     /// A test session ([`DevServer::test_session`]).
     test: AtomicBool,
@@ -241,6 +257,8 @@ impl DevServer {
             clients: AtomicUsize::new(0),
             on_event: Box::new(on_event),
             test: AtomicBool::new(false),
+            prompting: AtomicUsize::new(0),
+            restart_ready: AtomicBool::new(false),
             attach_token: Mutex::new(None),
             hosts: Mutex::default(),
             steps: Mutex::default(),
@@ -397,6 +415,21 @@ impl DevServer {
     /// off the server's threads.
     pub fn step(&self, step: TestStep, timeout: Duration) -> Result<serde_json::Value, String> {
         take_step(&self.shared, None, step, timeout)
+    }
+
+    /// How many connected hosts ask before reloading: a change to the
+    /// app's Rust code waits for one of them ([`DevServer::restart_ready`])
+    /// when there are any.
+    pub fn prompting_clients(&self) -> usize {
+        self.shared.prompting.load(Ordering::Relaxed)
+    }
+
+    /// The app's Rust code changed and its hosts are built anew: hosts that
+    /// ask before reloading offer it, and the one the developer reloads
+    /// reports [`ClientEvent::Reload`]. Their apps keep running meanwhile.
+    pub fn restart_ready(&self) {
+        self.shared.restart_ready.store(true, Ordering::Relaxed);
+        let _ = self.shared.events.send(Event::RestartReady);
     }
 
     /// Announces that a rebuild started.
@@ -872,6 +905,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         tests,
         attach,
         running,
+        reload_prompt,
     } = serde_json::from_str(&text)?
     else {
         return Err("expected hello".into());
@@ -911,6 +945,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         ui_sets,
         format,
         refused: None,
+        prompts: reload_prompt && !test,
     };
 
     // Subscribe before reading the latest state so no event is missed.
@@ -934,6 +969,7 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
         host.platform,
         build,
         takes_steps.then(|| step_tx.clone()),
+        host.prompts,
     );
     if testing {
         // Before the first bundle: what the app starts with.
@@ -965,6 +1001,9 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
     }
     if let Some(event) = latest {
         send_event(&mut socket, &shared, &mut host, &event).await?;
+    }
+    if shared.restart_ready.load(Ordering::Relaxed) {
+        send_event(&mut socket, &shared, &mut host, &Event::RestartReady).await?;
     }
     loop {
         tokio::select! {
@@ -1010,6 +1049,9 @@ async fn serve_client(mut socket: WebSocket, shared: Arc<Shared>) -> Result<(), 
                     }
                     Ok(ClientMessage::Trace { items }) => {
                         (shared.on_event)(ClientEvent::Trace { items });
+                    }
+                    Ok(ClientMessage::Reload) if host.prompts => {
+                        (shared.on_event)(ClientEvent::Reload { device: device.clone() });
                     }
                     Ok(ClientMessage::FetchCancel { id }) => {
                         let cancel = fetches.lock().expect("fetches lock").remove(&id);
@@ -1064,6 +1106,8 @@ struct Host {
     format: BundleFormat,
     /// What it was last told it lacks, while it gets no bundles.
     refused: Option<Vec<String>>,
+    /// It asks before reloading ([`ClientMessage::Hello`]'s `reload_prompt`).
+    prompts: bool,
 }
 
 impl Host {
@@ -1118,6 +1162,7 @@ struct Connection<'a> {
     shared: &'a Shared,
     device: &'a str,
     id: u64,
+    prompts: bool,
 }
 
 impl<'a> Connection<'a> {
@@ -1127,6 +1172,7 @@ impl<'a> Connection<'a> {
         platform: Option<HostPlatform>,
         build: Option<u64>,
         steps: Option<tokio::sync::mpsc::UnboundedSender<ServerMessage>>,
+        prompts: bool,
     ) -> Self {
         let id = shared.next_connection.fetch_add(1, Ordering::Relaxed);
         shared
@@ -1140,11 +1186,19 @@ impl<'a> Connection<'a> {
                 steps,
             });
         shared.clients.fetch_add(1, Ordering::Relaxed);
+        if prompts {
+            shared.prompting.fetch_add(1, Ordering::Relaxed);
+        }
         (shared.on_event)(ClientEvent::Connected {
             device: device.to_owned(),
             build,
         });
-        Connection { shared, device, id }
+        Connection {
+            shared,
+            device,
+            id,
+            prompts,
+        }
     }
 }
 
@@ -1162,6 +1216,9 @@ impl Drop for Connection<'_> {
             .expect("steps lock")
             .retain(|_, (connection, _)| *connection != self.id);
         self.shared.clients.fetch_sub(1, Ordering::Relaxed);
+        if self.prompts {
+            self.shared.prompting.fetch_sub(1, Ordering::Relaxed);
+        }
         (self.shared.on_event)(ClientEvent::Disconnected {
             device: self.device.to_owned(),
         });
@@ -1332,6 +1389,8 @@ async fn send_event(
     match event {
         Event::Root => send(socket, &ServerMessage::Root).await,
         Event::Building => send(socket, &ServerMessage::Building).await,
+        Event::RestartReady if host.prompts => send(socket, &ServerMessage::RestartReady).await,
+        Event::RestartReady => Ok(()),
         // It cannot run the last good build either: it keeps showing why.
         Event::Failed(_) if host.refused.is_some() => Ok(()),
         Event::Failed(message) => {

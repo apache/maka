@@ -19,7 +19,6 @@
 
 import { openUrl, platform, Text, View, type JSX } from 'nsh';
 import { MirrorBrowser as Browser } from '../../../../plugins/shared/MirrorBrowser';
-import { ServerEnrollmentForm } from '../../../../plugins/shared/ServerEnrollmentForm';
 import { formatCompactTime, type ServerUiTheme } from '../../../../plugins/shared/makaServer';
 import {
   C,
@@ -36,9 +35,8 @@ import {
 import { Icon } from './Icon';
 import { tr } from './locale';
 import { MarkdownBody } from './MarkdownBody';
-import { DialogFooter, DialogHeader, ModalDialog } from './ModalDialog';
 import { InteractionAction } from './InteractionComposer';
-import { enrollServer, readMirror } from './rootClient';
+import { readMirror } from './rootClient';
 import type { RootInfo, ScopedSessionRef } from './scopedRoots';
 import { errorText, renderText } from './text';
 
@@ -175,47 +173,5 @@ export function MirrorBrowser(props: {
         })}
       />
     </If>
-  );
-}
-
-export function MakaServerDialog(props: { close(): void; joined(): Promise<void> }) {
-  return (
-    <ModalDialog size="form" onCancel={props.close}>
-      <DialogHeader title={tr('Maka Server')} />
-      <ServerEnrollmentForm
-        theme={desktopServerTheme}
-        deviceName="Maka Workbench"
-        formatError={(cause) => renderText(errorText(cause, 'Could not join Maka Server.'))}
-        labels={() => ({
-          link: tr('Paste invitation link'),
-          manual: tr('Manual setup'),
-          invalidLink: tr('Enter a valid Maka Server invitation link.'),
-          url: tr('Maka Server URL'),
-          invite: tr('Server invite token'),
-          pin: tr('Certificate SHA-256 (optional)'),
-          fingerprint: tr('Certificate fingerprint'),
-          join: tr('Join Maka Server'),
-          joining: tr('Connecting…'),
-          joinFailed: tr('Could not join Maka Server.'),
-        })}
-        enroll={async (input) => {
-          await enrollServer(input);
-          await props.joined();
-          props.close();
-        }}
-        renderActions={(action) => (
-          <DialogFooter>
-            <InteractionAction label={tr('Cancel')} disabled={action.busy} onPress={props.close} />
-            <InteractionAction
-              label={action.label}
-              accessibilityLabel={action.accessibilityLabel}
-              primary
-              disabled={action.disabled}
-              onPress={action.submit}
-            />
-          </DialogFooter>
-        )}
-      />
-    </ModalDialog>
   );
 }

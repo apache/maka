@@ -2,7 +2,10 @@
 //! properties several utilities build together (transforms, box shadows
 //! and rings, gradients, filters, transitions).
 
-use std::sync::Arc;
+use std::{
+    borrow::Cow,
+    sync::{Arc, OnceLock},
+};
 
 use rustc_hash::FxHashMap;
 
@@ -863,8 +866,14 @@ impl Parts {
 // --- Values -----------------------------------------------------------------
 
 /// `[...]` contents with `_` as spaces (`\_` stays an underscore).
-fn arbitrary(v: &str) -> Option<String> {
+fn arbitrary(v: &str) -> Option<Cow<'_, str>> {
     let inner = v.strip_prefix('[')?.strip_suffix(']')?;
+    if inner.is_empty() {
+        return None;
+    }
+    if !inner.contains('_') {
+        return Some(Cow::Borrowed(inner));
+    }
     let mut out = String::with_capacity(inner.len());
     let mut chars = inner.chars().peekable();
     while let Some(c) = chars.next() {
@@ -877,7 +886,7 @@ fn arbitrary(v: &str) -> Option<String> {
             c => out.push(c),
         }
     }
-    (!out.is_empty()).then_some(out)
+    Some(Cow::Owned(out))
 }
 
 /// An arbitrary value without a type hint (`[length:2px]` -> `2px`).
@@ -954,11 +963,11 @@ fn length_value(theme: &Theme, v: &str, neg: bool, auto: bool) -> Option<Length>
         v if v.contains('/') && !v.starts_with('[') => percentage(sign * fraction(v)?).into(),
         v => {
             let a = arbitrary(v)?;
-            let a = arbitrary_hinted(&a, "length").unwrap_or(&a).to_string();
+            let a = arbitrary_hinted(&a, "length").unwrap_or(&a);
             let length = if let Some(percent) = a.strip_suffix('%') {
                 crate::geometry::percentage(css::number(percent)? / 100.0).into()
             } else {
-                px(class_length(theme, &a)?).into()
+                px(class_length(theme, a)?).into()
             };
             match length {
                 DefiniteLength::Absolute(l) => px(sign * l.to_points(REM_SIZE).0).into(),
@@ -1033,8 +1042,8 @@ fn color_value(theme: &Theme, v: &str) -> Option<(Color, bool)> {
     };
     let (color, own_alpha) = if base.starts_with('[') {
         let a = arbitrary(base)?;
-        let a = arbitrary_hinted(&a, "color").unwrap_or(&a).to_string();
-        let c = css::color(&a)?;
+        let a = arbitrary_hinted(&a, "color").unwrap_or(&a);
+        let c = css::color(a)?;
         (c, (c.0 & 0xff) != 0xff)
     } else {
         (theme.color(base)?, false)
@@ -1277,16 +1286,23 @@ pub(crate) fn parse(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
         None => (false, utility),
     };
     // The longest matching prefix decides (`inset-x-` before `inset-`).
-    for &(prefix, handler) in PREFIXES {
-        if neg && !NEGATIVE.contains(&prefix) {
-            continue;
-        }
-        if let Some(value) = u.strip_prefix(prefix)
-            && let Some(value) = value.strip_prefix('-')
-            && !value.is_empty()
-            && let Some(d) = handler(theme, value, neg)
-        {
-            return valid(d);
+    // A matching one-byte prefix is always followed by `-`; longer ones
+    // determine the second byte, so entries outside this bucket cannot match.
+    if u.len() >= 3
+        && let Some(candidates) =
+            prefix_buckets().get(&prefix_key(u.as_bytes()[0], u.as_bytes()[1]))
+    {
+        for &(prefix, handler) in candidates {
+            if neg && !NEGATIVE.contains(&prefix) {
+                continue;
+            }
+            if let Some(value) = u.strip_prefix(prefix)
+                && let Some(value) = value.strip_prefix('-')
+                && !value.is_empty()
+                && let Some(d) = handler(theme, value, neg)
+            {
+                return valid(d);
+            }
         }
     }
     // Bare forms that also take a value (`shadow`, `ring`, `border`, ...).
@@ -1416,6 +1432,33 @@ fn rem_lengths(value: &str, rem: f32) -> String {
 
 type Handler = fn(&Theme, &str, bool) -> Option<Vec<Decl>>;
 
+type PrefixBuckets = FxHashMap<u16, Vec<(&'static str, Handler)>>;
+
+static PREFIX_BUCKETS: OnceLock<PrefixBuckets> = OnceLock::new();
+
+fn prefix_key(first: u8, second: u8) -> u16 {
+    u16::from(first) << 8 | u16::from(second)
+}
+
+/// The prefix table by its first two significant bytes. A one-byte prefix's
+/// significant second byte is the `-` after it, which parsing requires;
+/// a longer prefix's is its own. Entries keep their order in [`PREFIXES`],
+/// so overlapping prefixes resolve exactly as the table's linear scan did.
+fn prefix_buckets() -> &'static PrefixBuckets {
+    PREFIX_BUCKETS.get_or_init(|| {
+        let mut buckets = PrefixBuckets::default();
+        for &(prefix, handler) in PREFIXES {
+            let bytes = prefix.as_bytes();
+            let second = if bytes.len() == 1 { b'-' } else { bytes[1] };
+            buckets
+                .entry(prefix_key(bytes[0], second))
+                .or_default()
+                .push((prefix, handler));
+        }
+        buckets
+    })
+}
+
 /// The prefixes Tailwind CSS has a negative form of (`-mt-2`); a leading
 /// `-` on any other is no class.
 static NEGATIVE: &[&str] = &[
@@ -1449,6 +1492,7 @@ static NEGATIVE: &[&str] = &[
     "col",
     "row",
     "tracking",
+    "indent",
     "underline-offset",
     "outline-offset",
     "bg-linear",
@@ -1854,7 +1898,8 @@ fn keyword(u: &str) -> Option<Vec<Decl>> {
             TransitionProps::COLORS
                 | TransitionProps::OPACITY
                 | TransitionProps::SHADOW
-                | TransitionProps::TRANSFORM,
+                | TransitionProps::TRANSFORM
+                | TransitionProps::FILTER,
         )),
         "transition-all" => Decl::Part(Part::TransitionProps(TransitionProps::ALL)),
         "transition-colors" => Decl::Part(Part::TransitionProps(TransitionProps::COLORS)),
@@ -2294,6 +2339,21 @@ static PREFIXES: &[(&str, Handler)] = &[
         ))
     }),
     ("leading", |t, v, _| one(line_height(t, v)?)),
+    ("indent", |t, v, n| {
+        // A negative `textIndent` hangs the first line into the margin,
+        // which no engine here does the same way on every platform, so
+        // `-indent-*` is no class (`indent-[-4px]` sets a negative value
+        // the engines lay out as 0).
+        if n {
+            return None;
+        }
+        // `indent-[2em]` stays relative to the font size, as `textIndent`
+        // takes it; Tailwind's spacing steps are points.
+        if let Some(a) = arbitrary(v) {
+            return one(arb(K::TextIndent, &a)?);
+        }
+        one(spacing(K::TextIndent, t, v, false, false)?)
+    }),
     ("line-clamp", |_, v, _| one(clamp(int(v)? as u32))),
     ("decoration", |t, v, _| {
         if let Some(n) = int(v) {
@@ -2740,10 +2800,11 @@ static PREFIXES: &[(&str, Handler)] = &[
         part(Part::Ease(e))
     }),
     ("cursor", |_, v, _| {
-        let name = arbitrary(v).unwrap_or_else(|| v.to_string());
+        let name = arbitrary(v);
+        let name = name.as_deref().unwrap_or(v);
         one(Decl::Set(
             K::Cursor,
-            PropertyValue::Cursor(crate::effects::Cursor::parse(&name)?),
+            PropertyValue::Cursor(crate::effects::Cursor::parse(name)?),
         ))
     }),
     // Images.
@@ -3130,5 +3191,79 @@ fn preset(keyframes: Keyframes) -> KeyframeAnimation {
             iterations: None,
             frame_rate: None,
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The linear prefix scan the bucketed dispatch replaces.
+    fn reference(theme: &Theme, utility: &str) -> Option<Vec<Decl>> {
+        if theme.rem != REM_SIZE.0 && utility.contains('[') && utility.contains("rem") {
+            let normalized = rem_lengths(utility, theme.rem);
+            if normalized != utility {
+                return reference(theme, &normalized);
+            }
+        }
+        if let Some(d) = keyword(utility) {
+            return Some(d);
+        }
+        let (neg, u) = match utility.strip_prefix('-') {
+            Some(u) => (true, u),
+            None => (false, utility),
+        };
+        for &(prefix, handler) in PREFIXES {
+            if neg && !NEGATIVE.contains(&prefix) {
+                continue;
+            }
+            if let Some(value) = u.strip_prefix(prefix)
+                && let Some(value) = value.strip_prefix('-')
+                && !value.is_empty()
+                && let Some(d) = handler(theme, value, neg)
+            {
+                return valid(d);
+            }
+        }
+        bare(theme, u, neg)
+    }
+
+    #[test]
+    fn bucketed_prefixes_match_the_linear_scan() {
+        let theme = Theme::default();
+        let mut cases = Vec::new();
+        for &(prefix, _) in PREFIXES {
+            cases.push(prefix.to_string());
+            for value in ["4", "[4px]", "red-500", "x"] {
+                cases.push(format!("{prefix}-{value}"));
+                cases.push(format!("-{prefix}-{value}"));
+            }
+        }
+        cases.extend(
+            [
+                "inset-x-4",
+                "inset-ring-2",
+                "border-x-2",
+                "border-x-red-500",
+                "rounded-tl-lg",
+                "outline-offset-2",
+                "ring-offset-2",
+                "bg-linear-45",
+                "text-shadow-md",
+                "row-span-2",
+                "col-start-2",
+                "scale-x-50",
+                "translate-x-4",
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
+        for utility in cases {
+            assert_eq!(
+                parse(&theme, &utility),
+                reference(&theme, &utility),
+                "{utility}"
+            );
+        }
     }
 }

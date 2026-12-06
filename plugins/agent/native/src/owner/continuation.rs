@@ -204,7 +204,7 @@ impl Owner {
                 &session_id,
                 Some(preference),
                 operation.fingerprint.clone(),
-                crate::owner::send::PinCapture::NewRun,
+                crate::owner::send::PinCapture::Continuation,
                 parent,
             )
             .await?;
@@ -257,6 +257,7 @@ impl Owner {
                 original_cleanup: Default::default(),
                 conversation: Default::default(),
                 replay_cache: Default::default(),
+                handoffs: self.prompt_handoffs.clone(),
                 preview,
             });
             original_model

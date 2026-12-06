@@ -53,11 +53,13 @@ import {
   View,
   type JSX,
 } from 'nsh';
-import { Button } from 'nsh/base';
 import { tr } from '../locale';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
 import {
+  Button,
+  actionActiveStyle,
   actionFocusStyle,
+  actionHoverStyle,
   C,
   captionTextStyle,
   controlFocusStyle,
@@ -544,7 +546,6 @@ export function SpecRenderer(props: {
                 accessibilityLabel={pendingConfirm()!.resolved.confirm!.cancelLabel ?? tr('Cancel')}
                 onPress={() => pendingConfirm.set(null)}
                 style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-                hoverStyle={controlHoverStyle()}
                 focusStyle={controlFocusStyle()}
               >
                 <Text style={{ ...captionTextStyle, color: C.text }}>
@@ -568,7 +569,12 @@ export function SpecRenderer(props: {
                 hoverStyle={
                   pendingConfirm()!.resolved.confirm!.variant === 'danger'
                     ? { opacity: 0.9 }
-                    : { backgroundColor: C.actionHover }
+                    : actionHoverStyle()
+                }
+                activeStyle={
+                  pendingConfirm()!.resolved.confirm!.variant === 'danger'
+                    ? { opacity: 0.8 }
+                    : actionActiveStyle()
                 }
                 focusStyle={
                   pendingConfirm()!.resolved.confirm!.variant === 'danger'

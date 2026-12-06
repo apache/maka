@@ -47,5 +47,54 @@
     },
     "cjk": false
   },
+  "lists": {
+    "conjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} e {1}", "pair": "{0} e {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} e {1}", "pair": "{0} e {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} e {1}", "pair": "{0} e {1}"}
+    },
+    "disjunction": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} o {1}", "pair": "{0} o {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} o {1}", "pair": "{0} o {1}"},
+      "narrow": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} o {1}", "pair": "{0} o {1}"}
+    },
+    "unit": {
+      "long": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} e {1}", "pair": "{0} e {1}"},
+      "short": {"start": "{0}, {1}", "middle": "{0}, {1}", "end": "{0} e {1}", "pair": "{0} e {1}"},
+      "narrow": {"start": "{0} {1}", "middle": "{0} {1}", "end": "{0} {1}", "pair": "{0} {1}"}
+    }
+  },
+  "relative": {
+    "long": {
+      "second": {"past": {"one": "{0} secondo fa", "other": "{0} secondi fa"}, "future": {"one": "tra {0} secondo", "other": "tra {0} secondi"}, "relative": {"0": "ora"}},
+      "minute": {"past": {"one": "{0} minuto fa", "other": "{0} minuti fa"}, "future": {"one": "tra {0} minuto", "other": "tra {0} minuti"}, "relative": {"0": "questo minuto"}},
+      "hour": {"past": {"one": "{0} ora fa", "other": "{0} ore fa"}, "future": {"one": "tra {0} ora", "other": "tra {0} ore"}, "relative": {"0": "quest’ora"}},
+      "day": {"past": {"one": "{0} giorno fa", "other": "{0} giorni fa"}, "future": {"one": "tra {0} giorno", "other": "tra {0} giorni"}, "relative": {"0": "oggi", "1": "domani", "2": "dopodomani", "-2": "l’altro ieri", "-1": "ieri"}},
+      "week": {"past": {"one": "{0} settimana fa", "other": "{0} settimane fa"}, "future": {"one": "tra {0} settimana", "other": "tra {0} settimane"}, "relative": {"0": "questa settimana", "1": "settimana prossima", "-1": "settimana scorsa"}},
+      "month": {"past": {"one": "{0} mese fa", "other": "{0} mesi fa"}, "future": {"one": "tra {0} mese", "other": "tra {0} mesi"}, "relative": {"0": "questo mese", "1": "mese prossimo", "-1": "mese scorso"}},
+      "quarter": {"past": {"one": "{0} trimestre fa", "other": "{0} trimestri fa"}, "future": {"one": "tra {0} trimestre", "other": "tra {0} trimestri"}, "relative": {"0": "questo trimestre", "1": "trimestre prossimo", "-1": "trimestre scorso"}},
+      "year": {"past": {"one": "{0} anno fa", "other": "{0} anni fa"}, "future": {"one": "tra {0} anno", "other": "tra {0} anni"}, "relative": {"0": "quest’anno", "1": "anno prossimo", "-1": "anno scorso"}}
+    },
+    "short": {
+      "second": {"past": {"other": "{0} sec. fa"}, "future": {"other": "tra {0} sec."}, "relative": {"0": "ora"}},
+      "minute": {"past": {"other": "{0} min fa"}, "future": {"other": "tra {0} min"}, "relative": {"0": "questo minuto"}},
+      "hour": {"past": {"other": "{0} h fa"}, "future": {"other": "tra {0} h"}, "relative": {"0": "quest’ora"}},
+      "day": {"past": {"one": "{0} g fa", "other": "{0} gg fa"}, "future": {"one": "tra {0} g", "other": "tra {0} gg"}, "relative": {"0": "oggi", "1": "domani", "2": "dopodomani", "-2": "l’altro ieri", "-1": "ieri"}},
+      "week": {"past": {"other": "{0} sett. fa"}, "future": {"other": "tra {0} sett."}, "relative": {"0": "questa sett.", "1": "sett. prossima", "-1": "sett. scorsa"}},
+      "month": {"past": {"one": "{0} mese fa", "other": "{0} mesi fa"}, "future": {"one": "tra {0} mese", "other": "tra {0} mesi"}, "relative": {"0": "questo mese", "1": "mese prossimo", "-1": "mese scorso"}},
+      "quarter": {"past": {"other": "{0} trim. fa"}, "future": {"other": "tra {0} trim."}, "relative": {"0": "questo trim.", "1": "trim. prossimo", "-1": "trim. scorso"}},
+      "year": {"past": {"one": "{0} anno fa", "other": "{0} anni fa"}, "future": {"one": "tra {0} anno", "other": "tra {0} anni"}, "relative": {"0": "quest’anno", "1": "anno prossimo", "-1": "anno scorso"}}
+    },
+    "narrow": {
+      "second": {"past": {"other": "{0} s fa"}, "future": {"other": "tra {0} s"}, "relative": {"0": "ora"}},
+      "minute": {"past": {"other": "{0} min fa"}, "future": {"other": "tra {0} min"}, "relative": {"0": "questo minuto"}},
+      "hour": {"past": {"other": "{0} h fa"}, "future": {"other": "tra {0} h"}, "relative": {"0": "quest’ora"}},
+      "day": {"past": {"one": "{0} g fa", "other": "{0} gg fa"}, "future": {"one": "tra {0} g", "other": "tra {0} gg"}, "relative": {"0": "oggi", "1": "domani", "2": "dopodomani", "-2": "l’altro ieri", "-1": "ieri"}},
+      "week": {"past": {"other": "{0} sett. fa"}, "future": {"other": "tra {0} sett."}, "relative": {"0": "questa sett.", "1": "sett. prossima", "-1": "sett. scorsa"}},
+      "month": {"past": {"one": "{0} mese fa", "other": "{0} mesi fa"}, "future": {"one": "tra {0} mese", "other": "tra {0} mesi"}, "relative": {"0": "questo mese", "1": "mese prossimo", "-1": "mese scorso"}},
+      "quarter": {"past": {"other": "{0} trim. fa"}, "future": {"other": "tra {0} trim."}, "relative": {"0": "questo trim.", "1": "trim. prossimo", "-1": "trim. scorso"}},
+      "year": {"past": {"one": "{0} anno fa", "other": "{0} anni fa"}, "future": {"one": "tra {0} anno", "other": "tra {0} anni"}, "relative": {"0": "quest’anno", "1": "anno prossimo", "-1": "anno scorso"}}
+    }
+  },
   "regions": {"CH": {"numbers": {"group": "’", "decimal": ".", "currencyBefore": true, "currencySpace": " "}}}
 }

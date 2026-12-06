@@ -377,6 +377,15 @@ fn prompt(
                 .map_err(|_| Error::Invalid("invalid quoted excerpt"))?,
         );
     }
+    if let Some(stage_ctx) = &content.stage_context {
+        if !text.is_empty() {
+            text.push_str("\n\n");
+        }
+        text.push_str(
+            &maka_agent_facts::input::render_stage_context(stage_ctx)
+                .map_err(|_| Error::Invalid("invalid stage context"))?,
+        );
+    }
     for directory in content.directory_references.iter().flatten() {
         text.push_str(maka_agent_facts::i18n::history::acp_directory_prefix(
             language,

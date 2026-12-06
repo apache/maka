@@ -19,16 +19,15 @@
 
 import { dictationPreferences } from './dictationPreferences';
 import { host } from 'maka/host';
-import { signal, View, Text } from 'nsh';
-import { Button } from 'nsh/base';
+import { platform, signal, View, Text } from 'nsh';
 import { Icon } from './Icon';
 import { LoadingIndicator } from './Loading';
 import { tr, type MessageKey } from './locale';
 import {
-  actionFocusStyle,
+  Button,
   C,
   composerIconSlot,
-  quietFocusStyle,
+  layered,
   quietHoverStyle,
   textTooltip,
   fontSizes,
@@ -54,6 +53,7 @@ const authorizing = signal(false);
 const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.selected_microphone_unavailable':
     'dictation.error.selected_microphone_unavailable',
+  'dictation.error.microphone_in_use': 'dictation.error.microphone_in_use',
   'dictation.error.microphone_start_failed': 'dictation.error.microphone_start_failed',
   'dictation.error.microphone_permission_denied': 'dictation.error.microphone_permission_denied',
   'dictation.error.already_active': 'dictation.error.already_active',
@@ -62,11 +62,19 @@ const NATIVE_DICTATION_ERROR_KEYS = {
   'dictation.error.model_connection_required': 'dictation.error.model_connection_required',
   'dictation.error.off': 'dictation.error.off',
   'dictation.error.macos_required': 'dictation.error.macos_required',
+  'dictation.error.no_microphone': 'dictation.error.no_microphone',
   'dictation.error.no_audio_recorded': 'dictation.error.no_audio_recorded',
 } as const satisfies Record<string, MessageKey>;
 
+export function microphonePermissionKey() {
+  return platform.os === 'windows'
+    ? 'dictation.error.microphone_permission_denied_windows'
+    : 'dictation.error.microphone_permission_denied';
+}
+
 function localizeDictationError(reason: unknown): unknown {
   const raw = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : null;
+  if (raw === 'dictation.error.microphone_permission_denied') return tr(microphonePermissionKey());
   if (raw && raw in NATIVE_DICTATION_ERROR_KEYS) {
     return tr(NATIVE_DICTATION_ERROR_KEYS[raw as keyof typeof NATIVE_DICTATION_ERROR_KEYS]);
   }
@@ -101,10 +109,13 @@ function controller(id: string, open: () => Recording) {
   const seconds = signal(0);
   const error = signal('');
   const permission = signal<'request' | 'settings' | null>(null);
-  const refreshPermission = () => {
-    const status = host.dictationMicrophoneStatus();
+  const refreshPermission = (status = host.dictationMicrophoneStatus()) => {
     permission.set(
-      status === 'granted' ? null : status === 'notDetermined' ? 'request' : 'settings',
+      status === 'granted' || status === 'checkOnStart'
+        ? null
+        : status === 'notDetermined'
+          ? 'request'
+          : 'settings',
     );
   };
   let view: Attachment | null = null;
@@ -150,7 +161,11 @@ function controller(id: string, open: () => Recording) {
       authorizing.set(true);
       try {
         await host.authorizeDictationMicrophone();
-        if (view === original && permission()) refreshPermission();
+        if (view === original && permission()) {
+          const status = host.dictationMicrophoneStatus();
+          // Windows opens Settings without reporting whether desktop mic access changed.
+          if (status !== 'checkOnStart') refreshPermission(status);
+        }
       } catch (reason) {
         if (view === original && permission()) {
           const key = reason instanceof Error ? reason.message : reason;
@@ -240,7 +255,8 @@ function controller(id: string, open: () => Recording) {
             !view.quickLauncher &&
             key === 'dictation.error.microphone_permission_denied'
           ) {
-            refreshPermission();
+            if (host.dictationMicrophoneStatus() === 'checkOnStart') permission.set('settings');
+            else refreshPermission();
             if (permission()) {
               view.editor()?.focus();
               return;
@@ -286,7 +302,17 @@ function controller(id: string, open: () => Recording) {
         phase.set('insert');
       } catch (reason) {
         if (recorder === native) {
-          if (errorMessage(reason) === 'dictation.error.no_audio_recorded') {
+          // Capture errors have no saved WAV to retry; only transcription can be retried.
+          if (
+            [
+              'dictation.error.no_audio_recorded',
+              'dictation.error.no_microphone',
+              'dictation.error.microphone_start_failed',
+              'dictation.error.microphone_in_use',
+              'dictation.error.selected_microphone_unavailable',
+              'dictation.error.microphone_permission_denied',
+            ].includes(errorMessage(reason))
+          ) {
             cancel();
             view?.error(localizeDictationError(reason));
             return;
@@ -294,6 +320,7 @@ function controller(id: string, open: () => Recording) {
           const localized = localizeDictationError(reason);
           error.set(typeof localized === 'string' ? localized : errorMessage(localized));
           phase.set('retry');
+          view?.editor()?.focus();
         }
       }
     },
@@ -359,14 +386,8 @@ export function DictationBar(props: { state: ReturnType<typeof attachDictation> 
         borderRadius: composerIconSlot.height / 2,
         backgroundColor: name === 'close' ? undefined : name === 'send' ? C.action : C.pressed,
       }}
-      hoverStyle={
-        name === 'send'
-          ? { backgroundColor: C.actionHover }
-          : name === 'close'
-            ? quietHoverStyle()
-            : { backgroundColor: C.raised }
-      }
-      focusStyle={name === 'send' ? actionFocusStyle() : quietFocusStyle()}
+      surface={name === 'send' ? 'action' : name === 'close' ? 'quiet' : 'filled'}
+      fill={C.pressed}
     >
       <Icon name={name} color={name === 'send' ? C.onAction : C.secondary} size={15} />
     </Button>

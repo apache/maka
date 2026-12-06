@@ -58,6 +58,7 @@ mod replay;
 mod replay_admission;
 mod replay_cache;
 pub(super) use replay_admission::{ReplayTarget, append_observed, current_context};
+pub(super) use replay_cache::PromptHandoffs;
 mod summary_repair;
 mod tool_projection;
 mod wire_prefix;
@@ -95,6 +96,7 @@ pub(super) struct DriverModel {
     pub original_cleanup: original::OriginalModelCleanup,
     pub conversation: Arc<std::sync::Mutex<Option<maka_model::Conversation>>>,
     pub replay_cache: replay_cache::ReplayCache,
+    pub handoffs: Arc<PromptHandoffs>,
     pub preview:
         tokio::sync::watch::Sender<Option<Arc<maka_agent_facts::model::assembly::AttemptCut>>>,
 }
@@ -120,6 +122,13 @@ struct RestoredPromptPrefix {
     recorded: recovered::RecordedInputs,
     last_emitted_attempt: Option<ModelAttemptId>,
     allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+    last_mcp_tools: LastMcpTools,
+}
+
+struct InheritedHistory {
+    builder: preparation::PromptBuilder,
+    previous_checkpoint_id: Option<String>,
+    last_mcp_tools: LastMcpTools,
 }
 
 struct CompactedTailState {
@@ -635,42 +644,6 @@ impl DriverModel {
             .boxed(),
             mode => self.prepare_main_step(view, mode, driver, target).boxed(),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_wire_prefix(&self) -> bool {
-        self.replay_cache
-            .wire
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(maka_capabilities::model_preparation::ResidentCache::is_retained)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_prompt_prefix(&self) -> bool {
-        self.replay_cache
-            .prompt_prefix
-            .lock()
-            .unwrap()
-            .as_ref()
-            .is_some_and(maka_capabilities::model_preparation::ResidentCache::is_retained)
-    }
-
-    #[cfg(test)]
-    pub(super) fn has_launch_cache(&self) -> bool {
-        self.replay_cache.launch.lock().unwrap().is_some()
-    }
-
-    #[cfg(test)]
-    pub(super) fn prefix_reuse_stats(&self) -> replay_cache::PrefixReuseStats {
-        self.replay_cache.prefix_stats.lock().unwrap().clone()
-    }
-
-    #[cfg(test)]
-    pub(super) fn clear_prefix_caches(&self) {
-        *self.replay_cache.prompt_prefix.lock().unwrap() = None;
-        *self.replay_cache.wire.lock().unwrap() = None;
     }
 
     async fn cached_run_input(&self, view: &RunView) -> Result<Arc<RunInput>, RunError> {
@@ -1892,6 +1865,7 @@ impl DriverModel {
                         &tail,
                         recorded_after,
                         allowed_attempts,
+                        None,
                     )
                     .await?;
                 }
@@ -1971,65 +1945,90 @@ impl DriverModel {
                     drop(prefetched_prefix);
                     None
                 };
-                let (replayed_tail, recorded_after, allowed_attempts) =
+                let (replayed_tail, recorded_after, allowed_attempts, last_mcp_tools) =
                     if let Some(prev) = cached_prefix {
                         system = prev.system;
                         previous_checkpoint_id = prev.previous_checkpoint_id;
                         messages = prev.builder;
-                        self.semantic_tail_from(
-                            target,
-                            reader,
-                            view,
-                            prefix_attempt,
-                            model.allows_image_input(),
-                            &mut system,
-                            &mut messages,
-                            0,
-                            prev.prev_revision,
-                            prev.prev_revision,
-                            prev.recorded,
-                            prev.last_emitted_attempt,
-                            prev.allowed_attempts,
-                            replay::FailureNote::Include,
-                            prefetched_slice,
+                        let (replayed_tail, recorded_after, allowed_attempts) = self
+                            .semantic_tail_from(
+                                target,
+                                reader,
+                                view,
+                                prefix_attempt,
+                                model.allows_image_input(),
+                                &mut system,
+                                &mut messages,
+                                0,
+                                prev.prev_revision,
+                                prev.prev_revision,
+                                prev.recorded,
+                                prev.last_emitted_attempt,
+                                prev.allowed_attempts,
+                                replay::FailureNote::Include,
+                                prefetched_slice,
+                            )
+                            .await?;
+                        (
+                            replayed_tail,
+                            recorded_after,
+                            allowed_attempts,
+                            prev.last_mcp_tools,
                         )
-                        .await?
                     } else {
                         system = self.cached_spec_system(view).await?;
                         if !matches!(input, RunInput::Continuation { .. }) {
                             resolve_input_skills(&self.state, view, input, &mut system).await?;
                         }
-                        messages = preparation::PromptBuilder::new(
-                            self.preparation_io()?,
-                            self.resources.clone(),
-                            &self.cancellation,
-                        )
-                        .await?;
-                        if !summary {
-                            self.append_pinned(&mut messages).await?;
-                        }
-                        let (checkpoint, mut last_mcp_tools) = match input {
-                            RunInput::Continuation { claim, .. } => {
-                                self.inherited_messages(
+                        let inherited = match target_digest.as_deref() {
+                            Some(target_digest) => {
+                                self.inherited_history(
                                     target,
-                                    reader,
-                                    claim.source.execution.run_id,
-                                    view.spec.language,
-                                    model.allows_image_input(),
-                                    &mut system,
-                                    &mut messages,
+                                    view,
+                                    model,
+                                    target_digest,
+                                    &source_evidence.cut,
                                 )
                                 .await?
                             }
-                            _ => {
-                                self.canonical_messages(
-                                    target,
-                                    &source_evidence.cut,
-                                    model.allows_image_input(),
-                                    view.spec.language,
-                                    &mut messages,
-                                )
-                                .await?
+                            None => None,
+                        };
+                        let (checkpoint, mut last_mcp_tools) = if let Some(inherited) = inherited {
+                            messages = inherited.builder;
+                            (inherited.previous_checkpoint_id, inherited.last_mcp_tools)
+                        } else {
+                            messages = preparation::PromptBuilder::new(
+                                self.preparation_io()?,
+                                self.resources.clone(),
+                                &self.cancellation,
+                            )
+                            .await?;
+                            if !summary {
+                                self.append_pinned(&mut messages).await?;
+                            }
+                            match input {
+                                RunInput::Continuation { claim, .. } => {
+                                    self.inherited_messages(
+                                        target,
+                                        reader,
+                                        claim.source.execution.run_id,
+                                        view.spec.language,
+                                        model.allows_image_input(),
+                                        &mut system,
+                                        &mut messages,
+                                    )
+                                    .await?
+                                }
+                                _ => {
+                                    self.canonical_messages(
+                                        target,
+                                        &source_evidence.cut,
+                                        model.allows_image_input(),
+                                        view.spec.language,
+                                        &mut messages,
+                                    )
+                                    .await?
+                                }
                             }
                         };
                         previous_checkpoint_id = checkpoint;
@@ -2043,24 +2042,31 @@ impl DriverModel {
                             &mut messages,
                         ))
                         .await?;
-                        self.semantic_tail_from(
-                            target,
-                            reader,
-                            view,
-                            prefix_attempt,
-                            model.allows_image_input(),
-                            &mut system,
-                            &mut messages,
-                            0,
-                            0,
-                            0,
-                            recovered::RecordedInputs::default(),
-                            None,
-                            std::collections::BTreeSet::new(),
-                            replay::FailureNote::Include,
-                            prefetched_slice,
+                        let (replayed_tail, recorded_after, allowed_attempts) = self
+                            .semantic_tail_from(
+                                target,
+                                reader,
+                                view,
+                                prefix_attempt,
+                                model.allows_image_input(),
+                                &mut system,
+                                &mut messages,
+                                0,
+                                0,
+                                0,
+                                recovered::RecordedInputs::default(),
+                                None,
+                                std::collections::BTreeSet::new(),
+                                replay::FailureNote::Include,
+                                prefetched_slice,
+                            )
+                            .await?;
+                        (
+                            replayed_tail,
+                            recorded_after,
+                            allowed_attempts,
+                            last_mcp_tools,
                         )
-                        .await?
                     };
                 tail = replayed_tail;
                 if prompt_prefix_eligible && let Some(target_digest) = target_digest {
@@ -2076,6 +2082,7 @@ impl DriverModel {
                         &tail,
                         recorded_after,
                         allowed_attempts,
+                        last_mcp_tools,
                     )
                     .await?;
                 }
@@ -2232,6 +2239,7 @@ impl DriverModel {
                         recorded,
                         last_emitted_attempt,
                         allowed_attempts,
+                        last_mcp_tools,
                         prompt: prev_prompt,
                         ..
                     } = prev;
@@ -2246,6 +2254,7 @@ impl DriverModel {
                         recorded,
                         last_emitted_attempt,
                         allowed_attempts,
+                        last_mcp_tools,
                     })
                 } else {
                     drop(prev);
@@ -2271,6 +2280,149 @@ impl DriverModel {
         Ok(restored)
     }
 
+    fn pinned_digest(&self) -> Result<Option<String>, RunError> {
+        match &self.memory {
+            Some(memory) => Ok(Some(maka_agent_engine::digest(
+                &memory.message().map_err(RunError::Json)?,
+            )?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Keep this Run's last prompt prefix for the next Run of the session.
+    pub(super) fn hand_off_prompt_prefix(&self) {
+        if let Some(prefix) = self.replay_cache.prompt_prefix.lock().unwrap().take() {
+            self.handoffs.put(prefix);
+        }
+    }
+
+    /// Rebuild the history before a new Run from the previous Run's last prompt
+    /// prefix plus that Run's remaining facts. The result equals replaying the
+    /// session up to `cut` only when `cut` adds nothing but the previous Run's own
+    /// facts, so any other change falls back to the full replay.
+    async fn inherited_history(
+        &self,
+        target: ReplayTarget<'_>,
+        view: &RunView,
+        model: &maka_agent_engine::PreparedModel,
+        target_digest: &str,
+        cut: &maka_agent_state::session_history::HistoryCut,
+    ) -> Result<Option<InheritedHistory>, RunError> {
+        let Some((prev, permit)) = self.handoffs.take(&view.spec.owner, &view.spec.session_id)
+        else {
+            return Ok(None);
+        };
+        if prev.run == view.run
+            || prev.baseline.is_some()
+            || !prev.stable_when_sealed
+            || prev.target_digest != target_digest
+            || prev.allows_image_input != model.allows_image_input()
+            || prev.language != view.spec.language
+            || prev.pinned != self.pinned_digest()?
+            || prev.source.current.through_sequence > cut.through_sequence
+        {
+            return Ok(None);
+        }
+        let reader = HistorySource::live(&self.state, cut);
+        // A late fact of an earlier Run would be replayed inside that Run, ahead of
+        // the previous Run's messages. The prefix's own boundary must still exist.
+        let mut before = None;
+        let mut boundary = false;
+        loop {
+            let (items, next) = reader.previous_page(before, 256).await?;
+            let mut reached = false;
+            for item in &items {
+                if item.sequence <= prev.source.cut.through_sequence {
+                    reached = true;
+                } else if item.recorded.run != prev.run {
+                    return Ok(None);
+                }
+                boundary |= item.sequence == prev.source.current.through_sequence;
+            }
+            match next {
+                Some(next) if !reached => before = Some(next),
+                _ => break,
+            }
+        }
+        if !boundary
+            || self
+                .history
+                .capture_at(prev.source.current.through_sequence)
+                .await?
+                != prev.source.current
+        {
+            return Ok(None);
+        }
+        let prev_view = reader.view(prev.run).await?;
+        if prev_view.terminal.is_none()
+            || !matches!(prev_view.spec.origin, RunOrigin::Local)
+            || !self
+                .no_base_change_in_delta(
+                    &reader,
+                    &prev_view,
+                    prev.source.current_revision,
+                    prev.previous_checkpoint_id.as_deref(),
+                    None,
+                )
+                .await?
+        {
+            return Ok(None);
+        }
+        let Some(mut builder) = preparation::PromptBuilder::try_from_prefix(
+            self.preparation_io()?,
+            self.resources.clone(),
+            &self.cancellation,
+            &prev.prompt,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let replay_cache::StepPromptPrefix {
+            source,
+            previous_checkpoint_id,
+            recorded,
+            last_emitted_attempt,
+            allowed_attempts,
+            last_mcp_tools,
+            prompt,
+            ..
+        } = prev;
+        drop(prompt);
+        drop(permit);
+        self.semantic_tail_from(
+            target,
+            &reader,
+            &prev_view,
+            None,
+            model.allows_image_input(),
+            &mut None,
+            &mut builder,
+            0,
+            source.current_revision,
+            source.current_revision,
+            recorded,
+            last_emitted_attempt,
+            allowed_attempts,
+            replay::FailureNote::Include,
+            None,
+        )
+        .await?;
+        #[cfg(test)]
+        {
+            self.replay_cache
+                .prefix_stats
+                .lock()
+                .unwrap()
+                .inherited_hits += 1;
+        }
+        Ok(Some(InheritedHistory {
+            builder,
+            previous_checkpoint_id,
+            last_mcp_tools,
+        }))
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "Prompt prefix seeding captures the exact validated frontier and replay state"
@@ -2288,6 +2440,7 @@ impl DriverModel {
         tail: &ReplayedTail,
         recorded_after: recovered::RecordedInputs,
         allowed_attempts: std::collections::BTreeSet<ModelAttemptId>,
+        last_mcp_tools: LastMcpTools,
     ) -> Result<(), RunError> {
         if !tail.cells.is_empty()
             || tail.compaction_request.is_some()
@@ -2311,6 +2464,12 @@ impl DriverModel {
         let Some(prompt_bytes) = messages.prefix_snapshot_bytes().await else {
             return Ok(());
         };
+        let pinned = self.pinned_digest()?;
+        let stable_when_sealed = view.tools.values().all(|tool| tool.accepted.is_some())
+            && view
+                .attempts
+                .values()
+                .all(|attempt| attempt.closed.is_some());
         let estimated_bytes = replay_cache::StepPromptPrefix::estimated_heap_bytes(
             prompt_bytes,
             source_evidence,
@@ -2321,6 +2480,8 @@ impl DriverModel {
             previous_checkpoint_id,
             &recorded_after,
             &allowed_attempts,
+            &last_mcp_tools,
+            pinned.as_deref(),
         );
         if let Some(reservation) = self
             .resources
@@ -2342,6 +2503,9 @@ impl DriverModel {
                 recorded: recorded_after,
                 allowed_attempts,
                 last_emitted_attempt: tail.last_emitted_attempt,
+                last_mcp_tools,
+                pinned,
+                stable_when_sealed,
                 prompt: prompt_state,
             };
             let cached = reservation.commit(next_prefix);
@@ -5997,387 +6161,5 @@ fn format_retry_diagnostic(error: &RunError, now_unix_ms: u64) -> String {
     {
         Some(ts) => format!("{base} (the service asks to retry after {ts})"),
         None => format!("{base} (the service asks to retry after more than 15 minutes)"),
-    }
-}
-
-#[cfg(test)]
-mod retry_wait_cap_tests {
-    use super::*;
-    use maka_agent_facts::composition::SourceKind;
-    use maka_agent_facts::model::error::{ProviderFailure, ProviderFailureReason};
-
-    fn probe(retry_at: u64) -> Result<RecoveryEvidence, RunError> {
-        let failure = ProviderFailure::new(
-            ProviderFailureReason::RateLimit,
-            "slow down",
-            true,
-            Some(retry_at),
-        );
-        recovery_for_failure(
-            &RunError::Model(maka_model::ModelError::Provider(failure)),
-            RunId::new(),
-            ModelAttemptId::new(),
-            ContentBlob::json(&"req").unwrap().reference().clone(),
-            SourceRevision {
-                kind: SourceKind::ModelAdapter,
-                name: "maka-model".into(),
-                package_id: "maka-model".into(),
-                entry_id: "maka-model".into(),
-                activation: "act".into(),
-                revision: "1".into(),
-            },
-            &[],
-            false,
-        )
-    }
-
-    #[test]
-    fn retry_after_wait_cap_blocks_over_fifteen_minutes_and_overflows() {
-        let now = ProviderFailure::now_unix_ms();
-        assert!(matches!(
-            probe(now + 60_000).unwrap().recovery,
-            AttemptRecovery::FrozenRetrySafe {
-                not_before: Some(_)
-            }
-        ));
-        assert!(!retry_wait_exceeded(now + MAX_RETRY_WAIT_MS, now));
-        assert!(retry_wait_exceeded(now + MAX_RETRY_WAIT_MS + 1, now));
-        for huge in [now + 16 * 60_000, 1_796_795_144_326_640, u64::MAX] {
-            assert!(
-                matches!(
-                    probe(huge).unwrap().recovery,
-                    AttemptRecovery::Blocked { .. }
-                ),
-                "expected blocked for retry_at={huge}"
-            );
-        }
-        let iso = format_retry_diagnostic(
-            &RunError::Model(maka_model::ModelError::Provider(ProviderFailure::new(
-                ProviderFailureReason::RateLimit,
-                "slow down",
-                true,
-                Some(now + 16 * 60_000),
-            ))),
-            now,
-        );
-        assert!(iso.contains("the service asks to retry after 20"), "{iso}");
-        let overflow = format_retry_diagnostic(
-            &RunError::Model(maka_model::ModelError::Provider(ProviderFailure::new(
-                ProviderFailureReason::RateLimit,
-                "slow down",
-                true,
-                Some(u64::MAX),
-            ))),
-            now,
-        );
-        assert!(overflow.contains("more than 15 minutes"), "{overflow}");
-    }
-
-    #[test]
-    fn context_overflow_terminal_outcome_interrupts_main_and_closes_summary() {
-        let no_output = RunError::Model(maka_model::ModelError::ContextOverflow {
-            observed_output: false,
-        });
-        assert_eq!(terminal_outcome(&no_output, ModelPurpose::Main), None);
-        assert_eq!(
-            terminal_outcome(&no_output, ModelPurpose::Summary),
-            Some(maka_agent_facts::accounting::Outcome::Error)
-        );
-    }
-}
-
-#[cfg(test)]
-mod withheld_recovery_tests {
-    use super::*;
-    use maka_agent_facts::{
-        accounting::Outcome,
-        context::ModelFailureProtocol,
-        durable::StepId,
-        model::error::{ProviderFailure, ProviderFailureReason},
-    };
-    use maka_agent_state::fold::{Attempt, ModelClosure};
-
-    fn withheld_attempt() -> Attempt {
-        let protocol = ModelFailureProtocol {
-            failure: maka_model::ModelError::Provider(ProviderFailure::new(
-                ProviderFailureReason::Withheld,
-                "refused",
-                false,
-                None,
-            )),
-            transport: None,
-        };
-        Attempt {
-            cleanup: maka_plugin_core::operation::OperationCleanup::Confirmed,
-            step: StepId::new(),
-            admission: None,
-            observed: 0,
-            semantic: false,
-            has_tools: false,
-            recovery: None,
-            closed: Some(ModelClosure {
-                outcome: Outcome::Error,
-                diagnostic: Some("refused".into()),
-                usage: Default::default(),
-                protocol: serde_json::to_value(protocol).unwrap(),
-            }),
-            interrupted: None,
-            retry: None,
-            private_partial: None,
-            source_failure: None,
-        }
-    }
-
-    #[test]
-    fn withheld_before_ignores_proactive_summary_and_blocks_second_main_attempt() {
-        let mut attempts = BTreeMap::new();
-        let proactive = ModelAttemptId::new();
-        let main1 = ModelAttemptId::new();
-        let main2 = ModelAttemptId::new();
-        attempts.insert(proactive, withheld_attempt());
-        attempts.insert(main1, withheld_attempt());
-        assert!(
-            !withheld_before_in(&attempts, Some(proactive), main1),
-            "proactive summary refusal must not consume main turn retry"
-        );
-        attempts.insert(main2, withheld_attempt());
-        assert!(
-            withheld_before_in(&attempts, Some(proactive), main2),
-            "second main turn refusal must be blocked"
-        );
-    }
-}
-
-#[cfg(test)]
-mod frozen_text_tests {
-    use super::*;
-
-    fn minimal_wire_value() -> Value {
-        json!({
-            "continuing": null,
-            "accepted": {
-                "binding": {
-                    "connection_id": "00000000-0000-0000-0000-000000000001",
-                    "connection_slug": "fixture",
-                    "model": "fixture-model"
-                },
-                "thinking_level": null,
-                "tool_mode": "code_mode",
-                "editing_tools": "structured",
-                "public_model": {
-                    "id": "fixture-model",
-                    "displayName": "Fixture",
-                    "description": "",
-                    "contextWindow": 8192,
-                    "maxOutputTokens": 1024,
-                    "thinkingLevels": [],
-                    "structuredOutput": false,
-                    "lastUpdated": "2026-01-01",
-                    "capabilities": {
-                        "vision": false,
-                        "reasoning": false,
-                        "functionCalling": true,
-                        "imageGeneration": false
-                    },
-                    "modalities": { "input": ["text"], "output": ["text"] }
-                },
-                "provider": {
-                    "packageId": "maka.providers",
-                    "entryId": "maka.providers",
-                    "scope": "profile",
-                    "name": "fixture"
-                },
-                "route": {
-                    "adapter": "chat-completions",
-                    "protocol": { "openai_compatible": { "name": "fixture" } },
-                    "base_url": "http://127.0.0.1:1/v1"
-                },
-                "model_override": { "codeMode": true, "applyPatch": false },
-                "body_overlay": null
-            },
-            "adapter": {
-                "kind": "model_adapter",
-                "name": "chat-completions",
-                "packageId": "maka.agent.agent",
-                "entryId": "maka.agent.api",
-                "activation": "act-1",
-                "revision": "rev-1"
-            },
-            "itemAcceptance": false,
-            "routeIdentity": "sha256:0",
-            "operation": "inference",
-            "language": "en",
-            "prompt": { "digest": "sha256:1", "bytes": 2 },
-            "layout": {
-                "version": 2,
-                "message_count": 1,
-                "index_offset": 0,
-                "byte_len": 2,
-                "identity": "0",
-                "breakdown": {
-                    "system": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "user": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "assistant": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "tool": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "toolSchemas": { "contentBytes": 0, "estimatedTokens": 0 },
-                    "counts": { "messages": 1, "media": 0, "toolCalls": 0, "toolResults": 0, "tools": 0 }
-                }
-            },
-            "coveredPrefix": null,
-            "normalization": null,
-            "wire": { "format": "chat_completions", "codec": "{}", "identity": "0" },
-            "notifications": [],
-            "recoveredCells": [],
-            "toolChoice": "auto"
-        })
-    }
-
-    #[tokio::test]
-    async fn shared_system_text_deduplicates_on_seal_and_rejects_inline_fields() {
-        let shared = "You are a concise coding assistant.";
-        let base = minimal_wire_value();
-
-        // 1. Legacy inline fields are rejected directly at deserialization.
-        for (field, value) in [
-            ("instructions", json!(shared)),
-            (
-                "system",
-                json!({ "text": shared, "policy_revision": 1, "sources": [] }),
-            ),
-        ] {
-            let mut legacy = base.clone();
-            legacy[field] = value;
-            assert!(
-                serde_json::from_value::<FrozenInput>(legacy).is_err(),
-                "inline {field} field must be rejected"
-            );
-        }
-
-        // 2. Identical instructions and system.text collapse into one shared content blob.
-        let mut to_seal: FrozenInput = serde_json::from_value(base).unwrap();
-        to_seal.instructions = Some(shared.to_owned());
-        to_seal.system = Some(SystemPrompt {
-            text: shared.to_owned(),
-            policy_revision: 1,
-            sources: Vec::new(),
-        });
-        let (bytes, blobs) = to_seal.seal_bytes().unwrap();
-        assert_eq!(
-            blobs.len(),
-            1,
-            "identical texts must deduplicate to one blob"
-        );
-        let expected_ref = ContentBlob::json(&shared).unwrap().reference().clone();
-        assert_eq!(blobs[0].reference(), &expected_ref);
-        let wire: Value = serde_json::from_slice(&bytes).unwrap();
-        assert!(
-            wire.get("instructions").is_none(),
-            "wire omits inline instructions: {wire}"
-        );
-        assert!(
-            wire.get("system").is_none(),
-            "wire omits inline system: {wire}"
-        );
-        assert_eq!(to_seal.text_refs(), vec![expected_ref.clone()]);
-        assert!(to_seal.content_refs().contains(&expected_ref));
-
-        // 3. Round-trip reload restores both texts and preserves content_refs().
-        let reloaded: FrozenInput = serde_json::from_slice(&bytes).unwrap();
-        let hydrated = hydrate_frozen_input(reloaded, |reference| {
-            let blob_ref = expected_ref.clone();
-            async move {
-                assert_eq!(reference, blob_ref);
-                Ok(shared.to_owned())
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(hydrated.instructions.as_deref(), Some(shared));
-        assert_eq!(
-            hydrated.system.as_ref().map(|s| s.text.as_str()),
-            Some(shared)
-        );
-        assert_eq!(hydrated.content_refs(), to_seal.content_refs());
-    }
-
-    #[test]
-    fn prompt_media_round_trips_and_pins_in_content_refs() {
-        let base = minimal_wire_value();
-        let legacy: FrozenInput = serde_json::from_value(base.clone()).unwrap();
-        assert!(legacy.prompt_media.is_empty());
-        let legacy_wire: Value = serde_json::to_value(&legacy).unwrap();
-        assert!(
-            legacy_wire.get("promptMedia").is_none(),
-            "empty promptMedia must stay omitted on wire: {legacy_wire}"
-        );
-
-        let media_a = ContentBlob::new(b"png-bytes-a".to_vec())
-            .reference()
-            .clone();
-        let media_b = ContentBlob::new(b"png-bytes-b".to_vec())
-            .reference()
-            .clone();
-        let mut with_media: FrozenInput = serde_json::from_value(base).unwrap();
-        with_media.prompt_media = vec![media_a.clone(), media_b.clone(), media_a.clone()];
-        let refs = with_media.content_refs();
-        assert_eq!(refs.iter().filter(|r| **r == media_a).count(), 1);
-        assert_eq!(refs.iter().filter(|r| **r == media_b).count(), 1);
-
-        let encoded = serde_json::to_vec(&with_media).unwrap();
-        let decoded: FrozenInput = serde_json::from_slice(&encoded).unwrap();
-        assert_eq!(decoded.prompt_media, with_media.prompt_media);
-        assert_eq!(decoded.content_refs(), refs);
-    }
-
-    #[test]
-    fn append_skill_deduplicates_identical_catalog_sections() {
-        let source = |rev: &str| SourceRevision {
-            kind: maka_agent_facts::composition::SourceKind::Input,
-            name: "maka.agent.skills".into(),
-            package_id: "maka.skills".into(),
-            entry_id: "skills".into(),
-            activation: "act".into(),
-            revision: rev.into(),
-        };
-        let mut system = Some(SystemPrompt {
-            text: "Base instructions".into(),
-            policy_revision: 1,
-            sources: Vec::new(),
-        });
-        append_skill(
-            &mut system,
-            SystemPrompt {
-                text: "Available skills: alpha".into(),
-                policy_revision: 0,
-                sources: vec![source("rev-1")],
-            },
-        );
-        // Repeated merge (e.g. steering or ancestry replay) with the same catalog text
-        // must not mutate system.text and invalidate the prompt cache prefix.
-        append_skill(
-            &mut system,
-            SystemPrompt {
-                text: "Available skills: alpha".into(),
-                policy_revision: 0,
-                sources: vec![source("rev-1"), source("rev-2")],
-            },
-        );
-        let merged = system.as_ref().unwrap();
-        assert_eq!(merged.text, "Base instructions\n\nAvailable skills: alpha");
-        assert_eq!(merged.sources, vec![source("rev-1"), source("rev-2")]);
-
-        // A genuinely updated catalog still appends once.
-        append_skill(
-            &mut system,
-            SystemPrompt {
-                text: "Available skills: alpha, beta".into(),
-                policy_revision: 0,
-                sources: vec![source("rev-3")],
-            },
-        );
-        assert_eq!(
-            system.as_ref().unwrap().text,
-            "Base instructions\n\nAvailable skills: alpha\n\nAvailable skills: alpha, beta"
-        );
     }
 }

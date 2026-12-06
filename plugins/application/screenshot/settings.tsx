@@ -19,7 +19,6 @@
 
 import { SettingsAnchor } from '../../../products/maka/workbench/app/SettingsAnchor';
 import { host, platform, signal, Storage, View, type JSX } from 'nsh';
-import { Button } from 'nsh/base';
 import {
   SettingsBody,
   SettingsButton,
@@ -31,7 +30,7 @@ import {
 } from '../../../products/maka/workbench/app/SettingsPage';
 import { tr } from '../../../products/maka/workbench/app/locale';
 import { errorText, renderText } from '../../../products/maka/workbench/app/text';
-import { C } from '../../../products/maka/workbench/app/ui';
+import { Button, C, PILL, radius, swatchFocusStyle } from '../../../products/maka/workbench/app/ui';
 
 const KEY = 'maka.screenshot.preferences';
 
@@ -118,17 +117,21 @@ function Swatches(props: { value: string; change(color: string): void }) {
           const hex = entry();
           return (
             <Button
+              surface="bare"
               accessibilityLabel={hex}
               selected={props.value === hex}
               onPress={() => props.change(hex)}
               style={{
                 width: 20,
                 height: 20,
-                borderRadius: 10,
+                borderRadius: radius(PILL),
                 borderWidth: 2,
                 borderColor: props.value === hex ? C.text : C.line,
                 backgroundColor: hex,
               }}
+              hoverStyle={{ borderColor: C.text }}
+              activeStyle={{ borderColor: C.text }}
+              focusStyle={swatchFocusStyle()}
             />
           );
         }}
@@ -225,7 +228,7 @@ export function ScreenshotSettingsPage(props: { settings: ScreenshotSettings }):
               label={tr('Snap to boxes in the picture')}
               description={tr(
                 platform.os === 'windows'
-                  ? 'Snap to solid-color blocks and outlined rectangles in the screenshot.'
+                  ? 'Besides top-level windows, snap to solid-color blocks and outlined rectangles in the screenshot.'
                   : 'Besides windows and their controls, blocks of one color and outlined boxes, such as buttons and fields in web pages and terminals.',
               )}
               checked={settings.current().pictureBoxes}

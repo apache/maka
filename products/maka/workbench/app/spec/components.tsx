@@ -29,7 +29,7 @@ import {
   type JSX,
   type ViewRef,
 } from 'nsh';
-import { Button, Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
+import { Input, Popover, Select, Slider, TextView, Tooltip } from 'nsh/base';
 import { ChoiceIndicator } from '../ChoiceIndicator';
 import { Icon } from '../Icon';
 import { CodeBlockAction, codeBlockActions, codeBlockStyles } from '../codeBlockLook';
@@ -38,8 +38,12 @@ import { MarkdownImageView } from '../MarkdownImage';
 import { DialogFooter, DialogHeader, ModalDialog } from '../ModalDialog';
 import { SettingsSwitchControl } from '../SettingsPage';
 import {
+  Button,
+  actionActiveStyle,
   actionFocusStyle,
+  actionHoverStyle,
   bodyTextStyle,
+  filledActiveStyle,
   C,
   captionTextStyle,
   codeTextStyle,
@@ -50,14 +54,21 @@ import {
   floatingStyle,
   inputBorderRadius,
   inputTextStyle,
+  ink,
+  layered,
   lineWidth,
   menuDetailTextStyle,
+  menuRowHoverStyle,
   menuRowStyle,
+  PILL,
   quietActiveStyle,
   quietFocusStyle,
   quietHoverStyle,
   radius,
+  raisedControlStyle,
   secondaryTextStyle,
+  sheetStyle,
+  stateLayer,
   tooltipStyle,
   tooltipTextStyle,
   fontSizes,
@@ -82,6 +93,17 @@ import {
 import { compareTableCells } from './sort.ts';
 
 const terminal = platform.idiom === 'terminal';
+/** A container in a spec: a sheet on the desktop, a lined card in a terminal. */
+const specSheet = (corner: number) =>
+  terminal
+    ? { backgroundColor: C.card, borderWidth: lineWidth(), borderColor: C.line, borderRadius: 0 }
+    : sheetStyle(corner);
+/** Hover and keyboard focus on a control with a fill of its own: the layer over that fill. */
+const filledHoverStyle = (fill: string) => ({ backgroundColor: layered(fill, 'hover') });
+const filledFocusStyle = (fill: string) => ({
+  backgroundColor: layered(fill, 'hover'),
+  borderColor: C.accent,
+});
 
 const ActiveTabCtx = context<(() => string) | null>(null);
 
@@ -180,10 +202,7 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
         minWidth: 0,
         padding: pad(),
         gap: 12,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(12),
+        ...specSheet(12),
       }}
     >
       <If when={title() || description() || ctx.hasSlot('header')}>
@@ -201,7 +220,7 @@ function renderCard(ctx: SpecElementRenderContext): JSX.Element {
       </If>
       {ctx.children()}
       <If when={ctx.hasSlot('footer')}>
-        <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: C.line }}>
+        <View style={{ paddingTop: 8, borderTopWidth: 1, borderTopColor: C.lineSoft }}>
           {ctx.renderSlot('footer')}
         </View>
       </If>
@@ -304,14 +323,7 @@ function renderBox(ctx: SpecElementRenderContext): JSX.Element {
             | 'space-between'
             | 'space-around') ?? 'flex-start',
         flexGrow: typeof p().grow === 'number' ? (p().grow as number) : undefined,
-        ...(p().bordered
-          ? {
-              borderWidth: lineWidth(),
-              borderColor: C.line,
-              borderRadius: terminal ? 0 : radius(8),
-              backgroundColor: C.card,
-            }
-          : {}),
+        ...(p().bordered ? specSheet(8) : {}),
       }}
     >
       {ctx.children()}
@@ -347,8 +359,8 @@ function renderSeparator(ctx: SpecElementRenderContext): JSX.Element {
     <View
       style={
         vertical()
-          ? { width: 1, alignSelf: 'stretch', backgroundColor: C.line }
-          : { width: '100%', height: 1, backgroundColor: C.line }
+          ? { width: 1, alignSelf: 'stretch', backgroundColor: C.lineSoft }
+          : { width: '100%', height: 1, backgroundColor: C.lineSoft }
       }
     />
   );
@@ -363,9 +375,9 @@ function renderDivider(ctx: SpecElementRenderContext): JSX.Element {
   return (
     <If when={title()} else={renderSeparator(ctx)}>
       <View style={{ width: '100%', flexDirection: 'row', alignItems: 'center', gap: 8 }}>
-        <View style={{ flex: 1, height: 1, backgroundColor: C.line }} />
+        <View style={{ flex: 1, height: 1, backgroundColor: C.lineSoft }} />
         <Text style={{ ...captionTextStyle, color: C.muted }}>{title()}</Text>
-        <View style={{ flex: 1, height: 1, backgroundColor: C.line }} />
+        <View style={{ flex: 1, height: 1, backgroundColor: C.lineSoft }} />
       </View>
     </If>
   );
@@ -615,7 +627,7 @@ function renderAlert(ctx: SpecElementRenderContext): JSX.Element {
         width: '100%',
         padding: terminal ? 8 : 12,
         gap: 4,
-        backgroundColor: C.card,
+        backgroundColor: terminal ? C.card : C.sheet,
         borderWidth: lineWidth(),
         borderColor: accentColor(),
         borderRadius: terminal ? 0 : radius(10),
@@ -692,10 +704,7 @@ function renderMetric(ctx: SpecElementRenderContext): JSX.Element {
       style={{
         padding: terminal ? 8 : 12,
         gap: 6,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
         minWidth: 0,
       }}
     >
@@ -845,11 +854,8 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
       <View
         style={{
           width: '100%',
-          borderWidth: lineWidth(),
-          borderColor: C.line,
-          borderRadius: terminal ? 0 : radius(10),
+          ...specSheet(10),
           overflow: 'hidden',
-          backgroundColor: C.card,
         }}
       >
         <View
@@ -857,7 +863,7 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
             flexDirection: 'row',
             backgroundColor: C.cardRaised,
             borderBottomWidth: 1,
-            borderBottomColor: C.line,
+            borderBottomColor: C.lineSoft,
           }}
         >
           <Each of={columns()} key={(c) => `${c.key}:${c.header}`}>
@@ -906,7 +912,6 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
                       }
                     }}
                     style={cellStyle()}
-                    hoverStyle={quietHoverStyle()}
                     focusStyle={quietFocusStyle()}
                   >
                     <Text
@@ -931,7 +936,7 @@ function renderTable(ctx: SpecElementRenderContext): JSX.Element {
               style={{
                 flexDirection: 'row',
                 borderTopWidth: rIdx() > 0 ? 1 : 0,
-                borderTopColor: C.line,
+                borderTopColor: C.lineSoft,
                 backgroundColor: p().striped && rIdx() % 2 === 1 ? C.surface : undefined,
               }}
             >
@@ -986,7 +991,7 @@ function renderList(ctx: SpecElementRenderContext): JSX.Element {
               gap: 8,
               paddingVertical: p().divided ? 6 : 0,
               borderTopWidth: p().divided && idx() > 0 ? 1 : 0,
-              borderTopColor: C.line,
+              borderTopColor: C.lineSoft,
             }}
           >
             <Text style={{ ...secondaryTextStyle, color: C.muted, flexShrink: 0 }}>
@@ -1259,10 +1264,14 @@ function renderTabs(ctx: SpecElementRenderContext): JSX.Element {
             flexWrap: 'wrap',
             gap: 4,
             padding: 3,
-            backgroundColor: C.surface,
-            borderRadius: terminal ? 0 : radius(10),
-            borderWidth: lineWidth(),
-            borderColor: C.line,
+            ...(terminal
+              ? {
+                  backgroundColor: C.surface,
+                  borderRadius: 0,
+                  borderWidth: lineWidth(),
+                  borderColor: C.line,
+                }
+              : { backgroundColor: ink(0.055), borderRadius: radius(PILL) }),
             alignSelf: 'flex-start',
           }}
         >
@@ -1282,11 +1291,12 @@ function renderTabs(ctx: SpecElementRenderContext): JSX.Element {
                   style={{
                     height: 28,
                     paddingHorizontal: 10,
-                    borderRadius: terminal ? 0 : radius(7),
+                    borderRadius: terminal ? 0 : radius(PILL),
                     justifyContent: 'center',
                     backgroundColor: selected() ? C.cardRaised : 'transparent',
+                    ...(selected() && !terminal ? raisedControlStyle() : {}),
                   }}
-                  hoverStyle={quietHoverStyle()}
+                  surface={selected() ? 'bare' : 'quiet'}
                   focusStyle={quietFocusStyle()}
                 >
                   <Text
@@ -1351,10 +1361,7 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
     <View
       style={{
         width: '100%',
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
-        backgroundColor: C.card,
+        ...specSheet(10),
         overflow: 'hidden',
       }}
     >
@@ -1362,7 +1369,7 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
         {(item, idx) => {
           const isOpen = () => openSet().has(idx());
           return (
-            <View style={{ borderTopWidth: idx() > 0 ? 1 : 0, borderTopColor: C.line }}>
+            <View style={{ borderTopWidth: idx() > 0 ? 1 : 0, borderTopColor: C.lineSoft }}>
               <Button
                 accessibilityLabel={item().title}
                 selected={isOpen()}
@@ -1385,7 +1392,6 @@ function renderAccordion(ctx: SpecElementRenderContext): JSX.Element {
                   justifyContent: 'space-between',
                   gap: 8,
                 }}
-                hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
               >
                 <Text
@@ -1425,10 +1431,7 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
     <View
       style={{
         width: '100%',
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
-        backgroundColor: C.card,
+        ...specSheet(10),
       }}
     >
       <Button
@@ -1449,7 +1452,6 @@ function renderCollapsible(ctx: SpecElementRenderContext): JSX.Element {
           justifyContent: 'space-between',
           gap: 8,
         }}
-        hoverStyle={quietHoverStyle()}
         focusStyle={quietFocusStyle()}
       >
         <Text
@@ -1494,7 +1496,6 @@ function renderOverlaySheet(ctx: SpecElementRenderContext, size: 'form' | 'edito
             accessibilityLabel={tr('Close')}
             onPress={close}
             style={{ ...controlStyle(), borderWidth: lineWidth(), borderColor: C.line }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
           >
             <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Close')}</Text>
@@ -1522,8 +1523,9 @@ function renderPopover(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          surface="filled"
+          fill={C.card}
+          focusStyle={filledFocusStyle(C.card)}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{String(p().trigger ?? '')}</Text>
         </Button>
@@ -1591,10 +1593,7 @@ function renderCarousel(ctx: SpecElementRenderContext): JSX.Element {
         width: '100%',
         padding: 12,
         gap: 10,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
       }}
     >
       <If when={items().length > 0} else={ctx.children()}>
@@ -1626,7 +1625,6 @@ function renderCarousel(ctx: SpecElementRenderContext): JSX.Element {
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -1646,7 +1644,6 @@ function renderCarousel(ctx: SpecElementRenderContext): JSX.Element {
               borderWidth: lineWidth(),
               borderColor: C.line,
             }}
-            hoverStyle={controlHoverStyle()}
             focusStyle={controlFocusStyle()}
             disabledStyle={controlDisabledStyle}
           >
@@ -1673,10 +1670,7 @@ function renderImage(ctx: SpecElementRenderContext): JSX.Element {
         <View
           style={{
             padding: 12,
-            borderRadius: terminal ? 0 : radius(8),
-            borderWidth: lineWidth(),
-            borderColor: C.line,
-            backgroundColor: C.card,
+            ...specSheet(8),
             flexDirection: 'row',
             alignItems: 'center',
             gap: 8,
@@ -1790,10 +1784,7 @@ function renderEmptyState(ctx: SpecElementRenderContext): JSX.Element {
         gap: 8,
         alignItems: 'center',
         justifyContent: 'center',
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
       }}
     >
       <Text style={{ ...secondaryTextStyle, fontWeight: fontWeights.medium, color: C.text }}>
@@ -1959,8 +1950,9 @@ function renderNumberInput(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          surface="filled"
+          fill={C.card}
+          focusStyle={filledFocusStyle(C.card)}
           disabledStyle={controlDisabledStyle}
         >
           <Icon name="minus" color={C.text} />
@@ -2015,8 +2007,9 @@ function renderNumberInput(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          surface="filled"
+          fill={C.card}
+          focusStyle={filledFocusStyle(C.card)}
           disabledStyle={controlDisabledStyle}
         >
           <Icon name="plus" color={C.text} />
@@ -2086,8 +2079,8 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
               justifyContent: 'space-between',
               gap: 8,
             }}
-            hoverStyle={controlHoverStyle()}
-            focusStyle={controlFocusStyle()}
+            hoverStyle={filledHoverStyle(C.background)}
+            focusStyle={filledFocusStyle(C.background)}
             disabledStyle={controlDisabledStyle}
           >
             <Text
@@ -2106,7 +2099,7 @@ function renderSelect(ctx: SpecElementRenderContext): JSX.Element {
             <Icon name="down" color={C.muted} size={14} />
           </View>
         }
-        itemClass={`rounded-lg focus:bg-[${C.floatingRaised}]`}
+        itemClass={`rounded-lg focus:bg-[${stateLayer('hover')}]`}
         renderItem={(item) => {
           const opt = options().find((o) => o.value === item.value);
           return (
@@ -2182,13 +2175,14 @@ function renderMultiSelect(ctx: SpecElementRenderContext): JSX.Element {
                   gap: 6,
                   paddingHorizontal: 10,
                   paddingVertical: 6,
-                  borderRadius: terminal ? 0 : radius(8),
+                  borderRadius: terminal ? 0 : radius(PILL),
                   borderWidth: lineWidth(),
                   borderColor: checked() ? C.accent : C.line,
-                  backgroundColor: checked() ? C.cardRaised : C.background,
+                  backgroundColor: checked() ? layered(C.background, 'selected') : C.background,
                 }}
-                hoverStyle={controlHoverStyle()}
-                focusStyle={controlFocusStyle()}
+                surface="filled"
+                fill={C.background}
+                focusStyle={filledFocusStyle(C.background)}
                 disabledStyle={controlDisabledStyle}
               >
                 <ChoiceIndicator
@@ -2233,7 +2227,6 @@ function renderCheckbox(ctx: SpecElementRenderContext): JSX.Element {
           gap: 8,
           paddingVertical: 4,
         }}
-        hoverStyle={quietHoverStyle()}
         focusStyle={quietFocusStyle()}
         disabledStyle={controlDisabledStyle}
       >
@@ -2294,7 +2287,6 @@ function renderRadio(ctx: SpecElementRenderContext): JSX.Element {
                   gap: 8,
                   paddingVertical: 4,
                 }}
-                hoverStyle={quietHoverStyle()}
                 focusStyle={quietFocusStyle()}
                 disabledStyle={controlDisabledStyle}
               >
@@ -2444,12 +2436,29 @@ function renderButton(ctx: SpecElementRenderContext): JSX.Element {
       }}
       hoverStyle={
         isPrimary()
-          ? { backgroundColor: C.actionHover }
+          ? actionHoverStyle()
           : variant() === 'danger'
             ? { opacity: 0.9 }
-            : controlHoverStyle()
+            : variant() === 'secondary'
+              ? filledHoverStyle(look().bg)
+              : controlHoverStyle()
       }
-      focusStyle={isPrimary() ? actionFocusStyle() : controlFocusStyle()}
+      activeStyle={
+        isPrimary()
+          ? actionActiveStyle()
+          : variant() === 'danger'
+            ? { opacity: 0.8 }
+            : variant() === 'secondary'
+              ? filledActiveStyle(look().bg)
+              : quietActiveStyle()
+      }
+      focusStyle={
+        isPrimary()
+          ? actionFocusStyle()
+          : variant() === 'secondary'
+            ? filledFocusStyle(look().bg)
+            : controlFocusStyle()
+      }
       disabledStyle={controlDisabledStyle}
     >
       <Text
@@ -2506,8 +2515,9 @@ function renderButtonGroup(ctx: SpecElementRenderContext): JSX.Element {
                 borderWidth: lineWidth(),
                 borderColor: isCurrent() ? C.accent : C.line,
               }}
-              hoverStyle={isCurrent() ? { opacity: 0.9 } : controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              hoverStyle={isCurrent() ? { opacity: 0.9 } : filledHoverStyle(C.card)}
+              activeStyle={isCurrent() ? { opacity: 0.8 } : filledActiveStyle(C.card)}
+              focusStyle={filledFocusStyle(isCurrent() ? C.accent : C.card)}
               disabledStyle={controlDisabledStyle}
             >
               <Text
@@ -2551,11 +2561,10 @@ function renderToggle(ctx: SpecElementRenderContext): JSX.Element {
         paddingHorizontal: 10,
         paddingVertical: 4,
         alignSelf: 'flex-start',
-        backgroundColor: pressed() ? C.cardRaised : 'transparent',
+        backgroundColor: pressed() ? stateLayer('selected') : 'transparent',
         borderWidth: lineWidth(),
         borderColor: pressed() ? C.accent : C.line,
       }}
-      hoverStyle={controlHoverStyle()}
       focusStyle={controlFocusStyle()}
       disabledStyle={controlDisabledStyle}
     >
@@ -2617,12 +2626,13 @@ function renderToggleGroup(ctx: SpecElementRenderContext): JSX.Element {
                 minHeight: 28,
                 paddingHorizontal: 10,
                 paddingVertical: 4,
-                backgroundColor: active() ? C.cardRaised : C.background,
+                backgroundColor: active() ? layered(C.background, 'selected') : C.background,
                 borderWidth: lineWidth(),
                 borderColor: active() ? C.accent : C.line,
               }}
-              hoverStyle={controlHoverStyle()}
-              focusStyle={controlFocusStyle()}
+              surface="filled"
+              fill={C.background}
+              focusStyle={filledFocusStyle(C.background)}
             >
               <Text
                 style={{
@@ -2668,8 +2678,9 @@ function renderDropdownMenu(ctx: SpecElementRenderContext): JSX.Element {
             borderColor: C.line,
             backgroundColor: C.card,
           }}
-          hoverStyle={controlHoverStyle()}
-          focusStyle={controlFocusStyle()}
+          surface="filled"
+          fill={C.card}
+          focusStyle={filledFocusStyle(C.card)}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{String(p().label ?? '')}</Text>
           <Icon name="down" color={C.muted} size={14} />
@@ -2688,8 +2699,7 @@ function renderDropdownMenu(ctx: SpecElementRenderContext): JSX.Element {
                 ctx.emit('select');
               }}
               style={menuRowStyle()}
-              hoverStyle={{ backgroundColor: C.floatingRaised }}
-              focusStyle={{ backgroundColor: C.floatingRaised }}
+              focusStyle={menuRowHoverStyle()}
               disabledStyle={controlDisabledStyle}
             >
               <Text style={{ ...captionTextStyle, color: it().disabled ? C.muted : C.text }}>
@@ -2733,8 +2743,9 @@ function renderPagination(ctx: SpecElementRenderContext): JSX.Element {
           borderColor: C.line,
           backgroundColor: C.card,
         }}
-        hoverStyle={controlHoverStyle()}
-        focusStyle={controlFocusStyle()}
+        surface="filled"
+        fill={C.card}
+        focusStyle={filledFocusStyle(C.card)}
         disabledStyle={controlDisabledStyle}
       >
         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Previous')}</Text>
@@ -2754,8 +2765,9 @@ function renderPagination(ctx: SpecElementRenderContext): JSX.Element {
           borderColor: C.line,
           backgroundColor: C.card,
         }}
-        hoverStyle={controlHoverStyle()}
-        focusStyle={controlFocusStyle()}
+        surface="filled"
+        fill={C.card}
+        focusStyle={filledFocusStyle(C.card)}
         disabledStyle={controlDisabledStyle}
       >
         <Text style={{ ...captionTextStyle, color: C.text }}>{tr('Next')}</Text>
@@ -2782,10 +2794,7 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
         width: '100%',
         padding: 12,
         gap: 10,
-        backgroundColor: C.card,
-        borderWidth: lineWidth(),
-        borderColor: C.line,
-        borderRadius: terminal ? 0 : radius(10),
+        ...specSheet(10),
         flexDirection: 'row',
         flexWrap: 'wrap',
         alignItems: 'center',
@@ -2809,7 +2818,6 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
             borderWidth: lineWidth(),
             borderColor: C.line,
           }}
-          hoverStyle={controlHoverStyle()}
           focusStyle={controlFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.text }}>{cancelLabel()}</Text>
@@ -2826,7 +2834,7 @@ function renderConfirmInput(ctx: SpecElementRenderContext): JSX.Element {
             paddingVertical: 4,
             backgroundColor: C.action,
           }}
-          hoverStyle={{ backgroundColor: C.actionHover }}
+          surface="action"
           focusStyle={actionFocusStyle()}
         >
           <Text style={{ ...captionTextStyle, color: C.onAction, fontWeight: fontWeights.medium }}>
@@ -2866,7 +2874,6 @@ function renderLink(ctx: SpecElementRenderContext): JSX.Element {
         }
       }}
       style={{ alignSelf: 'flex-start', paddingVertical: 2 }}
-      hoverStyle={quietHoverStyle()}
       focusStyle={quietFocusStyle()}
     >
       <Text

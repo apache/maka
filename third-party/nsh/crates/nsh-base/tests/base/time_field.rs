@@ -505,3 +505,38 @@ fn moving_between_segments_and_the_focus_draws_no_segment_again() {
     app.idle(Duration::from_millis(50)).unwrap();
     assert_eq!(renders(), 4, "the minute drawn again");
 }
+
+/// A time field the app describes by its help line.
+#[component]
+fn DescribedTime() -> impl IntoElement {
+    let help = element_ref();
+    view()
+        .child(
+            time_field()
+                .test_id("start")
+                .accessibility_label("Start")
+                .accessibility_described_by(help),
+        )
+        .child(text("In your time zone.").element_ref(&help))
+}
+
+#[test]
+fn its_help_line_is_read_on_the_field() {
+    let config = EngineConfig {
+        viewport: Size::new(px(390.0), px(844.0)),
+        ..EngineConfig::new(nsh_testing::windowed_root::<DescribedTime>())
+    };
+    let mut app = Headless::start(config).expect("the engine starts");
+    app.first_render().unwrap();
+    let screen = app.screen();
+    assert_eq!(
+        screen.accessibility_described_by("label:Start"),
+        Ok(Some(screen.id("text:In your time zone.").unwrap()))
+    );
+    assert_eq!(
+        screen.accessibility_description("label:Start"),
+        Ok(Some("In your time zone.".to_owned()))
+    );
+    // The field under the segments takes the focus, not their row.
+    assert_eq!(screen.accessibility_described_by("id:start"), Ok(None));
+}
